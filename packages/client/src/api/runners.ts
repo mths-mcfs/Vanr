@@ -1,7 +1,7 @@
 // Runners (the paired hosts agents work on), their pairing, the agent's environment and its network requests.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
-import { endpoint as e, NOTHING } from "../endpoint.ts";
+import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
 import { DesktopRelease, RunnerOutages } from "./shapes.ts";
 
@@ -126,4 +126,9 @@ export const runners = {
     "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/resize",
     C.RunTerminalResizeResult,
   ).body<{ attemptId: string; leaseId: string; cols: number; rows: number }>(),
+  streamRunTerminal: e("POST", "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/stream", DOWNLOAD).body<{
+    attemptId: string;
+    leaseId: string;
+    afterOffset?: number;
+  }>(),
 };

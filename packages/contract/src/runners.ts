@@ -206,10 +206,9 @@ export interface RunTerminalStatus {
   canTakeover: boolean;
   controllerUserId: string | null;
   expiresAt: string | null;
+  /** True only when the requesting tab's lease matches the active controller lease. */
   heldByMe: boolean;
   interactive: boolean;
-  /** Active controller lease ID (populated only when held by the requesting user). */
-  leaseId: string | null;
   reason: RunTerminalReason;
 }
 

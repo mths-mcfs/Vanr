@@ -264,6 +264,9 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "POST /runs/:runId/terminal/resize": {
     checked: "terminal: resizing a terminal refuses an archived agent (agent.archived)",
   },
+  "POST /runs/:runId/terminal/stream": {
+    checked: "terminal: streaming live terminal output refuses an archived agent (agent.archived)",
+  },
   "POST /connector-tasks/:taskId/cancel": { ends: "cancels an MCP task" },
   "DELETE /channels/:channelId/members/agents/:agentId": { ends: "takes the agent out of a channel" },
   "POST /assignments/:assignmentId/close": { ends: "closes the assignment" },

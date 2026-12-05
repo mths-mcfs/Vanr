@@ -3,9 +3,10 @@
 // it ended, from the steps the run saved. Everything comes in as props: a conversation and the floating
 // run panel draw a run the same way.
 import "../styles/terminal.css";
+import { useQuery } from "@tanstack/react-query";
 import { ApiError } from "@vanr/client";
 import { useApiQuery, useVanrClient } from "@vanr/client/react";
-import type { RunPlanStep, RunStep } from "@vanr/contract";
+import type { RunPlanStep, RunStep, RunTerminalStatus } from "@vanr/contract";
 import { Button, Icon, Skeleton, Spinner } from "@vanr/ui";
 import { ChevronRight, CircleAlert, Keyboard, LoaderCircle, Wrench } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
@@ -97,10 +98,30 @@ function ToolStep({
 
 type LeaseHandle = { attemptId: string; leaseId: string };
 type PendingAcquire = LeaseHandle & { startedAt: number };
+type TerminalPollResult = { data: RunTerminalStatus; checkedLeaseId: string | null };
+type LiveTerminalOutput = { attemptId: string; text: string; end: number };
 
 const PENDING_ACQUIRE_TTL_MS = 15_000;
+const TERMINAL_LIVE_MAX_CHARS = 64 * 1024;
 
 const isLeaseEndedStatus = (status: number) => status === 403 || status === 409 || status === 410;
+
+const parseTerminalHttpError = (status: number, statusText: string, text: string): ApiError => {
+  try {
+    const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+    if (parsed?.error?.message) {
+      return new ApiError({
+        status,
+        code: `http_${status}`,
+        rawCode: parsed.error.code,
+        message: parsed.error.message,
+      });
+    }
+  } catch {
+    // Non-JSON error body falls back to HTTP status text.
+  }
+  return new ApiError({ status, code: `http_${status}`, message: statusText || `HTTP ${status}` });
+};
 
 const createLeaseId = () =>
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -123,12 +144,8 @@ function CallTerminal({
   const shell = useMessages("shell");
   const client = useVanrClient();
   const canQuery = running && workspaceId !== undefined && runId !== undefined;
-  const status = useApiQuery(
-    "getRunTerminal",
-    { workspaceId: workspaceId ?? "", runId: runId ?? "" },
-    { enabled: canQuery, retry: false, refetchInterval: TERMINAL_POLL_MS },
-  );
   const [activeLease, setActiveLease] = useState<LeaseHandle | null>(null);
+  const [liveOutput, setLiveOutput] = useState<LiveTerminalOutput | null>(null);
   const [busy, setBusy] = useState(false);
   const [endedNotice, setEndedNotice] = useState(false);
   const [inputErrorNotice, setInputErrorNotice] = useState(false);
@@ -143,6 +160,10 @@ function CallTerminal({
   const takeoverGenRef = useRef(0);
   /** Monotonic generation incremented on input delivery failure or takeover reset to abort queued paste chunks. */
   const inputQueueGenRef = useRef(0);
+  /** Last seen attemptId so an attempt change clears stale input error alerts. */
+  const lastAttemptIdRef = useRef<string | null>(null);
+  /** Last live-only SSE offset received per attempt to avoid duplicate replay across stream reconnects. */
+  const liveOffsetRef = useRef<{ attemptId: string; offset: number }>({ attemptId: "", offset: 0 });
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
   /** Serializes multi-chunk pastes so chunks > 4 KB reach the runner in strict FIFO order. */
@@ -150,7 +171,43 @@ function CallTerminal({
   busyRef.current = busy;
   const takenOver = activeLease !== null;
 
-  const fallbackToReadOnly = useCallback((showNotice: boolean) => {
+  const status = useQuery<TerminalPollResult, ApiError>({
+    queryKey: ["runTerminal", workspaceId ?? "", runId ?? ""],
+    enabled: canQuery,
+    retry: false,
+    refetchInterval: TERMINAL_POLL_MS,
+    queryFn: async ({ signal }) => {
+      const candidateLeaseId = activeLeaseRef.current?.leaseId ?? pendingAcquireRef.current?.leaseId ?? null;
+      if (!candidateLeaseId) {
+        const res = await client.call(
+          "getRunTerminal",
+          { workspaceId: workspaceId ?? "", runId: runId ?? "" },
+          { signal },
+        );
+        return { data: res, checkedLeaseId: null };
+      }
+      const url = client.transport.url(
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId ?? "")}/runs/${encodeURIComponent(runId ?? "")}/terminal`,
+      );
+      const res = await fetch(url, {
+        method: "GET",
+        credentials: "include",
+        headers: {
+          accept: "application/json",
+          "x-terminal-lease-id": candidateLeaseId,
+        },
+        signal,
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw parseTerminalHttpError(res.status, res.statusText, text);
+      }
+      const parsed = (await res.json()) as RunTerminalStatus;
+      return { data: parsed, checkedLeaseId: candidateLeaseId };
+    },
+  });
+
+  const fallbackToReadOnly = useCallback((showNotice: boolean, clearInputError = false) => {
     const hadLease = activeLeaseRef.current !== null;
     takeoverGenRef.current += 1;
     inputQueueGenRef.current += 1;
@@ -158,17 +215,27 @@ function CallTerminal({
     activeLeaseRef.current = null;
     pendingAcquireRef.current = null;
     pendingReleaseRef.current = false;
+    liveOffsetRef.current = { attemptId: "", offset: 0 };
     if (mountedRef.current) {
       if (hadLease && showNotice) setEndedNotice(true);
-      setInputErrorNotice(false);
+      if (clearInputError) setInputErrorNotice(false);
+      setLiveOutput(null);
       setActiveLease(null);
       setExpiresAt(null);
     }
   }, []);
 
   const reconcileStatus = useCallback(
-    (data: NonNullable<typeof status.data>) => {
+    ({ data, checkedLeaseId }: TerminalPollResult) => {
       if (!mountedRef.current || !canQuery) return;
+      if (
+        data.attemptId !== null &&
+        lastAttemptIdRef.current !== null &&
+        data.attemptId !== lastAttemptIdRef.current
+      ) {
+        setInputErrorNotice(false);
+      }
+      if (data.attemptId !== null) lastAttemptIdRef.current = data.attemptId;
       if (!data.interactive) {
         const showNotice = !pendingReleaseRef.current;
         fallbackToReadOnly(showNotice);
@@ -179,7 +246,7 @@ function CallTerminal({
         if (
           data.heldByMe &&
           data.attemptId === pendingAcquire.attemptId &&
-          data.leaseId === pendingAcquire.leaseId
+          checkedLeaseId === pendingAcquire.leaseId
         ) {
           const lease: LeaseHandle = {
             attemptId: pendingAcquire.attemptId,
@@ -208,9 +275,14 @@ function CallTerminal({
       }
       const currentLease = activeLeaseRef.current;
       if (!currentLease) return;
-      const stillMine =
-        data.heldByMe && data.attemptId === currentLease.attemptId && data.leaseId === currentLease.leaseId;
-      if (stillMine) {
+      if (data.attemptId !== currentLease.attemptId) {
+        const showNotice = !pendingReleaseRef.current;
+        fallbackToReadOnly(showNotice);
+        return;
+      }
+      // Ignore a stale poll that started before this tab sent its leaseId header.
+      if (checkedLeaseId !== currentLease.leaseId) return;
+      if (data.heldByMe) {
         pendingReleaseRef.current = false;
         setExpiresAt(data.expiresAt);
         setEndedNotice(false);
@@ -227,7 +299,7 @@ function CallTerminal({
   // Never auto-enable keyboard input in a tab that did not initiate takeover locally.
   useEffect(() => {
     if (!canQuery) {
-      fallbackToReadOnly(false);
+      fallbackToReadOnly(false, true);
       return;
     }
     if (!status.data) return;
@@ -268,7 +340,7 @@ function CallTerminal({
   }, [client, workspaceId, runId]);
 
   const acquire = useCallback(async () => {
-    const attemptId = status.data?.attemptId ?? null;
+    const attemptId = status.data?.data.attemptId ?? null;
     if (!workspaceId || !runId || !attemptId || busyRef.current) return;
     const lease: LeaseHandle =
       pendingAcquireRef.current?.attemptId === attemptId
@@ -290,7 +362,7 @@ function CallTerminal({
       // If unmounted while acquire was in-flight, release the lease immediately instead of leaking it.
       if (!mountedRef.current) {
         pendingAcquireRef.current = null;
-        if (next.heldByMe && next.attemptId === lease.attemptId && next.leaseId === lease.leaseId) {
+        if (next.heldByMe && next.attemptId === lease.attemptId) {
           void client.api
             .takeoverRunTerminal({
               workspaceId,
@@ -302,11 +374,7 @@ function CallTerminal({
         return;
       }
       pendingAcquireRef.current = null;
-      const active =
-        next.interactive &&
-        next.heldByMe &&
-        next.attemptId === lease.attemptId &&
-        next.leaseId === lease.leaseId;
+      const active = next.interactive && next.heldByMe && next.attemptId === lease.attemptId;
       if (active) {
         takeoverGenRef.current += 1;
         inputQueueGenRef.current += 1;
@@ -359,6 +427,7 @@ function CallTerminal({
     pendingReleaseRef.current = true;
     busyRef.current = true;
     setBusy(true);
+    setInputErrorNotice(false);
     let uncertain = false;
     try {
       await client.api.takeoverRunTerminal({
@@ -366,11 +435,11 @@ function CallTerminal({
         runId,
         body: { action: "release", attemptId: lease.attemptId, leaseId: lease.leaseId },
       });
-      fallbackToReadOnly(false);
+      fallbackToReadOnly(false, true);
       if (mountedRef.current) void status.refetch();
     } catch (err) {
       if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
-        fallbackToReadOnly(false);
+        fallbackToReadOnly(false, true);
         if (mountedRef.current) void status.refetch();
       } else {
         // Uncertain network error: keep Release visible and reconcile against server status once busy clears.
@@ -466,16 +535,95 @@ function CallTerminal({
     [client, workspaceId, runId, status, fallbackToReadOnly],
   );
 
-  const data = status.data;
+  const poll = status.data;
+  const data = poll?.data;
   const interactiveReady = canQuery && data?.interactive === true && data.attemptId !== null;
   const ownedByThisTab =
     interactiveReady &&
     activeLease !== null &&
-    data.heldByMe &&
     data.attemptId === activeLease.attemptId &&
-    data.leaseId === activeLease.leaseId;
+    (poll?.checkedLeaseId === activeLease.leaseId ? data.heldByMe : true);
   const heldByOther = interactiveReady && data.controllerUserId !== null && !ownedByThisTab;
   const showControls = interactiveReady && (takenOver || data.canTakeover || heldByOther);
+
+  // Stream ephemeral post-input PTY output exclusively while this tab holds the active lease.
+  useEffect(() => {
+    if (!activeLease || !interactiveReady || !workspaceId || !runId) return;
+    const abort = new AbortController();
+    const { attemptId, leaseId } = activeLease;
+    const startOffset = liveOffsetRef.current.attemptId === attemptId ? liveOffsetRef.current.offset : 0;
+    const gen = takeoverGenRef.current;
+    let active = true;
+
+    const consume = async () => {
+      try {
+        const download = await client.api.streamRunTerminal(
+          { workspaceId, runId, body: { attemptId, leaseId, afterOffset: startOffset } },
+          { signal: abort.signal },
+        );
+        const reader = download.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || !active || abort.signal.aborted) break;
+          pending += decoder.decode(value, { stream: true });
+          const frames = pending.split(/\r?\n\r?\n/);
+          pending = frames.pop() ?? "";
+          for (const frame of frames) {
+            const dataLines = frame
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trimStart());
+            if (dataLines.length === 0) continue;
+            let parsed: { offset?: number; data?: string };
+            try {
+              parsed = JSON.parse(dataLines.join("\n")) as { offset?: number; data?: string };
+            } catch {
+              continue;
+            }
+            if (typeof parsed.data !== "string" || typeof parsed.offset !== "number") continue;
+            const nextOffset = parsed.offset;
+            const chunkText = parsed.data;
+            if (!active || !mountedRef.current || takeoverGenRef.current !== gen) break;
+            if (liveOffsetRef.current.attemptId === attemptId && nextOffset <= liveOffsetRef.current.offset) {
+              continue;
+            }
+            liveOffsetRef.current = { attemptId, offset: nextOffset };
+            setLiveOutput((prev) => {
+              const base = prev && prev.attemptId === attemptId ? prev.text : "";
+              const combined = `${base}${chunkText}`;
+              const trimmed =
+                combined.length > TERMINAL_LIVE_MAX_CHARS
+                  ? combined.slice(combined.length - TERMINAL_LIVE_MAX_CHARS)
+                  : combined;
+              return { attemptId, text: trimmed, end: nextOffset };
+            });
+          }
+        }
+        if (active && mountedRef.current && !abort.signal.aborted && takeoverGenRef.current === gen) {
+          void status.refetch();
+        }
+      } catch (err) {
+        if (!active || abort.signal.aborted || !mountedRef.current || takeoverGenRef.current !== gen) return;
+        if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
+          fallbackToReadOnly(true);
+          void status.refetch();
+        }
+      }
+    };
+
+    void consume();
+    return () => {
+      active = false;
+      abort.abort();
+    };
+  }, [client, workspaceId, runId, activeLease, interactiveReady, status, fallbackToReadOnly]);
+
+  const activeLiveOutput =
+    liveOutput !== null && activeLease !== null && liveOutput.attemptId === activeLease.attemptId
+      ? liveOutput
+      : null;
 
   return (
     <div className="chat-terminal-box">
@@ -529,6 +677,7 @@ function CallTerminal({
           terminal={terminal}
           label={t("step.terminal")}
           interactive={takenOver && interactiveReady}
+          liveOutput={activeLiveOutput}
           onInput={sendInput}
           onResize={sendResize}
           onEscape={() => void release()}

@@ -43,8 +43,25 @@ afterAll(async () => {
 let seq = 0;
 const nextEmail = (prefix: string) => `${prefix}${++seq}@terminal.test`;
 
-async function api(actor: { browser: Browser }, method: string, path: string, payload?: unknown) {
-  const res = await actor.browser.json(path, method, payload);
+async function api(
+  actor: { browser: Browser },
+  method: string,
+  path: string,
+  payload?: unknown,
+  extraHeaders?: Record<string, string>,
+) {
+  const res = extraHeaders
+    ? await actor.browser.fetch(path, {
+        method,
+        headers: { "content-type": "application/json", ...extraHeaders },
+        body:
+          payload === undefined
+            ? method === "GET" || method === "DELETE"
+              ? undefined
+              : "{}"
+            : JSON.stringify(payload),
+      })
+    : await actor.browser.json(path, method, payload);
   const text = await res.text();
   // biome-ignore lint/suspicious/noExplicitAny: test helper inspects JSON payloads directly
   const body: any = text ? JSON.parse(text) : null;
@@ -75,7 +92,15 @@ async function waitForTerminalStatus(
   return last;
 }
 
-async function connectMockRunner(credential: string, features: string[]) {
+async function connectMockRunner(
+  credential: string,
+  features: string[],
+  sandbox: { state: "off" | "on"; engine: "bubblewrap" | null; reason: string | null } = {
+    state: "off",
+    engine: null,
+    reason: null,
+  },
+) {
   const minted = await mintSession(server.url, credential);
   expect(minted.status).toBe(200);
   const ws = new WebSocket(`${server.url.replace(/^http/, "ws")}/api/v1/runners/connect`);
@@ -127,7 +152,7 @@ async function connectMockRunner(credential: string, features: string[]) {
       executors: [],
       cli: {},
       jobs: [],
-      sandbox: { state: "off", engine: null, reason: null },
+      sandbox,
       features,
     }),
   );
@@ -350,12 +375,13 @@ describe("interactive live terminal HTTP endpoints", () => {
     const viewerStatus = await api(fx.viewer, "GET", `${fx.ws}/runs/${runId}/terminal`);
     expect(viewerStatus.status).toBe(200);
     expect(viewerStatus.headers.get("cache-control")).toBe("no-store");
+    expect("leaseId" in viewerStatus.body).toBe(false);
     expect(viewerStatus.body).toMatchObject({
       active: true,
       interactive: true,
       attemptId,
       canTakeover: false,
-      leaseId: null,
+      heldByMe: false,
     });
     expect(
       (
@@ -411,16 +437,17 @@ describe("interactive live terminal HTTP endpoints", () => {
         leaseId,
       });
       expect(take.status).toBe(200);
+      expect("leaseId" in take.body).toBe(false);
       expect(take.body).toMatchObject({
         interactive: true,
         attemptId,
         heldByMe: true,
-        leaseId,
         canTakeover: true,
       });
-      // Other users never see the holder's leaseId.
+      // Other users never see any leaseId field.
       const adminStatus = await api(fx.admin, "GET", `${fx.ws}/runs/${runId}/terminal`);
-      expect(adminStatus.body).toMatchObject({ heldByMe: false, leaseId: null });
+      expect("leaseId" in adminStatus.body).toBe(false);
+      expect(adminStatus.body).toMatchObject({ heldByMe: false });
       expect(
         (
           await api(fx.admin, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
@@ -532,7 +559,37 @@ describe("interactive live terminal HTTP endpoints", () => {
       leaseId: tab1,
     });
     expect(acq1.status).toBe(200);
-    expect(acq1.body).toMatchObject({ attemptId: attemptA, heldByMe: true, leaseId: tab1 });
+    expect("leaseId" in acq1.body).toBe(false);
+    expect(acq1.body).toMatchObject({ attemptId: attemptA, heldByMe: true });
+
+    // Major 2: GET /terminal NEVER discloses leaseId; Tab 2 of the SAME user (no header or different
+    // X-Terminal-Lease-Id) gets heldByMe: false, while Tab 1 sending its own X-Terminal-Lease-Id gets heldByMe: true.
+    const tab2NoHeader = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
+    expect(tab2NoHeader.status).toBe(200);
+    expect("leaseId" in tab2NoHeader.body).toBe(false);
+    expect(tab2NoHeader.body).toMatchObject({
+      attemptId: attemptA,
+      controllerUserId: fx.owner.user.id,
+      heldByMe: false,
+    });
+    const tab2WrongHeader = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`, undefined, {
+      "x-terminal-lease-id": tab2,
+    });
+    expect("leaseId" in tab2WrongHeader.body).toBe(false);
+    expect(tab2WrongHeader.body).toMatchObject({
+      attemptId: attemptA,
+      controllerUserId: fx.owner.user.id,
+      heldByMe: false,
+    });
+    const tab1WithHeader = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`, undefined, {
+      "x-terminal-lease-id": tab1,
+    });
+    expect("leaseId" in tab1WithHeader.body).toBe(false);
+    expect(tab1WithHeader.body).toMatchObject({
+      attemptId: attemptA,
+      controllerUserId: fx.owner.user.id,
+      heldByMe: true,
+    });
 
     // Same user + same leaseId retry is idempotent (200).
     expect(
@@ -656,9 +713,12 @@ describe("interactive live terminal HTTP endpoints", () => {
     ).toBe(409);
 
     // Attempt B is still held by tab1 and accepts valid Attempt B input.
-    const statusB = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
+    const statusB = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`, undefined, {
+      "x-terminal-lease-id": tab1,
+    });
     expect(statusB.headers.get("cache-control")).toBe("no-store");
-    expect(statusB.body).toMatchObject({ attemptId: attemptB, heldByMe: true, leaseId: tab1 });
+    expect("leaseId" in statusB.body).toBe(false);
+    expect(statusB.body).toMatchObject({ attemptId: attemptB, heldByMe: true });
     expect(
       (
         await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
@@ -1057,8 +1117,11 @@ describe("interactive live terminal HTTP endpoints", () => {
       data: "stale\n",
     });
     expect([staleInputRes.status, staleInputRes.body?.error?.code]).toEqual([409, "agent.archived"]);
-    const statusAfterStale = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
-    expect(statusAfterStale.body).toMatchObject({ heldByMe: true, leaseId });
+    const statusAfterStale = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`, undefined, {
+      "x-terminal-lease-id": leaseId,
+    });
+    expect("leaseId" in statusAfterStale.body).toBe(false);
+    expect(statusAfterStale.body).toMatchObject({ heldByMe: true });
 
     const inputRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
       attemptId,
@@ -1066,8 +1129,11 @@ describe("interactive live terminal HTTP endpoints", () => {
       data: "hi\n",
     });
     expect([inputRes.status, inputRes.body?.error?.code]).toEqual([409, "agent.archived"]);
-    const statusAfterMatching = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
-    expect(statusAfterMatching.body).toMatchObject({ heldByMe: false, leaseId: null });
+    const statusAfterMatching = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`, undefined, {
+      "x-terminal-lease-id": leaseId,
+    });
+    expect("leaseId" in statusAfterMatching.body).toBe(false);
+    expect(statusAfterMatching.body).toMatchObject({ heldByMe: false, controllerUserId: null });
 
     // Lease was cleared when input hit archived agent; resize and re-acquire also refuse with agent.archived.
     const resizeRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
@@ -1085,6 +1151,12 @@ describe("interactive live terminal HTTP endpoints", () => {
     });
     expect([acquireRes.status, acquireRes.body?.error?.code]).toEqual([409, "agent.archived"]);
 
+    const streamRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/stream`, {
+      attemptId,
+      leaseId,
+    });
+    expect([streamRes.status, streamRes.body?.error?.code]).toEqual([409, "agent.archived"]);
+
     // Releasing an existing lease stays open cleanly even after archival.
     const releaseRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
       action: "release",
@@ -1096,5 +1168,363 @@ describe("interactive live terminal HTTP endpoints", () => {
 
     runner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
     await call;
+  }, 20_000);
+
+  test("streams live-only post-input prompts exclusively to active controller on real POSIX PTY while persisting zero post-input text", async () => {
+    if (!ptyAvailable()) return;
+    const fx = await setupFixture();
+    await server.deps.db.insert(schema.channelMemberships).values({
+      channelId: fx.defaultChannelId,
+      memberType: "agent",
+      memberId: fx.agentId,
+    });
+    const [agentRow] = await server.deps.db
+      .select({ handle: schema.agents.handle })
+      .from(schema.agents)
+      .where(eq(schema.agents.id, fx.agentId));
+    const handle = agentRow?.handle ?? "";
+
+    const paired = await pairRunner(fx.owner, fx.workspaceId, "live-stream-pty");
+    const home = join(tmpDir, `runner-${++seq}`);
+    writeConfig(home, {
+      server: server.url,
+      runnerId: paired.runnerId,
+      name: "live-stream-pty",
+      token: paired.credential,
+      workspaceId: fx.workspaceId,
+      workspaceName: "Terminal Test",
+      workDir: join(tmpDir, `work-${seq}`),
+      access: { folders: [], tools: { claude: false, codex: false, commands: true, browser: false } },
+      paused: false,
+      maxConcurrentJobs: 2,
+      jobMaxSeconds: 60,
+      sandbox: false,
+      autoUpdate: false,
+    });
+    const sandboxOn: CommandSandbox = {
+      status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
+      wrap: async (input) => ({ command: input.command, blocked: () => [], release: () => {} }),
+      close: async () => {},
+    };
+    const client = new RunnerClient({
+      home,
+      executors: [],
+      browser: null,
+      sandbox: sandboxOn,
+      backoffBaseMs: 20,
+    });
+    liveClients.push(client);
+    client.start();
+    await client.ready();
+    expect(
+      (
+        await api(fx.owner, "PUT", `${fx.ws}/agents/${fx.agentId}/environment/target`, {
+          runnerId: paired.runnerId,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api(fx.owner, "PUT", `${fx.ws}/agents/${fx.agentId}/environment/approval`, {
+          mode: "auto",
+          rules: [],
+        })
+      ).status,
+    ).toBe(200);
+
+    const keystroke1 = "first-secret-step-4411";
+    const keystroke2 = "y";
+    const followUpPrompt = "Confirm deploy? [y/N]: ";
+    const command =
+      "printf 'PRE-PROMPT\\n'; read -r step1 && printf 'Confirm deploy? [y/N]: ' && read -r step2 && printf 'DEPLOYED:%s:%s\\n' \"$step1\" \"$step2\"";
+    const posted = await api(fx.owner, "POST", `${fx.ws}/channels/${fx.defaultChannelId}/messages`, {
+      body: `@${handle} [[tool:execute_code ${JSON.stringify({ command, interactive: true })}]]`,
+      clientId: `live-stream-${seq}`,
+    });
+    expect(posted.status).toBe(201);
+
+    const deadline = Date.now() + 10_000;
+    let runId = "";
+    let attemptId = "";
+    while (Date.now() < deadline) {
+      if (!runId) {
+        const [run] = await server.deps.db
+          .select({ id: schema.runs.id })
+          .from(schema.runs)
+          .where(eq(schema.runs.sourceMessageId, posted.body.id));
+        if (run) runId = run.id;
+      }
+      if (runId) {
+        const st = server.deps.runners.getTerminalStatus(fx.workspaceId, runId);
+        if (st.interactive && st.attemptId) {
+          attemptId = st.attemptId;
+          break;
+        }
+      }
+      await Bun.sleep(20);
+    }
+    expect(runId).toBeTruthy();
+    expect(attemptId).toBeTruthy();
+
+    await Bun.sleep(80);
+    const leaseId = "lease-live-op";
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId,
+        })
+      ).status,
+    ).toBe(200);
+
+    // (b) Unauthorized viewer (403) and second tab with wrong leaseId (409) are rejected on /terminal/stream.
+    const viewerStream = await fx.viewer.browser.fetch(
+      `${fx.ws}/runs/${runId}/terminal/stream?attemptId=${encodeURIComponent(attemptId)}`,
+      { method: "GET", headers: { "x-terminal-lease-id": leaseId } },
+    );
+    expect(viewerStream.status).toBe(403);
+    const wrongTabStream = await fx.owner.browser.fetch(
+      `${fx.ws}/runs/${runId}/terminal/stream?attemptId=${encodeURIComponent(attemptId)}`,
+      { method: "GET", headers: { "x-terminal-lease-id": "lease-other-tab" } },
+    );
+    expect(wrongTabStream.status).toBe(409);
+    const wrongTabPost = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/stream`, {
+      attemptId,
+      leaseId: "lease-other-tab",
+    });
+    expect(wrongTabPost.status).toBe(409);
+
+    // (a) Authorized holding operator opens live-only SSE stream via GET + X-Terminal-Lease-Id header.
+    const streamRes = await fx.owner.browser.fetch(
+      `${fx.ws}/runs/${runId}/terminal/stream?attemptId=${encodeURIComponent(attemptId)}`,
+      { method: "GET", headers: { "x-terminal-lease-id": leaseId } },
+    );
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("cache-control")).toBe("no-store");
+    expect(streamRes.headers.get("content-type")).toContain("text/event-stream");
+    expect(streamRes.body).not.toBeNull();
+    const reader = streamRes.body?.getReader();
+    expect(reader).toBeDefined();
+    const decoder = new TextDecoder();
+    let sseBuf = "";
+    let liveText = "";
+    const readMoreUntil = async (predicate: () => boolean, timeoutMs = 8000) => {
+      const until = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > until) {
+          throw new Error(`timed out waiting for live SSE output; liveText=${JSON.stringify(liveText)}`);
+        }
+        const remaining = Math.max(50, until - Date.now());
+        const step = await Promise.race([
+          reader?.read(),
+          Bun.sleep(remaining).then(() => ({ done: false, value: undefined, timedOut: true })),
+        ]);
+        if (!step || ("timedOut" in step && step.timedOut)) continue;
+        if (step.done) break;
+        if (step.value) {
+          sseBuf += decoder.decode(step.value, { stream: true });
+          const frames = sseBuf.split(/\r?\n\r?\n/);
+          sseBuf = frames.pop() ?? "";
+          for (const frame of frames) {
+            const lines = frame
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trimStart());
+            if (!lines.length) continue;
+            const parsed = JSON.parse(lines.join("\n")) as { offset: number; data: string };
+            liveText += parsed.data;
+          }
+        }
+      }
+    };
+
+    // Send keystroke 1 -> process prints follow-up prompt -> operator receives it live over SSE!
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId,
+          leaseId,
+          data: `${keystroke1}\n`,
+        })
+      ).status,
+    ).toBe(200);
+    await readMoreUntil(() => liveText.includes(followUpPrompt));
+    expect(liveText).toContain(followUpPrompt);
+
+    // Send keystroke 2 -> command exits and live stream closes cleanly.
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId,
+          leaseId,
+          data: `${keystroke2}\n`,
+        })
+      ).status,
+    ).toBe(200);
+    // Drain until stream closes on attempt exit.
+    let closedCleanly = false;
+    const closeDeadline = Date.now() + 8000;
+    while (Date.now() < closeDeadline) {
+      const next = await reader?.read();
+      if (!next || next.done) {
+        closedCleanly = true;
+        break;
+      }
+    }
+    expect(closedCleanly).toBe(true);
+    await settle(server);
+
+    // (c) Persisted run_events contain ZERO follow-up prompt text and ZERO typed keystrokes.
+    const events = await server.deps.db
+      .select()
+      .from(schema.runEvents)
+      .where(eq(schema.runEvents.runId, runId))
+      .orderBy(asc(schema.runEvents.seq));
+    const toolResult = events.find((e) => e.kind === "tool_result")?.data ?? {};
+    expect(toolResult.isError).toBe(false);
+    const savedContent = String(toolResult.content ?? "");
+    const savedTerminal = String(toolResult.terminal ?? "");
+    expect(savedContent).toContain("[interactive output omitted after human keyboard input]");
+    expect(savedContent).not.toContain(followUpPrompt);
+    expect(savedContent).not.toContain(keystroke1);
+    expect(savedContent).not.toContain("DEPLOYED:");
+    expect(savedTerminal).toContain("[interactive output omitted after human keyboard input]");
+    expect(savedTerminal).not.toContain(followUpPrompt);
+    expect(savedTerminal).not.toContain(keystroke1);
+    expect(savedTerminal).not.toContain("DEPLOYED:");
+  }, 20_000);
+
+  test("omits post-input blocked domains from run_events and skips askForDomains when human keyboard input occurred", async () => {
+    const fx = await setupFixture();
+    await server.deps.db.insert(schema.channelMemberships).values({
+      channelId: fx.defaultChannelId,
+      memberType: "agent",
+      memberId: fx.agentId,
+    });
+    const [agentRow] = await server.deps.db
+      .select({ handle: schema.agents.handle })
+      .from(schema.agents)
+      .where(eq(schema.agents.id, fx.agentId));
+    const handle = agentRow?.handle ?? "";
+
+    const paired = await pairRunner(fx.owner, fx.workspaceId, "blocked-omit-runner");
+    const runner = await connectMockRunner(paired.credential, [INTERACTIVE_TERMINAL_FEATURE], {
+      state: "on",
+      engine: "bubblewrap",
+      reason: null,
+    });
+    expect(
+      (
+        await api(fx.owner, "PUT", `${fx.ws}/agents/${fx.agentId}/environment/target`, {
+          runnerId: paired.runnerId,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api(fx.owner, "PUT", `${fx.ws}/agents/${fx.agentId}/environment/approval`, {
+          mode: "auto",
+          rules: [],
+        })
+      ).status,
+    ).toBe(200);
+
+    const posted = await api(fx.owner, "POST", `${fx.ws}/channels/${fx.defaultChannelId}/messages`, {
+      body: `@${handle} [[tool:execute_code ${JSON.stringify({ command: "read -r host", interactive: true })}]]`,
+      clientId: `blocked-omit-${seq}`,
+    });
+    expect(posted.status).toBe(201);
+
+    const req = await runner.next((f) => f.type === "request" && f.op === "exec");
+    const reqId = req.type === "request" ? req.id : "";
+    runner.send({
+      type: "output",
+      id: reqId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+
+    const deadline = Date.now() + 8000;
+    let runId = "";
+    let attemptId = "";
+    while (Date.now() < deadline) {
+      if (!runId) {
+        const [run] = await server.deps.db
+          .select({ id: schema.runs.id })
+          .from(schema.runs)
+          .where(eq(schema.runs.sourceMessageId, posted.body.id));
+        if (run) runId = run.id;
+      }
+      if (runId) {
+        const st = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
+        if (st.body?.interactive && st.body?.attemptId) {
+          attemptId = st.body.attemptId;
+          break;
+        }
+      }
+      await Bun.sleep(20);
+    }
+    expect(runId).toBeTruthy();
+    expect(attemptId).toBeTruthy();
+
+    const leaseId = "lease-blocked-omit";
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId,
+          leaseId,
+          data: "curl https://secret-host.example\n",
+        })
+      ).status,
+    ).toBe(200);
+    await runner.next((f) => f.type === "terminal.input");
+
+    // Runner finishes with a blocked hostname derived from human keyboard input.
+    runner.send({
+      type: "result",
+      id: reqId,
+      ok: true,
+      data: {
+        exitCode: 0,
+        stdout: "blocked secret-host.example",
+        stderr: "",
+        blocked: ["secret-host.example"],
+      },
+    });
+    await settle(server);
+
+    const events = await server.deps.db
+      .select()
+      .from(schema.runEvents)
+      .where(eq(schema.runEvents.runId, runId))
+      .orderBy(asc(schema.runEvents.seq));
+    const toolResult = events.find((e) => e.kind === "tool_result")?.data ?? {};
+    expect(String(toolResult.content ?? "")).toContain(
+      "[interactive output omitted after human keyboard input]",
+    );
+    expect(String(toolResult.content ?? "")).not.toContain("secret-host.example");
+    expect(String(toolResult.terminal ?? "")).not.toContain("secret-host.example");
+
+    const domainRows = await server.deps.db
+      .select()
+      .from(schema.networkRequests)
+      .where(
+        and(
+          eq(schema.networkRequests.workspaceId, fx.workspaceId),
+          eq(schema.networkRequests.agentId, fx.agentId),
+        ),
+      );
+    expect(domainRows).toEqual([]);
   }, 20_000);
 });

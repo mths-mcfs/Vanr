@@ -433,6 +433,7 @@ const executeCode = defineStored(
       const interactive =
         input.interactive === true && ctx.deps.runners.has(current.id, INTERACTIVE_TERMINAL_FEATURE);
       const OMITTED_NOTE = "[interactive output omitted after human keyboard input]";
+      const attemptId = input.interactive === true ? newId("ta") : null;
       let hadHumanInput = false;
       let omittedNoticeSent = false;
       let preInputRaw = "";
@@ -459,18 +460,24 @@ const executeCode = defineStored(
           stream: true,
           onStreamChunk: (chunk) => {
             // Once human keyboard input was delivered, stop forwarding post-input chunks into
-            // `toolTerminal` so typed input can never be persisted in `run_events.data.terminal`.
-            if (hadHumanInput) return;
+            // `toolTerminal` (so typed input is never persisted in `run_events.data.terminal`),
+            // and route them strictly to the ephemeral live-only stream for the active controller.
+            if (hadHumanInput) {
+              if (attemptId) {
+                ctx.deps.runners.pushTerminalLiveOutput(ctx.workspaceId, ctx.runId, attemptId, chunk);
+              }
+              return;
+            }
             if (preInputRaw.length < STDOUT_MAX * 2) preInputRaw += chunk;
             ctx.toolTerminal(chunk);
           },
           runner: current,
-          ...(input.interactive === true
+          ...(attemptId !== null
             ? {
                 terminal: {
                   workspaceId: ctx.workspaceId,
                   runId: ctx.runId,
-                  attemptId: newId("ta"),
+                  attemptId,
                   initiatedBy: ctx.personId ?? ctx.trigger?.authorId ?? null,
                   onInput: markHumanInput,
                 },
@@ -481,6 +488,7 @@ const executeCode = defineStored(
       const resultData: ExecResult = hadHumanInput
         ? {
             ...data,
+            blocked: [],
             stdout: plainTerminal(preInputRaw).trimEnd()
               ? `${plainTerminal(preInputRaw).trimEnd()}\n${OMITTED_NOTE}`
               : OMITTED_NOTE,

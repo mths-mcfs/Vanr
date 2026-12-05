@@ -617,9 +617,50 @@ describe("runner hub", () => {
       leaseId: "lease-a",
     });
 
-    // Lease expires after TERMINAL_LEASE_MS of inactivity, allowing u2 to take over.
+    // Ephemeral live-only output stream delivers post-input chunks strictly to matching (userId, leaseId)
+    // and closes immediately when the lease expires.
+    const liveReceived: { offset: number; data: string }[] = [];
+    let closedCount = 0;
+    expect(
+      hub.subscribeTerminalLiveOutput(
+        "w1",
+        "run_1",
+        "ta_1",
+        "u1",
+        "lease-wrong",
+        0,
+        { onChunk: () => {}, onClose: () => {} },
+        t0 + 3650,
+      ),
+    ).toMatchObject({ ok: false, code: "terminal.not_controller" });
+
+    hub.pushTerminalLiveOutput("w1", "run_1", "ta_1", "Prompt 1: ", t0 + 3650);
+    const liveSub = hub.subscribeTerminalLiveOutput(
+      "w1",
+      "run_1",
+      "ta_1",
+      "u1",
+      "lease-a",
+      0,
+      {
+        onChunk: (c) => liveReceived.push(c),
+        onClose: () => {
+          closedCount += 1;
+        },
+      },
+      t0 + 3660,
+    );
+    expect(liveSub.ok).toBe(true);
+    if (liveSub.ok) {
+      expect(liveSub.initialChunks).toEqual([{ offset: 10, data: "Prompt 1: " }]);
+    }
+    hub.pushTerminalLiveOutput("w1", "run_1", "ta_1", "Confirm? ", t0 + 3700);
+    expect(liveReceived).toEqual([{ offset: 19, data: "Confirm? " }]);
+
+    // Lease expires after TERMINAL_LEASE_MS of inactivity, closing live subscribers and allowing u2 to take over.
     const expiredAt = t0 + 3000 + TERMINAL_LEASE_MS + 1;
     expect(hub.getTerminalStatus("w1", "run_1", expiredAt).controllerUserId).toBeNull();
+    expect(closedCount).toBe(1);
     expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", "ta_1", "lease-u2", expiredAt).ok).toBe(true);
 
     // Rate limit trips after burst on the same timestamp.

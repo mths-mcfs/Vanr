@@ -9,7 +9,12 @@ import { RunStepsView } from "../../frame/RunStepsView.tsx";
 import type { LiveStep } from "./live.ts";
 import TerminalView, { chunkUtf8, measureTerminalSize } from "./TerminalView.tsx";
 
-afterEach(cleanup);
+const origGlobalFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = origGlobalFetch;
+  cleanup();
+});
 
 describe("TerminalView helpers", () => {
   test("chunkUtf8 splits multi-byte strings without exceeding maxBytes", () => {
@@ -107,6 +112,7 @@ describe("RunStepsView interactive terminal takeover", () => {
   function mountSteps(
     status: RunTerminalStatus,
     overrides?: {
+      initialHeldLeaseId?: string | null;
       onTakeover?: (body: {
         action: "acquire" | "release";
         attemptId: string;
@@ -117,17 +123,36 @@ describe("RunStepsView interactive terminal takeover", () => {
         leaseId: string;
         data: string;
       }) => Promise<{ ok: boolean; expiresAt: string }>;
+      onStream?: (
+        body: { attemptId: string; leaseId: string; afterOffset?: number },
+        signal?: AbortSignal,
+      ) => Promise<{
+        body: ReadableStream<Uint8Array>;
+        contentType: string | null;
+        size: number | null;
+        fileName: string | null;
+        blob: () => Promise<Blob>;
+      }>;
     },
   ) {
     const { runtime } = newTestRuntime({ path: "/workspace/workspace_birchwood", signedInAs: "usr_ana" });
     let current = status;
-    const calls: { method: string; body?: unknown }[] = [];
+    let serverHeldLeaseId: string | null = overrides?.initialHeldLeaseId ?? null;
+    const calls: { method: string; body?: unknown; headerLeaseId?: string | null }[] = [];
+    const statusForCaller = (callerLeaseId: string | null): RunTerminalStatus => ({
+      ...current,
+      heldByMe:
+        current.controllerUserId === "usr_ana" &&
+        callerLeaseId !== null &&
+        serverHeldLeaseId !== null &&
+        callerLeaseId === serverHeldLeaseId,
+    });
     const client = runtime.api.client;
     const origCall = client.call.bind(client);
-    const handleCall = async (method: string, args: unknown, opts?: unknown) => {
+    const handleCall = async (method: string, args: unknown, opts?: { signal?: AbortSignal }) => {
       if (method === "getRunTerminal") {
-        calls.push({ method });
-        return { ...current };
+        calls.push({ method, headerLeaseId: null });
+        return statusForCaller(null);
       }
       if (method === "takeoverRunTerminal") {
         const body = (args as { body: { action: "acquire" | "release"; attemptId: string; leaseId: string } })
@@ -137,11 +162,11 @@ describe("RunStepsView interactive terminal takeover", () => {
           current = await overrides.onTakeover(body);
           return { ...current };
         }
+        serverHeldLeaseId = body.action === "acquire" ? body.leaseId : null;
         current = {
           ...current,
           heldByMe: body.action === "acquire",
           controllerUserId: body.action === "acquire" ? "usr_ana" : null,
-          leaseId: body.action === "acquire" ? body.leaseId : null,
           expiresAt: body.action === "acquire" ? new Date(Date.now() + 120_000).toISOString() : null,
         };
         return { ...current };
@@ -162,15 +187,57 @@ describe("RunStepsView interactive terminal takeover", () => {
           expiresAt: new Date(Date.now() + 120_000).toISOString(),
         };
       }
+      if (method === "streamRunTerminal") {
+        const body = (args as { body: { attemptId: string; leaseId: string; afterOffset?: number } }).body;
+        calls.push({ method, body });
+        if (overrides?.onStream) return overrides.onStream(body, opts?.signal);
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const onAbort = () => {
+              try {
+                controller.close();
+              } catch {
+                // Already closed.
+              }
+            };
+            if (opts?.signal?.aborted) onAbort();
+            else opts?.signal?.addEventListener("abort", onAbort, { once: true });
+          },
+        });
+        return {
+          body: stream,
+          contentType: "text/event-stream",
+          size: null,
+          fileName: null,
+          blob: async () => new Blob([]),
+        };
+      }
       return origCall(method as never, args as never, opts as never);
     };
     client.call = handleCall as typeof client.call;
-    client.api.takeoverRunTerminal = ((args: unknown) =>
-      handleCall("takeoverRunTerminal", args)) as typeof client.api.takeoverRunTerminal;
-    client.api.sendRunTerminalInput = ((args: unknown) =>
-      handleCall("sendRunTerminalInput", args)) as typeof client.api.sendRunTerminalInput;
-    client.api.resizeRunTerminal = ((args: unknown) =>
-      handleCall("resizeRunTerminal", args)) as typeof client.api.resizeRunTerminal;
+    client.api.takeoverRunTerminal = ((args: unknown, opts?: { signal?: AbortSignal }) =>
+      handleCall("takeoverRunTerminal", args, opts)) as typeof client.api.takeoverRunTerminal;
+    client.api.sendRunTerminalInput = ((args: unknown, opts?: { signal?: AbortSignal }) =>
+      handleCall("sendRunTerminalInput", args, opts)) as typeof client.api.sendRunTerminalInput;
+    client.api.resizeRunTerminal = ((args: unknown, opts?: { signal?: AbortSignal }) =>
+      handleCall("resizeRunTerminal", args, opts)) as typeof client.api.resizeRunTerminal;
+    client.api.streamRunTerminal = ((args: unknown, opts?: { signal?: AbortSignal }) =>
+      handleCall("streamRunTerminal", args, opts)) as typeof client.api.streamRunTerminal;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input.toString();
+      if (urlStr.includes("/runs/run_live_1/terminal")) {
+        expect(urlStr).not.toContain("leaseId");
+        const headers = new Headers(init?.headers);
+        const headerLeaseId = headers.get("x-terminal-lease-id");
+        calls.push({ method: "getRunTerminal", headerLeaseId });
+        return new Response(JSON.stringify(statusForCaller(headerLeaseId)), {
+          status: 200,
+          headers: { "content-type": "application/json", "cache-control": "no-store" },
+        });
+      }
+      return origGlobalFetch(input, init);
+    }) as typeof globalThis.fetch;
 
     const view = render(
       <AppProviders runtime={runtime}>
@@ -181,7 +248,10 @@ describe("RunStepsView interactive terminal takeover", () => {
       ...view,
       calls,
       queryClient: runtime.queryClient,
-      setStatus: (next: RunTerminalStatus) => (current = next),
+      setStatus: (next: RunTerminalStatus, heldLeaseId?: string | null) => {
+        current = next;
+        if (heldLeaseId !== undefined) serverHeldLeaseId = heldLeaseId;
+      },
     };
   }
 
@@ -195,7 +265,6 @@ describe("RunStepsView interactive terminal takeover", () => {
       canTakeover: true,
       controllerUserId: null,
       heldByMe: false,
-      leaseId: null,
       expiresAt: null,
     });
 
@@ -234,7 +303,6 @@ describe("RunStepsView interactive terminal takeover", () => {
       canTakeover: false,
       controllerUserId: null,
       heldByMe: false,
-      leaseId: null,
       expiresAt: null,
     });
     await user.click(screen.getByRole("button", { name: /execute_code/ }));
@@ -251,7 +319,6 @@ describe("RunStepsView interactive terminal takeover", () => {
         canTakeover: true,
         controllerUserId: null,
         heldByMe: false,
-        leaseId: null,
         expiresAt: null,
       },
       {
@@ -271,18 +338,20 @@ describe("RunStepsView interactive terminal takeover", () => {
 
   test("second tab of same user sees busy note, stays read-only, never releases on unmount; in-flight acquire cleans up on unmount", async () => {
     const user = userEvent.setup();
-    // Server says heldByMe: true with another tab's leaseId.
-    const otherTab = mountSteps({
-      active: true,
-      interactive: true,
-      attemptId: "ta_3",
-      reason: "pty",
-      canTakeover: true,
-      controllerUserId: "usr_ana",
-      heldByMe: true,
-      leaseId: "lease-from-tab-1",
-      expiresAt: new Date(Date.now() + 120_000).toISOString(),
-    });
+    // Server says another tab of the same user holds the lease (heldByMe: false without disclosing leaseId).
+    const otherTab = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_3",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: "usr_ana",
+        heldByMe: false,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      },
+      { initialHeldLeaseId: "lease-from-tab-1" },
+    );
     await user.click(screen.getByRole("button", { name: /execute_code/ }));
     await screen.findByText("Another person controls this terminal");
     expect(screen.queryByRole("button", { name: "Take over keyboard" })).toBeNull();
@@ -305,7 +374,6 @@ describe("RunStepsView interactive terminal takeover", () => {
         canTakeover: true,
         controllerUserId: null,
         heldByMe: false,
-        leaseId: null,
         expiresAt: null,
       },
       {
@@ -324,7 +392,6 @@ describe("RunStepsView interactive terminal takeover", () => {
             canTakeover: true,
             controllerUserId: null,
             heldByMe: false,
-            leaseId: null,
             expiresAt: null,
           });
         },
@@ -351,7 +418,6 @@ describe("RunStepsView interactive terminal takeover", () => {
       canTakeover: true,
       controllerUserId: "usr_ana",
       heldByMe: true,
-      leaseId: acquiredLeaseId,
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
     });
     // The delayed post-acquire release MUST happen strictly after the deferred acquire resolves.
@@ -374,7 +440,6 @@ describe("RunStepsView interactive terminal takeover", () => {
       canTakeover: true,
       controllerUserId: null,
       heldByMe: false,
-      leaseId: null,
       expiresAt: null,
     };
     let serverState: RunTerminalStatus = { ...held };
@@ -385,10 +450,9 @@ describe("RunStepsView interactive terminal takeover", () => {
             ...serverState,
             controllerUserId: "usr_ana",
             heldByMe: true,
-            leaseId: body.leaseId,
             expiresAt: new Date(Date.now() + 120_000).toISOString(),
           };
-          first.setStatus(serverState);
+          first.setStatus(serverState, body.leaseId);
           return serverState;
         }
         if (failNextRelease) {
@@ -400,10 +464,9 @@ describe("RunStepsView interactive terminal takeover", () => {
           ...serverState,
           controllerUserId: null,
           heldByMe: false,
-          leaseId: null,
           expiresAt: null,
         };
-        first.setStatus(serverState);
+        first.setStatus(serverState, null);
         return serverState;
       },
     });
@@ -422,7 +485,7 @@ describe("RunStepsView interactive terminal takeover", () => {
     await screen.findByRole("button", { name: "Take over keyboard" });
     first.unmount();
 
-    // Uncertain network error on acquire where server DID grant the lease reconciles to Release button.
+    // Uncertain network error on acquire where server DID grant the lease reconciles via X-Terminal-Lease-Id header.
     const second = mountSteps(
       {
         active: true,
@@ -432,24 +495,25 @@ describe("RunStepsView interactive terminal takeover", () => {
         canTakeover: true,
         controllerUserId: null,
         heldByMe: false,
-        leaseId: null,
         expiresAt: null,
       },
       {
         onTakeover: async (body) => {
           if (body.action === "acquire") {
             // Server granted the lease, then response dropped on the wire.
-            second.setStatus({
-              active: true,
-              interactive: true,
-              attemptId: "ta_6",
-              reason: "pty",
-              canTakeover: true,
-              controllerUserId: "usr_ana",
-              heldByMe: true,
-              leaseId: body.leaseId,
-              expiresAt: new Date(Date.now() + 120_000).toISOString(),
-            });
+            second.setStatus(
+              {
+                active: true,
+                interactive: true,
+                attemptId: "ta_6",
+                reason: "pty",
+                canTakeover: true,
+                controllerUserId: "usr_ana",
+                heldByMe: false,
+                expiresAt: new Date(Date.now() + 120_000).toISOString(),
+              },
+              body.leaseId,
+            );
             throw new TypeError("Failed to fetch");
           }
           const released: RunTerminalStatus = {
@@ -460,18 +524,18 @@ describe("RunStepsView interactive terminal takeover", () => {
             canTakeover: true,
             controllerUserId: null,
             heldByMe: false,
-            leaseId: null,
             expiresAt: null,
           };
-          second.setStatus(released);
+          second.setStatus(released, null);
           return released;
         },
       },
     );
     await user.click(screen.getByRole("button", { name: /execute_code/ }));
     await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
-    // Reconciliation poll discovers matching (attemptId, leaseId) and shows Release button instead of stranding lease.
+    // Reconciliation poll sends X-Terminal-Lease-Id and shows Release button instead of stranding lease.
     await screen.findByRole("button", { name: "Release keyboard" });
+    expect(second.calls.some((c) => c.method === "getRunTerminal" && Boolean(c.headerLeaseId))).toBe(true);
     second.unmount();
   });
 
@@ -488,7 +552,6 @@ describe("RunStepsView interactive terminal takeover", () => {
         canTakeover: true,
         controllerUserId: null,
         heldByMe: false,
-        leaseId: null,
         expiresAt: null,
       },
       {
@@ -550,7 +613,6 @@ describe("RunStepsView interactive terminal takeover", () => {
         canTakeover: true,
         controllerUserId: null,
         heldByMe: false,
-        leaseId: null,
         expiresAt: null,
       },
       {
@@ -618,7 +680,6 @@ describe("RunStepsView interactive terminal takeover", () => {
         canTakeover: true,
         controllerUserId: null,
         heldByMe: false,
-        leaseId: null,
         expiresAt: null,
       },
       {
@@ -636,7 +697,6 @@ describe("RunStepsView interactive terminal takeover", () => {
             canTakeover: true,
             controllerUserId: null,
             heldByMe: false,
-            leaseId: null,
             expiresAt: null,
           };
         },
@@ -652,21 +712,145 @@ describe("RunStepsView interactive terminal takeover", () => {
     expect(screen.getByRole("button", { name: "Take over keyboard" })).toBeTruthy();
 
     // Now the delayed acquire finishes landing on the server; the next poll must still reconcile to Release.
-    view.setStatus({
-      active: true,
-      interactive: true,
-      attemptId: "ta_9",
-      reason: "pty",
-      canTakeover: true,
-      controllerUserId: "usr_ana",
-      heldByMe: true,
-      leaseId: pendingLeaseId,
-      expiresAt: new Date(Date.now() + 120_000).toISOString(),
-    });
+    view.setStatus(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_9",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: "usr_ana",
+        heldByMe: false,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      },
+      pendingLeaseId,
+    );
     await act(async () => {
       await view.queryClient.refetchQueries();
     });
     await screen.findByRole("button", { name: "Release keyboard" });
+    view.unmount();
+  });
+
+  test("preserves input error alert across follow-up status polls after 409 fallback", async () => {
+    const user = userEvent.setup();
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_10",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onInput: async () => {
+          // Simulate lease ended on server before returning 409.
+          view.setStatus(
+            {
+              active: true,
+              interactive: true,
+              attemptId: "ta_10",
+              reason: "pty",
+              canTakeover: true,
+              controllerUserId: null,
+              heldByMe: false,
+              expiresAt: null,
+            },
+            null,
+          );
+          throw new ApiError({ status: 409, code: "http_409", message: "Not controller" });
+        },
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+    const helper = termRegion.querySelector("textarea");
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { getData: (type: string) => (type === "text/plain" ? "lost" : "") },
+    });
+    await act(async () => {
+      helper?.dispatchEvent(pasteEvent);
+    });
+
+    await screen.findByRole("button", { name: "Take over keyboard" });
+    // Trigger an additional GET /terminal status poll and confirm the interrupted-delivery alert stays visible.
+    await act(async () => {
+      await view.queryClient.refetchQueries();
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Input delivery was interrupted; remaining text was not sent");
+    view.unmount();
+  });
+
+  test("streams live-only post-input output into TerminalView while holding lease and aborts on release", async () => {
+    const user = userEvent.setup();
+    let streamAborted = false;
+    let pushSse: ((text: string) => void) | null = null;
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_11",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onStream: async (_body, signal) => {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              pushSse = (text: string) => controller.enqueue(encoder.encode(text));
+              const onAbort = () => {
+                streamAborted = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    const releaseBtn = await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(view.calls.some((c) => c.method === "streamRunTerminal")).toBe(true));
+    expect(pushSse).not.toBeNull();
+
+    await act(async () => {
+      pushSse?.(
+        `event: output\ndata: ${JSON.stringify({ offset: 25, data: "Confirm deploy? [y/N]: " })}\n\n`,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+    await waitFor(() => expect(termRegion.textContent).toContain("Confirm deploy? [y/N]: "));
+
+    await user.click(releaseBtn);
+    await screen.findByRole("button", { name: "Take over keyboard" });
+    await waitFor(() => expect(streamAborted).toBe(true));
     view.unmount();
   });
 });

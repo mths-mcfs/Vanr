@@ -95,6 +95,8 @@ const EXTRAS: Record<string, string> = {
     "acquires or releases keyboard control of a live interactive terminal (#228); after the table",
   sendRunTerminalInput: "sends keyboard input to an active interactive terminal (#228); after the table",
   resizeRunTerminal: "resizes an active interactive terminal PTY (#228); after the table",
+  streamRunTerminal:
+    "streams ephemeral post-input live terminal output to the active controller (#228); after the table",
 };
 
 const rows: Row[] = table.methods;

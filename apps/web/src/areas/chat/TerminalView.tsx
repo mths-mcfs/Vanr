@@ -73,6 +73,8 @@ export interface TerminalViewProps {
   label: string;
   /** When true, enables xterm keyboard input and streams keystrokes to `onInput`. Defaults to read-only. */
   interactive?: boolean;
+  /** Ephemeral post-input live-only output for the active controller (never persisted). */
+  liveOutput?: { text: string; end: number } | null;
   onInput?: (data: string) => void;
   onResize?: (cols: number, rows: number) => void;
   onEscape?: () => void;
@@ -82,14 +84,17 @@ export default function TerminalView({
   terminal,
   label,
   interactive = false,
+  liveOutput = null,
   onInput,
   onResize,
   onEscape,
 }: TerminalViewProps) {
   const box = useRef<HTMLElement>(null);
   const term = useRef<Terminal | null>(null);
-  /** How far into the whole output the xterm has been written. */
+  /** How far into the base output the xterm has been written. */
   const written = useRef(0);
+  /** How far into the ephemeral live-only output the xterm has been written. */
+  const liveWritten = useRef(0);
   const interactiveRef = useRef(interactive);
   const onInputRef = useRef(onInput);
   const onResizeRef = useRef(onResize);
@@ -137,6 +142,7 @@ export default function TerminalView({
     t.open(el);
     term.current = t;
     written.current = 0;
+    liveWritten.current = 0;
 
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
@@ -188,17 +194,30 @@ export default function TerminalView({
   useEffect(() => {
     const t = term.current;
     if (t === null) return;
-    const fresh = terminal.end - written.current;
-    if (fresh === 0) return;
-    // Only what is new; when the screen lost the thread (it went back, or a piece is missing), write it all again.
-    if (fresh > 0 && fresh <= terminal.text.length)
-      t.write(terminal.text.slice(terminal.text.length - fresh));
-    else {
-      t.reset();
-      t.write(terminal.text);
+    const liveEnd = liveOutput?.end ?? 0;
+    const liveText = liveOutput?.text ?? "";
+    const freshBase = terminal.end - written.current;
+    const freshLive = liveEnd - liveWritten.current;
+    if (freshBase === 0 && freshLive === 0) return;
+    // Fast path: only new ephemeral live-only chunks arrived.
+    if (freshBase === 0 && freshLive > 0 && freshLive <= liveText.length) {
+      t.write(liveText.slice(liveText.length - freshLive));
+      liveWritten.current = liveEnd;
+      return;
     }
+    // Fast path: normal base output with no live-only suffix active.
+    if (freshLive === 0 && liveEnd === 0 && freshBase > 0 && freshBase <= terminal.text.length) {
+      t.write(terminal.text.slice(terminal.text.length - freshBase));
+      written.current = terminal.end;
+      return;
+    }
+    // Base changed after live started, live cleared on release/exit, or base rewound/cut: redraw cleanly.
+    t.reset();
+    t.write(terminal.text);
+    if (liveText) t.write(liveText);
     written.current = terminal.end;
-  }, [terminal]);
+    liveWritten.current = liveEnd;
+  }, [terminal, liveOutput]);
 
   const handleKeyDown = (ev: KeyboardEvent<HTMLElement>) => {
     if (interactive && ev.key === "Escape") {

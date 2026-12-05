@@ -26,7 +26,7 @@ import { commandPolicyInput, storedPolicy, workspaceRequiresApproval } from "../
 import { endLiveView, endLiveViewsOf, updateRunnerAccess } from "../runners/browser-live";
 import { closeCloud, cloudUsageOf } from "../runners/cloud";
 import { mintSession, revokeRunner } from "../runners/credentials";
-import { RunnerCallError, type TerminalSessionStatus } from "../runners/hub";
+import { RunnerCallError, type TerminalLiveChunk, type TerminalSessionStatus } from "../runners/hub";
 import { installScript, runnerBundle } from "../runners/install";
 import { decideNetwork, toNetworkRequest } from "../runners/network";
 import {
@@ -875,15 +875,19 @@ export function registerRunners(app: Hono<AppEnv>) {
     session: TerminalSessionStatus,
     userId: string,
     canTakeover: boolean,
+    callerLeaseId: string | null = null,
   ): RunTerminalStatus => ({
     active: session.active,
     attemptId: session.attemptId,
     canTakeover,
     controllerUserId: session.controllerUserId,
     expiresAt: session.expiresAt,
-    heldByMe: session.controllerUserId === userId,
+    heldByMe:
+      session.controllerUserId === userId &&
+      callerLeaseId !== null &&
+      callerLeaseId.length > 0 &&
+      session.leaseId === callerLeaseId,
     interactive: session.interactive,
-    leaseId: session.controllerUserId === userId ? session.leaseId : null,
     reason: session.reason,
   });
 
@@ -896,7 +900,9 @@ export function registerRunners(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const { session, isAuthorized, agentArchived } = await resolveTerminalAccess(deps, me, param(c, "runId"));
-    return c.json(toTerminalStatus(session, me.userId, isAuthorized && !agentArchived), 200, {
+    const callerLeaseId =
+      c.req.header("x-terminal-lease-id")?.trim() || c.req.query("leaseId")?.trim() || null;
+    return c.json(toTerminalStatus(session, me.userId, isAuthorized && !agentArchived, callerLeaseId), 200, {
       "cache-control": "no-store",
     });
   });
@@ -913,6 +919,7 @@ export function registerRunners(app: Hono<AppEnv>) {
       deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
         attemptId: session.attemptId,
         runnerId: session.runnerId,
+        leaseId: session.leaseId,
       });
       throw forbidden();
     }
@@ -959,7 +966,16 @@ export function registerRunners(app: Hono<AppEnv>) {
       event: input.action,
       attemptId: res.status.attemptId,
     });
-    return c.json(toTerminalStatus(res.status, me.userId, input.action === "acquire" || !agentArchived));
+    return c.json(
+      toTerminalStatus(
+        res.status,
+        me.userId,
+        input.action === "acquire" || !agentArchived,
+        input.action === "acquire" ? input.leaseId : null,
+      ),
+      200,
+      { "cache-control": "no-store" },
+    );
   });
 
   app.post(`${WORKSPACE}/runs/:runId/terminal/input`, async (c) => {
@@ -974,6 +990,7 @@ export function registerRunners(app: Hono<AppEnv>) {
       deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
         attemptId: session.attemptId,
         runnerId: session.runnerId,
+        leaseId: session.leaseId,
       });
       throw forbidden();
     }
@@ -1030,6 +1047,7 @@ export function registerRunners(app: Hono<AppEnv>) {
       deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
         attemptId: session.attemptId,
         runnerId: session.runnerId,
+        leaseId: session.leaseId,
       });
       throw forbidden();
     }
@@ -1067,4 +1085,194 @@ export function registerRunners(app: Hono<AppEnv>) {
     const body: RunTerminalResizeResult = { cols: res.cols, rows: res.rows, expiresAt: res.expiresAt };
     return c.json(body);
   });
+
+  /**
+   * Ephemeral live-only SSE stream for post-input interactive PTY output.
+   * Only the authorized active lease holder (`readableRun` + D5-1 operator + active agent + matching
+   * `(userId, attemptId, leaseId)`) can subscribe; never persisted to DB or `run_events`.
+   */
+  const openTerminalLiveStream = async (
+    c: Context<AppEnv>,
+    parseParams: () => Promise<{ attemptId: string; leaseId: string; afterOffset: number }>,
+  ) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { runId, agentId, session, isAuthorized } = await resolveTerminalAccess(
+      deps,
+      me,
+      param(c, "runId"),
+    );
+    if (!isAuthorized) {
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
+        attemptId: session.attemptId,
+        runnerId: session.runnerId,
+        leaseId: session.leaseId,
+      });
+      throw forbidden();
+    }
+    const params = await parseParams();
+    const target = { attemptId: params.attemptId, runnerId: session.runnerId };
+    const releaseTarget = { ...target, leaseId: params.leaseId };
+    const encoder = new TextEncoder();
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let closed = false;
+    const queued: TerminalLiveChunk[] = [];
+    let unsubscribe = () => {};
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+    const reqSignal = c.req.raw.signal;
+    const closeStream = () => {
+      if (closed) return;
+      closed = true;
+      if (expiryTimer) {
+        clearTimeout(expiryTimer);
+        expiryTimer = null;
+      }
+      reqSignal.removeEventListener("abort", closeStream);
+      unsubscribe();
+      try {
+        controller?.close();
+      } catch {
+        // Stream may already be closed or canceled by the client.
+      }
+    };
+    const enqueueChunk = (chunk: TerminalLiveChunk) => {
+      if (closed) return;
+      if (!controller) {
+        queued.push(chunk);
+        return;
+      }
+      try {
+        controller.enqueue(encoder.encode(`event: output\ndata: ${JSON.stringify(chunk)}\n\n`));
+      } catch {
+        closeStream();
+      }
+    };
+
+    const sub = await withActiveTerminalAgent(
+      deps,
+      me.workspaceId,
+      runId,
+      agentId,
+      me.userId,
+      releaseTarget,
+      () =>
+        deps.runners.subscribeTerminalLiveOutput(
+          me.workspaceId,
+          runId,
+          params.attemptId,
+          me.userId,
+          params.leaseId,
+          params.afterOffset,
+          { onChunk: enqueueChunk, onClose: closeStream },
+          deps.now().getTime(),
+          target,
+        ),
+    );
+    if (!sub.ok) throw conflict(sub.code, sub.message);
+    unsubscribe = sub.unsubscribe;
+
+    const scheduleExpiryCheck = (expiresAtIso: string | null) => {
+      if (closed || !expiresAtIso) return;
+      const ms = Math.max(50, Date.parse(expiresAtIso) - deps.now().getTime() + 50);
+      expiryTimer = setTimeout(() => {
+        if (closed) return;
+        const st = deps.runners.getTerminalStatus(me.workspaceId, runId, deps.now().getTime());
+        if (
+          st.interactive &&
+          st.attemptId === params.attemptId &&
+          st.controllerUserId === me.userId &&
+          st.leaseId === params.leaseId &&
+          st.expiresAt
+        ) {
+          scheduleExpiryCheck(st.expiresAt);
+        } else {
+          closeStream();
+        }
+      }, ms);
+    };
+
+    const body = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        controller = ctrl;
+        if (closed || reqSignal.aborted) {
+          closeStream();
+          return;
+        }
+        reqSignal.addEventListener("abort", closeStream, { once: true });
+        try {
+          ctrl.enqueue(encoder.encode(": connected\n\n"));
+          for (const chunk of sub.initialChunks) {
+            ctrl.enqueue(encoder.encode(`event: output\ndata: ${JSON.stringify(chunk)}\n\n`));
+          }
+          for (const chunk of queued.splice(0)) {
+            ctrl.enqueue(encoder.encode(`event: output\ndata: ${JSON.stringify(chunk)}\n\n`));
+          }
+        } catch {
+          closeStream();
+          return;
+        }
+        scheduleExpiryCheck(sub.expiresAt);
+      },
+      cancel() {
+        closeStream();
+      },
+    });
+
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      },
+    });
+  };
+
+  const streamSchema = z.object({
+    ...terminalLeaseFields,
+    afterOffset: z.number().int().min(0).max(10_000_000).optional().default(0),
+  });
+
+  app.get(`${WORKSPACE}/runs/:runId/terminal/stream`, async (c) =>
+    openTerminalLiveStream(c, async () => {
+      const rawAttempt = c.req.query("attemptId")?.trim() ?? "";
+      const rawLease = c.req.header("x-terminal-lease-id")?.trim() || c.req.query("leaseId")?.trim() || "";
+      const rawAfter = c.req.query("afterOffset");
+      const parsedAfter = rawAfter === undefined || rawAfter === "" ? 0 : Number(rawAfter);
+      const parsed = streamSchema.safeParse({
+        attemptId: rawAttempt,
+        leaseId: rawLease,
+        afterOffset: Number.isFinite(parsedAfter) ? parsedAfter : -1,
+      });
+      if (!parsed.success) {
+        throw new HttpError(400, "bad_request", "Valid attemptId, leaseId, and afterOffset are required");
+      }
+      return parsed.data;
+    }),
+  );
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/stream`, async (c) =>
+    openTerminalLiveStream(c, async () => {
+      const headerLease = c.req.header("x-terminal-lease-id")?.trim();
+      const raw = await readJson(
+        c,
+        z.object({
+          attemptId: terminalLeaseFields.attemptId,
+          leaseId: terminalLeaseFields.leaseId.optional(),
+          afterOffset: z.number().int().min(0).max(10_000_000).optional().default(0),
+        }),
+      );
+      const leaseId = raw.leaseId ?? headerLease ?? "";
+      const parsed = streamSchema.safeParse({
+        attemptId: raw.attemptId,
+        leaseId,
+        afterOffset: raw.afterOffset,
+      });
+      if (!parsed.success) {
+        throw new HttpError(400, "bad_request", "Valid attemptId, leaseId, and afterOffset are required");
+      }
+      return parsed.data;
+    }),
+  );
 }
