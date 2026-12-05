@@ -1264,21 +1264,32 @@ interface RecallCursor {
   id: string;
   offsetChars: number;
   query: string;
+  archiveId: string | null;
 }
 
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
-function encodeRecallCursor(createdAt: Date, id: string, offsetChars: number, query: string): string {
+function encodeRecallCursor(
+  createdAt: Date,
+  id: string,
+  offsetChars: number,
+  query: string,
+  archiveId: string | null,
+): string {
   const base = `v1:${createdAt.toISOString()}|${id}|${offsetChars}`;
-  if (!query) return base;
-  return `${base}|${Buffer.from(query, "utf8").toString("base64url")}`;
+  const encodedQuery = query ? Buffer.from(query, "utf8").toString("base64url") : "";
+  if (archiveId) return `${base}|${encodedQuery}|${archiveId}`;
+  if (encodedQuery) return `${base}|${encodedQuery}`;
+  return base;
 }
 
 function decodeRecallCursor(raw: string): RecallCursor {
   if (!raw.startsWith("v1:")) throw new ToolInputError("Invalid recall cursor");
   const parts = raw.slice(3).split("|");
-  if (parts.length !== 3 && parts.length !== 4) throw new ToolInputError("Invalid recall cursor");
-  const [iso, id, offStr, encodedQuery] = parts;
+  if (parts.length !== 3 && parts.length !== 4 && parts.length !== 5) {
+    throw new ToolInputError("Invalid recall cursor");
+  }
+  const [iso, id, offStr, encodedQuery, pinnedArchiveId] = parts;
   if (!iso || !id || !offStr || !/^\d+$/.test(offStr)) throw new ToolInputError("Invalid recall cursor");
   const createdAt = new Date(iso);
   const offsetChars = Number(offStr);
@@ -1287,11 +1298,22 @@ function decodeRecallCursor(raw: string): RecallCursor {
   }
   let query = "";
   if (encodedQuery !== undefined) {
-    if (!encodedQuery || !BASE64URL_RE.test(encodedQuery)) throw new ToolInputError("Invalid recall cursor");
-    query = Buffer.from(encodedQuery, "base64url").toString("utf8").trim();
-    if (query.length > 200) throw new ToolInputError("Invalid recall cursor");
+    if (encodedQuery === "") {
+      if (parts.length !== 5) throw new ToolInputError("Invalid recall cursor");
+    } else {
+      if (!BASE64URL_RE.test(encodedQuery)) throw new ToolInputError("Invalid recall cursor");
+      query = Buffer.from(encodedQuery, "base64url").toString("utf8").trim();
+      if (query.length > 200) throw new ToolInputError("Invalid recall cursor");
+    }
   }
-  return { createdAt, id, offsetChars, query };
+  let archiveId: string | null = null;
+  if (pinnedArchiveId !== undefined) {
+    if (!pinnedArchiveId || pinnedArchiveId.length > 64 || /\s/.test(pinnedArchiveId)) {
+      throw new ToolInputError("Invalid recall cursor");
+    }
+    archiveId = pinnedArchiveId;
+  }
+  return { createdAt, id, offsetChars, query, archiveId };
 }
 
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
@@ -1490,6 +1512,7 @@ async function formatArchivedBlock(
   block: unknown,
   entryAgentId: string | null,
   entryToolScopes: readonly schema.ArchivedToolScope[],
+  entryRequesterScoped: boolean,
   checkPrivateEntryScopes: (() => Promise<boolean>) | null,
   fctx: ArchiveFormatCtx,
   authorizedScopes: schema.ArchivedToolScope[],
@@ -1497,6 +1520,7 @@ async function formatArchivedBlock(
   if (typeof block !== "object" || block === null) return String(block ?? "");
   const rec = block as Record<string, unknown>;
   if (rec.type === "text" && typeof rec.text === "string") {
+    if (entryRequesterScoped && !fctx.includeRestrictedSearch) return "";
     if (checkPrivateEntryScopes) {
       if (!(await checkPrivateEntryScopes())) return "";
       authorizedScopes.push(...entryToolScopes);
@@ -1504,6 +1528,7 @@ async function formatArchivedBlock(
     return rec.text;
   }
   if (rec.type === "tool_use") {
+    if (entryRequesterScoped && !fctx.includeRestrictedSearch) return "";
     const name = typeof rec.name === "string" ? rec.name : "tool";
     const mailAccount = mailAccountFromInput(name, rec.input);
     const allowed = await fctx.access.canAccess(
@@ -1511,17 +1536,27 @@ async function formatArchivedBlock(
       fctx.archiveRunId,
     );
     if (!allowed) return `[tool_use ${name}: omitted (tool access restricted)]`;
-    authorizedScopes.push({
+    const ownScope: schema.ArchivedToolScope = {
       agentId: entryAgentId ?? fctx.callingAgentId,
       toolName: name,
       ...(mailAccount ? { mailAccount } : {}),
-    });
+    };
+    // Inherited entry-level toolScopes cover earlier private tool outputs the model saw before emitting
+    // this tool_use, so verify ALL inherited grants before serializing `rec.input`!
+    if (checkPrivateEntryScopes) {
+      if (!(await checkPrivateEntryScopes())) {
+        authorizedScopes.push(ownScope);
+        return `[tool_use ${name}: arguments omitted (inherited tool access restricted)]`;
+      }
+      authorizedScopes.push(...entryToolScopes);
+    }
+    authorizedScopes.push(ownScope);
     return `[tool_use ${name}(${JSON.stringify(rec.input ?? {})})]`;
   }
   if (rec.type === "tool_result") {
     const id = typeof rec.toolUseId === "string" ? rec.toolUseId : "";
     const hasSearchResults = Array.isArray(rec.searchResults) && rec.searchResults.length > 0;
-    const isRequesterScoped = hasSearchResults || rec.requesterScoped === true;
+    const isRequesterScoped = entryRequesterScoped || hasSearchResults || rec.requesterScoped === true;
     // Defense-in-depth (CWE-200): search results and recalled requester-scoped content may include passages
     // visible only to the triggering requester; never expose snippets or searchResults from another run's shared archive.
     if (isRequesterScoped && !fctx.includeRestrictedSearch) {
@@ -1560,7 +1595,7 @@ async function formatArchivedBlock(
       ? (
           await Promise.all(
             (rec.searchResults as unknown[]).map((sr) =>
-              formatArchivedBlock(sr, entryAgentId, entryToolScopes, null, fctx, authorizedScopes),
+              formatArchivedBlock(sr, entryAgentId, entryToolScopes, false, null, fctx, authorizedScopes),
             ),
           )
         )
@@ -1581,9 +1616,11 @@ async function formatArchivedBlock(
       : `[search_result ${title}${source}]`;
   }
   if (rec.type === "image") {
+    if (entryRequesterScoped && !fctx.includeRestrictedSearch) return "";
     if (checkPrivateEntryScopes && !(await checkPrivateEntryScopes())) return "";
     return "[image]";
   }
+  if (entryRequesterScoped && !fctx.includeRestrictedSearch) return "";
   if (checkPrivateEntryScopes && !(await checkPrivateEntryScopes())) return "";
   return JSON.stringify(block);
 }
@@ -1598,6 +1635,7 @@ async function formatArchivedEntry(
   if (!entry.sourceMessageId && entryAgentId && entryAgentId !== fctx.callingAgentId) {
     return "";
   }
+  const entryRequesterScoped = entry.requesterScoped === true;
   const entryToolScopes = entry.toolScopes ?? [];
   const hasToolBlocks = entry.content.some(
     (b) =>
@@ -1606,6 +1644,10 @@ async function formatArchivedEntry(
       ((b as Record<string, unknown>).type === "tool_use" ||
         (b as Record<string, unknown>).type === "tool_result"),
   );
+  // Defense-in-depth: never expose requester-scoped private assistant/pause frames outside the originating requester/run.
+  if (entryRequesterScoped && !hasToolBlocks && !fctx.includeRestrictedSearch) {
+    return "";
+  }
   let cachedEntryScopesAllowed: Promise<boolean> | null = null;
   const checkPrivateEntryScopes =
     !entry.sourceMessageId && entryToolScopes.length > 0
@@ -1633,6 +1675,7 @@ async function formatArchivedEntry(
       block,
       entryAgentId,
       entryToolScopes,
+      entryRequesterScoped,
       hasToolBlocks ? checkPrivateEntryScopes : null,
       fctx,
       authorizedScopes,
@@ -1689,7 +1732,13 @@ export const recallCompactedHistory = define({
         "Recall cursor does not match the provided query; omit query or pass the same query used to create the cursor",
       );
     }
+    if (startCursor && input.archiveId !== undefined && input.archiveId !== startCursor.archiveId) {
+      throw new ToolInputError(
+        "Recall cursor does not match the provided archiveId; omit archiveId or pass the same archiveId used to create the cursor",
+      );
+    }
     const effectiveQuery = startCursor ? startCursor.query : (input.query ?? "");
+    const effectiveArchiveId = startCursor ? startCursor.archiveId : (input.archiveId ?? null);
     // Fail closed if the channel no longer exists (e.g. deleted concurrently).
     const [chan] = await db
       .select({ id: channels.id })
@@ -1720,7 +1769,7 @@ export const recallCompactedHistory = define({
       threadGuard,
       audienceGuard,
       sourceChannelGuard,
-      input.archiveId ? eq(threadCompactionArchives.id, input.archiveId) : undefined,
+      effectiveArchiveId ? eq(threadCompactionArchives.id, effectiveArchiveId) : undefined,
     );
 
     const needle = effectiveQuery.toLocaleLowerCase();
@@ -1756,7 +1805,7 @@ export const recallCompactedHistory = define({
             ),
           )
         : undefined;
-      const isQueryScan = Boolean(needle && !input.archiveId);
+      const isQueryScan = Boolean(needle && !effectiveArchiveId);
       const isLastBatch = batch === MAX_SCAN_BATCHES - 1;
       const fetchLimit = isQueryScan ? (isLastBatch ? SCAN_BATCH + 1 : SCAN_BATCH) : input.limit;
       const fetched: (typeof threadCompactionArchives.$inferSelect)[] = await db
@@ -1897,7 +1946,13 @@ export const recallCompactedHistory = define({
       const needsSep = output.length > 0;
       const sepCost = needsSep ? SEP.length : 0;
       if (remaining <= sepCost) {
-        nextCursor = encodeRecallCursor(item.archive.createdAt, item.archive.id, startOffset, effectiveQuery);
+        nextCursor = encodeRecallCursor(
+          item.archive.createdAt,
+          item.archive.id,
+          startOffset,
+          effectiveQuery,
+          effectiveArchiveId,
+        );
         truncatedArchiveId = item.archive.id;
         truncatedTotalChars = item.text.length;
         break;
@@ -1910,7 +1965,13 @@ export const recallCompactedHistory = define({
         remaining = Math.max(0, remaining - sepCost - chunk.length);
         continue;
       }
-      nextCursor = encodeRecallCursor(item.archive.createdAt, item.archive.id, nextOffset, effectiveQuery);
+      nextCursor = encodeRecallCursor(
+        item.archive.createdAt,
+        item.archive.id,
+        nextOffset,
+        effectiveQuery,
+        effectiveArchiveId,
+      );
       truncatedArchiveId = item.archive.id;
       truncatedTotalChars = item.text.length;
       break;

@@ -307,6 +307,8 @@ export interface ArchivedCompactionEntry {
   agentId?: string;
   /** Tool access scopes carried by this entry (revalidated against live agent grants on recall). */
   toolScopes?: ArchivedToolScope[];
+  /** True when this entry carries or followed requester-scoped output (never persisted with a shared audience). */
+  requesterScoped?: boolean;
   /** True when this entry (or the run that archived it) carried Flag A untrusted outside content. */
   untrusted?: boolean;
   /** Flag A untrusted source labels carried by this entry/span (restored on recall). */

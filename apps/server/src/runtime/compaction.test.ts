@@ -3151,4 +3151,424 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       `Archive ${insertedUnicode.id} (400 tokens, ${t2.toISOString()})\n[Context compacted: unicode span]\n[2026-12-04T11:04:00Z] user: ${unicodeText}`,
     );
   });
+
+  test("Round 3 Finding 1: enforces inherited entry.toolScopes before serializing tool_use.input and carries inherited scopes", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "r3-f1-tooluse-args", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing r3-f1-tooluse-args channel");
+
+    const [agent] = await server.deps.db
+      .insert(schema.agents)
+      .values({
+        id: newId("agt"),
+        workspaceId: workspaceA,
+        name: "ArgsAgent",
+        handle: "args-agent",
+        model: "claude-haiku-5-5",
+        ownerUserId: anaId,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      })
+      .returning();
+    if (!agent) throw new Error("missing agent");
+
+    const policy: schema.MailPolicyRow = {
+      folders: [],
+      senderAllowlist: [],
+      lookbackDays: null,
+      recipientAllowlist: [],
+      sendsPerDay: 0,
+      autoSend: false,
+      senderAddress: null,
+    };
+    const [privMail] = await server.deps.db
+      .insert(schema.mailConnections)
+      .values({
+        id: newId("mlc"),
+        workspaceId: workspaceA,
+        provider: "imap",
+        via: "imap",
+        address: "legal@acme-example.test",
+        label: "Legal Inbox",
+        status: "active",
+        createdBy: anaId,
+      })
+      .returning();
+    if (!privMail) throw new Error("missing legal mail connection");
+
+    await server.deps.db.insert(schema.agentMailboxes).values({
+      agentId: agent.id,
+      accountId: privMail.id,
+      workspaceId: workspaceA,
+      level: "read",
+      policy,
+    });
+    await server.deps.db.insert(schema.agentGrants).values({
+      agentId: agent.id,
+      workspaceId: workspaceA,
+      connectionId: "",
+      scope: "wiki:read",
+    });
+
+    const legalScope: schema.ArchivedToolScope = {
+      agentId: agent.id,
+      toolName: "mail_read",
+      mailAccount: "legal@acme-example.test",
+    };
+    const wikiScope: schema.ArchivedToolScope = {
+      agentId: agent.id,
+      toolName: "open_wiki_page",
+    };
+    const copiedMailArg = "legal-settlement-clause-nine";
+
+    // Turn 2 assistant entry calls still-granted `open_wiki_page` passing text copied from Turn 1's `mail_read`.
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_r3_args",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+        agentId: agent.id,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted tool_use carrying inherited scope]",
+        archivedTokenCount: 90,
+        archivedEntries: [
+          {
+            role: "assistant",
+            agentId: agent.id,
+            toolScopes: [legalScope, wikiScope],
+            content: [
+              {
+                type: "tool_use",
+                id: "tu_wiki_copied",
+                name: "open_wiki_page",
+                input: { slug: copiedMailArg },
+              },
+            ],
+          },
+        ],
+      },
+      server.deps.now(),
+    );
+
+    // While legal@acme-example.test is still granted, arguments are serialized AND inherited legalScope is carried!
+    const whileGranted = await runTool(
+      ctxFor({ agent, channel: chan, threadId: "thr_r3_args", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(whileGranted.content).toContain(copiedMailArg);
+    expect(whileGranted.toolScopes).toContainEqual(legalScope);
+    expect(whileGranted.toolScopes).toContainEqual(wikiScope);
+
+    // Revoke legal@acme-example.test (keeping wiki:read / open_wiki_page granted!):
+    // `tool_use.input` MUST NOT leak copiedMailArg!
+    await server.deps.db
+      .delete(schema.agentMailboxes)
+      .where(
+        and(eq(schema.agentMailboxes.agentId, agent.id), eq(schema.agentMailboxes.accountId, privMail.id)),
+      );
+
+    const afterRevoke = await runTool(
+      ctxFor({ agent, channel: chan, threadId: "thr_r3_args", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(afterRevoke.content).not.toContain(copiedMailArg);
+    expect(afterRevoke.content).toContain("open_wiki_page");
+    expect(afterRevoke.content).toContain("arguments omitted (inherited tool access restricted)");
+  });
+
+  test("Round 3 Finding 2: propagates requesterScoped onto later private assistant/pause/tool frames in separate spans", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "r3-f2-req-scoped", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing r3-f2-req-scoped channel");
+
+    const anaRunId = newId("run");
+    const privateSummary = "requester-scoped-payroll-summary-r3";
+    const pauseSummary = "requester-scoped-pause-thought-r3";
+    const toolArgSummary = "requester-scoped-tool-arg-r3";
+
+    // Simulate Span 2 from later in Ana's run (AFTER Span 1 already dropped the original search tool_result):
+    // contains ONLY private assistant turn, pause frame, and tool_use stamped with requesterScoped: true.
+    const span2Compacted = await compactMessages({
+      entries: [
+        entry(textMsg("user", "Follow up on the earlier search"), "2026-12-04T12:00:00Z"),
+        {
+          message: { role: "assistant", content: [{ type: "text", text: `Thinking: ${pauseSummary}` }] },
+          createdAt: "2026-12-04T12:00:05Z",
+          incompleteTurn: true,
+          agentId: agentA.id,
+          requesterScoped: true,
+        },
+        {
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: `Private draft: ${privateSummary} ${"details ".repeat(70)}` }],
+          },
+          createdAt: "2026-12-04T12:00:10Z",
+          agentId: agentA.id,
+          requesterScoped: true,
+        },
+        {
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu_r3_s", name: "remember", input: { text: toolArgSummary } }],
+          },
+          createdAt: "2026-12-04T12:00:15Z",
+          agentId: agentA.id,
+          requesterScoped: true,
+        },
+        {
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", toolUseId: "tu_r3_s", content: "Saved.", isError: false }],
+          },
+          createdAt: "2026-12-04T12:00:16Z",
+          agentId: agentA.id,
+          requesterScoped: true,
+        },
+        entry(textMsg("assistant", "All set."), "2026-12-04T12:00:20Z"),
+        entry(textMsg("user", "New topic"), "2026-12-04T12:01:00Z"),
+      ],
+      budgetTokens: 90,
+      keepRecentToolTurns: 0,
+    });
+    expect(span2Compacted.compacted).toBe(true);
+    expect(hasRequesterScopedBlocks(span2Compacted.archivedEntries)).toBe(true);
+
+    // Runtime audience selection restricts Span 2 to Ana (never null/shared)!
+    const span2Audience = hasRequesterScopedBlocks(span2Compacted.archivedEntries) ? anaId : null;
+    expect(span2Audience).toBe(anaId);
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_r3_req",
+        runId: anaRunId,
+        audienceUserId: span2Audience,
+        sourceChannelId: null,
+        agentId: agentA.id,
+      },
+      span2Compacted,
+      server.deps.now(),
+    );
+
+    // Ana's own run can recall it, and recall propagates requesterScoped: true!
+    const anaRecall = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_req", runId: anaRunId }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(anaRecall.content).toContain(privateSummary);
+    expect(anaRecall.content).toContain(pauseSummary);
+    expect(anaRecall.requesterScoped).toBe(true);
+
+    // Beto (another requester/run) in the SAME shared thread gets ZERO disclosure (both public and draft)!
+    const betoPublic = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_req", runId: newId("run"), draftFor: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(betoPublic.content).not.toContain(privateSummary);
+    expect(betoPublic.content).not.toContain(pauseSummary);
+    expect(betoPublic.content).not.toContain(toolArgSummary);
+
+    const betoDraft = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_req", runId: newId("run"), draftFor: betoId }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(betoDraft.content).not.toContain(privateSummary);
+    expect(betoDraft.content).not.toContain(pauseSummary);
+    expect(betoDraft.content).not.toContain(toolArgSummary);
+
+    // Defense-in-depth: even if an archive row had audienceUserId: null with entry.requesterScoped: true,
+    // another run still omits all requester-scoped private assistant/pause/tool_use frames!
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_r3_req_legacy",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+        agentId: agentA.id,
+      },
+      span2Compacted,
+      server.deps.now(),
+    );
+    const otherRunLegacy = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_req_legacy", runId: newId("run"), draftFor: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(otherRunLegacy.content).not.toContain(privateSummary);
+    expect(otherRunLegacy.content).not.toContain(pauseSummary);
+    expect(otherRunLegacy.content).not.toContain(toolArgSummary);
+  });
+
+  test("Round 3 Finding 3: recall cursor pins archiveId filter so cursor-only continuation never spills into older archives", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({
+        id: newId("ch"),
+        workspaceId: workspaceA,
+        name: "r3-f3-archive-cursor",
+        visibility: "public",
+      })
+      .returning();
+    if (!chan) throw new Error("missing r3-f3-archive-cursor channel");
+
+    const t1 = new Date("2026-12-04T13:00:00.000Z");
+    const t2 = new Date("2026-12-04T13:05:00.000Z");
+    const archive1Text = "OLDER_ARCHIVE_ONE_BODY_MUST_NOT_SPILL";
+    const archive2Text = `PINNED_ARCHIVE_TWO_START ${"segment-block-data ".repeat(35)}PINNED_ARCHIVE_TWO_END`;
+
+    const archive1 = await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_r3_pin",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: older archive 1]",
+        archivedTokenCount: 50,
+        archivedEntries: [
+          {
+            role: "user",
+            createdAt: "2026-12-04T12:59:00Z",
+            content: [{ type: "text", text: archive1Text }],
+          },
+        ],
+      },
+      t1,
+    );
+    const archive2 = await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_r3_pin",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: pinned archive 2]",
+        archivedTokenCount: 250,
+        archivedEntries: [
+          {
+            role: "user",
+            createdAt: "2026-12-04T13:04:00Z",
+            content: [{ type: "text", text: archive2Text }],
+          },
+        ],
+      },
+      t2,
+    );
+    if (!archive1 || !archive2) throw new Error("missing archives");
+
+    const cursorRe =
+      /\n\n\[Truncated at \d+ chars \(archive [^,]+, total \d+ chars\)\. Call recall_compacted_history with cursor="([^"]+)" to continue\.\]$/;
+
+    // Page 1 pinned to archive2.id.
+    const page1 = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: archive2.id, maxChars: 240 },
+    );
+    expect(page1.isError).toBe(false);
+    expect(page1.content).not.toContain(archive1Text);
+    const m1 = page1.content.match(cursorRe);
+    if (!m1?.[1]) throw new Error("expected continuation cursor on pinned archive2");
+
+    // Passing a conflicting archiveId with the cursor MUST fail with ToolInputError.
+    const conflicting = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: archive1.id, cursor: m1[1], maxChars: 240 },
+    );
+    expect(conflicting.isError).toBe(true);
+    expect(conflicting.content).toContain("archiveId");
+
+    // Passing the same archiveId explicitly still succeeds.
+    const sameArchiveExplicit = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: archive2.id, cursor: m1[1], maxChars: 240 },
+    );
+    expect(sameArchiveExplicit.isError).toBe(false);
+
+    // Following ONLY the cursor (omitting archiveId) reassembles archive2 losslessly and NEVER spills into archive1!
+    const slices: string[] = [page1.content.slice(0, m1.index)];
+    let cur: string | undefined = m1[1];
+    let guard = 0;
+    while (cur && guard++ < 15) {
+      const page = await runTool(
+        ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+        [recallCompactedHistory],
+        "recall_compacted_history",
+        { cursor: cur, maxChars: 240 },
+      );
+      expect(page.isError).toBe(false);
+      expect(page.content).not.toContain(archive1Text);
+      expect(page.content).not.toContain(archive1.id);
+      const mm = page.content.match(cursorRe);
+      if (mm?.[1]) {
+        slices.push(page.content.slice(0, mm.index));
+        cur = mm[1];
+      } else {
+        slices.push(page.content);
+        cur = undefined;
+      }
+    }
+    expect(slices.join("")).toBe(
+      `Archive ${archive2.id} (250 tokens, ${t2.toISOString()})\n[Context compacted: pinned archive 2]\n[2026-12-04T13:04:00Z] user: ${archive2Text}`,
+    );
+
+    // Combined archiveId + query cursor also preserves BOTH filters across cursor-only continuation!
+    const qPage1 = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: archive2.id, query: "PINNED_ARCHIVE_TWO", maxChars: 240 },
+    );
+    expect(qPage1.isError).toBe(false);
+    const qm1 = qPage1.content.match(cursorRe);
+    if (!qm1?.[1]) throw new Error("expected cursor for archiveId + query");
+    const qPage2 = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { cursor: qm1[1], maxChars: 240 },
+    );
+    expect(qPage2.isError).toBe(false);
+    expect(qPage2.content).not.toContain(archive1Text);
+  });
 });

@@ -73,6 +73,8 @@ export interface CompactionEntry {
   agentId?: string;
   /** Tool access scopes carried by this entry (revalidated against live agent grants on recall). */
   toolScopes?: ArchivedToolScope[];
+  /** True when this entry carries or followed requester-scoped output (never archived as shared). */
+  requesterScoped?: boolean;
   /** True when this entry carries or followed untrusted outside content (Flag A). */
   untrusted?: boolean;
   /** Flag A untrusted source labels associated with this entry. */
@@ -541,6 +543,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       ...(orig.incompleteTurn ? { incompleteTurn: true } : {}),
       ...(orig.agentId ? { agentId: orig.agentId } : {}),
       ...(orig.toolScopes?.length ? { toolScopes: orig.toolScopes } : {}),
+      ...(orig.requesterScoped ? { requesterScoped: true } : {}),
       ...(archivedKinds.get(originIdx) === "pruned" ? { pruned: true } : {}),
       ...(entryUntrusted ? { untrusted: true } : {}),
       ...(entryUntrustedSources && entryUntrustedSources.length > 0
@@ -625,11 +628,13 @@ export function untrustedSourcesInArchive(entries: readonly ArchivedCompactionEn
 }
 
 /**
- * Returns true if any archived entry carries `search_result` blocks, `tool_result.searchResults`,
- * or a `requesterScoped: true` marker (e.g. pruned requester-scoped previews or recalled restricted archives).
+ * Returns true if any archived entry carries `entry.requesterScoped: true`, `search_result` blocks,
+ * `tool_result.searchResults`, or a `tool_result.requesterScoped: true` marker (e.g. pruned requester-scoped
+ * previews, recalled restricted archives, or subsequent private assistant/pause/tool frames).
  */
 export function hasRequesterScopedBlocks(entries: readonly ArchivedCompactionEntry[]): boolean {
   for (const entry of entries) {
+    if (entry.requesterScoped === true) return true;
     for (const block of entry.content) {
       if (typeof block !== "object" || block === null) continue;
       const rec = block as Record<string, unknown>;

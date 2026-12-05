@@ -2333,6 +2333,26 @@ export class AgentRuntime implements RuntimePort {
         system,
         tools: specs,
       });
+      // Track tool access scopes and requester-scoped provenance observed across this run so subsequent
+      // private assistant text turns, tool calls, and pause frames inherit both live tool grants and
+      // requester-restricted archive audience even when compacted into a later span without the original tool_result.
+      const seenToolScopes = new Map<string, ArchivedToolScope>();
+      let seenRequesterScoped = false;
+      const addSeenToolScopes = (scopes: readonly ArchivedToolScope[]) => {
+        for (const s of scopes) {
+          seenToolScopes.set(`${s.agentId}|${s.toolName}|${s.mailAccount ?? ""}`, s);
+        }
+      };
+      const dedupeToolScopes = (scopes: readonly ArchivedToolScope[]): ArchivedToolScope[] => {
+        const seen = new Map<string, ArchivedToolScope>();
+        for (const s of scopes) seen.set(`${s.agentId}|${s.toolName}|${s.mailAccount ?? ""}`, s);
+        return [...seen.values()];
+      };
+      const mailAccountOf = (toolName: string, input: unknown): string | undefined => {
+        if (!toolName.startsWith("mail_") || typeof input !== "object" || input === null) return undefined;
+        const acc = (input as Record<string, unknown>).account;
+        return typeof acc === "string" && acc.trim() ? acc.trim() : undefined;
+      };
       const archiveScope = (entries: readonly schema.ArchivedCompactionEntry[]) => {
         const baseAudience = live.draftFor ?? (live.person.pinned ? live.person.id : null);
         // If the compacted span contains requester-scoped blocks (search results, pruned requester-scoped
@@ -2684,6 +2704,18 @@ export class AgentRuntime implements RuntimePort {
           turn,
         });
         if (call.name === "browser_close" && !out.isError) live.browser = false;
+        const callMailAccount = mailAccountOf(call.name, call.input);
+        addSeenToolScopes([
+          {
+            agentId: live.agent.id,
+            toolName: call.name,
+            ...(callMailAccount ? { mailAccount: callMailAccount } : {}),
+          },
+          ...(out.toolScopes ?? []),
+        ]);
+        if (out.requesterScoped || (out.searchResults?.length ?? 0) > 0) {
+          seenRequesterScoped = true;
+        }
         // tool: null closes the call (the line stops showing "running").
         this.emit(live, { type: "run.tool_call", toolUseId: call.id, tool: null, turn });
         return out;
@@ -2715,25 +2747,6 @@ export class AgentRuntime implements RuntimePort {
         });
 
       let finalText = "";
-      // Track tool access scopes observed across this run so subsequent private assistant text turns,
-      // commentary accompanying later tool calls, and pause frames inherit the live grants of any tool
-      // output the run has already seen.
-      const seenToolScopes = new Map<string, ArchivedToolScope>();
-      const addSeenToolScopes = (scopes: readonly ArchivedToolScope[]) => {
-        for (const s of scopes) {
-          seenToolScopes.set(`${s.agentId}|${s.toolName}|${s.mailAccount ?? ""}`, s);
-        }
-      };
-      const dedupeToolScopes = (scopes: readonly ArchivedToolScope[]): ArchivedToolScope[] => {
-        const seen = new Map<string, ArchivedToolScope>();
-        for (const s of scopes) seen.set(`${s.agentId}|${s.toolName}|${s.mailAccount ?? ""}`, s);
-        return [...seen.values()];
-      };
-      const mailAccountOf = (toolName: string, input: unknown): string | undefined => {
-        if (!toolName.startsWith("mail_") || typeof input !== "object" || input === null) return undefined;
-        const acc = (input as Record<string, unknown>).account;
-        return typeof acc === "string" && acc.trim() ? acc.trim() : undefined;
-      };
       // The advisor only through the API, and only with a valid pair; fixed for the run (the API rejects dropping
       // the tool while its result is in the history).
       const advisor = remote ? undefined : advisorOf(live.agent);
@@ -2876,6 +2889,7 @@ export class AgentRuntime implements RuntimePort {
             createdAt: this.deps.now(),
             agentId: live.agent.id,
             ...(assistantToolScopes.length > 0 ? { toolScopes: assistantToolScopes } : {}),
+            ...(seenRequesterScoped ? { requesterScoped: true } : {}),
           });
           const outputs: ModelMessage["content"] = [];
           const resultToolScopes: ArchivedToolScope[] = [];
@@ -2913,6 +2927,9 @@ export class AgentRuntime implements RuntimePort {
             ]);
             resultToolScopes.push(...blockToolScopes);
             addSeenToolScopes(blockToolScopes);
+            if (out.requesterScoped || (out.searchResults?.length ?? 0) > 0) {
+              seenRequesterScoped = true;
+            }
             const blockSourceIds = out.sourceMessageIds?.length ? [...new Set(out.sourceMessageIds)] : [];
             for (const sid of blockSourceIds) resultSourceMessageIds.add(sid);
             const toolResultBlock: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
@@ -2955,6 +2972,7 @@ export class AgentRuntime implements RuntimePort {
             createdAt: this.deps.now(),
             agentId: live.agent.id,
             ...(dedupedResultScopes.length > 0 ? { toolScopes: dedupedResultScopes } : {}),
+            ...(seenRequesterScoped ? { requesterScoped: true } : {}),
             ...(uniqueResultSourceIds.length > 0 ? { sourceMessageIds: uniqueResultSourceIds } : {}),
             ...(newToolUntrustedSources.length > 0
               ? { untrusted: true, untrustedSources: newToolUntrustedSources }
@@ -2972,6 +2990,7 @@ export class AgentRuntime implements RuntimePort {
             incompleteTurn: true,
             agentId: live.agent.id,
             ...(pauseScopes.length > 0 ? { toolScopes: pauseScopes } : {}),
+            ...(seenRequesterScoped ? { requesterScoped: true } : {}),
           });
           continue;
         }
@@ -3003,6 +3022,7 @@ export class AgentRuntime implements RuntimePort {
               : {
                   agentId: live.agent.id,
                   ...(privateScopes.length > 0 ? { toolScopes: privateScopes } : {}),
+                  ...(seenRequesterScoped ? { requesterScoped: true } : {}),
                 }),
           });
           // An answer on the last allowed turn finishes the run; what came in during it is the next run's.
