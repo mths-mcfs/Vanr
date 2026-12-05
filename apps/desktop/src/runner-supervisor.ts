@@ -5,8 +5,9 @@
 // full process-tree / descendant cleanup on stop AND unexpected exit, pairing-prompt log isolation,
 // and persisted `autoUpdate` policy enforcement directly in `runnerHome/config.json`.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 import {
@@ -17,6 +18,7 @@ import {
   writePrivateFileAtomic,
 } from "./config.ts";
 import { type LogEntry, LogRingBuffer, sanitizeLogLine } from "./log-buffer.ts";
+import { LINUX_SUBREAPER_SCRIPT, SUBREAPER_GRACE_MS_ENV, SUPERVISOR_TREE_ID_ENV } from "./subreaper.ts";
 
 export const RUNNER_HOME_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_HOME`;
 
@@ -151,7 +153,7 @@ export interface PairResult {
   readonly verificationUrl: string | null;
 }
 
-export type RunnerPairErrorCode = "invalid_input" | "timeout" | "failed" | "unpaired";
+export type RunnerPairErrorCode = "invalid_input" | "timeout" | "cancelled" | "failed" | "unpaired";
 
 export class RunnerPairError extends Error {
   constructor(
@@ -226,12 +228,26 @@ interface ManagedChild {
   readonly pid: number | null;
   readonly pgid: number | null;
   readonly detached: boolean;
+  readonly treeId: string;
   readonly startedAt: number;
   readonly exited: Promise<ManagedExit>;
   readonly streamsDone: Promise<void>;
   readonly trackedGroups: Set<number>;
   readonly trackedPids: Set<number>;
   isExited(): boolean;
+}
+
+interface ActivePairingHandle {
+  child: ManagedChild | null;
+  cancelled: boolean;
+  cancelPromise: Promise<void> | null;
+  onCancel: () => void;
+}
+
+function isBunRuntimeExec(execPath: string): boolean {
+  if (typeof Bun !== "undefined" && execPath === process.execPath) return true;
+  const base = basename(execPath).toLowerCase();
+  return base === "bun" || base === "bun.exe";
 }
 
 function hasControlChars(value: string): boolean {
@@ -500,9 +516,31 @@ function snapshotLinuxTree(child: ManagedChild): void {
     list.push(row);
   }
 
+  const myUid = typeof process.getuid === "function" ? process.getuid() : -1;
+  const hasTreeTag = (pid: number): boolean => {
+    if (!child.treeId) return false;
+    try {
+      if (myUid >= 0 && statSync(`/proc/${pid}`).uid !== myUid) return false;
+      const envRaw = readFileSync(`/proc/${pid}/environ`, "utf8");
+      const needle = `${SUPERVISOR_TREE_ID_ENV}=${child.treeId}`;
+      return (
+        envRaw.startsWith(`${needle}\0`) || envRaw.includes(`\0${needle}\0`) || envRaw.endsWith(`\0${needle}`)
+      );
+    } catch {
+      return false;
+    }
+  };
+
   const queue: number[] = [child.pid, ...child.trackedPids];
   for (const row of rows) {
-    if (!row.zombie && child.trackedGroups.has(row.pgrp)) {
+    if (row.zombie) continue;
+    if (child.trackedGroups.has(row.pgrp) || hasTreeTag(row.pid)) {
+      if (row.pid !== child.pid) {
+        child.trackedPids.add(row.pid);
+      }
+      if (row.pgrp > 1 && row.pgrp !== process.pid && row.pgrp !== process.ppid) {
+        child.trackedGroups.add(row.pgrp);
+      }
       queue.push(row.pid);
     }
   }
@@ -641,6 +679,9 @@ export class RunnerSupervisor {
   private readonly now: () => number;
 
   private active: ManagedChild | null = null;
+  private activePairing: ActivePairingHandle | null = null;
+  private pendingPairCancel = false;
+  private disposed = false;
   private opQueue: Promise<unknown> = Promise.resolve();
   private generation = 0;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -739,15 +780,52 @@ export class RunnerSupervisor {
   }
 
   /**
+   * Immediately cancels and reaps any in-flight pairing child process WITHOUT waiting behind
+   * `opQueue`. Safe to call multiple times or when no pairing is active.
+   */
+  async cancelPairing(): Promise<void> {
+    const active = this.activePairing;
+    if (!active) {
+      if (this.currentStatus.state === "pairing") {
+        this.pendingPairCancel = true;
+      }
+      return;
+    }
+
+    active.cancelled = true;
+    active.onCancel();
+
+    if (active.child) {
+      if (!active.cancelPromise) {
+        const target = active.child;
+        active.cancelPromise = this.terminateManagedTree(target).then(() => undefined);
+      }
+      await active.cancelPromise;
+    }
+  }
+
+  /**
    * Runs the explicit runner pairing CLI flow (`vanr-runner pair --server=... [--name] [--dir] [--no-exec] [--new]`),
    * keeping confirmation codes and verification URLs out of `LogRingBuffer` and enforcing D5-5
    * `autoUpdate` preference directly in `runnerHome/config.json`.
    */
   async pair(request: PairRequest): Promise<PairResult> {
     const validated = validatePairInput(request);
+    if (this.disposed) {
+      throw new RunnerPairError("cancelled", "Runner supervisor is shutting down");
+    }
 
     return this.enqueue(async () => {
+      if (this.disposed || this.pendingPairCancel) {
+        this.pendingPairCancel = false;
+        throw new RunnerPairError("cancelled", "Runner pairing cancelled");
+      }
+
       await this.stopInternal();
+      if (this.disposed || this.pendingPairCancel) {
+        this.pendingPairCancel = false;
+        throw new RunnerPairError("cancelled", "Runner pairing cancelled");
+      }
 
       const pairGeneration = ++this.generation;
       this.clearRestartTimer();
@@ -780,6 +858,18 @@ export class RunnerSupervisor {
         nextRestartAt: null,
       });
 
+      let resolveCancelled!: () => void;
+      const cancelledPromise = new Promise<"cancelled">((res) => {
+        resolveCancelled = () => res("cancelled");
+      });
+      const pairingHandle: ActivePairingHandle = {
+        child: null,
+        cancelled: false,
+        cancelPromise: null,
+        onCancel: resolveCancelled,
+      };
+      this.activePairing = pairingHandle;
+
       const args = [entry, "pair", `--server=${validated.serverUrl}`];
       if (validated.name) args.push(`--name=${validated.name}`);
       if (validated.workDir) args.push(`--dir=${validated.workDir}`);
@@ -800,132 +890,163 @@ export class RunnerSupervisor {
         }
       };
 
-      const child = this.spawnManaged(args, (stream, line) => {
-        const trimmed = line.trim();
-        if (stream === "stderr" && trimmed.length > 0) {
-          lastStderrLine = sanitizeLogLine(line, {
+      try {
+        const child = this.spawnManaged(args, (stream, line) => {
+          const trimmed = line.trim();
+          if (stream === "stderr" && trimmed.length > 0) {
+            lastStderrLine = sanitizeLogLine(line, {
+              maxLineLength: 400,
+              extraSecrets: pairingSecrets,
+            }).text;
+            return true;
+          }
+          if (stream === "stdout") {
+            const codeMatch = /^Code:\s*(\S+)/i.exec(trimmed);
+            if (codeMatch?.[1]) {
+              userCode = codeMatch[1];
+              recordPairingSecret(userCode);
+              const compactCode = userCode.replace(/[·-]/g, "");
+              if (compactCode.length >= 4) recordPairingSecret(compactCode);
+              if (!promptLogged) {
+                promptLogged = true;
+                this.logBuffer.push("system", "Runner pairing prompt displayed (awaiting user confirmation)");
+              }
+              request.onPrompt?.({ userCode, ...(verificationUrl ? { verificationUrl } : {}) });
+              // Never log confirmation codes into LogRingBuffer.
+              return false;
+            }
+
+            const urlMatch = /^Open\s+(https?:\/\/\S+)/i.exec(trimmed);
+            if (urlMatch?.[1]) {
+              verificationUrl = urlMatch[1];
+              recordPairingSecret(verificationUrl);
+              try {
+                const parsed = new URL(verificationUrl);
+                for (const val of parsed.searchParams.values()) {
+                  recordPairingSecret(val);
+                }
+              } catch {
+                // Ignore non-URL prompt text.
+              }
+              if (!promptLogged) {
+                promptLogged = true;
+                this.logBuffer.push("system", "Runner pairing prompt displayed (awaiting user confirmation)");
+              }
+              request.onPrompt?.({ ...(userCode ? { userCode } : {}), verificationUrl });
+              // Never log pairing verification URLs into LogRingBuffer.
+              return false;
+            }
+          }
+          return true;
+        });
+
+        pairingHandle.child = child;
+        this.transition({ pid: child.pid });
+
+        if (pairingHandle.cancelled || this.disposed) {
+          pairingHandle.cancelled = true;
+          pairingHandle.onCancel();
+        }
+
+        let timedOut = false;
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+        const timeoutPromise = new Promise<"timeout">((resolveTimeout) => {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            resolveTimeout("timeout");
+          }, validated.timeoutMs);
+          timeoutHandle.unref?.();
+        });
+
+        const race = await Promise.race([
+          child.exited.then((result) => ({ kind: "exited" as const, result })),
+          timeoutPromise.then(() => ({ kind: "timeout" as const })),
+          cancelledPromise.then(() => ({ kind: "cancelled" as const })),
+        ]);
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+
+        if (race.kind === "cancelled" || pairingHandle.cancelled) {
+          if (!pairingHandle.cancelPromise) {
+            pairingHandle.cancelPromise = this.terminateManagedTree(child).then(() => undefined);
+          }
+          await pairingHandle.cancelPromise;
+          if (pairGeneration === this.generation) {
+            const after = inspectRunnerPairing(this.runnerHome);
+            this.applyPairingInspection(after, after.paired ? "stopped" : "unpaired", null);
+          }
+          throw new RunnerPairError("cancelled", "Runner pairing cancelled");
+        }
+
+        if (race.kind === "timeout" || timedOut) {
+          await this.terminateManagedTree(child);
+          if (pairGeneration === this.generation) {
+            const after = inspectRunnerPairing(this.runnerHome);
+            this.applyPairingInspection(after, after.paired ? "stopped" : "unpaired", "Pairing timed out");
+          }
+          throw new RunnerPairError("timeout", `Runner pairing timed out after ${validated.timeoutMs} ms`);
+        }
+
+        // Ensure no stray descendants outlived the pairing CLI before inspecting config.
+        await this.terminateManagedTree(child);
+        const { code, signal, spawnError } = race.result;
+
+        if (spawnError || code !== 0) {
+          const rawErr = spawnError
+            ? spawnError.message
+            : (lastStderrLine ?? `Pairing exited with code ${code ?? "null"}${signal ? ` (${signal})` : ""}`);
+          const safeErr = sanitizeLogLine(rawErr, {
             maxLineLength: 400,
             extraSecrets: pairingSecrets,
           }).text;
-          return true;
-        }
-        if (stream === "stdout") {
-          const codeMatch = /^Code:\s*(\S+)/i.exec(trimmed);
-          if (codeMatch?.[1]) {
-            userCode = codeMatch[1];
-            recordPairingSecret(userCode);
-            const compactCode = userCode.replace(/[·-]/g, "");
-            if (compactCode.length >= 4) recordPairingSecret(compactCode);
-            if (!promptLogged) {
-              promptLogged = true;
-              this.logBuffer.push("system", "Runner pairing prompt displayed (awaiting user confirmation)");
-            }
-            request.onPrompt?.({ userCode, ...(verificationUrl ? { verificationUrl } : {}) });
-            // Never log confirmation codes into LogRingBuffer.
-            return false;
-          }
-
-          const urlMatch = /^Open\s+(https?:\/\/\S+)/i.exec(trimmed);
-          if (urlMatch?.[1]) {
-            verificationUrl = urlMatch[1];
-            recordPairingSecret(verificationUrl);
-            try {
-              const parsed = new URL(verificationUrl);
-              for (const val of parsed.searchParams.values()) {
-                recordPairingSecret(val);
-              }
-            } catch {
-              // Ignore non-URL prompt text.
-            }
-            if (!promptLogged) {
-              promptLogged = true;
-              this.logBuffer.push("system", "Runner pairing prompt displayed (awaiting user confirmation)");
-            }
-            request.onPrompt?.({ ...(userCode ? { userCode } : {}), verificationUrl });
-            // Never log pairing verification URLs into LogRingBuffer.
-            return false;
-          }
-        }
-        return true;
-      });
-
-      this.transition({ pid: child.pid });
-
-      let timedOut = false;
-      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-      const timeoutPromise = new Promise<"timeout">((resolveTimeout) => {
-        timeoutHandle = setTimeout(() => {
-          timedOut = true;
-          resolveTimeout("timeout");
-        }, validated.timeoutMs);
-        timeoutHandle.unref?.();
-      });
-
-      const race = await Promise.race([
-        child.exited.then((result) => ({ kind: "exited" as const, result })),
-        timeoutPromise.then(() => ({ kind: "timeout" as const })),
-      ]);
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-
-      if (race.kind === "timeout" || timedOut) {
-        await this.terminateManagedTree(child);
-        if (pairGeneration === this.generation) {
           const after = inspectRunnerPairing(this.runnerHome);
-          this.applyPairingInspection(after, after.paired ? "stopped" : "unpaired", "Pairing timed out");
+          this.applyPairingInspection(after, after.paired ? "stopped" : "unpaired", safeErr);
+          throw new RunnerPairError("failed", safeErr);
         }
-        throw new RunnerPairError("timeout", `Runner pairing timed out after ${validated.timeoutMs} ms`);
-      }
 
-      // Ensure no stray descendants outlived the pairing CLI before inspecting config.
-      await this.terminateManagedTree(child);
-      const { code, signal, spawnError } = race.result;
+        // Enforce desktop's D5-5 autoUpdate preference directly in runnerHome/config.json.
+        const enforced = updateRunnerConfigPolicy(this.runnerHome, { autoUpdate: this.autoUpdate });
+        const inspection = inspectRunnerPairing(this.runnerHome);
+        if (!enforced || !inspection.paired || !inspection.summary) {
+          this.applyPairingInspection(
+            inspection,
+            "unpaired",
+            "Pairing completed without writing a valid runner config",
+          );
+          throw new RunnerPairError("unpaired", "Pairing completed without writing a valid runner config");
+        }
 
-      if (spawnError || code !== 0) {
-        const rawErr = spawnError
-          ? spawnError.message
-          : (lastStderrLine ?? `Pairing exited with code ${code ?? "null"}${signal ? ` (${signal})` : ""}`);
-        const safeErr = sanitizeLogLine(rawErr, {
-          maxLineLength: 400,
-          extraSecrets: pairingSecrets,
-        }).text;
-        const after = inspectRunnerPairing(this.runnerHome);
-        this.applyPairingInspection(after, after.paired ? "stopped" : "unpaired", safeErr);
-        throw new RunnerPairError("failed", safeErr);
-      }
-
-      // Enforce desktop's D5-5 autoUpdate preference directly in runnerHome/config.json.
-      const enforced = updateRunnerConfigPolicy(this.runnerHome, { autoUpdate: this.autoUpdate });
-      const inspection = inspectRunnerPairing(this.runnerHome);
-      if (!enforced || !inspection.paired || !inspection.summary) {
-        this.applyPairingInspection(
-          inspection,
-          "unpaired",
-          "Pairing completed without writing a valid runner config",
+        this.applyPairingInspection(inspection, "stopped", null);
+        this.logBuffer.push(
+          "system",
+          `Paired embedded runner ${inspection.summary.runnerName ?? inspection.summary.runnerId}`.trim(),
         );
-        throw new RunnerPairError("unpaired", "Pairing completed without writing a valid runner config");
+
+        return {
+          paired: true,
+          serverUrl: inspection.summary.serverUrl,
+          runnerId: inspection.summary.runnerId,
+          runnerName: inspection.summary.runnerName,
+          workspaceId: inspection.summary.workspaceId,
+          workspaceName: inspection.summary.workspaceName,
+          userCode,
+          verificationUrl,
+        };
+      } finally {
+        if (this.activePairing === pairingHandle) {
+          this.activePairing = null;
+        }
       }
-
-      this.applyPairingInspection(inspection, "stopped", null);
-      this.logBuffer.push(
-        "system",
-        `Paired embedded runner ${inspection.summary.runnerName ?? inspection.summary.runnerId}`.trim(),
-      );
-
-      return {
-        paired: true,
-        serverUrl: inspection.summary.serverUrl,
-        runnerId: inspection.summary.runnerId,
-        runnerName: inspection.summary.runnerName,
-        workspaceId: inspection.summary.workspaceId,
-        workspaceName: inspection.summary.workspaceName,
-        userCode,
-        verificationUrl,
-      };
     });
   }
 
-  /** Stops the embedded runner (reaping all descendants) and detaches all status listeners. */
+  /**
+   * Immediately cancels any in-flight pairing child, stops the embedded runner (reaping all
+   * descendants), and detaches all status listeners.
+   */
   async dispose(): Promise<void> {
+    this.disposed = true;
+    this.clearRestartTimer();
+    await this.cancelPairing();
     await this.stop();
     this.listeners.clear();
   }
@@ -1255,13 +1376,25 @@ export class RunnerSupervisor {
     onLine?: (stream: "stdout" | "stderr", line: string) => boolean,
   ): ManagedChild {
     const detached = process.platform !== "win32";
+    const treeId = randomUUID();
     const env = buildRunnerEnv({
       runnerHome: this.runnerHome,
       baseEnv: this.baseEnv,
       extraEnv: this.extraEnv,
     });
+    if (process.platform !== "win32") {
+      env[SUPERVISOR_TREE_ID_ENV] = treeId;
+    }
 
-    const child = spawn(this.execPath, [...args], {
+    const useLinuxSubreaper = process.platform === "linux" && isBunRuntimeExec(this.execPath);
+    const spawnArgs = useLinuxSubreaper
+      ? ["-e", LINUX_SUBREAPER_SCRIPT, "--", this.execPath, ...args]
+      : [...args];
+    if (useLinuxSubreaper) {
+      env[SUBREAPER_GRACE_MS_ENV] = String(Math.max(20, Math.floor(this.gracefulStopTimeoutMs * 0.75)));
+    }
+
+    const child = spawn(this.execPath, spawnArgs, {
       env,
       stdio: ["ignore", "pipe", "pipe"],
       detached,
@@ -1291,6 +1424,7 @@ export class RunnerSupervisor {
       stream: NodeJS.ReadableStream | null,
     ): Promise<void> => {
       if (!stream) return Promise.resolve();
+      const pushStreamLine = this.logBuffer.createStreamPusher(streamName);
       return new Promise((done) => {
         let remainder = "";
         let discardingOversized = false;
@@ -1298,7 +1432,7 @@ export class RunnerSupervisor {
         const emitCompleteLine = (rawLine: string) => {
           const shouldStore = onLine ? onLine(streamName, rawLine) : true;
           if (shouldStore) {
-            this.logBuffer.push(streamName, rawLine);
+            pushStreamLine(rawLine);
           }
         };
 
@@ -1368,6 +1502,7 @@ export class RunnerSupervisor {
       pid,
       pgid,
       detached,
+      treeId,
       startedAt: this.now(),
       exited,
       streamsDone,

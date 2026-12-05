@@ -32,6 +32,25 @@ const openVerifyBtn = byId<HTMLButtonElement>("open-verify-btn");
 const runnerError = byId<HTMLParagraphElement>("runner-error");
 
 let initializedInputs = false;
+let pairingPollTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopPairingPoll(): void {
+  if (pairingPollTimer !== null) {
+    clearInterval(pairingPollTimer);
+    pairingPollTimer = null;
+  }
+}
+
+function ensurePairingPoll(): void {
+  if (pairingPollTimer !== null) return;
+  pairingPollTimer = setInterval(() => {
+    void callHost<SetupViewState>("getState")
+      .then((state) => renderState(state))
+      .catch(() => {
+        // Ignore transient poll errors while waiting for pushed state updates.
+      });
+  }, 1_000);
+}
 
 function showMessage(el: HTMLElement, text: string | null): void {
   if (!text) {
@@ -54,17 +73,29 @@ function renderState(state: SetupViewState): void {
 
   const runner = state.runner;
   const pausedSuffix = runner.paused ? " (paused)" : "";
-  const identity = runner.runnerName ? ` — ${runner.runnerName}` : "";
-  runnerStatusEl.textContent = `Status: ${runner.state}${pausedSuffix}${identity}`;
+  const identity = runner.runnerName ? ` (${runner.runnerName})` : "";
+  const pairingSuffix =
+    state.pairingInProgress || runner.state === "pairing"
+      ? " - awaiting approval"
+      : state.pairingStatus === "paired"
+        ? " - paired"
+        : "";
+  runnerStatusEl.textContent = `Status: ${runner.state}${pausedSuffix}${identity}${pairingSuffix}`;
 
   const isRunning = runner.state === "running";
   const isActive = isRunning || runner.state === "starting" || runner.state === "restarting";
-  pairBtn.disabled = state.pairingInProgress || runner.state === "pairing";
-  startRunnerBtn.hidden =
-    !runner.paired || isActive || runner.state === "pairing" || runner.state === "stopping";
+  const isPairing = state.pairingInProgress || runner.state === "pairing";
+  pairBtn.disabled = isPairing;
+  startRunnerBtn.hidden = !runner.paired || isActive || isPairing || runner.state === "stopping";
   stopRunnerBtn.hidden = !isActive;
   pauseRunnerBtn.hidden = !isRunning || runner.paused;
   resumeRunnerBtn.hidden = !isRunning || !runner.paused;
+
+  if (isPairing) {
+    ensurePairingPoll();
+  } else {
+    stopPairingPoll();
+  }
 
   if (state.pairingPrompt && (state.pairingPrompt.userCode || state.pairingPrompt.verificationUrl)) {
     pairPromptBox.hidden = false;
@@ -135,16 +166,20 @@ pairBtn.addEventListener("click", async () => {
   showMessage(runnerError, null);
   pairBtn.disabled = true;
   try {
+    // Returns immediately with `{ ok: true, started: true, state }` while pairing runs in the main
+    // process, avoiding Electrobun's 1-second default RPC deadline during the approval flow.
     const res = await callHost<SetupActionResult>("startPairing", {
       serverUrl: serverUrlInput.value.trim() || undefined,
       name: runnerNameInput.value.trim() || undefined,
       workDir: runnerWorkDirInput.value.trim() || undefined,
     });
     renderState(res.state);
-    if (!res.ok) showMessage(runnerError, res.error ?? "Pairing failed.");
+    if (!res.ok) {
+      showMessage(runnerError, res.error ?? "Could not start pairing.");
+      pairBtn.disabled = false;
+    }
   } catch (err) {
     showMessage(runnerError, err instanceof Error ? err.message : String(err));
-  } finally {
     pairBtn.disabled = false;
   }
 });

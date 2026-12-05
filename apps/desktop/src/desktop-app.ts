@@ -32,6 +32,7 @@ import {
   type PairPromptInfo,
   type PairRequest,
   type PairResult,
+  RunnerPairError,
   type RunnerStatus,
   RunnerSupervisor,
 } from "./runner-supervisor.ts";
@@ -41,6 +42,7 @@ import {
   type SaveConnectionParams,
   type SetupActionResult,
   type SetupHostController,
+  type SetupPairingStatus,
   type SetupViewState,
   type StartPairingParams,
 } from "./setup-rpc.ts";
@@ -133,7 +135,9 @@ export class DesktopApp {
   private shutdownPromise: Promise<void> | null = null;
   private pairingPrompt: PairPromptInfo | null = null;
   private pairingInProgress = false;
+  private pairingStatus: SetupPairingStatus = "idle";
   private pairingError: string | null = null;
+  private activePairingTask: Promise<SetupActionResult> | null = null;
   private beforeQuitUnsub: (() => void) | null = null;
   private readonly cleanups: (() => void)[] = [];
 
@@ -337,24 +341,41 @@ export class DesktopApp {
   }
 
   /**
-   * Starts the explicit device-confirmation pairing flow, surfacing the verification code and
-   * approval link in the setup/pairing UI and opening the approval URL cleanly on the trusted origin.
+   * Starts the explicit device-confirmation pairing flow asynchronously and returns immediately
+   * with `{ ok: true, started: true, state }` so Setup RPC never hits Electrobun's 1-second
+   * request deadline while the runner waits for human approval. Progress and final outcome are
+   * pushed via `stateChanged` messages (and readable via `getSetupState()`).
    */
-  async startInteractivePairing(params: StartPairingParams = {}): Promise<SetupActionResult> {
+  beginInteractivePairing(params: StartPairingParams = {}): SetupActionResult {
+    if (this.shuttingDown) {
+      return {
+        ok: false,
+        started: false,
+        error: "Desktop app is shutting down.",
+        state: this.getSetupState(),
+      };
+    }
+
+    if (this.pairingInProgress && this.activePairingTask) {
+      return { ok: true, started: true, state: this.getSetupState() };
+    }
+
     const rawServer = params.serverUrl?.trim() || this.config.serverUrl || "";
     if (!rawServer) {
+      this.pairingStatus = "error";
       this.pairingError = "Configure a Vanr server URL before pairing the embedded runner.";
       this.pushSetupState();
-      return { ok: false, error: this.pairingError, state: this.getSetupState() };
+      return { ok: false, started: false, error: this.pairingError, state: this.getSetupState() };
     }
 
     let validatedServer: string;
     try {
       validatedServer = validateServerUrl(rawServer);
     } catch (err) {
+      this.pairingStatus = "error";
       this.pairingError = err instanceof Error ? err.message : "Invalid server URL";
       this.pushSetupState();
-      return { ok: false, error: this.pairingError, state: this.getSetupState() };
+      return { ok: false, started: false, error: this.pairingError, state: this.getSetupState() };
     }
 
     if (!this.config.serverUrl) {
@@ -362,10 +383,46 @@ export class DesktopApp {
     }
 
     this.pairingInProgress = true;
+    this.pairingStatus = "pairing";
     this.pairingError = null;
     this.pairingPrompt = null;
     this.pushSetupState();
 
+    const task = this.runInteractivePairingTask(validatedServer, params);
+    this.activePairingTask = task;
+    void task.finally(() => {
+      if (this.activePairingTask === task) {
+        this.activePairingTask = null;
+      }
+    });
+
+    return { ok: true, started: true, state: this.getSetupState() };
+  }
+
+  /**
+   * Starts explicit device-confirmation pairing and awaits its completion.
+   * For RPC handlers subject to short request timeouts, use `beginInteractivePairing()`.
+   */
+  async startInteractivePairing(params: StartPairingParams = {}): Promise<SetupActionResult> {
+    const started = this.beginInteractivePairing(params);
+    if (!started.ok || !this.activePairingTask) {
+      return started;
+    }
+    return await this.activePairingTask;
+  }
+
+  async cancelInteractivePairing(): Promise<SetupActionResult> {
+    await this.supervisor.cancelPairing();
+    if (this.activePairingTask) {
+      await this.activePairingTask.catch(() => {});
+    }
+    return { ok: true, state: this.getSetupState() };
+  }
+
+  private async runInteractivePairingTask(
+    validatedServer: string,
+    params: StartPairingParams,
+  ): Promise<SetupActionResult> {
     let openedApproval = false;
     try {
       const result = await this.supervisor.pair({
@@ -375,6 +432,7 @@ export class DesktopApp {
         exec: params.exec,
         fresh: params.fresh,
         onPrompt: (prompt) => {
+          if (this.shuttingDown) return;
           this.pairingPrompt = prompt;
           this.pushSetupState();
           if (
@@ -391,20 +449,30 @@ export class DesktopApp {
       this.pairingInProgress = false;
       this.pairingPrompt = null;
       this.pairingError = null;
+      this.pairingStatus = "paired";
 
-      if (result.workspaceId && !this.config.workspaceId) {
-        this.updatePreferences({ workspaceId: result.workspaceId });
+      if (!this.shuttingDown) {
+        if (result.workspaceId && !this.config.workspaceId) {
+          this.updatePreferences({ workspaceId: result.workspaceId });
+        }
+        if (this.config.autoStartRunner) {
+          await this.supervisor.start();
+        }
+        this.pushSetupState();
       }
-      if (this.config.autoStartRunner) {
-        await this.supervisor.start();
-      }
-      this.pushSetupState();
       return { ok: true, state: this.getSetupState() };
     } catch (err) {
       this.pairingInProgress = false;
       this.pairingPrompt = null;
+      if (err instanceof RunnerPairError && err.code === "cancelled") {
+        this.pairingStatus = "cancelled";
+        this.pairingError = null;
+        if (!this.shuttingDown) this.pushSetupState();
+        return { ok: false, error: err.message, state: this.getSetupState() };
+      }
+      this.pairingStatus = "error";
       this.pairingError = err instanceof Error ? err.message : String(err);
-      this.pushSetupState();
+      if (!this.shuttingDown) this.pushSetupState();
       return { ok: false, error: this.pairingError, state: this.getSetupState() };
     }
   }
@@ -413,6 +481,7 @@ export class DesktopApp {
     return buildSetupViewState({
       config: this.config,
       runner: this.supervisor.status(),
+      pairingStatus: this.pairingStatus,
       pairingPrompt: this.pairingPrompt,
       pairingInProgress: this.pairingInProgress,
       pairingError: this.pairingError,
@@ -469,6 +538,9 @@ export class DesktopApp {
       mainWin?.close();
 
       await this.supervisor.dispose();
+      if (this.activePairingTask) {
+        await this.activePairingTask.catch(() => {});
+      }
       this.shutdownCompleted = true;
       if (this.beforeQuitUnsub) {
         try {
@@ -620,7 +692,8 @@ export class DesktopApp {
     const controller: SetupHostController = {
       getState: () => this.getSetupState(),
       saveConnection: (params: SaveConnectionParams) => this.handleSaveConnection(params),
-      startPairing: (params?: StartPairingParams) => this.startInteractivePairing(params),
+      startPairing: (params?: StartPairingParams) => this.beginInteractivePairing(params),
+      cancelPairing: () => this.cancelInteractivePairing(),
       openVerificationUrl: async () => {
         const url = this.pairingPrompt?.verificationUrl;
         if (!url || !isAllowedExternalUrl(url)) {
@@ -792,7 +865,7 @@ export class DesktopApp {
       this.openSetupWindow();
       this.onPairRequested?.();
       if (this.config.serverUrl && !this.pairingInProgress) {
-        void this.startInteractivePairing({ serverUrl: this.config.serverUrl });
+        this.beginInteractivePairing({ serverUrl: this.config.serverUrl });
       }
       return;
     }

@@ -144,10 +144,20 @@ const WS_READY_OPEN = 1;
 const MAX_TRAY_AGENT_ITEMS = 8;
 const MAX_SSE_LINE_BYTES = 64 * 1024;
 const RELEVANT_RUN_EVENTS: ReadonlySet<string> = new Set([
+  "run.started",
   "run.status_changed",
   "run.completed",
   "run.idle",
   "run.stopped",
+  "run.failed",
+  "run.agent_unavailable",
+]);
+const CHANNEL_LIST_EVENTS: ReadonlySet<string> = new Set([
+  "channel.created",
+  "channel.updated",
+  "channel.restored",
+  "channel.member_added",
+  "channel.member_removed",
 ]);
 
 const workspaceIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -176,6 +186,16 @@ const activeRunsPayloadSchema = z.object({
         what: z.string().optional(),
         startedAt: z.string().optional(),
         threadId: z.string().nullable().optional(),
+      })
+      .passthrough(),
+  ),
+});
+
+const channelsPayloadSchema = z.object({
+  channels: z.array(
+    z
+      .object({
+        id: z.string().min(1).max(64),
       })
       .passthrough(),
   ),
@@ -400,6 +420,10 @@ export class HttpAtWorkClient implements AtWorkClient {
   private readonly realtimeReconnectMaxMs: number;
   private readonly realtimePingMs: number;
   private readonly random: () => number;
+  private activeSocket: RealtimeSocketLike | null = null;
+  private readonly subscribedChannels = new Set<string>();
+  private knownChannelIds = new Set<string>();
+  private channelSyncInFlight: Promise<void> | null = null;
 
   constructor(options: HttpAtWorkClientOptions) {
     this.serverUrl = validateServerUrl(options.serverUrl);
@@ -449,10 +473,92 @@ export class HttpAtWorkClient implements AtWorkClient {
       throw new AtWorkClientError("invalid_payload", "Invalid active-runs response payload");
     }
 
+    for (const run of parsedRuns.data.runs) {
+      if (run.channelId && run.channelId.length >= 1 && run.channelId.length <= 64) {
+        this.knownChannelIds.add(run.channelId);
+      }
+    }
+    if (this.activeSocket && this.activeSocket.readyState === WS_READY_OPEN) {
+      this.reconcileSocketSubscriptions();
+      void this.syncChannelSubscriptions(signal);
+    }
+
     return {
       agents: parsedAgents.data.agents,
       runs: parsedRuns.data.runs,
     };
+  }
+
+  /**
+   * Fetches the signed-in member's permission-checked workspace channels
+   * (`GET /api/v1/workspaces/:id/channels`) and reconciles Vanr WebSocket channel subscriptions
+   * (`{ type: "subscribe", channelId }` / `{ type: "unsubscribe", channelId }`) so channel-scoped
+   * `run.*` events from Vanr's `Hub` reach the tray immediately without an open channel window.
+   */
+  private syncChannelSubscriptions(signal: AbortSignal, callbacks?: AtWorkEventCallbacks): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    if (this.channelSyncInFlight) return this.channelSyncInFlight;
+
+    const run = (async () => {
+      try {
+        const ws = encodeURIComponent(this.workspaceId);
+        const raw = await this.getJson(`/api/v1/workspaces/${ws}/channels`, signal);
+        if (signal.aborted) return;
+        const parsed = channelsPayloadSchema.safeParse(raw);
+        if (!parsed.success) return;
+
+        const nextChannels = new Set<string>();
+        for (const ch of parsed.data.channels) {
+          nextChannels.add(ch.id);
+        }
+        this.knownChannelIds = nextChannels;
+        this.reconcileSocketSubscriptions();
+      } catch (err) {
+        if (signal.aborted) return;
+        if (err instanceof AtWorkClientError && err.code === "auth_required") {
+          callbacks?.onAuthEnded?.(err.status ?? 401);
+          try {
+            this.activeSocket?.close(WS_CLOSE_SESSION_ENDED, "auth_required");
+          } catch {
+            // Best effort.
+          }
+          return;
+        }
+        // Gracefully ignore 404/405 or transient fetch errors; cached channel IDs remain subscribed.
+      }
+    })().finally(() => {
+      if (this.channelSyncInFlight === run) {
+        this.channelSyncInFlight = null;
+      }
+    });
+
+    this.channelSyncInFlight = run;
+    return run;
+  }
+
+  private reconcileSocketSubscriptions(): void {
+    const socket = this.activeSocket;
+    if (!socket || socket.readyState !== WS_READY_OPEN) return;
+
+    for (const channelId of this.knownChannelIds) {
+      if (this.subscribedChannels.has(channelId)) continue;
+      try {
+        socket.send(JSON.stringify({ type: "subscribe", channelId }));
+        this.subscribedChannels.add(channelId);
+      } catch {
+        return;
+      }
+    }
+
+    for (const channelId of [...this.subscribedChannels]) {
+      if (this.knownChannelIds.has(channelId)) continue;
+      try {
+        socket.send(JSON.stringify({ type: "unsubscribe", channelId }));
+      } catch {
+        return;
+      }
+      this.subscribedChannels.delete(channelId);
+    }
   }
 
   async connectEvents(
@@ -495,6 +601,7 @@ export class HttpAtWorkClient implements AtWorkClient {
           }
         },
         onRelevantEvent: callbacks.onRelevantEvent,
+        onAuthEnded: callbacks.onAuthEnded,
       });
 
       if (signal.aborted) return;
@@ -521,6 +628,7 @@ export class HttpAtWorkClient implements AtWorkClient {
     handlers: {
       readonly onOpen: () => void;
       readonly onRelevantEvent: (eventType: string) => void;
+      readonly onAuthEnded?: (code: number) => void;
     },
   ): Promise<{ code: number }> {
     return new Promise((resolve) => {
@@ -531,6 +639,7 @@ export class HttpAtWorkClient implements AtWorkClient {
 
       let settled = false;
       let pingTimer: ReturnType<typeof setInterval> | null = null;
+      let syncedForSocket = false;
       let socket: RealtimeSocketLike;
 
       const finish = (code: number) => {
@@ -539,6 +648,10 @@ export class HttpAtWorkClient implements AtWorkClient {
         if (pingTimer) {
           clearInterval(pingTimer);
           pingTimer = null;
+        }
+        if (this.activeSocket === socket) {
+          this.activeSocket = null;
+          this.subscribedChannels.clear();
         }
         signal.removeEventListener("abort", onAbort);
         resolve({ code });
@@ -564,6 +677,11 @@ export class HttpAtWorkClient implements AtWorkClient {
 
       socket.onopen = () => {
         if (settled || signal.aborted) return;
+        this.activeSocket = socket;
+        this.subscribedChannels.clear();
+        this.reconcileSocketSubscriptions();
+        syncedForSocket = true;
+        void this.syncChannelSubscriptions(signal, handlers);
         handlers.onOpen();
         pingTimer = setInterval(() => {
           if (socket.readyState === WS_READY_OPEN) {
@@ -583,15 +701,29 @@ export class HttpAtWorkClient implements AtWorkClient {
         try {
           const frame = JSON.parse(ev.data) as {
             type?: unknown;
+            channelId?: unknown;
+            code?: unknown;
             event?: { type?: unknown };
           };
+          if (frame.type === "ready" && !syncedForSocket) {
+            syncedForSocket = true;
+            void this.syncChannelSubscriptions(signal, handlers);
+            return;
+          }
           if (
-            frame.type === "event" &&
-            frame.event &&
-            typeof frame.event.type === "string" &&
-            RELEVANT_RUN_EVENTS.has(frame.event.type)
+            (frame.type === "unsubscribed" || (frame.type === "error" && frame.code === "forbidden")) &&
+            typeof frame.channelId === "string"
           ) {
-            handlers.onRelevantEvent(frame.event.type);
+            this.subscribedChannels.delete(frame.channelId);
+            this.knownChannelIds.delete(frame.channelId);
+            return;
+          }
+          if (frame.type === "event" && frame.event && typeof frame.event.type === "string") {
+            if (RELEVANT_RUN_EVENTS.has(frame.event.type)) {
+              handlers.onRelevantEvent(frame.event.type);
+            } else if (CHANNEL_LIST_EVENTS.has(frame.event.type)) {
+              void this.syncChannelSubscriptions(signal, handlers);
+            }
           }
         } catch {
           // Ignore malformed or binary frames.
@@ -831,7 +963,7 @@ export function buildTrayPresentation(
   runner: RunnerStatus,
   options: { readonly notificationsEnabled: boolean },
 ): TrayPresentation {
-  const activeCount = atWork.activeAgents.length;
+  const activeCount = atWork.status === "auth_required" ? 0 : atWork.activeAgents.length;
   const title = activeCount > 0 ? `${PRODUCT.name} (${activeCount})` : PRODUCT.name;
 
   let workSummary: string;
@@ -1109,10 +1241,15 @@ export class AtWorkTrayController {
         },
         onAuthEnded: () => {
           if (gen !== this.generation || signal.aborted) return;
+          this.hydrated = false;
+          this.previousActiveById.clear();
           this.snapshot = {
-            ...this.snapshot,
             status: "auth_required",
+            activeAgents: [],
+            activeRuns: [],
+            lastUpdatedAt: this.snapshot.lastUpdatedAt,
             lastError: "Session ended; sign in again",
+            consecutiveFailures: this.snapshot.consecutiveFailures,
           };
           this.renderTray();
         },
@@ -1185,12 +1322,25 @@ export class AtWorkTrayController {
         maxLineLength: 240,
       }).text;
 
-      this.snapshot = {
-        ...this.snapshot,
-        status: isAuth ? "auth_required" : "degraded",
-        lastError: safeErr,
-        consecutiveFailures: failures,
-      };
+      if (isAuth) {
+        this.hydrated = false;
+        this.previousActiveById.clear();
+        this.snapshot = {
+          status: "auth_required",
+          activeAgents: [],
+          activeRuns: [],
+          lastUpdatedAt: this.snapshot.lastUpdatedAt,
+          lastError: safeErr,
+          consecutiveFailures: failures,
+        };
+      } else {
+        this.snapshot = {
+          ...this.snapshot,
+          status: "degraded",
+          lastError: safeErr,
+          consecutiveFailures: failures,
+        };
+      }
       this.renderTray();
     }
   }

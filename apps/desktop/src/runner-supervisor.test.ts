@@ -603,4 +603,210 @@ process.exit(0);
     expect(sup.status().state).toBe("unpaired");
     expect(sup.status().pid).toBeNull();
   });
+
+  test("Linux subreaper reaps detached setsid job AND its grandchild on unexpected runner exit 0 BEFORE transitioning to stopped", async () => {
+    if (process.platform !== "linux") return;
+    writePairedRunnerConfig(runnerHome, "http://127.0.0.1:4000");
+
+    const pidsFile = join(root, "unexpected-tree.json");
+    const grandPidFile = join(root, "grandchild.pid");
+    const grandScript = join(root, "grandchild.ts");
+    const detachedJobScript = join(root, "detached-job.ts");
+    const runnerScript = join(root, "unexpected-exit-runner.ts");
+
+    writeFileSync(grandScript, `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`);
+    writeFileSync(
+      detachedJobScript,
+      `
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const grand = spawn(process.execPath, [${JSON.stringify(grandScript)}], { stdio: "ignore" });
+writeFileSync(${JSON.stringify(grandPidFile)}, String(grand.pid));
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 1000);
+`,
+    );
+    writeFileSync(
+      runnerScript,
+      `
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const sameGroup = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+const detachedJob = spawn(process.execPath, [${JSON.stringify(detachedJobScript)}], {
+  stdio: "ignore",
+  detached: true,
+});
+detachedJob.unref();
+while (!existsSync(${JSON.stringify(grandPidFile)}) || !readFileSync(${JSON.stringify(grandPidFile)}, "utf8").trim()) {
+  await new Promise((r) => setTimeout(r, 10));
+}
+const grandPid = Number(readFileSync(${JSON.stringify(grandPidFile)}, "utf8").trim());
+writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify({
+  runnerPid: process.pid,
+  sameGroupPid: sameGroup.pid,
+  detachedJobPid: detachedJob.pid,
+  grandPid,
+}));
+// Runner exits 0 unexpectedly on its own while same-group child, detached setsid job, and grandchild remain alive.
+process.exit(0);
+`,
+    );
+
+    const observed: { aliveAtStopped: Record<string, boolean> | null } = { aliveAtStopped: null };
+    const sup = track(
+      new RunnerSupervisor({
+        runnerHome,
+        runnerEntry: runnerScript,
+        gracefulStopTimeoutMs: 200,
+      }),
+    );
+
+    sup.subscribe((st) => {
+      if (st.state === "stopped" && Bun.file(pidsFile).size > 0 && !observed.aliveAtStopped) {
+        const pids = JSON.parse(readFileSync(pidsFile, "utf8")) as {
+          runnerPid: number;
+          sameGroupPid: number;
+          detachedJobPid: number;
+          grandPid: number;
+        };
+        observed.aliveAtStopped = {
+          runner: isPidAlive(pids.runnerPid),
+          sameGroup: isPidAlive(pids.sameGroupPid),
+          detachedJob: isPidAlive(pids.detachedJobPid),
+          grand: isPidAlive(pids.grandPid),
+        };
+      }
+    });
+
+    await sup.start();
+    await waitFor(() => sup.status().state === "stopped", 6_000);
+
+    expect(observed.aliveAtStopped).toEqual({
+      runner: false,
+      sameGroup: false,
+      detachedJob: false,
+      grand: false,
+    });
+  });
+
+  test("cancelPairing() and dispose() immediately kill and reap an in-flight pairing process without waiting on timeout", async () => {
+    const pairPidFile = join(root, "slow-pair.pid");
+    const slowPairEntry = join(root, "slow-pair.ts");
+    writeFileSync(
+      slowPairEntry,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pairPidFile)}, String(process.pid));
+console.log("Code: CAN·999");
+console.log("Open http://127.0.0.1:4000/pair?code=CAN999");
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const sup = track(
+      new RunnerSupervisor({
+        runnerHome,
+        runnerEntry: slowPairEntry,
+        gracefulStopTimeoutMs: 150,
+      }),
+    );
+
+    let promptSeen = false;
+    const pairPromise = sup.pair({
+      serverUrl: "http://127.0.0.1:4000",
+      timeoutMs: 60_000,
+      onPrompt: () => {
+        promptSeen = true;
+      },
+    });
+    // Attach catch immediately so unhandled rejection never fires during shutdown race.
+    const pairOutcome = pairPromise.then(
+      () => ({ ok: true as const }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
+
+    await waitFor(() => promptSeen && Bun.file(pairPidFile).size > 0, 4_000);
+    const pairChildPid = Number(readFileSync(pairPidFile, "utf8").trim());
+    const subreaperPid = sup.status().pid as number;
+    expect(isPidAlive(pairChildPid)).toBe(true);
+
+    const t0 = Date.now();
+    await sup.dispose();
+    const elapsedMs = Date.now() - t0;
+
+    const outcome = await pairOutcome;
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.err).toBeInstanceOf(RunnerPairError);
+      expect((outcome.err as RunnerPairError).code).toBe("cancelled");
+    }
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(isPidAlive(pairChildPid)).toBe(false);
+    expect(isPidAlive(subreaperPid)).toBe(false);
+  });
+
+  test("redacts multiline and folded continuation credentials across child stdout and stderr without corrupting normal logs", async () => {
+    writePairedRunnerConfig(runnerHome, "http://127.0.0.1:4000");
+
+    const nextLineAuth = ["next", "line", "bearer", "val1"].join("_");
+    const foldedAuth = ["folded", "cont", "bearer", "val2"].join("_");
+    const cookieCont = ["cookie", "cont", "secret", "val3"].join("_");
+    const jsonNextLine = ["json", "next", "tok", "val4"].join("_");
+    const unclosedQuoteCont = ["unclosed", "quote", "val5"].join("_");
+    const pemBegin = ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ");
+    const pemEnd = ["-----END", "PRIVATE", "KEY-----"].join(" ");
+    const pemBody = ["MIIE", "fake", "pem", "body", "val6"].join("_");
+    const stderrCont = ["stderr", "folded", "key", "val7"].join("_");
+
+    const entry = join(root, "multiline-secrets.ts");
+    writeFileSync(
+      entry,
+      `
+process.stdout.write("Authorization:\\n");
+process.stdout.write("  Bearer " + ${JSON.stringify(nextLineAuth)} + "\\n");
+process.stdout.write("  " + ${JSON.stringify(foldedAuth)} + "\\n");
+process.stdout.write("Host: app.vanr.dev\\n");
+process.stdout.write("Cookie: session=abc;\\n");
+process.stdout.write("  refresh=" + ${JSON.stringify(cookieCont)} + "\\n");
+process.stdout.write("{\\n");
+process.stdout.write("  \\"token\\":\\n");
+process.stdout.write("    \\"" + ${JSON.stringify(jsonNextLine)} + "\\",\\n");
+process.stdout.write("  \\"status\\": \\"healthy\\"\\n");
+process.stdout.write("}\\n");
+process.stdout.write("\\"secret\\": \\"partA\\n");
+process.stdout.write(${JSON.stringify(unclosedQuoteCont)} + "\\"\\n");
+process.stdout.write(${JSON.stringify(pemBegin)} + "\\n");
+process.stdout.write(${JSON.stringify(pemBody)} + "\\n");
+process.stdout.write(${JSON.stringify(pemEnd)} + "\\n");
+process.stderr.write("X-API-Key: head1\\\\\\n");
+process.stderr.write(${JSON.stringify(stderrCont)} + "\\n");
+process.stdout.write("after-multiline-check\\n");
+process.exit(0);
+`,
+    );
+
+    const sup = track(new RunnerSupervisor({ runnerHome, runnerEntry: entry }));
+    await sup.start();
+    await waitFor(() => sup.status().state === "stopped", 4_000);
+    await waitFor(() => sup.logs().some((l) => l.message === "after-multiline-check"), 4_000);
+
+    const messages = sup.logs().map((l) => l.message);
+    for (const secret of [
+      nextLineAuth,
+      foldedAuth,
+      cookieCont,
+      jsonNextLine,
+      unclosedQuoteCont,
+      pemBody,
+      stderrCont,
+    ]) {
+      for (const msg of messages) {
+        expect(msg).not.toContain(secret);
+      }
+    }
+    expect(messages.some((m) => m.includes("Host: app.vanr.dev"))).toBe(true);
+    expect(messages.some((m) => m.includes('"status": "healthy"'))).toBe(true);
+    expect(messages.some((m) => m === "after-multiline-check")).toBe(true);
+  });
 });

@@ -4,10 +4,13 @@ import type { DesktopConfig } from "./config.ts";
 import type { WindowRpcConfig } from "./electrobun-adapter.ts";
 import type { PairPromptInfo, RunnerStatus } from "./runner-supervisor.ts";
 
+export type SetupPairingStatus = "idle" | "pairing" | "paired" | "cancelled" | "error";
+
 export interface SetupViewState {
   readonly serverUrl: string | null;
   readonly workspaceId: string | null;
   readonly runner: RunnerStatus;
+  readonly pairingStatus: SetupPairingStatus;
   readonly pairingPrompt: PairPromptInfo | null;
   readonly pairingInProgress: boolean;
   readonly pairingError: string | null;
@@ -28,6 +31,7 @@ export interface StartPairingParams {
 
 export interface SetupActionResult {
   readonly ok: boolean;
+  readonly started?: boolean;
   readonly error?: string;
   readonly state: SetupViewState;
 }
@@ -35,7 +39,8 @@ export interface SetupActionResult {
 export interface SetupHostController {
   getState(): SetupViewState;
   saveConnection(params: SaveConnectionParams): Promise<SetupActionResult>;
-  startPairing(params?: StartPairingParams): Promise<SetupActionResult>;
+  startPairing(params?: StartPairingParams): SetupActionResult | Promise<SetupActionResult>;
+  cancelPairing?: () => Promise<SetupActionResult>;
   openVerificationUrl(): Promise<{ readonly ok: boolean; readonly error?: string }>;
   openWorkspace(): Promise<{ readonly ok: boolean; readonly error?: string }>;
   startRunner(): Promise<SetupActionResult>;
@@ -48,6 +53,7 @@ export interface SetupHostController {
 export function buildSetupViewState(input: {
   readonly config: DesktopConfig;
   readonly runner: RunnerStatus;
+  readonly pairingStatus: SetupPairingStatus;
   readonly pairingPrompt: PairPromptInfo | null;
   readonly pairingInProgress: boolean;
   readonly pairingError: string | null;
@@ -56,6 +62,7 @@ export function buildSetupViewState(input: {
     serverUrl: input.config.serverUrl,
     workspaceId: input.config.workspaceId,
     runner: input.runner,
+    pairingStatus: input.pairingStatus,
     pairingPrompt: input.pairingPrompt,
     pairingInProgress: input.pairingInProgress,
     pairingError: input.pairingError,
@@ -85,6 +92,7 @@ export function createSetupRpcHandlers(controller: SetupHostController): WindowR
           ...(typeof obj.fresh === "boolean" ? { fresh: obj.fresh } : {}),
         });
       },
+      ...(controller.cancelPairing ? { cancelPairing: () => controller.cancelPairing?.() } : {}),
       openVerificationUrl: () => controller.openVerificationUrl(),
       openWorkspace: () => controller.openWorkspace(),
       startRunner: () => controller.startRunner(),

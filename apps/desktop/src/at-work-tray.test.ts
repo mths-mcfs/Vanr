@@ -452,4 +452,198 @@ describe("AtWork system tray controller", () => {
     await waitFor(() => abortedSeen, 2_000);
     expect(abortedSeen).toBe(true);
   });
+
+  test("subscribes WebSocket to member-accessible channels for Hub run.status_changed events and clears active count on 4401/4003 auth loss", async () => {
+    const cookieHeader = `vanr.session_token=${["hub", "sess", "tok", "2"].join("_")}`;
+    const accessibleChannels = new Set(["ch_general", "ch_eng"]);
+    const subscribedBySocket = new Map<Bun.ServerWebSocket<undefined>, Set<string>>();
+    const activeSockets: Bun.ServerWebSocket<undefined>[] = [];
+    const seenSubscribeFrames: string[] = [];
+    let runsNow: { agentId: string; runId: string; status: string; channelId: string }[] = [
+      { agentId: "a1", runId: "r1", status: "running", channelId: "ch_eng" },
+    ];
+    let httpAuthRevoked = false;
+
+    const toChannel = (channelId: string, event: { type: string; [k: string]: unknown }) => {
+      const frame = JSON.stringify({ type: "event", channelId, seq: 1, event });
+      for (const [ws, chans] of subscribedBySocket) {
+        if (chans.has(channelId)) {
+          ws.send(frame);
+        }
+      }
+    };
+
+    const server = Bun.serve<undefined>({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (httpAuthRevoked || req.headers.get("cookie") !== cookieHeader) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        if (url.pathname === "/api/v1/realtime") {
+          if (srv.upgrade(req)) return undefined;
+          return new Response("upgrade required", { status: 426 });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_hub/channels") {
+          return Response.json({
+            channels: [
+              { id: "ch_general", name: "general", visibility: "public" },
+              { id: "ch_eng", name: "eng", visibility: "private" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_hub/agents") {
+          return Response.json({
+            agents: [
+              { id: "a1", name: "Ada", handle: "ada", archivedAt: null },
+              { id: "a2", name: "Grace", handle: "grace", archivedAt: null },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/workspaces/ws_hub/active-runs") {
+          return Response.json({ runs: runsNow });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      websocket: {
+        open(ws) {
+          activeSockets.push(ws);
+          subscribedBySocket.set(ws, new Set());
+          ws.send(JSON.stringify({ type: "ready", workspaceId: "ws_hub", userId: "usr_1" }));
+        },
+        message(ws, raw) {
+          const frame = JSON.parse(String(raw)) as { type?: string; channelId?: string };
+          if (frame.type === "ping") {
+            ws.send(JSON.stringify({ type: "pong" }));
+            return;
+          }
+          if (frame.type === "subscribe" && typeof frame.channelId === "string") {
+            seenSubscribeFrames.push(frame.channelId);
+            if (!accessibleChannels.has(frame.channelId)) {
+              ws.send(JSON.stringify({ type: "error", code: "forbidden", channelId: frame.channelId }));
+              return;
+            }
+            subscribedBySocket.get(ws)?.add(frame.channelId);
+            ws.send(
+              JSON.stringify({ type: "subscribed", channelId: frame.channelId, epoch: "gen_1", seq: 0 }),
+            );
+          }
+        },
+        close(ws) {
+          subscribedBySocket.delete(ws);
+        },
+      },
+    });
+    servers.push(server);
+    const serverUrl = `http://127.0.0.1:${server.port}`;
+
+    // Verify 4401 (session ended) AND channel-scoped Hub run.status_changed events.
+    const runtime1 = createHeadlessDesktopRuntime();
+    const tray1 = runtime1.createTray({ title: "Vanr" });
+    const client1 = new HttpAtWorkClient({
+      serverUrl,
+      workspaceId: "ws_hub",
+      getAuthHeaders: () => ({ cookie: cookieHeader }),
+      realtimeWebSocket: true,
+      realtimeReconnectBaseMs: 25,
+      realtimeReconnectMaxMs: 60,
+      random: () => 0.5,
+    });
+    const controller1 = new AtWorkTrayController({
+      tray: tray1,
+      client: client1,
+      runnerStatus: makeRunnerStatus("running"),
+      pollIntervalMs: 60_000,
+    });
+    controllers.push(controller1);
+
+    controller1.start();
+    await waitFor(
+      () =>
+        controller1.getSnapshot().status === "ok" &&
+        seenSubscribeFrames.includes("ch_general") &&
+        seenSubscribeFrames.includes("ch_eng"),
+      4_000,
+    );
+    expect(tray1.title).toBe("Vanr (1)");
+
+    // Hub publishes channel-only `run.status_changed` on ch_eng (NO workspace broadcast!) -> immediate refresh!
+    runsNow = [];
+    toChannel("ch_eng", { type: "run.status_changed", runId: "r1", agentId: "a1", status: "idle" });
+    await waitFor(() => controller1.getSnapshot().activeAgents.length === 0, 2_000);
+    expect(tray1.title).toBe("Vanr");
+
+    // Hub publishes channel-only `run.status_changed` on ch_general -> active count jumps to 1 immediately!
+    runsNow = [{ agentId: "a2", runId: "r2", status: "running", channelId: "ch_general" }];
+    toChannel("ch_general", { type: "run.status_changed", runId: "r2", agentId: "a2", status: "running" });
+    await waitFor(() => controller1.getSnapshot().activeAgents.length === 1, 2_000);
+    expect(tray1.title).toBe("Vanr (1)");
+
+    // Terminal 4401 (session ended) MUST immediately clear activeAgents and drop active count from tray title!
+    activeSockets[0]?.close(4401, "session ended");
+    await waitFor(() => controller1.getSnapshot().status === "auth_required", 2_000);
+    expect(controller1.getSnapshot().activeAgents).toEqual([]);
+    expect(controller1.getSnapshot().activeRuns).toEqual([]);
+    expect(tray1.title).toBe("Vanr");
+    expect(tray1.tooltip).toContain("Sign in required");
+
+    // Verify 4003 (removed from workspace) ALSO clears active count immediately!
+    const runtime2 = createHeadlessDesktopRuntime();
+    const tray2 = runtime2.createTray({ title: "Vanr" });
+    const client2 = new HttpAtWorkClient({
+      serverUrl,
+      workspaceId: "ws_hub",
+      getAuthHeaders: () => ({ cookie: cookieHeader }),
+      realtimeWebSocket: true,
+      realtimeReconnectBaseMs: 25,
+      realtimeReconnectMaxMs: 60,
+      random: () => 0.5,
+    });
+    const controller2 = new AtWorkTrayController({
+      tray: tray2,
+      client: client2,
+      runnerStatus: makeRunnerStatus("running"),
+      pollIntervalMs: 60_000,
+    });
+    controllers.push(controller2);
+
+    controller2.start();
+    await waitFor(() => controller2.getSnapshot().status === "ok" && activeSockets.length >= 2, 4_000);
+    expect(tray2.title).toBe("Vanr (1)");
+
+    activeSockets[1]?.close(4003, "removed");
+    await waitFor(() => controller2.getSnapshot().status === "auth_required", 2_000);
+    expect(controller2.getSnapshot().activeAgents).toEqual([]);
+    expect(tray2.title).toBe("Vanr");
+    expect(tray2.tooltip).toContain("Sign in required");
+
+    // Verify HTTP 401 poll failure ALSO clears prior active count immediately!
+    const runtime3 = createHeadlessDesktopRuntime();
+    const tray3 = runtime3.createTray({ title: "Vanr" });
+    const client3 = new HttpAtWorkClient({
+      serverUrl,
+      workspaceId: "ws_hub",
+      getAuthHeaders: () => ({ cookie: cookieHeader }),
+      realtimeWebSocket: false,
+    });
+    const controller3 = new AtWorkTrayController({
+      tray: tray3,
+      client: client3,
+      runnerStatus: makeRunnerStatus("running"),
+      pollIntervalMs: 60_000,
+    });
+    controllers.push(controller3);
+
+    controller3.start();
+    await waitFor(() => controller3.getSnapshot().status === "ok", 2_000);
+    expect(tray3.title).toBe("Vanr (1)");
+
+    httpAuthRevoked = true;
+    await controller3.refreshNow();
+    expect(controller3.getSnapshot().status).toBe("auth_required");
+    expect(controller3.getSnapshot().activeAgents).toEqual([]);
+    expect(tray3.title).toBe("Vanr");
+    expect(tray3.tooltip).toContain("Sign in required");
+  });
 });

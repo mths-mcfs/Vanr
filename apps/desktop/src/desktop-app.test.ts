@@ -418,11 +418,20 @@ describe("Electrobun adapter, webview sandboxing, setup/pairing UI, and DesktopA
     expect(mainWin.navigationRules).toEqual(buildWebviewNavigationRules({ serverUrl }));
 
     // User explicitly triggers pairing via setup RPC (using real apps/runner/src/main.ts CLI!).
-    const paired = await setupWin.invokeRpcRequest<SetupActionResult>("startPairing", {
+    // startPairing MUST return immediately (<200ms) so Electrobun's 1s RPC deadline is never hit.
+    const t0 = Date.now();
+    const pairStarted = await setupWin.invokeRpcRequest<SetupActionResult>("startPairing", {
       name: "First Run Runner",
       exec: false,
     });
-    expect(paired.ok).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(200);
+    expect(pairStarted.ok).toBe(true);
+    expect(pairStarted.started).toBe(true);
+    expect(pairStarted.state.pairingInProgress).toBe(true);
+    expect(pairStarted.state.pairingStatus).toBe("pairing");
+
+    await waitFor(() => app.getSetupState().pairingStatus === "paired", 6_000);
+    expect(app.getSetupState().pairingInProgress).toBe(false);
     expect(pairingHits).toBe(1);
     expect(app.currentConfig.workspaceId).toBe("ws_first");
     // Approval link opened inside the signed-in workspace window during pairing, then moved to the paired workspace.
@@ -435,6 +444,16 @@ describe("Electrobun adapter, webview sandboxing, setup/pairing UI, and DesktopA
           m.name === "stateChanged" &&
           payload?.pairingPrompt?.userCode === "JKL·456" &&
           payload?.pairingPrompt?.verificationUrl === `${serverUrl}/pair?code=JKL456`
+        );
+      }),
+    ).toBe(true);
+    expect(
+      setupWin.sentRpcMessages.some((m) => {
+        const payload = m.payload as { pairingStatus?: string; pairingInProgress?: boolean };
+        return (
+          m.name === "stateChanged" &&
+          payload?.pairingStatus === "paired" &&
+          payload?.pairingInProgress === false
         );
       }),
     ).toBe(true);
@@ -604,5 +623,142 @@ setInterval(() => {}, 1000);
     expect(process.listenerCount("SIGINT")).toBe(beforeSigint);
     expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm);
     expect(runtime.registeredShortcuts.size).toBe(0);
+  });
+
+  test("non-blocking startPairing RPC resolves immediately during a 3s+ approval delay and later pushes paired state", async () => {
+    const devCode = ["dev", "slow", "code", "1"].join("_");
+    const issuedTok = ["vanr", "slow", "tok", "1"].join("_");
+    let tokenPolls = 0;
+    const approveAt = Date.now() + 1_300;
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === "POST" && url.pathname === "/api/v1/runner-pairings") {
+          return Response.json({
+            deviceCode: devCode,
+            userCode: "DLY321",
+            verificationUrl: `${url.origin}/pair?code=DLY321`,
+            expiresIn: 60,
+            interval: 1.5,
+          });
+        }
+        if (req.method === "POST" && url.pathname === "/api/v1/runner-pairings/token") {
+          tokenPolls++;
+          if (Date.now() < approveAt) {
+            return Response.json({ error: { code: "authorization_pending" } }, { status: 400 });
+          }
+          return Response.json({
+            token: issuedTok,
+            runnerId: "runner_delayed_1",
+            name: "Delayed Approval Runner",
+            workspace: { id: "ws_delayed", name: "Delayed Workspace" },
+          });
+        }
+        if (req.method === "POST" && url.pathname === "/api/v1/runners/session") {
+          return Response.json({ error: { code: "runner.revoked" } }, { status: 401 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    servers.push(server);
+
+    const serverUrl = `http://127.0.0.1:${server.port}`;
+    const configDir = join(root, "delayed-pair-cfg");
+    const runtime = createHeadlessDesktopRuntime();
+    const app = new DesktopApp({
+      runtime,
+      configDir,
+      gracefulStopTimeoutMs: 500,
+    });
+    apps.push(app);
+    await app.start();
+
+    const setupWin = runtime.windows[0];
+    if (!setupWin) throw new Error("Expected setup window");
+
+    // Start pairing via RPC: MUST return well under 200ms (never hitting Electrobun's 1s RPC deadline).
+    const t0 = Date.now();
+    const started = await setupWin.invokeRpcRequest<SetupActionResult>("startPairing", {
+      serverUrl,
+      name: "Delayed Approval Runner",
+      exec: false,
+    });
+    const rpcDurationMs = Date.now() - t0;
+    expect(rpcDurationMs).toBeLessThan(200);
+    expect(started.ok).toBe(true);
+    expect(started.started).toBe(true);
+    expect(started.state.pairingInProgress).toBe(true);
+    expect(started.state.pairingStatus).toBe("pairing");
+
+    // Prompt arrives while approval is still pending (>1s later).
+    await waitFor(() => app.getSetupState().pairingPrompt?.userCode === "DLY·321", 4_000);
+    expect(app.getSetupState().pairingInProgress).toBe(true);
+    expect(app.getSetupState().pairingError).toBeNull();
+
+    // After the delayed approval succeeds, setup state transitions cleanly to paired.
+    await waitFor(() => app.getSetupState().pairingStatus === "paired", 6_000);
+    expect(tokenPolls).toBeGreaterThanOrEqual(1);
+    expect(app.getSetupState().pairingInProgress).toBe(false);
+    expect(app.getSetupState().pairingError).toBeNull();
+    expect(app.getSetupState().runner.paired).toBe(true);
+    expect(app.getSetupState().runner.runnerId).toBe("runner_delayed_1");
+  });
+
+  test("before-quit during an active pending pairing immediately cancels and reaps the pairing child", async () => {
+    const pairPidFile = join(root, "quit-during-pair.pid");
+    const pendingPairStub = join(root, "pending-pair-stub.ts");
+    writeFileSync(
+      pendingPairStub,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pairPidFile)}, String(process.pid));
+console.log("Code: QUT·111");
+console.log("Open http://127.0.0.1:4123/pair?code=QUT111");
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const configDir = join(root, "quit-pair-cfg");
+    const runtime = createHeadlessDesktopRuntime();
+    const app = new DesktopApp({
+      runtime,
+      configDir,
+      runnerEntry: pendingPairStub,
+      gracefulStopTimeoutMs: 150,
+    });
+    apps.push(app);
+    await app.start();
+
+    const setupWin = runtime.windows[0];
+    if (!setupWin) throw new Error("Expected setup window");
+
+    const started = await setupWin.invokeRpcRequest<SetupActionResult>("startPairing", {
+      serverUrl: "http://127.0.0.1:4123",
+    });
+    expect(started.ok).toBe(true);
+    expect(started.started).toBe(true);
+
+    await waitFor(
+      () => app.getSetupState().pairingPrompt?.userCode === "QUT·111" && Bun.file(pairPidFile).size > 0,
+      4_000,
+    );
+    const pairChildPid = Number(readFileSync(pairPidFile, "utf8").trim());
+    const subreaperPid = app.supervisor.status().pid as number;
+    expect(isPidAlive(pairChildPid)).toBe(true);
+
+    const t0 = Date.now();
+    // Synchronous before-quit veto initiates async shutdown which MUST cancel pairing right away.
+    expect(runtime.quit()).toBe(false);
+    expect(runtime.quitCalled).toBe(false);
+
+    await waitFor(() => runtime.quitCalled, 2_000);
+    const quitDurationMs = Date.now() - t0;
+    expect(quitDurationMs).toBeLessThan(1_000);
+    expect(isPidAlive(pairChildPid)).toBe(false);
+    expect(isPidAlive(subreaperPid)).toBe(false);
   });
 });
