@@ -147,6 +147,13 @@ export interface RuntimePort {
     fence?: RunFence;
     /** Read once the run took the message: false (the work is no longer this attempt's) stops it, `fenced`. */
     admit?: () => Promise<boolean>;
+    /**
+     * Optional isolated admission scope appended to `(agent, channel, thread)` so automated external bridge runs
+     * never share an admission queue or get steered by internal staff messages in the same thread.
+     */
+    admissionScope?: string;
+    /** Optional predicate restricting which thread history rows are included in the model prompt. */
+    historyFilter?: (row: MessageRow) => boolean;
   }): Promise<
     | { ok: true; runId: string; done: Promise<void> }
     | { ok: false; code: "budget" | "personal_plan" | "busy" | "fenced" | "archived" }

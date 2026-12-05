@@ -118,6 +118,7 @@ export const messages = pgTable(
     createdAt: createdAt(),
   },
   (t) => [
+    unique("messages_workspace_channel_id_uq").on(t.workspaceId, t.channelId, t.id),
     index("messages_channel_idx").on(t.channelId, t.createdAt),
     index("messages_thread_idx").on(t.threadId, t.createdAt),
     uniqueIndex("messages_client_uq").on(t.channelId, t.authorId, t.clientId),

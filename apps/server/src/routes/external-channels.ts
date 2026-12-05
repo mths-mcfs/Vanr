@@ -102,6 +102,8 @@ async function readRawBytes(req: Request, limit: number): Promise<Uint8Array> {
 
 async function handleInboundWebhook(c: Ctx, pathToken?: string) {
   const rawBytes = await readRawBytes(c.req.raw, MAX_EXTERNAL_WEBHOOK_BODY);
+  const forwarded = c.req.header("x-forwarded-for")?.split(",")[0]?.trim();
+  const clientKey = forwarded || c.req.header("x-real-ip")?.trim() || "direct";
   const out = await receiveExternalChannelWebhook(
     c.get("deps"),
     param(c, "bridgeId"),
@@ -112,6 +114,7 @@ async function handleInboundWebhook(c: Ctx, pathToken?: string) {
       zapiSecret: c.req.header("x-zapi-webhook-secret"),
       webhookSecret: c.req.header("x-webhook-secret"),
       authorization: c.req.header("authorization"),
+      clientKey,
       ...(pathToken !== undefined ? { pathToken } : {}),
     },
     rawBytes,

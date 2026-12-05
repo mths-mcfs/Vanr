@@ -249,9 +249,12 @@ export interface MessageMeta {
   /** External messaging bridge provenance (Chatwoot, UAZAPI, Z-API). */
   externalChannel?: {
     bridgeId: string;
+    destinationEpoch?: number;
     provider: ExternalChannelProvider;
     externalEventId: string;
     conversationId?: string | null;
+    chatId?: string | null;
+    isGroup?: boolean;
     senderId: string;
     senderName?: string | null;
     injectionSignals?: InjectionSignal[];

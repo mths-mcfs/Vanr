@@ -110,6 +110,36 @@ function pinned(url: URL, ip: string, init: RequestInit): [string, RequestInit] 
 }
 
 /**
+ * Resolves and SSRF-validates `url` once, returning a prepared IP-pinned sender so callers can run a final
+ * synchronized revocation/authorization gate AFTER async DNS completes and immediately before launching HTTP.
+ */
+export async function preparePinnedRequest(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  policy: NetPolicy,
+): Promise<{ checked: URL; send: () => Promise<Response> }> {
+  const raw: typeof fetch = (fetchFn as { [UNGUARDED]?: typeof fetch })[UNGUARDED] ?? fetchFn;
+  const checked = parseServerUrl(url, policy.allowPrivate, policy.allowPlaintext);
+  if (init.signal?.aborted) throw init.signal.reason ?? new DOMException("Aborted", "AbortError");
+  const ip = await raceSignal(
+    resolveHost(checked.hostname, policy.allowPrivate, "blocked_host", policy.resolve ?? systemResolver),
+    init.signal,
+  );
+  if (init.signal?.aborted) throw init.signal.reason ?? new DOMException("Aborted", "AbortError");
+  const [target, sent] = pinned(checked, ip, { ...init, redirect: "manual" });
+  return {
+    checked,
+    send: () => {
+      if (sent.signal?.aborted) {
+        return Promise.reject(sent.signal.reason ?? new DOMException("Aborted", "AbortError"));
+      }
+      return raw(target, sent);
+    },
+  };
+}
+
+/**
  * fetch for outside servers. Every address goes through the `checkServerUrl` rule: the request and also each
  * redirect, followed here by hand. Without this, a remote server points ours at the internal network through
  * what it returns (OAuth metadata, client registration, `Location`). Only `CROSS_ORIGIN_HEADERS` follow to

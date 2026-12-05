@@ -1,15 +1,22 @@
 // External messaging channel bridges (Chatwoot, UAZAPI, Z-API):
-// - Admin-only (`configure`) management with channel ACL, agent visibility/audience, and personal-plan checks.
-// - Destination-bound credentials (rejects credential-bearing baseUrl; changing destination requires new tokens).
+// - Admin-only (`configure`) management with channel ACL, agent visibility/audience, and personal-plan checks
+//   on create, EVERY traffic-affecting PATCH, and secret rotation (transferring live authority to the editor,
+//   while keeping disable/pause/delete allowed for workspace admins).
+// - Destination-bound credentials + monotonic `destination_epoch` on destination/instance changes so new
+//   destinations never inherit old thread mappings or deduplication namespaces.
 // - Transactional FOR UPDATE serialization with monotonic `version` on PATCH and secret rotation.
 // - Provider-accurate fail-closed inbound auth: Chatwoot HMAC-SHA256 (`timestamp.rawBytes` + skew),
 //   UAZAPI/Z-API constant-time path-embedded token or header secret verification.
-// - Atomic receipt + message commit inside a single transaction (recoverable on partial failure).
-// - Strict per-conversation thread isolation + per-conversation auto-reply serialization so external contacts
-//   never read main-feed channel history or share an agent run.
-// - Re-verification of bridge revocation, version, allowlist, and channel/agent/creator ACLs at outbound dispatch.
-// - Bounded response streaming (16 KiB cap), no credential-forwarding redirects (`redirect: "manual"`),
-//   SSRF-guarded outbound calls (`integrations/net.ts`), and per-bridge inbound/outbound rate & concurrency limits.
+// - Bounded, TTL-pruned unauthenticated admission limiter (keyed by client IP, never permanent unknown bridgeIds);
+//   per-bridge authenticated rate & concurrency quota charged ONLY AFTER authentication succeeds.
+// - Atomic receipt + message + recoverable outbound intent commit inside a single transaction, with CAS-claimed
+//   replay recovery and `recoverPendingExternalDeliveries` sweep without message duplication or double-send.
+// - Strict per-conversation thread isolation (account-scoped Chatwoot keys, UAZAPI/Z-API `chatId` keys, explicit
+//   group chat policy), isolated `runtime.ts` admission scope + filtered prompt history so internal staff turns
+//   never steer or leak into outbound customer replies.
+// - Fenced outbound handoff: async DNS + SSRF validation runs BEFORE a final synchronized revocation/version/ACL
+//   gate immediately before the pinned HTTP send, plus per-bridge active AbortControllers aborted immediately on
+//   PATCH, secret rotation, or DELETE.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type {
   CreateExternalChannelBridgeInput,
@@ -25,7 +32,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { injectionNotice, injectionSignals } from "@vanr/engine/injection";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { agentInWorkspace, requireActiveAgent } from "../agents";
 import { agentCanPost, canReadChannel } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
@@ -34,7 +41,7 @@ import { log } from "../logger";
 import { postMessage } from "../messages";
 import { personalPlanError, requireCanTalk, withPlanOwner } from "../runners/plans";
 import { talkBlock } from "../runtime/route";
-import { checkServerUrl, guardedFetch, netPolicy, type Resolver } from "./net";
+import { checkServerUrl, netPolicy, preparePinnedRequest, type Resolver } from "./net";
 import { outsideText } from "./outside-text";
 
 const {
@@ -50,6 +57,7 @@ const {
 
 export type ExternalChannelBridgeRow = typeof externalChannelBridges.$inferSelect;
 export type ExternalChannelEventRow = typeof externalChannelEvents.$inferSelect;
+type ExternalChannelOutboundPayload = NonNullable<ExternalChannelEventRow["outboundPayloadJson"]>;
 
 /** Maximum webhook payload size (256 KiB); larger bodies are rejected with 413 before buffering. */
 export const MAX_EXTERNAL_WEBHOOK_BODY = 256 * 1024;
@@ -66,56 +74,119 @@ export const MAX_ALLOWLIST_ENTRIES = 200;
 /** Bounded outbound retry attempts on transient network / 5xx / 429 failures. */
 const DEFAULT_MAX_OUTBOUND_ATTEMPTS = 3;
 const DEFAULT_OUTBOUND_RETRY_MS = 250;
+/** Lease duration for a claimed pending outbound delivery before recovery may reclaim it. */
+const DEFAULT_OUTBOUND_CLAIM_LEASE_MS = 60_000;
 
 export interface ExternalChannelLimits {
+  unauthMaxPerWindow: number;
+  unauthWindowMs: number;
+  unauthMaxBuckets: number;
   inboundMaxPerWindow: number;
   inboundWindowMs: number;
   inboundMaxConcurrent: number;
+  inboundMaxBuckets: number;
   outboundMaxPerWindow: number;
   outboundWindowMs: number;
+  outboundMaxBuckets: number;
   maxOutboundAttempts: number;
   outboundRetryDelayMs: number;
+  outboundClaimLeaseMs: number;
 }
 
 const DEFAULT_LIMITS: ExternalChannelLimits = {
+  unauthMaxPerWindow: 120,
+  unauthWindowMs: 60_000,
+  unauthMaxBuckets: 2048,
   inboundMaxPerWindow: 60,
   inboundWindowMs: 60_000,
   inboundMaxConcurrent: 8,
+  inboundMaxBuckets: 4096,
   outboundMaxPerWindow: 30,
   outboundWindowMs: 60_000,
+  outboundMaxBuckets: 4096,
   maxOutboundAttempts: DEFAULT_MAX_OUTBOUND_ATTEMPTS,
   outboundRetryDelayMs: DEFAULT_OUTBOUND_RETRY_MS,
+  outboundClaimLeaseMs: DEFAULT_OUTBOUND_CLAIM_LEASE_MS,
 };
 
 let activeLimits: ExternalChannelLimits = { ...DEFAULT_LIMITS };
-const inboundWindows = new Map<string, number[]>();
-const inboundInFlight = new Map<string, number>();
-const outboundWindows = new Map<string, number[]>();
-/** Serializes auto-reply runs per `(bridgeId, externalConversationKey)` while keeping distinct contacts parallel. */
-const conversationQueues = new Map<string, Promise<void>>();
+let rateCheckCounter = 0;
 
-/** Test hook to configure deterministic rate/retry limits without wall-clock sleeps. */
+/** Bounded, TTL-pruned admission limiter for unauthenticated requests (keyed by client IP, never bridgeId). */
+const unauthWindows = new Map<string, number[]>();
+/** Bounded, TTL-pruned per-bridge rate window charged ONLY AFTER webhook authentication succeeds. */
+const inboundWindows = new Map<string, number[]>();
+/** In-flight authenticated webhook counter per bridge. */
+const inboundInFlight = new Map<string, number>();
+/** Bounded, TTL-pruned per-bridge outbound rate window. */
+const outboundWindows = new Map<string, number[]>();
+/** Serializes work per `(bridgeId, destinationEpoch, externalConversationKey)` while keeping contacts parallel. */
+const conversationQueues = new Map<string, Promise<void>>();
+/** In-process active claim guard preventing overlapping workers for the same `external_channel_events.id`. */
+const activeEventClaims = new Set<string>();
+/** Active outbound AbortControllers per bridge so PATCH/rotate/DELETE abort in-flight DNS & HTTP immediately. */
+const activeBridgeControllers = new Map<string, Set<AbortController>>();
+
+/** Test hook to configure deterministic rate/retry/lease limits without wall-clock sleeps. */
 export function configureExternalChannelLimitsForTest(patch?: Partial<ExternalChannelLimits>): void {
   activeLimits = patch ? { ...DEFAULT_LIMITS, ...patch } : { ...DEFAULT_LIMITS };
+  unauthWindows.clear();
   inboundWindows.clear();
   inboundInFlight.clear();
   outboundWindows.clear();
+  rateCheckCounter = 0;
 }
 
-function consumeRateWindow(
+/** Read-only test inspection helper for rate limiter bounding & capacity isolation assertions. */
+export function getExternalChannelRateLimiterStatsForTest(): {
+  unauthBucketCount: number;
+  inboundBucketCount: number;
+  inboundInFlightCount: number;
+  outboundBucketCount: number;
+} {
+  return {
+    unauthBucketCount: unauthWindows.size,
+    inboundBucketCount: inboundWindows.size,
+    inboundInFlightCount: inboundInFlight.size,
+    outboundBucketCount: outboundWindows.size,
+  };
+}
+
+function pruneExpiredBuckets(map: Map<string, number[]>, cutoff: number): void {
+  for (const [k, timestamps] of map) {
+    const newest = timestamps[timestamps.length - 1];
+    if (newest === undefined || newest <= cutoff) {
+      map.delete(k);
+    }
+  }
+}
+
+function consumeBoundedRateWindow(
   map: Map<string, number[]>,
   key: string,
   nowMs: number,
   windowMs: number,
   max: number,
+  maxBuckets: number,
 ): boolean {
   const cutoff = nowMs - windowMs;
-  const list = (map.get(key) ?? []).filter((t) => t > cutoff);
+  rateCheckCounter = (rateCheckCounter + 1) & 0x3f;
+  if (rateCheckCounter === 0 || map.size >= maxBuckets) {
+    pruneExpiredBuckets(map, cutoff);
+  }
+  const existing = map.get(key);
+  if (!existing && map.size >= maxBuckets) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  const list = (existing ?? []).filter((t) => t > cutoff);
   if (list.length >= max) {
+    map.delete(key);
     map.set(key, list);
     return false;
   }
   list.push(nowMs);
+  map.delete(key);
   map.set(key, list);
   return true;
 }
@@ -135,6 +206,45 @@ function enqueueConversationWork<T>(key: string, work: () => Promise<T>): Promis
   return next;
 }
 
+class BridgeRevokedAbortError extends Error {
+  constructor(readonly reason: string) {
+    super(`Bridge revoked: ${reason}`);
+    this.name = "BridgeRevokedAbortError";
+  }
+}
+
+function registerBridgeAbortController(bridgeId: string): {
+  controller: AbortController;
+  release: () => void;
+} {
+  const controller = new AbortController();
+  let set = activeBridgeControllers.get(bridgeId);
+  if (!set) {
+    set = new Set();
+    activeBridgeControllers.set(bridgeId, set);
+  }
+  set.add(controller);
+  return {
+    controller,
+    release: () => {
+      const current = activeBridgeControllers.get(bridgeId);
+      if (!current) return;
+      current.delete(controller);
+      if (current.size === 0) activeBridgeControllers.delete(bridgeId);
+    },
+  };
+}
+
+function abortInFlightBridgeWork(bridgeId: string, reason: string): void {
+  const set = activeBridgeControllers.get(bridgeId);
+  if (!set || set.size === 0) return;
+  for (const controller of [...set]) {
+    if (!controller.signal.aborted) {
+      controller.abort(new BridgeRevokedAbortError(reason));
+    }
+  }
+}
+
 export interface ExternalChannelSecrets {
   apiToken: string;
   webhookSecret: string;
@@ -147,8 +257,12 @@ export interface ExternalChannelSecrets {
 export interface ExternalChannelRuntimeOpts {
   fetch?: typeof fetch;
   resolve?: Resolver;
-  /** Test hook injected right before outbound dispatch to simulate mid-run state changes or crashes. */
+  /** Test hook injected right after atomic receipt commit and before scheduling outbound dispatch. */
+  afterReceiptCommit?: () => Promise<void>;
+  /** Test hook injected right before outbound dispatch starts (after agent run completes). */
   beforeOutboundDispatch?: () => Promise<void>;
+  /** Test hook injected right after async DNS resolves and immediately before the final pre-send gate. */
+  afterDnsBeforeSend?: () => Promise<void>;
 }
 
 const sealers = new Map<string, Sealer>();
@@ -211,17 +325,18 @@ function timingSafeHexDigestEqual(providedHex: string, expectedHex: string): boo
 }
 
 /**
- * Canonicalizes an external sender identifier (WhatsApp JID, phone number, email, or contact ID)
- * for allowlist storage and matching. Strips WhatsApp JID suffixes and phone punctuation.
+ * Canonicalizes an external sender or chat identifier (1:1 WhatsApp JID, phone number, email, or contact ID)
+ * for allowlist storage and matching. Strips individual JID suffixes (`@s.whatsapp.net`, `@c.us`, `@lid`)
+ * while preserving group JIDs (`@g.us`) intact so group chats never collide with individual phone numbers.
  */
 export function normalizeExternalSender(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
-  const withoutJid = trimmed.replace(/@(?:s\.whatsapp\.net|c\.us|lid|g\.us)$/i, "");
-  if (withoutJid.includes("@")) return withoutJid.toLowerCase();
-  const digits = withoutJid.replace(/\D/g, "");
-  if (/^\+?[\d\s().-]+$/.test(withoutJid) && digits.length >= 7) return digits;
-  return withoutJid.toLowerCase();
+  const withoutIndividualJid = trimmed.replace(/@(?:s\.whatsapp\.net|c\.us|lid)$/i, "");
+  if (withoutIndividualJid.includes("@")) return withoutIndividualJid.toLowerCase();
+  const digits = withoutIndividualJid.replace(/\D/g, "");
+  if (/^\+?[\d\s().-]+$/.test(withoutIndividualJid) && digits.length >= 7) return digits;
+  return withoutIndividualJid.toLowerCase();
 }
 
 export function normalizeAllowlist(entries: readonly string[] | undefined): string[] {
@@ -239,12 +354,34 @@ export function normalizeAllowlist(entries: readonly string[] | undefined): stri
   return out;
 }
 
-/** Empty allowlist is default-deny: outbound auto-replies require an explicit normalized sender match. */
+/** Empty allowlist is default-deny: outbound auto-replies require an explicit normalized match. */
 export function isSenderAllowlisted(allowlist: readonly string[], senderId: string): boolean {
   if (allowlist.length === 0) return false;
   const target = normalizeExternalSender(senderId);
   if (!target) return false;
   return allowlist.some((entry) => normalizeExternalSender(entry) === target);
+}
+
+/**
+ * Evaluates whether outbound auto-reply is permitted for an inbound event:
+ * - Group chats are default-deny: an individual participant's phone in `allowlist` NEVER authorizes
+ *   replying into a multi-party group chat; the group `chatId` itself (e.g. `120363...@g.us`) must be
+ *   explicitly allowlisted.
+ * - 1:1 chats require an allowlist match on the normalized sender (or 1:1 `chatId`).
+ */
+export function checkOutboundAllowlist(
+  allowlist: readonly string[],
+  event: Pick<NormalizedInboundEvent, "senderId" | "chatId" | "isGroup">,
+): { allowed: true } | { allowed: false; reason: string } {
+  if (event.isGroup) {
+    if (event.chatId && isSenderAllowlisted(allowlist, event.chatId)) {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: "group_chat_not_allowlisted" };
+  }
+  if (isSenderAllowlisted(allowlist, event.senderId)) return { allowed: true };
+  if (event.chatId && isSenderAllowlisted(allowlist, event.chatId)) return { allowed: true };
+  return { allowed: false, reason: "sender_not_allowlisted" };
 }
 
 export function webhookUrlFor(deps: AppDeps, bridgeId: string): string {
@@ -294,16 +431,6 @@ export function toExternalChannelBridge(
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
-}
-
-function makeGuardedFetch(deps: AppDeps, opts?: ExternalChannelRuntimeOpts): typeof fetch {
-  const policy = netPolicy(deps.config.integrations);
-  return guardedFetch(
-    opts?.fetch ?? deps.fetchExternal,
-    policy.allowPrivate,
-    opts?.resolve ?? policy.resolve,
-    policy.allowPlaintext,
-  );
 }
 
 /**
@@ -365,30 +492,47 @@ export async function readCappedResponseText(
   return Buffer.concat(chunks, size).toString("utf8");
 }
 
+type PreSendGateResult = { ok: true } | { ok: false; reason: string; deleted: boolean };
+
 /**
- * Executes an outbound provider HTTP call with `redirect: "manual"` so credentials and reply bodies are NEVER
- * forwarded on 301/302/307/308 redirects, while still validating redirect targets against SSRF policy.
+ * Executes an outbound provider HTTP call with:
+ * 1. Async DNS resolution & SSRF IP pinning FIRST (`preparePinnedRequest`), racing against `init.signal`.
+ * 2. Optional `beforeSend` synchronized authorization/revocation gate AFTER DNS finishes and immediately
+ *    before the pinned HTTP send (closing the DNS-time TOCTOU window).
+ * 3. `redirect: "manual"` so credentials and reply bodies are NEVER forwarded on 3xx redirects, while still
+ *    validating any `Location` header against SSRF policy.
  */
 async function sendProviderRequest(
   deps: AppDeps,
   url: string,
   init: RequestInit,
   opts?: ExternalChannelRuntimeOpts,
-): Promise<Response> {
-  const send = makeGuardedFetch(deps, opts);
-  const res = await send(url, { ...init, redirect: "manual" });
+  beforeSend?: () => Promise<PreSendGateResult>,
+): Promise<{ kind: "response"; res: Response } | { kind: "revoked"; reason: string; deleted: boolean }> {
+  const basePolicy = netPolicy(deps.config.integrations);
+  const policy = { ...basePolicy, ...(opts?.resolve ? { resolve: opts.resolve } : {}) };
+  const prepared = await preparePinnedRequest(opts?.fetch ?? deps.fetchExternal, url, init, policy);
+
+  if (opts?.afterDnsBeforeSend) {
+    await opts.afterDnsBeforeSend();
+  }
+  if (beforeSend) {
+    const gate = await beforeSend();
+    if (!gate.ok) {
+      return { kind: "revoked", reason: gate.reason, deleted: gate.deleted };
+    }
+  }
+  if (init.signal?.aborted) {
+    throw init.signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+
+  const res = await prepared.send();
   if (res.status >= 300 && res.status < 400) {
     const location = res.headers.get("location");
     res.body?.cancel().catch(() => {});
     if (location) {
-      const policy = netPolicy(deps.config.integrations);
       const target = new URL(location, url);
-      await checkServerUrl(
-        target.toString(),
-        policy.allowPrivate,
-        opts?.resolve ?? policy.resolve,
-        policy.allowPlaintext,
-      );
+      await checkServerUrl(target.toString(), policy.allowPrivate, policy.resolve, policy.allowPlaintext);
     }
     throw new HttpError(
       400,
@@ -396,7 +540,7 @@ async function sendProviderRequest(
       "Redirects are not allowed on external channel API requests",
     );
   }
-  return res;
+  return { kind: "response", res };
 }
 
 /** Enforces channel read/write ACL, active agent, non-personal-plan, and agent audience checks for admin CRUD. */
@@ -437,21 +581,22 @@ type LiveAuthorization =
       channel: typeof channels.$inferSelect;
       agent: typeof agents.$inferSelect;
     }
-  | { ok: false; reason: string; inboundBlocked: boolean };
+  | { ok: false; reason: string };
 
 /**
  * Re-verifies bridge authorization at use time (webhook arrival AND outbound dispatch):
- * - Bridge creator must still be an active workspace member with `configure` permission and channel access
- *   (NEVER falls back to an arbitrary workspace owner).
+ * - Acting owner (`createdBy`) must still be an active workspace member with `configure` permission and
+ *   channel read access (NEVER falls back to an arbitrary workspace owner).
  * - Target channel must still exist, be unarchived, and allow the agent to post (`agentCanPost`).
- * - Target agent must still be unarchived, NOT bound to any human's personal plan, and reachable by creator.
+ * - Target agent must still exist, be unarchived, NOT bound to any human's personal plan, and reachable by
+ *   `createdBy`. Any failure blocks BOTH inbound posting under the agent's identity AND outbound dispatch.
  */
 async function verifyBridgeAuthorizationAtUse(
   db: Db,
   bridge: ExternalChannelBridgeRow,
 ): Promise<LiveAuthorization> {
   if (!bridge.createdBy) {
-    return { ok: false, reason: "creator_missing", inboundBlocked: true };
+    return { ok: false, reason: "creator_missing" };
   }
   const [creator] = await db
     .select({ role: members.role })
@@ -459,7 +604,7 @@ async function verifyBridgeAuthorizationAtUse(
     .where(and(eq(members.workspaceId, bridge.workspaceId), eq(members.userId, bridge.createdBy)))
     .limit(1);
   if (!creator || !can(creator.role, "configure")) {
-    return { ok: false, reason: "creator_unauthorized", inboundBlocked: true };
+    return { ok: false, reason: "creator_unauthorized" };
   }
 
   const [channel] = await db
@@ -467,7 +612,7 @@ async function verifyBridgeAuthorizationAtUse(
     .from(channels)
     .where(and(eq(channels.id, bridge.channelId), eq(channels.workspaceId, bridge.workspaceId)));
   if (!channel || channel.archivedAt !== null || channel.kind !== "channel") {
-    return { ok: false, reason: "channel_unavailable", inboundBlocked: true };
+    return { ok: false, reason: "channel_unavailable" };
   }
   if (
     !(await canReadChannel(db, {
@@ -476,7 +621,7 @@ async function verifyBridgeAuthorizationAtUse(
       channelId: channel.id,
     }))
   ) {
-    return { ok: false, reason: "creator_channel_access_revoked", inboundBlocked: true };
+    return { ok: false, reason: "creator_channel_access_revoked" };
   }
 
   const [agent] = await db
@@ -484,20 +629,20 @@ async function verifyBridgeAuthorizationAtUse(
     .from(agents)
     .where(and(eq(agents.id, bridge.agentId), eq(agents.workspaceId, bridge.workspaceId)));
   if (!agent) {
-    return { ok: false, reason: "agent_unavailable", inboundBlocked: true };
+    return { ok: false, reason: "agent_unavailable" };
   }
   if (!(await agentCanPost(db, channel, agent.id))) {
-    return { ok: false, reason: "agent_not_in_channel", inboundBlocked: true };
+    return { ok: false, reason: "agent_not_in_channel" };
   }
   if (agent.archivedAt !== null) {
-    return { ok: false, reason: "agent_archived", inboundBlocked: false };
+    return { ok: false, reason: "agent_archived" };
   }
   const talker = await withPlanOwner(db, agent);
   if (talker.planOwnerUserId !== null) {
-    return { ok: false, reason: "agent_personal_plan", inboundBlocked: false };
+    return { ok: false, reason: "agent_personal_plan" };
   }
   if (talkBlock(talker, bridge.createdBy) !== null) {
-    return { ok: false, reason: "agent_audience_restricted", inboundBlocked: false };
+    return { ok: false, reason: "agent_audience_restricted" };
   }
   return { ok: true, channel, agent };
 }
@@ -577,6 +722,7 @@ export async function createExternalChannelBridge(
       autoReplyEnabled: input.autoReplyEnabled ?? false,
       enabled: input.enabled ?? true,
       version: 1,
+      destinationEpoch: 1,
       createdBy: me.userId,
       createdAt: now,
       updatedAt: now,
@@ -604,7 +750,7 @@ export async function updateExternalChannelBridge(
       ? await normalizeAndValidateBaseUrl(deps, preExisting.provider, input.baseUrl, opts)
       : undefined;
 
-  return deps.db.transaction(async (tx) => {
+  const result = await deps.db.transaction(async (tx) => {
     const [existing] = await tx
       .select()
       .from(externalChannelBridges)
@@ -616,13 +762,25 @@ export async function updateExternalChannelBridge(
 
     const targetChannelId = input.channelId ?? existing.channelId;
     const targetAgentId = input.agentId ?? existing.agentId;
-    // Re-check channel & agent ACLs whenever channel/agent changes OR bridge is being enabled/auto-reply enabled.
-    if (
+
+    // Require full channel & agent resource authorization on EVERY traffic-affecting edit while keeping
+    // pause/disable (`enabled: false`, `autoReplyEnabled: false`) and label-only edits open to workspace admins
+    // even if the bound channel or agent is already archived/restricted.
+    const isTrafficAffecting =
       input.channelId !== undefined ||
       input.agentId !== undefined ||
+      input.baseUrl !== undefined ||
+      input.apiToken !== undefined ||
+      input.accountId !== undefined ||
+      input.inboxId !== undefined ||
+      input.instanceId !== undefined ||
+      input.clientToken !== undefined ||
+      input.webhookSecret !== undefined ||
+      input.allowlist !== undefined ||
       input.enabled === true ||
-      input.autoReplyEnabled === true
-    ) {
+      input.autoReplyEnabled === true;
+
+    if (isTrafficAffecting) {
       await assertAdminCanBindBridge(
         tx as unknown as Db,
         me.workspaceId,
@@ -701,6 +859,8 @@ export async function updateExternalChannelBridge(
         ...(input.allowlist !== undefined ? { allowlistJson: normalizeAllowlist(input.allowlist) } : {}),
         ...(input.autoReplyEnabled !== undefined ? { autoReplyEnabled: input.autoReplyEnabled } : {}),
         ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        ...(destinationChanged ? { destinationEpoch: existing.destinationEpoch + 1 } : {}),
+        ...(isTrafficAffecting ? { createdBy: me.userId } : {}),
         version: existing.version + 1,
         updatedAt: deps.now(),
       })
@@ -712,8 +872,20 @@ export async function updateExternalChannelBridge(
       )
       .returning();
     if (!updated) throw notFound("External channel bridge not found");
-    return toExternalChannelBridge(deps, updated, nextSecrets);
+    return {
+      bridge: toExternalChannelBridge(deps, updated, nextSecrets),
+      abortReason:
+        input.enabled === false
+          ? "bridge_paused"
+          : input.autoReplyEnabled === false
+            ? "auto_reply_disabled"
+            : "bridge_config_changed",
+    };
   });
+
+  // Immediately cancel any in-flight DNS / outbound send for this bridge now that the new version committed.
+  abortInFlightBridgeWork(bridgeId, result.abortReason);
+  return result.bridge;
 }
 
 export async function rotateExternalChannelSecret(
@@ -726,7 +898,7 @@ export async function rotateExternalChannelSecret(
   if (webhookSecret.length < 16) {
     throw badRequest("Webhook secret must be at least 16 characters", { field: "webhookSecret" });
   }
-  return deps.db.transaction(async (tx) => {
+  const rotated = await deps.db.transaction(async (tx) => {
     const [existing] = await tx
       .select()
       .from(externalChannelBridges)
@@ -736,6 +908,15 @@ export async function rotateExternalChannelSecret(
       .for("update");
     if (!existing) throw notFound("External channel bridge not found");
 
+    // Secret rotation is traffic-affecting: enforce channel & agent ACLs and update live authority.
+    await assertAdminCanBindBridge(
+      tx as unknown as Db,
+      me.workspaceId,
+      me.userId,
+      existing.channelId,
+      existing.agentId,
+    );
+
     const currentSecrets = openSecrets(deps, existing.sealedSecret);
     const nextSecrets: ExternalChannelSecrets = { ...currentSecrets, webhookSecret };
     const [updated] = await tx
@@ -743,6 +924,7 @@ export async function rotateExternalChannelSecret(
       .set({
         sealedSecret: sealSecrets(deps, nextSecrets),
         webhookSecretHash: sha256Hex(webhookSecret),
+        createdBy: me.userId,
         version: existing.version + 1,
         updatedAt: deps.now(),
       })
@@ -760,6 +942,9 @@ export async function rotateExternalChannelSecret(
       tokenizedWebhookUrl: tokenizedWebhookUrlFor(deps, updated.provider, updated.id, webhookSecret),
     };
   });
+
+  abortInFlightBridgeWork(bridgeId, "bridge_config_changed");
+  return rotated;
 }
 
 export async function deleteExternalChannelBridge(
@@ -773,6 +958,9 @@ export async function deleteExternalChannelBridge(
     .where(
       and(eq(externalChannelBridges.id, existing.id), eq(externalChannelBridges.workspaceId, me.workspaceId)),
     );
+  abortInFlightBridgeWork(existing.id, "bridge_deleted");
+  inboundWindows.delete(existing.id);
+  outboundWindows.delete(existing.id);
 }
 
 function zapiEndpointBase(baseUrl: string, secrets: ExternalChannelSecrets): string {
@@ -810,12 +998,16 @@ export async function testExternalChannelBridge(
   }
 
   try {
-    const res = await sendProviderRequest(
+    const out = await sendProviderRequest(
       deps,
       url,
       { method: "GET", headers, signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS) },
       opts,
     );
+    if (out.kind === "revoked") {
+      return { ok: false, status: null, message: out.reason };
+    }
+    const { res } = out;
     if (res.ok) {
       res.body?.cancel().catch(() => {});
       return { ok: true, status: res.status, message: "Connection verified" };
@@ -849,6 +1041,8 @@ export interface InboundWebhookHeaders {
   authorization?: string | null;
   /** Path-embedded webhook token from `POST /api/v1/hooks/external-channels/:bridgeId/:token` (UAZAPI & Z-API). */
   pathToken?: string | null;
+  /** Client network key (e.g. IP) for the bounded unauthenticated admission limiter. */
+  clientKey?: string | null;
 }
 
 function bearerToken(auth: string | null | undefined): string | null {
@@ -942,7 +1136,9 @@ export interface NormalizedInboundEvent {
   senderId: string;
   senderName: string | null;
   conversationId: string | null;
+  chatId: string | null;
   accountId: string | null;
+  isGroup: boolean;
   text: string;
 }
 
@@ -1006,7 +1202,9 @@ function parseChatwootPayload(payload: Record<string, unknown>): ParseEventResul
       senderId,
       senderName: asString(sender?.name) || null,
       conversationId: asString(conversation?.id ?? payload.conversation_id) || null,
+      chatId: null,
       accountId: asString(account?.id ?? payload.account_id) || null,
+      isGroup: false,
       text,
     },
   };
@@ -1041,20 +1239,29 @@ function parseUazapiPayload(payload: Record<string, unknown>): ParseEventResult 
   if (!text) {
     return { kind: "ignore", reason: "empty_text" };
   }
+  const chatId = asString(msg.chatid ?? msg.chatId ?? payload.chatid ?? payload.chatId) || null;
   const senderId = asString(
-    msg.sender ?? msg.chatid ?? msg.chatId ?? msg.phone ?? payload.phone ?? payload.from,
+    msg.sender ?? msg.participant ?? msg.phone ?? payload.phone ?? payload.from ?? chatId,
   );
   if (!senderId) {
     return { kind: "invalid", message: "Missing UAZAPI sender identifier" };
   }
+  const isGroup =
+    msg.isGroup === true ||
+    msg.is_group === true ||
+    payload.isGroup === true ||
+    (chatId !== null && /@g\.us$/i.test(chatId)) ||
+    /@g\.us$/i.test(senderId);
   return {
     kind: "message",
     event: {
       externalEventId,
       senderId,
       senderName: asString(msg.senderName ?? msg.pushName ?? payload.senderName) || null,
-      conversationId: asString(msg.chatid ?? msg.chatId) || senderId,
+      conversationId: chatId || senderId,
+      chatId,
       accountId: null,
+      isGroup,
       text,
     },
   };
@@ -1077,7 +1284,16 @@ function parseZapiPayload(payload: Record<string, unknown>): ParseEventResult {
   if (!text) {
     return { kind: "ignore", reason: "empty_text" };
   }
-  const senderId = asString(payload.phone ?? payload.participantPhone ?? payload.from);
+  const chatId = asString(payload.chatId ?? payload.phone ?? payload.from) || null;
+  const isGroup =
+    payload.isGroup === true ||
+    (chatId !== null && /(?:@g\.us|-group)$/i.test(chatId)) ||
+    /(?:@g\.us|-group)$/i.test(asString(payload.phone));
+  const senderId = asString(
+    isGroup
+      ? (payload.participantPhone ?? payload.senderPhone ?? payload.phone)
+      : (payload.phone ?? payload.participantPhone ?? payload.from),
+  );
   if (!senderId) {
     return { kind: "invalid", message: "Missing Z-API sender phone" };
   }
@@ -1087,8 +1303,10 @@ function parseZapiPayload(payload: Record<string, unknown>): ParseEventResult {
       externalEventId,
       senderId,
       senderName: asString(payload.senderName ?? payload.chatName) || null,
-      conversationId: senderId,
+      conversationId: chatId || senderId,
+      chatId,
       accountId: null,
+      isGroup,
       text,
     },
   };
@@ -1111,15 +1329,36 @@ export function parseProviderWebhookPayload(
   return parseZapiPayload(record);
 }
 
-function conversationKeyFor(provider: ExternalChannelProvider, event: NormalizedInboundEvent): string {
+/**
+ * Computes the provider-accurate conversation key:
+ * - Chatwoot: scoped by `account.id` + `conversation.id` so distinct accounts never collide.
+ * - UAZAPI / Z-API: uses `group:<chatId>` for group chats and `chat:<normalizedChatId>` for 1:1 chats,
+ *   isolating groups from 1:1 conversations and distinct chats from one another.
+ */
+export function conversationKeyFor(
+  provider: ExternalChannelProvider,
+  event: Pick<NormalizedInboundEvent, "senderId" | "conversationId" | "chatId" | "accountId" | "isGroup">,
+  fallbackAccountId?: string,
+): string {
   const normalizedSender = normalizeExternalSender(event.senderId);
-  if (provider === "chatwoot" && event.conversationId) {
-    return `conv:${event.conversationId}`;
+  if (provider === "chatwoot") {
+    const accountId = event.accountId || fallbackAccountId || "";
+    const prefix = accountId ? `acct:${accountId}:` : "";
+    if (event.conversationId) return `${prefix}conv:${event.conversationId}`;
+    return `${prefix}sender:${normalizedSender}`;
+  }
+  if (event.isGroup) {
+    const groupId = (event.chatId || event.conversationId || event.senderId).trim().toLowerCase();
+    return `group:${groupId}`;
+  }
+  if (event.chatId) {
+    const normChat = normalizeExternalSender(event.chatId);
+    return `chat:${normChat || event.chatId.trim().toLowerCase()}`;
   }
   return `sender:${normalizedSender}`;
 }
 
-// ---- Outbound reply dispatcher (SSRF-guarded, no redirects, capped response, bounded retries) ----
+// ---- Outbound reply dispatcher (fenced DNS->gate->pinned send, no redirects, capped response, retries) ----
 
 export async function sendExternalChannelReply(
   deps: AppDeps,
@@ -1128,7 +1367,19 @@ export async function sendExternalChannelReply(
   event: NormalizedInboundEvent,
   replyText: string,
   opts?: ExternalChannelRuntimeOpts,
-): Promise<{ ok: boolean; status: number | null; retryable?: boolean; error?: string }> {
+  handoff?: {
+    signal?: AbortSignal;
+    beforeSend?: () => Promise<PreSendGateResult>;
+  },
+): Promise<{
+  ok: boolean;
+  status: number | null;
+  retryable?: boolean;
+  revoked?: boolean;
+  deleted?: boolean;
+  aborted?: boolean;
+  error?: string;
+}> {
   const text = replyText.trim();
   if (!text) return { ok: false, status: null, retryable: false, error: "Empty reply" };
   const redactedSecrets = secretValues(secrets);
@@ -1160,29 +1411,48 @@ export async function sendExternalChannelReply(
       content_attributes: { vanr_origin: true },
     };
   } else if (bridge.provider === "uazapi") {
-    const number = normalizeExternalSender(event.senderId);
+    const number = event.isGroup
+      ? (event.chatId || event.conversationId || event.senderId).trim()
+      : normalizeExternalSender(event.chatId || event.senderId);
     url = `${bridge.baseUrl}/send/text`;
     headers.token = secrets.apiToken;
     body = { number, text };
   } else {
-    const phone = normalizeExternalSender(event.senderId);
+    const phone = event.isGroup
+      ? (event.chatId || event.conversationId || event.senderId).trim()
+      : normalizeExternalSender(event.chatId || event.senderId);
     url = `${zapiEndpointBase(bridge.baseUrl, secrets)}/send-text`;
     headers["client-token"] = secrets.clientToken || secrets.apiToken;
     body = { phone, message: text };
   }
 
+  const timeoutSignal = AbortSignal.timeout(OUTBOUND_TIMEOUT_MS);
+  const signal = handoff?.signal ? AbortSignal.any([handoff.signal, timeoutSignal]) : timeoutSignal;
+
   try {
-    const res = await sendProviderRequest(
+    const out = await sendProviderRequest(
       deps,
       url,
       {
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
+        signal,
       },
       opts,
+      handoff?.beforeSend,
     );
+    if (out.kind === "revoked") {
+      return {
+        ok: false,
+        status: null,
+        retryable: false,
+        revoked: true,
+        deleted: out.deleted,
+        error: out.reason,
+      };
+    }
+    const { res } = out;
     if (res.ok) {
       res.body?.cancel().catch(() => {});
       return { ok: true, status: res.status };
@@ -1195,6 +1465,32 @@ export async function sendExternalChannelReply(
       error: outsideText(errText || `HTTP ${res.status}`, redactedSecrets),
     };
   } catch (err) {
+    if (err instanceof BridgeRevokedAbortError) {
+      return {
+        ok: false,
+        status: null,
+        retryable: false,
+        revoked: true,
+        deleted: err.reason === "bridge_deleted",
+        aborted: true,
+        error: err.reason,
+      };
+    }
+    if (handoff?.signal?.aborted) {
+      const reason =
+        handoff.signal.reason instanceof BridgeRevokedAbortError
+          ? handoff.signal.reason.reason
+          : "bridge_revoked";
+      return {
+        ok: false,
+        status: null,
+        retryable: false,
+        revoked: true,
+        deleted: reason === "bridge_deleted",
+        aborted: true,
+        error: reason,
+      };
+    }
     const nonRetryable =
       err instanceof HttpError &&
       (err.code === "blocked_host" || err.code === "redirect_blocked" || err.code === "invalid_url");
@@ -1205,6 +1501,496 @@ export async function sendExternalChannelReply(
       error: outsideText(err, redactedSecrets),
     };
   }
+}
+
+// ---- Outbound gate & recoverable pending delivery worker ----
+
+async function evaluateLiveBridgeGate(
+  db: Db,
+  bridgeId: string,
+  workspaceId: string,
+  expectedVersion: number,
+  expectedDestinationEpoch: number,
+  event: NormalizedInboundEvent,
+  expectedBaseUrl?: string,
+): Promise<
+  | {
+      ok: true;
+      bridge: ExternalChannelBridgeRow;
+      channel: typeof channels.$inferSelect;
+      agent: typeof agents.$inferSelect;
+    }
+  | { ok: false; reason: string; deleted: boolean }
+> {
+  const [liveBridge] = await db
+    .select()
+    .from(externalChannelBridges)
+    .where(and(eq(externalChannelBridges.id, bridgeId), eq(externalChannelBridges.workspaceId, workspaceId)));
+  if (!liveBridge) return { ok: false, reason: "bridge_deleted", deleted: true };
+  if (!liveBridge.enabled) return { ok: false, reason: "bridge_paused", deleted: false };
+  if (!liveBridge.autoReplyEnabled) return { ok: false, reason: "auto_reply_disabled", deleted: false };
+  const allow = checkOutboundAllowlist(liveBridge.allowlistJson, event);
+  if (!allow.allowed) {
+    return {
+      ok: false,
+      reason:
+        allow.reason === "group_chat_not_allowlisted"
+          ? "group_chat_not_allowlisted"
+          : "sender_removed_from_allowlist",
+      deleted: false,
+    };
+  }
+  if (
+    liveBridge.version !== expectedVersion ||
+    liveBridge.destinationEpoch !== expectedDestinationEpoch ||
+    (expectedBaseUrl !== undefined && liveBridge.baseUrl !== expectedBaseUrl)
+  ) {
+    return { ok: false, reason: "bridge_config_changed", deleted: false };
+  }
+  const liveAcl = await verifyBridgeAuthorizationAtUse(db, liveBridge);
+  if (!liveAcl.ok) return { ok: false, reason: liveAcl.reason, deleted: false };
+  return { ok: true, bridge: liveBridge, channel: liveAcl.channel, agent: liveAcl.agent };
+}
+
+/**
+ * Atomically claims a committed `pending` outbound event via compare-and-set on `outbound_claimed_at` so
+ * concurrent webhook replays and recovery sweeps never double-run or double-send.
+ */
+async function tryClaimPendingEvent(
+  deps: AppDeps,
+  eventId: string,
+  opts?: { forceExpired?: boolean },
+): Promise<ExternalChannelEventRow | null> {
+  if (activeEventClaims.has(eventId)) return null;
+  const now = deps.now();
+  const staleBefore = new Date(now.getTime() - activeLimits.outboundClaimLeaseMs);
+  const leaseCond = opts?.forceExpired
+    ? sql`true`
+    : or(
+        isNull(externalChannelEvents.outboundClaimedAt),
+        lte(externalChannelEvents.outboundClaimedAt, staleBefore),
+      );
+
+  const [claimed] = await deps.db
+    .update(externalChannelEvents)
+    .set({ outboundClaimedAt: now, updatedAt: now })
+    .where(
+      and(
+        eq(externalChannelEvents.id, eventId),
+        eq(externalChannelEvents.outboundStatus, "pending"),
+        isNotNull(externalChannelEvents.messageId),
+        isNotNull(externalChannelEvents.outboundPayloadJson),
+        leaseCond,
+      ),
+    )
+    .returning();
+  if (!claimed) return null;
+  activeEventClaims.add(claimed.id);
+  return claimed;
+}
+
+async function safeUpdateEventState(
+  deps: AppDeps,
+  eventId: string,
+  patch: {
+    outboundStatus: "pending" | "sent" | "failed" | "skipped" | "revoked";
+    runId?: string | null;
+    replyMessageId?: string | null;
+    outboundAttempts?: number;
+    outboundError?: string | null;
+    clearClaim?: boolean;
+  },
+): Promise<void> {
+  if (!eventId) return;
+  await deps.db
+    .update(externalChannelEvents)
+    .set({
+      outboundStatus: patch.outboundStatus,
+      ...(patch.runId !== undefined ? { runId: patch.runId } : {}),
+      ...(patch.replyMessageId !== undefined ? { replyMessageId: patch.replyMessageId } : {}),
+      ...(patch.outboundAttempts !== undefined ? { outboundAttempts: patch.outboundAttempts } : {}),
+      ...(patch.outboundError !== undefined ? { outboundError: patch.outboundError } : {}),
+      ...(patch.clearClaim ? { outboundClaimedAt: null } : {}),
+      updatedAt: deps.now(),
+    })
+    .where(eq(externalChannelEvents.id, eventId));
+}
+
+function schedulePendingExternalDispatch(
+  deps: AppDeps,
+  claimed: ExternalChannelEventRow,
+  opts?: ExternalChannelRuntimeOpts,
+): Promise<void> {
+  const convKey = claimed.externalConversationKey ?? claimed.id;
+  const queueKey = `reply:${claimed.bridgeId}:e${claimed.destinationEpoch}:${convKey}`;
+
+  const work = enqueueConversationWork(queueKey, async () => {
+    let settled = false;
+    const finishState = async (patch: Parameters<typeof safeUpdateEventState>[2]) => {
+      await safeUpdateEventState(deps, claimed.id, {
+        ...patch,
+        clearClaim: patch.outboundStatus !== "pending",
+      });
+      if (patch.outboundStatus !== "pending") settled = true;
+    };
+
+    try {
+      const payload = claimed.outboundPayloadJson;
+      if (!payload || !claimed.messageId || !claimed.threadId) {
+        await finishState({ outboundStatus: "failed", outboundError: "missing_outbound_intent" });
+        return;
+      }
+
+      const { expectedVersion, event } = payload;
+      const initialGate = await evaluateLiveBridgeGate(
+        deps.db,
+        claimed.bridgeId,
+        claimed.workspaceId,
+        expectedVersion,
+        claimed.destinationEpoch,
+        event,
+      );
+      if (!initialGate.ok) {
+        if (initialGate.deleted) {
+          log.info("external_channel.outbound_aborted_bridge_deleted", {
+            bridgeId: claimed.bridgeId,
+            eventId: claimed.id,
+          });
+          settled = true;
+          return;
+        }
+        await finishState({ outboundStatus: "revoked", outboundError: initialGate.reason });
+        return;
+      }
+
+      const { bridge, channel, agent } = initialGate;
+      const normalizedSender = normalizeExternalSender(event.senderId);
+
+      // Look up an already-produced bound reply if a previous attempt crashed after agent reply but before HTTP send.
+      const findBoundReply = async (runId: string) => {
+        const [replyRow] = await deps.db
+          .select({ id: messages.id, body: messages.body })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.runId, runId),
+              eq(messages.channelId, bridge.channelId),
+              eq(messages.threadId, claimed.threadId!),
+              eq(messages.authorKind, "agent"),
+              eq(messages.authorId, agent.id),
+              isNull(messages.deletedAt),
+              sql`${messages.meta} -> 'externalChannel' ->> 'bridgeId' = ${bridge.id}`,
+              sql`${messages.meta} -> 'externalChannel' ->> 'externalEventId' = ${event.externalEventId}`,
+            ),
+          )
+          .orderBy(desc(messages.createdAt), desc(messages.id))
+          .limit(1);
+        return replyRow ?? null;
+      };
+
+      let replyRow = claimed.runId ? await findBoundReply(claimed.runId) : null;
+
+      if (!replyRow) {
+        const [triggerRow] = await deps.db
+          .select()
+          .from(messages)
+          .where(and(eq(messages.id, claimed.messageId), isNull(messages.deletedAt)));
+        if (!triggerRow) {
+          await finishState({ outboundStatus: "failed", outboundError: "trigger_missing" });
+          return;
+        }
+
+        // Run in an isolated runtime admission scope (`external:${bridge.id}`) with filtered thread history
+        // so internal staff messages in this thread NEVER steer, join, or leak into outbound customer replies.
+        const run = await deps.runtime.runFor({
+          agent,
+          channel,
+          trigger: triggerRow,
+          admissionScope: `external:${bridge.id}`,
+          historyFilter: (row) => {
+            const ext = (row.meta as Record<string, unknown> | null)?.externalChannel as
+              | { bridgeId?: unknown; destinationEpoch?: unknown }
+              | undefined;
+            if (!ext || ext.bridgeId !== bridge.id) return false;
+            if (
+              typeof ext.destinationEpoch === "number" &&
+              ext.destinationEpoch !== bridge.destinationEpoch
+            ) {
+              return false;
+            }
+            return true;
+          },
+          replyMeta: {
+            externalChannel: {
+              bridgeId: bridge.id,
+              destinationEpoch: bridge.destinationEpoch,
+              provider: bridge.provider,
+              externalEventId: event.externalEventId,
+              conversationId: event.conversationId,
+              chatId: event.chatId,
+              senderId: normalizedSender,
+              senderName: event.senderName,
+              ...(event.isGroup ? { isGroup: true } : {}),
+            },
+          },
+        });
+        if (!run.ok) {
+          await finishState({ outboundStatus: "revoked", outboundError: run.code });
+          return;
+        }
+        await safeUpdateEventState(deps, claimed.id, { outboundStatus: "pending", runId: run.runId });
+        await run.done;
+        replyRow = await findBoundReply(run.runId);
+      }
+
+      if (opts?.beforeOutboundDispatch) {
+        await opts.beforeOutboundDispatch();
+      }
+
+      if (!replyRow?.body.trim()) {
+        await finishState({ outboundStatus: "skipped", outboundError: "no_agent_reply" });
+        return;
+      }
+
+      // Bounded outbound dispatch: register per-bridge AbortController, run DNS FIRST, then verify a single
+      // synchronized revocation/version/ACL gate immediately before launching the pinned HTTP request.
+      let attempts = claimed.outboundAttempts;
+      let lastError: string | null = null;
+      const maxAttempts = Math.max(1, activeLimits.maxOutboundAttempts);
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const bridgeAbort = registerBridgeAbortController(bridge.id);
+        try {
+          const preDnsGate = await evaluateLiveBridgeGate(
+            deps.db,
+            bridge.id,
+            bridge.workspaceId,
+            expectedVersion,
+            claimed.destinationEpoch,
+            event,
+          );
+          if (!preDnsGate.ok) {
+            if (preDnsGate.deleted) {
+              log.info("external_channel.outbound_aborted_bridge_deleted", {
+                bridgeId: bridge.id,
+                eventId: claimed.id,
+              });
+              settled = true;
+              return;
+            }
+            await finishState({
+              outboundStatus: "revoked",
+              replyMessageId: replyRow.id,
+              outboundAttempts: attempts,
+              outboundError: preDnsGate.reason,
+            });
+            return;
+          }
+
+          const liveBridge = preDnsGate.bridge;
+          if (
+            !consumeBoundedRateWindow(
+              outboundWindows,
+              liveBridge.id,
+              deps.now().getTime(),
+              activeLimits.outboundWindowMs,
+              activeLimits.outboundMaxPerWindow,
+              activeLimits.outboundMaxBuckets,
+            )
+          ) {
+            await finishState({
+              outboundStatus: "failed",
+              replyMessageId: replyRow.id,
+              outboundAttempts: attempts,
+              outboundError: "outbound_rate_limited",
+            });
+            return;
+          }
+
+          let liveSecrets: ExternalChannelSecrets;
+          try {
+            liveSecrets = openSecrets(deps, liveBridge.sealedSecret);
+          } catch {
+            await finishState({
+              outboundStatus: "revoked",
+              replyMessageId: replyRow.id,
+              outboundAttempts: attempts,
+              outboundError: "credentials_unreadable",
+            });
+            return;
+          }
+
+          const beforeSend = async (): Promise<PreSendGateResult> => {
+            if (bridgeAbort.controller.signal.aborted) {
+              const reason =
+                bridgeAbort.controller.signal.reason instanceof BridgeRevokedAbortError
+                  ? bridgeAbort.controller.signal.reason.reason
+                  : "bridge_revoked";
+              return { ok: false, reason, deleted: reason === "bridge_deleted" };
+            }
+            return deps.db.transaction(async (tx) => {
+              const finalGate = await evaluateLiveBridgeGate(
+                tx as unknown as Db,
+                bridge.id,
+                bridge.workspaceId,
+                expectedVersion,
+                claimed.destinationEpoch,
+                event,
+                liveBridge.baseUrl,
+              );
+              if (!finalGate.ok) {
+                return { ok: false, reason: finalGate.reason, deleted: finalGate.deleted };
+              }
+              if (bridgeAbort.controller.signal.aborted) {
+                const reason =
+                  bridgeAbort.controller.signal.reason instanceof BridgeRevokedAbortError
+                    ? bridgeAbort.controller.signal.reason.reason
+                    : "bridge_revoked";
+                return { ok: false, reason, deleted: reason === "bridge_deleted" };
+              }
+              return { ok: true };
+            });
+          };
+
+          const sent = await sendExternalChannelReply(
+            deps,
+            liveBridge,
+            liveSecrets,
+            event,
+            replyRow.body,
+            opts,
+            { signal: bridgeAbort.controller.signal, beforeSend },
+          );
+
+          if (sent.revoked) {
+            // Re-read live gate when aborted mid-DNS so the recorded revocation reason is exact.
+            let reason = sent.error ?? "bridge_revoked";
+            let deleted = sent.deleted === true;
+            if (sent.aborted) {
+              const postAbort = await evaluateLiveBridgeGate(
+                deps.db,
+                bridge.id,
+                bridge.workspaceId,
+                expectedVersion,
+                claimed.destinationEpoch,
+                event,
+              );
+              if (!postAbort.ok) {
+                reason = postAbort.reason;
+                deleted = postAbort.deleted;
+              }
+            }
+            if (deleted) {
+              log.info("external_channel.outbound_aborted_bridge_deleted", {
+                bridgeId: bridge.id,
+                eventId: claimed.id,
+              });
+              settled = true;
+              return;
+            }
+            await finishState({
+              outboundStatus: "revoked",
+              replyMessageId: replyRow.id,
+              outboundAttempts: attempts,
+              outboundError: reason,
+            });
+            return;
+          }
+
+          attempts += 1;
+          if (sent.ok) {
+            await finishState({
+              outboundStatus: "sent",
+              replyMessageId: replyRow.id,
+              outboundAttempts: attempts,
+              outboundError: null,
+            });
+            return;
+          }
+          lastError = sent.error ?? `HTTP ${sent.status ?? "error"}`;
+          if (!sent.retryable || attempt >= maxAttempts) break;
+          if (activeLimits.outboundRetryDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, activeLimits.outboundRetryDelayMs * attempt));
+          }
+        } finally {
+          bridgeAbort.release();
+        }
+      }
+
+      await finishState({
+        outboundStatus: "failed",
+        replyMessageId: replyRow.id,
+        outboundAttempts: attempts,
+        outboundError: lastError ?? "outbound_failed",
+      });
+      log.warn("external_channel.outbound_failed", {
+        bridgeId: bridge.id,
+        provider: bridge.provider,
+        attempts,
+        error: lastError,
+      });
+    } finally {
+      activeEventClaims.delete(claimed.id);
+      if (!settled) {
+        // Worker crashed before reaching a terminal state: release the lease so replay or sweep can recover.
+        await deps.db
+          .update(externalChannelEvents)
+          .set({ outboundClaimedAt: null, updatedAt: deps.now() })
+          .where(
+            and(
+              eq(externalChannelEvents.id, claimed.id),
+              eq(externalChannelEvents.outboundStatus, "pending"),
+            ),
+          )
+          .catch(() => {});
+      }
+    }
+  });
+
+  deps.runtime.track(work, "external-channel.reply");
+  return work;
+}
+
+/**
+ * Recovers committed `pending` outbound deliveries whose in-flight claim is missing or expired (e.g., after a
+ * server crash between receipt commit and outbound dispatch). Uses atomic compare-and-set claiming so concurrent
+ * sweeps or webhook replays never duplicate inbound messages or double-send replies.
+ */
+export async function recoverPendingExternalDeliveries(
+  deps: AppDeps,
+  opts?: ExternalChannelRuntimeOpts & { limit?: number; forceExpired?: boolean },
+): Promise<number> {
+  const now = deps.now();
+  const staleBefore = new Date(now.getTime() - activeLimits.outboundClaimLeaseMs);
+  const leaseCond = opts?.forceExpired
+    ? sql`true`
+    : or(
+        isNull(externalChannelEvents.outboundClaimedAt),
+        lte(externalChannelEvents.outboundClaimedAt, staleBefore),
+      );
+
+  const due = await deps.db
+    .select({ id: externalChannelEvents.id })
+    .from(externalChannelEvents)
+    .where(
+      and(
+        eq(externalChannelEvents.outboundStatus, "pending"),
+        isNotNull(externalChannelEvents.messageId),
+        isNotNull(externalChannelEvents.outboundPayloadJson),
+        leaseCond,
+      ),
+    )
+    .orderBy(asc(externalChannelEvents.receivedAt))
+    .limit(opts?.limit ?? 50);
+
+  let recovered = 0;
+  for (const row of due) {
+    const claimed = await tryClaimPendingEvent(deps, row.id, { forceExpired: opts?.forceExpired });
+    if (!claimed) continue;
+    schedulePendingExternalDispatch(deps, claimed, opts);
+    recovered++;
+  }
+  return recovered;
 }
 
 class DuplicateExternalEventError extends Error {
@@ -1219,6 +2005,7 @@ export type InboundWebhookResult =
       body: {
         ok: true;
         duplicate?: boolean;
+        recovered?: boolean;
         ignored?: boolean;
         reason?: string;
         messageId?: string;
@@ -1231,17 +2018,16 @@ export type InboundWebhookResult =
 
 /**
  * Processes an authenticated inbound webhook from Chatwoot, UAZAPI, or Z-API:
- * 1. Enforces per-bridge inbound rate limit and concurrency cap (429 before DB/agent work).
+ * 1. Enforces a bounded, TTL-pruned unauthenticated admission limiter (keyed by client IP, NEVER bridgeId).
  * 2. Authenticates raw bytes before JSON parsing (fail closed).
- * 3. Re-verifies bridge enabled state and creator/channel/agent ACLs at use time.
- * 4. Filters non-incoming / self-authored echo events.
- * 5. Atomically claims `(bridge_id, external_event_id)` AND posts the untrusted inbound message inside a single
- *    DB transaction (isolated in a dedicated thread per external conversation/contact, attributed to the bound
- *    agent with `meta.untrusted` so no workspace person is ever impersonated). Partial failures roll back or
- *    resume cleanly on retry.
- * 6. When `autoReplyEnabled === true` AND sender is allowlisted AND agent is authorized, runs the agent inside
- *    the isolated thread (serialized per conversation), re-checks revocation & version right before every
- *    outbound attempt, and persists durable outbound delivery status with bounded retry.
+ * 3. Charges per-bridge authenticated rate & concurrency limits ONLY AFTER authentication succeeds.
+ * 4. Re-verifies bridge enabled state and live creator/channel/agent ACLs at use time (rejecting inbound post
+ *    if agent archive/audience/personal-plan or channel/creator ACL fails).
+ * 5. Filters non-incoming / self-authored echo events.
+ * 6. Atomically claims `(bridge_id, destination_epoch, external_event_id)`, posts the untrusted inbound message
+ *    in its isolated conversation thread, AND persists recoverable `pending` outbound intent in one transaction.
+ * 7. On replay of a committed `pending` receipt whose claim is missing/expired, atomically CAS-claims and resumes
+ *    outbound dispatch without duplicating the inbound message or double-sending.
  */
 export async function receiveExternalChannelWebhook(
   deps: AppDeps,
@@ -1250,47 +2036,63 @@ export async function receiveExternalChannelWebhook(
   rawBytes: Uint8Array,
   opts?: ExternalChannelRuntimeOpts,
 ): Promise<InboundWebhookResult> {
-  const currentInFlight = inboundInFlight.get(bridgeId) ?? 0;
+  const clientKey = headers.clientKey?.trim() || "direct";
+  if (
+    !consumeBoundedRateWindow(
+      unauthWindows,
+      clientKey,
+      deps.now().getTime(),
+      activeLimits.unauthWindowMs,
+      activeLimits.unauthMaxPerWindow,
+      activeLimits.unauthMaxBuckets,
+    )
+  ) {
+    return { status: 429, code: "rate_limited", message: "Too many webhook requests from this client" };
+  }
+
+  const [bridge] = await deps.db
+    .select()
+    .from(externalChannelBridges)
+    .where(eq(externalChannelBridges.id, bridgeId));
+  if (!bridge) return { status: 404, code: "not_found", message: "Unknown external channel bridge" };
+
+  let secrets: ExternalChannelSecrets;
+  try {
+    secrets = openSecrets(deps, bridge.sealedSecret);
+  } catch {
+    return { status: 401, code: "webhook.unconfigured", message: "Bridge credentials cannot be opened" };
+  }
+
+  const auth = verifyInboundWebhookAuth(
+    bridge.provider,
+    secrets.webhookSecret,
+    bridge.webhookSecretHash,
+    headers,
+    rawBytes,
+    deps.now(),
+  );
+  if (!auth.ok) return { status: 401, code: auth.code, message: auth.message };
+
+  // Charge per-bridge authenticated quota and concurrency ONLY AFTER signature/token verification succeeds.
+  const currentInFlight = inboundInFlight.get(bridge.id) ?? 0;
   if (currentInFlight >= activeLimits.inboundMaxConcurrent) {
     return { status: 429, code: "rate_limited", message: "Too many concurrent webhooks for this bridge" };
   }
   if (
-    !consumeRateWindow(
+    !consumeBoundedRateWindow(
       inboundWindows,
-      bridgeId,
+      bridge.id,
       deps.now().getTime(),
       activeLimits.inboundWindowMs,
       activeLimits.inboundMaxPerWindow,
+      activeLimits.inboundMaxBuckets,
     )
   ) {
     return { status: 429, code: "rate_limited", message: "Webhook rate limit exceeded for this bridge" };
   }
-  inboundInFlight.set(bridgeId, currentInFlight + 1);
+  inboundInFlight.set(bridge.id, currentInFlight + 1);
 
   try {
-    const [bridge] = await deps.db
-      .select()
-      .from(externalChannelBridges)
-      .where(eq(externalChannelBridges.id, bridgeId));
-    if (!bridge) return { status: 404, code: "not_found", message: "Unknown external channel bridge" };
-
-    let secrets: ExternalChannelSecrets;
-    try {
-      secrets = openSecrets(deps, bridge.sealedSecret);
-    } catch {
-      return { status: 401, code: "webhook.unconfigured", message: "Bridge credentials cannot be opened" };
-    }
-
-    const auth = verifyInboundWebhookAuth(
-      bridge.provider,
-      secrets.webhookSecret,
-      bridge.webhookSecretHash,
-      headers,
-      rawBytes,
-      deps.now(),
-    );
-    if (!auth.ok) return { status: 401, code: auth.code, message: auth.message };
-
     if (!bridge.enabled) {
       return {
         status: 409,
@@ -1308,28 +2110,27 @@ export async function receiveExternalChannelWebhook(
     }
     const event = parsed.event;
 
-    // Re-verify live creator, channel, and agent ACLs at webhook delivery time (never fall back to workspace owner).
+    // Re-verify live creator, channel, and agent ACLs at webhook receipt: ANY failure rejects posting under
+    // the bound agent's identity (never posts as an archived, personal-plan, or audience-restricted agent).
     const acl = await verifyBridgeAuthorizationAtUse(deps.db, bridge);
-    if (!acl.ok && acl.inboundBlocked) {
+    if (!acl.ok) {
       return {
         status: 403,
         code: "external_channel.authorization_revoked",
         message: `Bridge authorization is no longer valid (${acl.reason})`,
       };
     }
-    const [channel] = acl.ok
-      ? [acl.channel]
-      : await deps.db
-          .select()
-          .from(channels)
-          .where(and(eq(channels.id, bridge.channelId), eq(channels.workspaceId, bridge.workspaceId)));
-    if (!channel || channel.archivedAt !== null) {
-      return { status: 404, code: "not_found", message: "Target channel is unavailable" };
-    }
+    const { channel } = acl;
 
     const normalizedSender = normalizeExternalSender(event.senderId);
-    const conversationKey = conversationKeyFor(bridge.provider, event);
-    const convQueueKey = `${bridge.id}:${conversationKey}`;
+    const conversationKey = conversationKeyFor(bridge.provider, event, secrets.accountId);
+    const convQueueKey = `${bridge.id}:e${bridge.destinationEpoch}:${conversationKey}`;
+
+    const allowCheck = bridge.autoReplyEnabled
+      ? checkOutboundAllowlist(bridge.allowlistJson, event)
+      : ({ allowed: false, reason: "auto_reply_disabled" } as const);
+    const wantsAutoReply = allowCheck.allowed;
+    const initialSkipReason = allowCheck.allowed ? null : allowCheck.reason;
 
     const untrustedSource = `external:${bridge.provider}:${bridge.id}:${normalizedSender}`;
     const signals = injectionSignals(event.senderName, event.text);
@@ -1337,19 +2138,41 @@ export async function receiveExternalChannelWebhook(
     const senderDisplay = event.senderName ? `${event.senderName} (${event.senderId})` : event.senderId;
     const body = [...(notice ? [notice] : []), `${senderDisplay}: ${event.text}`].join("\n");
 
-    // Resolve or create the isolated thread root and commit event receipt + inbound message atomically.
+    const outboundIntent: ExternalChannelOutboundPayload | null = wantsAutoReply
+      ? { expectedVersion: bridge.version, event }
+      : null;
+
+    // Resolve or create the isolated thread root and commit receipt + inbound message + pending intent atomically.
     const committed = await enqueueConversationWork(convQueueKey, async () => {
+      const [existingEvent] = await deps.db
+        .select()
+        .from(externalChannelEvents)
+        .where(
+          and(
+            eq(externalChannelEvents.bridgeId, bridge.id),
+            eq(externalChannelEvents.destinationEpoch, bridge.destinationEpoch),
+            eq(externalChannelEvents.externalEventId, event.externalEventId),
+          ),
+        );
+      if (existingEvent?.messageId) {
+        return { duplicate: true as const, existingEvent };
+      }
+
       const [existingConv] = await deps.db
-        .select({ threadRootMessageId: externalChannelConversations.threadRootMessageId })
+        .select({
+          channelId: externalChannelConversations.channelId,
+          threadRootMessageId: externalChannelConversations.threadRootMessageId,
+        })
         .from(externalChannelConversations)
         .where(
           and(
             eq(externalChannelConversations.bridgeId, bridge.id),
+            eq(externalChannelConversations.destinationEpoch, bridge.destinationEpoch),
             eq(externalChannelConversations.externalConversationKey, conversationKey),
           ),
         );
       let parentThreadId: string | null = null;
-      if (existingConv) {
+      if (existingConv && existingConv.channelId === channel.id) {
         const [rootRow] = await deps.db
           .select({ id: messages.id })
           .from(messages)
@@ -1363,20 +2186,6 @@ export async function receiveExternalChannelWebhook(
         if (rootRow) parentThreadId = rootRow.id;
       }
 
-      // Fast-path dedupe before posting (re-checked atomically under FOR UPDATE inside `postMessage.guard`).
-      const [alreadyDone] = await deps.db
-        .select({ messageId: externalChannelEvents.messageId })
-        .from(externalChannelEvents)
-        .where(
-          and(
-            eq(externalChannelEvents.bridgeId, bridge.id),
-            eq(externalChannelEvents.externalEventId, event.externalEventId),
-          ),
-        );
-      if (alreadyDone?.messageId) {
-        return { duplicate: true as const };
-      }
-
       let claimedEventId = "";
       try {
         const { message, created } = await postMessage(deps, {
@@ -1387,18 +2196,21 @@ export async function receiveExternalChannelWebhook(
           author: { type: "agent", id: bridge.agentId },
           body,
           threadId: parentThreadId,
-          clientId: `extch:${bridge.id}:${event.externalEventId}`,
+          clientId: `extch:${bridge.id}:e${bridge.destinationEpoch}:${event.externalEventId}`,
           mentions: false,
           meta: {
             untrusted: untrustedSource,
             ...(parentThreadId === null ? { spawnsThread: true, isThreadRoot: true } : {}),
             externalChannel: {
               bridgeId: bridge.id,
+              destinationEpoch: bridge.destinationEpoch,
               provider: bridge.provider,
               externalEventId: event.externalEventId,
               conversationId: event.conversationId,
+              chatId: event.chatId,
               senderId: normalizedSender,
               senderName: event.senderName,
+              ...(event.isGroup ? { isGroup: true } : {}),
               ...(signals.length > 0 ? { injectionSignals: signals } : {}),
             },
           },
@@ -1410,15 +2222,23 @@ export async function receiveExternalChannelWebhook(
                 id: newId("ece"),
                 workspaceId: bridge.workspaceId,
                 bridgeId: bridge.id,
+                destinationEpoch: bridge.destinationEpoch,
                 externalEventId: event.externalEventId,
                 externalConversationKey: conversationKey,
                 senderId: normalizedSender,
-                outboundStatus: "skipped",
+                outboundStatus: wantsAutoReply ? "pending" : "skipped",
+                outboundError: null,
+                outboundPayloadJson: outboundIntent,
+                outboundClaimedAt: null,
                 receivedAt: now,
                 updatedAt: now,
               })
               .onConflictDoNothing({
-                target: [externalChannelEvents.bridgeId, externalChannelEvents.externalEventId],
+                target: [
+                  externalChannelEvents.bridgeId,
+                  externalChannelEvents.destinationEpoch,
+                  externalChannelEvents.externalEventId,
+                ],
               })
               .returning({ id: externalChannelEvents.id });
             if (inserted) {
@@ -1432,12 +2252,12 @@ export async function receiveExternalChannelWebhook(
               .where(
                 and(
                   eq(externalChannelEvents.bridgeId, bridge.id),
+                  eq(externalChannelEvents.destinationEpoch, bridge.destinationEpoch),
                   eq(externalChannelEvents.externalEventId, event.externalEventId),
                 ),
               )
               .for("update");
-            if (existing?.messageId) throw new DuplicateExternalEventError();
-            if (!existing) throw new DuplicateExternalEventError();
+            if (!existing || existing.messageId) throw new DuplicateExternalEventError();
             claimedEventId = existing.id;
           },
           linked: async (tx, insertedMsg) => {
@@ -1465,6 +2285,8 @@ export async function receiveExternalChannelWebhook(
                   id: newId("ecc"),
                   workspaceId: bridge.workspaceId,
                   bridgeId: bridge.id,
+                  channelId: channel.id,
+                  destinationEpoch: bridge.destinationEpoch,
                   externalConversationKey: conversationKey,
                   threadRootMessageId: insertedMsg.id,
                   createdAt: now,
@@ -1473,9 +2295,10 @@ export async function receiveExternalChannelWebhook(
                 .onConflictDoUpdate({
                   target: [
                     externalChannelConversations.bridgeId,
+                    externalChannelConversations.destinationEpoch,
                     externalChannelConversations.externalConversationKey,
                   ],
-                  set: { threadRootMessageId: insertedMsg.id, updatedAt: now },
+                  set: { channelId: channel.id, threadRootMessageId: insertedMsg.id, updatedAt: now },
                 });
             }
             if (claimedEventId) {
@@ -1484,6 +2307,11 @@ export async function receiveExternalChannelWebhook(
                 .set({
                   messageId: insertedMsg.id,
                   threadId: targetThreadId,
+                  externalConversationKey: conversationKey,
+                  outboundStatus: wantsAutoReply ? "pending" : "skipped",
+                  outboundError: null,
+                  outboundPayloadJson: outboundIntent,
+                  outboundClaimedAt: null,
                   updatedAt: now,
                 })
                 .where(eq(externalChannelEvents.id, claimedEventId));
@@ -1492,7 +2320,17 @@ export async function receiveExternalChannelWebhook(
         });
 
         if (!created) {
-          return { duplicate: true as const };
+          const [refetched] = await deps.db
+            .select()
+            .from(externalChannelEvents)
+            .where(
+              and(
+                eq(externalChannelEvents.bridgeId, bridge.id),
+                eq(externalChannelEvents.destinationEpoch, bridge.destinationEpoch),
+                eq(externalChannelEvents.externalEventId, event.externalEventId),
+              ),
+            );
+          return { duplicate: true as const, existingEvent: refetched ?? null };
         }
         return {
           duplicate: false as const,
@@ -1502,42 +2340,48 @@ export async function receiveExternalChannelWebhook(
         };
       } catch (err) {
         if (err instanceof DuplicateExternalEventError) {
-          return { duplicate: true as const };
+          const [refetched] = await deps.db
+            .select()
+            .from(externalChannelEvents)
+            .where(
+              and(
+                eq(externalChannelEvents.bridgeId, bridge.id),
+                eq(externalChannelEvents.destinationEpoch, bridge.destinationEpoch),
+                eq(externalChannelEvents.externalEventId, event.externalEventId),
+              ),
+            );
+          return { duplicate: true as const, existingEvent: refetched ?? null };
         }
         throw err;
       }
     });
 
     if (committed.duplicate) {
+      // If a previous delivery committed the receipt with `outboundStatus === 'pending'` and was interrupted
+      // before finishing dispatch, atomically CAS-claim and resume it on replay without duplicating messages!
+      const prev = committed.existingEvent;
+      if (prev && prev.outboundStatus === "pending" && prev.outboundPayloadJson && prev.messageId) {
+        const reclaimed = await tryClaimPendingEvent(deps, prev.id);
+        if (reclaimed) {
+          schedulePendingExternalDispatch(deps, reclaimed, opts);
+          return {
+            status: 202,
+            body: {
+              ok: true,
+              recovered: true,
+              messageId: reclaimed.messageId ?? prev.messageId,
+              threadId: reclaimed.threadId ?? undefined,
+              autoReplied: true,
+            },
+          };
+        }
+      }
       return { status: 200, body: { ok: true, duplicate: true } };
     }
 
     const { eventId, message, threadId } = committed;
 
-    const recordEventState = async (patch: {
-      outboundStatus: "pending" | "sent" | "failed" | "skipped" | "revoked";
-      runId?: string | null;
-      replyMessageId?: string | null;
-      outboundAttempts?: number;
-      outboundError?: string | null;
-    }) => {
-      if (!eventId) return;
-      await deps.db
-        .update(externalChannelEvents)
-        .set({
-          outboundStatus: patch.outboundStatus,
-          ...(patch.runId !== undefined ? { runId: patch.runId } : {}),
-          ...(patch.replyMessageId !== undefined ? { replyMessageId: patch.replyMessageId } : {}),
-          ...(patch.outboundAttempts !== undefined ? { outboundAttempts: patch.outboundAttempts } : {}),
-          ...(patch.outboundError !== undefined ? { outboundError: patch.outboundError } : {}),
-          updatedAt: deps.now(),
-        })
-        .where(eq(externalChannelEvents.id, eventId));
-    };
-
-    // Auto-reply is disabled by default and additionally gated by sender allowlist and live agent ACL.
-    if (!bridge.autoReplyEnabled) {
-      await recordEventState({ outboundStatus: "skipped", outboundError: null });
+    if (!wantsAutoReply) {
       return {
         status: 200,
         body: {
@@ -1545,245 +2389,33 @@ export async function receiveExternalChannelWebhook(
           messageId: message.id,
           threadId,
           autoReplied: false,
-          reason: "auto_reply_disabled",
+          reason: initialSkipReason ?? "auto_reply_disabled",
         },
       };
     }
-    if (!isSenderAllowlisted(bridge.allowlistJson, event.senderId)) {
-      await recordEventState({ outboundStatus: "skipped", outboundError: null });
-      return {
-        status: 200,
-        body: {
-          ok: true,
-          messageId: message.id,
-          threadId,
-          autoReplied: false,
-          reason: "sender_not_allowlisted",
-        },
-      };
+
+    if (opts?.afterReceiptCommit) {
+      await opts.afterReceiptCommit();
     }
-    if (!acl.ok) {
-      await recordEventState({ outboundStatus: "revoked", outboundError: acl.reason });
+
+    const claimed = await tryClaimPendingEvent(deps, eventId);
+    if (!claimed) {
+      // Another concurrent worker or recovery sweep already claimed this pending event.
       return {
-        status: 200,
-        body: { ok: true, messageId: message.id, threadId, autoReplied: false, reason: acl.reason },
+        status: 202,
+        body: { ok: true, messageId: message.id, threadId, autoReplied: true },
       };
     }
 
-    const expectedVersion = bridge.version;
-    const [triggerRow] = await deps.db.select().from(messages).where(eq(messages.id, message.id));
-    if (!triggerRow) {
-      await recordEventState({ outboundStatus: "failed", outboundError: "trigger_missing" });
-      return {
-        status: 200,
-        body: { ok: true, messageId: message.id, threadId, autoReplied: false, reason: "trigger_missing" },
-      };
-    }
-
-    await recordEventState({ outboundStatus: "pending", outboundError: null });
-
-    // Serialize auto-reply runs per conversation so rapid messages from the same contact get dedicated runs
-    // and bound reply messages while distinct contacts execute in full parallel.
-    const dispatchWork = enqueueConversationWork(`reply:${convQueueKey}`, async () => {
-      const run = await deps.runtime.runFor({
-        agent: acl.agent,
-        channel: acl.channel,
-        trigger: triggerRow,
-        replyMeta: {
-          externalChannel: {
-            bridgeId: bridge.id,
-            provider: bridge.provider,
-            externalEventId: event.externalEventId,
-            conversationId: event.conversationId,
-            senderId: normalizedSender,
-            senderName: event.senderName,
-          },
-        },
-      });
-      if (!run.ok) {
-        await recordEventState({ outboundStatus: "revoked", outboundError: run.code });
-        return;
-      }
-      await recordEventState({ outboundStatus: "pending", runId: run.runId });
-      await run.done;
-
-      if (opts?.beforeOutboundDispatch) {
-        await opts.beforeOutboundDispatch();
-      }
-
-      // Query the exact reply produced for THIS run, thread, and inbound event (never an unrelated message).
-      const [replyRow] = await deps.db
-        .select({ id: messages.id, body: messages.body })
-        .from(messages)
-        .where(
-          and(
-            eq(messages.runId, run.runId),
-            eq(messages.channelId, bridge.channelId),
-            eq(messages.threadId, threadId),
-            eq(messages.authorKind, "agent"),
-            eq(messages.authorId, acl.agent.id),
-            isNull(messages.deletedAt),
-            sql`${messages.meta} -> 'externalChannel' ->> 'externalEventId' = ${event.externalEventId}`,
-          ),
-        )
-        .orderBy(desc(messages.createdAt), desc(messages.id))
-        .limit(1);
-      if (!replyRow?.body.trim()) {
-        await recordEventState({ outboundStatus: "skipped", outboundError: "no_agent_reply" });
-        return;
-      }
-
-      // Bounded outbound dispatch with live revocation re-check before EVERY attempt.
-      let attempts = 0;
-      let lastError: string | null = null;
-      const maxAttempts = Math.max(1, activeLimits.maxOutboundAttempts);
-
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        // Re-check live bridge, version, allowlist, and channel/agent/creator ACLs right before dispatch.
-        const [liveBridge] = await deps.db
-          .select()
-          .from(externalChannelBridges)
-          .where(
-            and(
-              eq(externalChannelBridges.id, bridge.id),
-              eq(externalChannelBridges.workspaceId, bridge.workspaceId),
-            ),
-          );
-        if (!liveBridge) {
-          await recordEventState({
-            outboundStatus: "revoked",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: "bridge_deleted",
-          });
-          return;
-        }
-        if (!liveBridge.enabled) {
-          await recordEventState({
-            outboundStatus: "revoked",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: "bridge_paused",
-          });
-          return;
-        }
-        if (!liveBridge.autoReplyEnabled) {
-          await recordEventState({
-            outboundStatus: "revoked",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: "auto_reply_disabled",
-          });
-          return;
-        }
-        if (!isSenderAllowlisted(liveBridge.allowlistJson, event.senderId)) {
-          await recordEventState({
-            outboundStatus: "revoked",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: "sender_removed_from_allowlist",
-          });
-          return;
-        }
-        if (liveBridge.version !== expectedVersion) {
-          await recordEventState({
-            outboundStatus: "revoked",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: "bridge_config_changed",
-          });
-          return;
-        }
-        const liveAcl = await verifyBridgeAuthorizationAtUse(deps.db, liveBridge);
-        if (!liveAcl.ok) {
-          await recordEventState({
-            outboundStatus: "revoked",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: liveAcl.reason,
-          });
-          return;
-        }
-
-        if (
-          !consumeRateWindow(
-            outboundWindows,
-            liveBridge.id,
-            deps.now().getTime(),
-            activeLimits.outboundWindowMs,
-            activeLimits.outboundMaxPerWindow,
-          )
-        ) {
-          await recordEventState({
-            outboundStatus: "failed",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: "outbound_rate_limited",
-          });
-          return;
-        }
-
-        let liveSecrets: ExternalChannelSecrets;
-        try {
-          liveSecrets = openSecrets(deps, liveBridge.sealedSecret);
-        } catch {
-          await recordEventState({
-            outboundStatus: "revoked",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: "credentials_unreadable",
-          });
-          return;
-        }
-
-        attempts = attempt;
-        const sent = await sendExternalChannelReply(
-          deps,
-          liveBridge,
-          liveSecrets,
-          event,
-          replyRow.body,
-          opts,
-        );
-        if (sent.ok) {
-          await recordEventState({
-            outboundStatus: "sent",
-            replyMessageId: replyRow.id,
-            outboundAttempts: attempts,
-            outboundError: null,
-          });
-          return;
-        }
-        lastError = sent.error ?? `HTTP ${sent.status ?? "error"}`;
-        if (!sent.retryable || attempt >= maxAttempts) break;
-        if (activeLimits.outboundRetryDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, activeLimits.outboundRetryDelayMs * attempt));
-        }
-      }
-
-      await recordEventState({
-        outboundStatus: "failed",
-        replyMessageId: replyRow.id,
-        outboundAttempts: attempts,
-        outboundError: lastError ?? "outbound_failed",
-      });
-      log.warn("external_channel.outbound_failed", {
-        bridgeId: bridge.id,
-        provider: bridge.provider,
-        attempts,
-        error: lastError,
-      });
-    });
-
-    deps.runtime.track(dispatchWork, "external-channel.reply");
+    schedulePendingExternalDispatch(deps, claimed, opts);
 
     return {
       status: 202,
       body: { ok: true, messageId: message.id, threadId, autoReplied: true },
     };
   } finally {
-    const remaining = (inboundInFlight.get(bridgeId) ?? 1) - 1;
-    if (remaining <= 0) inboundInFlight.delete(bridgeId);
-    else inboundInFlight.set(bridgeId, remaining);
+    const remaining = (inboundInFlight.get(bridge.id) ?? 1) - 1;
+    if (remaining <= 0) inboundInFlight.delete(bridge.id);
+    else inboundInFlight.set(bridge.id, remaining);
   }
 }

@@ -512,6 +512,11 @@ export const externalChannelBridges = pgTable(
     enabled: boolean("enabled").notNull().default(true),
     /** Monotonic revision counter bumped under FOR UPDATE on every bridge mutation or secret rotation. */
     version: integer("version").notNull().default(1),
+    /**
+     * Destination namespace epoch bumped whenever the provider destination (`base_url` or Z-API `instance_id`)
+     * changes, cleanly isolating conversation threads and event deduplication from prior destinations.
+     */
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
     createdBy: text("created_by"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -538,6 +543,7 @@ export const externalChannelBridges = pgTable(
 /**
  * Isolates each external conversation or contact into its own dedicated thread inside the bridge's channel so
  * agent history and run admission never mix internal main-feed messages or unrelated external contacts.
+ * Both bridge and root message ownership are enforced in PostgreSQL via tenant-bound composite foreign keys.
  */
 export const externalChannelConversations = pgTable(
   "external_channel_conversations",
@@ -545,10 +551,10 @@ export const externalChannelConversations = pgTable(
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     bridgeId: text("bridge_id").notNull(),
+    channelId: text("channel_id").notNull(),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
     externalConversationKey: text("external_conversation_key").notNull(),
-    threadRootMessageId: text("thread_root_message_id")
-      .notNull()
-      .references(() => messages.id, { onDelete: "cascade" }),
+    threadRootMessageId: text("thread_root_message_id").notNull(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -558,14 +564,41 @@ export const externalChannelConversations = pgTable(
       columns: [t.workspaceId, t.bridgeId],
       foreignColumns: [externalChannelBridges.workspaceId, externalChannelBridges.id],
     }).onDelete("cascade"),
-    uniqueIndex("external_channel_conversations_bridge_key_uq").on(t.bridgeId, t.externalConversationKey),
+    foreignKey({
+      name: "external_channel_conversations_root_message_tenant_fk",
+      columns: [t.workspaceId, t.channelId, t.threadRootMessageId],
+      foreignColumns: [messages.workspaceId, messages.channelId, messages.id],
+    }).onDelete("cascade"),
+    uniqueIndex("external_channel_conversations_bridge_epoch_key_uq").on(
+      t.bridgeId,
+      t.destinationEpoch,
+      t.externalConversationKey,
+    ),
   ],
 );
 
 /**
+ * Persisted recoverable outbound delivery intent saved atomically with the inbound receipt so interrupted
+ * dispatches can be resumed by webhook replay or the background recovery sweep without duplicating messages.
+ */
+export interface ExternalChannelOutboundPayload {
+  expectedVersion: number;
+  event: {
+    externalEventId: string;
+    senderId: string;
+    senderName: string | null;
+    conversationId: string | null;
+    chatId: string | null;
+    accountId: string | null;
+    isGroup: boolean;
+    text: string;
+  };
+}
+
+/**
  * Durable inbound webhook deduplication and outbound delivery log for external channel bridges. Claiming
- * `(bridge_id, external_event_id)` and creating the inbound channel message happen in the same transaction so
- * retries after a partial failure are recoverable without creating duplicates.
+ * `(bridge_id, destination_epoch, external_event_id)` and creating the inbound channel message happen in the
+ * same transaction so retries after a partial failure are recoverable without creating duplicates.
  */
 export const externalChannelEvents = pgTable(
   "external_channel_events",
@@ -573,6 +606,7 @@ export const externalChannelEvents = pgTable(
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     bridgeId: text("bridge_id").notNull(),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
     externalEventId: text("external_event_id").notNull(),
     externalConversationKey: text("external_conversation_key"),
     senderId: text("sender_id"),
@@ -587,6 +621,8 @@ export const externalChannelEvents = pgTable(
       .default("skipped"),
     outboundAttempts: integer("outbound_attempts").notNull().default(0),
     outboundError: text("outbound_error"),
+    outboundPayloadJson: jsonb("outbound_payload_json").$type<ExternalChannelOutboundPayload | null>(),
+    outboundClaimedAt: ts("outbound_claimed_at"),
     receivedAt: ts("received_at").notNull().defaultNow(),
     updatedAt: updatedAt(),
   },
@@ -600,7 +636,12 @@ export const externalChannelEvents = pgTable(
       columns: [t.workspaceId, t.bridgeId],
       foreignColumns: [externalChannelBridges.workspaceId, externalChannelBridges.id],
     }).onDelete("cascade"),
-    uniqueIndex("external_channel_events_bridge_event_uq").on(t.bridgeId, t.externalEventId),
+    uniqueIndex("external_channel_events_bridge_epoch_event_uq").on(
+      t.bridgeId,
+      t.destinationEpoch,
+      t.externalEventId,
+    ),
     index("external_channel_events_received_idx").on(t.bridgeId, t.receivedAt),
+    index("external_channel_events_pending_idx").on(t.outboundStatus, t.outboundClaimedAt),
   ],
 );

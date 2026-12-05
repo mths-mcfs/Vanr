@@ -60,6 +60,14 @@
     },
     {
       "table": "external_channel_bridges",
+      "name": "destination_epoch",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "external_channel_bridges",
       "name": "enabled",
       "type": "boolean",
       "notNull": true,
@@ -140,10 +148,26 @@
     },
     {
       "table": "external_channel_conversations",
+      "name": "channel_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_conversations",
       "name": "created_at",
       "type": "timestamp with time zone",
       "notNull": true,
       "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "destination_epoch",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
       "collation": null
     },
     {
@@ -196,6 +220,14 @@
     },
     {
       "table": "external_channel_events",
+      "name": "destination_epoch",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
       "name": "external_conversation_key",
       "type": "text",
       "notNull": false,
@@ -236,8 +268,24 @@
     },
     {
       "table": "external_channel_events",
+      "name": "outbound_claimed_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
       "name": "outbound_error",
       "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_channel_events",
+      "name": "outbound_payload_json",
+      "type": "jsonb",
       "notNull": false,
       "default": null,
       "collation": null
@@ -370,6 +418,12 @@
     },
     {
       "table": "external_channel_bridges",
+      "name": "external_channel_bridges_destination_epoch_not_null",
+      "type": "n",
+      "definition": "NOT NULL destination_epoch"
+    },
+    {
+      "table": "external_channel_bridges",
       "name": "external_channel_bridges_enabled_not_null",
       "type": "n",
       "definition": "NOT NULL enabled"
@@ -466,9 +520,21 @@
     },
     {
       "table": "external_channel_conversations",
+      "name": "external_channel_conversations_channel_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL channel_id"
+    },
+    {
+      "table": "external_channel_conversations",
       "name": "external_channel_conversations_created_at_not_null",
       "type": "n",
       "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "external_channel_conversations",
+      "name": "external_channel_conversations_destination_epoch_not_null",
+      "type": "n",
+      "definition": "NOT NULL destination_epoch"
     },
     {
       "table": "external_channel_conversations",
@@ -484,9 +550,9 @@
     },
     {
       "table": "external_channel_conversations",
-      "name": "external_channel_conversations_thread_root_message_id_messages_",
+      "name": "external_channel_conversations_root_message_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (thread_root_message_id) REFERENCES messages(id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, channel_id, thread_root_message_id) REFERENCES messages(workspace_id, channel_id, id) ON DELETE CASCADE"
     },
     {
       "table": "external_channel_conversations",
@@ -523,6 +589,12 @@
       "name": "external_channel_events_bridge_tenant_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_channel_bridges(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "external_channel_events",
+      "name": "external_channel_events_destination_epoch_not_null",
+      "type": "n",
+      "definition": "NOT NULL destination_epoch"
     },
     {
       "table": "external_channel_events",
@@ -583,6 +655,12 @@
       "name": "external_channel_events_workspace_id_workspaces_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "messages",
+      "name": "messages_workspace_channel_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, channel_id, id)"
     }
   ],
   "indexes": [
@@ -623,8 +701,8 @@
     },
     {
       "table": "external_channel_conversations",
-      "name": "external_channel_conversations_bridge_key_uq",
-      "definition": "CREATE UNIQUE INDEX external_channel_conversations_bridge_key_uq ON public.external_channel_conversations USING btree (bridge_id, external_conversation_key)"
+      "name": "external_channel_conversations_bridge_epoch_key_uq",
+      "definition": "CREATE UNIQUE INDEX external_channel_conversations_bridge_epoch_key_uq ON public.external_channel_conversations USING btree (bridge_id, destination_epoch, external_conversation_key)"
     },
     {
       "table": "external_channel_conversations",
@@ -633,8 +711,13 @@
     },
     {
       "table": "external_channel_events",
-      "name": "external_channel_events_bridge_event_uq",
-      "definition": "CREATE UNIQUE INDEX external_channel_events_bridge_event_uq ON public.external_channel_events USING btree (bridge_id, external_event_id)"
+      "name": "external_channel_events_bridge_epoch_event_uq",
+      "definition": "CREATE UNIQUE INDEX external_channel_events_bridge_epoch_event_uq ON public.external_channel_events USING btree (bridge_id, destination_epoch, external_event_id)"
+    },
+    {
+      "table": "external_channel_events",
+      "name": "external_channel_events_pending_idx",
+      "definition": "CREATE INDEX external_channel_events_pending_idx ON public.external_channel_events USING btree (outbound_status, outbound_claimed_at)"
     },
     {
       "table": "external_channel_events",
@@ -645,6 +728,11 @@
       "table": "external_channel_events",
       "name": "external_channel_events_received_idx",
       "definition": "CREATE INDEX external_channel_events_received_idx ON public.external_channel_events USING btree (bridge_id, received_at)"
+    },
+    {
+      "table": "messages",
+      "name": "messages_workspace_channel_id_uq",
+      "definition": "CREATE UNIQUE INDEX messages_workspace_channel_id_uq ON public.messages USING btree (workspace_id, channel_id, id)"
     }
   ],
   "sequences": [],

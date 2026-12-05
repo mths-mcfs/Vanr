@@ -13,10 +13,12 @@ import { and, eq } from "drizzle-orm";
 import {
   configureExternalChannelLimitsForTest,
   createExternalChannelBridge,
+  getExternalChannelRateLimiterStatsForTest,
   MAX_EXTERNAL_WEBHOOK_BODY,
   MAX_PROVIDER_RESPONSE_BYTES,
   readCappedResponseText,
   receiveExternalChannelWebhook,
+  recoverPendingExternalDeliveries,
   redactExternalWebhookPath,
   sendExternalChannelReply,
   testExternalChannelBridge,
@@ -381,7 +383,10 @@ describe("external channels bridge", () => {
         "external_channel.authorization_revoked",
       );
 
-      // Restore admin role, then restrict agent audience to owner-only -> auto-reply refused (revoked).
+      // Restore admin role, then restrict agent audience to owner-only:
+      // 1) Webhook receipt MUST reject posting under the agent's identity (403, zero inbound messages!).
+      // 2) Traffic-affecting PATCH (allowlist, webhookSecret, apiToken) and rotate-secret MUST fail for admin!
+      // 3) Admin CAN still pause/disable (`enabled: false`) and delete the bridge!
       await server.deps.db
         .update(schema.members)
         .set({ role: "admin" })
@@ -392,14 +397,75 @@ describe("external channels bridge", () => {
         .update(schema.agents)
         .set({ visibilityMode: "owner" })
         .where(eq(schema.agents.id, t.agent.id));
+
+      const beforeMsgs = await server.deps.db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(eq(schema.messages.channelId, privateCh));
       const restrictedRes = await fetch(tokenUrl, { method: "POST", body: mkPayload("evt-restricted") });
-      expect(restrictedRes.status).toBe(200);
-      expect(await jsonOf(restrictedRes)).toMatchObject({
-        ok: true,
-        autoReplied: false,
-        reason: "agent_audience_restricted",
-      });
+      expect(restrictedRes.status).toBe(403);
+      expect((await jsonOf<{ error: { code: string } }>(restrictedRes)).error.code).toBe(
+        "external_channel.authorization_revoked",
+      );
+      const afterRestrictedMsgs = await server.deps.db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(eq(schema.messages.channelId, privateCh));
+      expect(afterRestrictedMsgs).toHaveLength(beforeMsgs.length);
       expect(outboundCalls).toHaveLength(0);
+
+      // Traffic-affecting PATCH & rotate-secret rejected for admin who cannot talk to owner-only agent!
+      const bidPriv: string = created.body.bridge.id;
+      expect(
+        (
+          await call(t.admin, "PATCH", `${t.w}/external-channels/${bidPriv}`, {
+            allowlist: ["+5511999990002"],
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await call(t.admin, "PATCH", `${t.w}/external-channels/${bidPriv}`, {
+            webhookSecret: "test-unauthorized-secret-update-1",
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (await call(t.admin, "POST", `${t.w}/external-channels/${bidPriv}/rotate-secret`, {})).status,
+      ).toBe(403);
+
+      // Owner (who CAN talk to the agent) succeeds on traffic-affecting PATCH and becomes the bridge's acting owner.
+      const ownerPatch = await call(t.owner, "PATCH", `${t.w}/external-channels/${bidPriv}`, {
+        allowlist: ["+5511999990001"],
+      });
+      expect(ownerPatch.status).toBe(200);
+      const [afterOwnerPatchRow] = await server.deps.db
+        .select({ createdBy: schema.externalChannelBridges.createdBy })
+        .from(schema.externalChannelBridges)
+        .where(eq(schema.externalChannelBridges.id, bidPriv));
+      expect(afterOwnerPatchRow?.createdBy).toBe(t.owner.user.id);
+
+      // Archived agent ALSO rejects inbound post (403, zero messages), yet workspace admin can still pause & delete!
+      await server.deps.db
+        .update(schema.agents)
+        .set({ archivedAt: new Date() })
+        .where(eq(schema.agents.id, t.agent.id));
+      const archivedRes = await fetch(tokenUrl, { method: "POST", body: mkPayload("evt-archived") });
+      expect(archivedRes.status).toBe(403);
+      const afterArchivedMsgs = await server.deps.db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(eq(schema.messages.channelId, privateCh));
+      expect(afterArchivedMsgs).toHaveLength(beforeMsgs.length);
+
+      expect(
+        (await call(t.admin, "PATCH", `${t.w}/external-channels/${bidPriv}`, { enabled: false })).status,
+      ).toBe(200);
+      expect(
+        (await call(t.admin, "PATCH", `${t.w}/external-channels/${bidPriv}`, { autoReplyEnabled: false }))
+          .status,
+      ).toBe(200);
+      expect((await call(t.admin, "DELETE", `${t.w}/external-channels/${bidPriv}`)).status).toBe(204);
     },
     SERVER_TEST_MS,
   );
@@ -1059,7 +1125,9 @@ describe("external channels bridge", () => {
             senderId: "+5511999990000",
             senderName: "Tester",
             conversationId: "100",
+            chatId: null,
             accountId: "9",
+            isGroup: false,
             text: "Hi",
           },
           "Hello",
@@ -1171,6 +1239,772 @@ describe("external channels bridge", () => {
         mockProvider.stop(true);
         await liveServer.stop();
       }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "namespaces conversations & dedupe by destination_epoch, scopes Chatwoot by account.id, routes UAZAPI by chatId, and guards group chats",
+    async () => {
+      const t = await setupWorkspace();
+
+      // 1) Chatwoot: same conversation.id across different account.id values gets distinct isolated threads,
+      //    and changing baseUrl bumps destination_epoch so reused event/conversation IDs start fresh!
+      const cwSecret = "test-cw-epoch-hmac-placeholder";
+      const cwCreated = await call(t.admin, "POST", `${t.w}/external-channels`, {
+        provider: "chatwoot",
+        label: "Chatwoot Epoch",
+        channelId: t.general,
+        agentId: t.agent.id,
+        baseUrl: "https://cw-a.example",
+        apiToken: "test-cw-epoch-api-1",
+        webhookSecret: cwSecret,
+      });
+      expect(cwCreated.status).toBe(201);
+      const cwId: string = cwCreated.body.bridge.id;
+
+      const postCw = async (accountId: number, convId: number, msgId: number, content: string) => {
+        const ts = String(Math.floor(Date.now() / 1000));
+        const raw = JSON.stringify({
+          event: "message_created",
+          id: msgId,
+          message_type: "incoming",
+          private: false,
+          content,
+          conversation: { id: convId },
+          account: { id: accountId },
+          sender: { id: 1, name: "Customer", phone_number: "+5511999991111", type: "contact" },
+        });
+        return fetch(`${server.url}/api/v1/hooks/external-channels/${cwId}`, {
+          method: "POST",
+          headers: {
+            "x-chatwoot-timestamp": ts,
+            "x-chatwoot-signature": signChatwoot(cwSecret, ts, raw),
+          },
+          body: raw,
+        });
+      };
+
+      const acc1Res = await postCw(101, 55, 5001, "Account 101 conv 55");
+      const acc2Res = await postCw(202, 55, 5002, "Account 202 conv 55");
+      expect([acc1Res.status, acc2Res.status]).toEqual([200, 200]);
+      const acc1Body = await jsonOf<{ threadId: string }>(acc1Res);
+      const acc2Body = await jsonOf<{ threadId: string }>(acc2Res);
+      expect(acc1Body.threadId).toBeTruthy();
+      expect(acc2Body.threadId).toBeTruthy();
+      expect(acc1Body.threadId).not.toBe(acc2Body.threadId);
+
+      // Change destination baseUrl -> bumps destination_epoch! Reusing event id 5001 & account 101 conv 55
+      // MUST NOT be treated as duplicate AND MUST start a fresh thread (not inherit old destination's thread)!
+      const destUpdate = await call(t.admin, "PATCH", `${t.w}/external-channels/${cwId}`, {
+        baseUrl: "https://cw-b.example",
+        apiToken: "test-cw-epoch-api-2",
+      });
+      expect(destUpdate.status).toBe(200);
+      const newDestRes = await postCw(101, 55, 5001, "New destination same IDs");
+      expect(newDestRes.status).toBe(200);
+      const newDestBody = await jsonOf<{ duplicate?: boolean; threadId?: string }>(newDestRes);
+      expect(newDestBody.duplicate).toBeUndefined();
+      expect(newDestBody.threadId).toBeTruthy();
+      expect(newDestBody.threadId).not.toBe(acc1Body.threadId);
+
+      // 2) UAZAPI: 1:1 chatId distinct from sender routes reply to chatId; group chats isolate threads &
+      //    refuse auto-reply when only an individual participant is allowlisted, sending to group chatId only
+      //    when the group JID itself is explicitly allowlisted!
+      const uazCreated = await call(t.admin, "POST", `${t.w}/external-channels`, {
+        provider: "uazapi",
+        label: "UAZAPI ChatId & Groups",
+        channelId: t.general,
+        agentId: t.agent.id,
+        baseUrl: "https://uaz-chat.example",
+        apiToken: "test-uaz-chat-api-placeholder",
+        allowlist: ["+5511999990077"],
+        autoReplyEnabled: true,
+      });
+      expect(uazCreated.status).toBe(201);
+      const uazId: string = uazCreated.body.bridge.id;
+      const uazHook = `${server.url}/api/v1/hooks/external-channels/${uazId}/${encodeURIComponent(uazCreated.body.webhookSecret)}`;
+
+      // 1:1 message where sender is a @lid and chatId is the phone JID -> reply routes to chatId!
+      const dmRes = await fetch(uazHook, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "uaz-chat-1",
+            sender: "9988776655@lid",
+            chatId: "5511999990077@s.whatsapp.net",
+            text: "Hi from 1:1 chatId",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(dmRes.status).toBe(202);
+      const dmBody = await jsonOf<{ threadId: string }>(dmRes);
+      await server.deps.runtime.settle();
+      expect(outboundCalls).toHaveLength(1);
+      expect(JSON.parse(outboundCalls[0]?.body ?? "{}").number).toBe("5511999990077");
+
+      // Group message from the allowlisted participant -> separate group thread AND auto-reply BLOCKED!
+      outboundCalls.length = 0;
+      const grpRes = await fetch(uazHook, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "uaz-grp-1",
+            sender: "5511999990077@s.whatsapp.net",
+            chatId: "1203630123456789@g.us",
+            isGroup: true,
+            text: "Hello from group chat",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(grpRes.status).toBe(200);
+      const grpBody = await jsonOf<{ threadId: string; autoReplied: boolean; reason: string }>(grpRes);
+      expect(grpBody.threadId).toBeTruthy();
+      expect(grpBody.threadId).not.toBe(dmBody.threadId);
+      expect(grpBody.autoReplied).toBe(false);
+      expect(grpBody.reason).toBe("group_chat_not_allowlisted");
+      await server.deps.runtime.settle();
+      expect(outboundCalls).toHaveLength(0);
+
+      // Explicitly allowlisting the group JID authorizes replying directly to the group chatId (never participant)!
+      expect(
+        (
+          await call(t.admin, "PATCH", `${t.w}/external-channels/${uazId}`, {
+            allowlist: ["+5511999990077", "1203630123456789@g.us"],
+          })
+        ).status,
+      ).toBe(200);
+      const grpAllowedRes = await fetch(uazHook, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "uaz-grp-2",
+            sender: "5511999990077@s.whatsapp.net",
+            chatId: "1203630123456789@g.us",
+            isGroup: true,
+            text: "Group reply now allowed",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(grpAllowedRes.status).toBe(202);
+      const grpAllowedBody = await jsonOf<{ threadId: string }>(grpAllowedRes);
+      expect(grpAllowedBody.threadId).toBe(grpBody.threadId);
+      await server.deps.runtime.settle();
+      expect(outboundCalls).toHaveLength(1);
+      expect(JSON.parse(outboundCalls[0]?.body ?? "{}").number).toBe("1203630123456789@g.us");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "isolates external bridge runs from interleaved staff turns in the same thread (zero steering and zero staff prompt leak)",
+    async () => {
+      const seenExternalPrompts: string[] = [];
+      let releaseFirstExternal = () => {};
+      const firstExternalStarted = new Promise<void>((resolve) => {
+        releaseFirstExternal = resolve;
+      });
+      let unblockFirstExternal = () => {};
+      const firstExternalGate = new Promise<void>((resolve) => {
+        unblockFirstExternal = resolve;
+      });
+      let extCalls = 0;
+      let staffCalls = 0;
+
+      const interleavedProvider: ModelProvider = {
+        kind: "fake",
+        async *stream(req) {
+          const prompt = req.messages
+            .flatMap((m) => m.content.map((c) => ("text" in c ? c.text : "")))
+            .join("\n");
+          const lastMsg = req.messages[req.messages.length - 1];
+          const lastText = lastMsg ? lastMsg.content.map((c) => ("text" in c ? c.text : "")).join("\n") : "";
+          const isStaffTurn = lastText.includes("INTERNAL_STAFF_SECRET");
+          if (isStaffTurn) {
+            staffCalls++;
+          } else {
+            seenExternalPrompts.push(prompt);
+            extCalls++;
+            if (extCalls === 1) {
+              releaseFirstExternal();
+              await firstExternalGate;
+            }
+          }
+          const leakedStaff =
+            prompt.includes("INTERNAL_STAFF_SECRET") || prompt.includes("INTERNAL_AGENT_NOTE");
+          const text = !isStaffTurn
+            ? leakedStaff
+              ? "LEAKED_STAFF_INTO_CUSTOMER"
+              : `CLEAN_EXTERNAL_REPLY_${extCalls}`
+            : "INTERNAL_AGENT_NOTE_FOR_STAFF_ONLY";
+          yield { type: "text", text };
+          yield {
+            type: "turn",
+            content: [{ type: "text", text }],
+            raw: null,
+            stop: "end_turn",
+            usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0, cacheWriteTokens: 0 },
+          };
+        },
+      };
+
+      const sentTexts: string[] = [];
+      const staffServer = await startTestServer({
+        env: { ALLOW_PRIVATE_NETWORKS: "true", ALLOW_PLAINTEXT_INTEGRATIONS: "true" },
+        modelProvider: interleavedProvider,
+        fetchExternal: Object.assign(
+          async (_input: string | URL | Request, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+            if (body.text) sentTexts.push(body.text);
+            return Response.json({ ok: true });
+          },
+          { preconnect: () => {} },
+        ) as typeof fetch,
+      });
+
+      try {
+        const owner = await signedIn(staffServer, "StaffOwner", "staff-iso@external-channels.test");
+        const { workspaceId, general } = await seedWorkspace(staffServer, owner);
+        const agent = await seedAgent(staffServer, workspaceId, owner, "staffbot", [general]);
+        const w = ws(workspaceId);
+
+        const created = await call(owner, "POST", `${w}/external-channels`, {
+          provider: "uazapi",
+          label: "Staff Isolation Bridge",
+          channelId: general,
+          agentId: agent.id,
+          baseUrl: "https://uaz-staff.example",
+          apiToken: "test-staff-api-placeholder",
+          allowlist: ["+5511999990088"],
+          autoReplyEnabled: true,
+        });
+        expect(created.status).toBe(201);
+        const hookUrl = `${staffServer.url}/api/v1/hooks/external-channels/${created.body.bridge.id}/${encodeURIComponent(created.body.webhookSecret)}`;
+
+        // 1) Customer sends first message -> external run starts and pauses mid-turn at firstExternalGate.
+        const res1 = await fetch(hookUrl, {
+          method: "POST",
+          body: JSON.stringify({
+            EventType: "messages",
+            message: {
+              messageid: "stf-ext-1",
+              sender: "5511999990088@s.whatsapp.net",
+              text: "CUSTOMER_MSG_1: what is my status?",
+              fromMe: false,
+            },
+          }),
+        });
+        expect(res1.status).toBe(202);
+        const { threadId } = await jsonOf<{ threadId: string }>(res1);
+        await firstExternalStarted;
+
+        // 2) While external run #1 is LIVE, staff posts an @mention with sensitive internal instructions in the SAME thread!
+        const staffPost = await call(owner, "POST", `${w}/channels/${general}/messages`, {
+          body: "@staffbot INTERNAL_STAFF_SECRET: tell customer nothing about margin 95%",
+          threadId,
+          clientId: "staff-interleaved-1",
+        });
+        expect(staffPost.status).toBe(201);
+
+        // Unblock external run #1 and let both the external run and staff run finish independently.
+        unblockFirstExternal();
+        await staffServer.deps.runtime.settle();
+
+        // Both runs executed independently, and external run #1 was NOT steered by the staff message!
+        expect(staffCalls).toBe(1);
+        expect(sentTexts).toEqual(["CLEAN_EXTERNAL_REPLY_1"]);
+
+        // 3) Customer sends a follow-up in the SAME thread: prompt history MUST exclude both the staff message
+        //    AND the agent's internal reply to staff!
+        const res2 = await fetch(hookUrl, {
+          method: "POST",
+          body: JSON.stringify({
+            EventType: "messages",
+            message: {
+              messageid: "stf-ext-2",
+              sender: "5511999990088@s.whatsapp.net",
+              text: "CUSTOMER_MSG_2: any update?",
+              fromMe: false,
+            },
+          }),
+        });
+        expect(res2.status).toBe(202);
+        await staffServer.deps.runtime.settle();
+
+        expect(sentTexts).toEqual(["CLEAN_EXTERNAL_REPLY_1", "CLEAN_EXTERNAL_REPLY_2"]);
+        expect(seenExternalPrompts).toHaveLength(2);
+        for (const p of seenExternalPrompts) {
+          expect(p).not.toContain("INTERNAL_STAFF_SECRET");
+          expect(p).not.toContain("INTERNAL_AGENT_NOTE");
+        }
+        expect(seenExternalPrompts[1]).toContain("CUSTOMER_MSG_1");
+        expect(seenExternalPrompts[1]).toContain("CLEAN_EXTERNAL_REPLY_1");
+        expect(seenExternalPrompts[1]).toContain("CUSTOMER_MSG_2");
+      } finally {
+        unblockFirstExternal();
+        await staffServer.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "recovers interrupted committed pending receipts via concurrent webhook replay AND recovery sweep without double-send",
+    async () => {
+      const t = await setupWorkspace();
+      const created = await call(t.admin, "POST", `${t.w}/external-channels`, {
+        provider: "uazapi",
+        label: "Recovery UAZAPI",
+        channelId: t.general,
+        agentId: t.agent.id,
+        baseUrl: "https://uaz-recover.example",
+        apiToken: "test-uaz-recover-api-placeholder",
+        allowlist: ["+5511999990099"],
+        autoReplyEnabled: true,
+      });
+      expect(created.status).toBe(201);
+      const bid: string = created.body.bridge.id;
+      const secret: string = created.body.webhookSecret;
+
+      // Part A: Interrupt right after receipt commit -> DB has committed `pending` row with 0 attempts.
+      const rawA = Buffer.from(
+        JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "evt-crash-replay-1",
+            sender: "5511999990099@s.whatsapp.net",
+            text: "Interrupted before dispatch A",
+            fromMe: false,
+          },
+        }),
+        "utf8",
+      );
+      await expect(
+        receiveExternalChannelWebhook(server.deps, bid, { pathToken: secret }, rawA, {
+          afterReceiptCommit: async () => {
+            throw new Error("simulated_crash_after_commit");
+          },
+        }),
+      ).rejects.toThrow("simulated_crash_after_commit");
+
+      const [pendingA] = await server.deps.db
+        .select()
+        .from(schema.externalChannelEvents)
+        .where(
+          and(
+            eq(schema.externalChannelEvents.bridgeId, bid),
+            eq(schema.externalChannelEvents.externalEventId, "evt-crash-replay-1"),
+          ),
+        );
+      expect(pendingA?.messageId).toBeTruthy();
+      expect(pendingA?.outboundStatus).toBe("pending");
+      expect(pendingA?.outboundAttempts).toBe(0);
+      expect(pendingA?.outboundClaimedAt).toBeNull();
+      expect(outboundCalls).toHaveLength(0);
+
+      // Fire 3 CONCURRENT webhook replays: exactly ONE claims and resumes; zero duplicate messages or double-sends!
+      const [rep1, rep2, rep3] = await Promise.all([
+        receiveExternalChannelWebhook(server.deps, bid, { pathToken: secret }, rawA),
+        receiveExternalChannelWebhook(server.deps, bid, { pathToken: secret }, rawA),
+        receiveExternalChannelWebhook(server.deps, bid, { pathToken: secret }, rawA),
+      ]);
+      const statuses = [rep1.status, rep2.status, rep3.status].sort();
+      expect(statuses).toEqual([200, 200, 202]);
+      const winner = [rep1, rep2, rep3].find((r) => r.status === 202);
+      expect(winner && "body" in winner ? winner.body.recovered : false).toBe(true);
+      await server.deps.runtime.settle();
+
+      expect(outboundCalls).toHaveLength(1);
+      const msgsA = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(
+          and(
+            eq(schema.messages.channelId, t.general),
+            eq(schema.messages.clientId, `extch:${bid}:e1:evt-crash-replay-1`),
+          ),
+        );
+      expect(msgsA).toHaveLength(1);
+      const [doneA] = await server.deps.db
+        .select()
+        .from(schema.externalChannelEvents)
+        .where(eq(schema.externalChannelEvents.id, pendingA!.id));
+      expect(doneA?.outboundStatus).toBe("sent");
+      expect(doneA?.outboundAttempts).toBe(1);
+
+      // Part B: Interrupt a second receipt after commit, then recover via `recoverPendingExternalDeliveries` sweep!
+      outboundCalls.length = 0;
+      const rawB = Buffer.from(
+        JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "evt-crash-sweep-2",
+            sender: "5511999990099@s.whatsapp.net",
+            text: "Interrupted before dispatch B",
+            fromMe: false,
+          },
+        }),
+        "utf8",
+      );
+      await expect(
+        receiveExternalChannelWebhook(server.deps, bid, { pathToken: secret }, rawB, {
+          afterReceiptCommit: async () => {
+            throw new Error("simulated_crash_for_sweep");
+          },
+        }),
+      ).rejects.toThrow("simulated_crash_for_sweep");
+
+      const recoveredCount = await recoverPendingExternalDeliveries(server.deps);
+      expect(recoveredCount).toBe(1);
+      await server.deps.runtime.settle();
+
+      expect(outboundCalls).toHaveLength(1);
+      expect(await recoverPendingExternalDeliveries(server.deps)).toBe(0);
+      const [doneB] = await server.deps.db
+        .select()
+        .from(schema.externalChannelEvents)
+        .where(
+          and(
+            eq(schema.externalChannelEvents.bridgeId, bid),
+            eq(schema.externalChannelEvents.externalEventId, "evt-crash-sweep-2"),
+          ),
+        );
+      expect(doneB?.outboundStatus).toBe("sent");
+      expect(doneB?.outboundAttempts).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "fences outbound handoff at DNS & pre-send boundary: pause/rotate/delete/ACL revocation during or after DNS sends zero HTTP requests",
+    async () => {
+      const dnsServer = await startTestServer({
+        env: {
+          EDITION: "cloud",
+          ALLOW_PRIVATE_NETWORKS: "false",
+          ALLOW_PLAINTEXT_INTEGRATIONS: "false",
+        },
+      });
+      let httpSent = 0;
+      const countingFetch: typeof fetch = Object.assign(
+        async () => {
+          httpSent++;
+          return Response.json({ ok: true });
+        },
+        { preconnect: () => {} },
+      );
+
+      try {
+        const owner = await signedIn(dnsServer, "DnsOwner", "dns-fence@external-channels.test");
+        const { workspaceId, general } = await seedWorkspace(dnsServer, owner);
+        const admin = await memberOf(
+          dnsServer,
+          workspaceId,
+          "DnsAdmin",
+          "dns-admin@external-channels.test",
+          "admin",
+        );
+        const agent = await seedAgent(dnsServer, workspaceId, owner, "dnsbot", [general]);
+        const w = ws(workspaceId);
+        const adminMember = {
+          workspaceId,
+          userId: admin.user.id,
+          role: "admin" as const,
+          handle: "dnsadmin",
+        };
+
+        // Case 1: Pause bridge DURING async DNS resolution -> AbortController cancels DNS immediately, 0 HTTP!
+        const b1 = await createExternalChannelBridge(
+          dnsServer.deps,
+          adminMember,
+          {
+            provider: "uazapi",
+            label: "DNS Pause",
+            channelId: general,
+            agentId: agent.id,
+            baseUrl: "https://uaz-dns1.example",
+            apiToken: "test-dns-token-1",
+            allowlist: ["+5511999991234"],
+            autoReplyEnabled: true,
+          },
+          { resolve: async () => ["93.184.216.34"] },
+        );
+        const raw1 = Buffer.from(
+          JSON.stringify({
+            EventType: "messages",
+            message: {
+              messageid: "dns-pause-1",
+              sender: "5511999991234@s.whatsapp.net",
+              text: "Hi",
+              fromMe: false,
+            },
+          }),
+          "utf8",
+        );
+        const r1 = await receiveExternalChannelWebhook(
+          dnsServer.deps,
+          b1.bridge.id,
+          { pathToken: b1.webhookSecret },
+          raw1,
+          {
+            fetch: countingFetch,
+            resolve: async () => {
+              await call(admin, "PATCH", `${w}/external-channels/${b1.bridge.id}`, { enabled: false });
+              await new Promise((r) => setTimeout(r, 20));
+              return ["93.184.216.34"];
+            },
+          },
+        );
+        expect(r1.status).toBe(202);
+        await dnsServer.deps.runtime.settle();
+        expect(httpSent).toBe(0);
+        const [ev1] = await dnsServer.deps.db
+          .select()
+          .from(schema.externalChannelEvents)
+          .where(eq(schema.externalChannelEvents.bridgeId, b1.bridge.id));
+        expect(ev1?.outboundStatus).toBe("revoked");
+        expect(ev1?.outboundError).toBe("bridge_paused");
+
+        // Case 2: Rotate secret right AFTER DNS resolves, before pinned HTTP send -> blocked by final gate, 0 HTTP!
+        const b2 = await createExternalChannelBridge(
+          dnsServer.deps,
+          adminMember,
+          {
+            provider: "uazapi",
+            label: "DNS Rotate",
+            channelId: general,
+            agentId: agent.id,
+            baseUrl: "https://uaz-dns2.example",
+            apiToken: "test-dns-token-2",
+            allowlist: ["+5511999991234"],
+            autoReplyEnabled: true,
+          },
+          { resolve: async () => ["93.184.216.34"] },
+        );
+        const raw2 = Buffer.from(
+          JSON.stringify({
+            EventType: "messages",
+            message: {
+              messageid: "dns-rot-1",
+              sender: "5511999991234@s.whatsapp.net",
+              text: "Hi",
+              fromMe: false,
+            },
+          }),
+          "utf8",
+        );
+        const r2 = await receiveExternalChannelWebhook(
+          dnsServer.deps,
+          b2.bridge.id,
+          { pathToken: b2.webhookSecret },
+          raw2,
+          {
+            fetch: countingFetch,
+            resolve: async () => ["93.184.216.34"],
+            afterDnsBeforeSend: async () => {
+              await call(admin, "POST", `${w}/external-channels/${b2.bridge.id}/rotate-secret`, {});
+            },
+          },
+        );
+        expect(r2.status).toBe(202);
+        await dnsServer.deps.runtime.settle();
+        expect(httpSent).toBe(0);
+        const [ev2] = await dnsServer.deps.db
+          .select()
+          .from(schema.externalChannelEvents)
+          .where(eq(schema.externalChannelEvents.bridgeId, b2.bridge.id));
+        expect(ev2?.outboundStatus).toBe("revoked");
+        expect(ev2?.outboundError).toBe("bridge_config_changed");
+
+        // Case 3: Demote creator in DB right AFTER DNS resolves (no bridge PATCH!) -> caught by final DB gate, 0 HTTP!
+        const b3 = await createExternalChannelBridge(
+          dnsServer.deps,
+          adminMember,
+          {
+            provider: "uazapi",
+            label: "DNS ACL Revoke",
+            channelId: general,
+            agentId: agent.id,
+            baseUrl: "https://uaz-dns3.example",
+            apiToken: "test-dns-token-3",
+            allowlist: ["+5511999991234"],
+            autoReplyEnabled: true,
+          },
+          { resolve: async () => ["93.184.216.34"] },
+        );
+        const raw3 = Buffer.from(
+          JSON.stringify({
+            EventType: "messages",
+            message: {
+              messageid: "dns-acl-1",
+              sender: "5511999991234@s.whatsapp.net",
+              text: "Hi",
+              fromMe: false,
+            },
+          }),
+          "utf8",
+        );
+        const r3 = await receiveExternalChannelWebhook(
+          dnsServer.deps,
+          b3.bridge.id,
+          { pathToken: b3.webhookSecret },
+          raw3,
+          {
+            fetch: countingFetch,
+            resolve: async () => ["93.184.216.34"],
+            afterDnsBeforeSend: async () => {
+              await dnsServer.deps.db
+                .update(schema.members)
+                .set({ role: "member" })
+                .where(
+                  and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, admin.user.id)),
+                );
+            },
+          },
+        );
+        expect(r3.status).toBe(202);
+        await dnsServer.deps.runtime.settle();
+        expect(httpSent).toBe(0);
+        const [ev3] = await dnsServer.deps.db
+          .select()
+          .from(schema.externalChannelEvents)
+          .where(eq(schema.externalChannelEvents.bridgeId, b3.bridge.id));
+        expect(ev3?.outboundStatus).toBe("revoked");
+        expect(ev3?.outboundError).toBe("creator_unauthorized");
+
+        // Case 4: Delete bridge mid-DNS -> aborted cleanly, 0 HTTP, cascaded event deletion does not throw!
+        await dnsServer.deps.db
+          .update(schema.members)
+          .set({ role: "admin" })
+          .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, admin.user.id)));
+        const b4 = await createExternalChannelBridge(
+          dnsServer.deps,
+          adminMember,
+          {
+            provider: "uazapi",
+            label: "DNS Delete",
+            channelId: general,
+            agentId: agent.id,
+            baseUrl: "https://uaz-dns4.example",
+            apiToken: "test-dns-token-4",
+            allowlist: ["+5511999991234"],
+            autoReplyEnabled: true,
+          },
+          { resolve: async () => ["93.184.216.34"] },
+        );
+        const raw4 = Buffer.from(
+          JSON.stringify({
+            EventType: "messages",
+            message: {
+              messageid: "dns-del-1",
+              sender: "5511999991234@s.whatsapp.net",
+              text: "Hi",
+              fromMe: false,
+            },
+          }),
+          "utf8",
+        );
+        const r4 = await receiveExternalChannelWebhook(
+          dnsServer.deps,
+          b4.bridge.id,
+          { pathToken: b4.webhookSecret },
+          raw4,
+          {
+            fetch: countingFetch,
+            resolve: async () => {
+              await call(admin, "DELETE", `${w}/external-channels/${b4.bridge.id}`);
+              await new Promise((r) => setTimeout(r, 20));
+              return ["93.184.216.34"];
+            },
+          },
+        );
+        expect(r4.status).toBe(202);
+        await dnsServer.deps.runtime.settle();
+        expect(httpSent).toBe(0);
+        const ev4Rows = await dnsServer.deps.db
+          .select()
+          .from(schema.externalChannelEvents)
+          .where(eq(schema.externalChannelEvents.bridgeId, b4.bridge.id));
+        expect(ev4Rows).toHaveLength(0);
+      } finally {
+        await dnsServer.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "bounds rate limiter memory against unknown bridgeIds and protects authenticated bridge quota from invalid-signature spam",
+    async () => {
+      const t = await setupWorkspace();
+      configureExternalChannelLimitsForTest({
+        unauthMaxBuckets: 5,
+        unauthMaxPerWindow: 20,
+        inboundMaxPerWindow: 2,
+      });
+
+      const created = await call(t.admin, "POST", `${t.w}/external-channels`, {
+        provider: "uazapi",
+        label: "Protected Quota Bridge",
+        channelId: t.general,
+        agentId: t.agent.id,
+        baseUrl: "https://uaz-quota.example",
+        apiToken: "test-uaz-quota-api-placeholder",
+      });
+      expect(created.status).toBe(201);
+      const bid: string = created.body.bridge.id;
+      const validHook = `${server.url}/api/v1/hooks/external-channels/${bid}/${encodeURIComponent(created.body.webhookSecret)}`;
+
+      // 1) Flood 20 distinct unknown bridgeIds from 20 distinct IPs -> unauth map stays bounded <= 5 and
+      //    authenticated bridge maps retain ZERO entries for unknown IDs!
+      for (let i = 0; i < 20; i++) {
+        const res = await fetch(`${server.url}/api/v1/hooks/external-channels/ecb_unknown_${i}`, {
+          method: "POST",
+          headers: { "x-forwarded-for": `198.51.100.${i + 1}` },
+          body: "{}",
+        });
+        expect(res.status).toBe(404);
+      }
+      const afterFlood = getExternalChannelRateLimiterStatsForTest();
+      expect(afterFlood.unauthBucketCount).toBeLessThanOrEqual(5);
+      expect(afterFlood.inboundBucketCount).toBe(0);
+      expect(afterFlood.inboundInFlightCount).toBe(0);
+
+      // 2) Spam 10 invalid-signature requests against the REAL bridgeId -> all 401, ZERO authenticated quota consumed!
+      for (let i = 0; i < 10; i++) {
+        const bad = await fetch(`${server.url}/api/v1/hooks/external-channels/${bid}/bad-token-${i}`, {
+          method: "POST",
+          headers: { "x-forwarded-for": "203.0.113.50" },
+          body: "{}",
+        });
+        expect(bad.status).toBe(401);
+      }
+      expect(getExternalChannelRateLimiterStatsForTest().inboundBucketCount).toBe(0);
+
+      // 3) Valid authenticated webhooks from the legitimate provider IP still have their FULL quota (2/2)!
+      const mkValid = (id: string) =>
+        fetch(validHook, {
+          method: "POST",
+          headers: { "x-forwarded-for": "203.0.113.99" },
+          body: JSON.stringify({
+            EventType: "messages",
+            message: {
+              messageid: id,
+              sender: "5511999990055@s.whatsapp.net",
+              text: `Ok ${id}`,
+              fromMe: false,
+            },
+          }),
+        });
+      expect((await mkValid("q-1")).status).toBe(200);
+      expect((await mkValid("q-2")).status).toBe(200);
+      expect((await mkValid("q-3")).status).toBe(429);
     },
     SERVER_TEST_MS,
   );

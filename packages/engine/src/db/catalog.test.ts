@@ -384,21 +384,62 @@ describe("the migrations", () => {
         }
         expect(rejected).toBe(true);
       }
-      // Event deduplication enforces unique (bridge_id, external_event_id) and tenant-bound bridge FK.
+      // Event deduplication enforces unique (bridge_id, destination_epoch, external_event_id),
+      // allowing the same external_event_id in a newer destination_epoch.
       await pg.exec(`
-        insert into external_channel_events (id, workspace_id, bridge_id, external_event_id, sender_id)
-        values ('ece_1', 'w1', 'ecb_1', 'evt_1', '+5511999999999');
+        insert into external_channel_events (id, workspace_id, bridge_id, destination_epoch, external_event_id, sender_id)
+        values ('ece_1', 'w1', 'ecb_1', 1, 'evt_1', '+5511999999999');
       `);
       let dupRejected = false;
       try {
         await pg.exec(`
-          insert into external_channel_events (id, workspace_id, bridge_id, external_event_id, sender_id)
-          values ('ece_2', 'w1', 'ecb_1', 'evt_1', '+5511999999999');
+          insert into external_channel_events (id, workspace_id, bridge_id, destination_epoch, external_event_id, sender_id)
+          values ('ece_2', 'w1', 'ecb_1', 1, 'evt_1', '+5511999999999');
         `);
       } catch {
         dupRejected = true;
       }
       expect(dupRejected).toBe(true);
+      await pg.exec(`
+        insert into external_channel_events (id, workspace_id, bridge_id, destination_epoch, external_event_id, sender_id)
+        values ('ece_3', 'w1', 'ecb_1', 2, 'evt_1', '+5511999999999');
+      `);
+
+      // Tenant-bound root message FK on external_channel_conversations rejects cross-workspace & cross-channel roots
+      // and cascades when the root message is deleted.
+      await pg.exec(`
+        insert into channels (id, workspace_id, name, visibility) values ('ch1b', 'w1', 'other', 'public');
+        insert into messages (id, workspace_id, channel_id, author_kind, author_id, body) values
+          ('m_w1_ch1', 'w1', 'ch1', 'agent', 'ag1', 'root 1'),
+          ('m_w1_ch1b', 'w1', 'ch1b', 'agent', 'ag1', 'root other ch'),
+          ('m_w2_ch2', 'w2', 'ch2', 'agent', 'ag2', 'root other ws');
+      `);
+      for (const badConvSql of [
+        `insert into external_channel_conversations
+          (id, workspace_id, bridge_id, channel_id, destination_epoch, external_conversation_key, thread_root_message_id)
+         values ('ecc_xws', 'w1', 'ecb_1', 'ch2', 1, 'conv:1', 'm_w2_ch2')`,
+        `insert into external_channel_conversations
+          (id, workspace_id, bridge_id, channel_id, destination_epoch, external_conversation_key, thread_root_message_id)
+         values ('ecc_xch', 'w1', 'ecb_1', 'ch1', 1, 'conv:2', 'm_w1_ch1b')`,
+      ]) {
+        let rejected = false;
+        try {
+          await pg.exec(badConvSql);
+        } catch {
+          rejected = true;
+        }
+        expect(rejected).toBe(true);
+      }
+      await pg.exec(`
+        insert into external_channel_conversations
+          (id, workspace_id, bridge_id, channel_id, destination_epoch, external_conversation_key, thread_root_message_id)
+        values ('ecc_ok', 'w1', 'ecb_1', 'ch1', 1, 'conv:ok', 'm_w1_ch1');
+      `);
+      await pg.exec(`delete from messages where id = 'm_w1_ch1'`);
+      const remainingConvs = (
+        await pg.query<{ id: string }>("select id from external_channel_conversations where id = 'ecc_ok'")
+      ).rows;
+      expect(remainingConvs).toHaveLength(0);
     } finally {
       await pg.close();
     }

@@ -1,5 +1,5 @@
 {
-  "id": "103467e7-28ca-4443-9998-20a7bd6f608c",
+  "id": "5e1842c9-0bb8-4f7f-bc5f-bc31a28c96ab",
   "prevId": "fa56e00f-a431-4b2a-bab8-3bfbca5c9594",
   "version": "7",
   "dialect": "postgresql",
@@ -5078,7 +5078,13 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "messages_workspace_channel_id_uq": {
+          "name": "messages_workspace_channel_id_uq",
+          "nullsNotDistinct": false,
+          "columns": ["workspace_id", "channel_id", "id"]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -9601,6 +9607,13 @@
           "notNull": true,
           "default": 1
         },
+        "destination_epoch": {
+          "name": "destination_epoch",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -9737,6 +9750,19 @@
           "primaryKey": false,
           "notNull": true
         },
+        "channel_id": {
+          "name": "channel_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "destination_epoch": {
+          "name": "destination_epoch",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
         "external_conversation_key": {
           "name": "external_conversation_key",
           "type": "text",
@@ -9765,11 +9791,17 @@
         }
       },
       "indexes": {
-        "external_channel_conversations_bridge_key_uq": {
-          "name": "external_channel_conversations_bridge_key_uq",
+        "external_channel_conversations_bridge_epoch_key_uq": {
+          "name": "external_channel_conversations_bridge_epoch_key_uq",
           "columns": [
             {
               "expression": "bridge_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "destination_epoch",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -9797,21 +9829,21 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "external_channel_conversations_thread_root_message_id_messages_id_fk": {
-          "name": "external_channel_conversations_thread_root_message_id_messages_id_fk",
-          "tableFrom": "external_channel_conversations",
-          "tableTo": "messages",
-          "columnsFrom": ["thread_root_message_id"],
-          "columnsTo": ["id"],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
         "external_channel_conversations_bridge_tenant_fk": {
           "name": "external_channel_conversations_bridge_tenant_fk",
           "tableFrom": "external_channel_conversations",
           "tableTo": "external_channel_bridges",
           "columnsFrom": ["workspace_id", "bridge_id"],
           "columnsTo": ["workspace_id", "id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "external_channel_conversations_root_message_tenant_fk": {
+          "name": "external_channel_conversations_root_message_tenant_fk",
+          "tableFrom": "external_channel_conversations",
+          "tableTo": "messages",
+          "columnsFrom": ["workspace_id", "channel_id", "thread_root_message_id"],
+          "columnsTo": ["workspace_id", "channel_id", "id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -9843,6 +9875,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "destination_epoch": {
+          "name": "destination_epoch",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
         },
         "external_event_id": {
           "name": "external_event_id",
@@ -9906,6 +9945,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "outbound_payload_json": {
+          "name": "outbound_payload_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "outbound_claimed_at": {
+          "name": "outbound_claimed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "received_at": {
           "name": "received_at",
           "type": "timestamp with time zone",
@@ -9922,11 +9973,17 @@
         }
       },
       "indexes": {
-        "external_channel_events_bridge_event_uq": {
-          "name": "external_channel_events_bridge_event_uq",
+        "external_channel_events_bridge_epoch_event_uq": {
+          "name": "external_channel_events_bridge_epoch_event_uq",
           "columns": [
             {
               "expression": "bridge_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "destination_epoch",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -9954,6 +10011,27 @@
             },
             {
               "expression": "received_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "external_channel_events_pending_idx": {
+          "name": "external_channel_events_pending_idx",
+          "columns": [
+            {
+              "expression": "outbound_status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "outbound_claimed_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
