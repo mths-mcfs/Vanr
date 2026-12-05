@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CODE_EVAL_FEATURE,
+  CODE_MODE_FEATURE,
   type RunnerFrame,
   runnerFrame,
   type ServerFrame,
@@ -143,18 +144,49 @@ test("refused with commands off or the runner paused, and canceled by the server
   await expect(codeEvalOp(ctx({ signal: abort.signal }), args)).rejects.toMatchObject({ code: "canceled" });
 });
 
+test("emitted standalone bundle embeds the full Apache-2.0 license and upstream NOTICE", async () => {
+  const bytes = await bundleRunner();
+  const text = new TextDecoder("utf-8").decode(bytes);
+  expect(text.startsWith("#!/usr/bin/env node\n")).toBe(true);
+  // Apache-2.0 §4 redistribution terms + upstream NOTICE attributions must travel in the single-file bundle.
+  expect(text).toContain("Apache License");
+  expect(text).toContain("Version 2.0, January 2004");
+  expect(text).toContain("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION");
+  expect(text).toContain("4. Redistribution.");
+  expect(text).toContain("Copyright 2026 The agent-code-mode authors");
+  expect(text).toContain("Copyright 2026 OnlyTerp (https://github.com/OnlyTerp)");
+  expect(text).toContain("Turnpack");
+  expect(text).toContain("quickjs-emscripten");
+  expect(text).toContain("Fabrice Bellard");
+});
+
 test.each(["node", "bun"])(
-  "the emitted bundle, alone in a folder without node_modules, evaluates code under %s",
+  "the emitted bundle, alone in a non-ASCII folder without node_modules, runs code.eval and code.mode under %s",
   async (runtime) => {
-    // Outside the repo: a module or a .wasm the bundle still looked for next to it would not be found.
-    const alone = mkdtempSync(join(tmpdir(), "runner-bundle-"));
+    // Outside the repo AND with non-ASCII / `%20` characters in its path: proves fileURLToPath + embedded WASM.
+    const alone = mkdtempSync(join(tmpdir(), "runner-bundle-café %20-"));
     const bundle = join(alone, BUNDLE_NAME);
     writeFileSync(bundle, await bundleRunner());
     const agent = { id: "agt_0000000012345678", handle: "lia" };
     const { promise: answer, resolve } = Promise.withResolvers<RunnerFrame[]>();
     const answers: RunnerFrame[] = [];
-    const codes = ["console.log('hi'); [1, 2, 3].map((n) => n * 14).at(-1)", "for (;;) {}"];
+    const evalCodes = ["console.log('hi'); [1, 2, 3].map((n) => n * 14).at(-1)", "for (;;) {}"];
+    const modeCode = `
+      await write("bundle-note.txt", "hello from bundle");
+      const r = await read("bundle-note.txt");
+      const g = await grep("bundle");
+      const gl = await glob("*.txt");
+      await edit("bundle-note.txt", "bundle", "edited");
+      const after = await read("bundle-note.txt");
+      await write(scratchDir + "/s.txt", "ephemeral");
+      const s = await read(scratchDir + "/s.txt");
+      const refused = await bash("rm -rf bundle-note.txt").catch((e) => e.name + ":" + e.code);
+      const u = await undo();
+      return { r: r.content, grepCount: g.matches.length, gl: gl.matches, after: after.content, s: s.content, refused, reverted: u.revertedCount };
+    `;
+    const expectedAnswers = evalCodes.length + 2;
     let features: string[] = [];
+    let advertisedCodeMode: boolean | undefined;
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -167,9 +199,10 @@ test.each(["node", "bun"])(
         message(ws, raw) {
           const frame = runnerFrame.parse(JSON.parse(String(raw)));
           const push = (f: ServerFrame) => ws.send(JSON.stringify(f));
-          if (frame.type === "result" && answers.push(frame) === codes.length) resolve(answers);
+          if (frame.type === "result" && answers.push(frame) === expectedAnswers) resolve(answers);
           if (frame.type !== "hello") return;
           features = frame.features;
+          advertisedCodeMode = frame.codeMode;
           push({
             type: "welcome",
             runnerId: "rnr_0000000000000001",
@@ -180,7 +213,7 @@ test.each(["node", "bun"])(
           });
           // The first hello is neutral; the runner reconnects with the real one, which gets the requests.
           if (frame.hostname === "unknown") return;
-          for (const [i, code] of codes.entries())
+          for (const [i, code] of evalCodes.entries())
             push({
               type: "request",
               id: `req_${i}`,
@@ -189,6 +222,30 @@ test.each(["node", "bun"])(
               stream: false,
               args: { code, timeoutSeconds: 1 },
             });
+          push({
+            type: "request",
+            id: "req_cm_ok",
+            op: "code.mode",
+            agent,
+            stream: false,
+            args: {
+              code: modeCode,
+              timeoutSeconds: 15,
+              policy: { mode: "auto", rules: [], sandboxed: false },
+            },
+          });
+          push({
+            type: "request",
+            id: "req_cm_timeout",
+            op: "code.mode",
+            agent,
+            stream: false,
+            args: {
+              code: "for (;;) {}",
+              timeoutSeconds: 1,
+              policy: { mode: "auto", rules: [], sandboxed: false },
+            },
+          });
         },
       },
     });
@@ -220,9 +277,22 @@ test.each(["node", "bun"])(
     try {
       const got = await Promise.race([answer, died]);
       expect(features).toContain(CODE_EVAL_FEATURE);
+      expect(features).toContain(CODE_MODE_FEATURE);
+      expect(advertisedCodeMode).toBe(true);
       const data = Object.fromEntries(got.map((f) => (f.type === "result" ? [f.id, f.ok && f.data] : [])));
       expect(data.req_0).toMatchObject({ result: "42", output: "hi\n", error: null, timedOut: false });
       expect(data.req_1).toMatchObject({ result: null, timedOut: true });
+      expect(data.req_cm_ok).toMatchObject({ kind: "ok", error: null, timedOut: false });
+      expect(JSON.parse((data.req_cm_ok as { result: string }).result)).toEqual({
+        r: "hello from bundle",
+        grepCount: 1,
+        gl: ["bundle-note.txt"],
+        after: "hello from edited",
+        s: "ephemeral",
+        refused: "PermissionDenied:approval_required",
+        reverted: 2,
+      });
+      expect(data.req_cm_timeout).toMatchObject({ kind: "timeout", timedOut: true, result: null });
     } finally {
       died.catch(() => {});
       proc.kill();

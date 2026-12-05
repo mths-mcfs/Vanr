@@ -293,6 +293,7 @@ const HELLO_NEUTRAL: Record<string, unknown> = {
   cli: {},
   jobs: [],
   sandbox: { state: "unavailable", engine: null, reason: null },
+  codeMode: false,
   features: [],
 };
 
@@ -354,6 +355,7 @@ export function neutralHello(
     cli: {},
     jobs: [],
     sandbox: { ...frame.sandbox, reason: null },
+    ...(frame.codeMode === true ? { codeMode: true } : {}),
     features: frame.features.filter((f) => features.includes(f)),
   };
 }

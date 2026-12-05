@@ -7,6 +7,7 @@ import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 import { rejectedFolder } from "./access";
 import { RunnerClient } from "./client";
+import { CODE_MODE_CHILD_FLAG } from "./code-mode";
 import { configPath, RUNNER_VERSION, readConfig, runnerHome, writeConfig } from "./config";
 import { runMcpStdio } from "./mcp";
 import { PairingError, pair } from "./pair";
@@ -246,8 +247,12 @@ export async function main(argv: string[]): Promise<number> {
   }
 }
 
-// In the bundle, the worker of `code.eval` loads this file too.
-if (isMainThread && (import.meta.main || process.argv[1]?.endsWith(".mjs"))) {
+// In the bundle, the worker of `code.eval` and the child process of `code.mode` load this file too.
+if (
+  isMainThread &&
+  process.argv[2] !== CODE_MODE_CHILD_FLAG &&
+  (import.meta.main || process.argv[1]?.endsWith(".mjs"))
+) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (err) => {

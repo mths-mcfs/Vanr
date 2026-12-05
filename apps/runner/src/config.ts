@@ -8,7 +8,7 @@ import type { RunnerAccess } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 
-export const RUNNER_VERSION = "0.2.0";
+export const RUNNER_VERSION = "0.3.0";
 const HOME_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_HOME`;
 
 export interface RunnerConfig {
