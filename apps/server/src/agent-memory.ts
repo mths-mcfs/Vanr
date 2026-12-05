@@ -252,8 +252,9 @@ export const exactChannelSql = (channelId: string | null): SQL =>
 /**
  * Computes valid-time bounds when archiving or superseding a memory at `at`:
  * - Ends active items at `min(row.validUntil ?? at, at)` while preserving already-expired timestamps.
- * - When archived before or at the exact instant validity began (`at <= validFrom`), clears `validUntil`
- *   to represent an empty validity interval without shifting `validFrom` backward.
+ * - When archived before or at the instant validity begins (`at <= validFrom`), cancels the window as
+ *   an empty half-open interval (`validUntil = validFrom`, i.e. `[validFrom, validFrom)`) so the row
+ *   is excluded at every historical `asOf` timestamp while remaining valid under `memories_valid_window_chk`.
  */
 export function archiveValidityPatch(
   row: { validFrom: Date | null; validUntil: Date | null },
@@ -263,16 +264,18 @@ export function archiveValidityPatch(
     return { validUntil: row.validUntil };
   }
   if (row.validFrom !== null && at.getTime() <= row.validFrom.getTime()) {
-    return { validUntil: null };
+    return { validUntil: row.validFrom };
   }
   return { validUntil: at };
 }
 
 /**
  * Bitemporal query: valid-time (`asOf` over `valid_from`..`valid_until`) combined with recorded-time
- * (`recordedAt` over immutable `memory_versions.created_at`). When `recordedAt` is given, current `archived`
- * and `updatedAt` are NOT used to pre-filter or truncate candidates: historical state is reconstructed first,
- * then filtered by historical `archived`, sorted by `(pinned DESC, historical updatedAt DESC)`, and sliced to `limit`.
+ * (`recordedAt` over immutable `memory_versions.created_at`). When `recordedAt` is given, current `archived`,
+ * current `validFrom`/`validUntil`, and current `updatedAt` are NOT used to pre-filter or truncate candidates:
+ * historical state (including historical validity bounds) is reconstructed first from the version recorded by
+ * `recordedAt`, then filtered by `asOf` (or historical `archived`), sorted by `(pinned DESC, historical updatedAt DESC)`,
+ * and sliced to `limit`.
  */
 export async function memoriesAt(
   db: Db,
@@ -290,8 +293,8 @@ export async function memoriesAt(
     return limit !== undefined ? await query.limit(limit) : await query;
   }
 
-  // Recorded-time query: never pre-filter by current `archived` or pre-limit by current `updatedAt`.
-  const where = and(baseWhere, asOf ? validWindowSql(asOf) : undefined, lte(memories.createdAt, recordedAt));
+  // Recorded-time query: never pre-filter by current `archived`, current `validFrom`/`validUntil`, or pre-limit by current `updatedAt`.
+  const where = and(baseWhere, lte(memories.createdAt, recordedAt));
   const rows = await db.select().from(memories).where(where);
   if (rows.length === 0) return [];
 
@@ -318,11 +321,20 @@ export async function memoriesAt(
           text: v.text,
           path: v.path,
           archived: v.archived,
+          validFrom: v.validFrom,
+          validUntil: v.validUntil,
           updatedAt: v.createdAt,
         }
       : row;
-    if (reconstructed.archived) {
-      if (!asOf || row.validUntil === null) continue;
+    if (asOf) {
+      const effectiveStart = reconstructed.validFrom ?? reconstructed.createdAt;
+      if (effectiveStart.getTime() > asOf.getTime()) continue;
+      if (reconstructed.validUntil !== null && reconstructed.validUntil.getTime() <= asOf.getTime()) {
+        continue;
+      }
+      if (reconstructed.archived && reconstructed.validUntil === null) continue;
+    } else if (reconstructed.archived) {
+      continue;
     }
     out.push(reconstructed);
   }
@@ -465,6 +477,8 @@ async function insertVersion(
     text: row.text,
     path: row.path,
     archived: row.archived,
+    validFrom: row.validFrom,
+    validUntil: row.validUntil,
     sha256: contentSha256(row.text),
     ...authorCols(meta.author),
     runId: meta.author.type === "agent" ? meta.author.runId : null,
@@ -701,27 +715,42 @@ export async function changeMemory(
         if (row.supersededBy !== null) {
           throw conflict("memory.superseded", "This memory was superseded and cannot be restored");
         }
-        // Restoring a deleted or expired note clears its past `validUntil` so it becomes active again.
+        // Restoring a deleted, expired, or canceled-before-start (`validUntil === validFrom`) note clears
+        // its closed `validUntil` so it becomes active (or scheduled) again and satisfies `memories_valid_window_chk`.
+        const isCanceledBeforeStart =
+          row.validFrom !== null &&
+          row.validUntil !== null &&
+          row.validUntil.getTime() === row.validFrom.getTime();
         if (
           effectiveChange.validUntil === undefined &&
           row.validUntil !== null &&
-          row.validUntil.getTime() <= at.getTime()
+          (row.validUntil.getTime() <= at.getTime() || isCanceledBeforeStart)
         ) {
           effectiveChange.validUntil = null;
         }
       }
+      const nextArchived = effectiveChange.archived !== undefined ? effectiveChange.archived : row.archived;
       const nextValidFrom =
         effectiveChange.validFrom !== undefined ? effectiveChange.validFrom : row.validFrom;
       const nextValidUntil =
         effectiveChange.validUntil !== undefined ? effectiveChange.validUntil : row.validUntil;
-      if (nextValidFrom && nextValidUntil && nextValidUntil.getTime() <= nextValidFrom.getTime()) {
+      const isCanceledEmptyWindow =
+        nextArchived &&
+        nextValidFrom !== null &&
+        nextValidUntil !== null &&
+        nextValidUntil.getTime() === nextValidFrom.getTime();
+      if (
+        nextValidFrom &&
+        nextValidUntil &&
+        nextValidUntil.getTime() <= nextValidFrom.getTime() &&
+        !isCanceledEmptyWindow
+      ) {
         throw badRequest("validUntil must be after validFrom", { field: "validUntil" });
       }
       // Coming back from the archive (unarchive, restore, redo) OR reactivating an expired note
       // (`validUntil <= at` -> null or future) takes a place in the store and must respect the quota.
       const wasCounted =
         !row.archived && (row.validUntil === null || row.validUntil.getTime() > at.getTime());
-      const nextArchived = effectiveChange.archived !== undefined ? effectiveChange.archived : row.archived;
       const willBeCounted =
         !nextArchived && (nextValidUntil === null || nextValidUntil.getTime() > at.getTime());
       if (!wasCounted && willBeCounted) await ensureRoom(tx, storeOf(row), at);
@@ -761,13 +790,17 @@ export async function changeMemory(
         .where(eq(memories.id, row.id))
         .returning();
       if (!next) throw notFound("Memory not found");
-      // Pinning is not a content change: it doesn't become a version.
+      // Pinning is not a content change: it doesn't become a version. Validity edits ARE versioned so
+      // recorded-time (`recordedAt`) queries reconstruct the exact validity window known at that point.
+      const validityChanged =
+        (next.validFrom?.getTime() ?? null) !== (row.validFrom?.getTime() ?? null) ||
+        (next.validUntil?.getTime() ?? null) !== (row.validUntil?.getTime() ?? null);
       const content =
         next.text !== row.text ||
         next.path !== row.path ||
         next.archived !== row.archived ||
-        meta.op === "restore" ||
-        (meta.op === "unarchive" && next.validUntil?.getTime() !== row.validUntil?.getTime());
+        validityChanged ||
+        meta.op === "restore";
       if (content) await insertVersion(tx, next, meta.op, meta, seq, at);
       return next;
     });
@@ -854,8 +887,10 @@ export async function supersedeMemory(
     if (
       existing.archived ||
       existing.supersededBy !== null ||
-      (existing.validFrom !== null && existing.validFrom.getTime() > at.getTime()) ||
-      (existing.validUntil !== null && existing.validUntil.getTime() <= at.getTime())
+      (existing.validUntil !== null && existing.validUntil.getTime() <= at.getTime()) ||
+      (existing.validFrom !== null &&
+        existing.validUntil !== null &&
+        existing.validUntil.getTime() <= existing.validFrom.getTime())
     ) {
       throw memoryChanged();
     }

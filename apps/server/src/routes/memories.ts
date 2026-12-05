@@ -146,6 +146,8 @@ function toVersion(v: MemoryVersionRow): MemoryVersion {
     reason: v.reason,
     approvedByUserId: v.approvedByUserId,
     restoredFromSeq: v.restoredFromSeq,
+    validFrom: v.validFrom?.toISOString() ?? null,
+    validUntil: v.validUntil?.toISOString() ?? null,
     createdAt: v.createdAt.toISOString(),
   };
 }

@@ -149,6 +149,11 @@ function isFromUntrusted(row: MemoryReviewRow): boolean {
   );
 }
 
+/**
+ * Whether a memory row is still open (neither archived, superseded, already expired, nor canceled with an empty
+ * window). Includes future-scheduled rows (`validFrom > at`) so contradictions detected against scheduled facts
+ * can be cleanly resolved via `supersede` before they take effect.
+ */
 const isLiveAt = (
   m: Pick<MemoryRow, "archived" | "supersededBy" | "validFrom" | "validUntil"> | undefined,
   at: Date,
@@ -157,8 +162,8 @@ const isLiveAt = (
     m &&
       !m.archived &&
       m.supersededBy === null &&
-      (m.validFrom === null || m.validFrom.getTime() <= at.getTime()) &&
-      (m.validUntil === null || m.validUntil.getTime() > at.getTime()),
+      (m.validUntil === null || m.validUntil.getTime() > at.getTime()) &&
+      !(m.validFrom !== null && m.validUntil !== null && m.validUntil.getTime() <= m.validFrom.getTime()),
   );
 
 /** Applies the write the run asked for, as a version by the agent approved by who decided. */

@@ -784,6 +784,80 @@ describe("applying", () => {
     expect((await memoryOf(unconfined.id)).archived).toBe(false);
     expect((await memoryOf(unconfined.id)).channelId).toBeNull();
   });
+
+  test("applyConsolidation rejects stale merge/rewrite proposals when a source expires or is superseded before apply", async () => {
+    const agent = await newAgent("merge_expired_source");
+    const proposeAt = new Date("2026-12-10T10:00:00.000Z");
+    const expiresAt = new Date("2026-12-10T11:00:00.000Z");
+    const applyAt = new Date("2026-12-10T12:00:00.000Z");
+    const depsAtApply = { ...server.deps, now: () => applyAt };
+
+    // 1. Merge combining a permanent source + an expiring source: after the expiring source passes validUntil,
+    //    apply MUST abort cleanly (409 changed) so the permanent source is NEVER archived into an expired merge.
+    const permanent = await remember(agent, "Core SLA response window is 4 hours.", { validUntil: null });
+    const expiring = await remember(agent, "Holiday SLA exception ends at 11am.", {
+      validFrom: proposeAt,
+      validUntil: expiresAt,
+    });
+    const mergeRow = await readyConsolidation(
+      agent,
+      [permanent, expiring],
+      [item("merge", [permanent, expiring], "Core SLA is 4 hours with holiday exception.")],
+    );
+    expect(await failure(applyConsolidation(depsAtApply, me, agent, mergeRow.id))).toEqual({
+      status: 409,
+      code: "memory_consolidation.changed",
+    });
+    const [failedMerge] = await server.deps.db
+      .select()
+      .from(memoryConsolidations)
+      .where(eq(memoryConsolidations.id, mergeRow.id));
+    expect(failedMerge).toMatchObject({ status: "failed", error: "changed" });
+    const permAfter = await memoryOf(permanent.id);
+    expect(permAfter.archived).toBe(false);
+    expect(permAfter.validUntil).toBeNull();
+    expect(permAfter.supersededBy).toBeNull();
+    const expAfter = await memoryOf(expiring.id);
+    expect(expAfter.archived).toBe(false);
+    expect(expAfter.supersededBy).toBeNull();
+    const createdConsolidations = await server.deps.db
+      .select()
+      .from(memories)
+      .where(and(eq(memories.agentId, agent.id), eq(memories.source, "consolidation")));
+    expect(createdConsolidations).toHaveLength(0);
+
+    // 2. Rewrite of a source that expired before apply is also rejected cleanly without mutating the note.
+    const rewriteRow = await readyConsolidation(
+      agent,
+      [expiring],
+      [item("rewrite", [expiring], "Updated holiday SLA exception.")],
+    );
+    expect(await failure(applyConsolidation(depsAtApply, me, agent, rewriteRow.id))).toEqual({
+      status: 409,
+      code: "memory_consolidation.changed",
+    });
+    expect((await memoryOf(expiring.id)).text).toBe("Holiday SLA exception ends at 11am.");
+
+    // 3. Merge where one source was superseded before apply is also rejected cleanly leaving the other intact.
+    const liveA = await remember(agent, "Support desk opens at 8am.");
+    const liveB = await remember(agent, "Support desk handles billing questions.");
+    const successor = await remember(agent, "Billing questions route to finance.");
+    const supMergeRow = await readyConsolidation(
+      agent,
+      [liveA, liveB],
+      [item("merge", [liveA, liveB], "Support desk opens at 8am and handles billing.")],
+    );
+    await server.deps.db
+      .update(memories)
+      .set({ supersededBy: successor.id })
+      .where(eq(memories.id, liveB.id));
+    expect(await failure(applyConsolidation(depsAtApply, me, agent, supMergeRow.id))).toEqual({
+      status: 409,
+      code: "memory_consolidation.changed",
+    });
+    expect((await memoryOf(liveA.id)).archived).toBe(false);
+    expect((await memoryOf(liveA.id)).supersededBy).toBeNull();
+  });
 });
 
 describe("discarding and listing", () => {

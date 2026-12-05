@@ -18,7 +18,7 @@ import type {
   MessageMeta,
   RiskReason,
 } from "@vanr/contract";
-import type { CredentialRef } from "@vanr/engine/action-credential";
+import { type CredentialRef, effectiveLevel } from "@vanr/engine/action-credential";
 import { type Db, schema } from "@vanr/engine/db";
 import {
   type Destination,
@@ -38,7 +38,7 @@ import type { SearchResultBlock, ToolImage, ToolSpec } from "@vanr/engine/models
 import type { SourceKind, Viewer } from "@vanr/engine/search";
 import { parseQuery, textOf } from "@vanr/engine/search-query";
 import { PLAN_STEP_STATUSES, PLAN_TOOL } from "@vanr/engine/work-state";
-import { and, desc, eq, inArray, isNull, lt, or, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lt, lte, or, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {
   type Author,
@@ -55,7 +55,9 @@ import { agentCanPost, type ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
 import { proposalTrail, publishProposal } from "../control";
 import { HttpError } from "../http";
-import { allowance, grantsOf } from "../integrations/access";
+import { allowance, channelRulesOf, grantsOf } from "../integrations/access";
+import { mailboxesOf } from "../integrations/mail";
+import { actionMode, type MailAction } from "../integrations/mail-rules";
 import { queueMemoryReview } from "../memory-reviews";
 import { viewMemory } from "../memory-view";
 import { channelNameOf, postMessage, reactionsFor } from "../messages";
@@ -77,6 +79,8 @@ const {
   proposals,
   workspaces,
   effectKeys,
+  mailConnections,
+  runs,
   threadCompactionArchives,
 } = schema;
 
@@ -330,6 +334,8 @@ export interface ToolResult {
   images?: ToolImage[];
   /** True when the output includes requester-scoped content that must never be re-archived as shared. */
   requesterScoped?: boolean;
+  /** Original agent & tool access scopes carried by recalled passages (revalidated on later recall). */
+  toolScopes?: schema.ArchivedToolScope[];
   /** What the call read from outside, found only when it ran (a search that brought an email): raises the flag. */
   reads?: RiskReason[];
   /** An error that came back from the outside service (a command that ran and failed): its effect key stays. */
@@ -1235,12 +1241,204 @@ const updatePlan = define({
   },
 });
 
-function formatArchivedBlock(block: unknown, includeRestrictedSearch: boolean): string {
+const RECALL_DEFAULT_MAX_CHARS = 16_000;
+const RECALL_MAX_CHARS_CAP = 18_000;
+const RECALL_MIN_CHARS = 200;
+
+const MAIL_TOOL_ACTIONS = new Set<MailAction>([
+  "folders",
+  "search",
+  "read",
+  "draft",
+  "organize",
+  "send",
+  "reply",
+  "forward",
+  "delete",
+]);
+
+interface RecallCursor {
+  createdAt: Date;
+  id: string;
+  offsetChars: number;
+}
+
+function encodeRecallCursor(createdAt: Date, id: string, offsetChars: number): string {
+  return `v1:${createdAt.toISOString()}|${id}|${offsetChars}`;
+}
+
+function decodeRecallCursor(raw: string): RecallCursor {
+  if (!raw.startsWith("v1:")) throw new ToolInputError("Invalid recall cursor");
+  const parts = raw.slice(3).split("|");
+  if (parts.length !== 3) throw new ToolInputError("Invalid recall cursor");
+  const [iso, id, offStr] = parts;
+  if (!iso || !id || !offStr || !/^\d+$/.test(offStr)) throw new ToolInputError("Invalid recall cursor");
+  const createdAt = new Date(iso);
+  const offsetChars = Number(offStr);
+  if (Number.isNaN(createdAt.getTime()) || !Number.isSafeInteger(offsetChars) || offsetChars < 0) {
+    throw new ToolInputError("Invalid recall cursor");
+  }
+  return { createdAt, id, offsetChars };
+}
+
+function mailAccountFromInput(toolName: string, input: unknown): string | undefined {
+  if (!toolName.startsWith("mail_") || typeof input !== "object" || input === null) return undefined;
+  const acc = (input as Record<string, unknown>).account;
+  return typeof acc === "string" && acc.trim() ? acc.trim() : undefined;
+}
+
+function parseBlockToolScopes(raw: unknown): schema.ArchivedToolScope[] {
+  if (!Array.isArray(raw)) return [];
+  const out: schema.ArchivedToolScope[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.agentId === "string" && rec.agentId && typeof rec.toolName === "string" && rec.toolName) {
+      out.push({
+        agentId: rec.agentId,
+        toolName: rec.toolName,
+        ...(typeof rec.mailAccount === "string" && rec.mailAccount ? { mailAccount: rec.mailAccount } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+interface RecallToolAccessChecker {
+  canAccess(
+    scope: { agentId: string | null; toolName?: string; mailAccount?: string },
+    archiveRunId: string,
+  ): Promise<boolean>;
+}
+
+function makeRecallToolAccessChecker(ctx: ToolContext): RecallToolAccessChecker {
+  let liveToolNamesPromise: Promise<Set<string>> | null = null;
+  let liveMailboxesPromise: Promise<
+    Array<{
+      account: typeof mailConnections.$inferSelect;
+      box: Awaited<ReturnType<typeof mailboxesOf>>[number];
+    }>
+  > | null = null;
+
+  const getLiveToolNames = (): Promise<Set<string>> => {
+    if (!liveToolNamesPromise) {
+      liveToolNamesPromise = (async () => {
+        const { toolsFor } = await import("../integrations/tools");
+        const cloud = Boolean(
+          ctx.runTools?.some((t) => t.name === "computer" || t.name.startsWith("browser_")),
+        );
+        const tools = await toolsFor(ctx.deps, ctx.agent, {
+          channel: ctx.channel,
+          threadId: ctx.threadId,
+          cloud,
+        });
+        return new Set(tools.map((t) => t.name));
+      })();
+    }
+    return liveToolNamesPromise;
+  };
+
+  const getLiveMailboxes = () => {
+    if (!liveMailboxesPromise) {
+      liveMailboxesPromise = (async () => {
+        const boxes = (await mailboxesOf(ctx.deps.db, ctx.agent.id)).filter(
+          (b) => b.level !== "none" && b.workspaceId === ctx.workspaceId,
+        );
+        if (boxes.length === 0) return [];
+        const accounts = await ctx.deps.db
+          .select()
+          .from(mailConnections)
+          .where(
+            and(
+              eq(mailConnections.workspaceId, ctx.workspaceId),
+              inArray(
+                mailConnections.id,
+                boxes.map((b) => b.accountId),
+              ),
+              eq(mailConnections.status, "active"),
+              eq(mailConnections.via, "imap"),
+            ),
+          );
+        const rules = await channelRulesOf(ctx.deps.db, ctx.workspaceId, ctx.agent.id);
+        return boxes.flatMap((box) => {
+          const account = accounts.find((a) => a.id === box.accountId);
+          if (!account) return [];
+          const granted = box.level === "read_write" ? "write" : "read";
+          const eff = effectiveLevel(granted, rules, ctx.channel.id, [account.id]);
+          if (!eff) return [];
+          const level = eff.level === "write" ? box.level : "read";
+          return [{ account, box: { ...box, level } }];
+        });
+      })();
+    }
+    return liveMailboxesPromise;
+  };
+
+  return {
+    async canAccess(scope, archiveRunId) {
+      // 1. Cross-agent isolation: internal tool calls/results belong ONLY to the originating agent.
+      if (scope.agentId !== null && scope.agentId !== ctx.agent.id) return false;
+      // 2. Fail closed for untagged legacy tool blocks from another run whose originating agent cannot be verified.
+      if (scope.agentId === null && archiveRunId !== ctx.runId) return false;
+      // 3. Revalidate live grant/tool authorization for the calling agent in this channel.
+      if (scope.toolName) {
+        const liveToolNames = await getLiveToolNames();
+        if (!liveToolNames.has(scope.toolName)) return false;
+        if (scope.toolName.startsWith("mail_") && scope.mailAccount) {
+          const action = scope.toolName.slice(5) as MailAction;
+          if (!MAIL_TOOL_ACTIONS.has(action)) return false;
+          const boxes = await getLiveMailboxes();
+          const key = scope.mailAccount.trim().toLowerCase();
+          const matched = boxes.find((b) => b.account.address === key || b.account.id === scope.mailAccount);
+          if (!matched) return false;
+          const mode = actionMode({
+            action,
+            level: matched.box.level,
+            deletable: matched.box.deletable,
+            policy: matched.box.policy,
+            disabledActions: matched.account.disabledActions,
+            confirmActions: matched.account.confirmActions,
+          });
+          if (mode === "off") return false;
+        }
+      }
+      return true;
+    },
+  };
+}
+
+interface ArchiveFormatCtx {
+  callingAgentId: string;
+  archiveRunId: string;
+  archiveAgentId: string | null;
+  includeRestrictedSearch: boolean;
+  toolUses: ReadonlyMap<string, { name: string; mailAccount?: string }>;
+  access: RecallToolAccessChecker;
+}
+
+async function formatArchivedBlock(
+  block: unknown,
+  entryAgentId: string | null,
+  entryToolScopes: readonly schema.ArchivedToolScope[],
+  fctx: ArchiveFormatCtx,
+  authorizedScopes: schema.ArchivedToolScope[],
+): Promise<string> {
   if (typeof block !== "object" || block === null) return String(block ?? "");
   const rec = block as Record<string, unknown>;
   if (rec.type === "text" && typeof rec.text === "string") return rec.text;
   if (rec.type === "tool_use") {
     const name = typeof rec.name === "string" ? rec.name : "tool";
+    const mailAccount = mailAccountFromInput(name, rec.input);
+    const allowed = await fctx.access.canAccess(
+      { agentId: entryAgentId, toolName: name, mailAccount },
+      fctx.archiveRunId,
+    );
+    if (!allowed) return `[tool_use ${name}: omitted (tool access restricted)]`;
+    authorizedScopes.push({
+      agentId: entryAgentId ?? fctx.callingAgentId,
+      toolName: name,
+      ...(mailAccount ? { mailAccount } : {}),
+    });
     return `[tool_use ${name}(${JSON.stringify(rec.input ?? {})})]`;
   }
   if (rec.type === "tool_result") {
@@ -1249,20 +1447,53 @@ function formatArchivedBlock(block: unknown, includeRestrictedSearch: boolean): 
     const isRequesterScoped = hasSearchResults || rec.requesterScoped === true;
     // Defense-in-depth (CWE-200): search results and recalled requester-scoped content may include passages
     // visible only to the triggering requester; never expose snippets or searchResults from another run's shared archive.
-    if (isRequesterScoped && !includeRestrictedSearch) {
+    if (isRequesterScoped && !fctx.includeRestrictedSearch) {
       return `[tool_result ${id}: omitted (requester-scoped search)]`;
+    }
+    const pairedUse = fctx.toolUses.get(id);
+    const blockAgentId = typeof rec.agentId === "string" && rec.agentId ? rec.agentId : entryAgentId;
+    const blockToolName = typeof rec.toolName === "string" && rec.toolName ? rec.toolName : pairedUse?.name;
+    const blockMailAccount =
+      typeof rec.mailAccount === "string" && rec.mailAccount ? rec.mailAccount : pairedUse?.mailAccount;
+    const explicitScopes = parseBlockToolScopes(rec.toolScopes);
+    const scopesToCheck: Array<{ agentId: string | null; toolName?: string; mailAccount?: string }> =
+      explicitScopes.length > 0
+        ? explicitScopes
+        : blockToolName
+          ? [{ agentId: blockAgentId, toolName: blockToolName, mailAccount: blockMailAccount }]
+          : entryToolScopes.length > 0
+            ? [...entryToolScopes]
+            : [{ agentId: blockAgentId, toolName: undefined, mailAccount: undefined }];
+    for (const s of scopesToCheck) {
+      if (!(await fctx.access.canAccess(s, fctx.archiveRunId))) {
+        return `[tool_result ${id}: omitted (tool access restricted)]`;
+      }
+    }
+    for (const s of scopesToCheck) {
+      if (s.toolName) {
+        authorizedScopes.push({
+          agentId: s.agentId ?? fctx.callingAgentId,
+          toolName: s.toolName,
+          ...(s.mailAccount ? { mailAccount: s.mailAccount } : {}),
+        });
+      }
     }
     const body = typeof rec.content === "string" ? rec.content : JSON.stringify(rec.content ?? "");
     const searchResults = hasSearchResults
-      ? (rec.searchResults as unknown[])
-          .map((sr) => formatArchivedBlock(sr, includeRestrictedSearch))
+      ? (
+          await Promise.all(
+            (rec.searchResults as unknown[]).map((sr) =>
+              formatArchivedBlock(sr, entryAgentId, entryToolScopes, fctx, authorizedScopes),
+            ),
+          )
+        )
           .filter(Boolean)
           .join("\n")
       : "";
     return searchResults ? `[tool_result ${id}: ${body}\n${searchResults}]` : `[tool_result ${id}: ${body}]`;
   }
   if (rec.type === "search_result") {
-    if (!includeRestrictedSearch) return "";
+    if (!fctx.includeRestrictedSearch) return "";
     const title = typeof rec.title === "string" ? rec.title : "";
     const source = typeof rec.source === "string" && rec.source ? ` (${rec.source})` : "";
     const texts = Array.isArray(rec.texts)
@@ -1276,38 +1507,78 @@ function formatArchivedBlock(block: unknown, includeRestrictedSearch: boolean): 
   return JSON.stringify(block);
 }
 
-function formatArchivedEntry(
+async function formatArchivedEntry(
   entry: schema.ArchivedCompactionEntry,
-  includeRestrictedSearch: boolean,
-): string {
+  fctx: ArchiveFormatCtx,
+  authorizedScopes: schema.ArchivedToolScope[],
+): Promise<string> {
+  const entryAgentId = entry.agentId ?? fctx.archiveAgentId;
+  // Non-channel internal entries (no sourceMessageId) carrying an originating agentId belong only to that agent.
+  if (!entry.sourceMessageId && entry.agentId && entry.agentId !== fctx.callingAgentId) {
+    return "";
+  }
+  const entryToolScopes = entry.toolScopes ?? [];
+  const hasToolBlocks = entry.content.some(
+    (b) =>
+      typeof b === "object" &&
+      b !== null &&
+      ((b as Record<string, unknown>).type === "tool_use" ||
+        (b as Record<string, unknown>).type === "tool_result"),
+  );
+  if (!entry.sourceMessageId && !hasToolBlocks && entryToolScopes.length > 0) {
+    for (const s of entryToolScopes) {
+      if (!(await fctx.access.canAccess(s, fctx.archiveRunId))) return "";
+    }
+    authorizedScopes.push(...entryToolScopes);
+  }
   const when = entry.createdAt ? `[${entry.createdAt}] ` : "";
   const tag = entry.pruned ? " (pruned tool_result)" : "";
-  const body = entry.content
-    .map((block) => formatArchivedBlock(block, includeRestrictedSearch))
-    .filter(Boolean)
-    .join("\n");
+  const bodyParts: string[] = [];
+  for (const block of entry.content) {
+    const formatted = await formatArchivedBlock(block, entryAgentId, entryToolScopes, fctx, authorizedScopes);
+    if (formatted) bodyParts.push(formatted);
+  }
+  const body = bodyParts.join("\n");
   if (!body) return "";
   return `${when}${entry.role}${tag}: ${body}`;
 }
 
+function dedupeToolScopes(scopes: readonly schema.ArchivedToolScope[]): schema.ArchivedToolScope[] {
+  const seen = new Map<string, schema.ArchivedToolScope>();
+  for (const s of scopes) {
+    seen.set(`${s.agentId}|${s.toolName}|${s.mailAccount ?? ""}`, s);
+  }
+  return [...seen.values()];
+}
+
 /**
  * Read-only tool to recall original pre-compaction messages and tool outputs from `thread_compaction_archives`.
- * Strictly scoped to the calling run's tenant, channel, thread, private draft audience, and source channel.
+ * Strictly scoped to the calling run's tenant, channel, thread, private draft audience, source channel, and live
+ * agent tool/mailbox grants. Supports deterministic `maxChars` + `cursor` pagination below the 20,000-char cap.
  * Registered in `MEMORY_TOOLS` so `BUILTIN_TOOLS` vocabulary tests stay untouched while all runs receive it.
  */
 export const recallCompactedHistory = define({
   name: "recall_compacted_history",
   description:
-    "Retrieve exact earlier messages or pruned tool results that were compacted out of this conversation's context. Strictly scoped to the current channel, thread, and audience. Pass an optional query to filter passages or archiveId to inspect one archive.",
+    "Retrieve exact earlier messages or pruned tool results that were compacted out of this conversation's context. Strictly scoped to the current channel, thread, audience, and your active tool grants. Pass optional query, archiveId, maxChars, offsetChars, or cursor (from a prior truncated result) to paginate losslessly.",
   effect: "K0",
   draftSafe: true,
   input: z.object({
     query: z.string().trim().max(200).optional(),
     archiveId: z.string().trim().min(1).max(64).optional(),
     limit: z.number().int().min(1).max(10).default(5),
+    maxChars: z
+      .number()
+      .int()
+      .min(RECALL_MIN_CHARS)
+      .max(RECALL_MAX_CHARS_CAP)
+      .default(RECALL_DEFAULT_MAX_CHARS),
+    offsetChars: z.number().int().min(0).optional(),
+    cursor: z.string().trim().min(1).max(256).optional(),
   }),
   async run(ctx, input) {
     const { db } = ctx.deps;
+    const startCursor = input.cursor ? decodeRecallCursor(input.cursor) : null;
     // Fail closed if the channel no longer exists (e.g. deleted concurrently).
     const [chan] = await db
       .select({ id: channels.id })
@@ -1342,23 +1613,34 @@ export const recallCompactedHistory = define({
     );
 
     const needle = input.query?.toLocaleLowerCase() ?? "";
-    const sections: string[] = [];
+    const access = makeRecallToolAccessChecker(ctx);
+    const runAgentCache = new Map<string, string | null>();
+    interface MatchedArchive {
+      archive: typeof threadCompactionArchives.$inferSelect;
+      text: string;
+      restrictedAudience: boolean;
+      untrusted: boolean;
+      untrustedSources: string[];
+      toolScopes: schema.ArchivedToolScope[];
+    }
+    const matchedArchives: MatchedArchive[] = [];
     let anyArchive = false;
-    let hasRestrictedAudience = false;
-    let recalledUntrusted = false;
-    const recalledUntrustedSources = new Set<string>();
     let hitScanCap = false;
     const SCAN_BATCH = 50;
     const MAX_SCAN_BATCHES = 20;
-    let cursor: { createdAt: Date; id: string } | null = null;
+    let scanCursor: { createdAt: Date; id: string; inclusive: boolean } | null = startCursor
+      ? { createdAt: startCursor.createdAt, id: startCursor.id, inclusive: true }
+      : null;
 
     for (let batch = 0; batch < MAX_SCAN_BATCHES; batch++) {
-      const cursorFilter: SQL | undefined = cursor
+      const cursorFilter: SQL | undefined = scanCursor
         ? or(
-            lt(threadCompactionArchives.createdAt, cursor.createdAt),
+            lt(threadCompactionArchives.createdAt, scanCursor.createdAt),
             and(
-              eq(threadCompactionArchives.createdAt, cursor.createdAt),
-              lt(threadCompactionArchives.id, cursor.id),
+              eq(threadCompactionArchives.createdAt, scanCursor.createdAt),
+              scanCursor.inclusive
+                ? lte(threadCompactionArchives.id, scanCursor.id)
+                : lt(threadCompactionArchives.id, scanCursor.id),
             ),
           )
         : undefined;
@@ -1377,13 +1659,48 @@ export const recallCompactedHistory = define({
       const hasMoreBeyondCap = isQueryScan && isLastBatch && fetched.length > SCAN_BATCH;
       const rows = hasMoreBeyondCap ? fetched.slice(0, SCAN_BATCH) : fetched;
 
+      // Batch-resolve originating agentIds from `runs` for legacy archives lacking `entry.agentId`.
+      const unresolvedRuns = [...new Set(rows.map((r) => r.runId).filter((id) => !runAgentCache.has(id)))];
+      if (unresolvedRuns.length > 0) {
+        const foundRuns = await db
+          .select({ id: runs.id, agentId: runs.agentId })
+          .from(runs)
+          .where(inArray(runs.id, unresolvedRuns));
+        for (const r of foundRuns) runAgentCache.set(r.id, r.agentId);
+        for (const id of unresolvedRuns) if (!runAgentCache.has(id)) runAgentCache.set(id, null);
+      }
+
       for (const archive of rows) {
-        if (sections.length >= input.limit) break;
+        if (matchedArchives.length >= input.limit) break;
         const includeRestrictedSearch =
           archive.runId === ctx.runId || (ctx.draftFor != null && archive.audienceUserId === ctx.draftFor);
-        const rendered = archive.entriesJson
-          .map((e) => formatArchivedEntry(e, includeRestrictedSearch))
-          .filter(Boolean);
+        const toolUses = new Map<string, { name: string; mailAccount?: string }>();
+        for (const e of archive.entriesJson) {
+          for (const b of e.content) {
+            if (typeof b !== "object" || b === null) continue;
+            const rec = b as Record<string, unknown>;
+            if (rec.type === "tool_use" && typeof rec.id === "string" && typeof rec.name === "string") {
+              toolUses.set(rec.id, {
+                name: rec.name,
+                mailAccount: mailAccountFromInput(rec.name, rec.input),
+              });
+            }
+          }
+        }
+        const fctx: ArchiveFormatCtx = {
+          callingAgentId: ctx.agent.id,
+          archiveRunId: archive.runId,
+          archiveAgentId: runAgentCache.get(archive.runId) ?? null,
+          includeRestrictedSearch,
+          toolUses,
+          access,
+        };
+        const authorizedScopes: schema.ArchivedToolScope[] = [];
+        const rendered: string[] = [];
+        for (const entry of archive.entriesJson) {
+          const line = await formatArchivedEntry(entry, fctx, authorizedScopes);
+          if (line) rendered.push(line);
+        }
         const matched = needle
           ? rendered.filter((line) => line.toLocaleLowerCase().includes(needle))
           : rendered;
@@ -1391,27 +1708,22 @@ export const recallCompactedHistory = define({
           continue;
         }
         const lines = matched.length > 0 ? matched : rendered.slice(0, 3);
-        if (
-          archive.audienceUserId !== null ||
-          (includeRestrictedSearch && hasRequesterScopedBlocks(archive.entriesJson))
-        ) {
-          hasRestrictedAudience = true;
-        }
+        const rawSection = `Archive ${archive.id} (${archive.tokenCount} tokens, ${archive.createdAt.toISOString()})\n${archive.summary}\n${lines.join("\n")}`;
+        const redactedSection = ctx.redact ? ctx.redact(rawSection) : rawSection;
         const untrustedInfo = untrustedSourcesInArchive(archive.entriesJson);
-        if (untrustedInfo.untrusted) {
-          recalledUntrusted = true;
-          if (untrustedInfo.sources.length > 0) {
-            for (const src of untrustedInfo.sources) recalledUntrustedSources.add(src);
-          } else {
-            recalledUntrustedSources.add(`recall_compacted_history ${archive.id}`);
-          }
-        }
-        sections.push(
-          `Archive ${archive.id} (${archive.tokenCount} tokens, ${archive.createdAt.toISOString()})\n${archive.summary}\n${lines.join("\n")}`,
-        );
+        matchedArchives.push({
+          archive,
+          text: redactedSection,
+          restrictedAudience:
+            archive.audienceUserId !== null ||
+            (includeRestrictedSearch && hasRequesterScopedBlocks(archive.entriesJson)),
+          untrusted: untrustedInfo.untrusted,
+          untrustedSources: untrustedInfo.sources,
+          toolScopes: dedupeToolScopes(authorizedScopes),
+        });
       }
 
-      if (sections.length >= input.limit || !isQueryScan) break;
+      if (matchedArchives.length >= input.limit || !isQueryScan) break;
       if (hasMoreBeyondCap) {
         hitScanCap = true;
         break;
@@ -1419,30 +1731,96 @@ export const recallCompactedHistory = define({
       if (rows.length < SCAN_BATCH) break;
       const last = rows[rows.length - 1];
       if (!last) break;
-      cursor = { createdAt: last.createdAt, id: last.id };
+      scanCursor = { createdAt: last.createdAt, id: last.id, inclusive: false };
     }
 
     if (!anyArchive) return "No compacted history found for this conversation.";
-    if (sections.length === 0) {
+    if (matchedArchives.length === 0) {
       if (hitScanCap) {
         return `No compacted history matched "${input.query}" in the ${SCAN_BATCH * MAX_SCAN_BATCHES} most recent archives; older archives exist beyond the scanned window.`;
       }
       return `No compacted history matched "${input.query}".`;
     }
-    const suffix =
-      hitScanCap && sections.length < input.limit
+
+    const SEP = "\n\n---\n\n";
+    let output = "";
+    let remaining = input.maxChars;
+    let nextCursor: string | null = null;
+    let truncatedArchiveId: string | null = null;
+    let truncatedTotalChars = 0;
+    let hasRestrictedAudience = false;
+    let recalledUntrusted = false;
+    const recalledUntrustedSources = new Set<string>();
+    const returnedToolScopes: schema.ArchivedToolScope[] = [];
+
+    const recordEmitted = (item: MatchedArchive) => {
+      if (item.restrictedAudience) hasRestrictedAudience = true;
+      if (item.untrusted) {
+        recalledUntrusted = true;
+        if (item.untrustedSources.length > 0) {
+          for (const src of item.untrustedSources) recalledUntrustedSources.add(src);
+        } else {
+          recalledUntrustedSources.add(`recall_compacted_history ${item.archive.id}`);
+        }
+      }
+      returnedToolScopes.push(...item.toolScopes);
+    };
+
+    for (let i = 0; i < matchedArchives.length; i++) {
+      const item = matchedArchives[i];
+      if (!item) continue;
+      const startOffset =
+        i === 0
+          ? startCursor
+            ? item.archive.id === startCursor.id
+              ? startCursor.offsetChars
+              : 0
+            : (input.offsetChars ?? 0)
+          : 0;
+      if (startOffset >= item.text.length) continue;
+      const sliceSource = item.text.slice(startOffset);
+      const needsSep = output.length > 0;
+      const sepCost = needsSep ? SEP.length : 0;
+      if (remaining <= sepCost) {
+        nextCursor = encodeRecallCursor(item.archive.createdAt, item.archive.id, startOffset);
+        truncatedArchiveId = item.archive.id;
+        truncatedTotalChars = item.text.length;
+        break;
+      }
+      const available = remaining - sepCost;
+      recordEmitted(item);
+      if (sliceSource.length <= available) {
+        output += (needsSep ? SEP : "") + sliceSource;
+        remaining -= sepCost + sliceSource.length;
+        continue;
+      }
+      output += (needsSep ? SEP : "") + sliceSource.slice(0, available);
+      nextCursor = encodeRecallCursor(item.archive.createdAt, item.archive.id, startOffset + available);
+      truncatedArchiveId = item.archive.id;
+      truncatedTotalChars = item.text.length;
+      break;
+    }
+
+    if (!output) return "No more compacted history after the requested cursor.";
+
+    const scanCapSuffix =
+      !nextCursor && hitScanCap && matchedArchives.length < input.limit
         ? `\n\n[Scanned the ${SCAN_BATCH * MAX_SCAN_BATCHES} most recent archives; older archives exist beyond this window.]`
         : "";
-    const text = `${sections.join("\n\n---\n\n")}${suffix}`;
-    const content = ctx.redact ? ctx.redact(text) : text;
+    const truncationSuffix = nextCursor
+      ? `\n\n[Truncated at ${input.maxChars} chars (archive ${truncatedArchiveId}, total ${truncatedTotalChars} chars). Call recall_compacted_history with cursor="${nextCursor}" to continue.]`
+      : "";
+    const content = `${output}${scanCapSuffix}${truncationSuffix}`;
     const reads: RiskReason[] = recalledUntrusted
       ? [...recalledUntrustedSources].map((source): RiskReason => ({ flag: "A", source }))
       : [];
-    if (hasRestrictedAudience || reads.length > 0) {
+    const uniqueToolScopes = dedupeToolScopes(returnedToolScopes);
+    if (hasRestrictedAudience || reads.length > 0 || uniqueToolScopes.length > 0) {
       return {
         content,
         ...(hasRestrictedAudience ? { requesterScoped: true } : {}),
         ...(reads.length > 0 ? { reads } : {}),
+        ...(uniqueToolScopes.length > 0 ? { toolScopes: uniqueToolScopes } : {}),
       };
     }
     return content;
@@ -1705,6 +2083,7 @@ export async function runTool(
             ...(out.searchResults?.length ? { searchResults: out.searchResults } : {}),
             ...(out.images?.length ? { images: out.images } : {}),
             ...(out.requesterScoped ? { requesterScoped: true } : {}),
+            ...(out.toolScopes?.length ? { toolScopes: out.toolScopes } : {}),
           };
     if (typeof out !== "string") {
       for (const r of out.reads ?? []) ctx.risk.raise(r);
@@ -1874,6 +2253,7 @@ export async function runToolNoWait(
             ...(out.searchResults?.length ? { searchResults: out.searchResults } : {}),
             ...(out.images?.length ? { images: out.images } : {}),
             ...(out.requesterScoped ? { requesterScoped: true } : {}),
+            ...(out.toolScopes?.length ? { toolScopes: out.toolScopes } : {}),
           };
     if (typeof out !== "string" && out.reads?.length) {
       for (const r of out.reads) {

@@ -258,7 +258,7 @@ export const memories = pgTable(
       .where(sql`scope = 'workspace' and archived = false and path is not null`),
     check(
       "memories_valid_window_chk",
-      sql`${t.validUntil} is null or ${t.validFrom} is null or ${t.validUntil} > ${t.validFrom}`,
+      sql`${t.validUntil} is null or ${t.validFrom} is null or ${t.validUntil} > ${t.validFrom} or (${t.archived} = true and ${t.validUntil} = ${t.validFrom})`,
     ),
   ],
 );

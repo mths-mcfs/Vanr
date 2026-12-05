@@ -23,6 +23,7 @@ import { log } from "./logger";
 import { publishNotifications } from "./notifications";
 import { notifyForMessage } from "./notify-sources";
 import { publishedDraftRuns } from "./run-access";
+import { lockCompactionChannels } from "./runtime/compaction";
 import { reindex, unindex } from "./search-index";
 import { publishThread } from "./threads";
 
@@ -457,18 +458,19 @@ export async function forgetMessageText(
       .where(eq(schema.routineExecutions.messageId, msg.id));
     // A run started from it summed it up in its title.
     await tx.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
-    // Lock and scrub matching rows in thread_compaction_archives in deterministic id order so concurrent
-    // deletions touching the same archive can never clobber each other (CWE-362).
+    // Lock the message row (no-op when already held FOR UPDATE by deleteMessage / message_posted.undo),
+    // then serialize on the channel advisory lock, then lock matching rows in thread_compaction_archives in
+    // deterministic id order — exact same lock order as `archiveCompactedSpan` (CWE-362, deadlock-free).
     let channelId = msg.channelId ?? null;
     let body = msg.body ?? null;
-    if (channelId === null || body === null) {
-      const [existing] = await tx
-        .select({ channelId: messages.channelId, body: messages.body })
-        .from(messages)
-        .where(and(eq(messages.id, msg.id), eq(messages.workspaceId, msg.workspaceId)));
-      if (channelId === null) channelId = existing?.channelId ?? null;
-      if (body === null) body = existing?.body ?? null;
-    }
+    const [existing] = await tx
+      .select({ channelId: messages.channelId, body: messages.body })
+      .from(messages)
+      .where(and(eq(messages.id, msg.id), eq(messages.workspaceId, msg.workspaceId)))
+      .for("share");
+    if (channelId === null) channelId = existing?.channelId ?? null;
+    if (body === null) body = existing?.body ?? null;
+    await lockCompactionChannels(tx, [channelId]);
     const needle = body?.trim() ?? "";
     const archives = await tx
       .select({

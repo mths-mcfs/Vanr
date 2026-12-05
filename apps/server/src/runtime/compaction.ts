@@ -15,10 +15,32 @@ import { contentSha256 } from "@vanr/engine/memory";
 import { contextWindowOf } from "@vanr/engine/models/catalog";
 import { estimateTokens } from "@vanr/engine/models/tool-tokens";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { pgCode } from "../db-errors";
 
-const { threadCompactionArchives } = schema;
+const { messages, threadCompactionArchives } = schema;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type ArchivedCompactionEntry = schema.ArchivedCompactionEntry;
+export type ArchivedToolScope = schema.ArchivedToolScope;
+
+const REMOVED_MESSAGE_TEXT = "[message removed]";
+
+/**
+ * Acquires channel-level advisory transaction locks in deterministic ascending order so concurrent
+ * message deletion (`forgetMessageText`) and compaction archive insertion (`archiveCompactedSpan`)
+ * strictly serialize with the shared lock order `messages -> channel advisory lock -> archives`.
+ */
+export async function lockCompactionChannels(
+  tx: Db | Tx,
+  channelIds: readonly (string | null | undefined)[],
+): Promise<void> {
+  const unique = [
+    ...new Set(channelIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+  ].sort();
+  for (const chId of unique) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`compaction:channel:${chId}`}))`);
+  }
+}
 
 /** Maximum recent channel/thread messages fetched before deterministic token-budget compaction. */
 export const HISTORY_FETCH_LIMIT = 200;
@@ -45,6 +67,10 @@ export interface CompactionEntry {
   sourceMessageId?: string;
   /** True for mid-turn assistant frames (e.g. tool-search `pause`) that must never end a turn. */
   incompleteTurn?: boolean;
+  /** Originating agent id for non-channel internal entries (tool calls/results, mid-run frames). */
+  agentId?: string;
+  /** Tool access scopes carried by this entry (revalidated against live agent grants on recall). */
+  toolScopes?: ArchivedToolScope[];
   /** True when this entry carries or followed untrusted outside content (Flag A). */
   untrusted?: boolean;
   /** Flag A untrusted source labels associated with this entry. */
@@ -193,7 +219,13 @@ const hasToolUse = (m: ModelMessage): boolean => m.content.some((c) => c.type ==
 const hasToolResult = (m: ModelMessage): boolean => m.content.some((c) => c.type === "tool_result");
 
 type ToolResultBlock = Extract<ModelContent, { type: "tool_result" }>;
-type AnnotatedToolResultBlock = ToolResultBlock & { requesterScoped?: boolean };
+type AnnotatedToolResultBlock = ToolResultBlock & {
+  requesterScoped?: boolean;
+  agentId?: string;
+  toolName?: string;
+  mailAccount?: string;
+  toolScopes?: ArchivedToolScope[];
+};
 
 function isRequesterScopedToolResult(block: ToolResultBlock): boolean {
   return (
@@ -211,7 +243,9 @@ function pruneToolResultBlock(block: ToolResultBlock, toolName: string): Annotat
   if (block.images?.length) extras.push(`images=${block.images.length}`);
   const extraPart = extras.length > 0 ? `, ${extras.join(", ")}` : "";
   const placeholder = `[pruned tool_result: tool=${toolName}, id=${block.toolUseId}, status=${block.isError ? "error" : "ok"}, chars=${block.content.length}${extraPart}, preview=${JSON.stringify(preview)}]`;
+  const annotated = block as AnnotatedToolResultBlock;
   const requesterScoped = isRequesterScopedToolResult(block);
+  const resolvedToolName = annotated.toolName ?? (toolName !== "unknown" ? toolName : undefined);
   return {
     type: "tool_result",
     toolUseId: block.toolUseId,
@@ -219,6 +253,10 @@ function pruneToolResultBlock(block: ToolResultBlock, toolName: string): Annotat
     isError: block.isError,
     ...(block.toolset ? { toolset: block.toolset } : {}),
     ...(requesterScoped ? { requesterScoped: true } : {}),
+    ...(annotated.agentId ? { agentId: annotated.agentId } : {}),
+    ...(resolvedToolName ? { toolName: resolvedToolName } : {}),
+    ...(annotated.mailAccount ? { mailAccount: annotated.mailAccount } : {}),
+    ...(annotated.toolScopes?.length ? { toolScopes: annotated.toolScopes } : {}),
   };
 }
 
@@ -496,6 +534,8 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       ...(createdAtIso ? { createdAt: createdAtIso } : {}),
       ...(orig.sourceMessageId ? { sourceMessageId: orig.sourceMessageId } : {}),
       ...(orig.incompleteTurn ? { incompleteTurn: true } : {}),
+      ...(orig.agentId ? { agentId: orig.agentId } : {}),
+      ...(orig.toolScopes?.length ? { toolScopes: orig.toolScopes } : {}),
       ...(archivedKinds.get(originIdx) === "pruned" ? { pruned: true } : {}),
       ...(entryUntrusted ? { untrusted: true } : {}),
       ...(entryUntrustedSources && entryUntrustedSources.length > 0
@@ -532,6 +572,8 @@ export interface CompactionArchiveScope {
   runId: string;
   audienceUserId: string | null;
   sourceChannelId: string | null;
+  /** Originating agent id (stamped onto internal tool entries so cross-agent recall is rejected). */
+  agentId?: string;
   /** True when the archiving run had Flag A raised (propagated onto archived entries for recall). */
   untrusted?: boolean;
   /** Flag A untrusted source labels active on the archiving run. */
@@ -598,9 +640,21 @@ export function hasRequesterScopedBlocks(entries: readonly ArchivedCompactionEnt
   return false;
 }
 
+function entryHasToolBlocks(entry: ArchivedCompactionEntry): boolean {
+  return entry.content.some(
+    (b) =>
+      typeof b === "object" &&
+      b !== null &&
+      ((b as Record<string, unknown>).type === "tool_use" ||
+        (b as Record<string, unknown>).type === "tool_result"),
+  );
+}
+
 /**
- * Persists a lossless compaction archive span idempotently per `(runId, spanHash)`. Retrying the same
- * compaction pass within a run never inserts duplicate archive rows; concurrent channel deletion fails closed.
+ * Persists a lossless compaction archive span idempotently per `(runId, spanHash)`. Serializes with
+ * concurrent message deletion/retraction (`forgetMessageText`) via the shared lock order
+ * (`messages FOR SHARE -> channel advisory lock -> thread_compaction_archives`) and scrubs any source
+ * message deleted or retracted after history load before persisting.
  */
 export async function archiveCompactedSpan(
   db: Db,
@@ -611,45 +665,81 @@ export async function archiveCompactedSpan(
   if (!compacted.compacted || compacted.archivedEntries.length === 0) return null;
   const scopeSources = [...new Set((scope.untrustedSources ?? []).filter((s) => s.length > 0))];
   const scopeUntrusted = Boolean(scope.untrusted) || scopeSources.length > 0;
-  const entriesToStore: ArchivedCompactionEntry[] = scopeUntrusted
-    ? compacted.archivedEntries.map((entry) => {
-        const mergedSources = [...new Set([...(entry.untrustedSources ?? []), ...scopeSources])];
-        return {
-          ...entry,
-          untrusted: true,
-          ...(mergedSources.length > 0 ? { untrustedSources: mergedSources } : {}),
-        };
-      })
-    : compacted.archivedEntries;
-  const spanHash = contentSha256(
-    JSON.stringify({
-      summary: compacted.archiveSummary,
-      entries: entriesToStore,
-    }),
-  );
+  const baseEntries: ArchivedCompactionEntry[] = compacted.archivedEntries.map((entry) => {
+    const mergedSources = scopeUntrusted
+      ? [...new Set([...(entry.untrustedSources ?? []), ...scopeSources])]
+      : entry.untrustedSources;
+    const stampedAgentId =
+      entry.agentId ??
+      (!entry.sourceMessageId && scope.agentId && entryHasToolBlocks(entry) ? scope.agentId : undefined);
+    return {
+      ...entry,
+      ...(stampedAgentId ? { agentId: stampedAgentId } : {}),
+      ...(scopeUntrusted ? { untrusted: true } : {}),
+      ...(mergedSources && mergedSources.length > 0 ? { untrustedSources: mergedSources } : {}),
+    };
+  });
+  const sourceIds = [
+    ...new Set(baseEntries.flatMap((e) => (e.sourceMessageId ? [e.sourceMessageId] : []))),
+  ].sort();
+
   try {
-    const [inserted] = await db
-      .insert(threadCompactionArchives)
-      .values({
-        id: newId("cmp"),
-        workspaceId: scope.workspaceId,
-        channelId: scope.channelId,
-        threadId: scope.threadId,
-        runId: scope.runId,
-        audienceUserId: scope.audienceUserId,
-        sourceChannelId: scope.sourceChannelId,
-        spanHash,
-        summary: compacted.archiveSummary,
-        entriesJson: entriesToStore,
-        tokenCount: compacted.archivedTokenCount,
-        createdAt: at,
-      })
-      .onConflictDoNothing({
-        target: [threadCompactionArchives.runId, threadCompactionArchives.spanHash],
-      })
-      .returning({ id: threadCompactionArchives.id });
-    if (inserted) return { id: inserted.id, inserted: true };
-    return { id: "", inserted: false };
+    return await db.transaction(async (tx) => {
+      // 1. Lock referenced messages FOR SHARE in deterministic ascending id order FIRST (matching
+      //    `deleteMessage` / `message_posted.undo` -> `forgetMessageText` so deadlocks cannot occur).
+      const liveRows = sourceIds.length
+        ? await tx
+            .select({ id: messages.id, deletedAt: messages.deletedAt, meta: messages.meta })
+            .from(messages)
+            .where(and(eq(messages.workspaceId, scope.workspaceId), inArray(messages.id, sourceIds)))
+            .orderBy(asc(messages.id))
+            .for("share")
+        : [];
+      const liveById = new Map(liveRows.map((r) => [r.id, r]));
+
+      // 2. Serialize with `forgetMessageText` on the channel(s) so any delete/retract commits either strictly
+      //    before our check above or waits to scrub the archive row we insert below.
+      await lockCompactionChannels(tx, [scope.channelId, scope.sourceChannelId]);
+
+      // 3. Re-check deletion/retraction state of every sourceMessageId and scrub any deleted/retracted entry.
+      const entriesToStore: ArchivedCompactionEntry[] = baseEntries.map((entry) => {
+        if (!entry.sourceMessageId) return entry;
+        const row = liveById.get(entry.sourceMessageId);
+        const gone =
+          !row || row.deletedAt !== null || Boolean((row.meta as Record<string, unknown> | null)?.retracted);
+        if (!gone) return entry;
+        return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+      });
+
+      const spanHash = contentSha256(
+        JSON.stringify({
+          summary: compacted.archiveSummary,
+          entries: entriesToStore,
+        }),
+      );
+      const [inserted] = await tx
+        .insert(threadCompactionArchives)
+        .values({
+          id: newId("cmp"),
+          workspaceId: scope.workspaceId,
+          channelId: scope.channelId,
+          threadId: scope.threadId,
+          runId: scope.runId,
+          audienceUserId: scope.audienceUserId,
+          sourceChannelId: scope.sourceChannelId,
+          spanHash,
+          summary: compacted.archiveSummary,
+          entriesJson: entriesToStore,
+          tokenCount: compacted.archivedTokenCount,
+          createdAt: at,
+        })
+        .onConflictDoNothing({
+          target: [threadCompactionArchives.runId, threadCompactionArchives.spanHash],
+        })
+        .returning({ id: threadCompactionArchives.id });
+      if (inserted) return { id: inserted.id, inserted: true };
+      return { id: "", inserted: false };
+    });
   } catch (err) {
     // Channel/workspace deleted concurrently during compaction: fail closed without crashing the run cleanup.
     if (pgCode(err) === "23503") return null;

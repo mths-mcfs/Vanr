@@ -117,6 +117,8 @@ export interface MemoryVersion {
   seq: number;
   sha256: string;
   text: string;
+  validFrom?: string | null;
+  validUntil?: string | null;
 }
 
 /** Memory write from a run that read outside content or contradicted an active memory: waits for a person. */

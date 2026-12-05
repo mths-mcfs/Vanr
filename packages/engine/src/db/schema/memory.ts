@@ -77,6 +77,10 @@ export const memoryVersions = pgTable(
     /** Approved in the review queue: who approved it. */
     approvedByUserId: text("approved_by_user_id"),
     restoredFromSeq: integer("restored_from_seq"),
+    /** Valid-time start recorded by this version (null on pre-0016 versions or open-start memories). */
+    validFrom: ts("valid_from"),
+    /** Valid-time end recorded by this version (null = open-ended or pre-0016 version). */
+    validUntil: ts("valid_until"),
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex("memory_versions_uq").on(t.memoryId, t.seq)],
@@ -280,6 +284,14 @@ export const memoryConsolidations = pgTable(
   ],
 );
 
+/** Original agent & tool authorization scope carried by an archived tool call/result (revalidated on recall). */
+export interface ArchivedToolScope {
+  agentId: string;
+  toolName: string;
+  /** Target mailbox address or id when `toolName` is a `mail_*` tool. */
+  mailAccount?: string;
+}
+
 /** One original pre-compaction message stored losslessly in `thread_compaction_archives`. */
 export interface ArchivedCompactionEntry {
   role: "user" | "assistant";
@@ -289,6 +301,10 @@ export interface ArchivedCompactionEntry {
   sourceMessageId?: string;
   pruned?: boolean;
   incompleteTurn?: boolean;
+  /** Originating agent id for non-channel internal entries (tool calls/results, mid-run assistant frames). */
+  agentId?: string;
+  /** Tool access scopes carried by this entry (revalidated against live agent grants on recall). */
+  toolScopes?: ArchivedToolScope[];
   /** True when this entry (or the run that archived it) carried Flag A untrusted outside content. */
   untrusted?: boolean;
   /** Flag A untrusted source labels carried by this entry/span (restored on recall). */

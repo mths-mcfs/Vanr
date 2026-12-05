@@ -807,7 +807,7 @@
       "checkConstraints": {
         "memories_valid_window_chk": {
           "name": "memories_valid_window_chk",
-          "value": "\"memories\".\"valid_until\" is null or \"memories\".\"valid_from\" is null or \"memories\".\"valid_until\" > \"memories\".\"valid_from\""
+          "value": "\"memories\".\"valid_until\" is null or \"memories\".\"valid_from\" is null or \"memories\".\"valid_until\" > \"memories\".\"valid_from\" or (\"memories\".\"archived\" = true and \"memories\".\"valid_until\" = \"memories\".\"valid_from\")"
         }
       },
       "isRLSEnabled": false
@@ -10966,6 +10966,18 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": true
+        },
+        "valid_from": {
+          "name": "valid_from",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "valid_until": {
+          "name": "valid_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "sha256": {
           "name": "sha256",

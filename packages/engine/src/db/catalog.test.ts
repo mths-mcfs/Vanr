@@ -236,6 +236,8 @@ describe("the migrations", () => {
           values ('ag', 'w', 'Lia', 'lia', 'm', 'u1', '{}');
         insert into memories (id, workspace_id, agent_id, scope, path, text)
           values ('mem_old', 'w', 'ag', 'agent', 'notes/a.md', 'Legacy memory');
+        insert into memory_versions (id, workspace_id, memory_id, seq, op, text, path, archived, sha256, author_kind)
+          values ('mv_old', 'w', 'mem_old', 1, 'create', 'Legacy memory', 'notes/a.md', false, 'sha_old', 'person');
         insert into memory_reviews (id, workspace_id, agent_id, scope, op, text, origin, tool)
           values ('mrv_old', 'w', 'ag', 'agent', 'create', 'Legacy candidate', '{}', 'remember');
       `);
@@ -252,6 +254,14 @@ describe("the migrations", () => {
       expect(memRows).toEqual([
         { id: "mem_old", valid_from: null, valid_until: null, superseded_by: null, confidence: 1 },
       ]);
+      const verRows = (
+        await pg.query<{
+          id: string;
+          valid_from: Date | null;
+          valid_until: Date | null;
+        }>("select id, valid_from, valid_until from memory_versions where id = 'mv_old'")
+      ).rows;
+      expect(verRows).toEqual([{ id: "mv_old", valid_from: null, valid_until: null }]);
       const revRows = (
         await pg.query<{
           id: string;
@@ -274,8 +284,15 @@ describe("the migrations", () => {
       await pg.exec(`
         insert into memories (id, workspace_id, agent_id, scope, path, text)
           values ('mem_rolling', 'w', 'ag', 'agent', 'notes/b.md', 'Old binary write');
+        insert into memory_versions (id, workspace_id, memory_id, seq, op, text, path, archived, sha256, author_kind)
+          values ('mv_rolling', 'w', 'mem_rolling', 1, 'create', 'Old binary write', 'notes/b.md', false, 'sha_roll', 'person');
         insert into memory_reviews (id, workspace_id, agent_id, scope, op, text, origin, tool)
           values ('mrv_rolling', 'w', 'ag', 'agent', 'create', 'Old binary review', '{}', 'remember');
+      `);
+      // Archived canceled-before-start empty window (valid_until = valid_from, archived = true) is allowed.
+      await pg.exec(`
+        insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
+          values ('mem_canceled', 'w', 'ag', 'agent', 'Canceled future', true, '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
       `);
       // Invalid reason fails the checked constraint.
       let rejected = false;
@@ -288,17 +305,23 @@ describe("the migrations", () => {
         rejected = true;
       }
       expect(rejected).toBe(true);
-      // Inverted temporal window (valid_until <= valid_from) fails the checked constraint.
-      let windowRejected = false;
-      try {
-        await pg.exec(`
-          insert into memories (id, workspace_id, agent_id, scope, text, valid_from, valid_until)
-            values ('mem_bad_win', 'w', 'ag', 'agent', 'Bad window', '2026-06-01T00:00:00Z', '2026-05-01T00:00:00Z');
-        `);
-      } catch {
-        windowRejected = true;
+      // Inverted temporal window (valid_until < valid_from) and active empty window (archived = false, valid_until = valid_from) fail.
+      for (const badSql of [
+        `insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
+           values ('mem_bad_win', 'w', 'ag', 'agent', 'Bad window', false, '2026-06-01T00:00:00Z', '2026-05-01T00:00:00Z')`,
+        `insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
+           values ('mem_bad_arch_inv', 'w', 'ag', 'agent', 'Bad arch inv', true, '2026-06-01T00:00:00Z', '2026-05-01T00:00:00Z')`,
+        `insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
+           values ('mem_bad_empty', 'w', 'ag', 'agent', 'Bad active empty', false, '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z')`,
+      ]) {
+        let windowRejected = false;
+        try {
+          await pg.exec(badSql);
+        } catch {
+          windowRejected = true;
+        }
+        expect(windowRejected).toBe(true);
       }
-      expect(windowRejected).toBe(true);
     } finally {
       await pg.close();
     }

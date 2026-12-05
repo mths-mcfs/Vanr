@@ -4,7 +4,7 @@ import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { contextWindowOf, DEFAULT_CONTEXT_WINDOW, MODELS } from "@vanr/engine/models/catalog";
 import type { ModelMessage } from "@vanr/engine/models/types";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { createWorkspace, joinWorkspace } from "../members";
 import { deleteMessage, forgetMessageText, postMessage } from "../messages";
@@ -718,6 +718,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
 
   const ctxFor = (opts: {
     workspaceId?: string;
+    agent?: typeof schema.agents.$inferSelect;
     channel?: typeof schema.channels.$inferSelect;
     threadId?: string | null;
     runId?: string;
@@ -726,7 +727,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
   }): ToolContext => ({
     deps: server.deps,
     workspaceId: opts.workspaceId ?? workspaceA,
-    agent: agentA,
+    agent: opts.agent ?? agentA,
     channel: opts.channel ?? channelA,
     runId: opts.runId ?? newId("run"),
     threadId: opts.threadId ?? null,
@@ -1961,5 +1962,597 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const cleanOnlyCtx = ctxFor({ channel: chan, threadId: "thr_clean_only", runId: newId("run") });
     await runTool(cleanOnlyCtx, [recallCompactedHistory], "recall_compacted_history", {});
     expect(cleanOnlyCtx.risk.flags.has("A")).toBe(false);
+  });
+
+  test("Finding 1: recall_compacted_history enforces agent ownership, live tool/mailbox grants, and multi-pass toolScopes", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "tool-scope-recall", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing tool-scope-recall channel");
+
+    const [agentOwner, agentOther] = await server.deps.db
+      .insert(schema.agents)
+      .values([
+        {
+          id: newId("agt"),
+          workspaceId: workspaceA,
+          name: "MailAgent",
+          handle: "mail-agent",
+          model: "claude-haiku-5-5",
+          ownerUserId: anaId,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        },
+        {
+          id: newId("agt"),
+          workspaceId: workspaceA,
+          name: "PeerAgent",
+          handle: "peer-agent",
+          model: "claude-haiku-5-5",
+          ownerUserId: anaId,
+          appearance: { color: "green", eyes: "dot", adornment: "none" },
+        },
+      ])
+      .returning();
+    if (!agentOwner || !agentOther) throw new Error("missing agents");
+
+    const defaultMailPolicy: schema.MailPolicyRow = {
+      folders: [],
+      senderAllowlist: [],
+      lookbackDays: null,
+      recipientAllowlist: [],
+      sendsPerDay: 0,
+      autoSend: false,
+      senderAddress: null,
+    };
+    const [execMail, opsMail] = await server.deps.db
+      .insert(schema.mailConnections)
+      .values([
+        {
+          id: newId("mlc"),
+          workspaceId: workspaceA,
+          provider: "imap",
+          via: "imap",
+          address: "exec@acme-example.test",
+          label: "Exec Inbox",
+          status: "active",
+          createdBy: anaId,
+        },
+        {
+          id: newId("mlc"),
+          workspaceId: workspaceA,
+          provider: "imap",
+          via: "imap",
+          address: "ops@acme-example.test",
+          label: "Ops Inbox",
+          status: "active",
+          createdBy: anaId,
+        },
+      ])
+      .returning();
+    if (!execMail || !opsMail) throw new Error("missing mail connections");
+
+    // Grant agentOwner both mailboxes (so revoking execMail leaves mail_read active for opsMail) and wiki read.
+    await server.deps.db.insert(schema.agentMailboxes).values([
+      {
+        agentId: agentOwner.id,
+        accountId: execMail.id,
+        workspaceId: workspaceA,
+        level: "read",
+        policy: defaultMailPolicy,
+      },
+      {
+        agentId: agentOwner.id,
+        accountId: opsMail.id,
+        workspaceId: workspaceA,
+        level: "read",
+        policy: defaultMailPolicy,
+      },
+    ]);
+    await server.deps.db.insert(schema.agentGrants).values({
+      agentId: agentOwner.id,
+      workspaceId: workspaceA,
+      connectionId: "",
+      scope: "wiki:read",
+    });
+
+    const { message: publicMsg } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: "Public question in shared thread.",
+      clientId: null,
+    });
+    const execMailExcerpt = "executive-board-minutes-march";
+    const wikiExcerpt = "architecture-handbook-section-four";
+    const internalSummary = "internal-exec-summary-draft";
+
+    const ownerRun1 = newId("run");
+    const execScope: schema.ArchivedToolScope = {
+      agentId: agentOwner.id,
+      toolName: "mail_read",
+      mailAccount: "exec@acme-example.test",
+    };
+    const wikiScope: schema.ArchivedToolScope = {
+      agentId: agentOwner.id,
+      toolName: "open_wiki_page",
+    };
+
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_scope",
+        runId: ownerRun1,
+        audienceUserId: null,
+        sourceChannelId: null,
+        agentId: agentOwner.id,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 5 earlier message(s)]",
+        archivedTokenCount: 250,
+        archivedEntries: [
+          {
+            role: "user",
+            sourceMessageId: publicMsg.id,
+            content: [{ type: "text", text: "Public question in shared thread." }],
+          },
+          {
+            role: "assistant",
+            agentId: agentOwner.id,
+            toolScopes: [execScope, wikiScope],
+            content: [
+              {
+                type: "tool_use",
+                id: "tu_mail_1",
+                name: "mail_read",
+                input: { account: "exec@acme-example.test", folder: "INBOX", uid: 42 },
+              },
+              {
+                type: "tool_use",
+                id: "tu_wiki_1",
+                name: "open_wiki_page",
+                input: { slug: "handbook" },
+              },
+            ],
+          },
+          {
+            role: "user",
+            agentId: agentOwner.id,
+            toolScopes: [execScope, wikiScope],
+            content: [
+              {
+                type: "tool_result",
+                toolUseId: "tu_mail_1",
+                content: `Subject: Board\n${execMailExcerpt}`,
+                isError: false,
+                agentId: agentOwner.id,
+                toolName: "mail_read",
+                mailAccount: "exec@acme-example.test",
+                toolScopes: [execScope],
+              },
+              {
+                type: "tool_result",
+                toolUseId: "tu_wiki_1",
+                content: `Wiki page: ${wikiExcerpt}`,
+                isError: false,
+                agentId: agentOwner.id,
+                toolName: "open_wiki_page",
+                toolScopes: [wikiScope],
+              },
+            ],
+          },
+          {
+            role: "assistant",
+            agentId: agentOwner.id,
+            toolScopes: [execScope],
+            content: [{ type: "text", text: `Draft notes: ${internalSummary}` }],
+          },
+        ],
+      },
+      server.deps.now(),
+    );
+
+    // 1. Authorized owner agent in a later run sees all of its granted tool results and gets toolScopes back.
+    const ownerRecall = await runTool(
+      ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(ownerRecall.content).toContain("Public question in shared thread.");
+    expect(ownerRecall.content).toContain(execMailExcerpt);
+    expect(ownerRecall.content).toContain(wikiExcerpt);
+    expect(ownerRecall.content).toContain(internalSummary);
+    expect(ownerRecall.toolScopes).toContainEqual(execScope);
+    expect(ownerRecall.toolScopes).toContainEqual(wikiScope);
+
+    // 2. Peer agent in the SAME shared thread sees ONLY the public channel message (zero cross-agent leakage),
+    //    even if peer agent is also given access to the same mailbox!
+    await server.deps.db.insert(schema.agentMailboxes).values({
+      agentId: agentOther.id,
+      accountId: execMail.id,
+      workspaceId: workspaceA,
+      level: "read",
+      policy: defaultMailPolicy,
+    });
+    const peerRecall = await runTool(
+      ctxFor({ agent: agentOther, channel: chan, threadId: "thr_scope", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(peerRecall.content).toContain("Public question in shared thread.");
+    expect(peerRecall.content).not.toContain(execMailExcerpt);
+    expect(peerRecall.content).not.toContain(wikiExcerpt);
+    expect(peerRecall.content).not.toContain(internalSummary);
+
+    // 3. Re-compact the authorized ownerRecall output into a second archive (multi-pass recall re-compaction),
+    //    preserving toolScopes across both pruning and omission!
+    const recallBlock: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
+      agentId?: string;
+      toolName?: string;
+      toolScopes?: schema.ArchivedToolScope[];
+    } = {
+      type: "tool_result",
+      toolUseId: "tu_rec_scope",
+      content: `${ownerRecall.content} ${"padding ".repeat(90)}`,
+      isError: false,
+      agentId: agentOwner.id,
+      toolName: "recall_compacted_history",
+      toolScopes: [
+        { agentId: agentOwner.id, toolName: "recall_compacted_history" },
+        ...(ownerRecall.toolScopes ?? []),
+      ],
+    };
+    const reCompacted = await compactMessages({
+      entries: [
+        entry(textMsg("user", "Check prior context"), "2026-12-03T12:00:00Z"),
+        {
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu_rec_scope", name: "recall_compacted_history", input: {} }],
+          },
+          createdAt: "2026-12-03T12:00:05Z",
+          agentId: agentOwner.id,
+        },
+        {
+          message: { role: "user", content: [recallBlock] },
+          createdAt: "2026-12-03T12:00:06Z",
+          agentId: agentOwner.id,
+          toolScopes: recallBlock.toolScopes,
+        },
+        entry(textMsg("assistant", "Reviewed."), "2026-12-03T12:00:10Z"),
+        entry(textMsg("user", "Next step"), "2026-12-03T12:01:00Z"),
+      ],
+      budgetTokens: 200,
+      keepRecentToolTurns: 0,
+    });
+    expect(reCompacted.compacted).toBe(true);
+    // Survives pruning into the placeholder block as well!
+    const prunedRecBlock = reCompacted.entries[2]?.message.content[0] as Record<string, unknown> | undefined;
+    expect(prunedRecBlock?.toolScopes).toContainEqual(execScope);
+
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_scope_pass2",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+        agentId: agentOwner.id,
+      },
+      reCompacted,
+      server.deps.now(),
+    );
+
+    // 4. Revoke exec@acme-example.test from agentOwner (while keeping ops@acme-example.test active):
+    //    both Archive #1 AND multi-pass Archive #2 now omit execMailExcerpt, while wikiExcerpt stays visible!
+    await server.deps.db
+      .delete(schema.agentMailboxes)
+      .where(
+        and(
+          eq(schema.agentMailboxes.agentId, agentOwner.id),
+          eq(schema.agentMailboxes.accountId, execMail.id),
+        ),
+      );
+    const afterMailboxRevoke = await runTool(
+      ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(afterMailboxRevoke.content).not.toContain(execMailExcerpt);
+    expect(afterMailboxRevoke.content).not.toContain(internalSummary);
+    expect(afterMailboxRevoke.content).toContain("omitted (tool access restricted)");
+    expect(afterMailboxRevoke.content).toContain(wikiExcerpt);
+
+    const pass2AfterRevoke = await runTool(
+      ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope_pass2", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(pass2AfterRevoke.content).not.toContain(execMailExcerpt);
+    expect(pass2AfterRevoke.content).toContain("omitted (tool access restricted)");
+
+    // 5. Revoke open_wiki_page grant -> wikiExcerpt is now omitted too!
+    await server.deps.db.insert(schema.agentGrants).values({
+      agentId: agentOwner.id,
+      workspaceId: workspaceA,
+      connectionId: "",
+      scope: "deny:open_wiki_page",
+    });
+    const afterWikiDeny = await runTool(
+      ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(afterWikiDeny.content).not.toContain(wikiExcerpt);
+  });
+
+  test("Finding 2: archiveCompactedSpan serializes with message deletion/retraction and scrubs stale pre-loaded entries", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "race-scrub-chan", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing race-scrub-chan");
+    const owner = { workspaceId: workspaceA, userId: anaId, role: "owner" as const, handle: "ana" };
+
+    const deletedBody = "preloaded-deleted-message-alpha";
+    const retractedBody = "preloaded-retracted-message-beta";
+    const survivingBody = "surviving-normal-message-gamma";
+    const { message: mDel } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: deletedBody,
+      clientId: null,
+    });
+    const { message: mRetract } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: retractedBody,
+      clientId: null,
+    });
+    const { message: mKeep } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: survivingBody,
+      clientId: null,
+    });
+
+    // Simulate a run that already loaded all three messages BEFORE mDel is deleted and mRetract is retracted.
+    const staleEntries: schema.ArchivedCompactionEntry[] = [
+      { role: "user", sourceMessageId: mDel.id, content: [{ type: "text", text: `Ana: ${deletedBody}` }] },
+      {
+        role: "user",
+        sourceMessageId: mRetract.id,
+        content: [{ type: "text", text: `Ana: ${retractedBody}` }],
+      },
+      { role: "user", sourceMessageId: mKeep.id, content: [{ type: "text", text: `Ana: ${survivingBody}` }] },
+    ];
+
+    const [delRow] = await server.deps.db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, mDel.id));
+    if (!delRow) throw new Error("missing mDel");
+    await deleteMessage(server.deps, owner, delRow);
+    await server.deps.db
+      .update(schema.messages)
+      .set({ meta: { retracted: true } })
+      .where(eq(schema.messages.id, mRetract.id));
+
+    // Late archiveCompactedSpan inserts AFTER deletion/retraction: MUST scrub before persisting!
+    const lateRun = newId("run");
+    const inserted = await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_late_scrub",
+        runId: lateRun,
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 3 earlier message(s)]",
+        archivedTokenCount: 90,
+        archivedEntries: staleEntries,
+      },
+      server.deps.now(),
+    );
+    expect(inserted?.inserted).toBe(true);
+    const [savedLate] = await server.deps.db
+      .select()
+      .from(schema.threadCompactionArchives)
+      .where(eq(schema.threadCompactionArchives.runId, lateRun));
+    expect(savedLate?.entriesJson.map((e) => (e.content[0] as { text?: string } | undefined)?.text)).toEqual([
+      "[message removed]",
+      "[message removed]",
+      `Ana: ${survivingBody}`,
+    ]);
+    const lateRecall = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_late_scrub", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(lateRecall.content).not.toContain(deletedBody);
+    expect(lateRecall.content).not.toContain(retractedBody);
+    expect(lateRecall.content).toContain(survivingBody);
+
+    // Concurrent race: deleteMessage and archiveCompactedSpan running together never deadlock or leak deleted text.
+    for (let i = 0; i < 4; i++) {
+      const raceBody = `concurrent-race-message-iter-${i}`;
+      const { message: mRace } = await postMessage(server.deps, {
+        workspaceId: workspaceA,
+        channel: chan,
+        author: { type: "person", id: anaId },
+        body: raceBody,
+        clientId: null,
+      });
+      const [raceRow] = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.id, mRace.id));
+      if (!raceRow) throw new Error("missing raceRow");
+      const raceRun = newId("run");
+      await Promise.all([
+        deleteMessage(server.deps, owner, raceRow),
+        archiveCompactedSpan(
+          server.deps.db,
+          {
+            workspaceId: workspaceA,
+            channelId: chan.id,
+            threadId: `thr_race_${i}`,
+            runId: raceRun,
+            audienceUserId: null,
+            sourceChannelId: null,
+          },
+          {
+            compacted: true,
+            archiveSummary: "[Context compacted: omitted 1 earlier message(s)]",
+            archivedTokenCount: 30,
+            archivedEntries: [
+              {
+                role: "user",
+                sourceMessageId: mRace.id,
+                content: [{ type: "text", text: `Ana: ${raceBody}` }],
+              },
+            ],
+          },
+          server.deps.now(),
+        ),
+      ]);
+      const raceRecall = await runTool(
+        ctxFor({ channel: chan, threadId: `thr_race_${i}`, runId: newId("run") }),
+        [recallCompactedHistory],
+        "recall_compacted_history",
+        {},
+      );
+      expect(raceRecall.content).not.toContain(raceBody);
+    }
+  });
+
+  test("Finding 6: recall_compacted_history paginates >20,000-char entries losslessly below TOOL_OUTPUT_MAX via cursor", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "paginate-large", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing paginate-large channel");
+
+    // Construct a deterministic >28,000-char entry (exceeds TOOL_OUTPUT_MAX = 20,000).
+    const parts = Array.from({ length: 950 }, (_, i) => `CHUNK_${String(i).padStart(4, "0")}_DATA_LINE_TEXT`);
+    const hugeEntry = `${parts.join(" ")}\nEND_SENTINEL_OMEGA`;
+    expect(hugeEntry.length).toBeGreaterThan(24_000);
+
+    const tArchive = new Date("2026-12-04T10:00:00.000Z");
+    const inserted = await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_huge",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 1 huge message]",
+        archivedTokenCount: 7000,
+        archivedEntries: [
+          {
+            role: "user",
+            createdAt: "2026-12-04T09:59:00Z",
+            content: [{ type: "text", text: hugeEntry }],
+          },
+        ],
+      },
+      tArchive,
+    );
+    if (!inserted) throw new Error("expected huge archive insert");
+
+    // 1. Default maxChars (16,000) stays strictly below TOOL_OUTPUT_MAX (20,000) and never triggers […cut].
+    const defaultPage = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_huge", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: inserted.id },
+    );
+    expect(defaultPage.isError).toBe(false);
+    expect(defaultPage.content.length).toBeLessThan(20_000);
+    expect(defaultPage.content).not.toContain("[…cut]");
+    expect(defaultPage.content).toContain('cursor="v1:');
+
+    // 2. Paginate through the entire archive in 8,000-char slices, inserting a newer archive mid-pagination
+    //    to prove cursor anchoring prevents drift, and verify 100% lossless character-for-character reassembly!
+    let cursor: string | undefined;
+    let pages = 0;
+    const bodySlices: string[] = [];
+    const cursorRe =
+      /\n\n\[Truncated at \d+ chars \(archive [^,]+, total \d+ chars\)\. Call recall_compacted_history with cursor="([^"]+)" to continue\.\]$/;
+
+    while (pages < 10) {
+      const res = await runTool(
+        ctxFor({ channel: chan, threadId: "thr_huge", runId: newId("run") }),
+        [recallCompactedHistory],
+        "recall_compacted_history",
+        cursor ? { maxChars: 8000, cursor } : { maxChars: 8000 },
+      );
+      expect(res.isError).toBe(false);
+      expect(res.content.length).toBeLessThan(20_000);
+      expect(res.content).not.toContain("[…cut]");
+      pages++;
+
+      if (pages === 1) {
+        // Insert a brand-new archive strictly newer than tArchive mid-pagination.
+        await archiveCompactedSpan(
+          server.deps.db,
+          {
+            workspaceId: workspaceA,
+            channelId: chan.id,
+            threadId: "thr_huge",
+            runId: newId("run"),
+            audienceUserId: null,
+            sourceChannelId: null,
+          },
+          {
+            compacted: true,
+            archiveSummary: "[Context compacted: newer unrelated span]",
+            archivedTokenCount: 10,
+            archivedEntries: [{ role: "user", content: [{ type: "text", text: "Brand new later message" }] }],
+          },
+          new Date("2026-12-04T10:05:00.000Z"),
+        );
+      }
+
+      const match = res.content.match(cursorRe);
+      if (match?.[1]) {
+        bodySlices.push(res.content.slice(0, match.index));
+        cursor = match[1];
+      } else {
+        bodySlices.push(res.content);
+        break;
+      }
+    }
+
+    expect(pages).toBeGreaterThanOrEqual(4);
+    const reassembled = bodySlices.join("");
+    const expectedFull = `Archive ${inserted.id} (7000 tokens, ${tArchive.toISOString()})\n[Context compacted: omitted 1 huge message]\n[2026-12-04T09:59:00Z] user: ${hugeEntry}`;
+    expect(reassembled).toBe(expectedFull);
+    expect(reassembled).toContain("CHUNK_0000_DATA_LINE_TEXT");
+    expect(reassembled).toContain("CHUNK_0949_DATA_LINE_TEXT");
+    expect(reassembled).toContain("END_SENTINEL_OMEGA");
   });
 });

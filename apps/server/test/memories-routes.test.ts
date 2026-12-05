@@ -1195,4 +1195,129 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
     },
     SERVER_TEST_MS * 2,
   );
+
+  test(
+    "bitemporal recordedAt queries reconstruct versioned validFrom/validUntil before applying asOf (Jan 3 vs Jan 4)",
+    async () => {
+      const t = await team();
+      const jan1 = new Date("2026-01-01T00:00:00.000Z");
+      const jan1Noon = new Date("2026-01-01T12:00:00.000Z");
+      const jan2 = new Date("2026-01-02T00:00:00.000Z");
+      const jan3 = new Date("2026-01-03T00:00:00.000Z");
+      const jan4 = new Date("2026-01-04T00:00:00.000Z");
+      const jan5 = new Date("2026-01-05T00:00:00.000Z");
+      const jan6 = new Date("2026-01-06T00:00:00.000Z");
+
+      const note = await createMemory(
+        server.deps.db,
+        jan1,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "On-call rotation starts Monday.",
+          validFrom: jan1,
+          validUntil: null,
+          origin: { by: null, name: null, channel: null, at: jan1.toISOString() },
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+
+      // Before retroactive edit: on Jan 3, asking (asOf=Jan 3, recordedAt=Jan 3) returns the note.
+      const beforeEdit = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan3.toISOString())}&recordedAt=${encodeURIComponent(jan3.toISOString())}`,
+        ),
+      );
+      expect(beforeEdit.memories.map((m) => [m.id, m.validUntil])).toEqual([[note.id, null]]);
+
+      // On Jan 4, a validity-only PATCH sets validUntil = Jan 2 (no text/path/archived change).
+      clock = jan4;
+      const patched = await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+          validUntil: jan2.toISOString(),
+          reason: "retroactive expiry",
+        }),
+      );
+      expect(patched.validUntil).toBe(jan2.toISOString());
+
+      // Validity-only edit recorded an immutable version carrying the updated validUntil.
+      const versions = await ok<{
+        versions: Array<{ seq: number; validFrom?: string | null; validUntil?: string | null }>;
+      }>(call(t.ana, t.workspaceId, "GET", `/memories/${note.id}/versions`));
+      expect(versions.versions.map((v) => [v.seq, v.validFrom, v.validUntil])).toEqual([
+        [1, jan1.toISOString(), null],
+        [2, jan1.toISOString(), jan2.toISOString()],
+      ]);
+
+      // Re-running (asOf=Jan 3, recordedAt=Jan 3) MUST STILL return the note as it was known on Jan 3!
+      const replayJan3 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan3.toISOString())}&recordedAt=${encodeURIComponent(jan3.toISOString())}`,
+        ),
+      );
+      expect(replayJan3.memories.map((m) => [m.id, m.validFrom, m.validUntil])).toEqual([
+        [note.id, jan1.toISOString(), null],
+      ]);
+
+      // Asking (asOf=Jan 3, recordedAt=Jan 4) reflects the retroactive expiry -> omitted!
+      const jan3AsOfJan4 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan3.toISOString())}&recordedAt=${encodeURIComponent(jan4.toISOString())}`,
+        ),
+      );
+      expect(jan3AsOfJan4.memories.some((m) => m.id === note.id)).toBe(false);
+
+      // Asking (asOf=Jan 1 12:00, recordedAt=Jan 4) still includes it with validUntil = Jan 2.
+      const jan1AsOfJan4 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan1Noon.toISOString())}&recordedAt=${encodeURIComponent(jan4.toISOString())}`,
+        ),
+      );
+      expect(jan1AsOfJan4.memories.map((m) => [m.id, m.validUntil])).toEqual([[note.id, jan2.toISOString()]]);
+
+      // On Jan 6, a validity-only edit moves validFrom forward to Jan 5 (clearing validUntil):
+      // (asOf=Jan 1 12:00, recordedAt=Jan 4) STILL returns it, while recordedAt=Jan 6 omits it.
+      clock = jan6;
+      await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+          validFrom: jan5.toISOString(),
+          validUntil: null,
+        }),
+      );
+      const jan1ReplayJan4 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan1Noon.toISOString())}&recordedAt=${encodeURIComponent(jan4.toISOString())}`,
+        ),
+      );
+      expect(jan1ReplayJan4.memories.map((m) => [m.id, m.validFrom, m.validUntil])).toEqual([
+        [note.id, jan1.toISOString(), jan2.toISOString()],
+      ]);
+      const jan1AtJan6 = await ok<{ memories: Memory[] }>(
+        call(
+          t.ana,
+          t.workspaceId,
+          "GET",
+          `/agents/${t.lia}/memories?asOf=${encodeURIComponent(jan1Noon.toISOString())}&recordedAt=${encodeURIComponent(jan6.toISOString())}`,
+        ),
+      );
+      expect(jan1AtJan6.memories.some((m) => m.id === note.id)).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
 });

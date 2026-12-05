@@ -115,6 +115,7 @@ import { matchRule } from "../standing-rules";
 import { purgeReservations } from "../usage-ledger";
 import { BackgroundWork } from "./background";
 import {
+  type ArchivedToolScope,
   archiveCompactedSpanWithRetry,
   type CompactionEntry,
   type CompactResult,
@@ -2351,6 +2352,7 @@ export class AgentRuntime implements RuntimePort {
           runId: live.runId,
           audienceUserId,
           sourceChannelId: live.sourceChannelId ?? null,
+          agentId: live.agent.id,
           ...(runUntrusted ? { untrusted: true, untrustedSources: runUntrustedSources } : {}),
         };
       };
@@ -2843,11 +2845,26 @@ export class AgentRuntime implements RuntimePort {
 
         if (result.stop === "tool_use" && calls.length > 0) {
           if (text) this.emit(live, { type: "run.commentary", turn, text });
+          const mailAccountOf = (toolName: string, input: unknown): string | undefined => {
+            if (!toolName.startsWith("mail_") || typeof input !== "object" || input === null)
+              return undefined;
+            const acc = (input as Record<string, unknown>).account;
+            return typeof acc === "string" && acc.trim() ? acc.trim() : undefined;
+          };
+          const callToolScopes: ArchivedToolScope[] = calls.flatMap((c) => {
+            if (c.type !== "tool_use") return [];
+            const toolName = c.toolset === COMPUTER_TOOL ? COMPUTER_TOOL : c.name;
+            const mailAccount = mailAccountOf(toolName, c.input);
+            return [{ agentId: live.agent.id, toolName, ...(mailAccount ? { mailAccount } : {}) }];
+          });
           historyEntries.push({
             message: { role: "assistant", content: result.content, raw: result.raw },
             createdAt: this.deps.now(),
+            agentId: live.agent.id,
+            ...(callToolScopes.length > 0 ? { toolScopes: callToolScopes } : {}),
           });
           const outputs: ModelMessage["content"] = [];
+          const resultToolScopes: ArchivedToolScope[] = [];
           const riskBeforeTools = live.risk.reasons.length;
           let first = true;
           let screenFailed = false;
@@ -2874,8 +2891,18 @@ export class AgentRuntime implements RuntimePort {
             );
             if (screen && out.isError) screenFailed = true;
             first = false;
+            const mailAccount = mailAccountOf(named.name, named.input);
+            const blockToolScopes: ArchivedToolScope[] = [
+              { agentId: live.agent.id, toolName: named.name, ...(mailAccount ? { mailAccount } : {}) },
+              ...(out.toolScopes ?? []),
+            ];
+            resultToolScopes.push(...blockToolScopes);
             const toolResultBlock: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
               requesterScoped?: true;
+              agentId?: string;
+              toolName?: string;
+              mailAccount?: string;
+              toolScopes?: ArchivedToolScope[];
             } = {
               type: "tool_result",
               toolUseId: call.id,
@@ -2886,6 +2913,10 @@ export class AgentRuntime implements RuntimePort {
               ...(call.toolset ? { toolset: call.toolset } : {}),
               ...(out.images?.length ? { images: out.images } : {}),
               ...(out.requesterScoped ? { requesterScoped: true } : {}),
+              agentId: live.agent.id,
+              toolName: named.name,
+              ...(mailAccount ? { mailAccount } : {}),
+              toolScopes: blockToolScopes,
             };
             outputs.push(toolResultBlock);
           }
@@ -2900,6 +2931,8 @@ export class AgentRuntime implements RuntimePort {
           historyEntries.push({
             message: { role: "user", content: outputs },
             createdAt: this.deps.now(),
+            agentId: live.agent.id,
+            ...(resultToolScopes.length > 0 ? { toolScopes: resultToolScopes } : {}),
             ...(newToolUntrustedSources.length > 0
               ? { untrusted: true, untrustedSources: newToolUntrustedSources }
               : {}),
@@ -2913,6 +2946,7 @@ export class AgentRuntime implements RuntimePort {
             message: { role: "assistant", content: result.content, raw: result.raw },
             createdAt: this.deps.now(),
             incompleteTurn: true,
+            agentId: live.agent.id,
           });
           continue;
         }
@@ -2938,7 +2972,7 @@ export class AgentRuntime implements RuntimePort {
           historyEntries.push({
             message: { role: "assistant", content: result.content, raw: result.raw },
             createdAt: this.deps.now(),
-            ...(postedMsg ? { sourceMessageId: postedMsg.id } : {}),
+            ...(postedMsg ? { sourceMessageId: postedMsg.id } : { agentId: live.agent.id }),
           });
           // An answer on the last allowed turn finishes the run; what came in during it is the next run's.
           if (turn + 1 >= maxTurns) {

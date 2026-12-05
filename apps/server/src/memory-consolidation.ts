@@ -520,6 +520,23 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           return !m || m.validUntil === null || m.validUntil.getTime() > at.getTime();
         }),
     );
+    // Every source of a merge or rewrite must still be live (unarchived, unsuperseded, and within
+    // its valid window) at apply time; if any source expired or was superseded after the proposal
+    // was generated, abort cleanly so permanent sources are never archived into an expired merge.
+    const liveSourceInvalidated = row.items.some(
+      (item) =>
+        (item.action === "merge" || item.action === "rewrite") &&
+        item.sources.some((mid) => {
+          const m = byId.get(mid);
+          return (
+            !m ||
+            m.archived ||
+            m.supersededBy !== null ||
+            (m.validFrom !== null && m.validFrom.getTime() > at.getTime()) ||
+            (m.validUntil !== null && m.validUntil.getTime() <= at.getTime())
+          );
+        }),
+    );
     const rescheduledToFuture = current.some(
       (m) => m.validFrom !== null && m.validFrom.getTime() > at.getTime(),
     );
@@ -530,6 +547,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
     });
     const stale =
       expiredNoLongerStale ||
+      liveSourceInvalidated ||
       rescheduledToFuture ||
       crossChannelMerge ||
       ids.some((mid) => {
@@ -582,7 +600,6 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           : sourceExpiries.length > 0
             ? sourceExpiries.reduce((min, d) => (d.getTime() < min.getTime() ? d : min))
             : null;
-        const alreadyExpired = mergedValidUntil !== null && mergedValidUntil.getTime() <= at.getTime();
         // Propagate channel confinement from the sources (all sources share the same channelId due to crossChannelMerge guard).
         const mergedChannelId = first.channelId;
         const merged = await createMemory(
@@ -598,9 +615,9 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
             kind: first.kind,
             about: first.about,
             pinned: item.sources.some((s) => byId.get(s)?.pinned),
-            archived: alreadyExpired,
+            archived: false,
             untrustedSource,
-            validFrom: alreadyExpired ? null : at,
+            validFrom: at,
             validUntil: mergedValidUntil,
             source: "consolidation",
             origin: { by: author, name: null, channel: null, at: at.toISOString() },

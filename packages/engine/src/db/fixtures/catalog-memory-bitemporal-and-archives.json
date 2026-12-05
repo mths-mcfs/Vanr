@@ -75,6 +75,22 @@
       "collation": null
     },
     {
+      "table": "memory_versions",
+      "name": "valid_from",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memory_versions",
+      "name": "valid_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
       "table": "thread_compaction_archives",
       "name": "audience_user_id",
       "type": "text",
@@ -188,7 +204,7 @@
       "table": "memories",
       "name": "memories_valid_window_chk",
       "type": "c",
-      "definition": "CHECK (((valid_until IS NULL) OR (valid_from IS NULL) OR (valid_until > valid_from)))"
+      "definition": "CHECK (((valid_until IS NULL) OR (valid_from IS NULL) OR (valid_until > valid_from) OR ((archived = true) AND (valid_until = valid_from))))"
     },
     {
       "table": "memory_reviews",

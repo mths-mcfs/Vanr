@@ -781,7 +781,7 @@ describe("memory reviews", () => {
     expect(activeWarehouse).toHaveLength(1);
   });
 
-  test("rejects keep_both on same-path conflicts, verifies replaces baseSha256 on create, and checks validFrom liveness", async () => {
+  test("rejects keep_both on same-path conflicts, verifies replaces baseSha256, resolves future-scheduled supersedes, and rejects expired conflicts", async () => {
     const t1 = new Date("2026-10-01T00:00:00Z");
     const t2 = new Date("2026-10-02T00:00:00Z");
     const tFuture = new Date("2026-12-01T00:00:00Z");
@@ -853,7 +853,8 @@ describe("memory reviews", () => {
     );
     expect(await code(approveReview(depsT2, ana, staleReplaceRev.id))).toBe("memory_review.changed");
 
-    // 3. Future-scheduled (`validFrom > at`) conflicting memory fails liveness check on `supersede`.
+    // 3. Unchanged future-scheduled (`validFrom > at`) conflicting memory CAN be superseded cleanly
+    //    before activation, closing its window to an empty canceled interval `[validFrom, validFrom)`.
     const futureMem = await createMemory(
       server.deps.db,
       t1,
@@ -861,6 +862,7 @@ describe("memory reviews", () => {
         workspaceId,
         agentId,
         scope: "agent",
+        about: "future-currency",
         text: "Future billing currency is GBP.",
         validFrom: tFuture,
         origin: { at: t1.toISOString(), by: null, channel: null, name: null },
@@ -870,6 +872,7 @@ describe("memory reviews", () => {
     const futureConflictRev = await review({
       op: "create",
       path: null,
+      about: "future-currency",
       text: "Billing currency is JPY.",
       conflictingMemoryId: futureMem.id,
       conflictingBaseSha256: contentSha256(futureMem.text),
@@ -877,7 +880,182 @@ describe("memory reviews", () => {
       reasons: [{ flag: "contradiction", source: "contradiction" }],
       origin: { at: t1.toISOString(), by: null, channel: null, name: null },
     });
-    expect(await code(approveReview(depsT2, ana, futureConflictRev.id, "supersede"))).toBe(
+    const approvedFuture = await approveReview(depsT2, ana, futureConflictRev.id, "supersede");
+    expect(approvedFuture.status).toBe("approved");
+    expect(approvedFuture.resultMemoryId).toBeTruthy();
+    const [canceledFuture] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, futureMem.id));
+    expect(canceledFuture?.archived).toBe(true);
+    expect(canceledFuture?.validFrom?.toISOString()).toBe(tFuture.toISOString());
+    expect(canceledFuture?.validUntil?.toISOString()).toBe(tFuture.toISOString());
+    expect(canceledFuture?.supersededBy).toBe(approvedFuture.resultMemoryId);
+    // Canceled future memory is excluded at every historical `asOf` (before, at, and after tFuture).
+    const futureWhere = eq(schema.memories.id, futureMem.id);
+    expect(await memoriesAt(server.deps.db, futureWhere, { asOf: t2 })).toEqual([]);
+    expect(await memoriesAt(server.deps.db, futureWhere, { asOf: tFuture })).toEqual([]);
+    expect(
+      await memoriesAt(server.deps.db, futureWhere, { asOf: new Date(tFuture.getTime() + 60_000) }),
+    ).toEqual([]);
+    // Unarchiving a canceled-before-start (non-superseded) future memory restores it cleanly too.
+    const canceledUnSuperseded = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "future-restore",
+        text: "Scheduled release date is June 1.",
+        validFrom: tFuture,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const archivedFuture = await changeMemory(
+      server.deps.db,
+      t2,
+      canceledUnSuperseded.id,
+      { archived: true },
+      { op: "archive", author: { type: "person", id: ana.userId } },
+    );
+    expect(archivedFuture.archived).toBe(true);
+    expect(archivedFuture.validUntil?.toISOString()).toBe(tFuture.toISOString());
+    const unarchivedFuture = await changeMemory(
+      server.deps.db,
+      t2,
+      canceledUnSuperseded.id,
+      { archived: false },
+      { op: "unarchive", author: { type: "person", id: ana.userId } },
+    );
+    expect(unarchivedFuture.archived).toBe(false);
+    expect(unarchivedFuture.validFrom?.toISOString()).toBe(tFuture.toISOString());
+    expect(unarchivedFuture.validUntil).toBeNull();
+
+    // 4. An already-expired (`validUntil <= at`) conflicting memory still fails liveness on `supersede`,
+    //    and a future-scheduled memory whose text was edited before approval still fails `expectedSha256`.
+    const expiredMem = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "expired-currency",
+        text: "Temporary currency is CAD.",
+        validFrom: t1,
+        validUntil: t2,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const expiredConflictRev = await review({
+      op: "create",
+      path: null,
+      about: "expired-currency",
+      text: "Temporary currency is AUD.",
+      conflictingMemoryId: expiredMem.id,
+      conflictingBaseSha256: contentSha256(expiredMem.text),
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    expect(await code(approveReview(depsT2, ana, expiredConflictRev.id, "supersede"))).toBe(
+      "memory_review.changed",
+    );
+
+    // 5. `op: "update"` supersede against an unchanged future-scheduled conflict succeeds cleanly too,
+    //    while editing a future-scheduled memory before approval still triggers `memory_review.changed`.
+    const targetForUpdate = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "future-update-target",
+        text: "Warehouse closes at 17:00.",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const futureForUpdate = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "future-update-target",
+        text: "Warehouse closes at 18:00.",
+        validFrom: tFuture,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const updateSupersedeRev = await review({
+      op: "update",
+      memoryId: targetForUpdate.id,
+      path: null,
+      about: "future-update-target",
+      text: "Warehouse closes at 19:00.",
+      baseSha256: contentSha256(targetForUpdate.text),
+      conflictingMemoryId: futureForUpdate.id,
+      conflictingBaseSha256: contentSha256(futureForUpdate.text),
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    const approvedUpdateFuture = await approveReview(depsT2, ana, updateSupersedeRev.id, "supersede");
+    expect(approvedUpdateFuture.status).toBe("approved");
+    const [canceledUpdateFuture] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, futureForUpdate.id));
+    expect(canceledUpdateFuture?.archived).toBe(true);
+    expect(canceledUpdateFuture?.validUntil?.toISOString()).toBe(tFuture.toISOString());
+    expect(canceledUpdateFuture?.supersededBy).toBe(targetForUpdate.id);
+    const [updatedTarget] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, targetForUpdate.id));
+    expect(updatedTarget?.text).toBe("Warehouse closes at 19:00.");
+
+    const futureEdited = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "future-edited-check",
+        text: "Tax rate is 10%.",
+        validFrom: tFuture,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const editedFutureRev = await review({
+      op: "create",
+      path: null,
+      about: "future-edited-check",
+      text: "Tax rate is 12%.",
+      conflictingMemoryId: futureEdited.id,
+      conflictingBaseSha256: contentSha256(futureEdited.text),
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    await changeMemory(
+      server.deps.db,
+      t2,
+      futureEdited.id,
+      { text: "Tax rate is 11%." },
+      { op: "update", author: { type: "person", id: ana.userId } },
+    );
+    expect(await code(approveReview(depsT2, ana, editedFutureRev.id, "supersede"))).toBe(
       "memory_review.changed",
     );
   });
