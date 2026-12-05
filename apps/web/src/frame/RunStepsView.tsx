@@ -105,6 +105,7 @@ const PENDING_ACQUIRE_TTL_MS = 15_000;
 const TERMINAL_LIVE_MAX_CHARS = 64 * 1024;
 const STREAM_RECONNECT_BASE_MS = 100;
 const STREAM_RECONNECT_MAX_MS = 2_000;
+const STREAM_DRAIN_TIMEOUT_MS = 5_000;
 
 const isLeaseEndedStatus = (status: number) => status === 403 || status === 409 || status === 410;
 
@@ -171,6 +172,8 @@ function CallTerminal({
     offset: 0,
   });
   const mountedRef = useRef(true);
+  const runningRef = useRef(running);
+  runningRef.current = running;
   const busyRef = useRef(false);
   const clientRef = useRef(client);
   clientRef.current = client;
@@ -288,17 +291,54 @@ function CallTerminal({
     [canQuery, fallbackToReadOnly],
   );
 
+  const finalizeDrain = useCallback(() => {
+    takeoverGenRef.current += 1;
+    inputQueueGenRef.current += 1;
+    inputQueueRef.current = Promise.resolve();
+    activeLeaseRef.current = null;
+    pendingAcquireRef.current = null;
+    pendingReleaseRef.current = false;
+    liveOffsetRef.current = { attemptId: "", leaseId: "", offset: 0 };
+    if (mountedRef.current) {
+      setActiveLease(null);
+      setExpiresAt(null);
+    }
+  }, []);
+
   // Sync with polled server state: drop back to read-only if the PTY ended or lease expired,
   // and reconcile uncertain acquire/release network errors against the server's (attemptId, leaseId).
   // Never auto-enable keyboard input in a tab that did not initiate takeover locally.
   useEffect(() => {
-    if (!canQuery) {
+    if (!workspaceId || !runId) {
       fallbackToReadOnly(false, true);
+      return;
+    }
+    if (!running) {
+      // Tool finished: disable keyboard input and abort any queued paste chunks immediately,
+      // but if an SSE stream is already open for this tab's lease, keep it alive to finish
+      // receiving the server's authorized final drain before EOF (bounded by STREAM_DRAIN_TIMEOUT_MS).
+      inputQueueGenRef.current += 1;
+      inputQueueRef.current = Promise.resolve();
+      pendingAcquireRef.current = null;
+      pendingReleaseRef.current = false;
+      if (!activeLeaseRef.current) {
+        fallbackToReadOnly(false, true);
+      }
       return;
     }
     if (!status.data) return;
     reconcileStatus(status.data);
-  }, [canQuery, status.data, fallbackToReadOnly, reconcileStatus]);
+  }, [workspaceId, runId, running, status.data, fallbackToReadOnly, reconcileStatus]);
+
+  // Safety drain timeout: if the tool finished while an SSE stream was open and the server never
+  // sends EOF, abort and clean up the draining lease after STREAM_DRAIN_TIMEOUT_MS.
+  useEffect(() => {
+    if (running || !activeLease) return;
+    const timer = setTimeout(() => {
+      finalizeDrain();
+    }, STREAM_DRAIN_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [running, activeLease, finalizeDrain]);
 
   // Re-check right when the controller lease is scheduled to expire.
   useEffect(() => {
@@ -322,7 +362,7 @@ function CallTerminal({
       activeLeaseRef.current = null;
       pendingAcquireRef.current = null;
       pendingReleaseRef.current = false;
-      if (!workspaceId || !runId || !lease) return;
+      if (!workspaceId || !runId || !lease || !runningRef.current) return;
       void client.api
         .takeoverRunTerminal({
           workspaceId,
@@ -456,13 +496,14 @@ function CallTerminal({
   const sendInput = useCallback(
     (data: string) => {
       const lease = activeLeaseRef.current;
-      if (!workspaceId || !runId || !lease || busyRef.current) return;
+      if (!workspaceId || !runId || !lease || busyRef.current || !runningRef.current) return;
       const gen = takeoverGenRef.current;
       const queueGen = inputQueueGenRef.current;
       inputQueueRef.current = inputQueueRef.current.then(async () => {
         const cur = activeLeaseRef.current;
         if (
           !mountedRef.current ||
+          !runningRef.current ||
           takeoverGenRef.current !== gen ||
           inputQueueGenRef.current !== queueGen ||
           !cur ||
@@ -506,7 +547,7 @@ function CallTerminal({
   const sendResize = useCallback(
     (cols: number, rows: number) => {
       const lease = activeLeaseRef.current;
-      if (!workspaceId || !runId || !lease || busyRef.current) return;
+      if (!workspaceId || !runId || !lease || busyRef.current || !runningRef.current) return;
       const gen = takeoverGenRef.current;
       void client.api
         .resizeRunTerminal({
@@ -549,16 +590,20 @@ function CallTerminal({
   reconcileStatusRef.current = reconcileStatus;
   const fallbackToReadOnlyRef = useRef(fallbackToReadOnly);
   fallbackToReadOnlyRef.current = fallbackToReadOnly;
+  const finalizeDrainRef = useRef(finalizeDrain);
+  finalizeDrainRef.current = finalizeDrain;
 
   // Stream ephemeral post-input PTY output exclusively while this tab holds the active lease.
-  // Depends ONLY on stable primitives so parent rerenders, status polls, and incoming chunks never
-  // abort or restart the open SSE connection; reconnects from the last received offset on transient EOF.
+  // Depends ONLY on stable primitives so parent rerenders, status polls, incoming chunks, and the
+  // tool-finished transition (`running` -> `false`) never abort an in-flight server drain before EOF;
+  // reconnects from the last received offset on transient EOF only while `running` is still true.
   useEffect(() => {
-    if (!activeAttemptId || !activeLeaseId || !interactiveReady || !workspaceId || !runId) return;
+    if (!activeAttemptId || !activeLeaseId || !workspaceId || !runId) return;
     const abort = new AbortController();
     const gen = takeoverGenRef.current;
     let active = true;
     let reconnectAttempt = 0;
+    let attempted = false;
 
     const stillOwned = () => {
       const cur = activeLeaseRef.current;
@@ -574,7 +619,8 @@ function CallTerminal({
     };
 
     const consume = async () => {
-      while (stillOwned()) {
+      while (stillOwned() && (!attempted || runningRef.current)) {
+        attempted = true;
         const afterOffset =
           liveOffsetRef.current.attemptId === activeAttemptId &&
           liveOffsetRef.current.leaseId === activeLeaseId
@@ -644,6 +690,10 @@ function CallTerminal({
             }
           }
           if (!stillOwned()) break;
+          if (!runningRef.current) {
+            finalizeDrainRef.current();
+            break;
+          }
           // Stream hit EOF: confirm whether the lease is still active (transient disconnect) or ended.
           const refreshed = await refetchStatusRef.current();
           if (!stillOwned()) break;
@@ -660,6 +710,10 @@ function CallTerminal({
           if (receivedAnyFrame) reconnectAttempt = 0;
         } catch (err) {
           if (!stillOwned()) break;
+          if (!runningRef.current) {
+            finalizeDrainRef.current();
+            break;
+          }
           if (err instanceof ApiError && !err.retryable) {
             if (isLeaseEndedStatus(err.status) || err.status === 404) {
               fallbackToReadOnlyRef.current(true);
@@ -667,6 +721,10 @@ function CallTerminal({
             void refetchStatusRef.current();
             break;
           }
+        }
+        if (!runningRef.current) {
+          finalizeDrainRef.current();
+          break;
         }
         const delayMs = Math.min(STREAM_RECONNECT_MAX_MS, STREAM_RECONNECT_BASE_MS * 2 ** reconnectAttempt);
         reconnectAttempt += 1;
@@ -679,13 +737,13 @@ function CallTerminal({
       active = false;
       abort.abort();
     };
-  }, [workspaceId, runId, activeAttemptId, activeLeaseId, interactiveReady]);
+  }, [workspaceId, runId, activeAttemptId, activeLeaseId]);
 
   const activeLiveOutput =
     liveOutput !== null &&
-    activeLease !== null &&
-    liveOutput.attemptId === activeLease.attemptId &&
-    liveOutput.leaseId === activeLease.leaseId
+    (activeLease === null
+      ? !running
+      : liveOutput.attemptId === activeLease.attemptId && liveOutput.leaseId === activeLease.leaseId)
       ? liveOutput
       : null;
 

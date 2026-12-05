@@ -382,3 +382,45 @@ test("RunnerClient flushes outbound StreamMasker tail strictly before sending te
   });
   expect(summary).toEqual(["terminal:ready", "output:stdout:FINAL-TAIL", "terminal:closed", "result"]);
 });
+
+test("interactive POSIX PTY timeout immediately rejects stdin/resize and emits closed reason timeout (not exited)", async () => {
+  if (!ptyAvailable()) return;
+  const streamed: string[] = [];
+  const states: TerminalState[] = [];
+  let handle: InteractiveTerminalHandle | null = null;
+  const onTimeout: { write: boolean | null; resize: boolean | null } = { write: null, resize: null };
+  let readyResolve = () => {};
+  const ready = new Promise<void>((resolve) => {
+    readyResolve = resolve;
+  });
+  const c = noSecretCtx(streamed, (h, state) => {
+    states.push(state);
+    if (h && state.state === "ready" && state.interactive) {
+      handle = h;
+      readyResolve();
+    }
+    if (state.state === "closed" && state.reason === "timeout") {
+      onTimeout.write = handle?.write("after-timeout\n") ?? null;
+      onTimeout.resize = handle?.resize(100, 30) ?? null;
+    }
+  });
+  const run = execOp(c, {
+    command: "sleep 10",
+    pty: { cols: 80, rows: 24 },
+    interactive: true,
+    timeoutSeconds: 0.25,
+  });
+  await ready;
+  const res = await run;
+  expect(res.timedOut).toBe(true);
+  expect(res.exitCode).toBe(124);
+  expect(states).toEqual([
+    { state: "ready", interactive: true, reason: "pty" },
+    { state: "closed", interactive: false, reason: "timeout" },
+  ]);
+  expect(onTimeout.write).toBe(false);
+  expect(onTimeout.resize).toBe(false);
+  const activeHandle = handle as InteractiveTerminalHandle | null;
+  expect(activeHandle?.write("late\n")).toBe(false);
+  expect(activeHandle?.resize(90, 24)).toBe(false);
+});

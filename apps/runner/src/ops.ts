@@ -291,6 +291,8 @@ export async function execOp(
       };
       const timer = setTimeout(() => {
         timedOut = true;
+        inputOpen = false;
+        closeTerminal("timeout");
         stop();
       }, timeoutMs);
       const onAbort = () => {
@@ -313,7 +315,7 @@ export async function execOp(
         // so live interactive subscribers receive the final PTY output tail before SSE EOF.
         emit("stdout", live.stdout.end());
         emit("stderr", live.stderr.end());
-        closeTerminal("exited");
+        closeTerminal(timedOut ? "timeout" : "exited");
         const stdout = out.text();
         resolve({
           exitCode: timedOut ? 124 : canceled ? 130 : code,

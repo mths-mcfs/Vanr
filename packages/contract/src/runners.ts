@@ -197,6 +197,7 @@ export type RunTerminalReason =
   | "pipe"
   | "pty"
   | "secrets"
+  | "timeout"
   | "unsupported";
 
 /** Interactive PTY availability and keyboard takeover state for a running command. */

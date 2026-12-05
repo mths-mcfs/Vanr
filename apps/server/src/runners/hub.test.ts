@@ -762,4 +762,49 @@ describe("runner hub", () => {
     oldRunner.ws.close();
     await oldRunner.closed;
   });
+
+  test("treats terminal closed reason timeout as abnormal lease_ended (immediate close, no drain)", async () => {
+    hub = new RunnerHub();
+    const r = await runner("term-timeout", [INTERACTIVE_TERMINAL_FEATURE]);
+    const call = hub.call(
+      "term-timeout",
+      "exec",
+      { command: "sleep 10", pty: { cols: 80, rows: 24 }, interactive: true },
+      { terminal: { workspaceId: "w1", runId: "run_timeout", attemptId: "ta_timeout", initiatedBy: "u1" } },
+    );
+    const [req] = await r.until(1);
+    const reqId = req?.id ?? "";
+    const ws = socketOf("term-timeout");
+    hub.onOutput(ws, {
+      id: reqId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    expect(hub.takeoverTerminal("w1", "run_timeout", "u1", "acquire", "ta_timeout", "lease-to").ok).toBe(
+      true,
+    );
+    const closeReasons: string[] = [];
+    const sub = hub.subscribeTerminalLiveOutput("w1", "run_timeout", "ta_timeout", "u1", "lease-to", 0, {
+      onChunk: () => {},
+      onClose: (reason) => closeReasons.push(reason),
+    });
+    expect(sub.ok).toBe(true);
+    hub.onOutput(ws, {
+      id: reqId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "closed", interactive: false, reason: "timeout" },
+    });
+    expect(closeReasons).toEqual(["lease_ended"]);
+    expect(hub.getTerminalStatus("w1", "run_timeout")).toMatchObject({
+      interactive: false,
+      reason: "timeout",
+      controllerUserId: null,
+    });
+    hub.onResult(ws, { id: reqId, ok: true, data: { exitCode: 124, timedOut: true } });
+    await call;
+    r.ws.close();
+    await r.closed;
+  });
 });

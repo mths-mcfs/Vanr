@@ -1167,16 +1167,23 @@ export function registerRunners(app: Hono<AppEnv>) {
       }
     };
 
-    const closeStreamNow = () => {
+    const onRequestAbort = () => closeStreamNow("abort");
+
+    const closeStreamNow = (mode: "normal" | "abort" = "abort") => {
       if (closed) return;
       closed = true;
       stopTimers();
-      reqSignal.removeEventListener("abort", closeStreamNow);
+      reqSignal.removeEventListener("abort", onRequestAbort);
       unsubscribe();
       try {
-        controller?.close();
+        // Reserve controller.close() strictly for normal terminal-ended EOF; on abnormal closure
+        // (revocation, demotion, expiry, DB error, abnormal disconnect), error the stream so Bun's
+        // ReadableStream immediately discards any unread buffered chunks instead of letting a slow
+        // reader continue draining them.
+        if (mode === "normal") controller?.close();
+        else controller?.error(new Error("terminal stream revoked"));
       } catch {
-        // Stream may already be closed or canceled by the client.
+        // Stream may already be closed, errored, or canceled by the client.
       }
     };
 
@@ -1276,7 +1283,7 @@ export function registerRunners(app: Hono<AppEnv>) {
         return;
       }
       queueDelivery(() => {
-        closeStreamNow();
+        closeStreamNow("normal");
       });
     };
 
@@ -1328,15 +1335,15 @@ export function registerRunners(app: Hono<AppEnv>) {
         controller = ctrl;
         started = true;
         if (closed || reqSignal.aborted) {
-          closeStreamNow();
+          closeStreamNow("abort");
           try {
-            ctrl.close();
+            ctrl.error(new Error("terminal stream revoked"));
           } catch {
-            // Stream may already be closed.
+            // Stream may already be closed or errored.
           }
           return;
         }
-        reqSignal.addEventListener("abort", closeStreamNow, { once: true });
+        reqSignal.addEventListener("abort", onRequestAbort, { once: true });
         try {
           ctrl.enqueue(encoder.encode(": connected\n\n"));
         } catch {
@@ -1353,7 +1360,7 @@ export function registerRunners(app: Hono<AppEnv>) {
         }
         if (pendingNormalEnd) {
           queueDelivery(() => {
-            closeStreamNow();
+            closeStreamNow("normal");
           });
           return;
         }

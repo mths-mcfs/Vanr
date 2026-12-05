@@ -229,7 +229,7 @@ export type RunnerError = z.infer<typeof errorBody>;
 export const terminalState = z.object({
   state: z.enum(["ready", "closed"]),
   interactive: z.boolean(),
-  reason: z.enum(["pty", "pipe", "secrets", "exited", "unsupported"]).optional(),
+  reason: z.enum(["pty", "pipe", "secrets", "exited", "timeout", "unsupported"]).optional(),
 });
 export type TerminalState = z.infer<typeof terminalState>;
 

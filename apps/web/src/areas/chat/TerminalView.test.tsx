@@ -234,6 +234,18 @@ describe("RunStepsView interactive terminal takeover", () => {
       ...view,
       calls,
       queryClient: runtime.queryClient,
+      setStep: (nextStep: LiveStep) => {
+        view.rerender(
+          <AppProviders runtime={runtime}>
+            <RunStepsView
+              steps={[nextStep]}
+              label="Steps"
+              workspaceId="workspace_birchwood"
+              runId="run_live_1"
+            />
+          </AppProviders>,
+        );
+      },
       setStatus: (next: RunTerminalStatus, heldLeaseId?: string | null) => {
         current = next;
         if (heldLeaseId !== undefined) serverHeldLeaseId = heldLeaseId;
@@ -1038,6 +1050,109 @@ describe("RunStepsView interactive terminal takeover", () => {
     await user.click(screen.getByRole("button", { name: "Release keyboard" }));
     await screen.findByRole("button", { name: "Take over keyboard" });
     await waitFor(() => expect(streamAborted).toBe(true));
+    view.unmount();
+  });
+
+  test("disables keyboard input immediately when running flips false while letting open SSE reader drain final chunk to EOF", async () => {
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+    const streamCalls: { attemptId: string; leaseId: string; afterOffset?: number }[] = [];
+    const inputCalls: string[] = [];
+    let streamAborted = false;
+    let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_14",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onInput: async (body) => {
+          inputCalls.push(body.data);
+          return { ok: true, expiresAt: new Date(Date.now() + 120_000).toISOString() };
+        },
+        onStream: async (body, signal) => {
+          streamCalls.push({ ...body });
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              activeController = controller;
+              const onAbort = () => {
+                streamAborted = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(streamCalls).toHaveLength(1));
+    expect(activeController).not.toBeNull();
+
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+    expect(termRegion.getAttribute("data-interactive")).toBe("true");
+
+    // Tool-finished event arrives (`running: false`) BEFORE the open SSE stream delivers its final chunk & EOF.
+    view.setStep({
+      ...step,
+      running: false,
+      output: "[interactive output omitted after human keyboard input]",
+    });
+
+    // Keyboard input & takeover controls are disabled immediately, while the open SSE reader stays alive!
+    await waitFor(() => expect(termRegion.getAttribute("data-interactive")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Release keyboard" })).toBeNull();
+    expect(streamAborted).toBe(false);
+
+    // Attempting to paste after `running` flipped false MUST NOT dispatch sendRunTerminalInput.
+    const helper = termRegion.querySelector("textarea");
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { getData: (type: string) => (type === "text/plain" ? "blocked-after-finish" : "") },
+    });
+    await act(async () => {
+      helper?.dispatchEvent(pasteEvent);
+      await Promise.resolve();
+    });
+    expect(inputCalls).toEqual([]);
+
+    // Server drains final authorized PTY chunk and closes cleanly with EOF.
+    await act(async () => {
+      activeController?.enqueue(
+        encoder.encode(
+          `id: 13\nevent: output\ndata: ${JSON.stringify({ offset: 13, data: "DEPLOYED: ok\n" })}\n\n`,
+        ),
+      );
+      activeController?.close();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Final chunk renders and remains visible after clean server EOF, with zero reconnect attempts!
+    await waitFor(() => expect(termRegion.textContent).toContain("DEPLOYED: ok"));
+    expect(streamCalls).toHaveLength(1);
     view.unmount();
   });
 });

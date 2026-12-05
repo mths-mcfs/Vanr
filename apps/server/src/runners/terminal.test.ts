@@ -13,15 +13,19 @@ import {
   TERMINAL_INPUT_MAX_BYTES,
 } from "@vanr/engine/runner-protocol";
 import { and, asc, eq } from "drizzle-orm";
+import { Hono } from "hono";
 import { RunnerClient } from "../../../runner/src/client";
 import { writeConfig } from "../../../runner/src/config";
 import { ptyAvailable } from "../../../runner/src/ops";
 import { type CommandSandbox, sandboxOff } from "../../../runner/src/sandbox";
 import { type Browser, SERVER_TEST_MS, settle, signedIn, startTestServer } from "../../test/harness";
 import { mintSession } from "../../test/protocol-runner";
+import type { AppEnv } from "../context";
 import { createWorkspace, joinWorkspace } from "../members";
+import { registerRunners } from "../routes/runners";
 import { mayStopRun } from "../run-access";
 import type { RunningServer } from "../server";
+import { registerWorkspaceScope } from "../workspace-scope";
 
 let server: RunningServer;
 const clockAheadMs = 0;
@@ -1084,13 +1088,17 @@ describe("interactive live terminal HTTP endpoints", () => {
     let postDemotionText = "";
     let adminStreamClosed = false;
     const demoteDeadline = Date.now() + 5000;
-    while (Date.now() < demoteDeadline) {
-      const next = await adminReader?.read();
-      if (!next || next.done) {
-        adminStreamClosed = true;
-        break;
+    try {
+      while (Date.now() < demoteDeadline) {
+        const next = await adminReader?.read();
+        if (!next || next.done) {
+          adminStreamClosed = true;
+          break;
+        }
+        if (next.value) postDemotionText += adminDecoder.decode(next.value, { stream: true });
       }
-      if (next.value) postDemotionText += adminDecoder.decode(next.value, { stream: true });
+    } catch {
+      adminStreamClosed = true;
     }
     expect(adminStreamClosed).toBe(true);
     expect(postDemotionText).not.toContain("POST-DEMOTION-SECRET");
@@ -1682,13 +1690,18 @@ describe("interactive live terminal HTTP endpoints", () => {
     }) as typeof server.deps.db.transaction;
 
     try {
-      const streamRes = await fx.admin.browser.fetch(`${fx.ws}/runs/${runId}/terminal/stream`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ attemptId, leaseId, afterOffset: 0 }),
-      });
-      expect(streamRes.status).toBe(200);
-      const bodyText = await streamRes.text();
+      let bodyText = "";
+      try {
+        const streamRes = await fx.admin.browser.fetch(`${fx.ws}/runs/${runId}/terminal/stream`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ attemptId, leaseId, afterOffset: 0 }),
+        });
+        expect(streamRes.status).toBe(200);
+        bodyText = await streamRes.text();
+      } catch {
+        // Expected: controller.error() aborts the HTTP response stream immediately on revocation.
+      }
       expect(bodyText).not.toContain("BUFFERED-INITIAL-SECRET");
     } finally {
       server.deps.db.transaction = origTx;
@@ -1764,10 +1777,14 @@ describe("interactive live terminal HTTP endpoints", () => {
     server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptA, "MUST-NOT-DRAIN-ON-REVOKE\n");
     server.deps.runners.close(pairedA.runnerId, null);
     let restA = "";
-    for (;;) {
-      const next = await readerA?.read();
-      if (!next || next.done) break;
-      if (next.value) restA += decoder.decode(next.value, { stream: true });
+    try {
+      for (;;) {
+        const next = await readerA?.read();
+        if (!next || next.done) break;
+        if (next.value) restA += decoder.decode(next.value, { stream: true });
+      }
+    } catch {
+      // Expected: controller.error() aborts the stream immediately on abnormal disconnect.
     }
     expect(restA).not.toContain("MUST-NOT-DRAIN-ON-REVOKE");
     expect(await callAErr).toBeInstanceOf(Error);
@@ -1839,10 +1856,14 @@ describe("interactive live terminal HTTP endpoints", () => {
     runnerB.send({ type: "result", id: reqBId, ok: true, data: { exitCode: 0 } });
     await callB;
     let restB = "";
-    for (;;) {
-      const next = await readerB?.read();
-      if (!next || next.done) break;
-      if (next.value) restB += decoder.decode(next.value, { stream: true });
+    try {
+      for (;;) {
+        const next = await readerB?.read();
+        if (!next || next.done) break;
+        if (next.value) restB += decoder.decode(next.value, { stream: true });
+      }
+    } catch {
+      // Expected: controller.error() aborts the stream when originalRunnerId is revoked.
     }
     expect(restB).not.toContain("REVOKED-RUNNER-FINAL-CHUNK");
   }, 20_000);
@@ -1923,13 +1944,17 @@ describe("interactive live terminal HTTP endpoints", () => {
     try {
       server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptId, "CHUNK-DURING-DB-ERROR\n");
       const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        const next = await reader?.read();
-        if (!next || next.done) {
-          closedCleanly = true;
-          break;
+      try {
+        while (Date.now() < deadline) {
+          const next = await reader?.read();
+          if (!next || next.done) {
+            closedCleanly = true;
+            break;
+          }
+          if (next.value) bodyAfter += decoder.decode(next.value, { stream: true });
         }
-        if (next.value) bodyAfter += decoder.decode(next.value, { stream: true });
+      } catch {
+        closedCleanly = true;
       }
     } finally {
       server.deps.db.select = origSelect;
@@ -2142,5 +2167,133 @@ describe("interactive live terminal HTTP endpoints", () => {
       releaseHeartbeat();
       server.deps.db.select = origSelect;
     }
+  }, 20_000);
+
+  test("discards unread chunks already buffered in ReadableStream controller when revoked before slow reader pulls", async () => {
+    const fx = await setupFixture();
+    const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
+    const paired = await pairRunner(fx.admin, fx.workspaceId, "paused-reader-revoke-runner");
+    const runner = await connectMockRunner(paired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+
+    const attemptId = newId("ta");
+    const leaseId = "lease-paused-revoke";
+    const call = server.deps.runners.call(
+      paired.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const req = await runner.next((f) => f.type === "request");
+    const reqId = req.type === "request" ? req.id : "";
+    runner.send({
+      type: "output",
+      id: reqId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await waitForTerminalStatus(
+      fx.admin,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptId,
+    );
+    expect(
+      (
+        await api(fx.admin, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Invoke the real route handler on a local Hono app so we hold the exact server-side Response
+    // ReadableStream without pulling from its reader yet (simulating a paused/slow reader with chunks
+    // sitting inside controller's internal queue).
+    const localApp = new Hono<AppEnv>();
+    localApp.use("*", async (c, next) => {
+      c.set("deps", server.deps);
+      c.set("user", {
+        id: fx.admin.user.id,
+        email: fx.admin.user.email,
+        name: fx.admin.user.name,
+        image: fx.admin.user.image ?? null,
+      });
+      c.set("sessionId", null);
+      await next();
+    });
+    registerWorkspaceScope(localApp);
+    registerRunners(localApp);
+    const res = await localApp.request(`http://localhost${fx.ws}/runs/${runId}/terminal/stream`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ attemptId, leaseId, afterOffset: 0 }),
+    });
+    expect(res.status).toBe(200);
+
+    // Enqueue a chunk into the server ReadableStream controller while nobody is reading yet.
+    server.deps.runners.pushTerminalLiveOutput(
+      fx.workspaceId,
+      runId,
+      attemptId,
+      "UNREAD-BUFFERED-CHUNK-BEFORE-REVOKE\n",
+    );
+    // Allow deliveryChain's revalidateStreamAccess() to complete and call controller.enqueue(...)
+    // so the chunk is genuinely sitting inside the ReadableStream controller's internal queue.
+    await Bun.sleep(100);
+
+    // Now demote admin and trigger another chunk so revokeAndClose() runs controller.error(...).
+    await server.deps.db
+      .update(schema.members)
+      .set({ role: "member" })
+      .where(
+        and(eq(schema.members.workspaceId, fx.workspaceId), eq(schema.members.userId, fx.admin.user.id)),
+      );
+    server.deps.runners.pushTerminalLiveOutput(
+      fx.workspaceId,
+      runId,
+      attemptId,
+      "TRIGGER-REVOKE-AFTER-DEMOTION\n",
+    );
+    // Wait for revokeAndClose() to release the lease and error the ReadableStream controller.
+    const waitDeadline = Date.now() + 5000;
+    while (
+      Date.now() < waitDeadline &&
+      server.deps.runners.getTerminalStatus(fx.workspaceId, runId).controllerUserId !== null
+    ) {
+      await Bun.sleep(15);
+    }
+    expect(server.deps.runners.getTerminalStatus(fx.workspaceId, runId).controllerUserId).toBeNull();
+
+    // Now the paused reader finally pulls: the errored ReadableStream MUST reject and discard the
+    // unread buffered chunk instead of delivering it!
+    const reader = res.body?.getReader();
+    expect(reader).toBeDefined();
+    let pulled = "";
+    let errored = false;
+    const decoder = new TextDecoder();
+    try {
+      for (;;) {
+        const next = await reader?.read();
+        if (!next || next.done) break;
+        if (next.value) pulled += decoder.decode(next.value, { stream: true });
+      }
+    } catch {
+      errored = true;
+    }
+    expect(errored).toBe(true);
+    expect(pulled).not.toContain("UNREAD-BUFFERED-CHUNK-BEFORE-REVOKE");
+    expect(pulled).not.toContain("TRIGGER-REVOKE-AFTER-DEMOTION");
+
+    runner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
+    await call;
   }, 20_000);
 });
