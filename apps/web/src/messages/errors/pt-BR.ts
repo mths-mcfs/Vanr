@@ -30,4 +30,9 @@ export default {
   "recap.failed": "Não deu para fazer o resumo. Tente de novo.",
   "recap.limit": "Muitos resumos em pouco tempo. Tente de novo em alguns minutos.",
   "recap.no_model": "Nenhum modelo de IA está configurado neste workspace, então não há resumo.",
+  "desk.bridge_paused": "Esta ponte está pausada. Retome a ponte em Configurações para enviar respostas.",
+  "desk.destination_changed": "O destino desta ponte mudou. Use uma nova conversa para enviar respostas.",
+  "desk.retry_not_allowed": "Só mensagens com falha podem ser reenviadas.",
+  "desk.no_agent": "Atribua um agente a esta conversa ou ponte para sugerir um rascunho.",
+  "desk.mail_required": "Conecte primeiro uma caixa IMAP ativa em Fontes de dados.",
 } satisfies TranslationOf<typeof en>;

@@ -9,6 +9,7 @@ import type chat from "../messages/chat/en.ts";
 import type common from "../messages/common/en.ts";
 import type control from "../messages/control/en.ts";
 import type debates from "../messages/debates/en.ts";
+import type desk from "../messages/desk/en.ts";
 import type errors from "../messages/errors/en.ts";
 import type files from "../messages/files/en.ts";
 import type inbox from "../messages/inbox/en.ts";
@@ -28,6 +29,7 @@ export type Catalogs = {
   account: typeof account;
   shell: typeof shell;
   chat: typeof chat;
+  desk: typeof desk;
   agents: typeof agents;
   wiki: typeof wiki;
   files: typeof files;

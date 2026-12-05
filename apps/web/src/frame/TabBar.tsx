@@ -173,6 +173,11 @@ function useTabFace(tab: Tab, heard: string | undefined): { title: string; unrea
   const people = useApiQuery("getPeople", { workspaceId }, { enabled: routeId === "dmPerson" }).data;
   const pages = useApiQuery("listWikiPages", { workspaceId }, { enabled: routeId === "wikiPage" }).data;
   const base = useApiQuery("getBase", { workspaceId, baseId: params.baseId ?? "" }, { enabled: ofBase }).data;
+  const deskConversation = useApiQuery(
+    "getDeskConversation",
+    { workspaceId, conversationId: params.conversationId ?? "" },
+    { enabled: routeId === "deskConversation" },
+  ).data;
 
   // A conversation is named by the lists alone: once the person loses it, its tab says nothing of it.
   const fallback = (chat ? undefined : heard) ?? lookup(`route.${routeId}`) ?? "";
@@ -222,6 +227,11 @@ function useTabFace(tab: Tab, heard: string | undefined): { title: string; unrea
     }
     case "settings":
       return { title: lookup(`settings.${params.section}`) ?? fallback, unread: 0 };
+    case "deskConversation":
+      return {
+        title: deskConversation?.contactName ?? deskConversation?.contactHandle ?? fallback,
+        unread: deskConversation?.unreadCount ?? 0,
+      };
     default:
       return { title: fallback, unread: 0 };
   }

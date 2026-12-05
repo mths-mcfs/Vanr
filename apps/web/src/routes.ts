@@ -73,6 +73,7 @@ export const AREAS = [
   "account",
   "shell",
   "chat",
+  "desk",
   "agents",
   "wiki",
   "files",
@@ -130,6 +131,10 @@ export const ROUTES = {
   dmAgent: inWorkspace("/dm/agent/$agentId", "chat"),
   threads: inWorkspace("/threads", "chat"),
   thread: inWorkspace("/threads/$threadId", "chat"),
+
+  // Desk.
+  desk: inWorkspace("/desk", "desk"),
+  deskConversation: inWorkspace("/desk/$conversationId", "desk"),
 
   // Agents and runners.
   agents: inWorkspace("/agents", "agents"),
@@ -195,6 +200,7 @@ export const SETTINGS_SECTIONS = {
   runners: "agents",
   connectors: "control",
   "data-sources": "control",
+  bridges: "desk",
   access: "control",
   usage: "control",
   mcp: "control",

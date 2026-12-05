@@ -33,4 +33,9 @@ export default {
   "recap.failed": "The recap could not be made. Try again.",
   "recap.limit": "Too many recaps in a short time. Try again in a few minutes.",
   "recap.no_model": "No AI model is set up for this workspace, so there is no recap.",
+  "desk.bridge_paused": "This bridge is paused. Resume it in Settings to send replies.",
+  "desk.destination_changed": "This bridge destination changed. Use a new conversation to send replies.",
+  "desk.retry_not_allowed": "Only failed messages can be retried.",
+  "desk.no_agent": "Assign an agent to this conversation or bridge to suggest a draft.",
+  "desk.mail_required": "Connect an active IMAP mailbox in Data sources first.",
 } as const satisfies Catalog;

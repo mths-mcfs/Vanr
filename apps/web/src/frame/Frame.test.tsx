@@ -22,13 +22,14 @@ afterEach(() => {
 });
 
 describe("navigation", () => {
-  test("the rail leads to the six places, and says which one the open screen is in", async () => {
+  test("the rail leads to the seven places, and says which one the open screen is in", async () => {
     await open(`${HOME}/wiki`);
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
     const links = within(rail()).getAllByRole("link");
     expect(links.map((link) => link.getAttribute("aria-label")?.split(",")[0])).toEqual([
       "Home",
       "Chat",
+      "Desk",
       "Agents",
       "Work",
       "Knowledge",
@@ -59,9 +60,10 @@ describe("navigation", () => {
           (link) => link.getAttribute("href") === href && !rail().contains(link),
         ).length;
         const onRail = links.some((link) => link.getAttribute("href") === href && rail().contains(link));
-        // Home and Agents are places themselves: the rail has them, and the list does not repeat them.
-        expect(listed, `${area} in ${id}`).toBe(area === "home" || area === "agents" ? 0 : 1);
-        if (area === "home" || area === "agents") expect(onRail).toBe(true);
+        // Home, Desk and Agents are places themselves: the rail has them, and the list does not repeat them.
+        const railOnly = area === "home" || area === "desk" || area === "agents";
+        expect(listed, `${area} in ${id}`).toBe(railOnly ? 0 : 1);
+        if (railOnly) expect(onRail).toBe(true);
       }
     }
   });

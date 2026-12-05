@@ -1,6 +1,15 @@
-// The six places of the rail and the areas under each one. Home and Agents are areas themselves; the
-// others gather a few, which the list column links to.
-import { BookOpen, Bot, House, ListChecks, type LucideIcon, MessageCircle, ShieldCheck } from "lucide-react";
+// The seven places of the rail and the areas under each one. Home, Desk and Agents are areas
+// themselves; the others gather a few, which the list column links to.
+import {
+  BookOpen,
+  Bot,
+  Headset,
+  House,
+  ListChecks,
+  type LucideIcon,
+  MessageCircle,
+  ShieldCheck,
+} from "lucide-react";
 import type { RouteId } from "../routes.ts";
 
 type AreaRoute =
@@ -8,6 +17,7 @@ type AreaRoute =
   | "notifications"
   | "approvals"
   | "threads"
+  | "desk"
   | "assignments"
   | "issues"
   | "routines"
@@ -19,7 +29,7 @@ type AreaRoute =
   | "agents"
   | "proposals";
 
-export type SectionId = "home" | "chat" | "agents" | "work" | "knowledge" | "control";
+export type SectionId = "home" | "chat" | "desk" | "agents" | "work" | "knowledge" | "control";
 
 type Section = {
   readonly id: SectionId;
@@ -46,6 +56,13 @@ export const SECTIONS: readonly Section[] = [
     route: "threads",
     areas: ["threads"],
     inside: ["channel", "dmPerson", "dmAgent", "thread"],
+  },
+  {
+    id: "desk",
+    icon: Headset,
+    route: "desk",
+    areas: [],
+    inside: ["desk", "deskConversation"],
   },
   {
     id: "agents",
