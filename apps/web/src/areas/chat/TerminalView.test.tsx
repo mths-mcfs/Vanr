@@ -107,8 +107,16 @@ describe("RunStepsView interactive terminal takeover", () => {
   function mountSteps(
     status: RunTerminalStatus,
     overrides?: {
-      onTakeover?: (action: "acquire" | "release") => Promise<RunTerminalStatus>;
-      onInput?: (data: string) => Promise<{ ok: boolean; expiresAt: string }>;
+      onTakeover?: (body: {
+        action: "acquire" | "release";
+        attemptId: string;
+        leaseId: string;
+      }) => Promise<RunTerminalStatus>;
+      onInput?: (body: {
+        attemptId: string;
+        leaseId: string;
+        data: string;
+      }) => Promise<{ ok: boolean; expiresAt: string }>;
     },
   ) {
     const { runtime } = newTestRuntime({ path: "/workspace/workspace_birchwood", signedInAs: "usr_ana" });
@@ -119,31 +127,34 @@ describe("RunStepsView interactive terminal takeover", () => {
     const handleCall = async (method: string, args: unknown, opts?: unknown) => {
       if (method === "getRunTerminal") {
         calls.push({ method });
-        return current;
+        return { ...current };
       }
       if (method === "takeoverRunTerminal") {
-        const body = (args as { body: { action: "acquire" | "release" } }).body;
+        const body = (args as { body: { action: "acquire" | "release"; attemptId: string; leaseId: string } })
+          .body;
         calls.push({ method, body });
         if (overrides?.onTakeover) {
-          current = await overrides.onTakeover(body.action);
-          return current;
+          current = await overrides.onTakeover(body);
+          return { ...current };
         }
         current = {
           ...current,
           heldByMe: body.action === "acquire",
           controllerUserId: body.action === "acquire" ? "usr_ana" : null,
+          leaseId: body.action === "acquire" ? body.leaseId : null,
           expiresAt: body.action === "acquire" ? new Date(Date.now() + 120_000).toISOString() : null,
         };
-        return current;
+        return { ...current };
       }
       if (method === "sendRunTerminalInput") {
-        const body = (args as { body: { data: string } }).body;
+        const body = (args as { body: { attemptId: string; leaseId: string; data: string } }).body;
         calls.push({ method, body });
-        if (overrides?.onInput) return overrides.onInput(body.data);
+        if (overrides?.onInput) return overrides.onInput(body);
         return { ok: true, expiresAt: new Date(Date.now() + 120_000).toISOString() };
       }
       if (method === "resizeRunTerminal") {
-        const body = (args as { body: { cols: number; rows: number } }).body;
+        const body = (args as { body: { attemptId: string; leaseId: string; cols: number; rows: number } })
+          .body;
         calls.push({ method, body });
         return {
           cols: body.cols,
@@ -169,7 +180,7 @@ describe("RunStepsView interactive terminal takeover", () => {
     return { ...view, calls, setStatus: (next: RunTerminalStatus) => (current = next) };
   }
 
-  test("acquires keyboard takeover, shows amber interactive state, and releases on button or Escape", async () => {
+  test("acquires keyboard takeover with attemptId + leaseId, shows amber state, and releases", async () => {
     const user = userEvent.setup();
     const { calls } = mountSteps({
       active: true,
@@ -179,6 +190,7 @@ describe("RunStepsView interactive terminal takeover", () => {
       canTakeover: true,
       controllerUserId: null,
       heldByMe: false,
+      leaseId: null,
       expiresAt: null,
     });
 
@@ -191,14 +203,20 @@ describe("RunStepsView interactive terminal takeover", () => {
     const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
     expect(termRegion.getAttribute("data-interactive")).toBe("true");
 
-    // Releasing via button returns to read-only.
+    // Releasing via button returns to read-only and sends matching attemptId + leaseId.
     await user.click(releaseBtn);
     await screen.findByRole("button", { name: "Take over keyboard" });
     expect(termRegion.getAttribute("data-interactive")).toBeNull();
-    expect(calls.filter((c) => c.method === "takeoverRunTerminal").map((c) => c.body)).toEqual([
-      { action: "acquire" },
-      { action: "release" },
-    ]);
+    const takeoverBodies = calls
+      .filter((c) => c.method === "takeoverRunTerminal")
+      .map((c) => c.body as { action: string; attemptId: string; leaseId: string });
+    expect(takeoverBodies).toHaveLength(2);
+    expect(takeoverBodies[0]?.action).toBe("acquire");
+    expect(takeoverBodies[1]?.action).toBe("release");
+    expect(takeoverBodies[0]?.attemptId).toBe("ta_1");
+    expect(takeoverBodies[1]?.attemptId).toBe("ta_1");
+    expect(takeoverBodies[0]?.leaseId).toBeTruthy();
+    expect(takeoverBodies[1]?.leaseId).toBe(takeoverBodies[0]?.leaseId);
   });
 
   test("hides takeover button when caller lacks permission and falls back cleanly on 409", async () => {
@@ -211,6 +229,7 @@ describe("RunStepsView interactive terminal takeover", () => {
       canTakeover: false,
       controllerUserId: null,
       heldByMe: false,
+      leaseId: null,
       expiresAt: null,
     });
     await user.click(screen.getByRole("button", { name: /execute_code/ }));
@@ -227,6 +246,7 @@ describe("RunStepsView interactive terminal takeover", () => {
         canTakeover: true,
         controllerUserId: null,
         heldByMe: false,
+        leaseId: null,
         expiresAt: null,
       },
       {
@@ -244,9 +264,9 @@ describe("RunStepsView interactive terminal takeover", () => {
     second.unmount();
   });
 
-  test("second tab does not auto-enable stdin or release lease on unmount, and in-flight acquire cleans up on unmount", async () => {
+  test("second tab of same user sees busy note, stays read-only, never releases on unmount; in-flight acquire cleans up on unmount", async () => {
     const user = userEvent.setup();
-    // Server says heldByMe: true (acquired in another tab of the same user).
+    // Server says heldByMe: true with another tab's leaseId.
     const otherTab = mountSteps({
       active: true,
       interactive: true,
@@ -255,10 +275,13 @@ describe("RunStepsView interactive terminal takeover", () => {
       canTakeover: true,
       controllerUserId: "usr_ana",
       heldByMe: true,
+      leaseId: "lease-from-tab-1",
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
     });
     await user.click(screen.getByRole("button", { name: /execute_code/ }));
-    await screen.findByRole("button", { name: "Take over keyboard" });
+    await screen.findByText("Another person controls this terminal");
+    expect(screen.queryByRole("button", { name: "Take over keyboard" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Release keyboard" })).toBeNull();
     const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
     expect(termRegion.getAttribute("data-interactive")).toBeNull();
     // Unmounting the second tab must NOT release the lease held by the first tab.
@@ -267,6 +290,7 @@ describe("RunStepsView interactive terminal takeover", () => {
 
     // Unmounting while acquire() is in-flight releases the lease once acquire resolves.
     let resolveAcquire: (next: RunTerminalStatus) => void = () => {};
+    let acquiredLeaseId = "";
     const racing = mountSteps(
       {
         active: true,
@@ -276,11 +300,13 @@ describe("RunStepsView interactive terminal takeover", () => {
         canTakeover: true,
         controllerUserId: null,
         heldByMe: false,
+        leaseId: null,
         expiresAt: null,
       },
       {
-        onTakeover: (action) => {
-          if (action === "acquire") {
+        onTakeover: (body) => {
+          if (body.action === "acquire") {
+            acquiredLeaseId = body.leaseId;
             return new Promise<RunTerminalStatus>((resolve) => {
               resolveAcquire = resolve;
             });
@@ -293,6 +319,7 @@ describe("RunStepsView interactive terminal takeover", () => {
             canTakeover: true,
             controllerUserId: null,
             heldByMe: false,
+            leaseId: null,
             expiresAt: null,
           });
         },
@@ -312,13 +339,190 @@ describe("RunStepsView interactive terminal takeover", () => {
       canTakeover: true,
       controllerUserId: "usr_ana",
       heldByMe: true,
+      leaseId: acquiredLeaseId,
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
     });
     await waitFor(() =>
-      expect(racing.calls.filter((c) => c.method === "takeoverRunTerminal").map((c) => c.body)).toEqual([
-        { action: "acquire" },
-        { action: "release" },
-      ]),
+      expect(
+        racing.calls
+          .filter((c) => c.method === "takeoverRunTerminal")
+          .map((c) => (c.body as { action: string }).action),
+      ).toEqual(["acquire", "release"]),
     );
+  });
+
+  test("uncertain network error on release keeps Release button while server still holds lease, and uncertain acquire reconciles", async () => {
+    const user = userEvent.setup();
+    let failNextRelease = true;
+    const held: RunTerminalStatus = {
+      active: true,
+      interactive: true,
+      attemptId: "ta_5",
+      reason: "pty",
+      canTakeover: true,
+      controllerUserId: null,
+      heldByMe: false,
+      leaseId: null,
+      expiresAt: null,
+    };
+    let serverState: RunTerminalStatus = { ...held };
+    const first = mountSteps(held, {
+      onTakeover: async (body) => {
+        if (body.action === "acquire") {
+          serverState = {
+            ...serverState,
+            controllerUserId: "usr_ana",
+            heldByMe: true,
+            leaseId: body.leaseId,
+            expiresAt: new Date(Date.now() + 120_000).toISOString(),
+          };
+          first.setStatus(serverState);
+          return serverState;
+        }
+        if (failNextRelease) {
+          failNextRelease = false;
+          // Simulate dropped connection before server processed release: serverState still holds lease.
+          throw new TypeError("Failed to fetch");
+        }
+        serverState = {
+          ...serverState,
+          controllerUserId: null,
+          heldByMe: false,
+          leaseId: null,
+          expiresAt: null,
+        };
+        first.setStatus(serverState);
+        return serverState;
+      },
+    });
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    const releaseBtn = await screen.findByRole("button", { name: "Release keyboard" });
+
+    // First release fails with uncertain network error -> Release button MUST remain visible so user can retry.
+    await user.click(releaseBtn);
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Release keyboard" }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+    // Retry succeeds cleanly.
+    await user.click(screen.getByRole("button", { name: "Release keyboard" }));
+    await screen.findByRole("button", { name: "Take over keyboard" });
+    first.unmount();
+
+    // Uncertain network error on acquire where server DID grant the lease reconciles to Release button.
+    const second = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_6",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        leaseId: null,
+        expiresAt: null,
+      },
+      {
+        onTakeover: async (body) => {
+          if (body.action === "acquire") {
+            // Server granted the lease, then response dropped on the wire.
+            second.setStatus({
+              active: true,
+              interactive: true,
+              attemptId: "ta_6",
+              reason: "pty",
+              canTakeover: true,
+              controllerUserId: "usr_ana",
+              heldByMe: true,
+              leaseId: body.leaseId,
+              expiresAt: new Date(Date.now() + 120_000).toISOString(),
+            });
+            throw new TypeError("Failed to fetch");
+          }
+          const released: RunTerminalStatus = {
+            active: true,
+            interactive: true,
+            attemptId: "ta_6",
+            reason: "pty",
+            canTakeover: true,
+            controllerUserId: null,
+            heldByMe: false,
+            leaseId: null,
+            expiresAt: null,
+          };
+          second.setStatus(released);
+          return released;
+        },
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    // Reconciliation poll discovers matching (attemptId, leaseId) and shows Release button instead of stranding lease.
+    await screen.findByRole("button", { name: "Release keyboard" });
+    second.unmount();
+  });
+
+  test("queued paste chunks are invalidated across release and re-acquire", async () => {
+    const user = userEvent.setup();
+    let releaseFirstChunk: () => void = () => {};
+    const sentChunks: { leaseId: string; data: string }[] = [];
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_7",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        leaseId: null,
+        expiresAt: null,
+      },
+      {
+        onInput: (body) => {
+          sentChunks.push({ leaseId: body.leaseId, data: body.data });
+          if (sentChunks.length === 1) {
+            return new Promise((resolve) => {
+              releaseFirstChunk = () =>
+                resolve({ ok: true, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+            });
+          }
+          return Promise.resolve({ ok: true, expiresAt: new Date(Date.now() + 120_000).toISOString() });
+        },
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    const releaseBtn = await screen.findByRole("button", { name: "Release keyboard" });
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+
+    // Paste > 4 KB so TerminalView splits into two sequential chunks on the input queue.
+    const helper = termRegion.querySelector("textarea");
+    expect(helper).not.toBeNull();
+    const bigPaste = `${"a".repeat(4096)}${"b".repeat(128)}`;
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { getData: (type: string) => (type === "text/plain" ? bigPaste : "") },
+    });
+    await act(async () => {
+      helper?.dispatchEvent(pasteEvent);
+    });
+    await waitFor(() => expect(sentChunks).toHaveLength(1));
+
+    // Release and immediately re-acquire while chunk 1 is still in flight and chunk 2 is queued.
+    await user.click(releaseBtn);
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+
+    // Now unblock chunk 1: stale chunk 2 from generation 1 MUST NOT be sent under the new lease!
+    await act(async () => {
+      releaseFirstChunk();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(sentChunks).toHaveLength(1);
+    expect(sentChunks[0]?.data).toBe("a".repeat(4096));
+    view.unmount();
   });
 });

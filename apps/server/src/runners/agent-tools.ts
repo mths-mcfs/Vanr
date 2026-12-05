@@ -40,7 +40,7 @@ import {
   type RunnerOp,
   reservedSecretName,
 } from "@vanr/engine/runner-protocol";
-import { TERMINAL_SIZE } from "@vanr/engine/terminal";
+import { plainTerminal, TERMINAL_SIZE } from "@vanr/engine/terminal";
 import { cutText } from "@vanr/engine/text";
 import { and, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -232,6 +232,7 @@ async function onRunner<O extends RunnerOp, T>(
   opts: {
     timeoutMs?: number;
     stream?: boolean;
+    onStreamChunk?: (chunk: string) => void;
     runner: RunnerRow;
     authorized?: () => boolean;
     terminal?: TerminalBinding;
@@ -246,7 +247,14 @@ async function onRunner<O extends RunnerOp, T>(
       authorized: opts.authorized,
       terminal: opts.terminal,
       // Live terminal: each piece goes raw to the screen (the runner already batches every 100 ms).
-      ...(opts.stream ? { onOutput: (_s, chunk) => ctx.toolTerminal(chunk) } : {}),
+      ...(opts.stream
+        ? {
+            onOutput: (_s, chunk) => {
+              if (opts.onStreamChunk) opts.onStreamChunk(chunk);
+              else ctx.toolTerminal(chunk);
+            },
+          }
+        : {}),
     });
     await touch(ctx);
     return { runner, data };
@@ -424,6 +432,17 @@ const executeCode = defineStored(
       const network = await networkPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id);
       const interactive =
         input.interactive === true && ctx.deps.runners.has(current.id, INTERACTIVE_TERMINAL_FEATURE);
+      const OMITTED_NOTE = "[interactive output omitted after human keyboard input]";
+      let hadHumanInput = false;
+      let omittedNoticeSent = false;
+      let preInputRaw = "";
+      const markHumanInput = () => {
+        hadHumanInput = true;
+        if (!omittedNoticeSent) {
+          omittedNoticeSent = true;
+          ctx.toolTerminal(`\r\n${OMITTED_NOTE}\r\n`);
+        }
+      };
       const { data } = await onRunner<"exec", ExecResult>(
         ctx,
         "exec",
@@ -438,6 +457,13 @@ const executeCode = defineStored(
         {
           timeoutMs: (timeoutSeconds + 15) * 1000,
           stream: true,
+          onStreamChunk: (chunk) => {
+            // Once human keyboard input was delivered, stop forwarding post-input chunks into
+            // `toolTerminal` so typed input can never be persisted in `run_events.data.terminal`.
+            if (hadHumanInput) return;
+            if (preInputRaw.length < STDOUT_MAX * 2) preInputRaw += chunk;
+            ctx.toolTerminal(chunk);
+          },
           runner: current,
           ...(input.interactive === true
             ? {
@@ -446,15 +472,27 @@ const executeCode = defineStored(
                   runId: ctx.runId,
                   attemptId: newId("ta"),
                   initiatedBy: ctx.personId ?? ctx.trigger?.authorId ?? null,
+                  onInput: markHumanInput,
                 },
               }
             : {}),
         },
       );
-      const blocked = data.blocked?.length ? await askForDomains(ctx, data.blocked, input.command) : "";
+      const resultData: ExecResult = hadHumanInput
+        ? {
+            ...data,
+            stdout: plainTerminal(preInputRaw).trimEnd()
+              ? `${plainTerminal(preInputRaw).trimEnd()}\n${OMITTED_NOTE}`
+              : OMITTED_NOTE,
+            stderr: data.stderr ? OMITTED_NOTE : "",
+          }
+        : data;
+      const blocked = resultData.blocked?.length
+        ? await askForDomains(ctx, resultData.blocked, input.command)
+        : "";
       return {
-        content: blocked ? `${execText(data)}\n\n${blocked}` : execText(data),
-        isError: data.exitCode !== 0,
+        content: blocked ? `${execText(resultData)}\n\n${blocked}` : execText(resultData),
+        isError: resultData.exitCode !== 0,
       };
     },
   }),

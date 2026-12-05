@@ -271,6 +271,36 @@ test("non-interactive PTY keeps /dev/null stdin redirect and gets immediate EOF"
   expect(res.stdout).toContain("RC:1");
 });
 
+test("interactive POSIX PTY disables line-discipline echo before advertising ready", async () => {
+  if (!ptyAvailable()) return;
+  const streamed: string[] = [];
+  const typedProbe = "no-echo-probe-value-424242";
+  const base = noSecretCtx(streamed);
+  const res = await execOp(
+    {
+      ...base,
+      onTerminal: (h, state) => {
+        if (state.state === "ready" && h) {
+          // Write immediately upon ready to prove `stty -echo` ran before the ready barrier.
+          expect(h.write(`${typedProbe}\n`)).toBe(true);
+        }
+      },
+    },
+    {
+      command: 'read -r answer && echo "DONE"',
+      pty: { cols: 80, rows: 24 },
+      interactive: true,
+      timeoutSeconds: 10,
+    },
+  );
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toContain("DONE");
+  expect(res.stdout).not.toContain(typedProbe);
+  expect(res.stdout).not.toContain("vanr:pty-ready");
+  expect(streamed.join("")).not.toContain(typedProbe);
+  expect(streamed.join("")).not.toContain("vanr:pty-ready");
+});
+
 test("interactive request with materialized secrets refuses PTY and emits secrets fallback", async () => {
   const streamed: string[] = [];
   const states: TerminalState[] = [];

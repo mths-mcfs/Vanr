@@ -325,15 +325,44 @@ export async function execOp(
       };
       if (pty) {
         // Non-interactive commands close stdin (`</dev/null`), as with pipes: what asks a question gets EOF
-        // instead of waiting for the timeout. Opted-in interactive commands keep PTY stdin open for takeover.
+        // instead of waiting for the timeout. Opted-in interactive commands keep PTY stdin open for takeover
+        // and disable PTY line-discipline echo before advertising readiness so typed keystrokes never echo
+        // into runner output streams or persisted run_events.
+        const PTY_READY_MARKER = "\x1b_vanr:pty-ready\x1b\\";
         const shellCommand = interactive
-          ? (wrapped?.command ?? args.command)
+          ? `stty -echo 2>/dev/null || true; printf '\\033_vanr:pty-ready\\033\\\\'; ${wrapped?.command ?? args.command}`
           : `exec </dev/null; ${wrapped?.command ?? args.command}`;
         const decoder = new TextDecoder();
         let drained = () => {};
         const ended = new Promise<void>((r) => {
           drained = r;
         });
+        let readySeen = !interactive;
+        let readyNotified = false;
+        let readyBuf = "";
+        let pendingHandle: InteractiveTerminalHandle | null = null;
+        const notifyReadyIfPossible = () => {
+          if (!interactive || !readySeen || readyNotified || !pendingHandle || !terminalOpen) return;
+          readyNotified = true;
+          ctx.onTerminal?.(pendingHandle, { state: "ready", interactive: true, reason: "pty" });
+        };
+        const pushPtyChunk = (chunk: string) => {
+          if (!chunk) return;
+          if (!readySeen) {
+            readyBuf += chunk;
+            const idx = readyBuf.indexOf(PTY_READY_MARKER);
+            if (idx === -1) return;
+            const before = readyBuf.slice(0, idx);
+            const after = readyBuf.slice(idx + PTY_READY_MARKER.length);
+            readyBuf = "";
+            readySeen = true;
+            notifyReadyIfPossible();
+            if (before) data("stdout", before);
+            if (after) data("stdout", after);
+            return;
+          }
+          data("stdout", chunk);
+        };
         let proc: Bun.Subprocess;
         try {
           proc = Bun.spawn(["/bin/sh", "-c", shellCommand], {
@@ -342,7 +371,7 @@ export async function execOp(
             terminal: {
               cols: pty.cols,
               rows: pty.rows,
-              data: (_t, bytes) => data("stdout", decoder.decode(bytes, { stream: true })),
+              data: (_t, bytes) => pushPtyChunk(decoder.decode(bytes, { stream: true })),
               exit: () => drained(),
             },
           });
@@ -358,9 +387,10 @@ export async function execOp(
           const term = proc.terminal;
           if (term) {
             terminalOpen = true;
-            const handle: InteractiveTerminalHandle = {
+            pendingHandle = {
               write(chunk) {
-                if (!terminalOpen || ctx.signal.aborted || secrets.masks.length > 0) return false;
+                if (!terminalOpen || !readySeen || ctx.signal.aborted || secrets.masks.length > 0)
+                  return false;
                 try {
                   term.write(chunk);
                   return true;
@@ -369,7 +399,8 @@ export async function execOp(
                 }
               },
               resize(cols, rows) {
-                if (!terminalOpen || ctx.signal.aborted || secrets.masks.length > 0) return false;
+                if (!terminalOpen || !readySeen || ctx.signal.aborted || secrets.masks.length > 0)
+                  return false;
                 const clampedCols = Math.max(
                   TERMINAL_COLS_MIN,
                   Math.min(TERMINAL_COLS_MAX, Math.trunc(cols)),
@@ -386,7 +417,7 @@ export async function execOp(
                 }
               },
             };
-            ctx.onTerminal?.(handle, { state: "ready", interactive: true, reason: "pty" });
+            notifyReadyIfPossible();
           } else {
             ctx.onTerminal?.(null, { state: "closed", interactive: false, reason: "pipe" });
           }
@@ -397,7 +428,13 @@ export async function execOp(
           // terminal doesn't hold the result.
           await Promise.race([ended, Bun.sleep(200)]);
           const rest = decoder.decode();
-          if (rest) data("stdout", rest);
+          if (rest) pushPtyChunk(rest);
+          if (!readySeen && readyBuf) {
+            const flushed = readyBuf.replaceAll(PTY_READY_MARKER, "");
+            readyBuf = "";
+            readySeen = true;
+            if (flushed) data("stdout", flushed);
+          }
           proc.terminal?.close();
           close(proc.signalCode ? null : code);
         });

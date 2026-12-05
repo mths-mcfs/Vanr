@@ -95,6 +95,13 @@ function ToolStep({
   );
 }
 
+type LeaseHandle = { attemptId: string; leaseId: string };
+
+const createLeaseId = () =>
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `lease_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
 /** The command's terminal, with optional interactive keyboard takeover while the step runs. */
 function CallTerminal({
   terminal,
@@ -116,48 +123,95 @@ function CallTerminal({
     { workspaceId: workspaceId ?? "", runId: runId ?? "" },
     { enabled: canQuery, retry: false, refetchInterval: TERMINAL_POLL_MS },
   );
-  const [takenOver, setTakenOver] = useState(false);
+  const [activeLease, setActiveLease] = useState<LeaseHandle | null>(null);
   const [busy, setBusy] = useState(false);
   const [endedNotice, setEndedNotice] = useState(false);
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
-  /** Whether THIS tab explicitly acquired takeover (prevents a second tab from auto-enabling stdin or releasing). */
-  const ownedByTabRef = useRef(false);
+  /** Lease owned by THIS tab (distinct attemptId + leaseId prevents cross-attempt & multi-tab drift). */
+  const activeLeaseRef = useRef<LeaseHandle | null>(null);
+  /** Acquire attempt whose HTTP outcome is pending or uncertain (reconciled against polled status). */
+  const pendingAcquireRef = useRef<LeaseHandle | null>(null);
+  /** True while a release was initiated locally so reconciliation doesn't flash an unexpected ended notice. */
+  const pendingReleaseRef = useRef(false);
+  /** Monotonic generation incremented on every takeover/release/lease-loss so stale queued chunks drop. */
+  const takeoverGenRef = useRef(0);
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
   /** Serializes multi-chunk pastes so chunks > 4 KB reach the runner in strict FIFO order. */
   const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   busyRef.current = busy;
+  const takenOver = activeLease !== null;
 
   const fallbackToReadOnly = useCallback((showNotice: boolean) => {
-    if (ownedByTabRef.current && showNotice && mountedRef.current) setEndedNotice(true);
-    ownedByTabRef.current = false;
+    const hadLease = activeLeaseRef.current !== null;
+    takeoverGenRef.current += 1;
+    inputQueueRef.current = Promise.resolve();
+    activeLeaseRef.current = null;
+    pendingAcquireRef.current = null;
+    pendingReleaseRef.current = false;
     if (mountedRef.current) {
-      setTakenOver(false);
+      if (hadLease && showNotice) setEndedNotice(true);
+      setActiveLease(null);
       setExpiresAt(null);
     }
   }, []);
 
-  // Sync with polled server state: drop back to read-only if the PTY ended or lease expired.
-  // Never auto-enable keyboard input in a tab that did not locally acquire takeover.
+  const reconcileStatus = useCallback(
+    (data: NonNullable<typeof status.data>) => {
+      if (!mountedRef.current || !canQuery) return;
+      if (!data.interactive) {
+        const showNotice = !pendingReleaseRef.current;
+        fallbackToReadOnly(showNotice);
+        return;
+      }
+      const pendingAcquire = pendingAcquireRef.current;
+      if (!activeLeaseRef.current && pendingAcquire) {
+        if (
+          data.heldByMe &&
+          data.attemptId === pendingAcquire.attemptId &&
+          data.leaseId === pendingAcquire.leaseId
+        ) {
+          pendingAcquireRef.current = null;
+          pendingReleaseRef.current = false;
+          takeoverGenRef.current += 1;
+          activeLeaseRef.current = pendingAcquire;
+          setActiveLease(pendingAcquire);
+          setExpiresAt(data.expiresAt);
+          setEndedNotice(false);
+          return;
+        }
+        if (!busyRef.current) {
+          pendingAcquireRef.current = null;
+        }
+        return;
+      }
+      const currentLease = activeLeaseRef.current;
+      if (!currentLease) return;
+      const stillMine =
+        data.heldByMe && data.attemptId === currentLease.attemptId && data.leaseId === currentLease.leaseId;
+      if (stillMine) {
+        pendingReleaseRef.current = false;
+        setExpiresAt(data.expiresAt);
+        setEndedNotice(false);
+      } else if (!busyRef.current) {
+        const showNotice = !pendingReleaseRef.current;
+        fallbackToReadOnly(showNotice);
+      }
+    },
+    [canQuery, fallbackToReadOnly],
+  );
+
+  // Sync with polled server state: drop back to read-only if the PTY ended or lease expired,
+  // and reconcile uncertain acquire/release network errors against the server's (attemptId, leaseId).
+  // Never auto-enable keyboard input in a tab that did not initiate takeover locally.
   useEffect(() => {
     if (!canQuery) {
       fallbackToReadOnly(false);
       return;
     }
-    const data = status.data;
-    if (!data) return;
-    if (!data.interactive) {
-      fallbackToReadOnly(true);
-      return;
-    }
-    if (!ownedByTabRef.current) return;
-    if (data.heldByMe) {
-      setExpiresAt(data.expiresAt);
-      setEndedNotice(false);
-    } else if (!busyRef.current) {
-      fallbackToReadOnly(true);
-    }
-  }, [canQuery, status.data, fallbackToReadOnly]);
+    if (!status.data) return;
+    reconcileStatus(status.data);
+  }, [canQuery, status.data, fallbackToReadOnly, reconcileStatus]);
 
   // Re-check right when the controller lease is scheduled to expire.
   useEffect(() => {
@@ -169,80 +223,174 @@ function CallTerminal({
     return () => clearTimeout(timer);
   }, [takenOver, expiresAt, canQuery, status]);
 
-  // Release control cleanly on unmount only if this tab owns the lease.
+  // Release control cleanly on unmount only if this tab owns or initiated a lease.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (!workspaceId || !runId || !ownedByTabRef.current) return;
-      ownedByTabRef.current = false;
+      takeoverGenRef.current += 1;
+      inputQueueRef.current = Promise.resolve();
+      const lease = activeLeaseRef.current ?? pendingAcquireRef.current;
+      activeLeaseRef.current = null;
+      pendingAcquireRef.current = null;
+      pendingReleaseRef.current = false;
+      if (!workspaceId || !runId || !lease) return;
       void client.api
-        .takeoverRunTerminal({ workspaceId, runId, body: { action: "release" } })
+        .takeoverRunTerminal({
+          workspaceId,
+          runId,
+          body: { action: "release", attemptId: lease.attemptId, leaseId: lease.leaseId },
+        })
         .catch(() => {});
     };
   }, [client, workspaceId, runId]);
 
   const acquire = useCallback(async () => {
-    if (!workspaceId || !runId || busyRef.current) return;
+    const attemptId = status.data?.attemptId ?? null;
+    if (!workspaceId || !runId || !attemptId || busyRef.current) return;
+    const lease: LeaseHandle =
+      pendingAcquireRef.current?.attemptId === attemptId
+        ? pendingAcquireRef.current
+        : { attemptId, leaseId: createLeaseId() };
+    pendingAcquireRef.current = lease;
+    pendingReleaseRef.current = false;
+    busyRef.current = true;
     setBusy(true);
     setEndedNotice(false);
+    let uncertain = false;
     try {
       const next = await client.api.takeoverRunTerminal({
         workspaceId,
         runId,
-        body: { action: "acquire" },
+        body: { action: "acquire", attemptId: lease.attemptId, leaseId: lease.leaseId },
       });
       // If unmounted while acquire was in-flight, release the lease immediately instead of leaking it.
       if (!mountedRef.current) {
-        if (next.heldByMe) {
+        pendingAcquireRef.current = null;
+        if (next.heldByMe && next.attemptId === lease.attemptId && next.leaseId === lease.leaseId) {
           void client.api
-            .takeoverRunTerminal({ workspaceId, runId, body: { action: "release" } })
+            .takeoverRunTerminal({
+              workspaceId,
+              runId,
+              body: { action: "release", attemptId: lease.attemptId, leaseId: lease.leaseId },
+            })
             .catch(() => {});
         }
         return;
       }
-      const active = next.interactive && next.heldByMe;
-      ownedByTabRef.current = active;
-      setTakenOver(active);
-      setExpiresAt(active ? next.expiresAt : null);
+      pendingAcquireRef.current = null;
+      const active =
+        next.interactive &&
+        next.heldByMe &&
+        next.attemptId === lease.attemptId &&
+        next.leaseId === lease.leaseId;
+      if (active) {
+        takeoverGenRef.current += 1;
+        activeLeaseRef.current = lease;
+        setActiveLease(lease);
+        setExpiresAt(next.expiresAt);
+      } else {
+        fallbackToReadOnly(false);
+      }
       void status.refetch();
     } catch (err) {
-      if (mountedRef.current && err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+      if (!mountedRef.current) {
+        pendingAcquireRef.current = null;
+        void client.api
+          .takeoverRunTerminal({
+            workspaceId,
+            runId,
+            body: { action: "release", attemptId: lease.attemptId, leaseId: lease.leaseId },
+          })
+          .catch(() => {});
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
         fallbackToReadOnly(true);
         void status.refetch();
+      } else {
+        // Uncertain network error: keep pendingAcquireRef and reconcile after busy clears.
+        uncertain = true;
       }
     } finally {
-      if (mountedRef.current) setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+        if (uncertain) {
+          void status.refetch().then((refreshed) => {
+            if (refreshed.data) reconcileStatus(refreshed.data);
+          });
+        }
+      }
     }
-  }, [client, workspaceId, runId, status, fallbackToReadOnly]);
+  }, [client, workspaceId, runId, status, fallbackToReadOnly, reconcileStatus]);
 
   const release = useCallback(async () => {
-    if (!workspaceId || !runId || busyRef.current) return;
+    const lease = activeLeaseRef.current ?? pendingAcquireRef.current;
+    if (!workspaceId || !runId || !lease || busyRef.current) return;
+    // Immediately invalidate any queued/in-flight input chunks from this takeover session.
+    takeoverGenRef.current += 1;
+    inputQueueRef.current = Promise.resolve();
+    pendingReleaseRef.current = true;
+    busyRef.current = true;
     setBusy(true);
+    let uncertain = false;
     try {
-      await client.api.takeoverRunTerminal({ workspaceId, runId, body: { action: "release" } });
-    } catch {
-      // Best-effort release: always return the local view to read-only.
+      await client.api.takeoverRunTerminal({
+        workspaceId,
+        runId,
+        body: { action: "release", attemptId: lease.attemptId, leaseId: lease.leaseId },
+      });
+      fallbackToReadOnly(false);
+      if (mountedRef.current) void status.refetch();
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
+        fallbackToReadOnly(false);
+        if (mountedRef.current) void status.refetch();
+      } else {
+        // Uncertain network error: keep Release visible and reconcile against server status once busy clears.
+        uncertain = true;
+      }
     } finally {
-      ownedByTabRef.current = false;
+      busyRef.current = false;
       if (mountedRef.current) {
-        setTakenOver(false);
-        setExpiresAt(null);
         setBusy(false);
-        void status.refetch();
+        if (uncertain) {
+          void status.refetch().then((refreshed) => {
+            if (refreshed.data) reconcileStatus(refreshed.data);
+          });
+        }
       }
     }
-  }, [client, workspaceId, runId, status]);
+  }, [client, workspaceId, runId, status, fallbackToReadOnly, reconcileStatus]);
 
   const sendInput = useCallback(
     (data: string) => {
-      if (!workspaceId || !runId || !ownedByTabRef.current) return;
+      const lease = activeLeaseRef.current;
+      if (!workspaceId || !runId || !lease || busyRef.current) return;
+      const gen = takeoverGenRef.current;
       inputQueueRef.current = inputQueueRef.current.then(async () => {
-        if (!ownedByTabRef.current || !mountedRef.current) return;
+        const cur = activeLeaseRef.current;
+        if (
+          !mountedRef.current ||
+          takeoverGenRef.current !== gen ||
+          !cur ||
+          cur.attemptId !== lease.attemptId ||
+          cur.leaseId !== lease.leaseId
+        ) {
+          return;
+        }
         try {
-          const res = await client.api.sendRunTerminalInput({ workspaceId, runId, body: { data } });
-          if (mountedRef.current) setExpiresAt(res.expiresAt);
+          const res = await client.api.sendRunTerminalInput({
+            workspaceId,
+            runId,
+            body: { attemptId: lease.attemptId, leaseId: lease.leaseId, data },
+          });
+          if (mountedRef.current && takeoverGenRef.current === gen) {
+            setExpiresAt(res.expiresAt);
+          }
         } catch (err) {
+          if (!mountedRef.current || takeoverGenRef.current !== gen) return;
           if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
             fallbackToReadOnly(true);
             void status.refetch();
@@ -255,13 +403,22 @@ function CallTerminal({
 
   const sendResize = useCallback(
     (cols: number, rows: number) => {
-      if (!workspaceId || !runId || !ownedByTabRef.current) return;
+      const lease = activeLeaseRef.current;
+      if (!workspaceId || !runId || !lease || busyRef.current) return;
+      const gen = takeoverGenRef.current;
       void client.api
-        .resizeRunTerminal({ workspaceId, runId, body: { cols, rows } })
+        .resizeRunTerminal({
+          workspaceId,
+          runId,
+          body: { attemptId: lease.attemptId, leaseId: lease.leaseId, cols, rows },
+        })
         .then((res) => {
-          if (mountedRef.current) setExpiresAt(res.expiresAt);
+          if (mountedRef.current && takeoverGenRef.current === gen) {
+            setExpiresAt(res.expiresAt);
+          }
         })
         .catch((err) => {
+          if (!mountedRef.current || takeoverGenRef.current !== gen) return;
           if (err instanceof ApiError && (err.status === 409 || err.status === 403)) {
             fallbackToReadOnly(true);
             void status.refetch();
@@ -272,8 +429,14 @@ function CallTerminal({
   );
 
   const data = status.data;
-  const interactiveReady = canQuery && data?.interactive === true;
-  const heldByOther = interactiveReady && data.controllerUserId !== null && !data.heldByMe;
+  const interactiveReady = canQuery && data?.interactive === true && data.attemptId !== null;
+  const ownedByThisTab =
+    interactiveReady &&
+    activeLease !== null &&
+    data.heldByMe &&
+    data.attemptId === activeLease.attemptId &&
+    data.leaseId === activeLease.leaseId;
+  const heldByOther = interactiveReady && data.controllerUserId !== null && !ownedByThisTab;
   const showControls = interactiveReady && (takenOver || data.canTakeover || heldByOther);
 
   return (

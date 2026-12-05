@@ -469,18 +469,27 @@ describe("runner hub", () => {
     expect(hub.online()).toEqual([]);
   });
 
-  test("interactive terminal binding enforces runner ack, single expiring lease, clamping, rate limit, and cleanup", async () => {
+  test("interactive terminal binding enforces runner ack, per-tab lease, attemptId binding, clamping, rate limit, and cleanup", async () => {
     hub = new RunnerHub();
     const r = await runner("term-1", [INTERACTIVE_TERMINAL_FEATURE]);
     const other = await runner("term-foreign", [INTERACTIVE_TERMINAL_FEATURE]);
     const abort = new AbortController();
+    let inputNotified = 0;
     const call = hub.call(
       "term-1",
       "exec",
       { command: "read x", pty: { cols: 80, rows: 24 }, interactive: true },
       {
         signal: abort.signal,
-        terminal: { workspaceId: "w1", runId: "run_1", attemptId: "ta_1", initiatedBy: "u1" },
+        terminal: {
+          workspaceId: "w1",
+          runId: "run_1",
+          attemptId: "ta_1",
+          initiatedBy: "u1",
+          onInput: () => {
+            inputNotified += 1;
+          },
+        },
       },
     );
     const [req] = await r.until(1);
@@ -492,8 +501,9 @@ describe("runner hub", () => {
       active: true,
       interactive: false,
       reason: "pending",
+      leaseId: null,
     });
-    expect(hub.takeoverTerminal("w1", "run_1", "u1", "acquire", t0).ok).toBe(false);
+    expect(hub.takeoverTerminal("w1", "run_1", "u1", "acquire", "ta_1", "lease-a", t0).ok).toBe(false);
 
     // Foreign runner cannot spoof terminal ready state.
     hub.onOutput(socketOf("term-foreign"), {
@@ -516,45 +526,79 @@ describe("runner hub", () => {
       interactive: true,
       reason: "pty",
       controllerUserId: null,
+      leaseId: null,
     });
 
     // Input before acquiring lease fails.
-    expect(hub.sendTerminalInput("w1", "run_1", "u1", "a", t0)).toMatchObject({
+    expect(hub.sendTerminalInput("w1", "run_1", "u1", "ta_1", "lease-a", "a", t0)).toMatchObject({
       ok: false,
       status: 409,
       code: "terminal.not_controller",
     });
 
-    // u1 acquires single controller lease; u2 is blocked while u1 holds it.
-    const acquired = hub.takeoverTerminal("w1", "run_1", "u1", "acquire", t0);
+    // u1 tab A acquires single controller lease; u2 AND u1 tab B are blocked while tab A holds it.
+    const acquired = hub.takeoverTerminal("w1", "run_1", "u1", "acquire", "ta_1", "lease-a", t0);
     expect(acquired.ok).toBe(true);
-    expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", t0 + 1000)).toMatchObject({
+    if (acquired.ok) expect(acquired.status.leaseId).toBe("lease-a");
+    // Same (userId, leaseId) retry is idempotent and refreshes TTL.
+    const retrySameTab = hub.takeoverTerminal("w1", "run_1", "u1", "acquire", "ta_1", "lease-a", t0 + 500);
+    expect(retrySameTab.ok).toBe(true);
+    // Same user with a different leaseId (second tab) is rejected on acquire, release, input, and resize.
+    expect(hub.takeoverTerminal("w1", "run_1", "u1", "acquire", "ta_1", "lease-b", t0 + 600)).toMatchObject({
       ok: false,
       code: "terminal.held",
     });
-    expect(hub.takeoverTerminal("w1", "run_1", "u2", "release", t0 + 1000)).toMatchObject({
+    expect(hub.takeoverTerminal("w1", "run_1", "u1", "release", "ta_1", "lease-b", t0 + 600)).toMatchObject({
       ok: false,
       code: "terminal.held",
     });
+    expect(hub.sendTerminalInput("w1", "run_1", "u1", "ta_1", "lease-b", "x", t0 + 600)).toMatchObject({
+      ok: false,
+      status: 409,
+      code: "terminal.not_controller",
+    });
+    expect(hub.resizeTerminal("w1", "run_1", "u1", "ta_1", "lease-b", 80, 24, t0 + 600)).toMatchObject({
+      ok: false,
+      code: "terminal.not_controller",
+    });
+    expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", "ta_1", "lease-u2", t0 + 1000)).toMatchObject(
+      {
+        ok: false,
+        code: "terminal.held",
+      },
+    );
+    expect(hub.takeoverTerminal("w1", "run_1", "u2", "release", "ta_1", "lease-u2", t0 + 1000)).toMatchObject(
+      {
+        ok: false,
+        code: "terminal.held",
+      },
+    );
 
-    // Resize clamps out-of-range dimensions and forwards terminal.resize.
-    const resized = hub.resizeTerminal("w1", "run_1", "u1", 999, 1, t0 + 2000);
+    // Resize clamps out-of-range dimensions and forwards terminal.resize; input fires onInput synchronously.
+    const resized = hub.resizeTerminal("w1", "run_1", "u1", "ta_1", "lease-a", 999, 1, t0 + 2000);
     expect(resized).toMatchObject({ ok: true, cols: 300, rows: 5 });
-    const sentInput = hub.sendTerminalInput("w1", "run_1", "u1", "ok\n", t0 + 3000);
+    const sentInput = hub.sendTerminalInput("w1", "run_1", "u1", "ta_1", "lease-a", "ok\n", t0 + 3000);
     expect(sentInput.ok).toBe(true);
+    expect(inputNotified).toBe(1);
     await r.until(3);
     expect(r.frames[1] as unknown).toEqual({ type: "terminal.resize", requestId, cols: 300, rows: 5 });
     expect(r.frames[2] as unknown).toEqual({ type: "terminal.input", requestId, data: "ok\n" });
 
-    // Mismatched attemptId or runnerId target expectation is rejected cleanly.
+    // Mismatched attemptId or runnerId target expectation is rejected cleanly across takeover, input, resize.
     expect(
-      hub.sendTerminalInput("w1", "run_1", "u1", "x", t0 + 3500, {
+      hub.takeoverTerminal("w1", "run_1", "u1", "release", "ta_stale", "lease-a", t0 + 3500),
+    ).toMatchObject({
+      ok: false,
+      code: "terminal.not_interactive",
+    });
+    expect(
+      hub.sendTerminalInput("w1", "run_1", "u1", "ta_stale", "lease-a", "x", t0 + 3500, {
         attemptId: "ta_stale",
         runnerId: "term-1",
       }),
     ).toMatchObject({ ok: false, status: 409, code: "terminal.not_interactive" });
     expect(
-      hub.resizeTerminal("w1", "run_1", "u1", 80, 24, t0 + 3500, {
+      hub.resizeTerminal("w1", "run_1", "u1", "ta_1", "lease-a", 80, 24, t0 + 3500, {
         attemptId: "ta_1",
         runnerId: "other-runner",
       }),
@@ -563,12 +607,12 @@ describe("runner hub", () => {
     // Lease expires after TERMINAL_LEASE_MS of inactivity, allowing u2 to take over.
     const expiredAt = t0 + 3000 + TERMINAL_LEASE_MS + 1;
     expect(hub.getTerminalStatus("w1", "run_1", expiredAt).controllerUserId).toBeNull();
-    expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", expiredAt).ok).toBe(true);
+    expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", "ta_1", "lease-u2", expiredAt).ok).toBe(true);
 
     // Rate limit trips after burst on the same timestamp.
     let limited = false;
     for (let i = 0; i < TERMINAL_INPUT_BURST + 5; i++) {
-      const res = hub.sendTerminalInput("w1", "run_1", "u2", "x", expiredAt);
+      const res = hub.sendTerminalInput("w1", "run_1", "u2", "ta_1", "lease-u2", "x", expiredAt);
       if (!res.ok && res.status === 429) {
         limited = true;
         break;
@@ -583,6 +627,7 @@ describe("runner hub", () => {
       active: false,
       interactive: false,
       controllerUserId: null,
+      leaseId: null,
     });
     r.ws.close();
     other.ws.close();
@@ -604,7 +649,7 @@ describe("runner hub", () => {
       interactive: false,
       reason: "older_runner",
     });
-    expect(hub.takeoverTerminal("w1", "run_old", "u1", "acquire")).toMatchObject({
+    expect(hub.takeoverTerminal("w1", "run_old", "u1", "acquire", "ta_old", "lease-1")).toMatchObject({
       ok: false,
       code: "terminal.not_interactive",
     });

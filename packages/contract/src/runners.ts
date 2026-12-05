@@ -208,6 +208,8 @@ export interface RunTerminalStatus {
   expiresAt: string | null;
   heldByMe: boolean;
   interactive: boolean;
+  /** Active controller lease ID (populated only when held by the requesting user). */
+  leaseId: string | null;
   reason: RunTerminalReason;
 }
 

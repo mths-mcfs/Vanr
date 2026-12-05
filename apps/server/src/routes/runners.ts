@@ -851,17 +851,19 @@ export function registerRunners(app: Hono<AppEnv>) {
     };
   };
 
-  const requireActiveTerminalAgent = async (
+  const withActiveTerminalAgent = async <T>(
     deps: AppDeps,
     workspaceId: string,
     runId: string,
     agentId: string,
     userId: string,
     target: { attemptId: string | null; runnerId: string | null },
-  ) => {
+    fn: () => T,
+  ): Promise<T> => {
     try {
-      await deps.db.transaction(async (tx) => {
+      return await deps.db.transaction(async (tx) => {
         await lockActiveAgent(tx, agentId);
+        return fn();
       });
     } catch (err) {
       deps.runners.releaseTerminalIfHeldBy(workspaceId, runId, userId, deps.now().getTime(), target);
@@ -881,8 +883,14 @@ export function registerRunners(app: Hono<AppEnv>) {
     expiresAt: session.expiresAt,
     heldByMe: session.controllerUserId === userId,
     interactive: session.interactive,
+    leaseId: session.controllerUserId === userId ? session.leaseId : null,
     reason: session.reason,
   });
+
+  const terminalLeaseFields = {
+    attemptId: z.string().min(1).max(128),
+    leaseId: z.string().min(1).max(128),
+  };
 
   app.get(`${WORKSPACE}/runs/:runId/terminal`, async (c) => {
     const me = requireMember(c);
@@ -899,24 +907,47 @@ export function registerRunners(app: Hono<AppEnv>) {
       me,
       param(c, "runId"),
     );
-    const target = { attemptId: session.attemptId, runnerId: session.runnerId };
     if (!isAuthorized) {
-      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), target);
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
+        attemptId: session.attemptId,
+        runnerId: session.runnerId,
+      });
       throw forbidden();
     }
-    const input = await readJson(c, z.object({ action: z.enum(["acquire", "release"]) }));
-    // Acquiring control of an archived agent's terminal is refused under its row lock; releasing stays open.
-    if (input.action === "acquire") {
-      await requireActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target);
-    }
-    const res = deps.runners.takeoverTerminal(
-      me.workspaceId,
-      runId,
-      me.userId,
-      input.action,
-      deps.now().getTime(),
-      target,
+    const input = await readJson(
+      c,
+      z.object({
+        action: z.enum(["acquire", "release"]),
+        ...terminalLeaseFields,
+      }),
     );
+    const target = { attemptId: input.attemptId, runnerId: session.runnerId };
+    // Acquiring control of an archived agent's terminal is refused while holding the agent row lock across
+    // the synchronous hub dispatch; releasing stays open.
+    const res =
+      input.action === "acquire"
+        ? await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target, () =>
+            deps.runners.takeoverTerminal(
+              me.workspaceId,
+              runId,
+              me.userId,
+              input.action,
+              input.attemptId,
+              input.leaseId,
+              deps.now().getTime(),
+              target,
+            ),
+          )
+        : deps.runners.takeoverTerminal(
+            me.workspaceId,
+            runId,
+            me.userId,
+            input.action,
+            input.attemptId,
+            input.leaseId,
+            deps.now().getTime(),
+            target,
+          );
     if (!res.ok) throw conflict(res.code, res.message);
     log.info("runner.terminal_takeover", {
       workspaceId: me.workspaceId,
@@ -936,13 +967,20 @@ export function registerRunners(app: Hono<AppEnv>) {
       me,
       param(c, "runId"),
     );
-    const target = { attemptId: session.attemptId, runnerId: session.runnerId };
     if (!isAuthorized) {
-      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), target);
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
+        attemptId: session.attemptId,
+        runnerId: session.runnerId,
+      });
       throw forbidden();
     }
-    await requireActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target);
-    const input = await readJson(c, z.object({ data: z.string().min(1).max(TERMINAL_INPUT_MAX_BYTES) }));
+    const input = await readJson(
+      c,
+      z.object({
+        ...terminalLeaseFields,
+        data: z.string().min(1).max(TERMINAL_INPUT_MAX_BYTES),
+      }),
+    );
     const bytes = Buffer.byteLength(input.data, "utf8");
     if (bytes > TERMINAL_INPUT_MAX_BYTES) {
       throw new HttpError(
@@ -951,24 +989,20 @@ export function registerRunners(app: Hono<AppEnv>) {
         `Terminal input exceeds ${TERMINAL_INPUT_MAX_BYTES} UTF-8 bytes`,
       );
     }
-    const res = deps.runners.sendTerminalInput(
-      me.workspaceId,
-      runId,
-      me.userId,
-      input.data,
-      deps.now().getTime(),
-      target,
+    const target = { attemptId: input.attemptId, runnerId: session.runnerId };
+    const res = await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target, () =>
+      deps.runners.sendTerminalInput(
+        me.workspaceId,
+        runId,
+        me.userId,
+        input.attemptId,
+        input.leaseId,
+        input.data,
+        deps.now().getTime(),
+        target,
+      ),
     );
     if (!res.ok) throw new HttpError(res.status, res.code, res.message);
-    // Audit log carries metadata and byte count only — raw keystrokes are never logged.
-    log.info("runner.terminal_input", {
-      workspaceId: me.workspaceId,
-      runId,
-      operatorId: me.userId,
-      event: "input",
-      attemptId: res.attemptId,
-      bytes,
-    });
     const body: RunTerminalInputResult = { ok: true, expiresAt: res.expiresAt };
     return c.json(body);
   });
@@ -981,38 +1015,36 @@ export function registerRunners(app: Hono<AppEnv>) {
       me,
       param(c, "runId"),
     );
-    const target = { attemptId: session.attemptId, runnerId: session.runnerId };
     if (!isAuthorized) {
-      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), target);
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
+        attemptId: session.attemptId,
+        runnerId: session.runnerId,
+      });
       throw forbidden();
     }
-    await requireActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target);
     const input = await readJson(
       c,
       z.object({
+        ...terminalLeaseFields,
         cols: z.number().int().min(1).max(1000),
         rows: z.number().int().min(1).max(1000),
       }),
     );
-    const res = deps.runners.resizeTerminal(
-      me.workspaceId,
-      runId,
-      me.userId,
-      input.cols,
-      input.rows,
-      deps.now().getTime(),
-      target,
+    const target = { attemptId: input.attemptId, runnerId: session.runnerId };
+    const res = await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, target, () =>
+      deps.runners.resizeTerminal(
+        me.workspaceId,
+        runId,
+        me.userId,
+        input.attemptId,
+        input.leaseId,
+        input.cols,
+        input.rows,
+        deps.now().getTime(),
+        target,
+      ),
     );
     if (!res.ok) throw conflict(res.code, res.message);
-    log.info("runner.terminal_resize", {
-      workspaceId: me.workspaceId,
-      runId,
-      operatorId: me.userId,
-      event: "resize",
-      attemptId: res.attemptId,
-      cols: res.cols,
-      rows: res.rows,
-    });
     const body: RunTerminalResizeResult = { cols: res.cols, rows: res.rows, expiresAt: res.expiresAt };
     return c.json(body);
   });

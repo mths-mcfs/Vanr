@@ -12,12 +12,12 @@ import {
   serverFrame,
   TERMINAL_INPUT_MAX_BYTES,
 } from "@vanr/engine/runner-protocol";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { RunnerClient } from "../../../runner/src/client";
 import { writeConfig } from "../../../runner/src/config";
 import { ptyAvailable } from "../../../runner/src/ops";
-import { sandboxOff } from "../../../runner/src/sandbox";
-import { type Browser, SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
+import { type CommandSandbox, sandboxOff } from "../../../runner/src/sandbox";
+import { type Browser, SERVER_TEST_MS, settle, signedIn, startTestServer } from "../../test/harness";
 import { mintSession } from "../../test/protocol-runner";
 import { createWorkspace, joinWorkspace } from "../members";
 import { mayStopRun } from "../run-access";
@@ -287,6 +287,7 @@ describe("interactive live terminal HTTP endpoints", () => {
     await client.ready();
     expect(server.deps.runners.has(paired.runnerId, INTERACTIVE_TERMINAL_FEATURE)).toBe(true);
 
+    const attemptId = newId("ta");
     const execPromise = server.deps.runners.call<"exec", { exitCode: number | null; stdout: string }>(
       paired.runnerId,
       "exec",
@@ -302,7 +303,7 @@ describe("interactive live terminal HTTP endpoints", () => {
         terminal: {
           workspaceId: fx.workspaceId,
           runId,
-          attemptId: newId("ta"),
+          attemptId,
           initiatedBy: fx.initiator.user.id,
         },
       },
@@ -324,41 +325,52 @@ describe("interactive live terminal HTTP endpoints", () => {
     ).toBe(true);
     const viewerStatus = await api(fx.viewer, "GET", `${fx.ws}/runs/${runId}/terminal`);
     expect(viewerStatus.status).toBe(200);
-    expect(viewerStatus.body).toMatchObject({ active: true, interactive: true, canTakeover: false });
-    expect(
-      (await api(fx.viewer, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, { action: "acquire" }))
-        .status,
-    ).toBe(403);
-    expect(
-      (await api(fx.agentOwner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, { action: "acquire" }))
-        .status,
-    ).toBe(403);
-    expect(
-      (await api(fx.agentOwner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, { data: "x" })).status,
-    ).toBe(403);
-    expect(
-      (await api(fx.agentOwner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, { cols: 90, rows: 30 }))
-        .status,
-    ).toBe(403);
-
-    // Initiator acquires keyboard takeover; admin cannot steal while initiator holds lease.
-    const take = await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
-      action: "acquire",
+    expect(viewerStatus.body).toMatchObject({
+      active: true,
+      interactive: true,
+      attemptId,
+      canTakeover: false,
+      leaseId: null,
     });
-    expect(take.status).toBe(200);
-    expect(take.body).toMatchObject({ interactive: true, heldByMe: true, canTakeover: true });
     expect(
-      (await api(fx.admin, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, { action: "acquire" })).status,
-    ).toBe(409);
+      (
+        await api(fx.viewer, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId: "lease-viewer",
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await api(fx.agentOwner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId: "lease-owner",
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await api(fx.agentOwner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId,
+          leaseId: "lease-owner",
+          data: "x",
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await api(fx.agentOwner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
+          attemptId,
+          leaseId: "lease-owner",
+          cols: 90,
+          rows: 30,
+        })
+      ).status,
+    ).toBe(403);
 
-    // Resize PTY and send live keystroke while capturing stderr audit logs.
-    const resizeRes = await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
-      cols: 124,
-      rows: 38,
-    });
-    expect(resizeRes.status).toBe(200);
-    expect(resizeRes.body).toMatchObject({ cols: 124, rows: 38 });
-
+    const leaseId = "lease-tab-1";
     const typedInput = "interactive-probe-input-98765";
     const capturedLogs: string[] = [];
     const origWrite = process.stderr.write.bind(process.stderr);
@@ -367,7 +379,46 @@ describe("interactive live terminal HTTP endpoints", () => {
       return true;
     }) as typeof process.stderr.write;
     try {
+      // Initiator acquires keyboard takeover; admin cannot steal while initiator holds lease.
+      const take = await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+        action: "acquire",
+        attemptId,
+        leaseId,
+      });
+      expect(take.status).toBe(200);
+      expect(take.body).toMatchObject({
+        interactive: true,
+        attemptId,
+        heldByMe: true,
+        leaseId,
+        canTakeover: true,
+      });
+      // Other users never see the holder's leaseId.
+      const adminStatus = await api(fx.admin, "GET", `${fx.ws}/runs/${runId}/terminal`);
+      expect(adminStatus.body).toMatchObject({ heldByMe: false, leaseId: null });
+      expect(
+        (
+          await api(fx.admin, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+            action: "acquire",
+            attemptId,
+            leaseId: "lease-admin",
+          })
+        ).status,
+      ).toBe(409);
+
+      // Resize PTY and send live keystroke while capturing stderr audit logs.
+      const resizeRes = await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
+        attemptId,
+        leaseId,
+        cols: 124,
+        rows: 38,
+      });
+      expect(resizeRes.status).toBe(200);
+      expect(resizeRes.body).toMatchObject({ cols: 124, rows: 38 });
+
       const inputRes = await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+        attemptId,
+        leaseId,
         data: `${typedInput}\n`,
       });
       expect(inputRes.status).toBe(200);
@@ -376,12 +427,13 @@ describe("interactive live terminal HTTP endpoints", () => {
       process.stderr.write = origWrite;
     }
 
-    // Verify audit log recorded operatorId, runId, event, and byte count — and NEVER the raw keystrokes.
+    // Audit log records takeover lifecycle only — zero per-keystroke/resize telemetry and zero raw keystrokes.
     const auditLog = capturedLogs.join("");
-    expect(auditLog).toContain("runner.terminal_input");
+    expect(auditLog).toContain("runner.terminal_takeover");
     expect(auditLog).toContain(fx.initiator.user.id);
     expect(auditLog).toContain(runId);
-    expect(auditLog).toContain(`"bytes":${Buffer.byteLength(`${typedInput}\n`, "utf8")}`);
+    expect(auditLog).not.toContain("runner.terminal_input");
+    expect(auditLog).not.toContain("runner.terminal_resize");
     expect(auditLog).not.toContain(typedInput);
 
     const execResult = await execPromise;
@@ -391,12 +443,336 @@ describe("interactive live terminal HTTP endpoints", () => {
 
     // Once command exits, terminal endpoints return 409.
     expect(
-      (await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, { action: "acquire" }))
-        .status,
+      (
+        await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId,
+        })
+      ).status,
     ).toBe(409);
     expect(
-      (await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/input`, { data: "late\n" })).status,
+      (
+        await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId,
+          leaseId,
+          data: "late\n",
+        })
+      ).status,
     ).toBe(409);
+  }, 20_000);
+
+  test("enforces attemptId binding across sequential attempts and per-tab leaseId across two tabs of same user", async () => {
+    const fx = await setupFixture();
+    const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
+    const paired = await pairRunner(fx.owner, fx.workspaceId, "lease-attempt-runner");
+    const runner = await connectMockRunner(paired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+
+    // Attempt A becomes ready and Tab 1 acquires it.
+    const attemptA = newId("ta");
+    const callA = server.deps.runners.call(
+      paired.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId: attemptA,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const reqA = await runner.next((f) => f.type === "request");
+    const reqAId = reqA.type === "request" ? reqA.id : "";
+    runner.send({
+      type: "output",
+      id: reqAId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await Bun.sleep(20);
+
+    const tab1 = "lease-tab-1";
+    const tab2 = "lease-tab-2";
+    const acq1 = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+      action: "acquire",
+      attemptId: attemptA,
+      leaseId: tab1,
+    });
+    expect(acq1.status).toBe(200);
+    expect(acq1.body).toMatchObject({ attemptId: attemptA, heldByMe: true, leaseId: tab1 });
+
+    // Same user + same leaseId retry is idempotent (200).
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: attemptA,
+          leaseId: tab1,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Same user in a SECOND tab (distinct leaseId) is rejected with 409 on acquire, input, resize, and release.
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: attemptA,
+          leaseId: tab2,
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId: attemptA,
+          leaseId: tab2,
+          data: "wrong-tab\n",
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
+          attemptId: attemptA,
+          leaseId: tab2,
+          cols: 100,
+          rows: 30,
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "release",
+          attemptId: attemptA,
+          leaseId: tab2,
+        })
+      ).status,
+    ).toBe(409);
+
+    // Finish Attempt A and start Attempt B on the SAME run, acquired by the same user.
+    runner.send({ type: "result", id: reqAId, ok: true, data: { exitCode: 0 } });
+    await callA;
+
+    const attemptB = newId("ta");
+    const callB = server.deps.runners.call(
+      paired.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId: attemptB,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const reqB = await runner.next((f) => f.type === "request");
+    const reqBId = reqB.type === "request" ? reqB.id : "";
+    runner.send({
+      type: "output",
+      id: reqBId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await Bun.sleep(20);
+
+    const acqB = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+      action: "acquire",
+      attemptId: attemptB,
+      leaseId: tab1,
+    });
+    expect(acqB.status).toBe(200);
+
+    // Late input, resize, and release carrying Attempt A's attemptId all fail with 409 and leave Attempt B intact.
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId: attemptA,
+          leaseId: tab1,
+          data: "stale-a\n",
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
+          attemptId: attemptA,
+          leaseId: tab1,
+          cols: 111,
+          rows: 33,
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "release",
+          attemptId: attemptA,
+          leaseId: tab1,
+        })
+      ).status,
+    ).toBe(409);
+
+    // Attempt B is still held by tab1 and accepts valid Attempt B input.
+    const statusB = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
+    expect(statusB.body).toMatchObject({ attemptId: attemptB, heldByMe: true, leaseId: tab1 });
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId: attemptB,
+          leaseId: tab1,
+          data: "for-b\n",
+        })
+      ).status,
+    ).toBe(200);
+    const forwarded = await runner.next((f) => f.type === "terminal.input");
+    expect(forwarded).toEqual({ type: "terminal.input", requestId: reqBId, data: "for-b\n" });
+
+    runner.send({ type: "result", id: reqBId, ok: true, data: { exitCode: 0 } });
+    await callB;
+  }, 20_000);
+
+  test("persists zero human keystrokes into run_events.data.content or run_events.data.terminal on real execute_code run", async () => {
+    if (!ptyAvailable()) return;
+    const fx = await setupFixture();
+    // Add the agent to the default channel so @mention triggers a real runtime execute_code run.
+    await server.deps.db.insert(schema.channelMemberships).values({
+      channelId: fx.defaultChannelId,
+      memberType: "agent",
+      memberId: fx.agentId,
+    });
+    const [agentRow] = await server.deps.db
+      .select({ handle: schema.agents.handle })
+      .from(schema.agents)
+      .where(eq(schema.agents.id, fx.agentId));
+    const handle = agentRow?.handle ?? "";
+
+    const paired = await pairRunner(fx.owner, fx.workspaceId, "persist-guard-pty");
+    const home = join(tmpDir, `runner-${++seq}`);
+    writeConfig(home, {
+      server: server.url,
+      runnerId: paired.runnerId,
+      name: "persist-guard-pty",
+      token: paired.credential,
+      workspaceId: fx.workspaceId,
+      workspaceName: "Terminal Test",
+      workDir: join(tmpDir, `work-${seq}`),
+      access: { folders: [], tools: { claude: false, codex: false, commands: true, browser: false } },
+      paused: false,
+      maxConcurrentJobs: 2,
+      jobMaxSeconds: 60,
+      sandbox: false,
+      autoUpdate: false,
+    });
+    const sandboxOn: CommandSandbox = {
+      status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
+      wrap: async (input) => ({ command: input.command, blocked: () => [], release: () => {} }),
+      close: async () => {},
+    };
+    const client = new RunnerClient({
+      home,
+      executors: [],
+      browser: null,
+      sandbox: sandboxOn,
+      backoffBaseMs: 20,
+    });
+    liveClients.push(client);
+    client.start();
+    await client.ready();
+    expect(
+      (
+        await api(fx.owner, "PUT", `${fx.ws}/agents/${fx.agentId}/environment/target`, {
+          runnerId: paired.runnerId,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api(fx.owner, "PUT", `${fx.ws}/agents/${fx.agentId}/environment/approval`, {
+          mode: "auto",
+          rules: [],
+        })
+      ).status,
+    ).toBe(200);
+
+    const humanEntry = "human-entry-must-not-persist-77119";
+    const command = "printf 'PRE-PROMPT\\n'; read -r answer && printf 'ECHOED:%s\\n' \"$answer\"";
+    const posted = await api(fx.owner, "POST", `${fx.ws}/channels/${fx.defaultChannelId}/messages`, {
+      body: `@${handle} [[tool:execute_code ${JSON.stringify({ command, interactive: true })}]]`,
+      clientId: `persist-${seq}`,
+    });
+    expect(posted.status).toBe(201);
+
+    // Wait for the run to spawn and report interactive PTY ready.
+    const deadline = Date.now() + 10_000;
+    let runId = "";
+    let attemptId = "";
+    while (Date.now() < deadline) {
+      if (!runId) {
+        const [run] = await server.deps.db
+          .select({ id: schema.runs.id })
+          .from(schema.runs)
+          .where(eq(schema.runs.sourceMessageId, posted.body.id));
+        if (run) runId = run.id;
+      }
+      if (runId) {
+        const st = server.deps.runners.getTerminalStatus(fx.workspaceId, runId);
+        if (st.interactive && st.attemptId) {
+          attemptId = st.attemptId;
+          break;
+        }
+      }
+      await Bun.sleep(20);
+    }
+    expect(runId).toBeTruthy();
+    expect(attemptId).toBeTruthy();
+
+    // Give PRE-PROMPT a brief moment to flush before human input starts omitting output.
+    await Bun.sleep(80);
+    const leaseId = "lease-persist-test";
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+          attemptId,
+          leaseId,
+          data: `${humanEntry}\n`,
+        })
+      ).status,
+    ).toBe(200);
+
+    await settle(server);
+
+    const events = await server.deps.db
+      .select()
+      .from(schema.runEvents)
+      .where(eq(schema.runEvents.runId, runId))
+      .orderBy(asc(schema.runEvents.seq));
+    const toolResult = events.find((e) => e.kind === "tool_result")?.data ?? {};
+    expect(toolResult.isError).toBe(false);
+    const savedContent = String(toolResult.content ?? "");
+    const savedTerminal = String(toolResult.terminal ?? "");
+    expect(savedContent).toContain("[interactive output omitted after human keyboard input]");
+    expect(savedContent).not.toContain(humanEntry);
+    expect(savedContent).not.toContain("ECHOED:");
+    expect(savedTerminal).toContain("[interactive output omitted after human keyboard input]");
+    expect(savedTerminal).not.toContain(humanEntry);
+    expect(savedTerminal).not.toContain("ECHOED:");
   }, 20_000);
 
   test("rejects 409 for secret-masked, pipe-fallback, older runner, and 404 for unreadable private run", async () => {
@@ -407,13 +783,19 @@ describe("interactive live terminal HTTP endpoints", () => {
     // Outsider cannot see private channel run -> 404.
     expect((await api(fx.outsider, "GET", `${fx.ws}/runs/${privateRun}/terminal`)).status).toBe(404);
     expect(
-      (await api(fx.outsider, "POST", `${fx.ws}/runs/${privateRun}/terminal/takeover`, { action: "acquire" }))
-        .status,
+      (
+        await api(fx.outsider, "POST", `${fx.ws}/runs/${privateRun}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: "ta_priv",
+          leaseId: "lease-out",
+        })
+      ).status,
     ).toBe(404);
 
     // Older runner without INTERACTIVE_TERMINAL_FEATURE -> 409.
     const oldPaired = await pairRunner(fx.admin, fx.workspaceId, "old-runner");
     const oldRunner = await connectMockRunner(oldPaired.credential, []);
+    const oldAttemptId = newId("ta");
     const oldCall = server.deps.runners.call(
       oldPaired.runnerId,
       "exec",
@@ -422,7 +804,7 @@ describe("interactive live terminal HTTP endpoints", () => {
         terminal: {
           workspaceId: fx.workspaceId,
           runId: publicRun,
-          attemptId: newId("ta"),
+          attemptId: oldAttemptId,
           initiatedBy: fx.admin.user.id,
         },
       },
@@ -431,8 +813,13 @@ describe("interactive live terminal HTTP endpoints", () => {
     const oldStatus = await api(fx.admin, "GET", `${fx.ws}/runs/${publicRun}/terminal`);
     expect(oldStatus.body).toMatchObject({ active: true, interactive: false, reason: "older_runner" });
     expect(
-      (await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, { action: "acquire" }))
-        .status,
+      (
+        await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: oldAttemptId,
+          leaseId: "lease-old",
+        })
+      ).status,
     ).toBe(409);
     oldRunner.send({
       type: "result",
@@ -447,6 +834,7 @@ describe("interactive live terminal HTTP endpoints", () => {
     const newRunner = await connectMockRunner(newPaired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
 
     for (const reason of ["secrets", "pipe"] as const) {
+      const attId = newId("ta");
       const call = server.deps.runners.call(
         newPaired.runnerId,
         "exec",
@@ -455,7 +843,7 @@ describe("interactive live terminal HTTP endpoints", () => {
           terminal: {
             workspaceId: fx.workspaceId,
             runId: publicRun,
-            attemptId: newId("ta"),
+            attemptId: attId,
             initiatedBy: fx.admin.user.id,
           },
         },
@@ -473,14 +861,20 @@ describe("interactive live terminal HTTP endpoints", () => {
       const st = await api(fx.admin, "GET", `${fx.ws}/runs/${publicRun}/terminal`);
       expect(st.body).toMatchObject({ active: true, interactive: false, reason });
       expect(
-        (await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, { action: "acquire" }))
-          .status,
+        (
+          await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, {
+            action: "acquire",
+            attemptId: attId,
+            leaseId: "lease-fb",
+          })
+        ).status,
       ).toBe(409);
       newRunner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
       await call;
     }
 
     // Revocation mid-lease: admin holds lease, then is demoted to member on owner's runner -> 403 and lease released.
+    const revAttemptId = newId("ta");
     const call = server.deps.runners.call(
       newPaired.runnerId,
       "exec",
@@ -489,7 +883,7 @@ describe("interactive live terminal HTTP endpoints", () => {
         terminal: {
           workspaceId: fx.workspaceId,
           runId: publicRun,
-          attemptId: newId("ta"),
+          attemptId: revAttemptId,
           initiatedBy: fx.owner.user.id,
         },
       },
@@ -506,12 +900,19 @@ describe("interactive live terminal HTTP endpoints", () => {
     await Bun.sleep(20);
     // Oversized input (> 4 KB) is rejected with 400.
     expect(
-      (await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, { action: "acquire" }))
-        .status,
+      (
+        await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: revAttemptId,
+          leaseId: "lease-admin",
+        })
+      ).status,
     ).toBe(200);
     expect(
       (
         await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/input`, {
+          attemptId: revAttemptId,
+          leaseId: "lease-admin",
           data: "€".repeat(TERMINAL_INPUT_MAX_BYTES),
         })
       ).status,
@@ -525,11 +926,22 @@ describe("interactive live terminal HTTP endpoints", () => {
         and(eq(schema.members.workspaceId, fx.workspaceId), eq(schema.members.userId, fx.admin.user.id)),
       );
     expect(
-      (await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/input`, { data: "hi" })).status,
+      (
+        await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/input`, {
+          attemptId: revAttemptId,
+          leaseId: "lease-admin",
+          data: "hi",
+        })
+      ).status,
     ).toBe(403);
     expect(
-      (await api(fx.owner, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, { action: "acquire" }))
-        .status,
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: revAttemptId,
+          leaseId: "lease-owner",
+        })
+      ).status,
     ).toBe(200);
 
     newRunner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
@@ -542,6 +954,8 @@ describe("interactive live terminal HTTP endpoints", () => {
     const paired = await pairRunner(fx.owner, fx.workspaceId, "archived-agent-runner");
     const runner = await connectMockRunner(paired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
 
+    const attemptId = newId("ta");
+    const leaseId = "lease-archived";
     const call = server.deps.runners.call(
       paired.runnerId,
       "exec",
@@ -550,7 +964,7 @@ describe("interactive live terminal HTTP endpoints", () => {
         terminal: {
           workspaceId: fx.workspaceId,
           runId,
-          attemptId: newId("ta"),
+          attemptId,
           initiatedBy: fx.owner.user.id,
         },
       },
@@ -569,6 +983,8 @@ describe("interactive live terminal HTTP endpoints", () => {
     // Acquire lease while agent is active.
     const acquired = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
       action: "acquire",
+      attemptId,
+      leaseId,
     });
     expect(acquired.status).toBe(200);
     expect(acquired.body.heldByMe).toBe(true);
@@ -584,11 +1000,17 @@ describe("interactive live terminal HTTP endpoints", () => {
     expect(statusAfter.status).toBe(200);
     expect(statusAfter.body.canTakeover).toBe(false);
 
-    const inputRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, { data: "hi\n" });
+    const inputRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
+      attemptId,
+      leaseId,
+      data: "hi\n",
+    });
     expect([inputRes.status, inputRes.body?.error?.code]).toEqual([409, "agent.archived"]);
 
     // Lease was cleared when input hit archived agent; resize and re-acquire also refuse with agent.archived.
     const resizeRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
+      attemptId,
+      leaseId,
       cols: 100,
       rows: 30,
     });
@@ -596,12 +1018,16 @@ describe("interactive live terminal HTTP endpoints", () => {
 
     const acquireRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
       action: "acquire",
+      attemptId,
+      leaseId,
     });
     expect([acquireRes.status, acquireRes.body?.error?.code]).toEqual([409, "agent.archived"]);
 
     // Releasing an existing lease stays open cleanly even after archival.
     const releaseRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
       action: "release",
+      attemptId,
+      leaseId,
     });
     expect(releaseRes.status).toBe(200);
     expect(releaseRes.body).toMatchObject({ heldByMe: false, canTakeover: false });

@@ -47,6 +47,8 @@ export interface TerminalBinding {
   runId: string;
   attemptId: string;
   initiatedBy: string | null;
+  /** Invoked synchronously before forwarding human `terminal.input` to the runner. */
+  onInput?: () => void;
 }
 
 export interface TerminalTargetExpectation {
@@ -62,6 +64,7 @@ export interface TerminalSessionStatus {
   initiatedBy: string | null;
   reason: RunTerminalReason;
   controllerUserId: string | null;
+  leaseId: string | null;
   expiresAt: string | null;
 }
 
@@ -81,8 +84,10 @@ interface ActiveTerminal {
   interactive: boolean;
   reason: RunTerminalReason;
   controllerUserId: string | null;
+  leaseId: string | null;
   leaseExpiresAt: number | null;
   inputBucket: InputBucket;
+  onInput?: () => void;
 }
 
 function takeToken(bucket: InputBucket, now: number): boolean {
@@ -387,8 +392,10 @@ export class RunnerHub {
             interactive: false,
             reason: supportsInteractive ? "pending" : "older_runner",
             controllerUserId: null,
+            leaseId: null,
             leaseExpiresAt: null,
             inputBucket: { tokens: TERMINAL_INPUT_BURST, at: Date.now() },
+            onInput: opts.terminal.onInput,
           });
         }
         opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -462,6 +469,7 @@ export class RunnerHub {
           term.interactive = false;
           term.reason = frame.terminal.reason ?? "exited";
           term.controllerUserId = null;
+          term.leaseId = null;
           term.leaseExpiresAt = null;
         }
       }
@@ -472,6 +480,7 @@ export class RunnerHub {
   private expireLease(term: ActiveTerminal, now: number) {
     if (term.controllerUserId !== null && term.leaseExpiresAt !== null && now >= term.leaseExpiresAt) {
       term.controllerUserId = null;
+      term.leaseId = null;
       term.leaseExpiresAt = null;
     }
   }
@@ -499,6 +508,7 @@ export class RunnerHub {
         initiatedBy: null,
         reason: "inactive",
         controllerUserId: null,
+        leaseId: null,
         expiresAt: null,
       };
     }
@@ -510,6 +520,7 @@ export class RunnerHub {
       initiatedBy: term.initiatedBy,
       reason: term.reason,
       controllerUserId: term.controllerUserId,
+      leaseId: term.leaseId,
       expiresAt: term.leaseExpiresAt === null ? null : new Date(term.leaseExpiresAt).toISOString(),
     };
   }
@@ -532,6 +543,7 @@ export class RunnerHub {
     const term = this.terminalForRun(workspaceId, runId, now);
     if (!term || !this.matchesTarget(term, expected) || term.controllerUserId !== userId) return false;
     term.controllerUserId = null;
+    term.leaseId = null;
     term.leaseExpiresAt = null;
     return true;
   }
@@ -541,41 +553,57 @@ export class RunnerHub {
     runId: string,
     userId: string,
     action: "acquire" | "release",
+    attemptId: string,
+    leaseId: string,
     now = Date.now(),
     expected?: TerminalTargetExpectation,
   ): { ok: true; status: TerminalSessionStatus } | { ok: false; code: string; message: string } {
     const term = this.terminalForRun(workspaceId, runId, now);
+    const target: TerminalTargetExpectation = { ...expected, attemptId };
     if (action === "release") {
-      if (term && this.matchesTarget(term, expected)) {
-        if (term.controllerUserId !== null && term.controllerUserId !== userId) {
-          return {
-            ok: false,
-            code: "terminal.held",
-            message: "Another user currently controls this terminal",
-          };
-        }
-        if (term.controllerUserId === userId) {
-          term.controllerUserId = null;
-          term.leaseExpiresAt = null;
-        }
+      if (!term || !this.matchesTarget(term, target)) {
+        return {
+          ok: false,
+          code: "terminal.not_interactive",
+          message: "No matching interactive terminal is active for this run",
+        };
       }
+      if (term.controllerUserId === null) {
+        return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
+      }
+      if (term.controllerUserId !== userId || term.leaseId !== leaseId) {
+        return {
+          ok: false,
+          code: "terminal.held",
+          message: "Another terminal session currently controls this keyboard",
+        };
+      }
+      term.controllerUserId = null;
+      term.leaseId = null;
+      term.leaseExpiresAt = null;
       return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
     }
-    if (!term?.interactive || !this.matchesTarget(term, expected)) {
+    if (!term?.interactive || !this.matchesTarget(term, target)) {
       return {
         ok: false,
         code: "terminal.not_interactive",
-        message: "No interactive terminal is active for this run",
+        message: "No matching interactive terminal is active for this run",
       };
     }
-    if (term.controllerUserId !== null && term.controllerUserId !== userId) {
+    if (term.controllerUserId !== null) {
+      if (term.controllerUserId === userId && term.leaseId === leaseId) {
+        // Idempotent retry of the same tab's acquisition (e.g. after a lost HTTP response).
+        term.leaseExpiresAt = now + TERMINAL_LEASE_MS;
+        return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
+      }
       return {
         ok: false,
         code: "terminal.held",
-        message: "Another user currently controls this terminal",
+        message: "Another terminal session currently controls this keyboard",
       };
     }
     term.controllerUserId = userId;
+    term.leaseId = leaseId;
     term.leaseExpiresAt = now + TERMINAL_LEASE_MS;
     return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
   }
@@ -584,6 +612,8 @@ export class RunnerHub {
     workspaceId: string,
     runId: string,
     userId: string,
+    attemptId: string,
+    leaseId: string,
     data: string,
     now = Date.now(),
     expected?: TerminalTargetExpectation,
@@ -599,15 +629,16 @@ export class RunnerHub {
       };
     }
     const term = this.terminalForRun(workspaceId, runId, now);
-    if (!term?.interactive || !this.matchesTarget(term, expected)) {
+    const target: TerminalTargetExpectation = { ...expected, attemptId };
+    if (!term?.interactive || !this.matchesTarget(term, target)) {
       return {
         ok: false,
         status: 409,
         code: "terminal.not_interactive",
-        message: "No interactive terminal is active for this run",
+        message: "No matching interactive terminal is active for this run",
       };
     }
-    if (term.controllerUserId !== userId) {
+    if (term.controllerUserId !== userId || term.leaseId !== leaseId) {
       return {
         ok: false,
         status: 409,
@@ -623,6 +654,8 @@ export class RunnerHub {
         message: "Too much terminal input; slow down",
       };
     }
+    // Notify the tool call synchronously before dispatching input so post-input output is omitted from run_events.
+    term.onInput?.();
     const sent = this.send(term.runnerId, { type: "terminal.input", requestId: term.requestId, data });
     if (!sent) {
       this.terminals.delete(term.requestId);
@@ -636,6 +669,8 @@ export class RunnerHub {
     workspaceId: string,
     runId: string,
     userId: string,
+    attemptId: string,
+    leaseId: string,
     cols: number,
     rows: number,
     now = Date.now(),
@@ -644,14 +679,15 @@ export class RunnerHub {
     | { ok: true; cols: number; rows: number; attemptId: string; expiresAt: string }
     | { ok: false; code: string; message: string } {
     const term = this.terminalForRun(workspaceId, runId, now);
-    if (!term?.interactive || !this.matchesTarget(term, expected)) {
+    const target: TerminalTargetExpectation = { ...expected, attemptId };
+    if (!term?.interactive || !this.matchesTarget(term, target)) {
       return {
         ok: false,
         code: "terminal.not_interactive",
-        message: "No interactive terminal is active for this run",
+        message: "No matching interactive terminal is active for this run",
       };
     }
-    if (term.controllerUserId !== userId) {
+    if (term.controllerUserId !== userId || term.leaseId !== leaseId) {
       return {
         ok: false,
         code: "terminal.not_controller",

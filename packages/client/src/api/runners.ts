@@ -115,15 +115,15 @@ export const runners = {
     "POST",
     "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/takeover",
     C.RunTerminalStatus,
-  ).body<{ action: "acquire" | "release" }>(),
+  ).body<{ action: "acquire" | "release"; attemptId: string; leaseId: string }>(),
   sendRunTerminalInput: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/input",
     C.RunTerminalInputResult,
-  ).body<{ data: string }>(),
+  ).body<{ attemptId: string; leaseId: string; data: string }>(),
   resizeRunTerminal: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/resize",
     C.RunTerminalResizeResult,
-  ).body<{ cols: number; rows: number }>(),
+  ).body<{ attemptId: string; leaseId: string; cols: number; rows: number }>(),
 };
