@@ -224,6 +224,7 @@ test("interactive POSIX PTY accepts live stdin and resize, then closes cleanly o
   if (!ptyAvailable()) return;
   const streamed: string[] = [];
   const states: TerminalState[] = [];
+  let outputBeforeClosed = "";
   let handle: InteractiveTerminalHandle | null = null;
   let readyResolve = () => {};
   const ready = new Promise<void>((resolve) => {
@@ -234,6 +235,9 @@ test("interactive POSIX PTY accepts live stdin and resize, then closes cleanly o
     if (h && state.state === "ready" && state.interactive) {
       handle = h;
       readyResolve();
+    }
+    if (state.state === "closed") {
+      outputBeforeClosed = streamed.join("");
     }
   });
   const run = execOp(c, {
@@ -251,6 +255,7 @@ test("interactive POSIX PTY accepts live stdin and resize, then closes cleanly o
   expect(res.exitCode).toBe(0);
   expect(res.stdout).toContain("40 132");
   expect(res.stdout).toContain("GOT:hello-pty");
+  expect(outputBeforeClosed).toContain("GOT:hello-pty");
   expect(states).toEqual([
     { state: "ready", interactive: true, reason: "pty" },
     { state: "closed", interactive: false, reason: "exited" },

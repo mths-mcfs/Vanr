@@ -839,4 +839,97 @@ describe("RunStepsView interactive terminal takeover", () => {
     await waitFor(() => expect(streamAborted).toBe(true));
     view.unmount();
   });
+
+  test("does not restart streamRunTerminal on status refetches or incoming chunks, and reconnects from last offset on transient EOF without duplicates", async () => {
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+    const streamCalls: { attemptId: string; leaseId: string; afterOffset?: number }[] = [];
+    let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let abortCount = 0;
+
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_12",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onStream: async (body, signal) => {
+          streamCalls.push({ ...body });
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              activeController = controller;
+              const onAbort = () => {
+                abortCount += 1;
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    const releaseBtn = await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(streamCalls).toHaveLength(1));
+    expect(streamCalls[0]?.afterOffset).toBe(0);
+
+    // Push chunk 1 AND force multiple status refetches (causing rerenders with fresh TanStack status objects).
+    await act(async () => {
+      activeController?.enqueue(
+        encoder.encode(
+          `id: 10\nevent: output\ndata: ${JSON.stringify({ offset: 10, data: "Step 1... " })}\n\n`,
+        ),
+      );
+      await view.queryClient.refetchQueries();
+      await view.queryClient.refetchQueries();
+    });
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+    await waitFor(() => expect(termRegion.textContent).toContain("Step 1... "));
+    // Stream MUST NOT have been aborted or restarted by incoming chunks or status refetches!
+    expect(streamCalls).toHaveLength(1);
+    expect(abortCount).toBe(0);
+
+    // Simulate a transient transport EOF while the lease is still held: must reconnect with afterOffset: 10.
+    await act(async () => {
+      activeController?.close();
+    });
+    await waitFor(() => expect(streamCalls).toHaveLength(2));
+    expect(streamCalls[1]?.afterOffset).toBe(10);
+
+    // Push a duplicate offset (<= 10) followed by chunk 2 (offset 20): duplicate is ignored, chunk 2 appends cleanly.
+    await act(async () => {
+      activeController?.enqueue(
+        encoder.encode(
+          `id: 10\nevent: output\ndata: ${JSON.stringify({ offset: 10, data: "Step 1... " })}\n\n` +
+            `id: 20\nevent: output\ndata: ${JSON.stringify({ offset: 20, data: "Step 2 OK!" })}\n\n`,
+        ),
+      );
+    });
+    await waitFor(() => expect(termRegion.textContent).toContain("Step 2 OK!"));
+    expect(termRegion.textContent?.match(/Step 1\.\.\. /g)?.length).toBe(1);
+
+    await user.click(releaseBtn);
+    await screen.findByRole("button", { name: "Take over keyboard" });
+    view.unmount();
+  });
 });

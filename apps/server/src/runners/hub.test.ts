@@ -657,16 +657,66 @@ describe("runner hub", () => {
     hub.pushTerminalLiveOutput("w1", "run_1", "ta_1", "Confirm? ", t0 + 3700);
     expect(liveReceived).toEqual([{ offset: 19, data: "Confirm? " }]);
 
-    // Lease expires after TERMINAL_LEASE_MS of inactivity, closing live subscribers and allowing u2 to take over.
+    // Major 1: Lease expires after TERMINAL_LEASE_MS -> buffer is wiped, between-lease output is NOT buffered,
+    // and the next controller u2 receives zero chunks from u1 or the unleased gap.
     const expiredAt = t0 + 3000 + TERMINAL_LEASE_MS + 1;
     expect(hub.getTerminalStatus("w1", "run_1", expiredAt).controllerUserId).toBeNull();
     expect(closedCount).toBe(1);
-    expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", "ta_1", "lease-u2", expiredAt).ok).toBe(true);
+    hub.pushTerminalLiveOutput("w1", "run_1", "ta_1", "between-leases-secret-after-expiry\n", expiredAt + 10);
+    expect(hub.takeoverTerminal("w1", "run_1", "u2", "acquire", "ta_1", "lease-u2", expiredAt + 20).ok).toBe(
+      true,
+    );
+    const u2Sub = hub.subscribeTerminalLiveOutput(
+      "w1",
+      "run_1",
+      "ta_1",
+      "u2",
+      "lease-u2",
+      0,
+      { onChunk: () => {}, onClose: () => {} },
+      expiredAt + 25,
+    );
+    expect(u2Sub.ok).toBe(true);
+    if (u2Sub.ok) {
+      expect(u2Sub.initialChunks).toEqual([]);
+      u2Sub.unsubscribe();
+    }
+
+    // Major 1: Explicit release also wipes the live buffer and drops between-lease output before the next lease.
+    hub.pushTerminalLiveOutput("w1", "run_1", "ta_1", "u2-private-prompt\n", expiredAt + 30);
+    expect(hub.takeoverTerminal("w1", "run_1", "u2", "release", "ta_1", "lease-u2", expiredAt + 40).ok).toBe(
+      true,
+    );
+    hub.pushTerminalLiveOutput(
+      "w1",
+      "run_1",
+      "ta_1",
+      "between-leases-secret-after-release\n",
+      expiredAt + 50,
+    );
+    expect(
+      hub.takeoverTerminal("w1", "run_1", "u2", "acquire", "ta_1", "lease-u2-second", expiredAt + 60).ok,
+    ).toBe(true);
+    const u2SecondSub = hub.subscribeTerminalLiveOutput(
+      "w1",
+      "run_1",
+      "ta_1",
+      "u2",
+      "lease-u2-second",
+      0,
+      { onChunk: () => {}, onClose: () => {} },
+      expiredAt + 65,
+    );
+    expect(u2SecondSub.ok).toBe(true);
+    if (u2SecondSub.ok) {
+      expect(u2SecondSub.initialChunks).toEqual([]);
+      u2SecondSub.unsubscribe();
+    }
 
     // Rate limit trips after burst on the same timestamp.
     let limited = false;
     for (let i = 0; i < TERMINAL_INPUT_BURST + 5; i++) {
-      const res = hub.sendTerminalInput("w1", "run_1", "u2", "ta_1", "lease-u2", "x", expiredAt);
+      const res = hub.sendTerminalInput("w1", "run_1", "u2", "ta_1", "lease-u2-second", "x", expiredAt + 70);
       if (!res.ok && res.status === 429) {
         limited = true;
         break;

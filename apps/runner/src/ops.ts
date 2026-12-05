@@ -243,7 +243,9 @@ export async function execOp(
       const pty = args.pty && ptyAvailable() && secrets.masks.length === 0 ? args.pty : null;
       const interactive = Boolean(args.interactive && pty && secrets.masks.length === 0);
       let terminalOpen = false;
+      let inputOpen = false;
       const closeTerminal = (reason: TerminalState["reason"] = "exited") => {
+        inputOpen = false;
         if (!terminalOpen) return;
         terminalOpen = false;
         ctx.onTerminal?.(null, { state: "closed", interactive: false, reason });
@@ -302,14 +304,16 @@ export async function execOp(
         if (ctx.onOutput) pending.push({ stream, chunk: s });
       };
       const close = (code: number | null) => {
-        closeTerminal("exited");
+        inputOpen = false;
         clearTimeout(timer);
         clearInterval(flusher);
         ctx.signal.removeEventListener("abort", onAbort);
         flush();
-        // What the masks still held goes out at the end, masked.
+        // What the masks still held goes out at the end, masked, BEFORE closing the terminal stream
+        // so live interactive subscribers receive the final PTY output tail before SSE EOF.
         emit("stdout", live.stdout.end());
         emit("stderr", live.stderr.end());
+        closeTerminal("exited");
         const stdout = out.text();
         resolve({
           exitCode: timedOut ? 124 : canceled ? 130 : code,
@@ -387,9 +391,16 @@ export async function execOp(
           const term = proc.terminal;
           if (term) {
             terminalOpen = true;
+            inputOpen = true;
             pendingHandle = {
               write(chunk) {
-                if (!terminalOpen || !readySeen || ctx.signal.aborted || secrets.masks.length > 0)
+                if (
+                  !inputOpen ||
+                  !terminalOpen ||
+                  !readySeen ||
+                  ctx.signal.aborted ||
+                  secrets.masks.length > 0
+                )
                   return false;
                 try {
                   term.write(chunk);
@@ -399,7 +410,13 @@ export async function execOp(
                 }
               },
               resize(cols, rows) {
-                if (!terminalOpen || !readySeen || ctx.signal.aborted || secrets.masks.length > 0)
+                if (
+                  !inputOpen ||
+                  !terminalOpen ||
+                  !readySeen ||
+                  ctx.signal.aborted ||
+                  secrets.masks.length > 0
+                )
                   return false;
                 const clampedCols = Math.max(
                   TERMINAL_COLS_MIN,
@@ -423,7 +440,9 @@ export async function execOp(
           }
         }
         void proc.exited.then(async (code) => {
-          closeTerminal("exited");
+          // Stop accepting stdin/resize immediately on exit, but keep the terminal state open until
+          // all buffered PTY output is drained and flushed to the server.
+          inputOpen = false;
           // What the terminal still had buffered arrives before the end; a background process that holds the
           // terminal doesn't hold the result.
           await Promise.race([ended, Bun.sleep(200)]);

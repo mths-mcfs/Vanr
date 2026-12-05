@@ -49,11 +49,13 @@ export interface TerminalLiveChunk {
   data: string;
 }
 
+export type TerminalLiveCloseReason = "ended" | "lease_ended";
+
 interface LiveSubscriber {
   userId: string;
   leaseId: string;
   onChunk: (chunk: TerminalLiveChunk) => void;
-  onClose: () => void;
+  onClose: (reason: TerminalLiveCloseReason) => void;
 }
 
 export interface TerminalBinding {
@@ -106,6 +108,7 @@ interface ActiveTerminal {
   liveChunks: { endOffset: number; data: string; bytes: number }[];
   liveBytes: number;
   liveOffset: number;
+  liveBufferLeaseId: string | null;
   liveSubscribers: Set<LiveSubscriber>;
 }
 
@@ -418,6 +421,7 @@ export class RunnerHub {
             liveChunks: [],
             liveBytes: 0,
             liveOffset: 0,
+            liveBufferLeaseId: null,
             liveSubscribers: new Set(),
           });
         }
@@ -482,45 +486,49 @@ export class RunnerHub {
         log.warn("runner.foreign_output", { runnerId: from.data.runnerId, id: frame.id });
       return;
     }
-    if (frame.terminal) {
-      const term = this.terminals.get(frame.id);
-      if (term && term.socket === from) {
-        if (frame.terminal.state === "ready" && frame.terminal.interactive) {
-          term.interactive = true;
-          term.reason = frame.terminal.reason ?? "pty";
-        } else {
-          term.interactive = false;
-          term.reason = frame.terminal.reason ?? "exited";
-          term.liveChunks.length = 0;
-          term.liveBytes = 0;
-          this.clearTerminalLease(term);
-        }
-      }
+    const term = frame.terminal ? this.terminals.get(frame.id) : undefined;
+    const ownedTerm = term && term.socket === from ? term : undefined;
+    if (ownedTerm && frame.terminal?.state === "ready" && frame.terminal.interactive) {
+      ownedTerm.interactive = true;
+      ownedTerm.reason = frame.terminal.reason ?? "pty";
     }
+    // Deliver any chunk carried on this frame BEFORE closing the terminal so the final output tail reaches
+    // live SSE subscribers prior to EOF.
     if (frame.chunk) p.onOutput?.(frame.stream, frame.chunk);
+    if (ownedTerm && frame.terminal && !(frame.terminal.state === "ready" && frame.terminal.interactive)) {
+      ownedTerm.interactive = false;
+      ownedTerm.reason = frame.terminal.reason ?? "exited";
+      this.clearTerminalLease(ownedTerm, "ended");
+    }
   }
 
-  private closeLiveSubscribers(term: ActiveTerminal) {
+  private clearLiveBuffer(term: ActiveTerminal) {
+    term.liveChunks.length = 0;
+    term.liveBytes = 0;
+    term.liveOffset = 0;
+    term.liveBufferLeaseId = null;
+  }
+
+  private closeLiveSubscribers(term: ActiveTerminal, reason: TerminalLiveCloseReason) {
     for (const sub of [...term.liveSubscribers]) {
       term.liveSubscribers.delete(sub);
-      sub.onClose();
+      sub.onClose(reason);
     }
   }
 
-  private clearTerminalLease(term: ActiveTerminal) {
+  private clearTerminalLease(term: ActiveTerminal, reason: TerminalLiveCloseReason = "lease_ended") {
     term.controllerUserId = null;
     term.leaseId = null;
     term.leaseExpiresAt = null;
-    this.closeLiveSubscribers(term);
+    this.clearLiveBuffer(term);
+    this.closeLiveSubscribers(term, reason);
   }
 
   private deleteTerminal(requestId: string) {
     const term = this.terminals.get(requestId);
     if (!term) return;
     this.terminals.delete(requestId);
-    term.liveChunks.length = 0;
-    term.liveBytes = 0;
-    this.clearTerminalLease(term);
+    this.clearTerminalLease(term, "ended");
   }
 
   private expireLease(term: ActiveTerminal, now: number) {
@@ -593,7 +601,8 @@ export class RunnerHub {
 
   /**
    * Appends post-input interactive PTY output to the ephemeral in-memory live buffer (capped at 64 KB)
-   * and fans out exclusively to active subscribers whose `(userId, leaseId)` still matches the holder.
+   * strictly while an active unexpired lease is held, and fans out exclusively to active subscribers
+   * whose `(userId, leaseId)` still matches the holder.
    */
   pushTerminalLiveOutput(
     workspaceId: string,
@@ -605,6 +614,12 @@ export class RunnerHub {
     if (!data) return;
     const term = this.terminalForRun(workspaceId, runId, now);
     if (!term || term.attemptId !== attemptId || !term.interactive) return;
+    // Never buffer or fan out output when no unexpired lease is currently held.
+    if (term.controllerUserId === null || term.leaseId === null) return;
+    if (term.liveBufferLeaseId !== term.leaseId) {
+      this.clearLiveBuffer(term);
+      term.liveBufferLeaseId = term.leaseId;
+    }
     const bytes = Buffer.byteLength(data, "utf8");
     term.liveOffset += data.length;
     if (bytes > TERMINAL_LIVE_BUFFER_MAX_BYTES) {
@@ -622,7 +637,7 @@ export class RunnerHub {
     for (const sub of [...term.liveSubscribers]) {
       if (term.controllerUserId !== sub.userId || term.leaseId !== sub.leaseId) {
         term.liveSubscribers.delete(sub);
-        sub.onClose();
+        sub.onClose("lease_ended");
         continue;
       }
       sub.onChunk(chunk);
@@ -642,7 +657,7 @@ export class RunnerHub {
     afterOffset: number,
     handlers: {
       onChunk: (chunk: TerminalLiveChunk) => void;
-      onClose: () => void;
+      onClose: (reason: TerminalLiveCloseReason) => void;
     },
     now = Date.now(),
     expected?: TerminalTargetExpectation,
@@ -672,12 +687,14 @@ export class RunnerHub {
     }
     const safeAfter = Math.max(0, Math.trunc(afterOffset));
     const initialChunks: TerminalLiveChunk[] = [];
-    for (const entry of term.liveChunks) {
-      if (entry.endOffset <= safeAfter) continue;
-      const startOffset = entry.endOffset - entry.data.length;
-      const sliceFrom = Math.max(0, safeAfter - startOffset);
-      const data = sliceFrom > 0 ? entry.data.slice(sliceFrom) : entry.data;
-      if (data) initialChunks.push({ offset: entry.endOffset, data });
+    if (term.liveBufferLeaseId === leaseId) {
+      for (const entry of term.liveChunks) {
+        if (entry.endOffset <= safeAfter) continue;
+        const startOffset = entry.endOffset - entry.data.length;
+        const sliceFrom = Math.max(0, safeAfter - startOffset);
+        const data = sliceFrom > 0 ? entry.data.slice(sliceFrom) : entry.data;
+        if (data) initialChunks.push({ offset: entry.endOffset, data });
+      }
     }
     const sub: LiveSubscriber = {
       userId,
@@ -748,9 +765,11 @@ export class RunnerHub {
         message: "Another terminal session currently controls this keyboard",
       };
     }
+    this.clearLiveBuffer(term);
     term.controllerUserId = userId;
     term.leaseId = leaseId;
     term.leaseExpiresAt = now + TERMINAL_LEASE_MS;
+    term.liveBufferLeaseId = leaseId;
     return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
   }
 

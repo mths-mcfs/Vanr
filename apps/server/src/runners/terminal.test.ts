@@ -581,6 +581,15 @@ describe("interactive live terminal HTTP endpoints", () => {
       controllerUserId: fx.owner.user.id,
       heldByMe: false,
     });
+    // Minor 5: query-string ?leaseId= fallback is NOT accepted on GET /terminal.
+    const tab1QueryOnly = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal?leaseId=${tab1}`);
+    expect(tab1QueryOnly.status).toBe(200);
+    expect("leaseId" in tab1QueryOnly.body).toBe(false);
+    expect(tab1QueryOnly.body).toMatchObject({
+      attemptId: attemptA,
+      controllerUserId: fx.owner.user.id,
+      heldByMe: false,
+    });
     const tab1WithHeader = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`, undefined, {
       "x-terminal-lease-id": tab1,
     });
@@ -1044,22 +1053,48 @@ describe("interactive live terminal HTTP endpoints", () => {
       ).status,
     ).toBe(400);
 
-    // Demote admin to member (not initiator of this run) -> 403 and lease is released for owner.
+    // Major 2: Open an SSE stream BEFORE demoting admin; once demoted, new live output MUST NOT be
+    // delivered, the open SSE stream closes immediately, and the lease is released automatically.
+    const adminStream = await fx.admin.browser.fetch(
+      `${fx.ws}/runs/${publicRun}/terminal/stream?attemptId=${encodeURIComponent(revAttemptId)}`,
+      { method: "GET", headers: { "x-terminal-lease-id": "lease-admin" } },
+    );
+    expect(adminStream.status).toBe(200);
+    const adminReader = adminStream.body?.getReader();
+    expect(adminReader).toBeDefined();
+    const adminDecoder = new TextDecoder();
+    const firstRead = await adminReader?.read();
+    expect(firstRead?.done).toBe(false);
+    expect(adminDecoder.decode(firstRead?.value ?? new Uint8Array())).toContain(": connected");
+
+    // Demote admin to member (not initiator of this run) -> open SSE stream sees zero post-demotion
+    // chunks, closes cleanly, and releases the lease so owner can immediately take over.
     await server.deps.db
       .update(schema.members)
       .set({ role: "member" })
       .where(
         and(eq(schema.members.workspaceId, fx.workspaceId), eq(schema.members.userId, fx.admin.user.id)),
       );
-    expect(
-      (
-        await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/input`, {
-          attemptId: revAttemptId,
-          leaseId: "lease-admin",
-          data: "hi",
-        })
-      ).status,
-    ).toBe(403);
+    server.deps.runners.pushTerminalLiveOutput(
+      fx.workspaceId,
+      publicRun,
+      revAttemptId,
+      "POST-DEMOTION-SECRET\n",
+    );
+    let postDemotionText = "";
+    let adminStreamClosed = false;
+    const demoteDeadline = Date.now() + 5000;
+    while (Date.now() < demoteDeadline) {
+      const next = await adminReader?.read();
+      if (!next || next.done) {
+        adminStreamClosed = true;
+        break;
+      }
+      if (next.value) postDemotionText += adminDecoder.decode(next.value, { stream: true });
+    }
+    expect(adminStreamClosed).toBe(true);
+    expect(postDemotionText).not.toContain("POST-DEMOTION-SECRET");
+    // Lease was already released by the SSE revalidation gate so owner can acquire immediately.
     expect(
       (
         await api(fx.owner, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, {
@@ -1069,6 +1104,15 @@ describe("interactive live terminal HTTP endpoints", () => {
         })
       ).status,
     ).toBe(200);
+    expect(
+      (
+        await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/input`, {
+          attemptId: revAttemptId,
+          leaseId: "lease-admin",
+          data: "hi",
+        })
+      ).status,
+    ).toBe(403);
 
     newRunner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
     await call;
@@ -1316,6 +1360,13 @@ describe("interactive live terminal HTTP endpoints", () => {
     });
     expect(wrongTabPost.status).toBe(409);
 
+    // Minor 5: query-string ?leaseId= without X-Terminal-Lease-Id header is rejected (400).
+    const queryLeaseStream = await fx.owner.browser.fetch(
+      `${fx.ws}/runs/${runId}/terminal/stream?attemptId=${encodeURIComponent(attemptId)}&leaseId=${encodeURIComponent(leaseId)}`,
+      { method: "GET" },
+    );
+    expect(queryLeaseStream.status).toBe(400);
+
     // (a) Authorized holding operator opens live-only SSE stream via GET + X-Terminal-Lease-Id header.
     const streamRes = await fx.owner.browser.fetch(
       `${fx.ws}/runs/${runId}/terminal/stream?attemptId=${encodeURIComponent(attemptId)}`,
@@ -1373,7 +1424,7 @@ describe("interactive live terminal HTTP endpoints", () => {
     await readMoreUntil(() => liveText.includes(followUpPrompt));
     expect(liveText).toContain(followUpPrompt);
 
-    // Send keystroke 2 -> command exits and live stream closes cleanly.
+    // Send keystroke 2 -> command prints final DEPLOYED:... tail, drains to SSE BEFORE EOF, then closes cleanly.
     expect(
       (
         await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
@@ -1383,7 +1434,7 @@ describe("interactive live terminal HTTP endpoints", () => {
         })
       ).status,
     ).toBe(200);
-    // Drain until stream closes on attempt exit.
+    // Drain all remaining SSE events until stream closes on attempt exit and assert final tail arrived!
     let closedCleanly = false;
     const closeDeadline = Date.now() + 8000;
     while (Date.now() < closeDeadline) {
@@ -1392,8 +1443,23 @@ describe("interactive live terminal HTTP endpoints", () => {
         closedCleanly = true;
         break;
       }
+      if (next.value) {
+        sseBuf += decoder.decode(next.value, { stream: true });
+        const frames = sseBuf.split(/\r?\n\r?\n/);
+        sseBuf = frames.pop() ?? "";
+        for (const frame of frames) {
+          const lines = frame
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart());
+          if (!lines.length) continue;
+          const parsed = JSON.parse(lines.join("\n")) as { offset: number; data: string };
+          liveText += parsed.data;
+        }
+      }
     }
     expect(closedCleanly).toBe(true);
+    expect(liveText).toContain(`DEPLOYED:${keystroke1}:${keystroke2}`);
     await settle(server);
 
     // (c) Persisted run_events contain ZERO follow-up prompt text and ZERO typed keystrokes.

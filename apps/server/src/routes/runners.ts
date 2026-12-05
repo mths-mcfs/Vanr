@@ -26,7 +26,12 @@ import { commandPolicyInput, storedPolicy, workspaceRequiresApproval } from "../
 import { endLiveView, endLiveViewsOf, updateRunnerAccess } from "../runners/browser-live";
 import { closeCloud, cloudUsageOf } from "../runners/cloud";
 import { mintSession, revokeRunner } from "../runners/credentials";
-import { RunnerCallError, type TerminalLiveChunk, type TerminalSessionStatus } from "../runners/hub";
+import {
+  RunnerCallError,
+  type TerminalLiveChunk,
+  type TerminalLiveCloseReason,
+  type TerminalSessionStatus,
+} from "../runners/hub";
 import { installScript, runnerBundle } from "../runners/install";
 import { decideNetwork, toNetworkRequest } from "../runners/network";
 import {
@@ -900,8 +905,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const { session, isAuthorized, agentArchived } = await resolveTerminalAccess(deps, me, param(c, "runId"));
-    const callerLeaseId =
-      c.req.header("x-terminal-lease-id")?.trim() || c.req.query("leaseId")?.trim() || null;
+    const callerLeaseId = c.req.header("x-terminal-lease-id")?.trim() || null;
     return c.json(toTerminalStatus(session, me.userId, isAuthorized && !agentArchived, callerLeaseId), 200, {
       "cache-control": "no-store",
     });
@@ -1102,16 +1106,21 @@ export function registerRunners(app: Hono<AppEnv>) {
     return c.json(body);
   });
 
+  const STREAM_HEARTBEAT_MS = 2_000;
+
   /**
    * Ephemeral live-only SSE stream for post-input interactive PTY output.
    * Only the authorized active lease holder (`readableRun` + D5-1 operator + active agent + matching
-   * `(userId, attemptId, leaseId)`) can subscribe; never persisted to DB or `run_events`.
+   * `(userId, attemptId, leaseId)`) can subscribe; revalidates session, membership, run readability,
+   * D5-1 access, runner permission, and agent archival on every delivered chunk and periodic heartbeat.
+   * Never persisted to DB or `run_events`.
    */
   const openTerminalLiveStream = async (
     c: Context<AppEnv>,
     parseParams: () => Promise<{ attemptId: string; leaseId: string; afterOffset: number }>,
   ) => {
     const me = requireMember(c);
+    const sessionId = c.get("sessionId");
     const deps = c.get("deps");
     const { runId, agentId, session, isAuthorized } = await resolveTerminalAccess(
       deps,
@@ -1130,20 +1139,29 @@ export function registerRunners(app: Hono<AppEnv>) {
     const target = { attemptId: params.attemptId, runnerId: session.runnerId };
     const releaseTarget = { ...target, leaseId: params.leaseId };
     const encoder = new TextEncoder();
+    const formatSseEvent = (chunk: TerminalLiveChunk) =>
+      `id: ${chunk.offset}\nevent: output\ndata: ${JSON.stringify(chunk)}\n\n`;
     let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
     let closed = false;
     const queued: TerminalLiveChunk[] = [];
+    let deliveryChain: Promise<void> = Promise.resolve();
     let unsubscribe = () => {};
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let expiryTimer: ReturnType<typeof setTimeout> | null = null;
     const reqSignal = c.req.raw.signal;
-    const closeStream = () => {
+
+    const closeStreamNow = () => {
       if (closed) return;
       closed = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
       if (expiryTimer) {
         clearTimeout(expiryTimer);
         expiryTimer = null;
       }
-      reqSignal.removeEventListener("abort", closeStream);
+      reqSignal.removeEventListener("abort", closeStreamNow);
       unsubscribe();
       try {
         controller?.close();
@@ -1151,17 +1169,88 @@ export function registerRunners(app: Hono<AppEnv>) {
         // Stream may already be closed or canceled by the client.
       }
     };
+
+    const revalidateStreamAccess = async (requireActiveLease: boolean): Promise<boolean> => {
+      if (closed) return false;
+      const nowMs = deps.now().getTime();
+      if (sessionId) {
+        const [sess] = await deps.db
+          .select({ id: schema.sessions.id, expiresAt: schema.sessions.expiresAt })
+          .from(schema.sessions)
+          .where(and(eq(schema.sessions.id, sessionId), eq(schema.sessions.userId, me.userId)));
+        if (!sess || sess.expiresAt.getTime() <= nowMs) return false;
+      }
+      const [memberRow] = await deps.db
+        .select({ role: schema.members.role, handle: schema.members.handle })
+        .from(schema.members)
+        .where(and(eq(schema.members.workspaceId, me.workspaceId), eq(schema.members.userId, me.userId)));
+      if (!memberRow) return false;
+      const freshMe = {
+        workspaceId: me.workspaceId,
+        userId: me.userId,
+        role: memberRow.role,
+        handle: memberRow.handle,
+      };
+      try {
+        const access = await resolveTerminalAccess(deps, freshMe, runId);
+        if (!access.isAuthorized || access.agentArchived) return false;
+        if (requireActiveLease) {
+          return (
+            access.session.interactive &&
+            access.session.attemptId === params.attemptId &&
+            access.session.runnerId === session.runnerId &&
+            access.session.controllerUserId === me.userId &&
+            access.session.leaseId === params.leaseId
+          );
+        }
+        return access.session.attemptId === null || access.session.attemptId === params.attemptId;
+      } catch {
+        return false;
+      }
+    };
+
+    const revokeAndClose = () => {
+      deps.runners.releaseTerminalIfHeldBy(
+        me.workspaceId,
+        runId,
+        me.userId,
+        deps.now().getTime(),
+        releaseTarget,
+      );
+      closeStreamNow();
+    };
+
     const enqueueChunk = (chunk: TerminalLiveChunk) => {
       if (closed) return;
       if (!controller) {
         queued.push(chunk);
         return;
       }
-      try {
-        controller.enqueue(encoder.encode(`event: output\ndata: ${JSON.stringify(chunk)}\n\n`));
-      } catch {
-        closeStream();
+      deliveryChain = deliveryChain.then(async () => {
+        if (closed) return;
+        const ok = await revalidateStreamAccess(false);
+        if (closed) return;
+        if (!ok) {
+          revokeAndClose();
+          return;
+        }
+        try {
+          controller?.enqueue(encoder.encode(formatSseEvent(chunk)));
+        } catch {
+          closeStreamNow();
+        }
+      });
+    };
+
+    const handleHubClose = (reason: TerminalLiveCloseReason) => {
+      if (reason === "lease_ended") {
+        closeStreamNow();
+        return;
       }
+      // On normal terminal exit, flush already-queued final chunks through the access gate before EOF.
+      deliveryChain = deliveryChain.then(() => {
+        closeStreamNow();
+      });
     };
 
     const sub = await withActiveTerminalAgent(
@@ -1179,7 +1268,7 @@ export function registerRunners(app: Hono<AppEnv>) {
           me.userId,
           params.leaseId,
           params.afterOffset,
-          { onChunk: enqueueChunk, onClose: closeStream },
+          { onChunk: enqueueChunk, onClose: handleHubClose },
           deps.now().getTime(),
           target,
         ),
@@ -1202,7 +1291,7 @@ export function registerRunners(app: Hono<AppEnv>) {
         ) {
           scheduleExpiryCheck(st.expiresAt);
         } else {
-          closeStream();
+          closeStreamNow();
         }
       }, ms);
     };
@@ -1211,26 +1300,43 @@ export function registerRunners(app: Hono<AppEnv>) {
       start(ctrl) {
         controller = ctrl;
         if (closed || reqSignal.aborted) {
-          closeStream();
+          closeStreamNow();
           return;
         }
-        reqSignal.addEventListener("abort", closeStream, { once: true });
+        reqSignal.addEventListener("abort", closeStreamNow, { once: true });
         try {
           ctrl.enqueue(encoder.encode(": connected\n\n"));
           for (const chunk of sub.initialChunks) {
-            ctrl.enqueue(encoder.encode(`event: output\ndata: ${JSON.stringify(chunk)}\n\n`));
-          }
-          for (const chunk of queued.splice(0)) {
-            ctrl.enqueue(encoder.encode(`event: output\ndata: ${JSON.stringify(chunk)}\n\n`));
+            ctrl.enqueue(encoder.encode(formatSseEvent(chunk)));
           }
         } catch {
-          closeStream();
+          closeStreamNow();
           return;
         }
+        for (const chunk of queued.splice(0)) {
+          enqueueChunk(chunk);
+        }
         scheduleExpiryCheck(sub.expiresAt);
+        heartbeatTimer = setInterval(() => {
+          if (closed) return;
+          deliveryChain = deliveryChain.then(async () => {
+            if (closed) return;
+            const ok = await revalidateStreamAccess(true);
+            if (closed) return;
+            if (!ok) {
+              revokeAndClose();
+              return;
+            }
+            try {
+              controller?.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              closeStreamNow();
+            }
+          });
+        }, STREAM_HEARTBEAT_MS);
       },
       cancel() {
-        closeStream();
+        closeStreamNow();
       },
     });
 
@@ -1250,16 +1356,21 @@ export function registerRunners(app: Hono<AppEnv>) {
     afterOffset: z.number().int().min(0).max(10_000_000).optional().default(0),
   });
 
+  const parseOffsetParam = (raw: string | undefined | null): number => {
+    if (raw === undefined || raw === null || raw.trim() === "") return 0;
+    const n = Number(raw.trim());
+    return Number.isFinite(n) ? n : -1;
+  };
+
   app.get(`${WORKSPACE}/runs/:runId/terminal/stream`, async (c) =>
     openTerminalLiveStream(c, async () => {
       const rawAttempt = c.req.query("attemptId")?.trim() ?? "";
-      const rawLease = c.req.header("x-terminal-lease-id")?.trim() || c.req.query("leaseId")?.trim() || "";
-      const rawAfter = c.req.query("afterOffset");
-      const parsedAfter = rawAfter === undefined || rawAfter === "" ? 0 : Number(rawAfter);
+      const rawLease = c.req.header("x-terminal-lease-id")?.trim() || "";
+      const rawAfter = c.req.query("afterOffset") ?? c.req.query("afterSeq") ?? c.req.header("last-event-id");
       const parsed = streamSchema.safeParse({
         attemptId: rawAttempt,
         leaseId: rawLease,
-        afterOffset: Number.isFinite(parsedAfter) ? parsedAfter : -1,
+        afterOffset: parseOffsetParam(rawAfter),
       });
       if (!parsed.success) {
         throw new HttpError(400, "bad_request", "Valid attemptId, leaseId, and afterOffset are required");
@@ -1271,19 +1382,22 @@ export function registerRunners(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/runs/:runId/terminal/stream`, async (c) =>
     openTerminalLiveStream(c, async () => {
       const headerLease = c.req.header("x-terminal-lease-id")?.trim();
+      const headerLastEventId = c.req.header("last-event-id");
       const raw = await readJson(
         c,
         z.object({
           attemptId: terminalLeaseFields.attemptId,
           leaseId: terminalLeaseFields.leaseId.optional(),
-          afterOffset: z.number().int().min(0).max(10_000_000).optional().default(0),
+          afterOffset: z.number().int().min(0).max(10_000_000).optional(),
+          afterSeq: z.number().int().min(0).max(10_000_000).optional(),
         }),
       );
       const leaseId = raw.leaseId ?? headerLease ?? "";
+      const afterOffset = raw.afterOffset ?? raw.afterSeq ?? parseOffsetParam(headerLastEventId);
       const parsed = streamSchema.safeParse({
         attemptId: raw.attemptId,
         leaseId,
-        afterOffset: raw.afterOffset,
+        afterOffset,
       });
       if (!parsed.success) {
         throw new HttpError(400, "bad_request", "Valid attemptId, leaseId, and afterOffset are required");

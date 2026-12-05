@@ -99,12 +99,31 @@ function ToolStep({
 type LeaseHandle = { attemptId: string; leaseId: string };
 type PendingAcquire = LeaseHandle & { startedAt: number };
 type TerminalPollResult = { data: RunTerminalStatus; checkedLeaseId: string | null };
-type LiveTerminalOutput = { attemptId: string; text: string; end: number };
+type LiveTerminalOutput = { attemptId: string; leaseId: string; text: string; end: number };
 
 const PENDING_ACQUIRE_TTL_MS = 15_000;
 const TERMINAL_LIVE_MAX_CHARS = 64 * 1024;
+const STREAM_RECONNECT_BASE_MS = 100;
+const STREAM_RECONNECT_MAX_MS = 2_000;
 
 const isLeaseEndedStatus = (status: number) => status === 403 || status === 409 || status === 410;
+
+const sleepWithAbort = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 
 const createLeaseId = () =>
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -145,10 +164,16 @@ function CallTerminal({
   const inputQueueGenRef = useRef(0);
   /** Last seen attemptId so an attempt change clears stale input error alerts. */
   const lastAttemptIdRef = useRef<string | null>(null);
-  /** Last live-only SSE offset received per attempt to avoid duplicate replay across stream reconnects. */
-  const liveOffsetRef = useRef<{ attemptId: string; offset: number }>({ attemptId: "", offset: 0 });
+  /** Last live-only SSE offset received per (attemptId, leaseId) to avoid duplicate replay across reconnects. */
+  const liveOffsetRef = useRef<{ attemptId: string; leaseId: string; offset: number }>({
+    attemptId: "",
+    leaseId: "",
+    offset: 0,
+  });
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
+  const clientRef = useRef(client);
+  clientRef.current = client;
   /** Serializes multi-chunk pastes so chunks > 4 KB reach the runner in strict FIFO order. */
   const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   busyRef.current = busy;
@@ -184,7 +209,7 @@ function CallTerminal({
     activeLeaseRef.current = null;
     pendingAcquireRef.current = null;
     pendingReleaseRef.current = false;
-    liveOffsetRef.current = { attemptId: "", offset: 0 };
+    liveOffsetRef.current = { attemptId: "", leaseId: "", offset: 0 };
     if (mountedRef.current) {
       if (hadLease && showNotice) setEndedNotice(true);
       if (clearInputError) setInputErrorNotice(false);
@@ -507,6 +532,8 @@ function CallTerminal({
   const poll = status.data;
   const data = poll?.data;
   const interactiveReady = canQuery && data?.interactive === true && data.attemptId !== null;
+  const activeAttemptId = activeLease?.attemptId ?? null;
+  const activeLeaseId = activeLease?.leaseId ?? null;
   const ownedByThisTab =
     interactiveReady &&
     activeLease !== null &&
@@ -515,70 +542,134 @@ function CallTerminal({
   const heldByOther = interactiveReady && data.controllerUserId !== null && !ownedByThisTab;
   const showControls = interactiveReady && (takenOver || data.canTakeover || heldByOther);
 
+  const refetchStatusRef = useRef(status.refetch);
+  refetchStatusRef.current = status.refetch;
+  const reconcileStatusRef = useRef(reconcileStatus);
+  reconcileStatusRef.current = reconcileStatus;
+  const fallbackToReadOnlyRef = useRef(fallbackToReadOnly);
+  fallbackToReadOnlyRef.current = fallbackToReadOnly;
+
   // Stream ephemeral post-input PTY output exclusively while this tab holds the active lease.
+  // Depends ONLY on stable primitives so parent rerenders, status polls, and incoming chunks never
+  // abort or restart the open SSE connection; reconnects from the last received offset on transient EOF.
   useEffect(() => {
-    if (!activeLease || !interactiveReady || !workspaceId || !runId) return;
+    if (!activeAttemptId || !activeLeaseId || !interactiveReady || !workspaceId || !runId) return;
     const abort = new AbortController();
-    const { attemptId, leaseId } = activeLease;
-    const startOffset = liveOffsetRef.current.attemptId === attemptId ? liveOffsetRef.current.offset : 0;
     const gen = takeoverGenRef.current;
     let active = true;
+    let reconnectAttempt = 0;
+
+    const stillOwned = () => {
+      const cur = activeLeaseRef.current;
+      return (
+        active &&
+        !abort.signal.aborted &&
+        mountedRef.current &&
+        takeoverGenRef.current === gen &&
+        cur !== null &&
+        cur.attemptId === activeAttemptId &&
+        cur.leaseId === activeLeaseId
+      );
+    };
 
     const consume = async () => {
-      try {
-        const download = await client.api.streamRunTerminal(
-          { workspaceId, runId, body: { attemptId, leaseId, afterOffset: startOffset } },
-          { signal: abort.signal },
-        );
-        const reader = download.body.getReader();
-        const decoder = new TextDecoder();
-        let pending = "";
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done || !active || abort.signal.aborted) break;
-          pending += decoder.decode(value, { stream: true });
-          const frames = pending.split(/\r?\n\r?\n/);
-          pending = frames.pop() ?? "";
-          for (const frame of frames) {
-            const dataLines = frame
-              .split(/\r?\n/)
-              .filter((line) => line.startsWith("data:"))
-              .map((line) => line.slice(5).trimStart());
-            if (dataLines.length === 0) continue;
-            let parsed: { offset?: number; data?: string };
-            try {
-              parsed = JSON.parse(dataLines.join("\n")) as { offset?: number; data?: string };
-            } catch {
-              continue;
+      while (stillOwned()) {
+        const afterOffset =
+          liveOffsetRef.current.attemptId === activeAttemptId &&
+          liveOffsetRef.current.leaseId === activeLeaseId
+            ? liveOffsetRef.current.offset
+            : 0;
+        try {
+          const download = await clientRef.current.api.streamRunTerminal(
+            {
+              workspaceId,
+              runId,
+              body: { attemptId: activeAttemptId, leaseId: activeLeaseId, afterOffset },
+            },
+            { signal: abort.signal },
+          );
+          const reader = download.body.getReader();
+          const decoder = new TextDecoder();
+          let pending = "";
+          let receivedAnyFrame = false;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done || !stillOwned()) break;
+            pending += decoder.decode(value, { stream: true });
+            const frames = pending.split(/\r?\n\r?\n/);
+            pending = frames.pop() ?? "";
+            for (const frame of frames) {
+              const dataLines = frame
+                .split(/\r?\n/)
+                .filter((line) => line.startsWith("data:"))
+                .map((line) => line.slice(5).trimStart());
+              if (dataLines.length === 0) continue;
+              let parsed: { offset?: number; data?: string };
+              try {
+                parsed = JSON.parse(dataLines.join("\n")) as { offset?: number; data?: string };
+              } catch {
+                continue;
+              }
+              if (typeof parsed.data !== "string" || typeof parsed.offset !== "number") continue;
+              const nextOffset = parsed.offset;
+              const chunkText = parsed.data;
+              if (!stillOwned()) break;
+              if (
+                liveOffsetRef.current.attemptId === activeAttemptId &&
+                liveOffsetRef.current.leaseId === activeLeaseId &&
+                nextOffset <= liveOffsetRef.current.offset
+              ) {
+                continue;
+              }
+              receivedAnyFrame = true;
+              reconnectAttempt = 0;
+              liveOffsetRef.current = {
+                attemptId: activeAttemptId,
+                leaseId: activeLeaseId,
+                offset: nextOffset,
+              };
+              setLiveOutput((prev) => {
+                const base =
+                  prev && prev.attemptId === activeAttemptId && prev.leaseId === activeLeaseId
+                    ? prev.text
+                    : "";
+                const combined = `${base}${chunkText}`;
+                const trimmed =
+                  combined.length > TERMINAL_LIVE_MAX_CHARS
+                    ? combined.slice(combined.length - TERMINAL_LIVE_MAX_CHARS)
+                    : combined;
+                return { attemptId: activeAttemptId, leaseId: activeLeaseId, text: trimmed, end: nextOffset };
+              });
             }
-            if (typeof parsed.data !== "string" || typeof parsed.offset !== "number") continue;
-            const nextOffset = parsed.offset;
-            const chunkText = parsed.data;
-            if (!active || !mountedRef.current || takeoverGenRef.current !== gen) break;
-            if (liveOffsetRef.current.attemptId === attemptId && nextOffset <= liveOffsetRef.current.offset) {
-              continue;
+          }
+          if (!stillOwned()) break;
+          // Stream hit EOF: confirm whether the lease is still active (transient disconnect) or ended.
+          const refreshed = await refetchStatusRef.current();
+          if (!stillOwned()) break;
+          const nextStatus = refreshed.data?.data;
+          const stillHolding =
+            nextStatus?.interactive === true &&
+            nextStatus.attemptId === activeAttemptId &&
+            refreshed.data?.checkedLeaseId === activeLeaseId &&
+            nextStatus.heldByMe;
+          if (!stillHolding) {
+            if (refreshed.data) reconcileStatusRef.current(refreshed.data);
+            break;
+          }
+          if (receivedAnyFrame) reconnectAttempt = 0;
+        } catch (err) {
+          if (!stillOwned()) break;
+          if (err instanceof ApiError && !err.retryable) {
+            if (isLeaseEndedStatus(err.status) || err.status === 404) {
+              fallbackToReadOnlyRef.current(true);
             }
-            liveOffsetRef.current = { attemptId, offset: nextOffset };
-            setLiveOutput((prev) => {
-              const base = prev && prev.attemptId === attemptId ? prev.text : "";
-              const combined = `${base}${chunkText}`;
-              const trimmed =
-                combined.length > TERMINAL_LIVE_MAX_CHARS
-                  ? combined.slice(combined.length - TERMINAL_LIVE_MAX_CHARS)
-                  : combined;
-              return { attemptId, text: trimmed, end: nextOffset };
-            });
+            void refetchStatusRef.current();
+            break;
           }
         }
-        if (active && mountedRef.current && !abort.signal.aborted && takeoverGenRef.current === gen) {
-          void status.refetch();
-        }
-      } catch (err) {
-        if (!active || abort.signal.aborted || !mountedRef.current || takeoverGenRef.current !== gen) return;
-        if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
-          fallbackToReadOnly(true);
-          void status.refetch();
-        }
+        const delayMs = Math.min(STREAM_RECONNECT_MAX_MS, STREAM_RECONNECT_BASE_MS * 2 ** reconnectAttempt);
+        reconnectAttempt += 1;
+        await sleepWithAbort(delayMs, abort.signal);
       }
     };
 
@@ -587,10 +678,13 @@ function CallTerminal({
       active = false;
       abort.abort();
     };
-  }, [client, workspaceId, runId, activeLease, interactiveReady, status, fallbackToReadOnly]);
+  }, [workspaceId, runId, activeAttemptId, activeLeaseId, interactiveReady]);
 
   const activeLiveOutput =
-    liveOutput !== null && activeLease !== null && liveOutput.attemptId === activeLease.attemptId
+    liveOutput !== null &&
+    activeLease !== null &&
+    liveOutput.attemptId === activeLease.attemptId &&
+    liveOutput.leaseId === activeLease.leaseId
       ? liveOutput
       : null;
 
