@@ -1894,4 +1894,124 @@ describe("RunStepsView interactive terminal takeover", () => {
     await waitFor(() => expect(regionTransient.textContent).toContain("PART-TWO!"));
     viewTransient.unmount();
   });
+
+  test("fails closed on SSE recovery when status reports heldByMe true with canTakeover false", async () => {
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+    const streamCalls: { attemptId: string; leaseId: string; afterOffset?: number }[] = [];
+    let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let resolvePendingCheck: ((next: RunTerminalStatus) => void) | null = null;
+    let holdNextCheck = false;
+    let denyTakeoverNow = false;
+
+    const view = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_22",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onCheckStatus: (leaseId) => {
+          if (holdNextCheck) {
+            holdNextCheck = false;
+            return new Promise<RunTerminalStatus>((resolve) => {
+              resolvePendingCheck = resolve;
+            });
+          }
+          return Promise.resolve({
+            active: true,
+            interactive: true,
+            attemptId: "ta_22",
+            reason: "pty",
+            canTakeover: !denyTakeoverNow,
+            controllerUserId: leaseId ? "usr_ana" : null,
+            heldByMe: Boolean(leaseId),
+            expiresAt: leaseId ? new Date(Date.now() + 120_000).toISOString() : null,
+          });
+        },
+        onStream: async (body, signal) => {
+          streamCalls.push({ ...body });
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              activeController = controller;
+              const onAbort = () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(streamCalls).toHaveLength(1));
+
+    const region = await screen.findByRole("region", { name: "The command's terminal" });
+    await act(async () => {
+      activeController?.enqueue(
+        encoder.encode(
+          `id: 21\nevent: output\ndata: ${JSON.stringify({ offset: 21, data: "DENIED-AFTER-ARCHIVE\n" })}\n\n`,
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(region.textContent).toContain("DENIED-AFTER-ARCHIVE"));
+    expect(region.getAttribute("data-interactive")).toBe("true");
+
+    // Transport interruption triggers fresh checkRunTerminal(), which answers heldByMe: true + canTakeover: false
+    // (e.g., agent archived or caller demoted while hub still holds the lease record).
+    holdNextCheck = true;
+    denyTakeoverNow = true;
+    await act(async () => {
+      activeController?.error(new TypeError("transport interrupted"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(resolvePendingCheck).not.toBeNull());
+    await waitFor(() => expect(region.getAttribute("data-interactive")).toBeNull());
+    await waitFor(() => expect(region.textContent).not.toContain("DENIED-AFTER-ARCHIVE"));
+
+    await act(async () => {
+      resolvePendingCheck?.({
+        active: true,
+        interactive: true,
+        attemptId: "ta_22",
+        reason: "pty",
+        canTakeover: false,
+        controllerUserId: "usr_ana",
+        heldByMe: true,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await Bun.sleep(150);
+    expect(region.getAttribute("data-interactive")).toBeNull();
+    expect(region.textContent).not.toContain("DENIED-AFTER-ARCHIVE");
+    expect(screen.queryByRole("button", { name: "Release keyboard" })).toBeNull();
+    expect(streamCalls).toHaveLength(1);
+    view.unmount();
+  });
 });

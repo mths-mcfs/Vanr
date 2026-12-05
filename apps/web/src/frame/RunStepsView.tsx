@@ -315,9 +315,18 @@ function CallTerminal({
         fallbackToReadOnly(showNotice);
         return;
       }
+      if (!data.canTakeover) {
+        pendingAcquireRef.current = null;
+        if (activeLeaseRef.current || streamLeaseRef.current) {
+          const showNotice = !pendingReleaseRef.current;
+          fallbackToReadOnly(showNotice);
+        }
+        return;
+      }
       const pendingAcquire = pendingAcquireRef.current;
       if (!activeLeaseRef.current && pendingAcquire) {
         if (
+          data.canTakeover &&
           data.heldByMe &&
           data.attemptId === pendingAcquire.attemptId &&
           checkedLeaseId === pendingAcquire.leaseId
@@ -360,11 +369,11 @@ function CallTerminal({
         }
         // Ignore a stale poll that started before this tab sent its leaseId header.
         if (checkedLeaseId !== currentLease.leaseId) return;
-        if (data.heldByMe) {
+        if (data.canTakeover && data.heldByMe) {
           pendingReleaseRef.current = false;
           setExpiresAt(data.expiresAt);
           setEndedNotice(false);
-        } else if (!busyRef.current) {
+        } else if (!busyRef.current || !data.canTakeover) {
           const showNotice = !pendingReleaseRef.current;
           fallbackToReadOnly(showNotice);
         }
@@ -379,7 +388,7 @@ function CallTerminal({
         fallbackToReadOnly(false);
         return;
       }
-      if (checkedLeaseId === draining.leaseId && !data.heldByMe && !busyRef.current) {
+      if (!data.canTakeover || (checkedLeaseId === draining.leaseId && !data.heldByMe && !busyRef.current)) {
         fallbackToReadOnly(false);
       }
     },
@@ -490,7 +499,12 @@ function CallTerminal({
         return;
       }
       pendingAcquireRef.current = null;
-      const active = next.interactive && next.heldByMe && next.attemptId === lease.attemptId;
+      const active =
+        next.active &&
+        next.interactive &&
+        next.canTakeover &&
+        next.heldByMe &&
+        next.attemptId === lease.attemptId;
       if (active) {
         takeoverGenRef.current += 1;
         inputQueueGenRef.current += 1;
@@ -715,16 +729,18 @@ function CallTerminal({
 
   const poll = status.data;
   const data = poll?.data;
+  const canTakeover = data?.canTakeover === true;
   const interactiveReady = canQuery && data?.interactive === true && data.attemptId !== null;
   const streamAttemptId = streamLease?.attemptId ?? null;
   const streamLeaseId = streamLease?.leaseId ?? null;
   const ownedByThisTab =
     interactiveReady &&
+    canTakeover &&
     activeLease !== null &&
     data.attemptId === activeLease.attemptId &&
     (poll?.checkedLeaseId === activeLease.leaseId ? data.heldByMe : true);
   const heldByOther = interactiveReady && data.controllerUserId !== null && !ownedByThisTab;
-  const showControls = interactiveReady && (takenOver || data.canTakeover || heldByOther);
+  const showControls = interactiveReady && (canTakeover || heldByOther);
 
   const refetchStatusRef = useRef(status.refetch);
   refetchStatusRef.current = status.refetch;
@@ -846,7 +862,9 @@ function CallTerminal({
           if (!stillOwned()) break;
           const nextStatus = refreshed.data?.data;
           const stillHolding =
-            nextStatus?.interactive === true &&
+            nextStatus?.active === true &&
+            nextStatus.interactive === true &&
+            nextStatus.canTakeover === true &&
             nextStatus.attemptId === streamAttemptId &&
             refreshed.data?.checkedLeaseId === streamLeaseId &&
             nextStatus.heldByMe;
@@ -908,6 +926,7 @@ function CallTerminal({
           const verifiedActive =
             verified.active &&
             verified.interactive &&
+            verified.canTakeover &&
             verified.heldByMe &&
             verified.attemptId === streamAttemptId;
           if (!verifiedActive) {
@@ -954,7 +973,7 @@ function CallTerminal({
       )}
       {showControls && (
         <div className="terminal-takeover__bar">
-          {takenOver ? (
+          {takenOver && canTakeover ? (
             <>
               <span className="terminal-takeover__status" role="status">
                 {shell("terminal.active")}
@@ -998,7 +1017,7 @@ function CallTerminal({
         <TerminalView
           terminal={terminal}
           label={t("step.terminal")}
-          interactive={takenOver && interactiveReady}
+          interactive={takenOver && interactiveReady && canTakeover}
           liveOutput={activeLiveOutput}
           onInput={sendInput}
           onResize={sendResize}
