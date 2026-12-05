@@ -634,6 +634,10 @@ export class RunnerClient {
     // The pieces of one text (a command's output, a harness turn's text) go through one flow each.
     const flows = new Flows(() => [...masks, ...(this.allMasks() ?? [])]);
     const piece = (key: string, text: string) => flows.push(key, text);
+    const flushOutputStream = (key: "stdout" | "stderr") => {
+      const tail = flows.end(key);
+      if (tail) this.send({ type: "output", id, stream: key, chunk: tail }, masks);
+    };
     const flush = () => {
       for (const key of flows.keys()) {
         const tail = flows.end(key);
@@ -670,6 +674,10 @@ export class RunnerClient {
                 this.terminals?.set(id, handle);
               } else {
                 this.terminals?.delete(id);
+                // Drain any bytes buffered by the outbound StreamMasker strictly before closing the
+                // terminal so live SSE subscribers receive the final tail prior to EOF.
+                flushOutputStream("stdout");
+                flushOutputStream("stderr");
               }
               this.send({ type: "output", id, stream: "stdout", chunk: "", terminal: state }, masks);
             },

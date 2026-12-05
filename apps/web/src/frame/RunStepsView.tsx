@@ -414,8 +414,9 @@ function CallTerminal({
   const release = useCallback(async () => {
     const lease = activeLeaseRef.current ?? pendingAcquireRef.current;
     if (!workspaceId || !runId || !lease || busyRef.current) return;
-    // Immediately invalidate any queued/in-flight input chunks from this takeover session.
-    takeoverGenRef.current += 1;
+    // Immediately invalidate any queued/in-flight input chunks from this takeover session,
+    // without incrementing takeoverGenRef yet so an uncertain network error does not permanently
+    // kill the open SSE reader while the server still holds this tab's lease.
     inputQueueGenRef.current += 1;
     inputQueueRef.current = Promise.resolve();
     pendingReleaseRef.current = true;

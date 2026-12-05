@@ -469,7 +469,7 @@ export class RunnerHub {
       return;
     }
     this.pending.delete(frame.id);
-    this.deleteTerminal(frame.id);
+    this.deleteTerminal(frame.id, frame.ok ? "ended" : "lease_ended");
     clearTimeout(p.timer);
     if (frame.ok) p.resolve(frame.data);
     else p.reject(new RunnerCallError(frame.error.code, frame.error.message));
@@ -498,7 +498,12 @@ export class RunnerHub {
     if (ownedTerm && frame.terminal && !(frame.terminal.state === "ready" && frame.terminal.interactive)) {
       ownedTerm.interactive = false;
       ownedTerm.reason = frame.terminal.reason ?? "exited";
-      this.clearTerminalLease(ownedTerm, "ended");
+      const closeReason: TerminalLiveCloseReason =
+        frame.terminal.state === "closed" &&
+        (frame.terminal.reason === undefined || frame.terminal.reason === "exited")
+          ? "ended"
+          : "lease_ended";
+      this.clearTerminalLease(ownedTerm, closeReason);
     }
   }
 
@@ -524,11 +529,11 @@ export class RunnerHub {
     this.closeLiveSubscribers(term, reason);
   }
 
-  private deleteTerminal(requestId: string) {
+  private deleteTerminal(requestId: string, reason: TerminalLiveCloseReason = "lease_ended") {
     const term = this.terminals.get(requestId);
     if (!term) return;
     this.terminals.delete(requestId);
-    this.clearTerminalLease(term, "ended");
+    this.clearTerminalLease(term, reason);
   }
 
   private expireLease(term: ActiveTerminal, now: number) {

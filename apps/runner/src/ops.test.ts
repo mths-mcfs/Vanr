@@ -2,8 +2,9 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { TerminalState } from "@vanr/engine/runner-protocol";
+import type { RunnerFrame, TerminalState } from "@vanr/engine/runner-protocol";
 import { Access } from "./access";
+import { RunnerClient } from "./client";
 import { execOp, type InteractiveTerminalHandle, listOp, type OpContext, ptyAvailable, readOp } from "./ops";
 import { serialize } from "./outbound";
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
@@ -329,4 +330,55 @@ test("interactive request with materialized secrets refuses PTY and emits secret
   expect(states).toEqual([{ state: "closed", interactive: false, reason: "secrets" }]);
   expect(res.stdout).toBe("pipe\n[secret:S]");
   expect(streamed.join("")).not.toContain(SECRET);
+});
+
+test("RunnerClient flushes outbound StreamMasker tail strictly before sending terminal closed frame", async () => {
+  const otherSecret = "CROSS-AGENT-SUPER-SECRET-TOKEN";
+  const otherMasks: [string, string][] = [[otherSecret, "[secret:OTHER]"]];
+  const sent: RunnerFrame[] = [];
+  const fake = Object.create(RunnerClient.prototype) as Record<string, unknown>;
+  Object.assign(fake, {
+    ws: { readyState: WebSocket.OPEN, send: (raw: string) => sent.push(JSON.parse(raw) as RunnerFrame) },
+    inflight: new Map(),
+    terminals: new Map(),
+    maskState: { kind: "known", byAgent: new Map([["agt_other", otherMasks]]), all: otherMasks },
+    heldFrames: [],
+    reading: null,
+    readFailures: 0,
+    secrets: { masks: async () => [] },
+    opts: { log: () => {} },
+  });
+  Reflect.set(fake, "run", async (_op: string, _args: unknown, opCtx: OpContext) => {
+    const handle: InteractiveTerminalHandle = { write: () => true, resize: () => true };
+    opCtx.onTerminal?.(handle, { state: "ready", interactive: true, reason: "pty" });
+    // Emit a short tail (< otherSecret.length) so the cross-agent StreamMasker holds it until flush.
+    opCtx.onOutput?.("stdout", "FINAL-TAIL");
+    opCtx.onTerminal?.(null, { state: "closed", interactive: false, reason: "exited" });
+    return {
+      exitCode: 0,
+      stdout: "FINAL-TAIL",
+      stderr: "",
+      truncated: false,
+      timedOut: false,
+      durationMs: 1,
+      blocked: [],
+    };
+  });
+
+  const onRequest = Reflect.get(fake, "onRequest") as (frame: unknown) => Promise<void>;
+  await onRequest.call(fake, {
+    type: "request",
+    id: "req_tail_1",
+    op: "exec",
+    agent: { id: "agt_0000000012345678", handle: "lia" },
+    stream: true,
+    args: { command: "echo FINAL-TAIL", pty: { cols: 80, rows: 24 }, interactive: true },
+  });
+
+  const summary = sent.map((f) => {
+    if (f.type === "output" && f.terminal) return `terminal:${f.terminal.state}`;
+    if (f.type === "output") return `output:${f.stream}:${f.chunk}`;
+    return f.type;
+  });
+  expect(summary).toEqual(["terminal:ready", "output:stdout:FINAL-TAIL", "terminal:closed", "result"]);
 });

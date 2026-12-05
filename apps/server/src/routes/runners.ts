@@ -809,6 +809,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     deps: AppDeps,
     me: ReturnType<typeof requireMember>,
     runId: string,
+    expectedRunnerId?: string | null,
   ): Promise<{
     runId: string;
     agentId: string;
@@ -830,8 +831,9 @@ export function registerRunners(app: Hono<AppEnv>) {
     }
     const isOperator =
       me.role === "admin" || me.role === "owner" || (initiatedBy !== null && initiatedBy === me.userId);
+    const runnerIdToCheck = expectedRunnerId ?? session.runnerId;
     let runnerAllowed = true;
-    if (isOperator && session.runnerId) {
+    if (isOperator && runnerIdToCheck) {
       const [runner] = await deps.db
         .select({
           pairedByUserId: runners.pairedByUserId,
@@ -839,7 +841,7 @@ export function registerRunners(app: Hono<AppEnv>) {
           revokedAt: runners.revokedAt,
         })
         .from(runners)
-        .where(and(eq(runners.id, session.runnerId), eq(runners.workspaceId, me.workspaceId)));
+        .where(and(eq(runners.id, runnerIdToCheck), eq(runners.workspaceId, me.workspaceId)));
       runnerAllowed = !!runner && !runner.removedAt && !runner.revokedAt && canUseRunner(me, runner);
     }
     const [agentRow] = await deps.db
@@ -1136,13 +1138,17 @@ export function registerRunners(app: Hono<AppEnv>) {
       throw forbidden();
     }
     const params = await parseParams();
-    const target = { attemptId: params.attemptId, runnerId: session.runnerId };
+    const originalRunnerId = session.runnerId;
+    const target = { attemptId: params.attemptId, runnerId: originalRunnerId };
     const releaseTarget = { ...target, leaseId: params.leaseId };
     const encoder = new TextEncoder();
     const formatSseEvent = (chunk: TerminalLiveChunk) =>
       `id: ${chunk.offset}\nevent: output\ndata: ${JSON.stringify(chunk)}\n\n`;
     let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let started = false;
     let closed = false;
+    let normalEnded = false;
+    let pendingNormalEnd = false;
     const queued: TerminalLiveChunk[] = [];
     let deliveryChain: Promise<void> = Promise.resolve();
     let unsubscribe = () => {};
@@ -1150,9 +1156,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     let expiryTimer: ReturnType<typeof setTimeout> | null = null;
     const reqSignal = c.req.raw.signal;
 
-    const closeStreamNow = () => {
-      if (closed) return;
-      closed = true;
+    const stopTimers = () => {
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
@@ -1161,6 +1165,12 @@ export function registerRunners(app: Hono<AppEnv>) {
         clearTimeout(expiryTimer);
         expiryTimer = null;
       }
+    };
+
+    const closeStreamNow = () => {
+      if (closed) return;
+      closed = true;
+      stopTimers();
       reqSignal.removeEventListener("abort", closeStreamNow);
       unsubscribe();
       try {
@@ -1172,38 +1182,41 @@ export function registerRunners(app: Hono<AppEnv>) {
 
     const revalidateStreamAccess = async (requireActiveLease: boolean): Promise<boolean> => {
       if (closed) return false;
-      const nowMs = deps.now().getTime();
-      if (sessionId) {
-        const [sess] = await deps.db
-          .select({ id: schema.sessions.id, expiresAt: schema.sessions.expiresAt })
-          .from(schema.sessions)
-          .where(and(eq(schema.sessions.id, sessionId), eq(schema.sessions.userId, me.userId)));
-        if (!sess || sess.expiresAt.getTime() <= nowMs) return false;
-      }
-      const [memberRow] = await deps.db
-        .select({ role: schema.members.role, handle: schema.members.handle })
-        .from(schema.members)
-        .where(and(eq(schema.members.workspaceId, me.workspaceId), eq(schema.members.userId, me.userId)));
-      if (!memberRow) return false;
-      const freshMe = {
-        workspaceId: me.workspaceId,
-        userId: me.userId,
-        role: memberRow.role,
-        handle: memberRow.handle,
-      };
       try {
-        const access = await resolveTerminalAccess(deps, freshMe, runId);
+        const nowMs = deps.now().getTime();
+        if (sessionId) {
+          const [sess] = await deps.db
+            .select({ id: schema.sessions.id, expiresAt: schema.sessions.expiresAt })
+            .from(schema.sessions)
+            .where(and(eq(schema.sessions.id, sessionId), eq(schema.sessions.userId, me.userId)));
+          if (!sess || sess.expiresAt.getTime() <= nowMs) return false;
+        }
+        const [memberRow] = await deps.db
+          .select({ role: schema.members.role, handle: schema.members.handle })
+          .from(schema.members)
+          .where(and(eq(schema.members.workspaceId, me.workspaceId), eq(schema.members.userId, me.userId)));
+        if (!memberRow) return false;
+        const freshMe = {
+          workspaceId: me.workspaceId,
+          userId: me.userId,
+          role: memberRow.role,
+          handle: memberRow.handle,
+        };
+        const access = await resolveTerminalAccess(deps, freshMe, runId, originalRunnerId);
         if (!access.isAuthorized || access.agentArchived) return false;
         if (requireActiveLease) {
           return (
             access.session.interactive &&
             access.session.attemptId === params.attemptId &&
-            access.session.runnerId === session.runnerId &&
+            access.session.runnerId === originalRunnerId &&
             access.session.controllerUserId === me.userId &&
             access.session.leaseId === params.leaseId
           );
         }
-        return access.session.attemptId === null || access.session.attemptId === params.attemptId;
+        return (
+          access.session.attemptId === null ||
+          (access.session.attemptId === params.attemptId && access.session.runnerId === originalRunnerId)
+        );
       } catch {
         return false;
       }
@@ -1220,13 +1233,19 @@ export function registerRunners(app: Hono<AppEnv>) {
       closeStreamNow();
     };
 
+    const queueDelivery = (step: () => Promise<void> | void) => {
+      deliveryChain = deliveryChain.then(step).catch(() => {
+        revokeAndClose();
+      });
+    };
+
     const enqueueChunk = (chunk: TerminalLiveChunk) => {
       if (closed) return;
-      if (!controller) {
+      if (!started) {
         queued.push(chunk);
         return;
       }
-      deliveryChain = deliveryChain.then(async () => {
+      queueDelivery(async () => {
         if (closed) return;
         const ok = await revalidateStreamAccess(false);
         if (closed) return;
@@ -1247,8 +1266,16 @@ export function registerRunners(app: Hono<AppEnv>) {
         closeStreamNow();
         return;
       }
-      // On normal terminal exit, flush already-queued final chunks through the access gate before EOF.
-      deliveryChain = deliveryChain.then(() => {
+      // On normal terminal exit, stop lease/heartbeat timers immediately so an in-flight or upcoming
+      // heartbeat check does not abort the drain, then flush already-queued final chunks through the
+      // access gate before EOF.
+      normalEnded = true;
+      stopTimers();
+      if (!started) {
+        pendingNormalEnd = true;
+        return;
+      }
+      queueDelivery(() => {
         closeStreamNow();
       });
     };
@@ -1277,10 +1304,10 @@ export function registerRunners(app: Hono<AppEnv>) {
     unsubscribe = sub.unsubscribe;
 
     const scheduleExpiryCheck = (expiresAtIso: string | null) => {
-      if (closed || !expiresAtIso) return;
+      if (closed || normalEnded || !expiresAtIso) return;
       const ms = Math.max(50, Date.parse(expiresAtIso) - deps.now().getTime() + 50);
       expiryTimer = setTimeout(() => {
-        if (closed) return;
+        if (closed || normalEnded) return;
         const st = deps.runners.getTerminalStatus(me.workspaceId, runId, deps.now().getTime());
         if (
           st.interactive &&
@@ -1299,34 +1326,50 @@ export function registerRunners(app: Hono<AppEnv>) {
     const body = new ReadableStream<Uint8Array>({
       start(ctrl) {
         controller = ctrl;
+        started = true;
         if (closed || reqSignal.aborted) {
           closeStreamNow();
+          try {
+            ctrl.close();
+          } catch {
+            // Stream may already be closed.
+          }
           return;
         }
         reqSignal.addEventListener("abort", closeStreamNow, { once: true });
         try {
           ctrl.enqueue(encoder.encode(": connected\n\n"));
-          for (const chunk of sub.initialChunks) {
-            ctrl.enqueue(encoder.encode(formatSseEvent(chunk)));
-          }
         } catch {
           closeStreamNow();
           return;
         }
+        // Route both initial replay chunks and any chunks queued before start() through the serialized
+        // access-revalidation gate so a revocation between request auth and stream start emits zero bytes.
+        for (const chunk of sub.initialChunks) {
+          enqueueChunk(chunk);
+        }
         for (const chunk of queued.splice(0)) {
           enqueueChunk(chunk);
         }
+        if (pendingNormalEnd) {
+          queueDelivery(() => {
+            closeStreamNow();
+          });
+          return;
+        }
         scheduleExpiryCheck(sub.expiresAt);
         heartbeatTimer = setInterval(() => {
-          if (closed) return;
-          deliveryChain = deliveryChain.then(async () => {
-            if (closed) return;
+          if (closed || normalEnded) return;
+          queueDelivery(async () => {
+            if (closed || normalEnded) return;
             const ok = await revalidateStreamAccess(true);
             if (closed) return;
             if (!ok) {
+              if (normalEnded) return;
               revokeAndClose();
               return;
             }
+            if (normalEnded) return;
             try {
               controller?.enqueue(encoder.encode(": keepalive\n\n"));
             } catch {

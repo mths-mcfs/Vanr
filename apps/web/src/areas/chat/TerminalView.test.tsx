@@ -932,4 +932,112 @@ describe("RunStepsView interactive terminal takeover", () => {
     await screen.findByRole("button", { name: "Take over keyboard" });
     view.unmount();
   });
+
+  test("keeps live SSE output streaming after an uncertain release failure when server still holds the lease", async () => {
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+    let failFirstRelease = true;
+    let streamAborted = false;
+    let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let serverState: RunTerminalStatus = {
+      active: true,
+      interactive: true,
+      attemptId: "ta_13",
+      reason: "pty",
+      canTakeover: true,
+      controllerUserId: null,
+      heldByMe: false,
+      expiresAt: null,
+    };
+
+    const view = mountSteps(serverState, {
+      onTakeover: async (body) => {
+        if (body.action === "acquire") {
+          serverState = {
+            ...serverState,
+            controllerUserId: "usr_ana",
+            heldByMe: true,
+            expiresAt: new Date(Date.now() + 120_000).toISOString(),
+          };
+          view.setStatus(serverState, body.leaseId);
+          return serverState;
+        }
+        if (failFirstRelease) {
+          failFirstRelease = false;
+          throw new TypeError("Failed to fetch");
+        }
+        serverState = {
+          ...serverState,
+          controllerUserId: null,
+          heldByMe: false,
+          expiresAt: null,
+        };
+        view.setStatus(serverState, null);
+        return serverState;
+      },
+      onStream: async (_body, signal) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            activeController = controller;
+            const onAbort = () => {
+              streamAborted = true;
+              try {
+                controller.close();
+              } catch {
+                // Already closed.
+              }
+            };
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener("abort", onAbort, { once: true });
+          },
+        });
+        return {
+          body: stream,
+          contentType: "text/event-stream",
+          size: null,
+          fileName: null,
+          blob: async () => new Blob([]),
+        };
+      },
+    });
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    const releaseBtn = await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(activeController).not.toBeNull());
+
+    await act(async () => {
+      activeController?.enqueue(
+        encoder.encode(
+          `id: 15\nevent: output\ndata: ${JSON.stringify({ offset: 15, data: "BEFORE-RELEASE " })}\n\n`,
+        ),
+      );
+    });
+    const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
+    await waitFor(() => expect(termRegion.textContent).toContain("BEFORE-RELEASE "));
+
+    // Trigger uncertain release failure while server still holds the lease.
+    await user.click(releaseBtn);
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Release keyboard" }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+    expect(streamAborted).toBe(false);
+
+    // Live SSE chunks MUST continue arriving and rendering after the failed release!
+    await act(async () => {
+      activeController?.enqueue(
+        encoder.encode(
+          `id: 36\nevent: output\ndata: ${JSON.stringify({ offset: 36, data: "AFTER-FAILED-RELEASE!" })}\n\n`,
+        ),
+      );
+    });
+    await waitFor(() => expect(termRegion.textContent).toContain("AFTER-FAILED-RELEASE!"));
+
+    // Confirmed retry release cleanly aborts the SSE stream.
+    await user.click(screen.getByRole("button", { name: "Release keyboard" }));
+    await screen.findByRole("button", { name: "Take over keyboard" });
+    await waitFor(() => expect(streamAborted).toBe(true));
+    view.unmount();
+  });
 });

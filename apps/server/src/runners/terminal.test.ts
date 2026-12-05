@@ -1614,4 +1614,533 @@ describe("interactive live terminal HTTP endpoints", () => {
       );
     expect(domainRows).toEqual([]);
   }, 20_000);
+
+  test("gates initialChunks replay on demotion before ReadableStream.start and closes with zero bytes leaked", async () => {
+    const fx = await setupFixture();
+    const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
+    const paired = await pairRunner(fx.admin, fx.workspaceId, "initial-chunks-gate-runner");
+    const runner = await connectMockRunner(paired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+
+    const attemptId = newId("ta");
+    const leaseId = "lease-initial-gate";
+    const call = server.deps.runners.call(
+      paired.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const req = await runner.next((f) => f.type === "request");
+    const reqId = req.type === "request" ? req.id : "";
+    runner.send({
+      type: "output",
+      id: reqId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await waitForTerminalStatus(
+      fx.admin,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptId,
+    );
+
+    expect(
+      (
+        await api(fx.admin, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId,
+        })
+      ).status,
+    ).toBe(200);
+    server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptId, "BUFFERED-INITIAL-SECRET\n");
+
+    // Demote admin strictly AFTER withActiveTerminalAgent subscribes (returning initialChunks) and
+    // BEFORE ReadableStream.start() runs: initialChunks MUST go through revalidateStreamAccess().
+    const origTx = server.deps.db.transaction.bind(server.deps.db);
+    let intercepted = false;
+    server.deps.db.transaction = (async (...args: Parameters<typeof origTx>) => {
+      const result = await origTx(...args);
+      if (!intercepted) {
+        intercepted = true;
+        await server.deps.db
+          .update(schema.members)
+          .set({ role: "member" })
+          .where(
+            and(eq(schema.members.workspaceId, fx.workspaceId), eq(schema.members.userId, fx.admin.user.id)),
+          );
+      }
+      return result;
+    }) as typeof server.deps.db.transaction;
+
+    try {
+      const streamRes = await fx.admin.browser.fetch(`${fx.ws}/runs/${runId}/terminal/stream`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ attemptId, leaseId, afterOffset: 0 }),
+      });
+      expect(streamRes.status).toBe(200);
+      const bodyText = await streamRes.text();
+      expect(bodyText).not.toContain("BUFFERED-INITIAL-SECRET");
+    } finally {
+      server.deps.db.transaction = origTx;
+    }
+
+    // Lease must have been released automatically when initial replay failed access revalidation.
+    const statusAfter = server.deps.runners.getTerminalStatus(fx.workspaceId, runId);
+    expect(statusAfter.controllerUserId).toBeNull();
+
+    runner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
+    await call;
+  }, 20_000);
+
+  test("immediately closes SSE with zero drain on runner revocation and revalidates originalRunnerId during normal exit drain", async () => {
+    const fx = await setupFixture();
+    const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
+
+    // Part A: runner disconnect/revocation closes hub with lease_ended -> immediate close, zero drain.
+    const pairedA = await pairRunner(fx.owner, fx.workspaceId, "revoke-immediate-runner");
+    const runnerA = await connectMockRunner(pairedA.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+    const attemptA = newId("ta");
+    const leaseA = "lease-revoke-a";
+    const callA = server.deps.runners.call(
+      pairedA.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId: attemptA,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const callAErr = callA.catch((err: unknown) => err);
+    const reqA = await runnerA.next((f) => f.type === "request");
+    const reqAId = reqA.type === "request" ? reqA.id : "";
+    runnerA.send({
+      type: "output",
+      id: reqAId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await waitForTerminalStatus(
+      fx.owner,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptA,
+    );
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: attemptA,
+          leaseId: leaseA,
+        })
+      ).status,
+    ).toBe(200);
+    const streamA = await fx.owner.browser.fetch(`${fx.ws}/runs/${runId}/terminal/stream`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ attemptId: attemptA, leaseId: leaseA, afterOffset: 0 }),
+    });
+    expect(streamA.status).toBe(200);
+    const readerA = streamA.body?.getReader();
+    const decoder = new TextDecoder();
+    const firstA = await readerA?.read();
+    expect(decoder.decode(firstA?.value ?? new Uint8Array())).toContain(": connected");
+
+    // Push a live chunk and immediately revoke/close the runner connection on the hub before deliveryChain drains.
+    server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptA, "MUST-NOT-DRAIN-ON-REVOKE\n");
+    server.deps.runners.close(pairedA.runnerId, null);
+    let restA = "";
+    for (;;) {
+      const next = await readerA?.read();
+      if (!next || next.done) break;
+      if (next.value) restA += decoder.decode(next.value, { stream: true });
+    }
+    expect(restA).not.toContain("MUST-NOT-DRAIN-ON-REVOKE");
+    expect(await callAErr).toBeInstanceOf(Error);
+
+    // Part B: normal exit clears hub entry (session.runnerId === null), yet revalidateStreamAccess MUST
+    // still check originalRunnerId against the runners table so a revoked runner blocks final chunk drain.
+    const pairedB = await pairRunner(fx.owner, fx.workspaceId, "revoke-drain-runner");
+    const runnerB = await connectMockRunner(pairedB.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+    const attemptB = newId("ta");
+    const leaseB = "lease-revoke-b";
+    const callB = server.deps.runners.call(
+      pairedB.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId: attemptB,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const reqB = await runnerB.next((f) => f.type === "request");
+    const reqBId = reqB.type === "request" ? reqB.id : "";
+    runnerB.send({
+      type: "output",
+      id: reqBId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await waitForTerminalStatus(
+      fx.owner,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptB,
+    );
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: attemptB,
+          leaseId: leaseB,
+        })
+      ).status,
+    ).toBe(200);
+    const streamB = await fx.owner.browser.fetch(`${fx.ws}/runs/${runId}/terminal/stream`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ attemptId: attemptB, leaseId: leaseB, afterOffset: 0 }),
+    });
+    expect(streamB.status).toBe(200);
+    const readerB = streamB.body?.getReader();
+    const firstB = await readerB?.read();
+    expect(decoder.decode(firstB?.value ?? new Uint8Array())).toContain(": connected");
+
+    // Mark runnerB revoked in DB, push final chunk, then end normally (clearing session.runnerId to null).
+    await server.deps.db
+      .update(schema.runners)
+      .set({ revokedAt: new Date() })
+      .where(eq(schema.runners.id, pairedB.runnerId));
+    server.deps.runners.pushTerminalLiveOutput(
+      fx.workspaceId,
+      runId,
+      attemptB,
+      "REVOKED-RUNNER-FINAL-CHUNK\n",
+    );
+    runnerB.send({ type: "result", id: reqBId, ok: true, data: { exitCode: 0 } });
+    await callB;
+    let restB = "";
+    for (;;) {
+      const next = await readerB?.read();
+      if (!next || next.done) break;
+      if (next.value) restB += decoder.decode(next.value, { stream: true });
+    }
+    expect(restB).not.toContain("REVOKED-RUNNER-FINAL-CHUNK");
+  }, 20_000);
+
+  test("fails closed cleanly without stranding SSE when DB access revalidation rejects", async () => {
+    const fx = await setupFixture();
+    const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
+    const paired = await pairRunner(fx.owner, fx.workspaceId, "db-reject-runner");
+    const runner = await connectMockRunner(paired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+
+    const attemptId = newId("ta");
+    const leaseId = "lease-db-reject";
+    const call = server.deps.runners.call(
+      paired.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const req = await runner.next((f) => f.type === "request");
+    const reqId = req.type === "request" ? req.id : "";
+    runner.send({
+      type: "output",
+      id: reqId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await waitForTerminalStatus(
+      fx.owner,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptId,
+    );
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId,
+          leaseId,
+        })
+      ).status,
+    ).toBe(200);
+    const streamRes = await fx.owner.browser.fetch(`${fx.ws}/runs/${runId}/terminal/stream`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ attemptId, leaseId, afterOffset: 0 }),
+    });
+    expect(streamRes.status).toBe(200);
+    const reader = streamRes.body?.getReader();
+    const decoder = new TextDecoder();
+    const first = await reader?.read();
+    expect(decoder.decode(first?.value ?? new Uint8Array())).toContain(": connected");
+
+    // Inject a DB rejection on the next select() call inside revalidateStreamAccess (session/member query).
+    const origSelect = server.deps.db.select.bind(server.deps.db);
+    let injected = false;
+    server.deps.db.select = ((...args: Parameters<typeof origSelect>) => {
+      if (!injected) {
+        injected = true;
+        return {
+          from: () => ({
+            where: () => Promise.reject(new Error("simulated transient db error")),
+          }),
+        };
+      }
+      return origSelect(...args);
+    }) as typeof server.deps.db.select;
+
+    let bodyAfter = "";
+    let closedCleanly = false;
+    try {
+      server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptId, "CHUNK-DURING-DB-ERROR\n");
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const next = await reader?.read();
+        if (!next || next.done) {
+          closedCleanly = true;
+          break;
+        }
+        if (next.value) bodyAfter += decoder.decode(next.value, { stream: true });
+      }
+    } finally {
+      server.deps.db.select = origSelect;
+    }
+
+    expect(injected).toBe(true);
+    expect(closedCleanly).toBe(true);
+    expect(bodyAfter).not.toContain("CHUNK-DURING-DB-ERROR");
+    expect(server.deps.runners.getTerminalStatus(fx.workspaceId, runId).controllerUserId).toBeNull();
+
+    runner.send({ type: "result", id: reqId, ok: true, data: { exitCode: 0 } });
+    await call;
+  }, 20_000);
+
+  test("preserves final chunk drain on pre-start normal exit and when an in-flight heartbeat overlaps normal exit", async () => {
+    const fx = await setupFixture();
+    const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
+
+    // Part A: normal exit arrives AFTER subscribeTerminalLiveOutput and BEFORE ReadableStream.start().
+    const pairedA = await pairRunner(fx.owner, fx.workspaceId, "pre-start-exit-runner");
+    const runnerA = await connectMockRunner(pairedA.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+    const attemptA = newId("ta");
+    const leaseA = "lease-pre-start";
+    const callA = server.deps.runners.call(
+      pairedA.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId: attemptA,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const reqA = await runnerA.next((f) => f.type === "request");
+    const reqAId = reqA.type === "request" ? reqA.id : "";
+    runnerA.send({
+      type: "output",
+      id: reqAId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await waitForTerminalStatus(
+      fx.owner,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptA,
+    );
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: attemptA,
+          leaseId: leaseA,
+        })
+      ).status,
+    ).toBe(200);
+    server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptA, "PRE-START-INITIAL\n");
+
+    const origTx = server.deps.db.transaction.bind(server.deps.db);
+    let intercepted = false;
+    server.deps.db.transaction = (async (...args: Parameters<typeof origTx>) => {
+      const result = await origTx(...args);
+      if (!intercepted) {
+        intercepted = true;
+        // Push one more live chunk and complete the terminal normally BEFORE ReadableStream.start() runs.
+        server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptA, "PRE-START-FINAL\n");
+        runnerA.send({
+          type: "output",
+          id: reqAId,
+          stream: "stdout",
+          chunk: "",
+          terminal: { state: "closed", interactive: false, reason: "exited" },
+        });
+        runnerA.send({ type: "result", id: reqAId, ok: true, data: { exitCode: 0 } });
+        await callA;
+      }
+      return result;
+    }) as typeof server.deps.db.transaction;
+
+    try {
+      const resA = await fx.owner.browser.fetch(`${fx.ws}/runs/${runId}/terminal/stream`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ attemptId: attemptA, leaseId: leaseA, afterOffset: 0 }),
+      });
+      expect(resA.status).toBe(200);
+      const textA = await resA.text();
+      expect(textA).toContain("PRE-START-INITIAL");
+      expect(textA).toContain("PRE-START-FINAL");
+    } finally {
+      server.deps.db.transaction = origTx;
+    }
+
+    // Part B: in-flight heartbeat overlaps final chunk + normal exit -> final chunk STILL drains before EOF.
+    const pairedB = await pairRunner(fx.owner, fx.workspaceId, "heartbeat-overlap-runner");
+    const runnerB = await connectMockRunner(pairedB.credential, [INTERACTIVE_TERMINAL_FEATURE]);
+    const attemptB = newId("ta");
+    const leaseB = "lease-hb-overlap";
+    const callB = server.deps.runners.call(
+      pairedB.runnerId,
+      "exec",
+      { command: "cat", pty: { cols: 80, rows: 24 }, interactive: true },
+      {
+        terminal: {
+          workspaceId: fx.workspaceId,
+          runId,
+          attemptId: attemptB,
+          initiatedBy: fx.owner.user.id,
+        },
+      },
+    );
+    const reqB = await runnerB.next((f) => f.type === "request");
+    const reqBId = reqB.type === "request" ? reqB.id : "";
+    runnerB.send({
+      type: "output",
+      id: reqBId,
+      stream: "stdout",
+      chunk: "",
+      terminal: { state: "ready", interactive: true, reason: "pty" },
+    });
+    await waitForTerminalStatus(
+      fx.owner,
+      fx.ws,
+      runId,
+      (s) => s.interactive === true && s.attemptId === attemptB,
+    );
+    expect(
+      (
+        await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
+          action: "acquire",
+          attemptId: attemptB,
+          leaseId: leaseB,
+        })
+      ).status,
+    ).toBe(200);
+    const resB = await fx.owner.browser.fetch(`${fx.ws}/runs/${runId}/terminal/stream`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ attemptId: attemptB, leaseId: leaseB, afterOffset: 0 }),
+    });
+    expect(resB.status).toBe(200);
+    const readerB = resB.body?.getReader();
+    const decoder = new TextDecoder();
+    const firstB = await readerB?.read();
+    expect(decoder.decode(firstB?.value ?? new Uint8Array())).toContain(": connected");
+
+    // Pause the next select() call (the 2s heartbeat's first DB query) so we deterministically overlap
+    // final chunk + normal exit while the heartbeat's revalidateStreamAccess(true) is mid-flight.
+    let heartbeatEntered = () => {};
+    const waitHeartbeat = new Promise<void>((resolve) => {
+      heartbeatEntered = resolve;
+    });
+    let releaseHeartbeat = () => {};
+    const heartbeatGate = new Promise<void>((resolve) => {
+      releaseHeartbeat = resolve;
+    });
+    const origSelect = server.deps.db.select.bind(server.deps.db);
+    let pausedOnce = false;
+    server.deps.db.select = ((...args: Parameters<typeof origSelect>) => {
+      const builder = origSelect(...args);
+      if (!pausedOnce) {
+        pausedOnce = true;
+        const origFrom = builder.from.bind(builder);
+        builder.from = ((...fromArgs: Parameters<typeof origFrom>) => {
+          const query = origFrom(...fromArgs);
+          const origWhere = query.where.bind(query);
+          query.where = ((...whereArgs: Parameters<typeof origWhere>) => {
+            const p = origWhere(...whereArgs);
+            heartbeatEntered();
+            return heartbeatGate.then(() => p) as ReturnType<typeof origWhere>;
+          }) as typeof query.where;
+          return query;
+        }) as typeof builder.from;
+      }
+      return builder;
+    }) as typeof server.deps.db.select;
+
+    try {
+      await waitHeartbeat;
+      // Heartbeat is now mid-flight awaiting DB. Push final chunk and close terminal normally.
+      server.deps.runners.pushTerminalLiveOutput(
+        fx.workspaceId,
+        runId,
+        attemptB,
+        "HEARTBEAT-OVERLAP-FINAL\n",
+      );
+      runnerB.send({
+        type: "output",
+        id: reqBId,
+        stream: "stdout",
+        chunk: "",
+        terminal: { state: "closed", interactive: false, reason: "exited" },
+      });
+      runnerB.send({ type: "result", id: reqBId, ok: true, data: { exitCode: 0 } });
+      await callB;
+      // Unblock the in-flight heartbeat: it sees the cleared lease, must NOT abort drain, and final chunk arrives!
+      releaseHeartbeat();
+      let restB = "";
+      for (;;) {
+        const next = await readerB?.read();
+        if (!next || next.done) break;
+        if (next.value) restB += decoder.decode(next.value, { stream: true });
+      }
+      expect(restB).toContain("HEARTBEAT-OVERLAP-FINAL");
+    } finally {
+      releaseHeartbeat();
+      server.deps.db.select = origSelect;
+    }
+  }, 20_000);
 });
