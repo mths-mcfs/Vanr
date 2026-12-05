@@ -488,11 +488,20 @@ const storeKey = (store: Store) =>
       : `memory:workspace:${store.workspaceId}`;
 
 /**
+ * Acquires the store-wide advisory transaction lock (`pg_advisory_xact_lock`).
+ * Always acquire BEFORE any `memories` row `.for("update")` lock so concurrent transactions
+ * maintain a single lock order (`agent -> store lock -> memory row`).
+ */
+export async function lockStore(tx: Db | Tx, store: Store): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${storeKey(store)}))`);
+}
+
+/**
  * Is there room for one more non-archived, non-expired item in the store? Locks the store until the end of
  * the transaction (`pg_advisory_xact_lock`); counts scheduled future items toward the quota as well.
  */
 async function ensureRoom(tx: Tx, store: Store, at: Date) {
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${storeKey(store)}))`);
+  await lockStore(tx, store);
   const [n] = await tx
     .select({ n: count() })
     .from(memories)
@@ -637,13 +646,32 @@ export async function changeMemory(
   },
 ): Promise<MemoryRow> {
   if (change.text !== undefined && utf8Bytes(change.text) > MEMORY_ITEM_MAX_BYTES) throw memoryTooBig();
+  const needsStoreLock =
+    Boolean(meta.checkContradiction) || change.archived === false || change.validUntil !== undefined;
   try {
     return await db.transaction(async (tx) => {
-      // Keep the same lock order as `createMemory` and `applyConsolidation` (agent -> store advisory lock -> row)
-      // when checking contradictions inside the transaction.
-      if (meta.checkContradiction && meta.store) {
-        if (meta.store.scope === "agent") await lockActiveAgent(tx, meta.store.agentId);
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${storeKey(meta.store)}))`);
+      // Keep the same lock order as `createMemory`, `supersedeMemory`, and `applyConsolidation`
+      // (`agent -> store advisory lock -> row`) whenever a contradiction check or quota check may run.
+      let lockedStore: Store | null = null;
+      if (needsStoreLock) {
+        let candidateStore = meta.store ?? null;
+        if (!candidateStore) {
+          const [peek] = await tx
+            .select({
+              scope: memories.scope,
+              workspaceId: memories.workspaceId,
+              agentId: memories.agentId,
+              ownerUserId: memories.ownerUserId,
+            })
+            .from(memories)
+            .where(eq(memories.id, id));
+          if (peek) candidateStore = storeOf(peek);
+        }
+        if (candidateStore) {
+          if (candidateStore.scope === "agent") await lockActiveAgent(tx, candidateStore.agentId);
+          await lockStore(tx, candidateStore);
+          lockedStore = candidateStore;
+        }
       }
       const [row] = await tx
         .select()
@@ -651,7 +679,7 @@ export async function changeMemory(
         .where(and(eq(memories.id, id), meta.store ? storeWhere(meta.store) : undefined))
         .for("update");
       if (!row) throw notFound("Memory not found");
-      if (row.scope === "agent" && row.agentId && !(meta.checkContradiction && meta.store)) {
+      if (row.scope === "agent" && row.agentId && !lockedStore) {
         await lockActiveAgent(tx, row.agentId);
       }
       if (meta.expectedSha256 !== undefined && contentSha256(row.text) !== meta.expectedSha256)
@@ -689,8 +717,14 @@ export async function changeMemory(
       if (nextValidFrom && nextValidUntil && nextValidUntil.getTime() <= nextValidFrom.getTime()) {
         throw badRequest("validUntil must be after validFrom", { field: "validUntil" });
       }
-      // Coming back from the archive (unarchive, restore, redo) also takes a place in the store.
-      if (row.archived && effectiveChange.archived === false) await ensureRoom(tx, storeOf(row), at);
+      // Coming back from the archive (unarchive, restore, redo) OR reactivating an expired note
+      // (`validUntil <= at` -> null or future) takes a place in the store and must respect the quota.
+      const wasCounted =
+        !row.archived && (row.validUntil === null || row.validUntil.getTime() > at.getTime());
+      const nextArchived = effectiveChange.archived !== undefined ? effectiveChange.archived : row.archived;
+      const willBeCounted =
+        !nextArchived && (nextValidUntil === null || nextValidUntil.getTime() > at.getTime());
+      if (!wasCounted && willBeCounted) await ensureRoom(tx, storeOf(row), at);
       if (meta.checkContradiction && effectiveChange.text !== undefined) {
         const lockAt = meta.now ? new Date(Math.max(at.getTime(), meta.now().getTime())) : at;
         const conflictFound = await findConflictingMemory(
@@ -781,7 +815,7 @@ export async function restoreMemory(
  * before `at` still return the superseded fact.
  */
 export async function supersedeMemory(
-  db: Db,
+  db: Db | Tx,
   at: Date,
   oldId: string,
   values: NewMemory,
@@ -792,7 +826,18 @@ export async function supersedeMemory(
   },
 ): Promise<{ created: MemoryRow; superseded: MemoryRow }> {
   const nextId = values.id ?? newId("mem");
+  const store =
+    meta.store ??
+    storeOf({
+      scope: values.scope ?? "agent",
+      workspaceId: values.workspaceId,
+      agentId: values.agentId ?? null,
+      ownerUserId: values.ownerUserId ?? null,
+    });
   return db.transaction(async (tx) => {
+    // Always take agent -> store lock BEFORE any memory row `.for("update")` lock to prevent deadlocks.
+    if (store.scope === "agent") await lockActiveAgent(tx, store.agentId);
+    await lockStore(tx, store);
     const [existing] = await tx
       .select({
         id: memories.id,

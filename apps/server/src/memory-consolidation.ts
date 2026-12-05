@@ -4,11 +4,23 @@
 import type { MemoryConsolidation, MemoryConsolidationTier1 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256, MEMORY_ITEM_MAX_BYTES, normalizeMemoryText } from "@vanr/engine/memory";
-import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
+import {
+  contentSha256,
+  MEMORY_ITEM_MAX_BYTES,
+  normalizeMemorySubject,
+  normalizeMemoryText,
+} from "@vanr/engine/memory";
+import { and, asc, count, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { jsonFrom } from "./agent-lab";
-import { changeMemory, createMemory, lockActiveAgent, type MemoryRow, storeWhere } from "./agent-memory";
+import {
+  changeMemory,
+  createMemory,
+  lockActiveAgent,
+  lockStore,
+  type MemoryRow,
+  storeWhere,
+} from "./agent-memory";
 import type { AgentRow } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
@@ -123,11 +135,21 @@ export interface Tier1PrePassResult {
   stats: MemoryConsolidationTier1;
 }
 
+const TIER1_EXACT_DUPLICATE_REASON = "tier1: exact normalized duplicate";
+
+function compareExpiryLongestFirst(a: MemoryRow, b: MemoryRow): number {
+  if (a.validUntil === null && b.validUntil === null) return 0;
+  if (a.validUntil === null) return -1;
+  if (b.validUntil === null) return 1;
+  return b.validUntil.getTime() - a.validUntil.getTime();
+}
+
 /**
  * Tier-1 deterministic pre-pass executed BEFORE Tier-2 LLM synthesis:
+ * 0. Excludes future-scheduled items (`validFrom > at`) so consolidation never pulls future validity forward.
  * 1. Drops items expired past `validUntil`.
  * 2. Drops items superseded in a replacement/supersession chain (`supersededBy` set or replaced by another active item).
- * 3. Merges exact normalized duplicates (same path + normalized text), preserving untrusted provenance.
+ * 3. Merges exact normalized duplicates (same path + normalized `about` + normalized text), preserving untrusted provenance.
  * Reports exact item and byte savings; skips Tier-2 LLM completely when fewer than 2 items remain.
  */
 export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PrePassResult {
@@ -138,8 +160,11 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
   let deduplicated = 0;
   let savedBytes = 0;
 
+  // 0. Exclude future-scheduled notes so consolidation never pulls future validity forward to today.
+  const eligible = read.filter((row) => row.validFrom === null || row.validFrom.getTime() <= at.getTime());
+
   // 1. Expire past-validUntil items deterministically.
-  for (const row of read) {
+  for (const row of eligible) {
     if (row.validUntil !== null && row.validUntil.getTime() <= at.getTime()) {
       decided.push({
         action: "drop",
@@ -179,10 +204,14 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
     active.push(row);
   }
 
-  // 3. Deduplicate exact normalized duplicates (scoped by path so files never merge across paths).
+  // 3. Deduplicate exact normalized duplicates (scoped by path and normalized `about` so distinct subjects never merge).
   const groups = new Map<string, MemoryRow[]>();
   for (const row of active) {
-    const key = `${row.path ?? ""}::${normalizeMemoryText(row.text)}`;
+    const key = JSON.stringify([
+      row.path ?? null,
+      normalizeMemorySubject(row.about),
+      normalizeMemoryText(row.text),
+    ]);
     const bucket = groups.get(key);
     if (bucket) bucket.push(row);
     else groups.set(key, [row]);
@@ -195,12 +224,13 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
       if (only) remaining.push(only);
       continue;
     }
-    // Prefer verified, then pinned, then most recently updated as canonical representative.
+    // Prefer verified, then pinned, then longest-lived (permanent first, else latest validUntil), then most recently updated.
     const canonical =
       [...bucket].sort(
         (a, b) =>
           Number(b.verified) - Number(a.verified) ||
           Number(b.pinned) - Number(a.pinned) ||
+          compareExpiryLongestFirst(a, b) ||
           b.updatedAt.getTime() - a.updatedAt.getTime(),
       )[0] ?? bucket[0];
     if (!canonical) continue;
@@ -209,7 +239,7 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
       sources: bucket.map((r) => r.id),
       path: canonical.path,
       text: canonical.text,
-      reason: "tier1: exact normalized duplicate",
+      reason: TIER1_EXACT_DUPLICATE_REASON,
       untrustedSource: bucket.some((r) => r.untrustedSource),
     });
     deduplicated += bucket.length - 1;
@@ -220,7 +250,7 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
   if (skippedLlm) {
     for (const r of remaining) savedBytes += utf8(r.text);
   }
-  const resolvedItems = read.length - (skippedLlm ? 0 : remaining.length);
+  const resolvedItems = eligible.length - (skippedLlm ? 0 : remaining.length);
 
   return {
     decided,
@@ -236,11 +266,15 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
   };
 }
 
-/** Without a real model: merges only the exact duplicates (the same text, ignoring case). */
+/** Without a real model: merges only the exact duplicates (same path, subject, and text ignoring case). */
 function testConsolidation(read: readonly MemoryRow[]): ProposedItem[] {
   const groups = new Map<string, string[]>();
   for (const r of read) {
-    const key = r.text.trim().toLocaleLowerCase();
+    const key = JSON.stringify([
+      r.path ?? null,
+      normalizeMemorySubject(r.about),
+      r.text.trim().toLocaleLowerCase(),
+    ]);
     groups.set(key, [...(groups.get(key) ?? []), r.id]);
   }
   return [...groups.values()].map((ids) =>
@@ -268,8 +302,13 @@ const agentStore = (agent: AgentRow) => ({
  * longest ago (the window turns between rounds), in path order, up to the cap of items and of bytes. An item that
  * doesn't fit in the bytes left stays out without keeping out the next ones.
  */
-async function readStore(db: Db, agent: AgentRow): Promise<{ read: MemoryRow[]; total: number }> {
-  const where = and(storeWhere(agentStore(agent)), eq(memories.archived, false));
+async function readStore(db: Db, agent: AgentRow, at: Date): Promise<{ read: MemoryRow[]; total: number }> {
+  // Exclude future-scheduled notes (`validFrom > at`) so consolidation never pulls future validity forward to today.
+  const where = and(
+    storeWhere(agentStore(agent)),
+    eq(memories.archived, false),
+    or(isNull(memories.validFrom), lte(memories.validFrom, at)),
+  );
   const [n] = await db.select({ n: count() }).from(memories).where(where);
   const rows = await db
     .select()
@@ -299,7 +338,8 @@ async function readStore(db: Db, agent: AgentRow): Promise<{ read: MemoryRow[]; 
  * without it, the start is rejected before anything is written.
  */
 export async function startConsolidation(deps: AppDeps, me: WorkspaceMember, agent: AgentRow) {
-  const { read, total } = await readStore(deps.db, agent);
+  const at = deps.now();
+  const { read, total } = await readStore(deps.db, agent, at);
   if (read.length < 2)
     throw conflict("memory_consolidation.too_small", "There is nothing to consolidate yet");
   let row: ConsolidationRow | undefined;
@@ -314,7 +354,7 @@ export async function startConsolidation(deps: AppDeps, me: WorkspaceMember, age
         covered: read.length,
         total,
         createdBy: me.userId,
-        createdAt: deps.now(),
+        createdAt: at,
       })
       .returning();
   } catch (err) {
@@ -373,6 +413,7 @@ async function runConsolidation(
       id: r.id,
       path: r.path,
       kind: r.kind,
+      about: r.about,
       untrustedSource: r.untrustedSource,
       updatedAt: r.updatedAt.toISOString(),
       text: r.text,
@@ -453,7 +494,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
       .where(and(eq(memoryConsolidations.id, id), eq(memoryConsolidations.agentId, agent.id)))
       .for("no key update");
     if (row?.status !== "ready") return { row, stale: false, closed: true };
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`memory:agent:${agent.id}`}))`);
+    await lockStore(tx, store);
     const ids = Object.keys(row.bases);
     // Archived sources already invalidate the proposal; locking them can deadlock with a restore.
     const current = ids.length
@@ -474,8 +515,12 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           return !m || m.validUntil === null || m.validUntil.getTime() > at.getTime();
         }),
     );
+    const rescheduledToFuture = current.some(
+      (m) => m.validFrom !== null && m.validFrom.getTime() > at.getTime(),
+    );
     const stale =
       expiredNoLongerStale ||
+      rescheduledToFuture ||
       ids.some((mid) => {
         const m = byId.get(mid);
         return !m || contentSha256(m.text) !== row.bases[mid];
@@ -503,15 +548,29 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
         await changeMemory(tx, at, mid, { archived: true }, { author, op: "archive", reason, store });
       }
       if (item.action === "merge") {
-        // Propagate finite source expirations to the merged replacement (earliest non-null `validUntil`) so
-        // temporary facts never silently live forever after consolidation.
         const sourceRows = item.sources.map((mid) => byId.get(mid)).filter((m): m is MemoryRow => Boolean(m));
         const sourceExpiries = sourceRows.map((s) => s.validUntil).filter((d): d is Date => d !== null);
-        const earliestExpiry =
-          sourceExpiries.length > 0
+        const isExactDuplicateDedup =
+          item.reason === TIER1_EXACT_DUPLICATE_REASON ||
+          (sourceRows.length > 1 &&
+            sourceRows.every(
+              (s) =>
+                s.path === first.path &&
+                normalizeMemorySubject(s.about) === normalizeMemorySubject(first.about) &&
+                normalizeMemoryText(s.text) === normalizeMemoryText(first.text),
+            ) &&
+            normalizeMemoryText(item.text) === normalizeMemoryText(first.text));
+        // Exact-duplicate deduplication preserves permanent (`validUntil: null`) if any duplicate is permanent,
+        // or the latest finite `validUntil` among expiring duplicates so a permanent fact never disappears.
+        // Synthesis merges combining distinct facts keep the earliest finite `validUntil`.
+        const mergedValidUntil = isExactDuplicateDedup
+          ? sourceRows.some((s) => s.validUntil === null) || sourceExpiries.length === 0
+            ? null
+            : sourceExpiries.reduce((max, d) => (d.getTime() > max.getTime() ? d : max))
+          : sourceExpiries.length > 0
             ? sourceExpiries.reduce((min, d) => (d.getTime() < min.getTime() ? d : min))
             : null;
-        const alreadyExpired = earliestExpiry !== null && earliestExpiry.getTime() <= at.getTime();
+        const alreadyExpired = mergedValidUntil !== null && mergedValidUntil.getTime() <= at.getTime();
         const merged = await createMemory(
           tx,
           at,
@@ -527,7 +586,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
             archived: alreadyExpired,
             untrustedSource,
             validFrom: alreadyExpired ? null : at,
-            validUntil: earliestExpiry,
+            validUntil: mergedValidUntil,
             source: "consolidation",
             origin: { by: author, name: null, channel: null, at: at.toISOString() },
           },

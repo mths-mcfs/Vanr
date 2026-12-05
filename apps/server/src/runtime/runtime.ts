@@ -114,8 +114,9 @@ import { matchRule } from "../standing-rules";
 import { purgeReservations } from "../usage-ledger";
 import { BackgroundWork } from "./background";
 import {
-  archiveCompactedSpan,
+  archiveCompactedSpanWithRetry,
   type CompactionEntry,
+  type CompactResult,
   compactMessages,
   computeHistoryBudget,
   HISTORY_FETCH_LIMIT,
@@ -2332,8 +2333,9 @@ export class AgentRuntime implements RuntimePort {
       });
       const archiveScope = (entries: readonly schema.ArchivedCompactionEntry[]) => {
         const baseAudience = live.draftFor ?? (live.person.pinned ? live.person.id : null);
-        // If the compacted span contains requester-scoped search results, never persist it with a shared
-        // (null) audience: restrict recall to the triggering requester (or this run when no person triggered it).
+        // If the compacted span contains requester-scoped blocks (search results, pruned requester-scoped
+        // previews, or recalled restricted archives), never persist it with a shared (null) audience:
+        // restrict recall to the triggering requester (or this run when no person triggered it).
         const audienceUserId =
           baseAudience ??
           (hasRequesterScopedBlocks(entries)
@@ -2348,6 +2350,23 @@ export class AgentRuntime implements RuntimePort {
           sourceChannelId: live.sourceChannelId ?? null,
         };
       };
+      const persistCompactionArchive = (compacted: CompactResult) =>
+        archiveCompactedSpanWithRetry(
+          db,
+          archiveScope(compacted.archivedEntries),
+          compacted,
+          this.deps.now(),
+          {
+            signal: live.controller.signal,
+            onError: (err, attempt) =>
+              log.warn("runtime.compaction_archive_failed", {
+                runId: live.runId,
+                channelId: live.channel.id,
+                attempt,
+                err,
+              }),
+          },
+        );
       let historyEntries = await this.history(live);
       const initialCompacted = await compactMessages({
         entries: historyEntries,
@@ -2355,12 +2374,7 @@ export class AgentRuntime implements RuntimePort {
       });
       if (initialCompacted.compacted) {
         historyEntries = initialCompacted.entries;
-        await archiveCompactedSpan(
-          db,
-          archiveScope(initialCompacted.archivedEntries),
-          initialCompacted,
-          this.deps.now(),
-        );
+        await persistCompactionArchive(initialCompacted);
       }
       const toolCtx: ToolContext = {
         deps: this.deps,
@@ -2715,7 +2729,7 @@ export class AgentRuntime implements RuntimePort {
         });
         if (compacted.compacted) {
           historyEntries = compacted.entries;
-          await archiveCompactedSpan(db, archiveScope(compacted.archivedEntries), compacted, this.deps.now());
+          await persistCompactionArchive(compacted);
         }
         const history = compacted.messages;
         this.emit(live, { type: "run.thinking", turn });
@@ -2852,7 +2866,9 @@ export class AgentRuntime implements RuntimePort {
             );
             if (screen && out.isError) screenFailed = true;
             first = false;
-            outputs.push({
+            const toolResultBlock: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
+              requesterScoped?: true;
+            } = {
               type: "tool_result",
               toolUseId: call.id,
               content: out.content,
@@ -2861,7 +2877,9 @@ export class AgentRuntime implements RuntimePort {
               // The API refuses a toolset action's result that doesn't repeat the family.
               ...(call.toolset ? { toolset: call.toolset } : {}),
               ...(out.images?.length ? { images: out.images } : {}),
-            });
+              ...(out.requesterScoped ? { requesterScoped: true } : {}),
+            };
+            outputs.push(toolResultBlock);
           }
           historyEntries.push({
             message: { role: "user", content: outputs },

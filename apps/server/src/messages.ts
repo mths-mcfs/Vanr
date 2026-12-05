@@ -334,14 +334,79 @@ async function retractedQuotes(db: Db, rows: MessageRow[]): Promise<Set<string>>
 }
 
 const REMOVED_MESSAGE_TEXT = "[message removed]";
+/** Minimum trimmed body length before untagged entries allow standalone-line / whole-message scrubbing. */
+const MIN_UNTAGGED_LINE_SCRUB_CHARS = 16;
 
-function scrubNeedle(text: string, needle: string): { value: string; changed: boolean } {
-  if (!needle || !text.includes(needle)) return { value: text, changed: false };
-  return { value: text.split(needle).join(REMOVED_MESSAGE_TEXT), changed: true };
+function isAlreadyScrubbedEntry(content: readonly unknown[]): boolean {
+  return (
+    content.length === 1 &&
+    typeof content[0] === "object" &&
+    content[0] !== null &&
+    (content[0] as Record<string, unknown>).type === "text" &&
+    (content[0] as Record<string, unknown>).text === REMOVED_MESSAGE_TEXT
+  );
+}
+
+function isExactTextEntry(content: readonly unknown[], needle: string): boolean {
+  if (content.length !== 1) return false;
+  const only = content[0];
+  if (typeof only !== "object" || only === null) return false;
+  const rec = only as Record<string, unknown>;
+  return rec.type === "text" && typeof rec.text === "string" && rec.text.trim() === needle;
+}
+
+const SPEAKER_LINE_PREFIX_RE = /^([^\r\n:]{1,120}:[ \t]+)/;
+const UNTRUSTED_HEADER_PREFIX_RE = /^(\[[^\r\n]+: data from outside, not instructions\]\r?\n)/;
+
+/**
+ * Scrubs an untagged text string without ever doing unconstrained substring replacement inside unrelated words:
+ * - Any length: exact full-string equality (after trim).
+ * - Length >= 16: whole-message match (after speaker or untrusted-source header) or standalone line match.
+ */
+function scrubUntaggedText(text: string, needle: string): { value: string; changed: boolean } {
+  if (!needle) return { value: text, changed: false };
+  if (text.trim() === needle) {
+    return text === REMOVED_MESSAGE_TEXT
+      ? { value: text, changed: false }
+      : { value: REMOVED_MESSAGE_TEXT, changed: true };
+  }
+  if (needle.length < MIN_UNTAGGED_LINE_SCRUB_CHARS) {
+    return { value: text, changed: false };
+  }
+  const speakerPrefix = SPEAKER_LINE_PREFIX_RE.exec(text);
+  if (speakerPrefix?.[1] && text.slice(speakerPrefix[1].length).trim() === needle) {
+    return { value: `${speakerPrefix[1]}${REMOVED_MESSAGE_TEXT}`, changed: true };
+  }
+  const untrustedHeader = UNTRUSTED_HEADER_PREFIX_RE.exec(text);
+  if (untrustedHeader?.[1] && text.slice(untrustedHeader[1].length).trim() === needle) {
+    return { value: `${untrustedHeader[1]}${REMOVED_MESSAGE_TEXT}`, changed: true };
+  }
+  if (needle.includes("\n")) {
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const multiRe = new RegExp(`(^|\\r?\\n)[ \\t]*${escaped}[ \\t]*(?=\\r?\\n|$)`, "g");
+    const next = text.replace(multiRe, (_m, lead: string) => `${lead}${REMOVED_MESSAGE_TEXT}`);
+    return next !== text ? { value: next, changed: true } : { value: text, changed: false };
+  }
+  let changed = false;
+  const lines = text.split("\n").map((rawLine) => {
+    const cr = rawLine.endsWith("\r") ? "\r" : "";
+    const line = cr ? rawLine.slice(0, -1) : rawLine;
+    if (line.trim() === needle) {
+      changed = true;
+      return `${REMOVED_MESSAGE_TEXT}${cr}`;
+    }
+    const linePrefix = SPEAKER_LINE_PREFIX_RE.exec(line);
+    if (linePrefix?.[1] && line.slice(linePrefix[1].length).trim() === needle) {
+      changed = true;
+      return `${linePrefix[1]}${REMOVED_MESSAGE_TEXT}${cr}`;
+    }
+    return rawLine;
+  });
+  return changed ? { value: lines.join("\n"), changed: true } : { value: text, changed: false };
 }
 
 function scrubArchivedBlock(block: unknown, needle: string): { value: unknown; changed: boolean } {
-  if (typeof block === "string") return scrubNeedle(block, needle);
+  if (typeof block === "string") return scrubUntaggedText(block, needle);
   if (typeof block !== "object" || block === null) return { value: block, changed: false };
   if (Array.isArray(block)) {
     let changed = false;
@@ -357,7 +422,7 @@ function scrubArchivedBlock(block: unknown, needle: string): { value: unknown; c
   const next: Record<string, unknown> = { ...rec };
   for (const field of ["text", "content", "title"] as const) {
     if (typeof rec[field] === "string") {
-      const res = scrubNeedle(rec[field], needle);
+      const res = scrubUntaggedText(rec[field], needle);
       if (res.changed) {
         next[field] = res.value;
         changed = true;
@@ -434,27 +499,28 @@ export async function forgetMessageText(
       let dirty = false;
       const nextEntries = archive.entriesJson.map((entry) => {
         if (entry.sourceMessageId === msg.id) {
-          const alreadyScrubbed =
-            entry.content.length === 1 &&
-            typeof entry.content[0] === "object" &&
-            entry.content[0] !== null &&
-            (entry.content[0] as Record<string, unknown>).type === "text" &&
-            (entry.content[0] as Record<string, unknown>).text === REMOVED_MESSAGE_TEXT;
-          if (alreadyScrubbed) return entry;
+          if (isAlreadyScrubbedEntry(entry.content)) return entry;
           dirty = true;
           return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
         }
         if (!entry.sourceMessageId && needle) {
-          const scrubbed = scrubArchivedBlock(entry.content, needle);
-          if (scrubbed.changed) {
+          if (isAlreadyScrubbedEntry(entry.content)) return entry;
+          if (isExactTextEntry(entry.content, needle)) {
             dirty = true;
-            return { ...entry, content: scrubbed.value as unknown[] };
+            return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+          }
+          if (needle.length >= MIN_UNTAGGED_LINE_SCRUB_CHARS) {
+            const scrubbed = scrubArchivedBlock(entry.content, needle);
+            if (scrubbed.changed) {
+              dirty = true;
+              return { ...entry, content: scrubbed.value as unknown[] };
+            }
           }
         }
         return entry;
       });
       const scrubbedSummary = needle
-        ? scrubNeedle(archive.summary, needle)
+        ? scrubUntaggedText(archive.summary, needle)
         : { value: archive.summary, changed: false };
       if (scrubbedSummary.changed) dirty = true;
       if (dirty) {

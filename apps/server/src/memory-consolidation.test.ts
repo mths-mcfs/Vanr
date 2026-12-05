@@ -66,8 +66,10 @@ function remember(
   text: string,
   extra: {
     path?: string;
+    about?: string | null;
     pinned?: boolean;
     untrusted?: boolean;
+    validFrom?: Date | null;
     validUntil?: Date | null;
     replaces?: string | null;
   } = {},
@@ -80,10 +82,12 @@ function remember(
       agentId: agent.id,
       scope: "agent",
       path: extra.path ?? null,
+      about: extra.about ?? null,
       text,
       kind: "fact",
       pinned: extra.pinned ?? false,
       untrustedSource: extra.untrusted ?? false,
+      validFrom: extra.validFrom ?? null,
       validUntil: extra.validUntil ?? null,
       replaces: extra.replaces ?? null,
       source: "manual",
@@ -584,6 +588,132 @@ describe("applying", () => {
     const stillLive = await memoryOf(reactivated.id);
     expect(stillLive.archived).toBe(false);
     expect(stillLive.validUntil?.toISOString()).toBe(future.toISOString());
+  });
+
+  test("Tier-1 exact-duplicate grouping scopes by normalized about so distinct subjects never merge", async () => {
+    const agent = await newAgent("tier1_about");
+    const acme1 = await remember(agent, "Prefers email.", { about: "Acme" });
+    const beta = await remember(agent, "Prefers email.", { about: "Beta" });
+    const preDistinct = runTier1PrePass([acme1, beta], server.deps.now());
+    expect(preDistinct.stats.deduplicated).toBe(0);
+    expect(preDistinct.decided).toHaveLength(0);
+    expect(preDistinct.remaining.map((r) => r.id).sort()).toEqual([acme1.id, beta.id].sort());
+
+    // Same normalized subject (`"Acme"` vs `"  acme "`) DOES deduplicate while `"Beta"` stays untouched.
+    const acme2 = await remember(agent, "  prefers email! ", { about: "  acme " });
+    const preMixed = runTier1PrePass([acme1, acme2, beta], server.deps.now());
+    expect(preMixed.stats.deduplicated).toBe(1);
+    expect(preMixed.decided).toHaveLength(1);
+    expect(preMixed.decided[0]?.sources.sort()).toEqual([acme1.id, acme2.id].sort());
+    expect(preMixed.remaining.map((r) => r.id)).toEqual([beta.id]);
+  });
+
+  test("Tier-1 exact-duplicate dedup preserves permanent validUntil=null and keeps latest finite validUntil", async () => {
+    const agent = await newAgent("tier1_valid_until");
+    const now = new Date("2026-12-10T12:00:00.000Z");
+    const tomorrow = new Date("2026-12-11T12:00:00.000Z");
+    const nextMonth = new Date("2027-01-10T12:00:00.000Z");
+    const depsAtNow = { ...server.deps, now: () => now };
+
+    // Case 1: Permanent duplicate + expiring duplicate -> merged fact stays permanent (validUntil: null).
+    const permanent = await remember(agent, "Office opens at 9.", { about: "hq", validUntil: null });
+    const expiring = await remember(agent, "office opens at 9!", { about: "hq", validUntil: tomorrow });
+    // Case 2: Two finite-expiry duplicates -> merged fact keeps the LATEST validUntil (nextMonth).
+    const finiteSooner = await remember(agent, "Holiday discount applies.", {
+      about: "promo",
+      validUntil: tomorrow,
+    });
+    const finiteLater = await remember(agent, "holiday discount applies", {
+      about: "promo",
+      validUntil: nextMonth,
+    });
+
+    const started = await startConsolidation(depsAtNow, me, agent);
+    await depsAtNow.runtime.settle();
+    const applied = await applyConsolidation(depsAtNow, me, agent, started.id);
+    expect(applied.status).toBe("applied");
+
+    const permAfter = await memoryOf(permanent.id);
+    expect(permAfter.supersededBy).toBeTruthy();
+    if (!permAfter.supersededBy) throw new Error("expected merged permanent id");
+    const mergedPerm = await memoryOf(permAfter.supersededBy);
+    expect(mergedPerm.archived).toBe(false);
+    expect(mergedPerm.validUntil).toBeNull();
+
+    const finiteAfter = await memoryOf(finiteSooner.id);
+    expect(finiteAfter.supersededBy).toBeTruthy();
+    if (!finiteAfter.supersededBy) throw new Error("expected merged finite id");
+    const mergedFinite = await memoryOf(finiteAfter.supersededBy);
+    expect(mergedFinite.archived).toBe(false);
+    expect(mergedFinite.validUntil?.toISOString()).toBe(nextMonth.toISOString());
+    // Ensure all original duplicates were superseded properly.
+    expect((await memoryOf(expiring.id)).supersededBy).toBe(mergedPerm.id);
+    expect((await memoryOf(finiteLater.id)).supersededBy).toBe(mergedFinite.id);
+  });
+
+  test("excludes future-scheduled notes (validFrom > at) from readStore, Tier-1, Tier-2, and apply", async () => {
+    const agent = await newAgent("future_excluded");
+    const now = new Date("2026-12-10T12:00:00.000Z");
+    const nextYear = new Date("2027-01-01T00:00:00.000Z");
+    const depsAtNow = { ...server.deps, now: () => now };
+
+    const activeA = await remember(agent, "Support hours are 9am to 5pm.", { about: "support" });
+    const futureDup = await remember(agent, "Support hours are 9am to 5pm.", {
+      about: "support",
+      validFrom: nextYear,
+    });
+    const futureOther = await remember(agent, "New pricing takes effect in January.", {
+      about: "pricing",
+      validFrom: nextYear,
+    });
+
+    // Only 1 currently-effective note (the 2 future-scheduled notes are excluded) -> too_small!
+    expect(await failure(startConsolidation(depsAtNow, me, agent))).toEqual({
+      status: 409,
+      code: "memory_consolidation.too_small",
+    });
+
+    // Direct Tier-1 pre-pass also excludes future-scheduled notes (never merged with identical active note!).
+    const pre = runTier1PrePass([activeA, futureDup, futureOther], now);
+    expect(pre.decided).toHaveLength(0);
+    expect(pre.remaining.map((r) => r.id)).toEqual([activeA.id]);
+
+    // Add a second active note so consolidation runs; future notes must stay untouched and out of Tier-2 prompt.
+    const activeB = await remember(agent, "Escalations go to on-call.", { about: "ops" });
+    const sentPrompts: string[] = [];
+    const depsWithCapture = {
+      ...depsAtNow,
+      runtime: {
+        ...server.deps.runtime,
+        complete: async (req: { prompt: string }) => {
+          sentPrompts.push(req.prompt);
+          return {
+            ok: true as const,
+            runId: newId("run"),
+            text: JSON.stringify({
+              items: [
+                { action: "keep", sources: [activeA.id] },
+                { action: "keep", sources: [activeB.id] },
+              ],
+            }),
+          };
+        },
+      },
+    };
+    const started = await startConsolidation(depsWithCapture, me, agent);
+    await depsWithCapture.runtime.settle();
+    expect(started.covered).toBe(2);
+    expect(started.total).toBe(2);
+    expect(sentPrompts).toHaveLength(1);
+    expect(sentPrompts[0]).not.toContain(futureDup.id);
+    expect(sentPrompts[0]).not.toContain(futureOther.id);
+
+    const applied = await applyConsolidation(depsWithCapture, me, agent, started.id);
+    expect(applied.status).toBe("applied");
+    const futureDupAfter = await memoryOf(futureDup.id);
+    expect(futureDupAfter.archived).toBe(false);
+    expect(futureDupAfter.validFrom?.toISOString()).toBe(nextYear.toISOString());
+    expect(futureDupAfter.supersededBy).toBeNull();
   });
 });
 

@@ -11,6 +11,7 @@ import { deleteMessage, forgetMessageText, postMessage } from "../messages";
 import type { RunningServer } from "../server";
 import {
   archiveCompactedSpan,
+  archiveCompactedSpanWithRetry,
   assertValidToolPairing,
   type CompactionEntry,
   compactMessages,
@@ -961,8 +962,8 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
           sourceMessageId: postedDel.id,
         },
         {
-          // Pre-fix legacy untagged entry (no sourceMessageId) carrying the deleted body too.
-          message: textMsg("assistant", `Earlier note mentioning ${secretBody} ${"pad ".repeat(80)}`),
+          // Pre-fix legacy untagged entry (no sourceMessageId) carrying the deleted body on its own line.
+          message: textMsg("assistant", `Earlier note:\n${secretBody}\n${"pad ".repeat(80)}`),
           createdAt: "2026-12-02T08:01:00Z",
         },
         {
@@ -1303,5 +1304,439 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(recalled.content).not.toContain(secretOne);
     expect(recalled.content).not.toContain(secretTwo);
     expect(recalled.content).toContain("SURVIVING_SAFE_CONTEXT_3333");
+  });
+
+  test("deleting a short message like 'a' scrubs tagged/exact entries without corrupting 'data' or summary", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "short-scrub", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing short-scrub channel");
+    const { message: shortMsg } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: "a",
+      clientId: null,
+    });
+    const longSample = "standalone-scrub-sample-alpha";
+    const { message: longMsg } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: longSample,
+      clientId: null,
+    });
+
+    const archiveRun = newId("run");
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: null,
+        runId: archiveRun,
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 5 earlier message(s)]",
+        archivedTokenCount: 160,
+        archivedEntries: [
+          // Tagged entry for "a" -> scrubbed cleanly.
+          { role: "user", sourceMessageId: shortMsg.id, content: [{ type: "text", text: "Ana (@ana): a" }] },
+          // Untagged exact-equality entry for "a" -> scrubbed cleanly.
+          { role: "assistant", content: [{ type: "text", text: "  a  " }] },
+          // Untagged unrelated text containing "a" inside words -> MUST stay completely intact!
+          { role: "assistant", content: [{ type: "text", text: "Keep this data intact and readable" }] },
+          // Untagged speaker-prefixed entry matching longSample (>= 16 chars) -> scrubbed cleanly.
+          { role: "user", content: [{ type: "text", text: `Ana (@ana): ${longSample}` }] },
+          // Untagged text with longSample embedded inside a longer word -> MUST stay intact!
+          { role: "assistant", content: [{ type: "text", text: `prefix${longSample}suffix` }] },
+        ],
+      },
+      server.deps.now(),
+    );
+
+    const [shortRow] = await server.deps.db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, shortMsg.id));
+    const [longRow] = await server.deps.db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, longMsg.id));
+    if (!shortRow || !longRow) throw new Error("missing rows");
+    const owner = { workspaceId: workspaceA, userId: anaId, role: "owner" as const, handle: "ana" };
+    await deleteMessage(server.deps, owner, shortRow);
+    await deleteMessage(server.deps, owner, longRow);
+
+    const [saved] = await server.deps.db
+      .select()
+      .from(schema.threadCompactionArchives)
+      .where(eq(schema.threadCompactionArchives.runId, archiveRun));
+    if (!saved) throw new Error("missing archive");
+    // Compaction summary must NOT have every 'a' replaced by [message removed]!
+    expect(saved.summary).toBe("[Context compacted: omitted 5 earlier message(s)]");
+    const texts = saved.entriesJson.map((e) => (e.content[0] as { text?: string } | undefined)?.text);
+    expect(texts).toEqual([
+      "[message removed]",
+      "[message removed]",
+      "Keep this data intact and readable",
+      "Ana (@ana): [message removed]",
+      `prefix${longSample}suffix`,
+    ]);
+  });
+
+  test("CWE-200 multi-pass pruning: pruned requester-scoped tool_result preserves requesterScoped=true across later omission", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "multipass-prune", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing channel");
+    const anaRunId = newId("run");
+    const boardNote = "board-compensation-note-one";
+    const bigSearchBody = `[1] wiki · Payroll · ${boardNote} ${"private details ".repeat(80)}`;
+
+    // Pass 1: prune stale search tool_result (leaving a pruned placeholder preview in surviving entries).
+    const pass1Entries: CompactionEntry[] = [
+      entry(textMsg("user", "Look up board compensation"), "2026-12-03T10:00:00Z"),
+      entry(
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_s1", name: "search", input: { query: "payroll" } }],
+        },
+        "2026-12-03T10:00:05Z",
+      ),
+      entry(
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              toolUseId: "tu_s1",
+              content: bigSearchBody,
+              isError: false,
+              searchResults: [
+                {
+                  type: "search_result",
+                  source: "wiki/payroll.md",
+                  title: "Payroll",
+                  texts: [bigSearchBody],
+                },
+              ],
+            },
+          ],
+        },
+        "2026-12-03T10:00:06Z",
+      ),
+      entry(textMsg("assistant", "Summary ready."), "2026-12-03T10:00:10Z"),
+      entry(textMsg("user", "Follow up question"), "2026-12-03T10:01:00Z"),
+    ];
+
+    const pass1 = await compactMessages({
+      entries: pass1Entries,
+      budgetTokens: 250,
+      keepRecentToolTurns: 0,
+    });
+    expect(pass1.compacted).toBe(true);
+    expect(pass1.prunedToolResults).toBe(1);
+    expect(pass1.omittedMessages).toBe(0);
+    expect(hasRequesterScopedBlocks(pass1.archivedEntries)).toBe(true);
+
+    const prunedBlock = pass1.entries[2]?.message.content[0] as Record<string, unknown> | undefined;
+    expect(prunedBlock?.type).toBe("tool_result");
+    expect(prunedBlock?.searchResults).toBeUndefined();
+    expect(prunedBlock?.requesterScoped).toBe(true);
+    expect(String(prunedBlock?.content ?? "")).toContain(boardNote);
+
+    // Pass 2: later turn forces omission of the earlier pruned tool_result entry.
+    const pass2Entries: CompactionEntry[] = [
+      ...pass1.entries,
+      entry(textMsg("assistant", `Detailed follow up ${"analysis ".repeat(80)}`), "2026-12-03T10:02:00Z"),
+      entry(textMsg("user", "Latest question"), "2026-12-03T10:03:00Z"),
+    ];
+    const pass2 = await compactMessages({ entries: pass2Entries, budgetTokens: 120, keepRecentToolTurns: 0 });
+    expect(pass2.compacted).toBe(true);
+    expect(pass2.omittedMessages).toBeGreaterThanOrEqual(4);
+    // Pruned placeholder carried requesterScoped=true so Pass 2 NEVER downgrades to audienceUserId: null!
+    expect(hasRequesterScopedBlocks(pass2.archivedEntries)).toBe(true);
+
+    const pass2Audience = hasRequesterScopedBlocks(pass2.archivedEntries) ? anaId : null;
+    expect(pass2Audience).toBe(anaId);
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_mp",
+        runId: anaRunId,
+        audienceUserId: pass2Audience,
+        sourceChannelId: null,
+      },
+      pass2,
+      server.deps.now(),
+    );
+
+    // Beto (another user/run) gets ZERO disclosure of the pruned preview!
+    const betoRecall = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_mp", runId: newId("run"), draftFor: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(betoRecall.content).not.toContain(boardNote);
+
+    // Defense-in-depth: even if a legacy archive row with a requesterScoped pruned block had audienceUserId: null,
+    // another run still omits it during formatting.
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_mp_legacy",
+        runId: anaRunId,
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      pass2,
+      server.deps.now(),
+    );
+    const otherRunLegacy = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_mp_legacy", runId: newId("run"), draftFor: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(otherRunLegacy.content).not.toContain(boardNote);
+  });
+
+  test("CWE-200 multi-pass recall re-compaction: recall_compacted_history propagates requesterScoped=true from restricted archives", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "multipass-recall", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing channel");
+    const anaRunId = newId("run");
+    const recalledNote = "recalled-payroll-note-two";
+
+    // Archive #1: Ana's requester-scoped archive (non-null audienceUserId) plus a shared archive.
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_rec",
+        runId: anaRunId,
+        audienceUserId: anaId,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 2 earlier message(s)]",
+        archivedTokenCount: 150,
+        archivedEntries: [
+          {
+            role: "user",
+            createdAt: "2026-12-03T10:00:00Z",
+            content: [{ type: "text", text: `${recalledNote} ${"detail ".repeat(80)}` }],
+          },
+        ],
+      },
+      server.deps.now(),
+    );
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_shared_only",
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 1 earlier message(s)]",
+        archivedTokenCount: 50,
+        archivedEntries: [{ role: "user", content: [{ type: "text", text: "Public team lunch at noon" }] }],
+      },
+      server.deps.now(),
+    );
+
+    // Recalling a purely shared archive does NOT set requesterScoped.
+    const sharedRecall = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_shared_only", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(sharedRecall.content).toContain("Public team lunch at noon");
+    expect(sharedRecall.requesterScoped).toBeUndefined();
+
+    // Ana's same run recalls its restricted archive -> tool result MUST carry requesterScoped: true!
+    const restrictedRecall = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_rec", runId: anaRunId }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: recalledNote },
+    );
+    expect(restrictedRecall.isError).toBe(false);
+    expect(restrictedRecall.content).toContain(recalledNote);
+    expect(restrictedRecall.requesterScoped).toBe(true);
+
+    // Build history carrying that recall_compacted_history tool_result (exactly as runtime.ts does).
+    const recallBlock: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
+      requesterScoped?: true;
+    } = {
+      type: "tool_result",
+      toolUseId: "tu_recall_1",
+      content: restrictedRecall.content,
+      isError: restrictedRecall.isError,
+      ...(restrictedRecall.requesterScoped ? { requesterScoped: true } : {}),
+    };
+
+    // Pass 2: prune the recall_compacted_history tool_result -> archived span AND surviving pruned block stay requesterScoped!
+    const pass2 = await compactMessages({
+      entries: [
+        entry(textMsg("user", "Check earlier details"), "2026-12-03T10:10:00Z"),
+        entry(
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu_recall_1", name: "recall_compacted_history", input: {} }],
+          },
+          "2026-12-03T10:10:05Z",
+        ),
+        entry({ role: "user", content: [recallBlock] }, "2026-12-03T10:10:06Z"),
+        entry(textMsg("assistant", "Got it."), "2026-12-03T10:10:10Z"),
+        entry(textMsg("user", "Next question"), "2026-12-03T10:11:00Z"),
+      ],
+      budgetTokens: 200,
+      keepRecentToolTurns: 0,
+    });
+    expect(pass2.compacted).toBe(true);
+    expect(hasRequesterScopedBlocks(pass2.archivedEntries)).toBe(true);
+
+    // Pass 3: later omission of the pruned recall_compacted_history block STILL keeps requesterScoped=true!
+    const pass3 = await compactMessages({
+      entries: [
+        ...pass2.entries,
+        entry(textMsg("assistant", `Long reply ${"notes ".repeat(90)}`), "2026-12-03T10:12:00Z"),
+        entry(textMsg("user", "Final prompt"), "2026-12-03T10:13:00Z"),
+      ],
+      budgetTokens: 100,
+      keepRecentToolTurns: 0,
+    });
+    expect(pass3.compacted).toBe(true);
+    expect(hasRequesterScopedBlocks(pass3.archivedEntries)).toBe(true);
+
+    // Persist Pass 3 using the runtime's audience rule -> audienceUserId is anaId (never null), so Beto sees nothing.
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_rec",
+        runId: anaRunId,
+        audienceUserId: hasRequesterScopedBlocks(pass3.archivedEntries) ? anaId : null,
+        sourceChannelId: null,
+      },
+      pass3,
+      server.deps.now(),
+    );
+    const betoCheck = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_rec", runId: newId("run"), draftFor: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(betoCheck.content).not.toContain(recalledNote);
+  });
+
+  test("archiveCompactedSpanWithRetry retries once on transient non-FK error and degrades safely without throwing", async () => {
+    const scope = {
+      workspaceId: workspaceA,
+      channelId: channelA.id,
+      threadId: "thr_retry",
+      runId: newId("run"),
+      audienceUserId: null,
+      sourceChannelId: null,
+    };
+    const span = {
+      compacted: true,
+      archiveSummary: "[Context compacted: omitted 1 earlier message(s)]",
+      archivedTokenCount: 20,
+      archivedEntries: [{ role: "user" as const, content: [{ type: "text", text: "Retryable span" }] }],
+    };
+
+    // 1. Fails transiently once, succeeds on retry attempt 2.
+    let calls1 = 0;
+    let logged1 = 0;
+    const recovered = await archiveCompactedSpanWithRetry(server.deps.db, scope, span, server.deps.now(), {
+      onError: () => {
+        logged1++;
+      },
+      persist: async (db, s, c, at) => {
+        calls1++;
+        if (calls1 === 1) throw new Error("transient connection reset");
+        return archiveCompactedSpan(db, s, c, at);
+      },
+    });
+    expect(calls1).toBe(2);
+    expect(logged1).toBe(0);
+    expect(recovered?.inserted).toBe(true);
+
+    // 2. Persistent non-FK failure retries once, invokes onError, and resolves null without throwing.
+    let calls2 = 0;
+    const errors2: Array<{ msg: string; attempt: number }> = [];
+    const degraded = await archiveCompactedSpanWithRetry(server.deps.db, scope, span, server.deps.now(), {
+      onError: (err, attempt) => {
+        errors2.push({ msg: err instanceof Error ? err.message : String(err), attempt });
+      },
+      persist: async () => {
+        calls2++;
+        throw new Error("db unavailable");
+      },
+    });
+    expect(calls2).toBe(2);
+    expect(degraded).toBeNull();
+    expect(errors2).toEqual([{ msg: "db unavailable", attempt: 2 }]);
+
+    // 3. FK error (23503) inside archiveCompactedSpan returns null immediately without retrying or logging.
+    let logged3 = 0;
+    const fkResult = await archiveCompactedSpanWithRetry(
+      server.deps.db,
+      { ...scope, runId: newId("run"), channelId: "ch_nonexistent_fk" },
+      span,
+      server.deps.now(),
+      {
+        onError: () => {
+          logged3++;
+        },
+      },
+    );
+    expect(fkResult).toBeNull();
+    expect(logged3).toBe(0);
+
+    // 4. Aborted signal stops after attempt 1 without retrying and degrades safely.
+    let calls4 = 0;
+    const ac = new AbortController();
+    ac.abort();
+    const aborted = await archiveCompactedSpanWithRetry(
+      server.deps.db,
+      { ...scope, runId: newId("run") },
+      span,
+      server.deps.now(),
+      {
+        signal: ac.signal,
+        persist: async () => {
+          calls4++;
+          throw new Error("aborted mid-insert");
+        },
+      },
+    );
+    expect(calls4).toBe(1);
+    expect(aborted).toBeNull();
   });
 });

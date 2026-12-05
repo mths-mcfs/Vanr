@@ -1131,4 +1131,68 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "PATCH reactivating an expired note (archived=false, validUntil<=now -> null or future) enforces the 10,000-item store quota",
+    async () => {
+      const t = await team();
+      const now = new Date("2026-11-15T12:00:00.000Z");
+      const earlier = new Date("2026-10-15T00:00:00.000Z");
+      const past = new Date("2026-11-01T00:00:00.000Z");
+      const futureIso = "2027-01-01T00:00:00.000Z";
+      clock = now;
+      const origin = { by: null, name: null, channel: null, at: earlier.toISOString() };
+
+      // Insert an expired non-archived note plus MEMORY_STORE_MAX_ITEMS active items in the agent's store.
+      const expired = await createMemory(
+        server.deps.db,
+        earlier,
+        {
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent",
+          text: "Expired temporary note",
+          validFrom: earlier,
+          validUntil: past,
+          origin,
+        },
+        { author: { type: "person", id: t.ana.user.id } },
+      );
+      let firstActiveId = "";
+      for (let i = 0; i < MEMORY_STORE_MAX_ITEMS; i += 1000) {
+        const batch = Array.from({ length: Math.min(1000, MEMORY_STORE_MAX_ITEMS - i) }, (_, k) => ({
+          id: `mem_q${n}_${i + k}`,
+          workspaceId: t.workspaceId,
+          agentId: t.lia,
+          scope: "agent" as const,
+          text: "active",
+          origin,
+          createdAt: now,
+          updatedAt: now,
+        }));
+        if (i === 0 && batch[0]) firstActiveId = batch[0].id;
+        await server.deps.db.insert(schema.memories).values(batch);
+      }
+
+      // Clearing validUntil or pushing it into the future reactivates the expired note -> 409 memory.store_full!
+      const clearRes = await call(t.ana, t.workspaceId, "PATCH", `/memories/${expired.id}`, {
+        validUntil: null,
+      });
+      expect([clearRes.status, clearRes.json.error.code]).toEqual([409, "memory.store_full"]);
+
+      const extendRes = await call(t.ana, t.workspaceId, "PATCH", `/memories/${expired.id}`, {
+        validUntil: futureIso,
+      });
+      expect([extendRes.status, extendRes.json.error.code]).toEqual([409, "memory.store_full"]);
+
+      // Freeing 1 slot allows reactivation to succeed.
+      await ok(call(t.ana, t.workspaceId, "PATCH", `/memories/${firstActiveId}`, { archived: true }));
+      const reactivated = await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${expired.id}`, { validUntil: null }),
+      );
+      expect(reactivated.archived).toBe(false);
+      expect(reactivated.validUntil).toBeNull();
+    },
+    SERVER_TEST_MS * 2,
+  );
 });

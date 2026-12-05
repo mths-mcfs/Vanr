@@ -10,6 +10,7 @@ import {
   type Author,
   changeMemory,
   createMemory,
+  lockStore,
   type MemoryRow,
   type Store,
   storeWhere,
@@ -185,6 +186,10 @@ async function apply(
   // given to a note that had none, makes it change another file.
   const expectedPath = { expectedPath: row.path };
 
+  // Acquire the store advisory lock BEFORE any `.for("update")` row lock so lock order is always
+  // `agent -> store lock -> memory row lock` (matching `createMemory`, `changeMemory`, and `applyConsolidation`).
+  await lockStore(deps.db, store);
+
   if (resolution === "keep_both" && row.path !== null && row.conflictingMemoryId) {
     const [conflicting] = await deps.db
       .select({
@@ -212,6 +217,7 @@ async function apply(
       const conflictingId = row.conflictingMemoryId;
       const replacesId = row.replaces && row.replaces !== conflictingId ? row.replaces : null;
       return deps.db.transaction(async (inner) => {
+        await lockStore(inner, store);
         let replacedRow: MemoryRow | undefined;
         if (replacesId) {
           const [found] = await inner
@@ -264,6 +270,7 @@ async function apply(
       const conflictingId = row.conflictingMemoryId;
       // Lock both rows in deterministic id order and verify ALL preconditions before performing EITHER write.
       return deps.db.transaction(async (inner) => {
+        await lockStore(inner, store);
         const lockIds = [...new Set([targetId, conflictingId])].sort();
         const lockedRows = await inner
           .select()
@@ -310,6 +317,7 @@ async function apply(
   switch (row.op) {
     case "create": {
       return deps.db.transaction(async (inner) => {
+        await lockStore(inner, store);
         // What replaces a lesson confined to its channel stays confined with it.
         const [replaced] = row.replaces
           ? await inner

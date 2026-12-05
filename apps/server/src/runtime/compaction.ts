@@ -188,11 +188,17 @@ async function countBlockTokens(block: ModelContent, count: TokenCounter): Promi
 const hasToolUse = (m: ModelMessage): boolean => m.content.some((c) => c.type === "tool_use");
 const hasToolResult = (m: ModelMessage): boolean => m.content.some((c) => c.type === "tool_result");
 
+type ToolResultBlock = Extract<ModelContent, { type: "tool_result" }>;
+type AnnotatedToolResultBlock = ToolResultBlock & { requesterScoped?: boolean };
+
+function isRequesterScopedToolResult(block: ToolResultBlock): boolean {
+  return (
+    (block.searchResults?.length ?? 0) > 0 || (block as AnnotatedToolResultBlock).requesterScoped === true
+  );
+}
+
 /** Builds a concise, deterministic structured placeholder for a pruned `tool_result` block. */
-function pruneToolResultBlock(
-  block: Extract<ModelContent, { type: "tool_result" }>,
-  toolName: string,
-): Extract<ModelContent, { type: "tool_result" }> {
+function pruneToolResultBlock(block: ToolResultBlock, toolName: string): AnnotatedToolResultBlock {
   const singleLine = block.content.replace(/\s+/g, " ").trim();
   const preview =
     singleLine.length > PRUNE_PREVIEW_CHARS ? `${singleLine.slice(0, PRUNE_PREVIEW_CHARS - 1)}…` : singleLine;
@@ -201,12 +207,14 @@ function pruneToolResultBlock(
   if (block.images?.length) extras.push(`images=${block.images.length}`);
   const extraPart = extras.length > 0 ? `, ${extras.join(", ")}` : "";
   const placeholder = `[pruned tool_result: tool=${toolName}, id=${block.toolUseId}, status=${block.isError ? "error" : "ok"}, chars=${block.content.length}${extraPart}, preview=${JSON.stringify(preview)}]`;
+  const requesterScoped = isRequesterScopedToolResult(block);
   return {
     type: "tool_result",
     toolUseId: block.toolUseId,
     content: placeholder,
     isError: block.isError,
     ...(block.toolset ? { toolset: block.toolset } : {}),
+    ...(requesterScoped ? { requesterScoped: true } : {}),
   };
 }
 
@@ -517,8 +525,8 @@ export interface CompactionArchiveScope {
 }
 
 /**
- * Returns true if any archived entry carries `search_result` blocks or `tool_result.searchResults`
- * (which may hold passages scoped to the triggering requester's wider visibility rather than the whole channel).
+ * Returns true if any archived entry carries `search_result` blocks, `tool_result.searchResults`,
+ * or a `requesterScoped: true` marker (e.g. pruned requester-scoped previews or recalled restricted archives).
  */
 export function hasRequesterScopedBlocks(entries: readonly ArchivedCompactionEntry[]): boolean {
   for (const entry of entries) {
@@ -526,7 +534,10 @@ export function hasRequesterScopedBlocks(entries: readonly ArchivedCompactionEnt
       if (typeof block !== "object" || block === null) continue;
       const rec = block as Record<string, unknown>;
       if (rec.type === "search_result") return true;
-      if (rec.type === "tool_result" && Array.isArray(rec.searchResults) && rec.searchResults.length > 0) {
+      if (
+        rec.type === "tool_result" &&
+        ((Array.isArray(rec.searchResults) && rec.searchResults.length > 0) || rec.requesterScoped === true)
+      ) {
         return true;
       }
     }
@@ -579,6 +590,35 @@ export async function archiveCompactedSpan(
     if (pgCode(err) === "23503") return null;
     throw err;
   }
+}
+
+/**
+ * Best-effort wrapper around `archiveCompactedSpan` for live agent runs: retries once on a transient
+ * non-FK insert error (idempotent via `(runId, spanHash)`), then logs and degrades safely without
+ * failing the live run.
+ */
+export async function archiveCompactedSpanWithRetry(
+  db: Db,
+  scope: CompactionArchiveScope,
+  compacted: Pick<CompactResult, "compacted" | "archivedEntries" | "archivedTokenCount" | "archiveSummary">,
+  at: Date,
+  opts: {
+    signal?: AbortSignal;
+    onError?: (err: unknown, attempt: number) => void;
+    persist?: typeof archiveCompactedSpan;
+  } = {},
+): Promise<{ id: string; inserted: boolean } | null> {
+  const persist = opts.persist ?? archiveCompactedSpan;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      return await persist(db, scope, compacted, at);
+    } catch (err) {
+      if (attempt === 1 && !opts.signal?.aborted) continue;
+      opts.onError?.(err, attempt);
+      return null;
+    }
+  }
+  return null;
 }
 
 /**

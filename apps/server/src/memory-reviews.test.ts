@@ -12,6 +12,7 @@ import {
   changeMemory,
   createMemory,
   findConflictingMemory,
+  lockStore,
   memoriesAt,
   memoryVersionsOf,
 } from "./agent-memory";
@@ -879,5 +880,67 @@ describe("memory reviews", () => {
     expect(await code(approveReview(depsT2, ana, futureConflictRev.id, "supersede"))).toBe(
       "memory_review.changed",
     );
+  });
+
+  test("lockStore serializes review apply before row locks without deadlocking concurrent store writes", async () => {
+    const t1 = new Date("2026-10-10T00:00:00Z");
+    const t2 = new Date("2026-10-11T00:00:00Z");
+    const depsT2 = { ...server.deps, now: () => t2 };
+
+    const oldFact = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        about: "lock-order-test",
+        text: "SLAs require response in 4 hours.",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const rev = await review({
+      op: "create",
+      path: null,
+      about: "lock-order-test",
+      text: "SLAs require response in 2 hours.",
+      conflictingMemoryId: oldFact.id,
+      conflictingBaseSha256: contentSha256(oldFact.text),
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+
+    // Verify lockStore executes cleanly in a transaction and concurrent approveReview + createMemory complete cleanly.
+    await server.deps.db.transaction(async (tx) => {
+      await lockStore(tx, { scope: "agent", workspaceId, agentId });
+    });
+    const [approved, created] = await Promise.all([
+      approveReview(depsT2, ana, rev.id, "supersede"),
+      createMemory(
+        server.deps.db,
+        t2,
+        {
+          workspaceId,
+          agentId,
+          scope: "agent",
+          about: "lock-order-sibling",
+          text: "Escalations go to #ops.",
+          validFrom: t2,
+          origin: { at: t2.toISOString(), by: null, channel: null, name: null },
+        },
+        { author: { type: "person", id: ana.userId } },
+      ),
+    ]);
+    expect(approved.status).toBe("approved");
+    expect(created.archived).toBe(false);
+    const [oldAfter] = await server.deps.db
+      .select()
+      .from(schema.memories)
+      .where(eq(schema.memories.id, oldFact.id));
+    expect(oldAfter?.archived).toBe(true);
+    expect(oldAfter?.supersededBy).toBe(approved.resultMemoryId);
   });
 });

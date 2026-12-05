@@ -62,6 +62,7 @@ import { channelNameOf, postMessage, reactionsFor } from "../messages";
 import { notifyReaction } from "../notify-sources";
 import { queueSend } from "../outbox";
 import { resolveFilters } from "../search-index";
+import { hasRequesterScopedBlocks } from "./compaction";
 import { linksIn } from "./preview";
 
 const {
@@ -327,6 +328,8 @@ export interface ToolResult {
   searchResults?: SearchResultBlock[];
   /** Images that go to the model after the text (the cloud screen's shot); they don't go to the database. */
   images?: ToolImage[];
+  /** True when the output includes requester-scoped content that must never be re-archived as shared. */
+  requesterScoped?: boolean;
   /** What the call read from outside, found only when it ran (a search that brought an email): raises the flag. */
   reads?: RiskReason[];
   /** An error that came back from the outside service (a command that ran and failed): its effect key stays. */
@@ -1242,9 +1245,10 @@ function formatArchivedBlock(block: unknown, includeRestrictedSearch: boolean): 
   if (rec.type === "tool_result") {
     const id = typeof rec.toolUseId === "string" ? rec.toolUseId : "";
     const hasSearchResults = Array.isArray(rec.searchResults) && rec.searchResults.length > 0;
-    // Defense-in-depth (CWE-200): search results may include passages visible only to the triggering
-    // requester; never expose snippets or searchResults from another run's shared archive.
-    if (hasSearchResults && !includeRestrictedSearch) {
+    const isRequesterScoped = hasSearchResults || rec.requesterScoped === true;
+    // Defense-in-depth (CWE-200): search results and recalled requester-scoped content may include passages
+    // visible only to the triggering requester; never expose snippets or searchResults from another run's shared archive.
+    if (isRequesterScoped && !includeRestrictedSearch) {
       return `[tool_result ${id}: omitted (requester-scoped search)]`;
     }
     const body = typeof rec.content === "string" ? rec.content : JSON.stringify(rec.content ?? "");
@@ -1339,6 +1343,7 @@ export const recallCompactedHistory = define({
     const needle = input.query?.toLocaleLowerCase() ?? "";
     const sections: string[] = [];
     let anyArchive = false;
+    let hasRestrictedAudience = false;
     let hitScanCap = false;
     const SCAN_BATCH = 50;
     const MAX_SCAN_BATCHES = 20;
@@ -1383,6 +1388,12 @@ export const recallCompactedHistory = define({
           continue;
         }
         const lines = matched.length > 0 ? matched : rendered.slice(0, 3);
+        if (
+          archive.audienceUserId !== null ||
+          (includeRestrictedSearch && hasRequesterScopedBlocks(archive.entriesJson))
+        ) {
+          hasRestrictedAudience = true;
+        }
         sections.push(
           `Archive ${archive.id} (${archive.tokenCount} tokens, ${archive.createdAt.toISOString()})\n${archive.summary}\n${lines.join("\n")}`,
         );
@@ -1411,7 +1422,8 @@ export const recallCompactedHistory = define({
         ? `\n\n[Scanned the ${SCAN_BATCH * MAX_SCAN_BATCHES} most recent archives; older archives exist beyond this window.]`
         : "";
     const text = `${sections.join("\n\n---\n\n")}${suffix}`;
-    return ctx.redact ? ctx.redact(text) : text;
+    const content = ctx.redact ? ctx.redact(text) : text;
+    return hasRestrictedAudience ? { content, requesterScoped: true } : content;
   },
 });
 
@@ -1670,6 +1682,7 @@ export async function runTool(
             isError: !!out.isError,
             ...(out.searchResults?.length ? { searchResults: out.searchResults } : {}),
             ...(out.images?.length ? { images: out.images } : {}),
+            ...(out.requesterScoped ? { requesterScoped: true } : {}),
           };
     if (typeof out !== "string") {
       for (const r of out.reads ?? []) ctx.risk.raise(r);
@@ -1838,6 +1851,7 @@ export async function runToolNoWait(
             isError: !!out.isError,
             ...(out.searchResults?.length ? { searchResults: out.searchResults } : {}),
             ...(out.images?.length ? { images: out.images } : {}),
+            ...(out.requesterScoped ? { requesterScoped: true } : {}),
           };
     if (typeof out !== "string" && out.reads?.length) {
       for (const r of out.reads) {
