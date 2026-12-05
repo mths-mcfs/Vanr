@@ -48,6 +48,38 @@ const RUN_PANEL = "run-panel";
 
 const SidebarChoice = z.enum(["shown", "hidden"]);
 
+interface DesktopHostState {
+  readonly active: boolean;
+  readonly platform: string | null;
+}
+
+function readDesktopHost(): DesktopHostState {
+  if (typeof document === "undefined") return { active: false, platform: null };
+  const root = document.documentElement;
+  const active = root.dataset.vanrDesktop === "1";
+  const platform = active ? (root.dataset.vanrPlatform ?? null) : null;
+  return { active, platform };
+}
+
+function useDesktopHost(): DesktopHostState {
+  const [host, setHost] = useState<DesktopHostState>(() => readDesktopHost());
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const sync = () => {
+      const next = readDesktopHost();
+      setHost((prev) => (prev.active === next.active && prev.platform === next.platform ? prev : next));
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-vanr-desktop", "data-vanr-platform"],
+    });
+    return () => observer.disconnect();
+  }, []);
+  return host;
+}
+
 export function Frame() {
   const params: Record<string, unknown> = useParams({ strict: false });
   const workspaceId = typeof params.workspaceId === "string" ? params.workspaceId : "";
@@ -123,6 +155,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   const workspaceId = workspace.id;
   const scope = { workspaceId };
 
+  const desktop = useDesktopHost();
   const docked = useMediaQuery(DOCKED_SIDEBAR_QUERY);
   const [hidden, setHidden] = useState(
     () => readStored(store, STORAGE_KEYS.sidebar, SidebarChoice) === "hidden",
@@ -272,11 +305,16 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
 
   return (
     <FrameLayoutContext.Provider value={layout}>
-      <div className="frame" data-sidebar={docked ? (hidden ? "hidden" : "docked") : "drawer"}>
+      <div
+        className="frame"
+        data-sidebar={docked ? (hidden ? "hidden" : "docked") : "drawer"}
+        data-desktop={desktop.active ? "true" : undefined}
+        data-desktop-platform={desktop.active && desktop.platform ? desktop.platform : undefined}
+      >
         <button type="button" className="app-skip" onClick={focusContent}>
           {t("skip")}
         </button>
-        <div className="frame__window" aria-hidden="true" />
+        {!desktop.active && <div className="frame__window" aria-hidden="true" />}
         {docked ? (
           <aside className="frame__sidebar" aria-label={t("sidebar.label")}>
             {sidebar}

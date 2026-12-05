@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserPolicy } from "@vanr/engine/browser-policy";
 import {
+  CODE_MODE_FEATURE,
   INTERACTIVE_TERMINAL_FEATURE,
   type RunnerFrame,
   runnerFrame,
@@ -222,6 +223,14 @@ test("every frame the runner sends passes the engine schema, and the runner acce
       push({ type: "terminal.resize", requestId: "req_unknown_stale", cols: 80, rows: 24 });
     }
     await ok("code.eval", { code: "6 * 7" });
+    const latestHello = hellos.at(-1);
+    expect(latestHello?.type === "hello" && latestHello.codeMode).toBe(true);
+    expect(latestHello?.type === "hello" && latestHello.features.includes(CODE_MODE_FEATURE)).toBe(true);
+    await ok("code.mode", {
+      code: 'await write("cm.txt", "hello"); const r = await read("cm.txt"); const u = await undo(); return { text: r.content, reverted: u.revertedCount };',
+      timeoutSeconds: 15,
+      policy: { mode: "auto", rules: [], sandboxed: false },
+    });
     await ok("write", { path: "a.txt", content: "x" });
     await ok("read", { path: "a.txt" });
     await ok("list", { path: "." });

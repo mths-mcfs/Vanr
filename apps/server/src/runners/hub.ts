@@ -6,6 +6,7 @@ import type { RunTerminalReason } from "@vanr/contract";
 import { newId } from "@vanr/engine/ids";
 import {
   type AgentRef,
+  CODE_MODE_FEATURE,
   type HarnessEvent,
   INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
@@ -183,6 +184,7 @@ interface CallOptions {
 export class RunnerHub {
   private readonly sockets = new Map<string, RunnerSocket>();
   private readonly features = new Map<string, readonly string[]>();
+  private readonly codeModes = new Map<string, boolean>();
   private readonly pending = new Map<string, Pending>();
   private readonly terminals = new Map<string, ActiveTerminal>();
   private readonly busy = new Map<string, number>();
@@ -246,6 +248,11 @@ export class RunnerHub {
     return this.features.get(runnerId)?.includes(feature) ?? false;
   }
 
+  /** Whether the connected runner explicitly opted in to local Code Mode (`codeMode: true`). */
+  hasCodeMode(runnerId: string): boolean {
+    return this.codeModes.get(runnerId) === true;
+  }
+
   isOnline(runnerId: string): boolean {
     return this.sockets.has(runnerId);
   }
@@ -255,10 +262,19 @@ export class RunnerHub {
   }
 
   /** Registers the runner's connection and returns the previous one (which must be rejected with `replaced`). */
-  register(runnerId: string, ws: RunnerSocket, features: readonly string[] = []): RunnerSocket | null {
+  register(
+    runnerId: string,
+    ws: RunnerSocket,
+    features: readonly string[] = [],
+    opts: { codeMode?: boolean } = {},
+  ): RunnerSocket | null {
     const previous = this.sockets.get(runnerId) ?? null;
     this.sockets.set(runnerId, ws);
     this.features.set(runnerId, features);
+    this.codeModes.set(
+      runnerId,
+      opts.codeMode !== undefined ? opts.codeMode : features.includes(CODE_MODE_FEATURE),
+    );
     if (previous) this.failAll(runnerId, "offline", "The runner reconnected");
     return previous && previous !== ws ? previous : null;
   }
@@ -269,6 +285,7 @@ export class RunnerHub {
     if (!id || this.sockets.get(id) !== ws) return false;
     this.sockets.delete(id);
     this.features.delete(id);
+    this.codeModes.delete(id);
     this.failAll(id, "offline", "The runner went offline");
     return true;
   }

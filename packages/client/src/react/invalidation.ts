@@ -135,6 +135,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listChannelThreads", { channelId: p.channelId ?? channelOf(ctx) }),
     ],
   },
+  "channel.created": { keys: (_p, ctx) => [ws(ctx)("listChannels"), ws(ctx)("getDms")] },
   "channel.unread": { keys: (_p, ctx) => [ws(ctx)("listChannels"), ws(ctx)("getDms")] },
   "channel.budget": { keys: (_p, ctx) => [ws(ctx)("listChannels")] },
 

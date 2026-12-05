@@ -16,7 +16,9 @@ import {
 import { dirname, join } from "node:path";
 import {
   type AgentRef,
+  type ApprovalPolicyFrame,
   type CodeEvalResult,
+  type CodeModeResult,
   type ExecResult,
   type ListResult,
   type NetworkPolicyFrame,
@@ -28,9 +30,10 @@ import {
   type TerminalState,
 } from "@vanr/engine/runner-protocol";
 import { plainTerminal } from "@vanr/engine/terminal";
-import { type Access, protectedPath, RunnerError, WALK_MAX } from "./access";
+import { type Access, inside, protectedPath, RunnerError, real, WALK_MAX } from "./access";
 import { cliEnv, noPlanEnv } from "./cli";
 import { evaluate } from "./code-eval";
+import { type CodeModeExtraOptions, runCodeMode } from "./code-mode";
 import {
   type CommandSandbox,
   fsPolicy,
@@ -146,10 +149,16 @@ export async function sandboxed(
     domains: string[];
     network: NetworkPolicyFrame;
     signal?: AbortSignal;
+    /** Fail closed even when the environment configured `sandbox: off`. */
+    requireSandbox?: boolean;
   },
 ): Promise<Wrapped | null> {
   const status = ctx.sandbox.status();
-  if (status.state === "off") return null;
+  if (status.state === "off") {
+    if (input.requireSandbox)
+      throw new RunnerError("sandbox_not_ready", status.reason ?? "Live OS sandbox is required");
+    return null;
+  }
   if (!isolated(status))
     throw new RunnerError("sandbox_not_ready", status.reason ?? "No sandbox in this environment");
   const { unchecked, ...fs } = fsPolicy(ctx.policy, input);
@@ -176,9 +185,9 @@ const uncheckedNote = (paths: readonly string[] = []) =>
  */
 export function agentEnv(
   root: string,
-  add: { secrets?: Record<string, string>; internal?: Record<string, string> },
+  add: { secrets?: Record<string, string>; internal?: Record<string, string>; tmpDir?: string },
 ): Record<string, string> {
-  const tmp = join(root, ".tmp");
+  const tmp = add.tmpDir ?? join(root, ".tmp");
   mkdirSync(tmp, { recursive: true, mode: 0o700 });
   const env = cliEnv({ secrets: add.secrets, internal: { TMPDIR: tmp, ...add.internal } });
   for (const k of SESSION_ENV) delete env[k];
@@ -200,26 +209,52 @@ export async function execOp(
     pty?: { cols: number; rows: number };
     /** Opt-in interactive PTY: keeps stdin open for keyboard takeover when no secrets are materialized. */
     interactive?: boolean;
+    /** Grace window between SIGTERM and SIGKILL on timeout/abort (defaults to 3000 ms). */
+    killGraceMs?: number;
+    /** Require live OS sandbox isolation even if `sandbox: off` is set in the environment. */
+    requireSandbox?: boolean;
+    /** Extra readable directories to mount into the sandbox (e.g. isolated Code Mode scratchDir). */
+    extraReadable?: string[];
+    /** Explicit writable directories overriding the default workspace folders. */
+    writable?: string[];
+    /** Additional read-denied paths enforced by the OS sandbox. */
+    denyRead?: string[];
+    /** Additional write-denied paths enforced by the OS sandbox. */
+    denyWrite?: string[];
+    /** Explicit TMPDIR override (avoids touching `<agentRoot>/.tmp` when isolated scratch is used). */
+    tmpDir?: string;
   },
 ): Promise<ExecResult> {
   ctx.access.requireTool("commands");
   const root = ctx.access.agentRoot(ctx.agent);
-  const cwd = args.cwd ? ctx.access.resolve(ctx.agent, args.cwd) : root;
+  const extraReadable = (args.extraReadable ?? []).map((p) => real(p));
+  let cwd = root;
+  if (args.cwd) {
+    const candidate = real(args.cwd);
+    if (extraReadable.some((dir) => inside(candidate, dir))) cwd = candidate;
+    else cwd = ctx.access.resolve(ctx.agent, args.cwd);
+  }
   if (!existsSync(cwd)) throw new RunnerError("not_found", `${args.cwd} does not exist`);
   if (!statSync(cwd).isDirectory()) throw new RunnerError("bad_request", `${args.cwd} is not a folder`);
   const network = args.network ?? NO_NETWORK;
   const folders = [root, ...ctx.access.foldersFor(ctx.agent)];
   const win = process.platform === "win32";
+  if (win && args.requireSandbox) {
+    throw new RunnerError("sandbox_not_ready", "Live OS sandbox is not available on Windows");
+  }
   const wrapped = win
     ? null
     : await sandboxed(ctx, {
         command: args.command,
-        readable: folders,
-        writable: folders,
+        readable: [...folders, ...extraReadable],
+        writable: args.writable ?? folders,
         liberated: folders.slice(1),
+        denyRead: args.denyRead,
+        denyWrite: args.denyWrite,
         domains: domainsFor(network),
         network,
         signal: ctx.signal,
+        requireSandbox: args.requireSandbox,
       });
   const secrets = ctx.agent
     ? await ctx.secrets.materialize(ctx.agent, root, ctx.signal).catch((err) => {
@@ -237,7 +272,11 @@ export async function execOp(
   const timeoutMs = (args.timeoutSeconds ?? 60) * 1000;
   try {
     return await new Promise<ExecResult>((resolve) => {
-      const env = agentEnv(root, { secrets: secrets.env, internal: noPlanEnv(root) });
+      const env = agentEnv(root, {
+        secrets: secrets.env,
+        internal: noPlanEnv(root),
+        tmpDir: args.tmpDir,
+      });
       // With secrets, no PTY: colors in a terminal can split a secret with escape sequences, which the live masking
       // reads as plain text and wouldn't recognize. Piped, programs print it whole and the masking holds.
       const pty = args.pty && ptyAvailable() && secrets.masks.length === 0 ? args.pty : null;
@@ -287,7 +326,7 @@ export async function execOp(
       };
       const stop = () => {
         kill("SIGTERM");
-        setTimeout(() => kill("SIGKILL"), 3000).unref();
+        setTimeout(() => kill("SIGKILL"), args.killGraceMs ?? 3000).unref();
       };
       const timer = setTimeout(() => {
         timedOut = true;
@@ -508,6 +547,21 @@ export async function codeEvalOp(
     masks,
     signal: ctx.signal,
   });
+}
+
+export async function codeModeOp(
+  ctx: OpContext,
+  args: {
+    code: string;
+    timeoutSeconds: number;
+    policy?: ApprovalPolicyFrame;
+    network?: NetworkPolicyFrame;
+    maxCalls?: number;
+  },
+  masks: () => [string, string][],
+  extra?: CodeModeExtraOptions,
+): Promise<CodeModeResult> {
+  return runCodeMode(ctx, args, masks, extra);
 }
 
 export async function readOp(ctx: OpContext, args: { path: string; maxBytes?: number }): Promise<ReadResult> {

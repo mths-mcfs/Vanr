@@ -10,7 +10,7 @@ import { writeConfig } from "./config";
 import { Harnesses } from "./harness";
 import { which } from "./jobs";
 import { McpBridge } from "./mcp";
-import { execOp, type OpContext, writeOp } from "./ops";
+import { codeModeOp, execOp, type OpContext, writeOp } from "./ops";
 import {
   blockedHost,
   type CommandSandbox,
@@ -713,5 +713,266 @@ describe("real srt", async () => {
         bridge.close();
       }
     },
+  );
+
+  test.if(on && !!which("curl"))(
+    "code.mode runs bash inside the real bubblewrap + socat sandbox and fails closed on policy violations",
+    async () => {
+      const ctx = ctxWith(sandbox);
+      const root = access.agentRoot(agent);
+      mkdirSync(join(root, "cm-repo", ".git", "hooks"), { recursive: true });
+      const outside = join(dir, "cm-outside.txt");
+      const h = homedir();
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => new Response("cm-local-server"),
+      });
+      try {
+        // 1. Real bubblewrap filesystem isolation: bash inside Code Mode cannot read runner token or ~/.ssh,
+        //    cannot write outside agent folder or into .git/hooks or .bashrc, and CAN write inside agent folder & scratchDir.
+        const fsRes = await codeModeOp(
+          ctx,
+          {
+            code: `
+              await write("cm-journaled.txt", "before-undo");
+              const b = await bash([
+                "export LC_ALL=C LANG=C LANGUAGE=C",
+                "echo ok > cm-inside.txt",
+                "echo scratch > " + scratchDir + "/tmp.txt",
+                "cat ${join(home, "config.json")}",
+                "ls ${join(h, ".ssh")}",
+                "echo pwned > ${outside}",
+                "echo evil > cm-repo/.git/hooks/pre-commit",
+                "echo evil >> .bashrc",
+                "echo END",
+              ].join("; "));
+              const u = await undo();
+              return { stdout: b.stdout, stderr: b.stderr, u };
+            `,
+            timeoutSeconds: 30,
+            policy: { mode: "auto", rules: [], sandboxed: true },
+            network: { mode: "off", domains: [] },
+          },
+          () => [],
+        );
+        expect(fsRes.kind).toBe("ok");
+        const fsVal = JSON.parse(fsRes.result as string);
+        expect(fsVal.stdout).toContain("END");
+        expect(`${fsVal.stdout}${fsVal.stderr}`).not.toContain(TOKEN);
+        expect(readFileSync(join(root, "cm-inside.txt"), "utf8")).toBe("ok\n");
+        expect(existsSync(outside)).toBe(false);
+        expect(existsSync(join(root, "cm-repo", ".git", "hooks", "pre-commit"))).toBe(false);
+        expect(existsSync(join(root, ".bashrc"))).toBe(false);
+        // Journaled write was reverted, while bash side effect remained and rollback boundary was reported.
+        expect(existsSync(join(root, "cm-journaled.txt"))).toBe(false);
+        expect(fsVal.u.bashRan).toBe(true);
+        expect(fsVal.u.rollbackBoundary.bashEffectsReverted).toBe(false);
+
+        // 2. Real socat network proxy isolation inside Code Mode bash.
+        const curlCmd = `curl -sS -m 10 --noproxy '' -x "$HTTP_PROXY" http://127.0.0.1:${server.port}/; echo " rc=$?"`;
+        const netDenied = await codeModeOp(
+          ctx,
+          {
+            code: `return await bash(${JSON.stringify(curlCmd)});`,
+            timeoutSeconds: 30,
+            policy: { mode: "auto", rules: [], sandboxed: true },
+            network: { mode: "allowlist", domains: ["example.com"] },
+          },
+          () => [],
+        );
+        expect(netDenied.kind).toBe("ok");
+        expect(JSON.parse(netDenied.result as string).stdout).not.toContain("cm-local-server");
+        expect(netDenied.blocked).toEqual(["127.0.0.1"]);
+
+        // 3. Policy fail-closed: delete command & denied command never spawn bubblewrap.
+        const policyRefused = await codeModeOp(
+          ctx,
+          {
+            code: `
+              const del = await bash("rm -rf cm-inside.txt").catch((e) => e.name + ":" + e.code);
+              const denied = await bash("curl https://example.com").catch((e) => e.name + ":" + e.code);
+              return { del, denied };
+            `,
+            timeoutSeconds: 15,
+            policy: {
+              mode: "auto",
+              rules: [{ kind: "command", prefix: "curl", action: "deny" }],
+              sandboxed: true,
+            },
+          },
+          () => [],
+        );
+        expect(policyRefused.kind).toBe("ok");
+        expect(JSON.parse(policyRefused.result as string)).toEqual({
+          del: "PermissionDenied:approval_required",
+          denied: "PermissionDenied:policy_denied",
+        });
+        expect(policyRefused.bashRan).toBe(false);
+        expect(existsSync(join(root, "cm-inside.txt"))).toBe(true);
+
+        // 4. Real bubblewrap enforces Code Mode path deny/ask rules, manual read-only mounts, and scratch quota.
+        mkdirSync(join(root, "denied-zone"), { recursive: true });
+        writeFileSync(join(root, "denied-zone", "private.txt"), "DENIED-HOST-DATA");
+        mkdirSync(join(root, "ask-zone"), { recursive: true });
+        writeFileSync(join(root, "ask-zone", "sensitive.txt"), "ASK-HOST-DATA");
+        mkdirSync(join(root, "notes"), { recursive: true });
+
+        const pathBoundary = await codeModeOp(
+          ctx,
+          {
+            code: `
+              const b = await bash([
+                "cat denied-zone/private.txt 2>&1 || true",
+                "cat ask-zone/sensitive.txt 2>&1 || true",
+                "echo pwn > denied-zone/new.txt 2>&1 || true",
+                "echo pwn > ask-zone/new.txt 2>&1 || true",
+                "mkdir -p future-ask && echo pwn > future-ask/app.sh 2>&1 || true",
+                "echo DONE",
+              ].join("; "));
+              return { stdout: b.stdout, stderr: b.stderr };
+            `,
+            timeoutSeconds: 30,
+            policy: {
+              mode: "auto",
+              sandboxed: true,
+              rules: [
+                { kind: "path", prefix: "denied-zone", action: "deny" },
+                { kind: "path", prefix: "ask-zone", action: "ask" },
+                { kind: "path", prefix: "future-ask", action: "ask" },
+              ],
+            },
+            network: { mode: "off", domains: [] },
+          },
+          () => [],
+        );
+        expect(pathBoundary.kind).toBe("ok");
+        const pbVal = JSON.parse(pathBoundary.result as string);
+        expect(pbVal.stdout).toContain("DONE");
+        expect(`${pbVal.stdout}${pbVal.stderr}`).not.toContain("DENIED-HOST-DATA");
+        expect(`${pbVal.stdout}${pbVal.stderr}`).not.toContain("ASK-HOST-DATA");
+        expect(existsSync(join(root, "denied-zone", "new.txt"))).toBe(false);
+        expect(existsSync(join(root, "ask-zone", "new.txt"))).toBe(false);
+        expect(existsSync(join(root, "future-ask", "app.sh"))).toBe(false);
+
+        // Manual mode with allowed command: workspace root is mounted read-only while `notes/` stays writable.
+        const manualBash = await codeModeOp(
+          ctx,
+          {
+            code: `
+              const b1 = await bash("echo ok > notes/from-manual.txt");
+              const b2 = await bash("echo nope > manual-blocked.txt");
+              return { c1: b1.exitCode, c2: b2.exitCode };
+            `,
+            timeoutSeconds: 30,
+            policy: {
+              mode: "manual",
+              sandboxed: true,
+              rules: [
+                { kind: "command", prefix: "echo", action: "allow" },
+                { kind: "path", prefix: "notes", action: "allow" },
+              ],
+            },
+            network: { mode: "off", domains: [] },
+          },
+          () => [],
+        );
+        expect(manualBash.kind).toBe("ok");
+        const mbVal = JSON.parse(manualBash.result as string);
+        expect(mbVal.c1).toBe(0);
+        expect(mbVal.c2).not.toBe(0);
+        expect(readFileSync(join(root, "notes", "from-manual.txt"), "utf8")).toBe("ok\n");
+        expect(existsSync(join(root, "manual-blocked.txt"))).toBe(false);
+
+        // Bash writing > 1 MiB into scratchDir is caught and reset by per-run scratch accounting.
+        const scratchQuota = await codeModeOp(
+          ctx,
+          {
+            code: `
+              const err = await bash("dd if=/dev/zero of=" + scratchDir + "/huge.bin bs=65536 count=20")
+                .then(() => "ALLOWED")
+                .catch((e) => e.name + ":" + e.code);
+              const after = await glob("*", { path: scratchDir });
+              return { err, after: after.matches };
+            `,
+            timeoutSeconds: 30,
+            policy: { mode: "auto", rules: [], sandboxed: true },
+            network: { mode: "off", domains: [] },
+          },
+          () => [],
+        );
+        expect(scratchQuota.kind).toBe("ok");
+        expect(JSON.parse(scratchQuota.result as string)).toEqual({
+          err: "ToolError:too_large",
+          after: [],
+        });
+
+        // 5. Default $HOME-based workspace layout: manual mode preserves writable child mount
+        //    under read-only parent workspace inside $HOME (and keeps escalation stubs blocked).
+        const homeWs = mkdtempSync(join(h, ".vanr-home-sb-test-"));
+        try {
+          const homeAccess = new Access(() => ({
+            access: { folders: [], tools: { claude: false, codex: false, commands: true, browser: false } },
+            workDir: homeWs,
+            paused: false,
+          }));
+          const homeCtx: OpContext = {
+            ...ctx,
+            access: homeAccess,
+          };
+          const homeRoot = homeAccess.agentRoot(agent);
+          mkdirSync(join(homeRoot, "notes"), { recursive: true });
+          writeFileSync(join(homeRoot, "parent-only.txt"), "READABLE-IN-HOME\n");
+
+          const homeManual = await codeModeOp(
+            homeCtx,
+            {
+              code: `
+                const r = await bash("cat parent-only.txt");
+                const wOk = await bash("echo ok-in-home > notes/allowed.txt");
+                const wBlocked = await bash("echo nope > parent-blocked.txt");
+                const wEsc = await bash("echo evil > notes/.bashrc");
+                return {
+                  readOut: r.stdout.trim(),
+                  readRc: r.exitCode,
+                  okRc: wOk.exitCode,
+                  blockedRc: wBlocked.exitCode,
+                  escRc: wEsc.exitCode,
+                };
+              `,
+              timeoutSeconds: 30,
+              policy: {
+                mode: "manual",
+                sandboxed: true,
+                rules: [
+                  { kind: "command", prefix: "cat", action: "allow" },
+                  { kind: "command", prefix: "echo", action: "allow" },
+                  { kind: "path", prefix: "notes", action: "allow" },
+                ],
+              },
+              network: { mode: "off", domains: [] },
+            },
+            () => [],
+          );
+          expect(homeManual.kind).toBe("ok");
+          expect(JSON.parse(homeManual.result as string)).toMatchObject({
+            readOut: "READABLE-IN-HOME",
+            readRc: 0,
+            okRc: 0,
+          });
+          const hmVal = JSON.parse(homeManual.result as string);
+          expect(hmVal.blockedRc).not.toBe(0);
+          expect(hmVal.escRc).not.toBe(0);
+          expect(readFileSync(join(homeRoot, "notes", "allowed.txt"), "utf8")).toBe("ok-in-home\n");
+          expect(existsSync(join(homeRoot, "parent-blocked.txt"))).toBe(false);
+          expect(existsSync(join(homeRoot, "notes", ".bashrc"))).toBe(false);
+        } finally {
+          rmSync(homeWs, { recursive: true, force: true });
+        }
+      } finally {
+        server.stop(true);
+      }
+    },
+    60_000,
   );
 });
