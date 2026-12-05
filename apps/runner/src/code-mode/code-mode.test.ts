@@ -2,18 +2,24 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sealSecret } from "@vanr/contract";
+import { judgePath, normalizePath } from "@vanr/engine/command-policy";
 import {
   type ApprovalPolicyFrame,
   type CodeModeResult,
@@ -24,13 +30,22 @@ import {
 import { Access, inside } from "../access";
 import { codeModeOp, type OpContext } from "../ops";
 import { serialize } from "../outbound";
-import { type CommandSandbox, defaultPolicyContext, sandboxOff } from "../sandbox";
+import { type CommandSandbox, defaultPolicyContext, sandboxOff, type WrapInput } from "../sandbox";
 import { maskBytesPrefix, SecretStore } from "../secrets";
+import {
+  atomicWriteFileSafe,
+  ConcurrentFileConflictError,
+  fileModeBits,
+  sha256Hex,
+  unlinkVerifiedFileSafe,
+} from "./fs-safe";
 import {
   type CodeModeExtraOptions,
   childEnv,
   compileGlob,
   compileSafeRegex,
+  compileSafeRegexMatcher,
+  createIsolatedScratchDir,
   cutUtf8Bytes,
   RunnerCodeHost,
   RunnerCodeSandbox,
@@ -1194,5 +1209,318 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
     expect(v.mixed.content).toBe("a");
     expect(Buffer.byteLength(v.mixed.content, "utf8")).toBe(1);
     expect(v.mixed.truncated).toBe(true);
+  });
+});
+
+describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)", () => {
+  test("Round 2 #2: manual-mode mounts reject symlinked/file/protected allow targets and command-policy handles backslash paths", async () => {
+    // 1. Platform-aware path matching in command-policy.ts.
+    expect(normalizePath("C:\\Work\\Agent\\secrets\\k.txt")).toBe("c:/Work/Agent/secrets/k.txt");
+    const winPolicy = {
+      mode: "auto" as const,
+      sandboxed: true,
+      rules: [{ kind: "path" as const, prefix: "C:\\Work\\Agent\\secrets", action: "deny" as const }],
+    };
+    expect(judgePath("c:/Work/Agent/secrets/k.txt", winPolicy).kind).toBe("deny");
+    expect(judgePath("C:\\Work\\Agent\\secrets2\\k.txt", winPolicy).kind).toBe("run");
+    const relWinPolicy = {
+      mode: "auto" as const,
+      sandboxed: true,
+      rules: [{ kind: "path" as const, prefix: "secrets\\sub", action: "deny" as const }],
+    };
+    expect(judgePath("secrets/sub/a.txt", relWinPolicy).kind).toBe("deny");
+
+    // 2. Manual-mode mount selection rejects symlinks (both escaping and pointing to denied dirs),
+    //    regular files, and protected escalation directories, mounting ONLY real authorized dirs.
+    let capturedFs: WrapInput["fs"] | null = null;
+    const capturingSandbox: CommandSandbox = {
+      status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
+      wrap: async (input) => {
+        capturedFs = input.fs;
+        return { command: input.command, blocked: () => [], release: () => {} };
+      },
+      close: async () => {},
+    };
+    const { ctx, root } = makeEnv({ sandbox: capturingSandbox });
+    const outsideDir = mkdtempSync(join(baseDir, "outside-allow-"));
+    mkdirSync(join(root, "real-notes"), { recursive: true });
+    mkdirSync(join(root, "denied-dir"), { recursive: true });
+    mkdirSync(join(root, ".vscode"), { recursive: true });
+    writeFileSync(join(root, "regular-file.txt"), "not a dir");
+    symlinkSync(outsideDir, join(root, "link-outside"));
+    symlinkSync(join(root, "denied-dir"), join(root, "link-denied"));
+
+    const res = await runCm(ctx, `return await bash("echo ok");`, {
+      policy: {
+        mode: "manual",
+        sandboxed: true,
+        rules: [
+          { kind: "command", prefix: "echo", action: "allow" },
+          { kind: "path", prefix: "denied-dir", action: "deny" },
+          { kind: "path", prefix: "real-notes", action: "allow" },
+          { kind: "path", prefix: "link-outside", action: "allow" },
+          { kind: "path", prefix: "link-denied", action: "allow" },
+          { kind: "path", prefix: "regular-file.txt", action: "allow" },
+          { kind: "path", prefix: ".vscode", action: "allow" },
+        ],
+      },
+    });
+    expect(res.kind).toBe("ok");
+    expect(capturedFs).not.toBeNull();
+    const allowWrite = (capturedFs as unknown as WrapInput["fs"]).allowWrite;
+    expect(allowWrite).toContain(join(root, "real-notes"));
+    expect(allowWrite).not.toContain(outsideDir);
+    expect(allowWrite).not.toContain(join(root, "link-outside"));
+    expect(allowWrite).not.toContain(join(root, "denied-dir"));
+    expect(allowWrite).not.toContain(join(root, "link-denied"));
+    expect(allowWrite).not.toContain(join(root, "regular-file.txt"));
+    expect(allowWrite).not.toContain(join(root, ".vscode"));
+  });
+
+  test("Round 2 #3 & #4: undo() preserves intervening chmod and full-revision commit guard blocks in-place same-inode saves", async () => {
+    const { ctx, root } = makeEnv();
+    const docPath = join(root, "perm-doc.txt");
+    writeFileSync(docPath, "v0\n", { mode: 0o600 });
+
+    const scratch = mkdtempSync(join(tmpdir(), "cm-r2-undo-"));
+    try {
+      const host = new RunnerCodeHost({
+        ctx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      const sig = new AbortController().signal;
+
+      expect(
+        (await host.dispatch("edit", { path: "perm-doc.txt", oldText: "v0", newText: "v1" }, sig)).ok,
+      ).toBe(true);
+      // Intervening permission change (`chmod 0o644`) with identical content and inode.
+      chmodSync(docPath, 0o644);
+
+      const undoReply = await host.dispatch("undo", {}, sig);
+      expect(undoReply.ok).toBe(true);
+      const u = (undoReply as { ok: true; value: Record<string, unknown> }).value;
+      expect(u.revertedCount).toBe(0);
+      expect(u.skippedCount).toBe(1);
+      expect(u.remainingCount).toBe(1);
+      expect((u.skipped as { path: string; reason: string }[])[0]).toMatchObject({
+        path: "perm-doc.txt",
+        reason: "modified_externally",
+      });
+      expect((u.rollbackBoundary as { journaledFileOpsReverted: boolean }).journaledFileOpsReverted).toBe(
+        false,
+      );
+      // Both content AND the intervening chmod MUST be preserved untouched!
+      expect(readFileSync(docPath, "utf8")).toBe("v1\n");
+      expect(fileModeBits(statSync(docPath).mode)).toBe(0o644);
+
+      // Direct commit guard check: same-inode, same-size, same-mode IN-PLACE content overwrite MUST fail commit!
+      const inplacePath = join(root, "inplace.txt");
+      writeFileSync(inplacePath, "AAAA", { mode: 0o600 });
+      const stBefore = statSync(inplacePath, { bigint: true });
+      const staleRev = {
+        dev: stBefore.dev,
+        ino: stBefore.ino,
+        size: stBefore.size,
+        mode: fileModeBits(stBefore.mode),
+        sha256: sha256Hex(Buffer.from("AAAA")),
+      };
+      // Overwrite IN PLACE (same inode, same size 4, same mode 0o600, different bytes "BBBB").
+      const fd = openSync(inplacePath, constants.O_WRONLY | constants.O_TRUNC);
+      try {
+        writeSync(fd, Buffer.from("BBBB"));
+      } finally {
+        closeSync(fd);
+      }
+      expect(() =>
+        atomicWriteFileSafe({
+          root,
+          targetPath: inplacePath,
+          displayPath: "inplace.txt",
+          bytes: Buffer.from("CCCC"),
+          mode: 0o600,
+          expectedRevision: staleRev,
+        }),
+      ).toThrow(ConcurrentFileConflictError);
+      expect(() =>
+        unlinkVerifiedFileSafe({
+          root,
+          targetPath: inplacePath,
+          displayPath: "inplace.txt",
+          expectedRevision: staleRev,
+        }),
+      ).toThrow(ConcurrentFileConflictError);
+      expect(readFileSync(inplacePath, "utf8")).toBe("BBBB");
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("Round 2 #5: edit rejects oversized expansion before allocating and chunked NFA honors mid-line cancellation", async () => {
+    const { ctx, root } = makeEnv();
+    // 50,000 occurrences of "a" replaced by 5,000-byte strings would allocate ~250 MB if unchecked upfront.
+    writeFileSync(join(root, "expand.txt"), "a".repeat(50_000));
+    const t0 = performance.now();
+    const res = await runCm(
+      ctx,
+      `return await edit("expand.txt", "a", "x".repeat(5000), { replaceAll: true }).catch((e) => e.name + ":" + e.code);`,
+    );
+    expect(res.kind).toBe("ok");
+    expect(JSON.parse(res.result as string)).toBe("ToolError:too_large");
+    expect(performance.now() - t0).toBeLessThan(2_000);
+    expect(readFileSync(join(root, "expand.txt"), "utf8").length).toBe(50_000);
+
+    // Chunked NFA checks `checkLive` mid-line on very long lines and stops immediately when cancelled.
+    const matcher = compileSafeRegexMatcher("a+b+c+d+e+$", true);
+    let checks = 0;
+    const stopErr = new Error("stopped-mid-line");
+    await expect(
+      matcher.testAsync(`${"a".repeat(200_000)}!`, () => {
+        checks++;
+        if (checks >= 3) throw stopErr;
+      }),
+    ).rejects.toThrow("stopped-mid-line");
+    expect(checks).toBe(3);
+  });
+
+  test("Round 2 #6: glob and grep sort and truncate strictly on masked filenames (zero raw-name ordering leak)", async () => {
+    const lowSecret = ["aaa", "mask", "ord", "111111"].join("-");
+    const highSecret = ["zzz", "mask", "ord", "222222"].join("-");
+
+    const runOrderProbe = async (secretVal: string) => {
+      const { ctx, root } = makeEnv();
+      writeFileSync(join(root, "middle.txt"), "hit-here\n");
+      writeFileSync(join(root, `${secretVal}-note.txt`), "hit-here\n");
+      const r = await runCm(
+        ctx,
+        `
+        const all = await glob("*.txt");
+        const first = await glob("*.txt", { maxResults: 1 });
+        const hit = await grep("hit-here", { maxMatches: 1 });
+        return { all: all.matches, first: first.matches, hitPath: hit.matches[0]?.path };
+        `,
+        { masks: () => [[secretVal, "[secret:ORD]"]] },
+      );
+      expect(r.kind).toBe("ok");
+      return JSON.parse(r.result as string);
+    };
+
+    const lowRes = await runOrderProbe(lowSecret);
+    const highRes = await runOrderProbe(highSecret);
+    // Ordering and single-item limit cutoff MUST be identical whether raw secret starts with "aaa" or "zzz".
+    expect(lowRes).toEqual({
+      all: ["[secret:ORD]-note.txt", "middle.txt"],
+      first: ["[secret:ORD]-note.txt"],
+      hitPath: "[secret:ORD]-note.txt",
+    });
+    expect(highRes).toEqual(lowRes);
+  });
+
+  test("Round 2 #7: scratch placement rejects TMPDIR inside agentRoot/runnerHome and scratch audit fails closed on dir cap and chmod 000", async () => {
+    const { ctx, root } = makeEnv();
+    const insideWorkspaceTmp = join(root, "bad-tmp");
+    mkdirSync(insideWorkspaceTmp, { recursive: true });
+    // Skips candidate inside agentRoot and allocates strictly outside BOTH runnerHome and agentRoot.
+    const allocated = createIsolatedScratchDir(sharedHome, root, [], [insideWorkspaceTmp, tmpdir()]);
+    try {
+      expect(inside(allocated, root)).toBe(false);
+      expect(inside(allocated, sharedHome)).toBe(false);
+    } finally {
+      rmSync(allocated, { recursive: true, force: true });
+    }
+    // Fails closed if NO isolated candidate outside runnerHome and agentRoot exists.
+    expect(() =>
+      createIsolatedScratchDir(sharedHome, root, [], [insideWorkspaceTmp, join(sharedHome, "sub")]),
+    ).toThrow(/isolated scratchDir/);
+
+    // Bash creating > 50 subdirectories in scratchDir fails with too_large and resets scratchDir.
+    const dirCap = await runCm(
+      ctx,
+      `
+      const dirs = Array.from({ length: 55 }, (_, i) => scratchDir + "/d" + i).join(" ");
+      const err = await bash("mkdir -p " + dirs)
+        .then(() => "ALLOWED")
+        .catch((e) => e.name + ":" + e.code);
+      const after = await glob("**/*", { path: scratchDir });
+      return { err, after: after.matches };
+      `,
+    );
+    expect(dirCap.kind).toBe("ok");
+    expect(JSON.parse(dirCap.result as string)).toEqual({
+      err: "ToolError:too_large",
+      after: [],
+    });
+
+    // Bash leaving an unreadable chmod 000 dir in scratchDir fails closed (not ignored!) and resets cleanly.
+    const chmodFail = await runCm(
+      ctx,
+      `
+      const err = await bash("mkdir -p " + scratchDir + "/hidden && chmod 000 " + scratchDir + "/hidden")
+        .then(() => "ALLOWED")
+        .catch((e) => e.name + ":" + e.code);
+      return { scratchDir, err };
+      `,
+    );
+    expect(chmodFail.kind).toBe("ok");
+    const chmodVal = JSON.parse(chmodFail.result as string);
+    expect(chmodVal.err).toBe("PermissionDenied:not_allowed");
+    expect(existsSync(chmodVal.scratchDir)).toBe(false);
+  });
+
+  test("Round 2 #8: cutting a valid multi-byte UTF-8 file at maxReadSourceBytes never emits U+FFFD", async () => {
+    const { ctx, root } = makeEnv();
+    // Byte 64 lands right inside a 2-byte accented char, 3-byte CJK char, and 4-byte emoji.
+    writeFileSync(join(root, "cut-accent.txt"), `a${"é".repeat(40)}`);
+    writeFileSync(join(root, "cut-cjk.txt"), `a${"中".repeat(30)}`);
+    writeFileSync(join(root, "cut-emoji.txt"), `a${"😀".repeat(20)}`);
+
+    const res = await runCm(
+      ctx,
+      `
+      return {
+        accent: await read("cut-accent.txt"),
+        cjk: await read("cut-cjk.txt"),
+        emoji: await read("cut-emoji.txt"),
+      };
+      `,
+      { extra: { maxReadSourceBytes: 64 } },
+    );
+    expect(res.kind).toBe("ok");
+    const v = JSON.parse(res.result as string);
+    expect(v.accent.truncated).toBe(true);
+    expect(v.accent.content).not.toContain("\uFFFD");
+    expect(v.accent.content).toBe(`a${"é".repeat(31)}`);
+    expect(v.cjk.truncated).toBe(true);
+    expect(v.cjk.content).not.toContain("\uFFFD");
+    expect(v.cjk.content).toBe(`a${"中".repeat(21)}`);
+    expect(v.emoji.truncated).toBe(true);
+    expect(v.emoji.content).not.toContain("\uFFFD");
+    expect(v.emoji.content).toBe(`a${"😀".repeat(15)}`);
+  });
+
+  test("Round 2 #9: regex \\s and \\S match full ECMAScript whitespace semantics (em space, NBSP, full BMP parity)", async () => {
+    const isSpaceRe = compileSafeRegex("^\\s$", true);
+    const isNonSpaceRe = compileSafeRegex("^\\S$", true);
+    const mismatches: number[] = [];
+    for (let cp = 0; cp <= 0xffff; cp++) {
+      const ch = String.fromCharCode(cp);
+      const jsSpace = /^\s$/.test(ch);
+      if (isSpaceRe(ch) !== jsSpace || isNonSpaceRe(ch) !== !jsSpace) {
+        mismatches.push(cp);
+      }
+    }
+    expect(mismatches).toEqual([]);
+
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "spaces.txt"), "alpha\u2003beta\ngamma\u00a0delta\nnospace\n");
+    const res = await runCm(
+      ctx,
+      `return await grep("\\\\w+\\\\s\\\\w+", { path: "spaces.txt", regex: true });`,
+    );
+    expect(res.kind).toBe("ok");
+    const v = JSON.parse(res.result as string);
+    expect(v.matches.map((m: { line: number }) => m.line)).toEqual([1, 2]);
   });
 });

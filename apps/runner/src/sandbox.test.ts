@@ -906,6 +906,69 @@ describe("real srt", async () => {
           err: "ToolError:too_large",
           after: [],
         });
+
+        // 5. Default $HOME-based workspace layout: manual mode preserves writable child mount
+        //    under read-only parent workspace inside $HOME (and keeps escalation stubs blocked).
+        const homeWs = mkdtempSync(join(h, ".vanr-home-sb-test-"));
+        try {
+          const homeAccess = new Access(() => ({
+            access: { folders: [], tools: { claude: false, codex: false, commands: true, browser: false } },
+            workDir: homeWs,
+            paused: false,
+          }));
+          const homeCtx: OpContext = {
+            ...ctx,
+            access: homeAccess,
+          };
+          const homeRoot = homeAccess.agentRoot(agent);
+          mkdirSync(join(homeRoot, "notes"), { recursive: true });
+          writeFileSync(join(homeRoot, "parent-only.txt"), "READABLE-IN-HOME\n");
+
+          const homeManual = await codeModeOp(
+            homeCtx,
+            {
+              code: `
+                const r = await bash("cat parent-only.txt");
+                const wOk = await bash("echo ok-in-home > notes/allowed.txt");
+                const wBlocked = await bash("echo nope > parent-blocked.txt");
+                const wEsc = await bash("echo evil > notes/.bashrc");
+                return {
+                  readOut: r.stdout.trim(),
+                  readRc: r.exitCode,
+                  okRc: wOk.exitCode,
+                  blockedRc: wBlocked.exitCode,
+                  escRc: wEsc.exitCode,
+                };
+              `,
+              timeoutSeconds: 30,
+              policy: {
+                mode: "manual",
+                sandboxed: true,
+                rules: [
+                  { kind: "command", prefix: "cat", action: "allow" },
+                  { kind: "command", prefix: "echo", action: "allow" },
+                  { kind: "path", prefix: "notes", action: "allow" },
+                ],
+              },
+              network: { mode: "off", domains: [] },
+            },
+            () => [],
+          );
+          expect(homeManual.kind).toBe("ok");
+          expect(JSON.parse(homeManual.result as string)).toMatchObject({
+            readOut: "READABLE-IN-HOME",
+            readRc: 0,
+            okRc: 0,
+          });
+          const hmVal = JSON.parse(homeManual.result as string);
+          expect(hmVal.blockedRc).not.toBe(0);
+          expect(hmVal.escRc).not.toBe(0);
+          expect(readFileSync(join(homeRoot, "notes", "allowed.txt"), "utf8")).toBe("ok-in-home\n");
+          expect(existsSync(join(homeRoot, "parent-blocked.txt"))).toBe(false);
+          expect(existsSync(join(homeRoot, "notes", ".bashrc"))).toBe(false);
+        } finally {
+          rmSync(homeWs, { recursive: true, force: true });
+        }
       } finally {
         server.stop(true);
       }

@@ -1143,11 +1143,14 @@ function commandMatches(argv: readonly string[], prefix: string, exact = false):
   );
 }
 
-/** A normalized path without touching the disk: `a/./b/../c` becomes `a/c`; relative stays relative. */
+/** A normalized path without touching the disk: `a/./b/../c` becomes `a/c`; handles POSIX and Windows separators. */
 export function normalizePath(p: string): string {
-  const abs = p.startsWith("/");
+  const slash = p.replace(/\\/g, "/");
+  const drive = /^[A-Za-z]:\//.exec(slash)?.[0];
+  const abs = drive ? true : slash.startsWith("/");
+  const body = drive ? slash.slice(drive.length) : slash;
   const out: string[] = [];
-  for (const seg of p.split("/")) {
+  for (const seg of body.split("/")) {
     if (!seg || seg === ".") continue;
     if (seg === "..") {
       if (out.length && out.at(-1) !== "..") out.pop();
@@ -1155,8 +1158,11 @@ export function normalizePath(p: string): string {
     } else out.push(seg);
   }
   const s = out.join("/");
+  if (drive) return `${drive.toLowerCase()}${s}`;
   return abs ? `/${s}` : s || ".";
 }
+
+const isAbsoluteNormalized = (p: string) => p.startsWith("/") || /^[a-z]:\//.test(p);
 
 /**
  * A path rule matches the folder or the file and everything under it. Relative is from the agent's folder;
@@ -1166,8 +1172,9 @@ export function normalizePath(p: string): string {
 function pathMatches(path: string, prefix: string): boolean | "unknown" {
   const p = normalizePath(path);
   const q = normalizePath(prefix);
-  if (p.startsWith("/") !== q.startsWith("/")) return "unknown";
+  if (isAbsoluteNormalized(p) !== isAbsoluteNormalized(q)) return "unknown";
   if (q === "/" || q === ".") return true;
+  if (/^[a-z]:\/$/.test(q)) return p.startsWith(q);
   return p === q || p.startsWith(`${q}/`);
 }
 

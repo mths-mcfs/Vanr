@@ -3,7 +3,7 @@
 // FIFO-serialized Vanr workspace ops, guarantees cleanup of `scratchDir` and child PIDs on every exit,
 // and masks all logs, results, and errors with `StreamMasker` BEFORE truncation.
 
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +16,7 @@ import {
 import { inside, RunnerError, real } from "../access";
 import type { OpContext } from "../ops";
 import { maskSecrets } from "../secrets";
+import { forceRemoveTree } from "./fs-safe";
 import { maskBoundedText, RunnerCodeHost } from "./ops";
 import { CODE_MODE_CHILD_FLAG } from "./protocol";
 import { RunnerCodeSandbox, type RunnerCodeSandboxOptions } from "./sandbox";
@@ -38,17 +39,63 @@ export interface CodeModeExtraOptions {
   readonly maxReadSourceBytes?: number;
 }
 
-function createIsolatedScratchDir(runnerHome: string): string {
-  const sysTmp = real(tmpdir());
-  const runnerReal = real(runnerHome);
-  const parent = inside(sysTmp, runnerReal) ? "/tmp" : sysTmp;
-  const dir = mkdtempSync(join(parent, "vanr-cm-"));
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // best effort
+/**
+ * Creates an isolated per-execution `scratchDir` strictly disjoint from `runnerHome`, `agentRoot`,
+ * and every allowed workspace folder. Tries `tmpdir()` followed by system temp fallbacks and fails
+ * closed if no isolated parent outside those locations can be created.
+ */
+export function createIsolatedScratchDir(
+  runnerHome: string,
+  agentRoot: string,
+  extraForbidden: readonly string[] = [],
+  candidates: readonly string[] = [tmpdir(), "/tmp", "/var/tmp"],
+): string {
+  const forbidden = [runnerHome, agentRoot, ...extraForbidden].map((p) => real(p));
+  const overlapsForbidden = (dir: string) => forbidden.some((f) => inside(dir, f) || inside(f, dir));
+
+  const seenParents = new Set<string>();
+  for (const rawParent of candidates) {
+    let parentReal: string;
+    try {
+      parentReal = real(rawParent);
+      if (!statSync(parentReal).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (seenParents.has(parentReal)) continue;
+    seenParents.add(parentReal);
+    // Reject any candidate parent that already lies inside a forbidden root (e.g. TMPDIR inside agentRoot).
+    if (forbidden.some((f) => inside(parentReal, f))) continue;
+
+    let created: string;
+    try {
+      created = mkdtempSync(join(parentReal, "vanr-cm-"));
+    } catch {
+      continue;
+    }
+    try {
+      chmodSync(created, 0o700);
+    } catch {
+      // best effort
+    }
+    let canonical: string;
+    try {
+      canonical = real(created);
+    } catch {
+      forceRemoveTree(created);
+      continue;
+    }
+    if (overlapsForbidden(canonical)) {
+      forceRemoveTree(created);
+      continue;
+    }
+    return canonical;
   }
-  return real(dir);
+
+  throw new RunnerError(
+    "sandbox_not_ready",
+    "Could not allocate an isolated scratchDir outside the workspace and runner home",
+  );
 }
 
 export async function runCodeMode(
@@ -64,8 +111,13 @@ export async function runCodeMode(
   const timeoutMs = Math.max(100, args.timeoutSeconds * 1000);
   const deadlineMs = startedAt + timeoutMs;
 
-  // Keep per-run scratchDir outside both the shared agent root and runnerHome.
-  const scratchDir = createIsolatedScratchDir(ctx.policy.runnerHome);
+  // Keep per-run scratchDir strictly outside agentRoot, allowed folders, and runnerHome.
+  const agentRoot = ctx.access.agentRoot(ctx.agent);
+  const scratchDir = createIsolatedScratchDir(
+    ctx.policy.runnerHome,
+    agentRoot,
+    ctx.access.foldersFor(ctx.agent),
+  );
 
   const readAgentMasks = async (): Promise<[string, string][]> =>
     ctx.agent ? await ctx.secrets.masks(ctx.agent).catch(() => [] as [string, string][]) : [];
@@ -167,13 +219,13 @@ export async function runCodeMode(
     };
   } finally {
     // Always remove ephemeral scratchDir AFTER sandbox child PID and all in-flight host ops have settled.
-    rmSync(scratchDir, { recursive: true, force: true });
+    forceRemoveTree(scratchDir);
   }
 }
 
 export { FileJournal } from "./journal";
 export { cutUtf8Bytes, maskBoundedText, RunnerCodeHost } from "./ops";
-export { compileGlob, compileSafeRegex } from "./safe-match";
+export { compileGlob, compileSafeRegex, compileSafeRegexMatcher } from "./safe-match";
 export {
   childArgv,
   childEntryPath,

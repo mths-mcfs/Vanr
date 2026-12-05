@@ -3,23 +3,24 @@
 // Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0 and NOTICE).
 //
 // MODIFIED by the Vanr authors for Vanr Runner Local Code Mode:
-// - Added bounded per-execution workspace file journal with post-mutation revision verification
-//   (dev/ino/size/SHA-256), atomic restore (temp file + rename), and retained conflict reporting.
+// - Added bounded per-execution workspace file journal with full post-mutation revision verification
+//   (dev/ino/size/mode/SHA-256), FD-anchored atomic restore and unlink, and retained conflict reporting.
 // - Added explicit rollback-boundary tracking for non-journaled side effects (`bash` commands).
 
-import { closeSync, lstatSync, rmdirSync, unlinkSync } from "node:fs";
-import { dirname } from "node:path";
+import { closeSync } from "node:fs";
 import type { CodeModeMutationSummary, CodeModeUndoBoundary } from "@vanr/engine/runner-protocol";
-import { inside, RunnerError } from "../access";
+import { RunnerError } from "../access";
 import {
   atomicWriteFileSafe,
   ConcurrentFileConflictError,
   type FileRevision,
+  fileModeBits,
   openRegularFileSafe,
   readBoundedFromFd,
   revisionsEqual,
+  rmdirIfEmptySafe,
   sha256Hex,
-  verifyDirectorySafe,
+  unlinkVerifiedFileSafe,
 } from "./fs-safe";
 
 export const JOURNAL_MAX_ENTRIES = 200;
@@ -77,7 +78,7 @@ export interface UndoResult {
 
 /**
  * Verifies the live file on disk STILL matches Code Mode's recorded post-mutation revision
- * (canonical non-symlink path, regular single-link file, matching dev/ino/size/SHA-256).
+ * (canonical non-symlink path, regular single-link file, matching dev/ino/size/mode/SHA-256).
  */
 function verifyMatchesRevision(
   stopRoot: string,
@@ -108,11 +109,16 @@ function verifyMatchesRevision(
 
   try {
     const { stat } = opened;
-    if (stat.dev !== expected.dev || stat.ino !== expected.ino || stat.size !== expected.size) {
+    if (
+      stat.dev !== expected.dev ||
+      stat.ino !== expected.ino ||
+      stat.size !== expected.size ||
+      fileModeBits(stat.mode) !== expected.mode
+    ) {
       return {
         ok: false,
         reason: "modified_externally",
-        message: `${displayPath} was modified after Code Mode wrote it; external edits preserved`,
+        message: `${displayPath} was modified (content or permissions) after Code Mode wrote it; external changes preserved`,
       };
     }
     const maxLen = Number(expected.size);
@@ -138,9 +144,9 @@ function verifyMatchesRevision(
 
 /**
  * Per-execution mutation journal for workspace `write` and `edit` calls.
- * Records exact post-mutation file identities (`dev`, `ino`, `size`, SHA-256), verifies before
+ * Records exact post-mutation file identities (`dev`, `ino`, `size`, `mode`, SHA-256), verifies before
  * restoring atomically in reverse chronological order, and retains/reports conflicted or failed
- * entries rather than clobbering intervening edits or discarding snapshots.
+ * entries rather than clobbering intervening edits/chmods or discarding snapshots.
  */
 export class FileJournal {
   #entries: JournalEntry[] = [];
@@ -277,14 +283,14 @@ export class FileJournal {
             displayPath: entry.displayPath,
             bytes: entry.bytes,
             mode: entry.mode,
-            expectedExisting: { dev: entry.post.dev, ino: entry.post.ino },
+            expectedRevision: entry.post,
             checkLive,
           });
           this.#storedBytes = Math.max(0, this.#storedBytes - entry.bytes.byteLength);
           reverted.push({ path: entry.displayPath, action: "restored" });
 
           // Chain the newly atomically-renamed inode to the immediately preceding journal entry for
-          // the same path ONLY when this entry's pre-mutation identity matched that prior post-image.
+          // the same path ONLY when this entry's pre-mutation full revision (including mode) matched.
           for (let j = i - 1; j >= 0; j--) {
             const prior = this.#entries[j] as JournalEntry;
             if (prior.realPath !== entry.realPath) continue;
@@ -310,34 +316,18 @@ export class FileJournal {
         }
       } else {
         try {
-          checkLive();
-          verifyDirectorySafe(entry.stopRoot, dirname(entry.realPath), entry.displayPath);
-          const cur = lstatSync(entry.realPath, { throwIfNoEntry: false, bigint: true });
-          if (
-            !cur ||
-            cur.isSymbolicLink() ||
-            !cur.isFile() ||
-            cur.nlink > 1n ||
-            cur.dev !== entry.post.dev ||
-            cur.ino !== entry.post.ino
-          ) {
-            throw new ConcurrentFileConflictError(
-              `${entry.displayPath} changed before removal; external edits preserved`,
-            );
-          }
-          unlinkSync(entry.realPath);
-          // Remove empty ancestor dirs created for this write, deepest-first.
+          unlinkVerifiedFileSafe({
+            root: entry.stopRoot,
+            targetPath: entry.realPath,
+            displayPath: entry.displayPath,
+            expectedRevision: entry.post,
+            checkLive,
+          });
+          // Remove empty ancestor dirs created for this write, deepest-first, via verified parent FDs.
           for (let d = entry.createdDirs.length - 1; d >= 0; d--) {
             const dir = entry.createdDirs[d];
-            if (!dir || !inside(dir, entry.stopRoot) || dir === entry.stopRoot) continue;
-            try {
-              const dirStat = lstatSync(dir, { throwIfNoEntry: false });
-              if (dirStat && !dirStat.isSymbolicLink() && dirStat.isDirectory()) {
-                rmdirSync(dir);
-              }
-            } catch {
-              // Directory may still hold other files or already be gone.
-            }
+            if (!dir) continue;
+            rmdirIfEmptySafe(entry.stopRoot, dir);
           }
           reverted.push({ path: entry.displayPath, action: "removed" });
         } catch (err) {

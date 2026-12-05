@@ -692,12 +692,38 @@ class SrtSandbox implements CommandSandbox {
     const manager = srt.SandboxManager;
     manager.registerCommandNetworkLists(id, { allowedDomains: input.domains });
     this.modes.add(id, input.mode);
+    const allowRead = [...input.fs.allowRead, ...this.ownRead];
+    let denyRead = input.fs.denyRead;
+    if (this.state.engine === "bubblewrap") {
+      // srt's Linux tmpfs restore emits `allowWrite` (`--bind`) BEFORE `allowRead` (`--ro-bind`),
+      // so a read-only parent (e.g. a `$HOME`-based workspace in manual mode) covers a writable
+      // child directory (`notes/`) unless a deeper read-deny unit at that child re-binds it writable.
+      const readOnlyAncestors = allowRead.filter((r) => !input.fs.allowWrite.some((w) => inside(r, w)));
+      const extraUnits: string[] = [];
+      for (const w of input.fs.allowWrite) {
+        if (denyRead.some((d) => d === w)) continue;
+        if (input.fs.denyWrite.some((dw) => inside(w, dw))) continue;
+        if (input.fs.allowWrite.some((other) => other !== w && inside(w, other))) continue;
+        const shadowedByReadOnlyParent = readOnlyAncestors.some(
+          (r) => r !== w && inside(w, r) && denyRead.some((d) => d !== r && inside(r, d)),
+        );
+        if (!shadowedByReadOnlyParent) continue;
+        if (denyRead.some((d) => inside(w, d) && readOnlyAncestors.some((r) => r !== d && inside(d, r))))
+          continue;
+        try {
+          if (statSync(w).isDirectory()) extraUnits.push(w);
+        } catch {
+          // ignore non-existent writable paths
+        }
+      }
+      if (extraUnits.length > 0) denyRead = [...denyRead, ...extraUnits];
+    }
     let command: string;
     try {
       command = await manager.wrapWithSandbox(
         input.command,
         undefined,
-        { filesystem: { ...input.fs, allowRead: [...input.fs.allowRead, ...this.ownRead] } },
+        { filesystem: { ...input.fs, denyRead, allowRead } },
         input.signal,
         { commandId: id, commandText: input.command.slice(0, 2000) },
       );

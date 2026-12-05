@@ -203,8 +203,19 @@ type RegexAst =
 const isWordCode = (c: number): boolean =>
   (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
 const isDigitCode = (c: number): boolean => c >= 48 && c <= 57;
+/** Matches full ECMAScript `\s` whitespace + line terminator code units (ECMA-262 §22.2.2.9.1). */
 const isSpaceCode = (c: number): boolean =>
-  c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11 || c === 160;
+  c === 0x20 ||
+  (c >= 0x09 && c <= 0x0d) ||
+  c === 0xa0 ||
+  c === 0x1680 ||
+  (c >= 0x2000 && c <= 0x200a) ||
+  c === 0x2028 ||
+  c === 0x2029 ||
+  c === 0x202f ||
+  c === 0x205f ||
+  c === 0x3000 ||
+  c === 0xfeff;
 
 function foldCode(code: number, caseSensitive: boolean): number {
   if (caseSensitive) return code;
@@ -663,55 +674,74 @@ function anchorPasses(anchor: AnchorKind, line: string, pos: number): boolean {
   }
 }
 
+export interface SafeRegexMatcher {
+  test(line: string): boolean;
+  /** Runs the NFA in bounded chunks, calling `checkLive()` and yielding via `setImmediate` so long lines never stall cancellation/deadline handlers. */
+  testAsync(line: string, checkLive: () => void): Promise<boolean>;
+}
+
+const NFA_CHECK_STEP_BUDGET = 8_192;
+const NFA_YIELD_MS = 5;
+
+function yieldOnce(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 /**
- * Compiles a regular expression into a guaranteed linear-time O(S * L) Thompson NFA boolean matcher.
- * Rejects non-regular features (backreferences, lookarounds) and oversized state expansions.
+ * Compiles a regular expression into a guaranteed linear-time O(S * L) Thompson NFA matcher
+ * with both synchronous (`test`) and chunked interruptible (`testAsync`) entrypoints.
  */
-export function compileSafeRegex(pattern: string, caseSensitive: boolean): (line: string) => boolean {
+export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean): SafeRegexMatcher {
   const ast = new RegexParser(pattern, caseSensitive).parse();
   const { states, start } = buildNfa(ast);
   const stateCount = states.length;
   const vis = new Int32Array(stateCount);
   let gen = 0;
 
-  return (line: string): boolean => {
+  const nextGen = (): number => {
+    gen = (gen + 1) | 0;
+    if (gen === 0) {
+      vis.fill(0);
+      gen = 1;
+    }
+    return gen;
+  };
+
+  const addClosure = (
+    line: string,
+    targetList: number[],
+    stateId: number,
+    pos: number,
+    curGen: number,
+    stack: number[],
+  ): boolean => {
+    stack.length = 0;
+    stack.push(stateId);
+    while (stack.length > 0) {
+      const id = stack.pop() as number;
+      if (id < 0 || vis[id] === curGen) continue;
+      vis[id] = curGen;
+      const st = states[id] as NfaState;
+      if (st.op === "match") return true;
+      if (st.op === "split") {
+        stack.push(st.out2, st.out1);
+      } else if (st.op === "anchor") {
+        if (anchorPasses(st.anchor, line, pos)) stack.push(st.out);
+      } else {
+        targetList.push(id);
+      }
+    }
+    return false;
+  };
+
+  const test = (line: string): boolean => {
     const n = line.length;
     let cur: number[] = [];
     let next: number[] = [];
     const stack: number[] = [];
 
-    const addClosure = (targetList: number[], stateId: number, pos: number, curGen: number): boolean => {
-      stack.length = 0;
-      stack.push(stateId);
-      while (stack.length > 0) {
-        const id = stack.pop() as number;
-        if (id < 0 || vis[id] === curGen) continue;
-        vis[id] = curGen;
-        const st = states[id] as NfaState;
-        if (st.op === "match") return true;
-        if (st.op === "split") {
-          stack.push(st.out2, st.out1);
-        } else if (st.op === "anchor") {
-          if (anchorPasses(st.anchor, line, pos)) stack.push(st.out);
-        } else {
-          targetList.push(id);
-        }
-      }
-      return false;
-    };
-
-    const nextGen = (): number => {
-      gen = (gen + 1) | 0;
-      if (gen === 0) {
-        vis.fill(0);
-        gen = 1;
-      }
-      return gen;
-    };
-
-    // Unanchored search: inject `start` at every position 0..n in lockstep.
     let g = nextGen();
-    if (addClosure(cur, start, 0, g)) return true;
+    if (addClosure(line, cur, start, 0, g, stack)) return true;
 
     for (let pos = 0; pos < n; pos++) {
       const code = line.charCodeAt(pos);
@@ -720,10 +750,10 @@ export function compileSafeRegex(pattern: string, caseSensitive: boolean): (line
       for (let i = 0; i < cur.length; i++) {
         const st = states[cur[i] as number] as NfaState & { op: "char" };
         if (st.pred(code)) {
-          if (addClosure(next, st.out, pos + 1, g)) return true;
+          if (addClosure(line, next, st.out, pos + 1, g, stack)) return true;
         }
       }
-      if (addClosure(next, start, pos + 1, g)) return true;
+      if (addClosure(line, next, start, pos + 1, g, stack)) return true;
       const tmp = cur;
       cur = next;
       next = tmp;
@@ -731,4 +761,55 @@ export function compileSafeRegex(pattern: string, caseSensitive: boolean): (line
 
     return false;
   };
+
+  const testAsync = async (line: string, checkLive: () => void): Promise<boolean> => {
+    checkLive();
+    const n = line.length;
+    let cur: number[] = [];
+    let next: number[] = [];
+    const stack: number[] = [];
+
+    let g = nextGen();
+    if (addClosure(line, cur, start, 0, g, stack)) return true;
+
+    let workUnits = 0;
+    let lastYield = performance.now();
+    for (let pos = 0; pos < n; pos++) {
+      workUnits += cur.length + 1;
+      if (workUnits >= NFA_CHECK_STEP_BUDGET) {
+        workUnits = 0;
+        checkLive();
+        if (performance.now() - lastYield >= NFA_YIELD_MS) {
+          await yieldOnce();
+          lastYield = performance.now();
+          checkLive();
+        }
+      }
+      const code = line.charCodeAt(pos);
+      next.length = 0;
+      g = nextGen();
+      for (let i = 0; i < cur.length; i++) {
+        const st = states[cur[i] as number] as NfaState & { op: "char" };
+        if (st.pred(code)) {
+          if (addClosure(line, next, st.out, pos + 1, g, stack)) return true;
+        }
+      }
+      if (addClosure(line, next, start, pos + 1, g, stack)) return true;
+      const tmp = cur;
+      cur = next;
+      next = tmp;
+    }
+
+    return false;
+  };
+
+  return { test, testAsync };
+}
+
+/**
+ * Compiles a regular expression into a guaranteed linear-time O(S * L) Thompson NFA boolean matcher.
+ * Rejects non-regular features (backreferences, lookarounds) and oversized state expansions.
+ */
+export function compileSafeRegex(pattern: string, caseSensitive: boolean): (line: string) => boolean {
+  return compileSafeRegexMatcher(pattern, caseSensitive).test;
 }
