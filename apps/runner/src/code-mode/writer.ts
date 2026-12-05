@@ -1,0 +1,186 @@
+// Copyright 2026 The agent-code-mode authors
+// Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0 and NOTICE).
+//
+// MODIFIED by the Vanr authors for Vanr Runner Local Code Mode:
+// - Adapted for cross-runtime Node 22+ and Bun `node:child_process` stdin backpressure.
+
+export interface WritableLike {
+  write(chunk: Buffer): boolean;
+  readonly writableLength: number;
+  readonly destroyed: boolean;
+  once(event: "drain", listener: () => void): unknown;
+}
+
+export interface BoundedWriterOptions {
+  readonly maxPendingBytes: number;
+  readonly maxTotalBytes: number;
+  readonly deadline: number;
+  readonly now?: () => number;
+  readonly onExpired: () => void;
+  readonly onOverflow: (message: string) => void;
+}
+
+/**
+ * Bounded backpressure writer for the sandbox child's stdin. Caps both bytes buffered in flight
+ * and cumulative bytes written over the run so a stalled child cannot grow host memory unboundedly.
+ */
+export class BoundedWriter {
+  readonly #stream: WritableLike;
+  readonly #options: BoundedWriterOptions;
+  #queue: Buffer[] = [];
+  #queuedBytes = 0;
+  #totalBytes = 0;
+  #waitingForDrain = false;
+  #closed = false;
+
+  constructor(stream: WritableLike, options: BoundedWriterOptions) {
+    this.#stream = stream;
+    this.#options = options;
+  }
+
+  get pendingBytes(): number {
+    const streamLen = typeof this.#stream.writableLength === "number" ? this.#stream.writableLength : 0;
+    return streamLen + this.#queuedBytes;
+  }
+
+  write(line: string): boolean {
+    if (!this.#canWrite()) return false;
+    const bytes = Buffer.byteLength(line, "utf8");
+    if (!this.#fits(bytes)) return false;
+    const chunk = Buffer.from(line, "utf8");
+    this.#totalBytes += bytes;
+    if (this.#waitingForDrain || this.#queue.length > 0) {
+      if (!this.#canWrite()) return false;
+      this.#queue.push(chunk);
+      this.#queuedBytes += bytes;
+      return true;
+    }
+    return this.#emit(chunk);
+  }
+
+  writeJson(value: unknown): boolean {
+    if (!this.#canWrite()) return false;
+    const room = Math.min(
+      this.#options.maxTotalBytes - this.#totalBytes,
+      this.#options.maxPendingBytes - this.pendingBytes,
+    );
+    const bytes = jsonBytes(value, room) + 1;
+    return this.#canWrite() && this.#fits(bytes) && this.write(`${JSON.stringify(value)}\n`);
+  }
+
+  writeStart(chunk: Buffer): boolean {
+    return this.#emit(chunk);
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#queue = [];
+    this.#queuedBytes = 0;
+  }
+
+  #emit(chunk: Buffer): boolean {
+    if (!this.#canWrite()) return false;
+    if (!this.#stream.write(chunk)) this.#waitForDrain();
+    return true;
+  }
+
+  #canWrite(): boolean {
+    if (this.#closed || this.#stream.destroyed) return false;
+    if (!this.#expired()) return true;
+    this.close();
+    this.#options.onExpired();
+    return false;
+  }
+
+  #expired(): boolean {
+    return (this.#options.now?.() ?? performance.now()) >= this.#options.deadline;
+  }
+
+  #fits(bytes: number): boolean {
+    if (this.#totalBytes + bytes > this.#options.maxTotalBytes) {
+      return this.#overflow(
+        `binding results sent to the script exceeded ${this.#options.maxTotalBytes} bytes in total`,
+      );
+    }
+    if (this.pendingBytes + bytes > this.#options.maxPendingBytes) {
+      return this.#overflow(
+        `binding results the script has not read yet exceeded ${this.#options.maxPendingBytes} bytes`,
+      );
+    }
+    return true;
+  }
+
+  #overflow(message: string): false {
+    this.close();
+    if (this.#expired()) this.#options.onExpired();
+    else this.#options.onOverflow(message);
+    return false;
+  }
+
+  #waitForDrain(): void {
+    this.#waitingForDrain = true;
+    this.#stream.once("drain", () => {
+      this.#waitingForDrain = false;
+      this.#flush();
+    });
+  }
+
+  #flush(): void {
+    while (!this.#waitingForDrain && this.#queue.length > 0) {
+      const chunk = this.#queue.shift();
+      if (chunk === undefined) break;
+      this.#queuedBytes -= chunk.length;
+      if (!this.#emit(chunk)) return;
+    }
+  }
+}
+
+export function jsonBytes(value: unknown, limit: number): number {
+  let n = 0;
+  const visit = (v: unknown): void => {
+    if (typeof v === "string") {
+      n += 2;
+      for (let i = 0; i < v.length && n <= limit; i++) {
+        const c = v.charCodeAt(i);
+        const pair = c >= 0xd800 && c < 0xdc00 && (v.charCodeAt(i + 1) & 0xfc00) === 0xdc00;
+        if (pair) i++;
+        n += pair
+          ? 4
+          : c < 0x20
+            ? (0x3700 >> c) & 1
+              ? 2
+              : 6
+            : c === 0x22 || c === 0x5c
+              ? 2
+              : c < 0x80
+                ? 1
+                : c < 0x800
+                  ? 2
+                  : c >= 0xd800 && c < 0xe000
+                    ? 6
+                    : 3;
+      }
+    } else if (Array.isArray(v)) {
+      n += 2 + Math.max(0, v.length - 1);
+      for (let index = 0; index < v.length && n <= limit; index++) visit(v[index] ?? null);
+    } else if (typeof v === "object" && v !== null) {
+      n += 2;
+      let first = true;
+      for (const key in v) {
+        if (n > limit) return;
+        if (!Object.hasOwn(v, key)) continue;
+        const item: unknown = Reflect.get(v, key);
+        if (item === undefined) continue;
+        n += first ? 1 : 2;
+        first = false;
+        visit(key);
+        if (n > limit) return;
+        visit(item);
+      }
+    } else {
+      n += (JSON.stringify(v) ?? "null").length;
+    }
+  };
+  visit(value);
+  return n;
+}

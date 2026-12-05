@@ -14,6 +14,7 @@ import {
   BROWSER_GUARD_FEATURE,
   type CliStates,
   CODE_EVAL_FEATURE,
+  CODE_MODE_FEATURE,
   connectUrl,
   HEARTBEAT_MS,
   INTERACTIVE_TERMINAL_FEATURE,
@@ -48,6 +49,7 @@ import { Jobs, which } from "./jobs";
 import { McpBridge, type ToolOutcome } from "./mcp";
 import {
   codeEvalOp,
+  codeModeOp,
   execOp,
   type InteractiveTerminalHandle,
   listOp,
@@ -92,13 +94,16 @@ export interface RunnerClientOptions {
   updatePublicKey?: string;
   bundlePath?: string | null;
   version?: string;
+  /** Advertise opt-in `codeMode: true` local Code Mode capability (default true on 0.3.0). */
+  codeMode?: boolean;
 }
 
-/** What every runner of this version does beyond the protocol; browser and PTY features depend on the host. */
+/** What every runner of this version does beyond the protocol; browser, codeMode and PTY depend on config/host. */
 const FEATURES = [JOB_DENY_FEATURE, CODE_EVAL_FEATURE];
-const featuresOf = (hasBrowser: boolean) => [
+const featuresOf = (hasBrowser: boolean, codeMode = true) => [
   ...(hasBrowser ? [BROWSER_GUARD_FEATURE] : []),
   ...FEATURES,
+  ...(codeMode ? [CODE_MODE_FEATURE] : []),
   ...(ptyAvailable() ? [INTERACTIVE_TERMINAL_FEATURE] : []),
 ];
 
@@ -180,6 +185,9 @@ export class RunnerClient {
   private pendingUpdate: string | null = null;
   private get version() {
     return this.opts.version ?? RUNNER_VERSION;
+  }
+  private get codeModeEnabled() {
+    return this.opts.codeMode !== false;
   }
   private updating = false;
   private lastUpdateTry = 0;
@@ -342,7 +350,7 @@ export class RunnerClient {
         const hello = assemble(frame, []);
         if (hello?.type !== "hello") return false;
         this.helloNeutral = true;
-        return this.write(serialize(neutralHello(hello, featuresOf(true)), []), frame);
+        return this.write(serialize(neutralHello(hello, featuresOf(true, this.codeModeEnabled)), []), frame);
       }
       if (frame.type !== "pong") {
         this.hold(frame, masks);
@@ -474,7 +482,8 @@ export class RunnerClient {
         // The rest of the pending jobs goes as job.done after the welcome (redeliver), in the journal's order.
         jobs: known ? this.helloJobs() : [],
         sandbox: this.sandbox.status(),
-        features: featuresOf(!!this.browser),
+        ...(this.codeModeEnabled ? { codeMode: true } : {}),
+        features: featuresOf(!!this.browser, this.codeModeEnabled),
       });
     };
     // Until the welcome of THIS connection the server has not proven who it is: only the welcome, a ping and a
@@ -753,6 +762,8 @@ export class RunnerClient {
         return execOp(ctx, args);
       case "code.eval":
         return codeEvalOp(ctx, args, () => [...masks, ...(this.allMasks() ?? [])]);
+      case "code.mode":
+        return codeModeOp(ctx, args, () => [...masks, ...(this.allMasks() ?? [])]);
       case "read":
         return readOp(ctx, args);
       case "write":

@@ -2,7 +2,17 @@
 // frame (`hello`); the server answers `welcome` or `rejected`. Runner tools are RPC: `request` with `op` and
 // `args`, answered by `result` (and streamed `output`, when asked). Used by the server and by the runner,
 // which validates every incoming frame with these schemas.
-import type { BlockedReason, JobStatus, RunnerAccess, RunnerCli, RunnerSandbox } from "@vanr/contract";
+import {
+  type BlockedReason,
+  COMMAND_APPROVAL_MODES,
+  COMMAND_RULE_ACTIONS,
+  COMMAND_RULE_KINDS,
+  COMMAND_RULES_MAX,
+  type JobStatus,
+  type RunnerAccess,
+  type RunnerCli,
+  type RunnerSandbox,
+} from "@vanr/contract";
 import { z } from "zod";
 import { browserPolicy, type ElementFacts, secretBrowserBinding } from "./browser-policy";
 
@@ -21,6 +31,8 @@ export const BROWSER_GUARD_FEATURE = "browser.guard.1";
 export const JOB_DENY_FEATURE = "job.deny.1";
 /** Runner with the isolated JavaScript evaluator (`code.eval`). One without it gets no `code.eval`. */
 export const CODE_EVAL_FEATURE = "code.eval.1";
+/** Runner with local Code Mode (`code.mode`): async QuickJS WASM scripting over local workspace ops. */
+export const CODE_MODE_FEATURE = "code.mode.1";
 /** Runner with interactive live PTY keyboard input and resize (`terminal.input`, `terminal.resize`). */
 export const INTERACTIVE_TERMINAL_FEATURE = "terminal.interactive.1";
 /** Maximum UTF-8 byte length of one interactive terminal input chunk. */
@@ -59,6 +71,19 @@ const networkPolicy = z.object({
   domains: z.array(z.string().max(253).regex(DOMAIN_RE)).max(300),
 });
 export type NetworkPolicyFrame = z.infer<typeof networkPolicy>;
+
+/** Approval policy resolved on the server (`approvalPolicyFor`) and enforced locally by runner Code Mode. */
+const commandRuleFrame = z.object({
+  kind: z.enum(COMMAND_RULE_KINDS),
+  prefix: z.string().min(1).max(300),
+  action: z.enum(COMMAND_RULE_ACTIONS),
+});
+export const approvalPolicyFrame = z.object({
+  mode: z.enum(COMMAND_APPROVAL_MODES),
+  rules: z.array(commandRuleFrame).max(COMMAND_RULES_MAX),
+  sandboxed: z.boolean().optional(),
+});
+export type ApprovalPolicyFrame = z.infer<typeof approvalPolicyFrame>;
 
 /** Isolation of the agent's processes on the environment. */
 const sandboxStatus = z.object({
@@ -217,6 +242,8 @@ const helloFrame = z.object({
   cli: cliStates.default({}),
   jobs: z.array(jobSnapshot).max(200),
   sandbox: sandboxStatus.default({ state: "unavailable", engine: null, reason: null }),
+  /** Opt-in capability flag: runner supports local Code Mode (`code.mode`). Omitted by older 0.1.0/0.2.0 runners. */
+  codeMode: z.boolean().optional(),
   /** What this runner can do beyond the protocol (e.g. `BROWSER_GUARD_FEATURE`). */
   features: z.array(z.string().max(40)).max(50).default([]),
 });
@@ -390,6 +417,21 @@ export const opArgs = {
     code: z.string().min(1).max(100_000),
     timeoutSeconds: z.number().int().min(1).max(30).default(10),
   }),
+  /**
+   * Local Runner Code Mode: async QuickJS WASM script with FIFO-serialized access to local workspace ops
+   * (`read`, `grep`, `glob`, `edit`, `write`, `bash`, `scratchDir`, `undo`), under the `commands` tool and
+   * Vanr's approval, sandbox, and secret-masking policies.
+   */
+  "code.mode": z.object({
+    code: z.string().min(1).max(100_000),
+    timeoutSeconds: z.number().int().min(1).max(60).default(30),
+    /** Agent + workspace approval policy resolved on the server (`approvalPolicyFor`). Defaults fail-closed to manual if omitted. */
+    policy: approvalPolicyFrame.optional(),
+    /** Network policy for `bash` calls inside the script. Defaults to `off`. */
+    network: networkPolicy.optional(),
+    /** Optional cap on host tool calls (clamped by the runner's hard ceiling). */
+    maxCalls: z.number().int().min(1).max(200).optional(),
+  }),
   read: z.object({
     path: z.string().min(1).max(1024),
     maxBytes: z.number().int().min(1).max(5_000_000).optional(),
@@ -547,6 +589,84 @@ export interface CodeEvalResult {
   timedOut: boolean;
   durationMs: number;
 }
+
+export interface CodeModeLogEntry {
+  level: "log" | "info" | "warn" | "error";
+  text: string;
+}
+
+export interface CodeModeUndoBoundary {
+  /** Whether any `bash` command executed during the script (shell side effects are NOT reverted by `undo()`). */
+  bashRan: boolean;
+  /** Number of `bash` commands executed during the script. */
+  bashCalls: number;
+  /** Explicit note describing rollback boundaries for non-journaled side effects. */
+  note: string | null;
+}
+
+export interface CodeModeMutationSummary {
+  /** Workspace paths modified/created via `write`/`edit` that remain active (not rolled back by `undo()`). */
+  filesChanged: string[];
+  /** Number of file journal entries reverted via `undo()`. */
+  revertedCount: number;
+  /** Number of `undo()` calls made by the script. */
+  undoCalls: number;
+  /** Rollback boundary metadata for side effects outside file journaling (e.g. `bash`). */
+  rollbackBoundary: CodeModeUndoBoundary;
+}
+
+export interface CodeModeResult {
+  kind: "ok" | "error" | "timeout" | "oom" | "killed";
+  /** JSON-serialized return value when `kind === "ok"`; `null` on failure. */
+  result: string | null;
+  /** Error summary when `kind !== "ok"`; `null` on success. */
+  error: string | null;
+  /** Console output captured from the script (masked before truncation). */
+  output: string;
+  /** Structured console log entries (masked before truncation). */
+  logs: CodeModeLogEntry[];
+  /** Number of host tool calls attempted (including refused calls). */
+  calls: number;
+  /** Whether any op read workspace files or command output (raises Risk Flag A on the server). */
+  readExternal: boolean;
+  /** Whether any op wrote workspace files or ran a shell command. */
+  mutated: boolean;
+  /** Whether any `bash` command executed during the script. */
+  bashRan: boolean;
+  /** Hosts blocked by the sandbox proxy across all `bash` calls in this run. */
+  blocked: string[];
+  /** Summary of file mutations and `undo()` rollback boundaries. */
+  mutations: CodeModeMutationSummary;
+  truncated: boolean;
+  timedOut: boolean;
+  durationMs: number;
+}
+
+export const codeModeResult = z.object({
+  kind: z.enum(["ok", "error", "timeout", "oom", "killed"]),
+  result: z.string().nullable(),
+  error: z.string().nullable(),
+  output: z.string(),
+  logs: z.array(z.object({ level: z.enum(["log", "info", "warn", "error"]), text: z.string() })).max(2_000),
+  calls: z.number().int().min(0),
+  readExternal: z.boolean(),
+  mutated: z.boolean(),
+  bashRan: z.boolean(),
+  blocked: z.array(z.string().max(253)).max(50),
+  mutations: z.object({
+    filesChanged: z.array(z.string().max(1024)).max(500),
+    revertedCount: z.number().int().min(0),
+    undoCalls: z.number().int().min(0),
+    rollbackBoundary: z.object({
+      bashRan: z.boolean(),
+      bashCalls: z.number().int().min(0),
+      note: z.string().max(2000).nullable(),
+    }),
+  }),
+  truncated: z.boolean(),
+  timedOut: z.boolean(),
+  durationMs: z.number().min(0),
+}) satisfies z.ZodType<CodeModeResult>;
 
 export interface ReadResult {
   path: string;

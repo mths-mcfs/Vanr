@@ -9,7 +9,7 @@ import {
   type StoredSecretInfo,
 } from "@vanr/engine/runner-protocol";
 import type { Jobs } from "./jobs";
-import type { codeEvalOp, execOp, listOp, readOp, writeOp } from "./ops";
+import type { codeEvalOp, codeModeOp, execOp, listOp, readOp, writeOp } from "./ops";
 import { PROTOCOL_KEYS } from "./outbound";
 import type { SecretStore } from "./secrets";
 
@@ -23,6 +23,7 @@ import type { SecretStore } from "./secrets";
 type OpResults = {
   exec: Awaited<ReturnType<typeof execOp>>;
   "code.eval": Awaited<ReturnType<typeof codeEvalOp>>;
+  "code.mode": Awaited<ReturnType<typeof codeModeOp>>;
   read: Awaited<ReturnType<typeof readOp>>;
   write: Awaited<ReturnType<typeof writeOp>>;
   list: Awaited<ReturnType<typeof listOp>>;

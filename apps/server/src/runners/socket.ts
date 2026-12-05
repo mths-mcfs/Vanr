@@ -5,6 +5,7 @@
 import { schema } from "@vanr/engine/db";
 import {
   BROWSER_GUARD_FEATURE,
+  CODE_MODE_FEATURE,
   HEARTBEAT_MS,
   type HelloFrame,
   type RejectReason,
@@ -175,7 +176,14 @@ async function hello(deps: AppDeps, ws: RunnerSocket, frame: HelloFrame) {
     ws.data.runnerId = row.id;
     ws.data.workspaceId = row.workspaceId;
     resetLiveViewsOf(row.id);
-    const previous = deps.runners.register(row.id, ws, frame.features);
+    // Opt-in local Code Mode requires explicit `codeMode: true` in `hello`; legacy runners omit it.
+    const codeMode = frame.codeMode === true;
+    const features = codeMode
+      ? frame.features.includes(CODE_MODE_FEATURE)
+        ? frame.features
+        : [...frame.features, CODE_MODE_FEATURE]
+      : frame.features.filter((f) => f !== CODE_MODE_FEATURE);
+    const previous = deps.runners.register(row.id, ws, features, { codeMode });
     if (previous) reject(previous, "replaced", "This runner connected again from another process");
     // A revocation between the session and the registration: it already closed the connections that existed.
     const [now] = await deps.db

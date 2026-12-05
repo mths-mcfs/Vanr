@@ -16,7 +16,9 @@ import {
 import { dirname, join } from "node:path";
 import {
   type AgentRef,
+  type ApprovalPolicyFrame,
   type CodeEvalResult,
+  type CodeModeResult,
   type ExecResult,
   type ListResult,
   type NetworkPolicyFrame,
@@ -31,6 +33,7 @@ import { plainTerminal } from "@vanr/engine/terminal";
 import { type Access, protectedPath, RunnerError, WALK_MAX } from "./access";
 import { cliEnv, noPlanEnv } from "./cli";
 import { evaluate } from "./code-eval";
+import { type CodeModeExtraOptions, runCodeMode } from "./code-mode";
 import {
   type CommandSandbox,
   fsPolicy,
@@ -200,6 +203,8 @@ export async function execOp(
     pty?: { cols: number; rows: number };
     /** Opt-in interactive PTY: keeps stdin open for keyboard takeover when no secrets are materialized. */
     interactive?: boolean;
+    /** Grace window between SIGTERM and SIGKILL on timeout/abort (defaults to 3000 ms). */
+    killGraceMs?: number;
   },
 ): Promise<ExecResult> {
   ctx.access.requireTool("commands");
@@ -287,7 +292,7 @@ export async function execOp(
       };
       const stop = () => {
         kill("SIGTERM");
-        setTimeout(() => kill("SIGKILL"), 3000).unref();
+        setTimeout(() => kill("SIGKILL"), args.killGraceMs ?? 3000).unref();
       };
       const timer = setTimeout(() => {
         timedOut = true;
@@ -508,6 +513,21 @@ export async function codeEvalOp(
     masks,
     signal: ctx.signal,
   });
+}
+
+export async function codeModeOp(
+  ctx: OpContext,
+  args: {
+    code: string;
+    timeoutSeconds: number;
+    policy?: ApprovalPolicyFrame;
+    network?: NetworkPolicyFrame;
+    maxCalls?: number;
+  },
+  masks: () => [string, string][],
+  extra?: CodeModeExtraOptions,
+): Promise<CodeModeResult> {
+  return runCodeMode(ctx, args, masks, extra);
 }
 
 export async function readOp(ctx: OpContext, args: { path: string; maxBytes?: number }): Promise<ReadResult> {
