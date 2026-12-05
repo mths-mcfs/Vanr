@@ -9,6 +9,7 @@ import { bases } from "./bases.ts";
 import { chat } from "./chat.ts";
 import { control } from "./control.ts";
 import { debates } from "./debates.ts";
+import { desk } from "./desk.ts";
 import { files } from "./files.ts";
 import { integrations } from "./integrations.ts";
 import { runners } from "./runners.ts";
@@ -28,6 +29,7 @@ export const AREAS = {
   files,
   wiki,
   debates,
+  desk,
   bases,
   assignments,
   work,
@@ -47,6 +49,7 @@ export const endpoints = {
   ...files,
   ...wiki,
   ...debates,
+  ...desk,
   ...bases,
   ...assignments,
   ...work,

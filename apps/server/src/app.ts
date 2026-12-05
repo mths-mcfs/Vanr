@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { registerArchivedAgentGuard } from "./agents";
 import type { AppDeps, AppEnv } from "./context";
 import { errorBody, HttpError } from "./http";
-import { redactExternalWebhookPath } from "./integrations/external-channels";
+import { redactDeskWebhookPath } from "./integrations/desk-bridges";
 import { log } from "./logger";
 import { registerAccount } from "./routes/account";
 import { registerAgentLab } from "./routes/agent-lab";
@@ -16,9 +16,9 @@ import { registerConnectors } from "./routes/connectors";
 import { registerControl } from "./routes/control";
 import { registerConversation } from "./routes/conversation";
 import { registerDebates } from "./routes/debates";
+import { registerDesk, registerDeskWebhooks } from "./routes/desk";
 import { registerDrive } from "./routes/drive";
 import { registerDriveUploads } from "./routes/drive-upload";
-import { registerExternalChannels, registerExternalChannelWebhook } from "./routes/external-channels";
 import { registerIntegrations } from "./routes/integrations";
 import { registerInvitations } from "./routes/invitations";
 import { registerIssueAi } from "./routes/issue-ai";
@@ -60,7 +60,7 @@ const isRawXlsxType = (type: string) =>
  * The signed webhooks: they authenticate by their secret's signature, never by the session cookie, and read the body
  * as text, so any content-type is a sender's choice and not a CSRF risk.
  */
-const SIGNED_HOOK = /^\/api\/v1\/hooks\//;
+const SIGNED_HOOK = /^\/api\/v1\/(?:hooks|webhooks\/bridges)\//;
 
 export function createApp(
   deps: AppDeps,
@@ -71,7 +71,7 @@ export function createApp(
 
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(errorBody(err.code, err.message, err.params), err.status);
-    log.error("request.failed", { path: redactExternalWebhookPath(c.req.path), method: c.req.method, err });
+    log.error("request.failed", { path: redactDeskWebhookPath(c.req.path), method: c.req.method, err });
     return c.json(errorBody("internal", "Internal error"), 500);
   });
 
@@ -146,7 +146,7 @@ export function createApp(
   });
 
   // Cookie-free signed webhooks are mounted before authenticated workspace routes.
-  registerExternalChannelWebhook(app);
+  registerDeskWebhooks(app);
 
   registerWorkspaceScope(app);
   registerArchivedAgentGuard(app);
@@ -178,14 +178,14 @@ export function createApp(
   registerConnectors(app);
   registerMcp(app);
   registerIntegrations(app);
-  registerExternalChannels(app);
+  registerDesk(app);
   registerRunners(app);
   registerRunnerRequests(app);
   registerAssignments(app);
 
   app.all("/api/*", (c) =>
     c.json(
-      errorBody("route_not_found", `No route for ${c.req.method} ${redactExternalWebhookPath(c.req.path)}`),
+      errorBody("route_not_found", `No route for ${c.req.method} ${redactDeskWebhookPath(c.req.path)}`),
       404,
     ),
   );

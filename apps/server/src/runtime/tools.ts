@@ -185,8 +185,6 @@ export interface ToolContext {
    * `runTool` refuses every tool off the draft allowlist (`allowedInDraft`).
    */
   draftFor?: string | null;
-  /** External-channel isolated run: fail-closed guard blocking recall of internal thread compaction archives. */
-  externalIsolated?: boolean;
   /** Originating channel when delegated from another channel; used to isolate compacted history recall. */
   sourceChannelId?: string | null;
   /**
@@ -1723,9 +1721,6 @@ export const recallCompactedHistory = define({
     cursor: z.string().trim().min(1).max(1600).optional(),
   }),
   async run(ctx, input) {
-    if (ctx.externalIsolated) {
-      return "Compacted history recall is unavailable in external-channel runs.";
-    }
     const { db } = ctx.deps;
     const startCursor = input.cursor ? decodeRecallCursor(input.cursor) : null;
     if (

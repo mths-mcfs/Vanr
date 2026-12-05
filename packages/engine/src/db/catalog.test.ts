@@ -7,13 +7,13 @@ import { migrate } from "drizzle-orm/pglite/migrator";
 import postgres from "postgres";
 import { type Catalog, type CatalogQuery, readCatalog } from "./catalog";
 import expected from "./fixtures/catalog.json";
+import atendimentoBridges from "./fixtures/catalog-atendimento-bridges.json";
 import basesRelations from "./fixtures/catalog-bases-relations.json";
 import calendarAgents from "./fixtures/catalog-calendar-agents-feeds-and-google.json";
 import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channel-names.json";
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
-import externalChannels from "./fixtures/catalog-external-channels.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
 import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
@@ -49,7 +49,7 @@ const additions: Partial<Catalog>[] = [
   calendarAgents,
   mcpTokenScopes,
   memoryBitemporalAndArchives,
-  externalChannels,
+  atendimentoBridges,
 ];
 
 const sections = [
@@ -329,117 +329,53 @@ describe("the migrations", () => {
     }
   });
 
-  test("0017 enforces tenant-bound composite FKs, provider check, and durable event idempotency", async () => {
+  test("0017 enforces Atendimento composite tenant FKs, platform/provider pairing, internal note check, and partial idempotency", async () => {
     const pg = new PGlite({ extensions: { pg_trgm } });
     try {
-      const journal = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
-      const tags: string[] = journal.entries.map((e: { tag: string }) => e.tag);
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
       const run = async (tag: string) => {
-        const text = await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text();
-        for (const statement of text.split("--> statement-breakpoint"))
-          if (statement.trim()) await pg.exec(statement);
+        for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+          "--> statement-breakpoint",
+        ))
+          if (st.trim()) await pg.exec(st);
       };
       const target = tags.find((t) => t.startsWith("0017_")) ?? "";
       for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
       await pg.exec(`
-        insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2');
-        insert into channels (id, workspace_id, name, visibility) values
-          ('ch1', 'w1', 'general', 'public'),
-          ('ch2', 'w2', 'general', 'public');
+        insert into workspaces (id, name) values ('w1','W1'), ('w2','W2');
         insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values
-          ('ag1', 'w1', 'Lia', 'lia', 'm', 'u1', '{}'),
-          ('ag2', 'w2', 'Max', 'max', 'm', 'u2', '{}');
-      `);
+          ('ag1','w1','Lia','lia','m','u1','{}'), ('ag2','w2','Max','max','m','u2','{}');`);
       await run(target);
-      // Same-workspace bridge succeeds with auto_reply_enabled defaulting to false and enabled defaulting to true.
       await pg.exec(`
-        insert into external_channel_bridges
-          (id, workspace_id, provider, label, channel_id, agent_id, base_url, sealed_secret, webhook_secret_hash)
-        values
-          ('ecb_1', 'w1', 'chatwoot', 'Support', 'ch1', 'ag1', 'https://cw.example', 'v1.a.b.c', 'hash1');
-      `);
-      const rows = (
-        await pg.query<{ auto_reply_enabled: boolean; enabled: boolean; allowlist_json: string[] }>(
-          "select auto_reply_enabled, enabled, allowlist_json from external_channel_bridges where id = 'ecb_1'",
-        )
-      ).rows;
-      expect(rows).toEqual([{ auto_reply_enabled: false, enabled: true, allowlist_json: [] }]);
-      // Cross-workspace channel or agent is rejected by the tenant-bound composite FKs.
-      for (const badSql of [
-        `insert into external_channel_bridges
-          (id, workspace_id, provider, label, channel_id, agent_id, base_url, sealed_secret, webhook_secret_hash)
-         values ('ecb_xch', 'w1', 'chatwoot', 'Bad', 'ch2', 'ag1', 'https://cw.example', 'v1.a.b.c', 'h')`,
-        `insert into external_channel_bridges
-          (id, workspace_id, provider, label, channel_id, agent_id, base_url, sealed_secret, webhook_secret_hash)
-         values ('ecb_xag', 'w1', 'uazapi', 'Bad', 'ch1', 'ag2', 'https://uaz.example', 'v1.a.b.c', 'h')`,
-        `insert into external_channel_bridges
-          (id, workspace_id, provider, label, channel_id, agent_id, base_url, sealed_secret, webhook_secret_hash)
-         values ('ecb_badp', 'w1', 'baileys', 'Bad', 'ch1', 'ag1', 'https://x.example', 'v1.a.b.c', 'h')`,
+        insert into external_bridges (id,workspace_id,platform,provider,label,base_url,account_ref,sealed_secrets,webhook_secret_hash,agent_id)
+          values ('eb_1','w1','whatsapp','whatsapp_cloud','Support','https://graph.example','pn_1','s','h1','ag1');
+        insert into external_conversations (id,workspace_id,bridge_id,platform,destination_epoch,external_key,contact_handle,assigned_agent_id)
+          values ('ec_1','w1','eb_1','whatsapp',1,'chat:5511999999999','5511999999999','ag1');
+        insert into external_messages (id,workspace_id,conversation_id,bridge_id,destination_epoch,direction,sender_type,body,external_message_id,delivery_status) values
+          ('em_1','w1','ec_1','eb_1',1,'inbound','contact','hi','wamid.1','received'),
+          ('em_2','w1','ec_1','eb_1',2,'inbound','contact','e2','wamid.1','received'),
+          ('em_n1','w1','ec_1','eb_1',1,'internal_note','person','n1',null,'internal'),
+          ('em_n2','w1','ec_1','eb_1',1,'internal_note','person','n2',null,'internal');`);
+      expect(
+        (
+          await pg.query(
+            "select auto_reply_enabled, enabled, destination_epoch from external_bridges where id='eb_1'",
+          )
+        ).rows[0],
+      ).toEqual({ auto_reply_enabled: false, enabled: true, destination_epoch: 1 });
+      for (const sql of [
+        `insert into external_bridges (id,workspace_id,platform,provider,label,sealed_secrets,webhook_secret_hash) values ('b1','w1','whatsapp','email_imap','B','s','h')`,
+        `insert into external_bridges (id,workspace_id,platform,provider,label,sealed_secrets,webhook_secret_hash) values ('b2','w1','whatsapp','unknown_provider','B','s','h')`,
+        `insert into external_bridges (id,workspace_id,platform,provider,label,sealed_secrets,webhook_secret_hash,agent_id) values ('b3','w1','whatsapp','uazapi','B','s','h','ag2')`,
+        `insert into external_conversations (id,workspace_id,bridge_id,platform,destination_epoch,external_key,contact_handle) values ('c2','w2','eb_1','whatsapp',1,'k','h')`,
+        `insert into external_messages (id,workspace_id,conversation_id,bridge_id,destination_epoch,direction,sender_type,body,external_message_id,delivery_status) values ('m3','w1','ec_1','eb_1',1,'inbound','contact','d','wamid.1','received')`,
+        `insert into external_messages (id,workspace_id,conversation_id,bridge_id,destination_epoch,direction,sender_type,body,delivery_status) values ('m4','w1','ec_1','eb_1',1,'internal_note','person','x','pending')`,
       ]) {
-        let rejected = false;
-        try {
-          await pg.exec(badSql);
-        } catch {
-          rejected = true;
-        }
-        expect(rejected).toBe(true);
+        await expect(pg.exec(sql)).rejects.toThrow();
       }
-      // Event deduplication enforces unique (bridge_id, destination_epoch, external_event_id),
-      // allowing the same external_event_id in a newer destination_epoch.
-      await pg.exec(`
-        insert into external_channel_events (id, workspace_id, bridge_id, destination_epoch, external_event_id, sender_id)
-        values ('ece_1', 'w1', 'ecb_1', 1, 'evt_1', '+5511999999999');
-      `);
-      let dupRejected = false;
-      try {
-        await pg.exec(`
-          insert into external_channel_events (id, workspace_id, bridge_id, destination_epoch, external_event_id, sender_id)
-          values ('ece_2', 'w1', 'ecb_1', 1, 'evt_1', '+5511999999999');
-        `);
-      } catch {
-        dupRejected = true;
-      }
-      expect(dupRejected).toBe(true);
-      await pg.exec(`
-        insert into external_channel_events (id, workspace_id, bridge_id, destination_epoch, external_event_id, sender_id)
-        values ('ece_3', 'w1', 'ecb_1', 2, 'evt_1', '+5511999999999');
-      `);
-
-      // Tenant-bound root message FK on external_channel_conversations rejects cross-workspace & cross-channel roots
-      // and cascades when the root message is deleted.
-      await pg.exec(`
-        insert into channels (id, workspace_id, name, visibility) values ('ch1b', 'w1', 'other', 'public');
-        insert into messages (id, workspace_id, channel_id, author_kind, author_id, body) values
-          ('m_w1_ch1', 'w1', 'ch1', 'agent', 'ag1', 'root 1'),
-          ('m_w1_ch1b', 'w1', 'ch1b', 'agent', 'ag1', 'root other ch'),
-          ('m_w2_ch2', 'w2', 'ch2', 'agent', 'ag2', 'root other ws');
-      `);
-      for (const badConvSql of [
-        `insert into external_channel_conversations
-          (id, workspace_id, bridge_id, channel_id, destination_epoch, external_conversation_key, thread_root_message_id)
-         values ('ecc_xws', 'w1', 'ecb_1', 'ch2', 1, 'conv:1', 'm_w2_ch2')`,
-        `insert into external_channel_conversations
-          (id, workspace_id, bridge_id, channel_id, destination_epoch, external_conversation_key, thread_root_message_id)
-         values ('ecc_xch', 'w1', 'ecb_1', 'ch1', 1, 'conv:2', 'm_w1_ch1b')`,
-      ]) {
-        let rejected = false;
-        try {
-          await pg.exec(badConvSql);
-        } catch {
-          rejected = true;
-        }
-        expect(rejected).toBe(true);
-      }
-      await pg.exec(`
-        insert into external_channel_conversations
-          (id, workspace_id, bridge_id, channel_id, destination_epoch, external_conversation_key, thread_root_message_id)
-        values ('ecc_ok', 'w1', 'ecb_1', 'ch1', 1, 'conv:ok', 'm_w1_ch1');
-      `);
-      await pg.exec(`delete from messages where id = 'm_w1_ch1'`);
-      const remainingConvs = (
-        await pg.query<{ id: string }>("select id from external_channel_conversations where id = 'ecc_ok'")
-      ).rows;
-      expect(remainingConvs).toHaveLength(0);
+      await pg.exec(`delete from workspaces where id = 'w1'`);
+      expect((await pg.query("select id from external_bridges where id = 'eb_1'")).rows).toHaveLength(0);
     } finally {
       await pg.close();
     }

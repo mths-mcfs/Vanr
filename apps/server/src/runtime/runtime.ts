@@ -75,7 +75,7 @@ import {
 import { debateDeadlines, resumeDebates } from "../debates";
 import { toDraft } from "../drafts";
 import { pollConnectorTasks } from "../integrations/connector-tasks";
-import { recoverPendingExternalDeliveries } from "../integrations/external-channels";
+import { recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
 import { pollEmailRoutines } from "../integrations/mail-trigger";
 import { resumeStorageMigrations } from "../integrations/storage";
 import { toolsFor } from "../integrations/tools";
@@ -410,10 +410,6 @@ interface Live {
   limits?: RunLimits;
   /** The last fenced attempt that went into this run (`runFor`). */
   fence?: RunFence;
-  /** Optional predicate restricting which thread messages enter this run's prompt history. */
-  historyFilter?: (row: MessageRow) => boolean;
-  /** External-bridge isolation: withholds compaction archive recall and scopes archives strictly to this run. */
-  externalIsolated?: boolean;
 }
 
 /**
@@ -591,10 +587,7 @@ export class AgentRuntime implements RuntimePort {
     await resumeStorageMigrations(this.deps);
     // Case evaluations and memory consolidations the restart cut become `failed`.
     await failInterruptedAgentJobs(this.deps.db);
-    // Recover committed external-channel replies whose outbound dispatch was interrupted before completion.
-    await recoverPendingExternalDeliveries(this.deps).catch((err) =>
-      log.warn("external_channel.recover_failed", { err }),
-    );
+    await recoverPendingDeskDeliveries(this.deps).catch((err) => log.warn("desk.recover_failed", { err }));
     const every = this.opts.tickEveryMs ?? 15_000;
     if (every > 0) {
       // Tracked, so stop() waits for a sweep already under way before the database closes.
@@ -1252,9 +1245,6 @@ export class AgentRuntime implements RuntimePort {
      * False stops what this attempt started and answers `fenced`.
      */
     admit?: () => Promise<boolean>;
-    admissionScope?: string;
-    historyFilter?: (row: MessageRow) => boolean;
-    externalIsolated?: boolean;
   }): Promise<
     | { ok: true; runId: string; done: Promise<void> }
     | { ok: false; code: "budget" | "personal_plan" | "busy" | "fenced" | "archived" }
@@ -1282,10 +1272,7 @@ export class AgentRuntime implements RuntimePort {
     if (planOwner !== null && planOwner !== personOf(trigger)) return { ok: false, code: "personal_plan" };
     if (stale()) return { ok: false, code: "fenced" };
     const threadId = trigger.threadId ?? (trigger.meta.spawnsThread ? trigger.id : null);
-    const externalIsolated = Boolean(input.externalIsolated || input.admissionScope?.startsWith("external:"));
-    const key = input.admissionScope
-      ? `${agent.id}:${channel.id}:${threadId ?? "-"}:${input.admissionScope}`
-      : `${agent.id}:${channel.id}:${threadId ?? "-"}`;
+    const key = `${agent.id}:${channel.id}:${threadId ?? "-"}`;
     for (;;) {
       const entry = await this.admit(key, async () => {
         // A later attempt went while this one waited for the admission.
@@ -1302,8 +1289,6 @@ export class AgentRuntime implements RuntimePort {
             trigger,
             replyMeta: input.replyMeta,
             limits: input.limits,
-            historyFilter: input.historyFilter,
-            externalIsolated,
           });
           return { kind: "started" as const, runId };
         }
@@ -1933,8 +1918,6 @@ export class AgentRuntime implements RuntimePort {
     trigger: MessageRow;
     replyMeta?: MessageMeta;
     limits?: RunLimits;
-    historyFilter?: (row: MessageRow) => boolean;
-    externalIsolated?: boolean;
   }): Promise<string> {
     const { db, hub } = this.deps;
     const { agent, channel } = input;
@@ -2026,8 +2009,6 @@ export class AgentRuntime implements RuntimePort {
       assignment: null,
       errorCode: null,
       limits: input.limits,
-      historyFilter: input.historyFilter,
-      externalIsolated: input.externalIsolated,
     };
     // The stop began during the writes above and already stopped every run it saw: this one doesn't start (the
     // next boot fails its row as interrupted, as after a fall).
@@ -2340,8 +2321,7 @@ export class AgentRuntime implements RuntimePort {
       const tools = offered.filter(
         (t) =>
           (!t.builtin || claudeApi || (remote !== null && t.builtin !== COMPUTER_TOOLSET)) &&
-          !(draftFor && t.name === "ask_user") &&
-          !(live.externalIsolated && t.name === "recall_compacted_history"),
+          !(draftFor && t.name === "ask_user"),
       );
       // Tools on demand: through the API, only the pinned ones go whole when the definitions are heavy; the
       // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
@@ -2380,12 +2360,11 @@ export class AgentRuntime implements RuntimePort {
         // If the compacted span contains requester-scoped blocks (search results, pruned requester-scoped
         // previews, or recalled restricted archives), never persist it with a shared (null) audience:
         // restrict recall to the triggering requester (or this run when no person triggered it).
-        const audienceUserId = live.externalIsolated
-          ? `run:${live.runId}`
-          : (baseAudience ??
-            (hasRequesterScopedBlocks(entries)
-              ? (requesterOf(live.trigger) ?? live.person.id ?? `run:${live.runId}`)
-              : null));
+        const audienceUserId =
+          baseAudience ??
+          (hasRequesterScopedBlocks(entries)
+            ? (requesterOf(live.trigger) ?? live.person.id ?? `run:${live.runId}`)
+            : null);
         const runUntrustedSources = untrustedSources(live.risk);
         const runUntrusted = live.risk.flags.has("A") || runUntrustedSources.length > 0;
         return {
@@ -2428,7 +2407,6 @@ export class AgentRuntime implements RuntimePort {
       const toolCtx: ToolContext = {
         deps: this.deps,
         draftFor,
-        ...(live.externalIsolated ? { externalIsolated: true } : {}),
         sourceChannelId: live.sourceChannelId ?? null,
         workspaceId: live.workspaceId,
         agent: live.agent,
@@ -3336,7 +3314,7 @@ export class AgentRuntime implements RuntimePort {
           or(eq(messages.threadId, live.threadId), eq(messages.id, live.threadId)),
         )
       : and(eq(messages.channelId, live.channel.id), inMainFeed);
-    const rawRows = (
+    const rows = (
       await db
         .select()
         .from(messages)
@@ -3344,7 +3322,6 @@ export class AgentRuntime implements RuntimePort {
         .orderBy(desc(messages.createdAt), desc(messages.id))
         .limit(HISTORY_FETCH_LIMIT)
     ).reverse();
-    const rows = live.historyFilter ? rawRows.filter(live.historyFilter) : rawRows;
     if (!rows.some((r) => r.id === live.trigger.id)) {
       // Left out of the read: older than the window, or deleted since the run started (then it stays out).
       const [gone] = await db
@@ -3937,9 +3914,7 @@ export class AgentRuntime implements RuntimePort {
       await purgeReservations(db, this.deps.now());
       await deliverDue(this.deps);
       await resumeUnsettledAgentPosts(this.deps);
-      await recoverPendingExternalDeliveries(this.deps).catch((err) =>
-        log.warn("external_channel.recover_failed", { err }),
-      );
+      await recoverPendingDeskDeliveries(this.deps).catch((err) => log.warn("desk.recover_failed", { err }));
       // Outside calendars (ICS, busy only) and Google Calendar (a pending notice, the 15-minute sweep, a push
       // channel to renew) wait on other servers: they run beside the tick, one batch at a time, so a slow
       // calendar doesn't hold reminders and routines.

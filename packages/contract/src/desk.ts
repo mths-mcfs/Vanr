@@ -1,0 +1,187 @@
+import type { InjectionSignal } from "./browser.ts";
+
+export type DeskPlatform = "whatsapp" | "instagram" | "facebook" | "email";
+export const DESK_PLATFORMS = ["whatsapp", "instagram", "facebook", "email"] as const;
+export type DeskProvider =
+  | "uazapi"
+  | "zapi"
+  | "whatsapp_cloud"
+  | "instagram_meta"
+  | "messenger_meta"
+  | "email_imap";
+export const DESK_PROVIDERS = [
+  "uazapi",
+  "zapi",
+  "whatsapp_cloud",
+  "instagram_meta",
+  "messenger_meta",
+  "email_imap",
+] as const;
+export type DeskConversationStatus = "open" | "pending" | "resolved";
+export const DESK_CONVERSATION_STATUSES = ["open", "pending", "resolved"] as const;
+export type DeskAutoReplyOverride = "inherit" | "on" | "off";
+export const DESK_AUTO_REPLY_OVERRIDES = ["inherit", "on", "off"] as const;
+export type DeskMessageDirection = "inbound" | "outbound" | "internal_note";
+export type DeskSenderType = "contact" | "person" | "agent" | "system";
+export type DeskDeliveryStatus =
+  | "received"
+  | "pending"
+  | "sending"
+  | "sent"
+  | "failed"
+  | "ambiguous"
+  | "revoked"
+  | "internal";
+
+export interface DeskAttachment {
+  kind: string;
+  name?: string;
+  mimeType?: string;
+  url?: string;
+  size?: number;
+}
+
+export interface DeskUntrustedMeta {
+  source: string;
+  injectionSignals?: InjectionSignal[];
+  notice?: string;
+  isGroup?: boolean;
+}
+
+export interface DeskBridge {
+  id: string;
+  platform: DeskPlatform;
+  provider: DeskProvider;
+  label: string;
+  mailConnectionId: string | null;
+  baseUrl: string | null;
+  accountRef: string | null;
+  agentId: string | null;
+  allowlist: string[];
+  autoReplyEnabled: boolean;
+  enabled: boolean;
+  destinationEpoch: number;
+  version: number;
+  webhookUrl: string;
+  webhookSecretConfigured: boolean;
+  verifyTokenConfigured: boolean;
+  apiTokenConfigured: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DeskBridgeCreated {
+  bridge: DeskBridge;
+  webhookSecret: string;
+  verifyToken: string | null;
+  tokenizedWebhookUrl: string | null;
+}
+
+export interface DeskBridgeUpdated {
+  bridge: DeskBridge;
+  webhookSecret?: string;
+  verifyToken?: string | null;
+  tokenizedWebhookUrl?: string | null;
+}
+
+export interface DeskBridgeSecretRotated extends DeskBridgeCreated {}
+
+export interface DeskBridgeInputFields {
+  mailConnectionId?: string | null;
+  baseUrl?: string | null;
+  accountRef?: string | null;
+  apiToken?: string;
+  webhookSecret?: string;
+  verifyToken?: string;
+  agentId?: string | null;
+  allowlist?: string[];
+  autoReplyEnabled?: boolean;
+  enabled?: boolean;
+}
+
+export interface UpdateDeskBridgeInput extends DeskBridgeInputFields {
+  label?: string;
+  clientToken?: string | null;
+}
+
+export interface CreateDeskBridgeInput extends DeskBridgeInputFields {
+  platform: DeskPlatform;
+  provider: DeskProvider;
+  label: string;
+  clientToken?: string;
+}
+
+export interface DeskBridgeTestResult {
+  ok: boolean;
+  status: number | null;
+  message: string;
+}
+
+export interface DeskConversation {
+  id: string;
+  bridgeId: string;
+  platform: DeskPlatform;
+  destinationEpoch: number;
+  externalKey: string;
+  contactName: string | null;
+  contactHandle: string;
+  contactAvatarUrl: string | null;
+  subject: string | null;
+  status: DeskConversationStatus;
+  assignedUserId: string | null;
+  assignedAgentId: string | null;
+  autoReplyOverride: DeskAutoReplyOverride;
+  unreadCount: number;
+  lastMessageAt: string | null;
+  lastMessagePreview: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpdateDeskConversationInput {
+  status?: DeskConversationStatus;
+  assignedUserId?: string | null;
+  assignedAgentId?: string | null;
+  autoReplyOverride?: DeskAutoReplyOverride;
+  markRead?: boolean;
+}
+
+export interface DeskMessage {
+  id: string;
+  conversationId: string;
+  bridgeId: string;
+  destinationEpoch: number;
+  direction: DeskMessageDirection;
+  senderType: DeskSenderType;
+  senderId: string | null;
+  senderName: string | null;
+  body: string;
+  attachments: DeskAttachment[];
+  externalMessageId: string | null;
+  untrustedMeta: DeskUntrustedMeta | null;
+  deliveryStatus: DeskDeliveryStatus;
+  deliveryAttempts: number;
+  deliveryError: string | null;
+  runId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateDeskMessageInput {
+  direction: "outbound" | "internal_note";
+  body: string;
+  attachments?: DeskAttachment[];
+}
+
+export interface CreateDeskDraftInput {
+  agentId?: string;
+  instruction?: string;
+  saveAsNote?: boolean;
+}
+
+export interface DeskDraftResult {
+  text: string;
+  agentId: string;
+  runId: string;
+  note?: DeskMessage;
+}

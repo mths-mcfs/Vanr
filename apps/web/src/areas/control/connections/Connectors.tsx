@@ -23,7 +23,6 @@ import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../shared.tsx";
 import { MailReturn } from "./DataSources.tsx";
-import { ExternalChannels } from "./ExternalChannels.tsx";
 import { GitHubApp } from "./GitHub.tsx";
 import { OwnServers } from "./OwnServers.tsx";
 import {
@@ -53,7 +52,6 @@ export function ConnectorsSection() {
       <Services workspaceId={workspaceId} />
       <OwnServers workspaceId={workspaceId} reviewing={reviewing} onReview={setReviewing} />
       <GitHubApp workspaceId={workspaceId} />
-      <ExternalChannels workspaceId={workspaceId} />
     </>
   );
 }

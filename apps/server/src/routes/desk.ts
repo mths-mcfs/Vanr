@@ -1,0 +1,285 @@
+// Atendimento (Desk) routes: cookie-free webhooks + admin bridge CRUD + workspace conversations/messages/drafts.
+import type * as T from "@vanr/contract";
+import {
+  DESK_AUTO_REPLY_OVERRIDES,
+  DESK_CONVERSATION_STATUSES,
+  DESK_PLATFORMS,
+  DESK_PROVIDERS,
+} from "@vanr/contract";
+import type { Hono } from "hono";
+import { z } from "zod";
+import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
+import { errorBody, HttpError, param, readJson } from "../http";
+import * as desk from "../integrations/desk-bridges";
+import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
+
+const s = (max: number, min = 1) => z.string().trim().min(min).max(max);
+const attach = z
+  .object({
+    kind: s(40),
+    name: s(200, 0).optional(),
+    mimeType: s(120, 0).optional(),
+    url: s(2000, 0).optional(),
+    size: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+const bridgeBase = {
+  label: s(120),
+  mailConnectionId: s(80).nullable(),
+  baseUrl: s(500).nullable(),
+  accountRef: s(200).nullable(),
+  apiToken: s(500),
+  clientToken: s(500, 0),
+  webhookSecret: s(500, 16),
+  verifyToken: s(500, 16),
+  agentId: s(80).nullable(),
+  allowlist: z.array(s(160)).max(desk.MAX_ALLOWLIST_ENTRIES),
+  autoReplyEnabled: z.boolean(),
+  enabled: z.boolean(),
+};
+const createBridgeBody = z
+  .object({
+    platform: z.enum(DESK_PLATFORMS),
+    provider: z.enum(DESK_PROVIDERS),
+    ...z.object(bridgeBase).partial().shape,
+    label: bridgeBase.label,
+  })
+  .strict() satisfies z.ZodType<T.CreateDeskBridgeInput>;
+const updateBridgeBody = z
+  .object({ ...bridgeBase, clientToken: bridgeBase.clientToken.nullable() })
+  .partial()
+  .strict() satisfies z.ZodType<T.UpdateDeskBridgeInput>;
+const rotateBody = z
+  .object({ webhookSecret: s(500, 16).optional(), verifyToken: s(500, 16).optional() })
+  .strict();
+const updateConvBody = z
+  .object({
+    status: z.enum(DESK_CONVERSATION_STATUSES),
+    assignedUserId: s(80).nullable(),
+    assignedAgentId: s(80).nullable(),
+    autoReplyOverride: z.enum(DESK_AUTO_REPLY_OVERRIDES),
+    markRead: z.boolean(),
+  })
+  .partial()
+  .strict() satisfies z.ZodType<T.UpdateDeskConversationInput>;
+const createMsgBody = z
+  .object({
+    direction: z.enum(["outbound", "internal_note"]),
+    body: s(16_000),
+    attachments: z.array(attach).max(10).optional(),
+  })
+  .strict() satisfies z.ZodType<T.CreateDeskMessageInput>;
+const createDraftBody = z
+  .object({
+    agentId: s(80).optional(),
+    instruction: s(2000, 0).optional(),
+    saveAsNote: z.boolean().optional(),
+  })
+  .strict() satisfies z.ZodType<T.CreateDeskDraftInput>;
+
+const ipOf = (c: Ctx) =>
+  desk.resolveVerifiedClientAddress(
+    c.env?.remoteAddress,
+    { xForwardedFor: c.req.header("x-forwarded-for"), xRealIp: c.req.header("x-real-ip") },
+    c.get("deps").config.trustedProxies,
+  );
+
+async function handleWebhook(c: Ctx, pathToken?: string) {
+  const deps = c.get("deps");
+  const clientKey = ipOf(c);
+  const admitted = desk.admitUnauthenticatedWebhook(deps, clientKey);
+  if (!admitted.ok) {
+    c.header("retry-after", "60");
+    return c.json(errorBody(admitted.code, admitted.message), admitted.status);
+  }
+  const lim = desk.MAX_DESK_WEBHOOK_BODY;
+  if (Number(c.req.header("content-length") ?? Number.NaN) > lim)
+    throw new HttpError(413, "payload_too_large", "The request body is too large", { limitBytes: lim });
+  const rawBytes = await desk.readStreamBytes(c.req.raw.body, lim, true);
+  const h = {
+    hubSignature256: c.req.header("x-hub-signature-256"),
+    uazapiSecret: c.req.header("x-uazapi-webhook-secret"),
+    zapiSecret: c.req.header("x-zapi-webhook-secret"),
+    webhookSecret: c.req.header("x-webhook-secret"),
+    authorization: c.req.header("authorization"),
+    clientKey,
+    unauthAdmitted: true,
+    ...(pathToken !== undefined ? { pathToken } : {}),
+  };
+  const out = await desk.receiveDeskWebhook(deps, param(c, "bridgeId"), h, rawBytes);
+  if (out.status === 429) c.header("retry-after", "60");
+  return "body" in out ? c.json(out.body, out.status) : c.json(errorBody(out.code, out.message), out.status);
+}
+
+export function registerDeskWebhooks(app: Hono<AppEnv>) {
+  app.get("/api/v1/webhooks/bridges/:bridgeId", async (c) => {
+    const q = {
+      mode: c.req.query("hub.mode"),
+      verifyToken: c.req.query("hub.verify_token"),
+      challenge: c.req.query("hub.challenge"),
+    };
+    const out = await desk.verifyMetaWebhookChallenge(c.get("deps"), param(c, "bridgeId"), q, ipOf(c));
+    if (out.status === 429) c.header("retry-after", "60");
+    if (out.status === 200) {
+      c.header("x-content-type-options", "nosniff");
+      return c.text(out.challenge, 200);
+    }
+    return c.json(errorBody(out.code, out.message), out.status);
+  });
+  app.post("/api/v1/webhooks/bridges/:bridgeId", (c) => handleWebhook(c));
+  app.post("/api/v1/webhooks/bridges/:bridgeId/:token", (c) => handleWebhook(c, c.req.param("token")));
+}
+
+export function registerDesk(app: Hono<AppEnv>) {
+  const B = `${WORKSPACE}/desk/bridges`;
+  const C = `${WORKSPACE}/desk/conversations`;
+  type RouteFn = (d: AppDeps, me: WorkspaceMember, c: Ctx) => Promise<Response>;
+  const adm = (fn: RouteFn) => (c: Ctx) => fn(c.get("deps"), requirePermission(c, "configure"), c);
+  const mem = (fn: RouteFn) => (c: Ctx) => fn(c.get("deps"), requireMember(c), c);
+
+  app.get(
+    B,
+    adm(async (d, me, c) => c.json({ bridges: await desk.listDeskBridges(d, me.workspaceId) })),
+  );
+  app.post(
+    B,
+    adm(async (d, me, c) =>
+      c.json(await desk.createDeskBridge(d, me, await readJson(c, createBridgeBody)), 201),
+    ),
+  );
+  app.patch(
+    `${B}/:bridgeId`,
+    adm(async (d, me, c) =>
+      c.json(await desk.updateDeskBridge(d, me, param(c, "bridgeId"), await readJson(c, updateBridgeBody))),
+    ),
+  );
+  app.delete(
+    `${B}/:bridgeId`,
+    adm(async (d, me, c) => {
+      await desk.deleteDeskBridge(d, me, param(c, "bridgeId"));
+      return c.body(null, 204);
+    }),
+  );
+  app.post(
+    `${B}/:bridgeId/test`,
+    adm(async (d, me, c) => c.json(await desk.testDeskBridge(d, me, param(c, "bridgeId")))),
+  );
+  app.post(
+    `${B}/:bridgeId/rotate-secret`,
+    adm(async (d, me, c) =>
+      c.json(await desk.rotateDeskBridgeSecret(d, me, param(c, "bridgeId"), await readJson(c, rotateBody))),
+    ),
+  );
+  app.post(
+    `${B}/:bridgeId/pause`,
+    adm(async (d, me, c) =>
+      c.json({
+        bridge: (await desk.updateDeskBridge(d, me, param(c, "bridgeId"), { enabled: false })).bridge,
+      }),
+    ),
+  );
+  app.post(
+    `${B}/:bridgeId/resume`,
+    adm(async (d, me, c) =>
+      c.json({
+        bridge: (await desk.updateDeskBridge(d, me, param(c, "bridgeId"), { enabled: true })).bridge,
+      }),
+    ),
+  );
+
+  app.get(
+    C,
+    mem(async (d, me, c) => {
+      const plat = c.req.query("platform");
+      const stat = c.req.query("status");
+      const lim = Number(c.req.query("limit") ?? Number.NaN);
+      const filter = {
+        ...(plat && (DESK_PLATFORMS as readonly string[]).includes(plat)
+          ? { platform: plat as T.DeskPlatform }
+          : {}),
+        ...(c.req.query("bridgeId") ? { bridgeId: c.req.query("bridgeId") } : {}),
+        ...(stat && (DESK_CONVERSATION_STATUSES as readonly string[]).includes(stat)
+          ? { status: stat as T.DeskConversationStatus }
+          : {}),
+        ...(c.req.query("assignedUserId") ? { assignedUserId: c.req.query("assignedUserId") } : {}),
+        ...(c.req.query("q") ? { q: c.req.query("q") } : {}),
+        ...(Number.isFinite(lim) ? { limit: lim } : {}),
+      };
+      return c.json({ conversations: await desk.listDeskConversations(d, me.workspaceId, filter) });
+    }),
+  );
+  app.get(
+    `${C}/:conversationId`,
+    mem(async (d, me, c) =>
+      c.json({
+        conversation: desk.toDeskConversation(
+          await desk.deskConversationById(d.db, me.workspaceId, param(c, "conversationId")),
+        ),
+      }),
+    ),
+  );
+  app.patch(
+    `${C}/:conversationId`,
+    mem(async (d, me, c) =>
+      c.json({
+        conversation: await desk.updateDeskConversation(
+          d,
+          me,
+          param(c, "conversationId"),
+          await readJson(c, updateConvBody),
+        ),
+      }),
+    ),
+  );
+  app.get(
+    `${C}/:conversationId/messages`,
+    mem(async (d, me, c) => {
+      const lim = Number(c.req.query("limit") ?? Number.NaN);
+      return c.json({
+        messages: await desk.listDeskMessages(
+          d,
+          me.workspaceId,
+          param(c, "conversationId"),
+          Number.isFinite(lim) ? lim : 100,
+        ),
+      });
+    }),
+  );
+  app.post(
+    `${C}/:conversationId/messages`,
+    mem(async (d, me, c) =>
+      c.json(
+        {
+          message: await desk.createDeskMessage(
+            d,
+            me,
+            param(c, "conversationId"),
+            await readJson(c, createMsgBody),
+          ),
+        },
+        201,
+      ),
+    ),
+  );
+  app.post(
+    `${C}/:conversationId/messages/:messageId/retry`,
+    mem(async (d, me, c) =>
+      c.json({
+        message: await desk.retryDeskMessage(d, me, param(c, "conversationId"), param(c, "messageId")),
+      }),
+    ),
+  );
+  app.post(
+    `${C}/:conversationId/draft`,
+    mem(async (d, me, c) =>
+      c.json({
+        draft: await desk.createDeskDraft(
+          d,
+          me,
+          param(c, "conversationId"),
+          await readJson(c, createDraftBody),
+        ),
+      }),
+    ),
+  );
+}

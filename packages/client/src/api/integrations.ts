@@ -249,35 +249,4 @@ export const integrations = {
     "/api/v1/workspaces/:workspaceId/storage/migration-status",
     s.nullable(C.StorageMigration),
   ),
-
-  listExternalChannelBridges: e(
-    "GET",
-    "/api/v1/workspaces/:workspaceId/external-channels",
-    s.field("bridges", s.array(C.ExternalChannelBridge)),
-  ),
-  createExternalChannelBridge: e(
-    "POST",
-    "/api/v1/workspaces/:workspaceId/external-channels",
-    C.ExternalChannelBridgeCreated,
-  ).body<T.CreateExternalChannelBridgeInput>(),
-  updateExternalChannelBridge: e(
-    "PATCH",
-    "/api/v1/workspaces/:workspaceId/external-channels/:bridgeId",
-    C.ExternalChannelBridgeUpdated,
-  ).body<T.UpdateExternalChannelBridgeInput>(),
-  deleteExternalChannelBridge: e(
-    "DELETE",
-    "/api/v1/workspaces/:workspaceId/external-channels/:bridgeId",
-    NOTHING,
-  ),
-  testExternalChannelBridge: e(
-    "POST",
-    "/api/v1/workspaces/:workspaceId/external-channels/:bridgeId/test",
-    C.ExternalChannelTestResult,
-  ),
-  rotateExternalChannelSecret: e(
-    "POST",
-    "/api/v1/workspaces/:workspaceId/external-channels/:bridgeId/rotate-secret",
-    C.ExternalChannelSecretRotated,
-  ).body<{ webhookSecret?: string }>(),
 };

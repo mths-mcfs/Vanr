@@ -246,6 +246,36 @@ export type {
   DebateVoteBody,
 } from "./debates.ts";
 export type {
+  CreateDeskBridgeInput,
+  CreateDeskDraftInput,
+  CreateDeskMessageInput,
+  DeskAttachment,
+  DeskAutoReplyOverride,
+  DeskBridge,
+  DeskBridgeCreated,
+  DeskBridgeSecretRotated,
+  DeskBridgeTestResult,
+  DeskBridgeUpdated,
+  DeskConversation,
+  DeskConversationStatus,
+  DeskDeliveryStatus,
+  DeskDraftResult,
+  DeskMessage,
+  DeskMessageDirection,
+  DeskPlatform,
+  DeskProvider,
+  DeskSenderType,
+  DeskUntrustedMeta,
+  UpdateDeskBridgeInput,
+  UpdateDeskConversationInput,
+} from "./desk.ts";
+export {
+  DESK_AUTO_REPLY_OVERRIDES,
+  DESK_CONVERSATION_STATUSES,
+  DESK_PLATFORMS,
+  DESK_PROVIDERS,
+} from "./desk.ts";
+export type {
   ExtractStatus,
   File,
   FileContent,
@@ -272,7 +302,6 @@ export type {
   Connection,
   ConnectorCatalog,
   ConnectorDef,
-  CreateExternalChannelBridgeInput,
   CustomConnectStart,
   CustomServer,
   CustomServerTool,
@@ -282,12 +311,6 @@ export type {
   DatabaseProvider,
   DatabaseTable,
   DatabaseUpdateInput,
-  ExternalChannelBridge,
-  ExternalChannelBridgeCreated,
-  ExternalChannelBridgeUpdated,
-  ExternalChannelProvider,
-  ExternalChannelSecretRotated,
-  ExternalChannelTestResult,
   GitHubAppInstallation,
   GitHubAppRemoval,
   GitHubRepositories,
@@ -313,9 +336,8 @@ export type {
   StorageMigration,
   StorageTestResult,
   ToolAccess,
-  UpdateExternalChannelBridgeInput,
 } from "./integrations.ts";
-export { DEFAULT_MCP_SCOPES, EXTERNAL_CHANNEL_PROVIDERS, MCP_SCOPES } from "./integrations.ts";
+export { DEFAULT_MCP_SCOPES, MCP_SCOPES } from "./integrations.ts";
 export type {
   CriterionCheck,
   CriterionEvidence,

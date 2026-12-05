@@ -80,9 +80,6 @@ export class FakeAgentAccess {
   private mcpTokenSeq = 0;
   /** Simulates an older server that ignores `scopes` and omits `scopes` from MCP token responses. */
   legacyMcpTokens = false;
-  /** External channel bridges (Chatwoot, UAZAPI, Z-API) by workspace. */
-  externalBridges: (T.ExternalChannelBridge & { workspaceId: string })[] = [];
-  private externalBridgeSeq = 0;
 
   constructor(private readonly host: Host) {}
 
@@ -98,8 +95,6 @@ export class FakeAgentAccess {
     this.mcpTokens = [];
     this.mcpTokenSeq = 0;
     this.legacyMcpTokens = false;
-    this.externalBridges = [];
-    this.externalBridgeSeq = 0;
   }
 
   seed(): void {
@@ -345,123 +340,6 @@ export class FakeAgentAccess {
         if (at < 0) return fail(404, "not_found", "Token not found");
         this.mcpTokens.splice(at, 1);
         return reply(204, null);
-      }),
-
-      listExternalChannelBridges: within((scope) => {
-        if (!can(scope.role, "configure")) return forbidden();
-        const bridges = this.externalBridges
-          .filter((each) => each.workspaceId === scope.workspaceId)
-          .map(({ workspaceId: _w, ...bridge }) => bridge);
-        return reply(200, { bridges });
-      }),
-      createExternalChannelBridge: within((scope, params) => {
-        if (!can(scope.role, "configure")) return forbidden();
-        const provider = text(params.provider) as T.ExternalChannelProvider | undefined;
-        const label = text(params.label)?.trim() ?? "";
-        const channelId = text(params.channelId)?.trim() ?? "";
-        const agentId = text(params.agentId)?.trim() ?? "";
-        const baseUrl = text(params.baseUrl)?.trim().replace(/\/+$/, "") ?? "";
-        const apiToken = text(params.apiToken)?.trim() ?? "";
-        if (!provider || !label || !channelId || !agentId || !baseUrl || !apiToken) {
-          return fail(400, "invalid_request", "Missing required fields");
-        }
-        const seq = ++this.externalBridgeSeq;
-        const id = `ecb_${seq}`;
-        const at = this.host.now().toISOString();
-        const allowlist = Array.isArray(params.allowlist)
-          ? params.allowlist.filter(
-              (each): each is string => typeof each === "string" && each.trim().length > 0,
-            )
-          : [];
-        const bridge: T.ExternalChannelBridge = {
-          id,
-          provider,
-          label,
-          channelId,
-          agentId,
-          baseUrl,
-          allowlist,
-          autoReplyEnabled: params.autoReplyEnabled === true,
-          enabled: params.enabled !== false,
-          version: 1,
-          webhookUrl: `https://vanr.test/api/v1/hooks/external-channels/${id}`,
-          webhookSecretConfigured: true,
-          apiTokenConfigured: true,
-          createdAt: at,
-          updatedAt: at,
-        };
-        this.externalBridges.unshift({ ...bridge, workspaceId: scope.workspaceId });
-        const webhookSecret = text(params.webhookSecret)?.trim() || `test-bridge-webhook-secret-${seq}`;
-        const tokenizedWebhookUrl =
-          provider === "chatwoot"
-            ? null
-            : `https://vanr.test/api/v1/hooks/external-channels/${id}/${encodeURIComponent(webhookSecret)}`;
-        return reply(201, { bridge, webhookSecret, tokenizedWebhookUrl });
-      }),
-      updateExternalChannelBridge: within((scope, params) => {
-        if (!can(scope.role, "configure")) return forbidden();
-        const found = this.externalBridges.find(
-          (each) => each.id === text(params.bridgeId) && each.workspaceId === scope.workspaceId,
-        );
-        if (!found) return fail(404, "not_found", "External channel bridge not found");
-        const nextBase = text(params.baseUrl)?.trim().replace(/\/+$/, "");
-        if (nextBase && nextBase !== found.baseUrl && !text(params.apiToken)?.trim()) {
-          return fail(400, "invalid_request", "Changing baseUrl requires providing a new API token");
-        }
-        if (typeof params.label === "string" && params.label.trim()) found.label = params.label.trim();
-        if (typeof params.channelId === "string" && params.channelId.trim())
-          found.channelId = params.channelId;
-        if (typeof params.agentId === "string" && params.agentId.trim()) found.agentId = params.agentId;
-        if (nextBase) found.baseUrl = nextBase;
-        if (Array.isArray(params.allowlist)) {
-          found.allowlist = params.allowlist.filter(
-            (each): each is string => typeof each === "string" && each.trim().length > 0,
-          );
-        }
-        if (typeof params.autoReplyEnabled === "boolean") found.autoReplyEnabled = params.autoReplyEnabled;
-        if (typeof params.enabled === "boolean") found.enabled = params.enabled;
-        found.version += 1;
-        found.updatedAt = this.host.now().toISOString();
-        const { workspaceId: _w, ...bridge } = found;
-        return reply(200, { bridge });
-      }),
-      deleteExternalChannelBridge: within((scope, params) => {
-        if (!can(scope.role, "configure")) return forbidden();
-        const at = this.externalBridges.findIndex(
-          (each) => each.id === text(params.bridgeId) && each.workspaceId === scope.workspaceId,
-        );
-        if (at < 0) return fail(404, "not_found", "External channel bridge not found");
-        this.externalBridges.splice(at, 1);
-        return reply(204, null);
-      }),
-      testExternalChannelBridge: within((scope, params) => {
-        if (!can(scope.role, "configure")) return forbidden();
-        const found = this.externalBridges.find(
-          (each) => each.id === text(params.bridgeId) && each.workspaceId === scope.workspaceId,
-        );
-        if (!found) return fail(404, "not_found", "External channel bridge not found");
-        return reply(200, { ok: true, status: 200, message: "Connection verified" });
-      }),
-      rotateExternalChannelSecret: within((scope, params) => {
-        if (!can(scope.role, "configure")) return forbidden();
-        const found = this.externalBridges.find(
-          (each) => each.id === text(params.bridgeId) && each.workspaceId === scope.workspaceId,
-        );
-        if (!found) return fail(404, "not_found", "External channel bridge not found");
-        found.version += 1;
-        found.updatedAt = this.host.now().toISOString();
-        const { workspaceId: _w, ...bridge } = found;
-        const webhookSecret =
-          text(params.webhookSecret)?.trim() || `test-rotated-webhook-secret-${++this.externalBridgeSeq}`;
-        const tokenizedWebhookUrl =
-          found.provider === "chatwoot"
-            ? null
-            : `https://vanr.test/api/v1/hooks/external-channels/${found.id}/${encodeURIComponent(webhookSecret)}`;
-        return reply(200, {
-          bridge,
-          webhookSecret,
-          tokenizedWebhookUrl,
-        });
       }),
 
       listAgentMemories: withAgent((_scope, agent) =>

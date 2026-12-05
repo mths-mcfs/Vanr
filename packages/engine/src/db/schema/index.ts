@@ -5,6 +5,7 @@ export * from "./bases";
 export * from "./chat";
 export * from "./content";
 export * from "./control";
+export * from "./desk";
 export * from "./integrations";
 export * from "./memory";
 export * from "./runners";
