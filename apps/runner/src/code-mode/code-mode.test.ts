@@ -35,7 +35,13 @@ import { codeModeOp, type OpContext } from "../ops";
 import { serialize } from "../outbound";
 import { type CommandSandbox, defaultPolicyContext, sandboxOff, type WrapInput } from "../sandbox";
 import { maskBytesPrefix, SecretStore } from "../secrets";
-import { boundedDirBackend, openBoundedDir, openBoundedDirSync } from "./dir-stream";
+import {
+  BoundedDirUnavailableError,
+  boundedDirBackend,
+  openBoundedDir,
+  openBoundedDirSync,
+  withBunLibcUnavailableForTests,
+} from "./dir-stream";
 import {
   atomicWriteFileSafe,
   ConcurrentFileConflictError,
@@ -1876,10 +1882,11 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
     writeFileSync(join(targetDir, "secret.txt"), "INSIDE-TARGET\n");
     symlinkSync("target/sub", join(root, "lnk"));
 
-    // Verify canonicalization matches POSIX `realpath -e`.
-    const rp = spawnSync("realpath", ["-e", `${root}/lnk/..`], { encoding: "utf8" });
+    // Verify canonicalization matches portable POSIX `realpath` and the known canonical target path.
+    const rp = spawnSync("realpath", [`${root}/lnk/..`], { encoding: "utf8" });
     expect(rp.status).toBe(0);
-    expect(realExisting(`${root}/lnk/..`)).toBe(rp.stdout.trim());
+    expect(rp.stdout.trim()).toBe(targetDir);
+    expect(realExisting(`${root}/lnk/..`)).toBe(targetDir);
 
     const ctx: OpContext = {
       agent,
@@ -1936,6 +1943,82 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
         expect(escaped).toMatchObject({ ok: false, error: { code: "outside_work_dir" } });
       } finally {
         rmSync(outside, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("Round 5 #1: Bun fails closed with EOPNOTSUPP instead of falling back to eager Dir when libc FFI is unavailable", async () => {
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "sample.txt"), "hello\n");
+    const scratch = mkdtempSync(join(tmpdir(), "cm-r5-unavail-"));
+    try {
+      const spies = [
+        spyOn(fs, "readdir").mockImplementation((() => {
+          throw new Error("fs.readdir must not be called");
+        }) as unknown as typeof fs.readdir),
+        spyOn(fs, "readdirSync").mockImplementation(() => {
+          throw new Error("fs.readdirSync must not be called");
+        }),
+        spyOn(fsp, "readdir").mockImplementation(() => {
+          throw new Error("fsp.readdir must not be called");
+        }),
+        spyOn(Dir.prototype, "read").mockImplementation(() => {
+          throw new Error("Dir.prototype.read must not be called");
+        }),
+        spyOn(Dir.prototype, "readSync").mockImplementation(() => {
+          throw new Error("Dir.prototype.readSync must not be called");
+        }),
+      ];
+      try {
+        await withBunLibcUnavailableForTests(async () => {
+          expect(boundedDirBackend()).toBe("unavailable");
+
+          let syncErr: unknown;
+          try {
+            openBoundedDirSync(root);
+          } catch (err) {
+            syncErr = err;
+          }
+          expect(syncErr).toBeInstanceOf(BoundedDirUnavailableError);
+          expect((syncErr as NodeJS.ErrnoException).code).toBe("EOPNOTSUPP");
+
+          let asyncErr: unknown;
+          try {
+            await openBoundedDir(root);
+          } catch (err) {
+            asyncErr = err;
+          }
+          expect(asyncErr).toBeInstanceOf(BoundedDirUnavailableError);
+          expect((asyncErr as NodeJS.ErrnoException).code).toBe("EOPNOTSUPP");
+
+          // Host glob and scratch write must both fail closed instead of silently returning empty or calling Dir.
+          const host = new RunnerCodeHost({
+            ctx,
+            policy: AUTO_SANDBOXED,
+            scratchDir: scratch,
+            deadlineMs: Date.now() + 15_000,
+            masks: () => [],
+          });
+          const globReply = await host.dispatch("glob", { pattern: "*.txt" }, new AbortController().signal);
+          expect(globReply).toMatchObject({ ok: false, error: { code: "tool-error" } });
+          const scratchReply = await host.dispatch(
+            "write",
+            { path: join(scratch, "out.txt"), content: "x" },
+            new AbortController().signal,
+          );
+          expect(scratchReply).toMatchObject({ ok: false, error: { code: "tool-error" } });
+        });
+
+        for (const spy of spies) {
+          expect(spy).toHaveBeenCalledTimes(0);
+        }
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+      if (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) {
+        expect(boundedDirBackend()).toBe("bun-libc");
       }
     } finally {
       rmSync(scratch, { recursive: true, force: true });

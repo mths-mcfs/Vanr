@@ -3,8 +3,10 @@
 // `fs.readdir()`/`fs.readdirSync()` on first read. On verified POSIX ABIs (Linux x64/arm64 and macOS
 // arm64/x64), when running under Bun we call libc `opendir`/`readdir`/`closedir` directly via a
 // dynamically loaded `bun:ffi` binding (invisible to `bun build --target=node` so the standalone
-// bundle remains 100% compatible with Node). On Node (and unsupported/Windows targets), we use
-// `fs.opendir`/`fs.opendirSync` with an explicit small `bufferSize` (32) so libuv reads incrementally.
+// bundle remains 100% compatible with Node.js). On Node.js, we use `fs.opendir`/`fs.opendirSync`
+// with an explicit small `bufferSize` (32) so libuv reads incrementally. On Bun, if the bounded
+// libc backend is unavailable (unsupported ABI, Windows, or dlopen failure), we fail closed instead
+// of falling back to Bun's eager `Dir`.
 
 import { type Dir, type Dirent, opendirSync } from "node:fs";
 import { opendir } from "node:fs/promises";
@@ -25,7 +27,18 @@ export interface BoundedDirHandle {
   close(): Promise<void>;
 }
 
-export type BoundedDirBackend = "bun-libc" | "node-opendir";
+export type BoundedDirBackend = "bun-libc" | "node-opendir" | "unavailable";
+
+export class BoundedDirUnavailableError extends Error {
+  readonly code = "EOPNOTSUPP" as const;
+
+  constructor(
+    message = `Bounded directory enumeration is unavailable on Bun (${process.platform}/${process.arch}): libc opendir/readdir could not be loaded. Run the standalone runner under Node.js or a supported POSIX ABI.`,
+  ) {
+    super(message);
+    this.name = "BoundedDirUnavailableError";
+  }
+}
 
 interface PosixDirentAbi {
   readonly libs: readonly string[];
@@ -126,10 +139,30 @@ function posixAbiForHost(): PosixDirentAbi | null {
 }
 
 let cachedLibc: LoadedPosixLibc | null | undefined;
+let forceBunLibcUnavailableForTests = false;
+
+function isBunRuntime(): boolean {
+  return (
+    typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ||
+    typeof (process.versions as { bun?: unknown }).bun === "string"
+  );
+}
+
+/** Test-only helper to simulate libc FFI unavailability on Bun and guarantee restoration. */
+export async function withBunLibcUnavailableForTests<T>(fn: () => T | Promise<T>): Promise<T> {
+  const prev = forceBunLibcUnavailableForTests;
+  forceBunLibcUnavailableForTests = true;
+  try {
+    return await fn();
+  } finally {
+    forceBunLibcUnavailableForTests = prev;
+  }
+}
 
 function loadBunPosixLibc(): LoadedPosixLibc | null {
+  if (forceBunLibcUnavailableForTests) return null;
   if (cachedLibc !== undefined) return cachedLibc;
-  if (typeof (globalThis as { Bun?: unknown }).Bun === "undefined") {
+  if (!isBunRuntime()) {
     cachedLibc = null;
     return null;
   }
@@ -326,19 +359,32 @@ function openWithLibc(libc: LoadedPosixLibc, path: string): LibcBoundedDirHandle
 
 /** Reports which incremental directory enumeration backend is active in the current runtime. */
 export function boundedDirBackend(): BoundedDirBackend {
-  return loadBunPosixLibc() ? "bun-libc" : "node-opendir";
+  if (isBunRuntime()) return loadBunPosixLibc() ? "bun-libc" : "unavailable";
+  return "node-opendir";
 }
 
-/** Opens a directory handle that reads entries incrementally without materializing the full directory. */
+/**
+ * Opens a directory handle that reads entries incrementally without materializing the full directory.
+ * Fails closed with `BoundedDirUnavailableError` (`EOPNOTSUPP`) on Bun if libc FFI is unavailable.
+ */
 export function openBoundedDirSync(path: string): BoundedDirHandle {
-  const libc = loadBunPosixLibc();
-  if (libc) return openWithLibc(libc, path);
+  if (isBunRuntime()) {
+    const libc = loadBunPosixLibc();
+    if (!libc) throw new BoundedDirUnavailableError();
+    return openWithLibc(libc, path);
+  }
   return new NodeBoundedDirHandle(opendirSync(path, { bufferSize: NODE_OPENDIR_BUFFER_SIZE }));
 }
 
-/** Async counterpart of `openBoundedDirSync` using incremental libc `readdir` on Bun or libuv `bufferSize: 32` on Node. */
+/**
+ * Async counterpart of `openBoundedDirSync` using incremental libc `readdir` on Bun (failing closed
+ * if unavailable) or libuv `bufferSize: 32` on Node.
+ */
 export async function openBoundedDir(path: string): Promise<BoundedDirHandle> {
-  const libc = loadBunPosixLibc();
-  if (libc) return openWithLibc(libc, path);
+  if (isBunRuntime()) {
+    const libc = loadBunPosixLibc();
+    if (!libc) throw new BoundedDirUnavailableError();
+    return openWithLibc(libc, path);
+  }
   return new NodeBoundedDirHandle(await opendir(path, { bufferSize: NODE_OPENDIR_BUFFER_SIZE }));
 }

@@ -30,6 +30,7 @@ import {
 import {
   type BoundedDirEntry,
   type BoundedDirHandle,
+  BoundedDirUnavailableError,
   openBoundedDir,
   openBoundedDirSync,
 } from "./dir-stream";
@@ -793,7 +794,8 @@ export class RunnerCodeHost {
         let dirStream: BoundedDirHandle;
         try {
           dirStream = await openBoundedDir(openedDir.anchor);
-        } catch {
+        } catch (err) {
+          if (err instanceof BoundedDirUnavailableError) throw err;
           continue;
         }
         const subdirs: { full: string; maskedName: string }[] = [];

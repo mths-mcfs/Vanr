@@ -92,20 +92,24 @@ test("POSIX realExisting, real, and Access.resolve follow symlinks before collap
   symlinkSync("loop-a", join(bsRoot, "loop-b"));
 
   const posixRealpath = (p: string): string => {
-    const r = spawnSync("realpath", ["-e", p], { encoding: "utf8" });
+    const r = spawnSync("realpath", [p], { encoding: "utf8" });
     expect(r.status).toBe(0);
     return r.stdout.trim();
   };
 
-  // Must match POSIX `realpath -e` (targetDir, NOT bsRoot!).
-  for (const probe of [
-    `${bsRoot}/rel-lnk/..`,
-    `${bsRoot}/abs-lnk/..`,
-    `${bsRoot}/chain-lnk/..`,
-    `${bsRoot}/rel-lnk/../sibling.txt`,
-    `${bsRoot}/chain-lnk/../sibling.txt`,
-  ]) {
+  const canonicalTarget = posixRealpath(targetDir);
+  const canonicalSibling = join(canonicalTarget, "sibling.txt");
+
+  // Must match portable POSIX `realpath` and the known canonical fixture paths (targetDir, NOT bsRoot!).
+  for (const [probe, expectedFixture] of [
+    [`${bsRoot}/rel-lnk/..`, canonicalTarget],
+    [`${bsRoot}/abs-lnk/..`, canonicalTarget],
+    [`${bsRoot}/chain-lnk/..`, canonicalTarget],
+    [`${bsRoot}/rel-lnk/../sibling.txt`, canonicalSibling],
+    [`${bsRoot}/chain-lnk/../sibling.txt`, canonicalSibling],
+  ] as const) {
     const expected = posixRealpath(probe);
+    expect(expected).toBe(expectedFixture);
     expect(realExisting(probe)).toBe(expected);
     expect(real(probe)).toBe(expected);
   }
