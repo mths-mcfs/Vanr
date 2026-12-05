@@ -98,7 +98,7 @@ beforeEach(() => {
 
 describe("Atendimento bridges, RBAC, secrets & SSRF", () => {
   test(
-    "admin CRUD, 501 deferred providers, archived agent refusal, zero secret leaks, and SSRF guard",
+    "admin CRUD, strict platform/provider pairing, archived agent refusal, zero secret leaks, and SSRF guard",
     async () => {
       const t = await team();
       const apiTok = synth("wa", "api", "tok", "001");
@@ -109,13 +109,16 @@ describe("Atendimento bridges, RBAC, secrets & SSRF", () => {
       expect((await t.mkBridge({ platform: "whatsapp", provider: "email_imap", label: "Bad" })).status).toBe(
         400,
       );
+      expect(
+        (await t.mkBridge({ platform: "email", provider: "whatsapp_cloud", label: "BadMail" })).status,
+      ).toBe(400);
       for (const [platform, provider] of [
         ["instagram", "instagram_meta"],
         ["facebook", "messenger_meta"],
         ["email", "email_imap"],
       ] as const) {
         const r = await t.mkBridge({ platform, provider, label: provider });
-        expect([r.status, r.body.error?.code]).toEqual([501, "bridge.provider_not_enabled"]);
+        expect([r.status, r.body.error?.code]).toEqual([400, "invalid_request"]);
       }
 
       const created = await t.mkBridge({
@@ -722,7 +725,7 @@ describe("Round 8 regression coverage", () => {
       await settle(server);
       expect(externalCalls).toHaveLength(0);
 
-      // P3 #7: GET Meta verification challenge returns 501 for disabled/reserved Meta providers.
+      // P3 #7: GET Meta verification challenge succeeds for enabled Meta providers (Instagram) and rejects email_imap.
       const verTok = synth("ig", "ver", "tok", "00007");
       const igId = newId("ebr");
       await server.deps.db.insert(schema.externalBridges).values({
@@ -730,7 +733,7 @@ describe("Round 8 regression coverage", () => {
         workspaceId: t.workspaceId,
         platform: "instagram",
         provider: "instagram_meta",
-        label: "IG Deferred",
+        label: "IG Live",
         baseUrl: "https://graph.example/v21.0",
         accountRef: "ig-1",
         sealedSecrets: "unused",
@@ -743,10 +746,23 @@ describe("Round 8 regression coverage", () => {
       const igGet = await fetch(
         `${server.url}/api/v1/webhooks/bridges/${igId}?hub.mode=subscribe&hub.verify_token=${verTok}&hub.challenge=chal_7`,
       );
-      expect([igGet.status, ((await igGet.json()) as { error?: { code?: string } }).error?.code]).toEqual([
-        501,
-        "bridge.provider_not_enabled",
-      ]);
+      expect([igGet.status, await igGet.text()]).toEqual([200, "chal_7"]);
+
+      const mailBridgeId = newId("ebr");
+      await server.deps.db.insert(schema.externalBridges).values({
+        id: mailBridgeId,
+        workspaceId: t.workspaceId,
+        platform: "email",
+        provider: "email_imap",
+        label: "Mail No Webhook",
+        sealedSecrets: "unused",
+        webhookSecretHash: "",
+        enabled: true,
+      });
+      const mailGet = await fetch(
+        `${server.url}/api/v1/webhooks/bridges/${mailBridgeId}?hub.mode=subscribe&hub.verify_token=${verTok}&hub.challenge=chal_8`,
+      );
+      expect(mailGet.status).toBe(404);
     },
     SERVER_TEST_MS,
   );

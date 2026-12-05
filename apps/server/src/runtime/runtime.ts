@@ -75,7 +75,7 @@ import {
 import { debateDeadlines, resumeDebates } from "../debates";
 import { toDraft } from "../drafts";
 import { pollConnectorTasks } from "../integrations/connector-tasks";
-import { recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
+import { pollDeskEmailBridges, recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
 import { pollEmailRoutines } from "../integrations/mail-trigger";
 import { resumeStorageMigrations } from "../integrations/storage";
 import { toolsFor } from "../integrations/tools";
@@ -3909,6 +3909,7 @@ export class AgentRuntime implements RuntimePort {
       await dueRoutines(this.deps);
       await drainQueues(this.deps);
       await pollEmailRoutines(this.deps);
+      await pollDeskEmailBridges(this.deps).catch((err) => log.warn("desk.email_poll_failed", { err }));
       await pollConnectorTasks(this.deps);
       await expireRunnerRequests(this.deps);
       await purgeReservations(db, this.deps.now());

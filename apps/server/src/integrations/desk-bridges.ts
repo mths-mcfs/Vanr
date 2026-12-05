@@ -1,4 +1,5 @@
-// Atendimento (Desk) omnichannel core & WhatsApp bridges (uazapi, zapi, whatsapp_cloud).
+// Atendimento (Desk) omnichannel core & direct platform adapters
+// (WhatsApp: uazapi/zapi/whatsapp_cloud; Instagram: instagram_meta; Facebook: messenger_meta; Email: email_imap).
 // Sealed secrets, constant-time auth, verified-peer rate limits, SSRF pinning, epoch isolation, FOR SHARE outbox.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type * as T from "@vanr/contract";
@@ -14,6 +15,16 @@ import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { personalPlanError, requireCanTalk, withPlanOwner } from "../runners/plans";
 import { talkBlock } from "../runtime/route";
+import {
+  activeImapConn,
+  type EmailFencedResult,
+  pollDeskEmailBridgesInternal,
+  requireActiveImapConn,
+  resetDeskEmailPollState,
+  sendDeskEmailMessage,
+  testDeskEmailBridge,
+} from "./desk-email";
+import type { MailAccountRow } from "./mail";
 import { checkServerUrl, netPolicy, preparePinnedRequest, type Resolver } from "./net";
 import { outsideText } from "./outside-text";
 
@@ -22,7 +33,6 @@ const {
   externalBridges: bridges,
   externalConversations: convs,
   externalMessages: msgs,
-  mailConnections,
   members,
   runners,
   users,
@@ -59,7 +69,14 @@ const PLAT_PROVS: Record<T.DeskPlatform, readonly T.DeskProvider[]> = {
   facebook: ["messenger_meta"],
   email: ["email_imap"],
 };
-const ENABLED = new Set<T.DeskProvider>(["uazapi", "zapi", "whatsapp_cloud"]);
+const ENABLED = new Set<T.DeskProvider>([
+  "uazapi",
+  "zapi",
+  "whatsapp_cloud",
+  "instagram_meta",
+  "messenger_meta",
+  "email_imap",
+]);
 const META = new Set<T.DeskProvider>(["whatsapp_cloud", "instagram_meta", "messenger_meta"]);
 const DEF_LIM = {
   unauthMax: 120,
@@ -69,6 +86,8 @@ const DEF_LIM = {
   maxAttempts: 3,
   outboundRetryDelayMs: 250,
   outboundClaimLeaseMs: 60_000,
+  mailPollMs: 60_000,
+  mailMaxPerPoll: 10,
 };
 
 let lim = { ...DEF_LIM };
@@ -87,6 +106,7 @@ const sealers = new Map<string, Sealer>();
 export function configureDeskLimitsForTest(patch?: Partial<typeof DEF_LIM>): void {
   lim = patch ? { ...DEF_LIM, ...patch } : { ...DEF_LIM };
   for (const m of [rates.u, rates.i, rates.o, inFlight]) m.clear();
+  resetDeskEmailPollState();
   rTick = 0;
 }
 
@@ -315,18 +335,16 @@ export async function readStreamBytes(
 const readCapped = async (res: Response) =>
   Buffer.from(await readStreamBytes(res.body, MAX_RESP_BYTES, false)).toString("utf8");
 
-type FencedResult =
-  | { kind: "response"; res: Response }
-  | { kind: "revoked"; reason: string; deleted: boolean };
+type FencedResult<R = Response> = EmailFencedResult<R>;
 
 async function sendReq(
   deps: AppDeps,
   url: string,
   init: RequestInit,
   opts?: RuntimeOpts,
-  runFenced?: (launch: () => Promise<Response>) => Promise<FencedResult>,
+  runFenced?: (launch: () => Promise<Response>) => Promise<FencedResult<Response>>,
   onLaunch?: () => void,
-): Promise<FencedResult> {
+): Promise<FencedResult<Response>> {
   const p = { ...netPolicy(deps.config.integrations), ...(opts?.resolve ? { resolve: opts.resolve } : {}) };
   const prep = await preparePinnedRequest(opts?.fetch ?? deps.fetchExternal, url, init, p);
   const launch = async () => {
@@ -362,7 +380,7 @@ export function toDeskBridge(deps: AppDeps, row: BridgeRow, sec?: Secrets): T.De
   return {
     ...rest,
     allowlist,
-    webhookUrl: hookUrl(deps, row.id),
+    webhookUrl: row.provider === "email_imap" ? "" : hookUrl(deps, row.id),
     webhookSecretConfigured: Boolean(wh),
     verifyTokenConfigured: Boolean(vh),
     apiTokenConfigured: Boolean(s.apiToken),
@@ -407,15 +425,6 @@ async function checkAgent(db: Db, wsId: string, actorId: string, agentId: string
   if (forAuto && (await withPlanOwner(db, agent)).planOwnerUserId !== null) throw personalPlanError();
   await requireCanTalk(db, agent, actorId);
   return agent;
-}
-
-async function checkMailConn(db: Db, wsId: string, id?: string | null) {
-  if (!id) return;
-  const rows = await db
-    .select({ id: mailConnections.id })
-    .from(mailConnections)
-    .where(and(eq(mailConnections.id, id), eq(mailConnections.workspaceId, wsId)));
-  if (!rows[0]) throw notFound("Mail connection not found");
 }
 
 async function verifyAutoActor(db: Db, b: BridgeRow, agentId: string, lock: boolean) {
@@ -504,6 +513,19 @@ function providerSpec(
           },
         };
   }
+  if (b.provider === "messenger_meta" || b.provider === "instagram_meta") {
+    headers.authorization = `Bearer ${s.apiToken}`;
+    const ref = encodeURIComponent(b.accountRef ?? "");
+    const fields = b.provider === "messenger_meta" ? "id,name" : "id,username";
+    const body = {
+      ...(b.provider === "messenger_meta" ? { messaging_type: "RESPONSE" } : {}),
+      recipient: { id: target },
+      message: { text },
+    };
+    return action === "test"
+      ? { url: `${base}/${ref}?fields=${fields}`, headers }
+      : { url: `${base}/${ref}/messages`, headers, body };
+  }
   if (b.provider === "uazapi") {
     headers.token = s.apiToken;
     return action === "test"
@@ -526,25 +548,37 @@ export async function createDeskBridge(
 ): Promise<T.DeskBridgeCreated> {
   assertProvider(input.platform, input.provider);
   if (input.agentId) await checkAgent(deps.db, me.workspaceId, me.userId, input.agentId, true);
-  await checkMailConn(deps.db, me.workspaceId, input.mailConnectionId);
-  const rawUrl = input.baseUrl?.trim() || (input.provider === "whatsapp_cloud" ? META_URL : "");
-  if (!rawUrl) throw badRequest("Base URL is required", { field: "baseUrl" });
-  const baseUrl = await validateUrl(deps, input.provider, rawUrl, opts);
+  const isEmail = input.provider === "email_imap";
+  let mailConnectionId: string | null = null;
+  let baseUrl: string | null = null;
   const accountRef = input.accountRef?.trim() || null;
-  if ((input.provider === "zapi" || input.provider === "whatsapp_cloud") && !accountRef)
-    throw badRequest("accountRef is required", { field: "accountRef" });
-  const apiToken = input.apiToken?.trim() ?? "";
-  if (!apiToken) throw badRequest("API token is required", { field: "apiToken" });
-  const webhookSecret = nextSecret(input.webhookSecret, null, false, "webhookSecret", "whsec");
-  const verifyToken = META.has(input.provider)
-    ? nextSecret(input.verifyToken, null, false, "verifyToken", "whver")
-    : null;
-  const secrets: Secrets = {
-    apiToken,
-    webhookSecret,
-    ...(verifyToken ? { verifyToken } : {}),
-    ...(input.clientToken?.trim() ? { clientToken: input.clientToken.trim() } : {}),
-  };
+  let webhookSecret = "";
+  let verifyToken: string | null = null;
+  let secrets: Secrets;
+  if (isEmail) {
+    mailConnectionId = (await requireActiveImapConn(deps.db, me.workspaceId, input.mailConnectionId)).id;
+    secrets = { apiToken: "", webhookSecret: "" };
+  } else {
+    if (input.mailConnectionId)
+      throw badRequest("mailConnectionId is only supported for email_imap", { field: "mailConnectionId" });
+    const rawUrl = input.baseUrl?.trim() || (META.has(input.provider) ? META_URL : "");
+    if (!rawUrl) throw badRequest("Base URL is required", { field: "baseUrl" });
+    baseUrl = await validateUrl(deps, input.provider, rawUrl, opts);
+    if ((input.provider === "zapi" || META.has(input.provider)) && !accountRef)
+      throw badRequest("accountRef is required", { field: "accountRef" });
+    const apiToken = input.apiToken?.trim() ?? "";
+    if (!apiToken) throw badRequest("API token is required", { field: "apiToken" });
+    webhookSecret = nextSecret(input.webhookSecret, null, false, "webhookSecret", "whsec");
+    verifyToken = META.has(input.provider)
+      ? nextSecret(input.verifyToken, null, false, "verifyToken", "whver")
+      : null;
+    secrets = {
+      apiToken,
+      webhookSecret,
+      ...(verifyToken ? { verifyToken } : {}),
+      ...(input.clientToken?.trim() ? { clientToken: input.clientToken.trim() } : {}),
+    };
+  }
   const now = deps.now();
   const [row] = await deps.db
     .insert(bridges)
@@ -554,11 +588,11 @@ export async function createDeskBridge(
       platform: input.platform,
       provider: input.provider,
       label: input.label.trim(),
-      mailConnectionId: input.mailConnectionId ?? null,
+      mailConnectionId,
       baseUrl,
       accountRef,
       sealedSecrets: sealSec(deps, secrets),
-      webhookSecretHash: sha256Hex(webhookSecret),
+      webhookSecretHash: webhookSecret ? sha256Hex(webhookSecret) : "",
       verifyTokenHash: verifyToken ? sha256Hex(verifyToken) : null,
       agentId: input.agentId ?? null,
       autoReplyEnabled: input.autoReplyEnabled ?? false,
@@ -587,10 +621,14 @@ export async function updateDeskBridge(
   opts?: RuntimeOpts,
 ): Promise<T.DeskBridgeUpdated> {
   const pre = await deskBridgeById(deps.db, me.workspaceId, bridgeId);
-  const urlCand = input.baseUrl ? await validateUrl(deps, pre.provider, input.baseUrl, opts) : input.baseUrl;
+  const urlCand =
+    pre.provider !== "email_imap" && input.baseUrl
+      ? await validateUrl(deps, pre.provider, input.baseUrl, opts)
+      : input.baseUrl;
   const res = await deps.db.transaction(async (tx) => {
     const [curRow] = await tx.select().from(bridges).where(byBridge(me.workspaceId, bridgeId)).for("update");
     if (!curRow) throw notFound("Bridge not found");
+    const isEmail = curRow.provider === "email_imap";
     const nextAgent = input.agentId !== undefined ? input.agentId : curRow.agentId;
     const traffic =
       input.enabled === true ||
@@ -608,26 +646,32 @@ export async function updateDeskBridge(
       ].some((k) => input[k as keyof T.UpdateDeskBridgeInput] !== undefined);
     if (traffic && nextAgent)
       await checkAgent(tx as unknown as Db, me.workspaceId, me.userId, nextAgent, true);
-    await checkMailConn(tx as unknown as Db, me.workspaceId, input.mailConnectionId);
     const cur = openSec(deps, curRow.sealedSecrets);
-    const nextUrl = urlCand !== undefined ? urlCand : curRow.baseUrl;
+    const nextUrl = isEmail ? null : urlCand !== undefined ? urlCand : curRow.baseUrl;
     const nextRef = input.accountRef !== undefined ? input.accountRef?.trim() || null : curRow.accountRef;
-    const nextMail = input.mailConnectionId !== undefined ? input.mailConnectionId : curRow.mailConnectionId;
+    const nextMail =
+      input.mailConnectionId !== undefined ? input.mailConnectionId?.trim() || null : curRow.mailConnectionId;
     const nextTok = input.apiToken !== undefined ? input.apiToken.trim() : cur.apiToken;
-    if (input.apiToken !== undefined && !nextTok)
-      throw badRequest("API token cannot be empty", { field: "apiToken" });
-    if ((curRow.provider === "zapi" || curRow.provider === "whatsapp_cloud") && !nextRef)
-      throw badRequest("accountRef cannot be cleared", { field: "accountRef" });
-    if (curRow.provider !== "email_imap" && !nextUrl)
-      throw badRequest("baseUrl cannot be cleared", { field: "baseUrl" });
+    if (isEmail) {
+      if (input.mailConnectionId !== undefined || input.enabled === true || input.autoReplyEnabled === true)
+        await requireActiveImapConn(tx as unknown as Db, me.workspaceId, nextMail);
+    } else {
+      if (input.mailConnectionId)
+        throw badRequest("mailConnectionId is only supported for email_imap", { field: "mailConnectionId" });
+      if (input.apiToken !== undefined && !nextTok)
+        throw badRequest("API token cannot be empty", { field: "apiToken" });
+      if ((curRow.provider === "zapi" || META.has(curRow.provider)) && !nextRef)
+        throw badRequest("accountRef cannot be cleared", { field: "accountRef" });
+      if (!nextUrl) throw badRequest("baseUrl cannot be cleared", { field: "baseUrl" });
+    }
 
     const curTokHash = sha256Hex(cur.apiToken);
-    const destChanged =
-      nextUrl !== curRow.baseUrl ||
-      nextRef !== curRow.accountRef ||
-      nextMail !== curRow.mailConnectionId ||
-      (curRow.provider === "uazapi" && input.apiToken !== undefined && !hashEq(nextTok, curTokHash));
-    if (destChanged) {
+    const destChanged = isEmail
+      ? nextMail !== curRow.mailConnectionId
+      : nextUrl !== curRow.baseUrl ||
+        nextRef !== curRow.accountRef ||
+        (curRow.provider === "uazapi" && input.apiToken !== undefined && !hashEq(nextTok, curTokHash));
+    if (destChanged && !isEmail) {
       if (input.apiToken === undefined || !nextTok || hashEq(nextTok, curTokHash))
         throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
       if (cur.clientToken && input.clientToken === undefined)
@@ -641,28 +685,31 @@ export async function updateDeskBridge(
     };
     set("label", input.label?.trim());
     set("agentId", input.agentId !== undefined ? nextAgent : undefined);
-    set("baseUrl", input.baseUrl !== undefined ? nextUrl : undefined);
+    set("baseUrl", !isEmail && input.baseUrl !== undefined ? nextUrl : undefined);
     set("accountRef", input.accountRef !== undefined ? nextRef : undefined);
-    set("mailConnectionId", input.mailConnectionId !== undefined ? nextMail : undefined);
+    set("mailConnectionId", isEmail && input.mailConnectionId !== undefined ? nextMail : undefined);
     set("allowlistJson", input.allowlist !== undefined ? normAllowlist(input.allowlist) : undefined);
     set("autoReplyEnabled", input.autoReplyEnabled);
     set("enabled", input.enabled);
-    if (destChanged) patch.destinationEpoch = curRow.destinationEpoch + 1;
+    if (destChanged) {
+      patch.destinationEpoch = curRow.destinationEpoch + 1;
+      if (isEmail) patch.mailCursorJson = null;
+    }
     if (traffic) patch.createdBy = me.userId;
 
     let dirty = false;
     let rotWh: string | undefined;
     let rotVer: string | null | undefined;
-    if (input.apiToken !== undefined) {
+    if (!isEmail && input.apiToken !== undefined) {
       nextSec.apiToken = nextTok;
       dirty = true;
     }
-    if (input.clientToken !== undefined) {
+    if (!isEmail && input.clientToken !== undefined) {
       if (input.clientToken?.trim()) nextSec.clientToken = input.clientToken.trim();
       else delete nextSec.clientToken;
       dirty = true;
     }
-    if (input.webhookSecret !== undefined || destChanged) {
+    if (!isEmail && (input.webhookSecret !== undefined || destChanged)) {
       const val = nextSecret(
         input.webhookSecret,
         curRow.webhookSecretHash,
@@ -702,8 +749,9 @@ export async function updateDeskBridge(
         : input.autoReplyEnabled === false
           ? "auto_reply_disabled"
           : "bridge_config_changed";
-    return { response: { bridge: toDeskBridge(deps, updated, nextSec), ...extra }, reason };
+    return { response: { bridge: toDeskBridge(deps, updated, nextSec), ...extra }, reason, destChanged };
   });
+  if (pre.provider === "email_imap" && res.destChanged) resetDeskEmailPollState(bridgeId);
   abortBridge(bridgeId, res.reason);
   emit(deps, me.workspaceId, "desk.bridge_updated", { bridgeId });
   return res.response;
@@ -716,6 +764,7 @@ export async function rotateDeskBridgeSecret(
   input?: { webhookSecret?: string; verifyToken?: string },
 ): Promise<T.DeskBridgeSecretRotated> {
   const pre = await deskBridgeById(deps.db, me.workspaceId, bridgeId);
+  if (pre.provider === "email_imap") throw badRequest("Email bridges do not use webhook secrets");
   const webhookSecret = nextSecret(input?.webhookSecret, null, false, "webhookSecret", "whsec");
   const verifyToken = META.has(pre.provider)
     ? nextSecret(input?.verifyToken, null, false, "verifyToken", "whver")
@@ -736,6 +785,7 @@ export async function deleteDeskBridge(deps: AppDeps, me: WorkspaceMember, bridg
   const row = await deskBridgeById(deps.db, me.workspaceId, bridgeId);
   await deps.db.delete(bridges).where(byBridge(me.workspaceId, row.id));
   abortBridge(row.id, "bridge_deleted");
+  resetDeskEmailPollState(row.id);
   rates.i.delete(row.id);
   rates.o.delete(row.id);
   emit(deps, me.workspaceId, "desk.bridge_updated", { bridgeId: row.id });
@@ -749,6 +799,7 @@ export async function testDeskBridge(
 ): Promise<T.DeskBridgeTestResult> {
   const row = await deskBridgeById(deps.db, me.workspaceId, bridgeId);
   assertProvider(row.platform, row.provider);
+  if (row.provider === "email_imap") return testDeskEmailBridge(deps, me.workspaceId, row);
   const sec = openSec(deps, row.sealedSecrets);
   const red = secVals(sec);
   const { url, headers } = providerSpec(row, sec, "test");
@@ -789,6 +840,8 @@ export async function verifyMetaWebhookChallenge(
   if (!b) return rej(404 as const, "not_found", "Unknown bridge");
   if (!ENABLED.has(b.provider))
     return rej(501 as const, "bridge.provider_not_enabled", `Provider "${b.provider}" is not enabled`);
+  if (b.provider === "email_imap")
+    return rej(404 as const, "webhook.not_supported", "Webhooks are not supported for email bridges");
   if (!b.enabled || !META.has(b.provider) || !b.verifyTokenHash)
     return rej(403 as const, "webhook.verification_rejected", "Verification rejected");
   if (q.mode?.trim() !== "subscribe") return rej(400 as const, "invalid_request", "Invalid hub.mode");
@@ -836,6 +889,7 @@ type InboundEv = {
   accountRef: string | null;
   isGroup: boolean;
   text: string;
+  attachments?: T.DeskAttachment[];
 };
 type ParseRes =
   | { kind: "messages"; events: InboundEv[] }
@@ -845,6 +899,23 @@ const rec = (v: unknown) =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 const str = (v: unknown) =>
   typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+const safeHttpUrl = (raw: string) => (/^https?:\/\//i.test(raw) ? raw.slice(0, 2000) : undefined);
+
+function parseMetaMessagingAttachments(raw: unknown): T.DeskAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: T.DeskAttachment[] = [];
+  for (const item of raw) {
+    const a = rec(item);
+    if (!a) continue;
+    const payload = rec(a.payload);
+    const kind = str(a.type).slice(0, 40) || "attachment";
+    const name = str(payload?.title).slice(0, 200) || undefined;
+    const url = safeHttpUrl(str(payload?.url));
+    out.push({ kind, ...(name ? { name } : {}), ...(url ? { url } : {}) });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
 
 function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes {
   let raw: unknown;
@@ -855,6 +926,76 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
   }
   const p = rec(raw);
   if (!p) return { kind: "invalid", message: "Webhook body must be a JSON object" };
+
+  if (provider === "instagram_meta" || provider === "messenger_meta") {
+    if (!Array.isArray(p.entry)) return { kind: "invalid", message: "Missing Meta entry array" };
+    const events: InboundEv[] = [];
+    let ignoredReason: string | null = null;
+    for (const e of p.entry) {
+      const entry = rec(e);
+      if (!entry) continue;
+      const entryId = str(entry.id) || null;
+      const list = Array.isArray(entry.messaging) ? entry.messaging : [];
+      for (const rawItem of list) {
+        const item = rec(rawItem);
+        if (!item) continue;
+        if (item.delivery) {
+          ignoredReason ??= "delivery_receipt";
+          continue;
+        }
+        if (item.read) {
+          ignoredReason ??= "read_receipt";
+          continue;
+        }
+        if (item.reaction) {
+          ignoredReason ??= "reaction";
+          continue;
+        }
+        const msg = rec(item.message);
+        if (!msg) {
+          ignoredReason ??= "non_message";
+          continue;
+        }
+        if (msg.is_echo === true) {
+          ignoredReason ??= "self_echo";
+          continue;
+        }
+        if (msg.is_deleted === true || msg.is_unsupported === true) {
+          ignoredReason ??= "non_message";
+          continue;
+        }
+        const sender = rec(item.sender);
+        const senderId = str(sender?.id);
+        const recipientId = str(rec(item.recipient)?.id) || null;
+        const mid = str(msg.mid);
+        if (!mid || !senderId) return { kind: "invalid", message: "Missing Meta message id or sender" };
+        if (entryId && senderId === entryId) {
+          ignoredReason ??= "self_echo";
+          continue;
+        }
+        const attachments = parseMetaMessagingAttachments(msg.attachments);
+        const fallback = attachments.map((a) => `[${a.kind}${a.name ? `: ${a.name}` : ""}]`).join(" ");
+        const text = (str(msg.text) || fallback).slice(0, MAX_TEXT);
+        if (!text) {
+          ignoredReason ??= "empty_text";
+          continue;
+        }
+        events.push({
+          externalMessageId: mid,
+          senderId,
+          senderName: str(sender?.name) || null,
+          chatId: senderId,
+          accountRef: entryId || recipientId,
+          isGroup: false,
+          text,
+          ...(attachments.length ? { attachments } : {}),
+        });
+      }
+    }
+    return events.length
+      ? { kind: "messages", events }
+      : { kind: "ignore", reason: ignoredReason ?? "no_messages" };
+  }
 
   if (provider === "whatsapp_cloud") {
     if (!Array.isArray(p.entry)) return { kind: "invalid", message: "Missing Meta entry array" };
@@ -966,16 +1107,24 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
   };
 }
 
-const convKeyOf = (ev: InboundEv) =>
-  ev.isGroup
-    ? `group:${(ev.chatId || ev.senderId).trim().toLowerCase()}`
-    : `chat:${normSender(ev.chatId || ev.senderId) || (ev.chatId || ev.senderId).trim().toLowerCase()}`;
-const targetOf = (c: Pick<ConvRow, "externalKey" | "contactHandle">) =>
-  c.externalKey.startsWith("group:")
-    ? { target: c.externalKey.slice(6), isGroup: true }
-    : c.externalKey.startsWith("chat:")
-      ? { target: c.externalKey.slice(5), isGroup: false }
-      : { target: normSender(c.contactHandle) || c.contactHandle, isGroup: false };
+const convKeyOf = (provider: T.DeskProvider, ev: InboundEv) =>
+  provider === "instagram_meta"
+    ? `ig:${ev.senderId}`
+    : provider === "messenger_meta"
+      ? `fb:${ev.senderId}`
+      : ev.isGroup
+        ? `group:${(ev.chatId || ev.senderId).trim().toLowerCase()}`
+        : `chat:${normSender(ev.chatId || ev.senderId) || (ev.chatId || ev.senderId).trim().toLowerCase()}`;
+const targetOf = (c: Pick<ConvRow, "platform" | "externalKey" | "contactHandle">) =>
+  c.platform === "email"
+    ? { target: c.contactHandle.trim().toLowerCase(), isGroup: false }
+    : c.externalKey.startsWith("group:")
+      ? { target: c.externalKey.slice(6), isGroup: true }
+      : c.externalKey.startsWith("chat:")
+        ? { target: c.externalKey.slice(5), isGroup: false }
+        : c.externalKey.startsWith("ig:") || c.externalKey.startsWith("fb:")
+          ? { target: c.externalKey.slice(3), isGroup: false }
+          : { target: normSender(c.contactHandle) || c.contactHandle, isGroup: false };
 const autoReplyOn = (b: BridgeRow, c: ConvRow) =>
   c.autoReplyOverride === "on" || (c.autoReplyOverride === "inherit" && b.autoReplyEnabled);
 
@@ -1072,6 +1221,12 @@ async function evalLiveGate(
     (opts?.url !== undefined && b.baseUrl !== opts.url)
   )
     return { ok: false as const, reason: "bridge_config_changed", deleted: false };
+  let mailAccount: MailAccountRow | undefined;
+  if (b.provider === "email_imap") {
+    const mc = await activeImapConn(db, b.workspaceId, b.mailConnectionId, opts?.lock === true);
+    if (!mc) return { ok: false as const, reason: "mail_connection_unavailable", deleted: false };
+    mailAccount = mc;
+  }
   if (p.isAutoReply) {
     const cq = db.select().from(convs).where(byConv(msg.workspaceId, msg.conversationId));
     const [c] = opts?.lock ? await cq.for("share") : await cq;
@@ -1088,7 +1243,7 @@ async function evalLiveGate(
     const acl = await verifyAutoActor(db, b, aid, opts?.lock === true);
     if (!acl.ok) return { ok: false as const, reason: acl.reason, deleted: false };
   }
-  return { ok: true as const, bridge: b };
+  return { ok: true as const, bridge: b, mailAccount };
 }
 
 const leaseExpired = (now: Date, force?: boolean) =>
@@ -1120,16 +1275,17 @@ async function claimPending(deps: AppDeps, id: string, force?: boolean): Promise
   return row;
 }
 
-async function fencedLaunch(
+async function fencedLaunch<R>(
   deps: AppDeps,
   msg: MsgRow,
   p: DeliveryPayload,
   url: string | null,
   prev: number,
   sig: AbortSignal,
-  launch: () => Promise<Response>,
+  launch: () => Promise<R>,
   onSending: () => void,
-): Promise<FencedResult> {
+  extraSendingPatch?: Partial<typeof msgs.$inferInsert>,
+): Promise<FencedResult<R>> {
   const rev = (reason: string, deleted = reason === "bridge_deleted") => ({
     kind: "revoked" as const,
     reason,
@@ -1142,7 +1298,13 @@ async function fencedLaunch(
     const now = deps.now();
     await tx
       .update(msgs)
-      .set({ deliveryStatus: "sending", deliveryAttempts: prev + 1, deliveryClaimedAt: now, updatedAt: now })
+      .set({
+        deliveryStatus: "sending",
+        deliveryAttempts: prev + 1,
+        deliveryClaimedAt: now,
+        updatedAt: now,
+        ...extraSendingPatch,
+      })
       .where(eq(msgs.id, msg.id));
     return { ok: true as const };
   });
@@ -1207,22 +1369,50 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
             if (!pre.ok) return await finish("revoked", attempts, pre.reason, pre.deleted);
             if (!hitRate(rates.o, pre.bridge.id, deps.now().getTime(), lim.outMax))
               return await finish("failed", attempts, "outbound_rate_limited");
-            let sec: Secrets;
-            try {
-              sec = openSec(deps, pre.bridge.sealedSecrets);
-            } catch {
-              return await finish("revoked", attempts, "credentials_unreadable");
-            }
             const prev = attempts;
             const sig = abort.controller.signal;
-            const sent = await sendProviderMessage(deps, pre.bridge, sec, p.target, claimed.body, opts, {
-              messageId: claimed.id,
-              signal: sig,
-              runFenced: (launch) =>
-                fencedLaunch(deps, claimed, p, pre.bridge.baseUrl, prev, sig, launch, () => {
-                  sending = true;
-                }),
-            });
+            let sent: SendRes;
+            if (pre.bridge.provider === "email_imap") {
+              if (!pre.mailAccount)
+                return await finish("revoked", attempts, "mail_connection_unavailable", false);
+              sent = await sendDeskEmailMessage(
+                deps,
+                pre.mailAccount,
+                claimed,
+                p.target,
+                claimed.body,
+                (launch, extra) =>
+                  fencedLaunch(
+                    deps,
+                    claimed,
+                    p,
+                    null,
+                    prev,
+                    sig,
+                    launch,
+                    () => {
+                      sending = true;
+                    },
+                    extra,
+                  ),
+                sig,
+              );
+            } else {
+              let sec: Secrets;
+              try {
+                sec = openSec(deps, pre.bridge.sealedSecrets);
+              } catch {
+                return await finish("revoked", attempts, "credentials_unreadable");
+              }
+              sent = await sendProviderMessage(deps, pre.bridge, sec, p.target, claimed.body, opts, {
+                messageId: claimed.id,
+                signal: sig,
+                runFenced: (launch) =>
+                  fencedLaunch(deps, claimed, p, pre.bridge.baseUrl, prev, sig, launch, () => {
+                    sending = true;
+                  }),
+              });
+            }
             if (sent.revoked) {
               const post = sent.aborted ? await evalLiveGate(deps.db, claimed, p) : null;
               return await finish(
@@ -1499,6 +1689,8 @@ function scheduleAutoReply(
       return;
     const { target, isGroup } = targetOf(c);
     if (!allowed(b.allowlistJson, target)) return;
+    if (b.provider === "email_imap" && !(await activeImapConn(deps.db, b.workspaceId, b.mailConnectionId)))
+      return;
     const aid = c.assignedAgentId ?? b.agentId;
     if (!aid) return;
     const acl = await verifyAutoActor(deps.db, b, aid, false);
@@ -1547,6 +1739,8 @@ export async function receiveDeskWebhook(
   if (!bridge) return rej(404 as const, "not_found", "Unknown bridge");
   if (!ENABLED.has(bridge.provider))
     return rej(501 as const, "bridge.provider_not_enabled", `Provider "${bridge.provider}" is not enabled`);
+  if (bridge.provider === "email_imap")
+    return rej(404 as const, "webhook.not_supported", "Webhooks are not supported for email bridges");
   let sec: Secrets;
   try {
     sec = openSec(deps, bridge.sealedSecrets);
@@ -1585,8 +1779,11 @@ export async function receiveDeskWebhook(
     let dups = 0;
     let autoReplyQueued = false;
     for (const ev of parsed.events) {
-      const externalKey = convKeyOf(ev);
-      const norm = normSender(ev.senderId) || ev.senderId;
+      const externalKey = convKeyOf(bridge.provider, ev);
+      const norm =
+        bridge.provider === "instagram_meta" || bridge.provider === "messenger_meta"
+          ? ev.senderId
+          : normSender(ev.senderId) || ev.senderId;
       const sigs = injectionSignals(ev.senderName, ev.senderId, ev.text);
       const notice = injectionNotice("external channel", ev.senderName, ev.senderId, ev.text);
       const meta: T.DeskUntrustedMeta = {
@@ -1657,6 +1854,7 @@ export async function receiveDeskWebhook(
               senderId: norm,
               senderName: ev.senderName,
               body: ev.text,
+              attachmentsJson: ev.attachments ?? [],
               externalMessageId: ev.externalMessageId,
               untrustedMetaJson: meta,
               deliveryStatus: "received",
@@ -1839,7 +2037,56 @@ async function writableBridge(deps: AppDeps, wsId: string, conv: ConvRow) {
   if (!bridge.enabled) throw new HttpError(409, "desk.bridge_paused", "This bridge is paused");
   if (bridge.destinationEpoch !== conv.destinationEpoch)
     throw new HttpError(409, "desk.destination_changed", "Conversation belongs to a previous destination");
+  if (bridge.provider === "email_imap" && !(await activeImapConn(deps.db, wsId, bridge.mailConnectionId)))
+    throw new HttpError(409, "desk.mail_connection_unavailable", "The linked mail connection is unavailable");
   return bridge;
+}
+
+export function pollDeskEmailBridges(
+  deps: AppDeps,
+  opts?: RuntimeOpts & { force?: boolean },
+): Promise<number> {
+  return pollDeskEmailBridgesInternal(
+    deps,
+    {
+      pollMs: lim.mailPollMs,
+      maxPerPoll: lim.mailMaxPerPoll,
+      enqueue,
+      onCreated: (bridge, conv, msg, senderId) => {
+        emit(deps, bridge.workspaceId, "desk.message_created", {
+          conversationId: conv.id,
+          messageId: msg.id,
+          bridgeId: bridge.id,
+        });
+        emit(deps, bridge.workspaceId, "desk.conversation_updated", {
+          conversationId: conv.id,
+          bridgeId: bridge.id,
+        });
+        if (
+          autoReplyOn(bridge, conv) &&
+          allowed(bridge.allowlistJson, targetOf(conv).target) &&
+          (conv.assignedAgentId ?? bridge.agentId)
+        ) {
+          scheduleAutoReply(
+            deps,
+            bridge,
+            conv,
+            {
+              externalMessageId: msg.externalMessageId ?? msg.id,
+              senderId,
+              senderName: conv.contactName,
+              chatId: senderId,
+              accountRef: bridge.accountRef,
+              isGroup: false,
+              text: msg.body,
+            },
+            opts,
+          );
+        }
+      },
+    },
+    opts,
+  );
 }
 
 export async function createDeskMessage(
