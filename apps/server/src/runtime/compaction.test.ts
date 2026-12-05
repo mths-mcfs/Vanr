@@ -3570,5 +3570,70 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     );
     expect(qPage2.isError).toBe(false);
     expect(qPage2.content).not.toContain(archive1Text);
+
+    // Round 4 P2: Legacy 3-part and 4-part cursors (lacking the 5th archiveId pin field) accept an
+    // explicit `archiveId`, return the selected archive's remaining passage, and emit an upgraded 5-part
+    // `nextCursor` pinning that `archiveId`, while 5-part cursors (pinned OR unpinned) still reject conflicts!
+    const legacy3Part = `v1:${t2.toISOString()}|${archive2.id}|200`;
+    const fromLegacy3 = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: archive2.id, cursor: legacy3Part, maxChars: 240 },
+    );
+    expect(fromLegacy3.isError).toBe(false);
+    expect(fromLegacy3.content).not.toContain(archive1Text);
+    const l3Match = fromLegacy3.content.match(cursorRe);
+    if (!l3Match?.[1]) throw new Error("expected upgraded 5-part cursor from legacy 3-part cursor");
+    expect(l3Match[1].slice(3).split("|")).toEqual([t2.toISOString(), archive2.id, "440", "", archive2.id]);
+
+    const encodedQuery = Buffer.from("PINNED_ARCHIVE_TWO", "utf8").toString("base64url");
+    const legacy4Part = `v1:${t2.toISOString()}|${archive2.id}|200|${encodedQuery}`;
+    const fromLegacy4 = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: archive2.id, cursor: legacy4Part, maxChars: 240 },
+    );
+    expect(fromLegacy4.isError).toBe(false);
+    expect(fromLegacy4.content).not.toContain(archive1Text);
+    const l4Match = fromLegacy4.content.match(cursorRe);
+    if (!l4Match?.[1]) throw new Error("expected upgraded 5-part cursor from legacy 4-part cursor");
+    expect(l4Match[1].slice(3).split("|")).toEqual([
+      t2.toISOString(),
+      archive2.id,
+      "440",
+      encodedQuery,
+      archive2.id,
+    ]);
+
+    // Upgraded 5-part cursor rejects conflicting archiveId, and 5-part unpinned cursor rejects explicit archiveId!
+    const upgradedConflict = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: archive1.id, cursor: l3Match[1], maxChars: 240 },
+    );
+    expect(upgradedConflict.isError).toBe(true);
+    expect(upgradedConflict.content).toContain("archiveId");
+
+    const unpinnedPage1 = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { maxChars: 240 },
+    );
+    const unpinnedMatch = unpinnedPage1.content.match(cursorRe);
+    if (!unpinnedMatch?.[1]) throw new Error("expected 5-part unpinned cursor");
+    expect(unpinnedMatch[1].slice(3).split("|")).toHaveLength(5);
+    expect(unpinnedMatch[1].slice(3).split("|")[4]).toBe("");
+    const unpinnedConflict = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { archiveId: archive2.id, cursor: unpinnedMatch[1], maxChars: 240 },
+    );
+    expect(unpinnedConflict.isError).toBe(true);
+    expect(unpinnedConflict.content).toContain("archiveId");
   });
 });

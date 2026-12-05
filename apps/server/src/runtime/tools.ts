@@ -1265,6 +1265,8 @@ interface RecallCursor {
   offsetChars: number;
   query: string;
   archiveId: string | null;
+  /** True for 5-part cursors that explicitly encode an `archiveId` pin (or explicit unpinned empty field); false for legacy 3- and 4-part cursors. */
+  hasArchivePin: boolean;
 }
 
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
@@ -1276,11 +1278,8 @@ function encodeRecallCursor(
   query: string,
   archiveId: string | null,
 ): string {
-  const base = `v1:${createdAt.toISOString()}|${id}|${offsetChars}`;
   const encodedQuery = query ? Buffer.from(query, "utf8").toString("base64url") : "";
-  if (archiveId) return `${base}|${encodedQuery}|${archiveId}`;
-  if (encodedQuery) return `${base}|${encodedQuery}`;
-  return base;
+  return `v1:${createdAt.toISOString()}|${id}|${offsetChars}|${encodedQuery}|${archiveId ?? ""}`;
 }
 
 function decodeRecallCursor(raw: string): RecallCursor {
@@ -1306,14 +1305,15 @@ function decodeRecallCursor(raw: string): RecallCursor {
       if (query.length > 200) throw new ToolInputError("Invalid recall cursor");
     }
   }
+  const hasArchivePin = parts.length === 5;
   let archiveId: string | null = null;
-  if (pinnedArchiveId !== undefined) {
-    if (!pinnedArchiveId || pinnedArchiveId.length > 64 || /\s/.test(pinnedArchiveId)) {
+  if (hasArchivePin && pinnedArchiveId) {
+    if (pinnedArchiveId.length > 64 || /\s/.test(pinnedArchiveId)) {
       throw new ToolInputError("Invalid recall cursor");
     }
     archiveId = pinnedArchiveId;
   }
-  return { createdAt, id, offsetChars, query, archiveId };
+  return { createdAt, id, offsetChars, query, archiveId, hasArchivePin };
 }
 
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
@@ -1732,13 +1732,17 @@ export const recallCompactedHistory = define({
         "Recall cursor does not match the provided query; omit query or pass the same query used to create the cursor",
       );
     }
-    if (startCursor && input.archiveId !== undefined && input.archiveId !== startCursor.archiveId) {
+    if (
+      startCursor?.hasArchivePin &&
+      input.archiveId !== undefined &&
+      input.archiveId !== startCursor.archiveId
+    ) {
       throw new ToolInputError(
         "Recall cursor does not match the provided archiveId; omit archiveId or pass the same archiveId used to create the cursor",
       );
     }
     const effectiveQuery = startCursor ? startCursor.query : (input.query ?? "");
-    const effectiveArchiveId = startCursor ? startCursor.archiveId : (input.archiveId ?? null);
+    const effectiveArchiveId = startCursor?.hasArchivePin ? startCursor.archiveId : (input.archiveId ?? null);
     // Fail closed if the channel no longer exists (e.g. deleted concurrently).
     const [chan] = await db
       .select({ id: channels.id })
