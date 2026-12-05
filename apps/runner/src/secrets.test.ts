@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { maskBytes, maskSecrets, StreamMasker } from "./secrets";
+import { maskBytes, maskBytesPrefix, maskSecrets, StreamMasker } from "./secrets";
 
 // Mask of the live output: a secret cut between pieces, and a multi-line secret that comes back from a
 // terminal with `\r\n`, never show up in clear.
@@ -434,12 +434,65 @@ describe("self-referential and overlapping mask labels", () => {
     expect(maskedLatin1Cross.includes(latin1Byte)).toBe(false);
     expect(maskedLatin1Cross.includes(Buffer.from("\u00a9", "utf8"))).toBe(false);
 
-    // Genuine single-credential same-encoding text self-reference remains idempotent in StreamMasker & maskBytes.
+    // Genuine single-credential same-encoding text self-reference remains idempotent in StreamMasker,
+    // maskBytes(), and maskBytesPrefix() (including split-chunk windows) across all four encodings.
     const selfRef: [string, string][] = [["TOKEN", "[secret:TOKEN]"]];
     const once = stream(["TO", "KEN"], selfRef);
     expect(once).toBe("[secret:TOKEN]");
     expect(stream(["[secret:", "TOKEN]"], selfRef)).toBe("[secret:TOKEN]");
-    expect(maskBytes(Buffer.from("TOKEN", "utf8"), selfRef).toString("utf8")).toBe("[secret:TOKEN]");
+    const encodeBy = {
+      utf8: (s: string) => Buffer.from(s, "utf8"),
+      utf16le: (s: string) => Buffer.from(s, "utf16le"),
+      utf16be: (s: string) => Buffer.from(s, "utf16le").swap16(),
+      latin1: (s: string) => Buffer.from(s, "latin1"),
+    };
+    for (const enc of ["utf8", "utf16le", "utf16be", "latin1"] as const) {
+      const encFn = encodeBy[enc];
+      const firstPass = maskBytes(encFn("pre TOKEN mid TOKEN post"), selfRef);
+      if (enc === "utf8" || enc === "latin1") {
+        const expected = encFn("pre [secret:TOKEN] mid [secret:TOKEN] post");
+        expect(firstPass.equals(expected)).toBe(true);
+        // Mixed already-masked label + raw secret preserves the label and masks the raw secret.
+        expect(maskBytes(encFn("pre [secret:TOKEN] mid TOKEN post"), selfRef).equals(expected)).toBe(true);
+      } else {
+        // UTF-16LE/BE `[secret:TOKEN]` contains the opposite-endian `TOKEN` byte sequence, so it safely
+        // uses a byte-verified placeholder that holds no `TOKEN` bytes in any encoding.
+        expect(firstPass.includes(encodeBy.utf16le("TOKEN"))).toBe(false);
+        expect(firstPass.includes(encodeBy.utf16be("TOKEN"))).toBe(false);
+      }
+      // Second pass on already-masked bytes is strictly idempotent (never expands to `[secret:[secret:TOKEN]]`).
+      expect(maskBytes(firstPass, selfRef).equals(firstPass)).toBe(true);
+      // maskBytesPrefix() on already-masked bytes (both exact and with a long trailing tail that forces
+      // non-final windowed scan chunks across `[secret:TOKEN]`) matches the prefix of `maskBytes()` at every cut.
+      const padded = Buffer.concat([firstPass, encFn("x".repeat(128))]);
+      const fullPadded = maskBytes(padded, selfRef);
+      expect(fullPadded.equals(Buffer.concat([firstPass, encFn("x".repeat(128))]))).toBe(true);
+      for (let max = 1; max <= firstPass.byteLength + 4; max++) {
+        const cut = maskBytesPrefix(padded, selfRef, max);
+        expect(cut.bytes.equals(fullPadded.subarray(0, max))).toBe(true);
+        expect(cut.truncated).toBe(fullPadded.byteLength > max);
+      }
+      const exactCut = maskBytesPrefix(firstPass, selfRef, firstPass.byteLength);
+      expect(exactCut.bytes.equals(firstPass)).toBe(true);
+      expect(exactCut.truncated).toBe(false);
+    }
+
+    // Colliding / shared labels are NEVER preserved by maskBytes() or maskBytesPrefix().
+    const overlappingBytes: [string, string][] = [
+      ["TOKEN", "[secret:TOKEN]"],
+      ["TOKEN]tail", "[secret:OTHER]"],
+    ];
+    const overlapInput = Buffer.from("[secret:TOKEN]tail", "utf8");
+    const maskedOverlap = maskBytes(overlapInput, overlappingBytes);
+    expect(maskedOverlap.includes(Buffer.from("TOKEN]tail", "utf8"))).toBe(false);
+    expect(maskedOverlap.toString("utf8")).toBe("[secret:[secret:OTHER]");
+    const prefixOverlap = maskBytesPrefix(
+      Buffer.concat([overlapInput, Buffer.from("z".repeat(64), "utf8")]),
+      overlappingBytes,
+      maskedOverlap.byteLength,
+    );
+    expect(prefixOverlap.bytes.toString("utf8")).toBe("[secret:[secret:OTHER]");
+    expect(prefixOverlap.truncated).toBe(true);
   });
 
   test("StreamMasker does not cache a failed mask refresh or fall back to stale masks on retry", () => {

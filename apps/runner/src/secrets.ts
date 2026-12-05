@@ -1150,11 +1150,12 @@ function safeBytePlaceholder(
 /**
  * The byte forms of each secret, as one latin1 character per byte, with the label in the same encoding: the
  * UTF-8 of each text form, and the value in UTF-16LE, UTF-16BE and, when every character fits, Latin-1 (a
- * legacy file). Every emitted byte replacement is validated against all byte forms across all encodings.
+ * legacy file). Every emitted byte replacement is validated against all byte forms across all encodings, and
+ * unambiguous single-credential same-encoding self-referential labels are returned for double-pass idempotency.
  */
-function byteForms(masks: readonly [string, string][]): PreparedForm[] {
+function byteForms(masks: readonly [string, string][]): PreparedMasks {
   const prepared = prepare(masks);
-  if (!prepared.forms.length) return [];
+  if (!prepared.forms.length) return { forms: [], labels: [] };
 
   const credsByLabel = new Map<string, Set<string>>();
   for (const { label, credId } of prepared.forms) {
@@ -1234,7 +1235,47 @@ function byteForms(masks: readonly [string, string][]): PreparedForm[] {
     a === b ||
     ((a === "utf8" || a === "latin1") && (b === "utf8" || b === "latin1") && isPureAscii(textForm));
 
-  const out: PreparedForm[] = [];
+  const labelBytesCollide = (
+    candidateBytes: Uint8Array,
+    encoding: ByteEncoding,
+    ownerCredId: string | null,
+    sharedLabel: boolean,
+    labelForms: readonly string[],
+  ) =>
+    rawEntries.some((other) => {
+      const hasOtherCred = ownerCredId === null || other.credIds.size > 1 || !other.credIds.has(ownerCredId);
+      if (hasOtherCred || sharedLabel) {
+        return (
+          bytesContain(candidateBytes, other.formBytes) ||
+          bytesContain(other.formBytes, candidateBytes) ||
+          hasByteBoundaryOverlap(candidateBytes, other.formBytes)
+        );
+      }
+      // Single-credential own forms: allow `candidateBytes` to contain `other.formBytes` ONLY when
+      // every source of `other` is a genuine text self-reference of `label` in the same encoding
+      // (never exempting cross-encoding byte containment such as UTF-16LE bytes inside a UTF-8 label).
+      const genuineSameEncodingSelfRef = other.sources.every(
+        (src) =>
+          sameTextEncoding(encoding, src.encoding, src.textForm) &&
+          labelForms.some((lf) => lf.includes(src.textForm)),
+      );
+      if (!genuineSameEncodingSelfRef && bytesContain(candidateBytes, other.formBytes)) {
+        return true;
+      }
+      // Exempt ONLY pure-0x00 boundary overlaps between opposite UTF-16 endiannesses of the same
+      // single credential.
+      const oppositeUtf16Only =
+        (encoding === "utf16le" && other.encodings.size === 1 && other.encodings.has("utf16be")) ||
+        (encoding === "utf16be" && other.encodings.size === 1 && other.encodings.has("utf16le"));
+      return (
+        bytesContain(other.formBytes, candidateBytes) ||
+        hasByteBoundaryOverlap(candidateBytes, other.formBytes, oppositeUtf16Only)
+      );
+    });
+
+  const forms: PreparedForm[] = [];
+  const labels: PreparedLabel[] = [];
+  const seenLabelKeys = new Set<string>();
   for (const entry of rawEntries) {
     const { formKey, encoding, label, credId, credIds } = entry;
     const ownerCredId = credIds.size === 1 ? credId : null;
@@ -1247,49 +1288,42 @@ function byteForms(masks: readonly [string, string][]): PreparedForm[] {
     } else {
       const candidateBytes = encodeBytes(label, encoding);
       const labelForms = secretTextForms(label);
-      const collides = rawEntries.some((other) => {
-        const hasOtherCred =
-          ownerCredId === null || other.credIds.size > 1 || !other.credIds.has(ownerCredId);
-        if (hasOtherCred || sharedLabel) {
-          return (
-            bytesContain(candidateBytes, other.formBytes) ||
-            bytesContain(other.formBytes, candidateBytes) ||
-            hasByteBoundaryOverlap(candidateBytes, other.formBytes)
-          );
-        }
-        // Single-credential own forms: allow `candidateBytes` to contain `other.formBytes` ONLY when
-        // every source of `other` is a genuine text self-reference of `label` in the same encoding
-        // (never exempting cross-encoding byte containment such as UTF-16LE bytes inside a UTF-8 label).
-        const genuineSameEncodingSelfRef = other.sources.every(
-          (src) =>
-            sameTextEncoding(encoding, src.encoding, src.textForm) &&
-            labelForms.some((lf) => lf.includes(src.textForm)),
-        );
-        if (!genuineSameEncodingSelfRef && bytesContain(candidateBytes, other.formBytes)) {
-          return true;
-        }
-        // Exempt ONLY pure-0x00 boundary overlaps between opposite UTF-16 endiannesses of the same
-        // single credential.
-        const oppositeUtf16Only =
-          (encoding === "utf16le" && other.encodings.size === 1 && other.encodings.has("utf16be")) ||
-          (encoding === "utf16be" && other.encodings.size === 1 && other.encodings.has("utf16le"));
-        return (
-          bytesContain(other.formBytes, candidateBytes) ||
-          hasByteBoundaryOverlap(candidateBytes, other.formBytes, oppositeUtf16Only)
-        );
-      });
+      const collides = labelBytesCollide(candidateBytes, encoding, ownerCredId, sharedLabel, labelForms);
       emittedBytes = collides ? getFallback(encoding) : candidateBytes;
+      // Preserve strictly unambiguous single-credential same-encoding self-referential labels on rescan.
+      if (!collides && ownerCredId !== null && !sharedLabel) {
+        const entryIsSelfRef =
+          candidateBytes.length > entry.formBytes.length &&
+          bytesContain(candidateBytes, entry.formBytes) &&
+          entry.sources.every(
+            (src) =>
+              sameTextEncoding(encoding, src.encoding, src.textForm) &&
+              labelForms.some((lf) => lf.includes(src.textForm)),
+          );
+        if (entryIsSelfRef) {
+          for (const lf of labelForms) {
+            if (encoding === "latin1" && !fitsLatin1(lf)) continue;
+            const lfBytes = lf === label ? candidateBytes : encodeBytes(lf, encoding);
+            const lfKey = latin1(lfBytes);
+            if (!lfKey || entryByKey.has(lfKey) || seenLabelKeys.has(lfKey)) continue;
+            if (lf !== label && labelBytesCollide(lfBytes, encoding, ownerCredId, sharedLabel, labelForms))
+              continue;
+            seenLabelKeys.add(lfKey);
+            labels.push({ form: lfKey, credId: ownerCredId });
+          }
+        }
+      }
     }
-    out.push({ form: formKey, label: latin1(emittedBytes), credId });
+    forms.push({ form: formKey, label: latin1(emittedBytes), credId: ownerCredId ?? "" });
   }
-  return out;
+  return { forms, labels };
 }
 
 /** `maskSecrets` over bytes: each byte form of a secret becomes the bytes of its label in that encoding. */
 export function maskBytes(data: Uint8Array, masks: [string, string][]): Buffer {
-  const forms = byteForms(masks);
+  const { forms, labels } = byteForms(masks);
   if (!forms.length) return Buffer.from(data);
-  return Buffer.from(scan(latin1(data), forms, true).out, "latin1");
+  return Buffer.from(scan(latin1(data), forms, true, labels).out, "latin1");
 }
 
 /**
@@ -1301,17 +1335,17 @@ export function maskBytesPrefix(
   masks: [string, string][],
   max: number,
 ): { bytes: Buffer; truncated: boolean } {
-  const forms = byteForms(masks);
+  const { forms, labels } = byteForms(masks);
   const text = latin1(data);
   if (!forms.length)
     return { bytes: Buffer.from(text.slice(0, max), "latin1"), truncated: text.length > max };
-  const longest = Math.max(...forms.map((f) => f.form.length));
+  const longest = Math.max(...forms.map((f) => f.form.length), ...labels.map((l) => l.form.length));
   for (let end = Math.min(text.length, max + longest); ; end = Math.min(text.length, end * 2)) {
     if (end >= text.length) {
-      const out = scan(text, forms, true).out;
+      const out = scan(text, forms, true, labels).out;
       return { bytes: Buffer.from(out.slice(0, max), "latin1"), truncated: out.length > max };
     }
-    const { out } = scan(text.slice(0, end), forms, false);
+    const { out } = scan(text.slice(0, end), forms, false, labels);
     if (out.length >= max) return { bytes: Buffer.from(out.slice(0, max), "latin1"), truncated: true };
   }
 }
