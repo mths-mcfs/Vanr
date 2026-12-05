@@ -175,7 +175,12 @@ export function WhiteboardDialog({
                     setConflictVersion(null);
                     setSaveError(null);
                     await refreshFiles(detail.id);
+                    const fresh = await client.api.getFile({ workspaceId, fileId: detail.id });
                     await active.refetch();
+                    if (fresh.content.kind === "file" && fresh.content.text !== null) {
+                      return { raw: fresh.content.text, version: fresh.version };
+                    }
+                    return null;
                   }}
                   onSave={async (json, parentVersion) => {
                     const fileName =

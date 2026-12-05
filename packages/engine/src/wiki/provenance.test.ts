@@ -217,4 +217,35 @@ describe("deriveWikiProvenance", () => {
       version: 3,
     });
   });
+
+  test("matches CommonMark blockquote lazy continuations, list delimiter separation, and indented code", () => {
+    const md = [
+      "> Quoted line one",
+      "lazy continuation line two",
+      "",
+      "- bullet item one",
+      "- bullet item two",
+      "1. ordered item one",
+      "2. ordered item two",
+      "",
+      "Intro paragraph before indented code.",
+      "",
+      "    const indented = true;",
+      "    console.log(indented);",
+      "",
+      "> Quote before heading",
+      "## Next Heading",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks.map((b) => ({ type: b.blockType, start: b.startLine, end: b.endLine }))).toEqual([
+      { type: "blockquote", start: 1, end: 2 },
+      { type: "list", start: 4, end: 5 },
+      { type: "list", start: 6, end: 7 },
+      { type: "paragraph", start: 9, end: 9 },
+      { type: "code", start: 11, end: 12 },
+      { type: "blockquote", start: 14, end: 14 },
+      { type: "heading", start: 15, end: 15 },
+    ]);
+  });
 });

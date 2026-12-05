@@ -1,8 +1,21 @@
 // Server route, Hocuspocus live-origin, and ACL tests for Human vs Agent Wiki Provenance.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { WikiPageProvenance } from "@vanr/contract";
+import type { BlobStore } from "@vanr/engine/blobs";
+import { provenanceBlockHash, splitMarkdownBlocks } from "@vanr/engine/wiki/provenance";
 import type { RunningServer } from "../src/server";
-import { pageBySlug, savePage } from "../src/wiki";
+import {
+  pageBySlug,
+  provenanceOf,
+  purgePage,
+  savePage,
+  trashPage,
+  wikiProvDraftKey,
+  wikiProvIndexKey,
+  wikiProvRevKey,
+  writeProvenanceSidecar,
+} from "../src/wiki";
+import { wikiMarkdown } from "../src/wiki-md";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
@@ -310,6 +323,164 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       } finally {
         liveAna.close();
         liveBeto.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "P2 #10: splitMarkdownBlocks matches real Milkdown top-level blocks and normalized hashes 1-to-1",
+    async () => {
+      const md = [
+        "Setext Release Title",
+        "--------------------",
+        "",
+        "> Quoted line one",
+        "lazy continuation line two",
+        "",
+        "> Multi-para quote first",
+        ">",
+        "> Multi-para quote second",
+        "",
+        "## Section Heading",
+        "",
+        "Paragraph with **bold**, `code`, and [[Target Page|Display Alias]].",
+        "",
+        "- bullet alpha",
+        "- bullet beta",
+        "",
+        "1. ordered one",
+        "2. ordered two",
+        "",
+        "```ts",
+        "const x = 1;",
+        "```",
+        "",
+        "| Col A | Col B |",
+        "| --- | --- |",
+        "| Cell 1 | Cell 2 |",
+        "",
+        "---",
+      ].join("\n");
+
+      const blocks = splitMarkdownBlocks(md);
+      const parser = await wikiMarkdown();
+      const doc = parser.parse(md);
+
+      const proseTypeOf = (name: string) => {
+        if (name === "heading") return "heading";
+        if (name === "code_block" || name === "fence") return "code";
+        if (name === "blockquote") return "blockquote";
+        if (name === "bullet_list" || name === "ordered_list") return "list";
+        if (name === "table") return "table";
+        if (name === "hr" || name === "horizontal_rule") return "thematic_break";
+        return "paragraph";
+      };
+
+      expect(doc.childCount).toBe(blocks.length);
+      for (let i = 0; i < doc.childCount; i++) {
+        const child = doc.child(i);
+        const expectedType = proseTypeOf(child.type.name);
+        const proseText =
+          expectedType === "thematic_break"
+            ? ""
+            : child.textBetween(0, child.content.size, " ", (leaf) => {
+                if (leaf.type.name === "wiki_link") {
+                  const raw = String(leaf.attrs.raw ?? "");
+                  const inner = raw.replace(/^!?\[\[/, "").replace(/\]\]$/, "");
+                  const pipe = inner.indexOf("|");
+                  return pipe >= 0 ? inner.slice(pipe + 1) : inner;
+                }
+                if (leaf.type.name === "wiki_raw") return String(leaf.attrs.raw ?? "");
+                if (leaf.type.name === "hardbreak") return " ";
+                if (leaf.type.name === "image") return String(leaf.attrs.alt ?? "");
+                return "";
+              });
+        expect(blocks[i]?.blockType).toBe(expectedType);
+        expect(blocks[i]?.textHash).toBe(provenanceBlockHash(proseText));
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "P2 #11: reads ONLY indexed sidecars with bounded concurrency (<= 8) and purges ALL sidecars on page purge",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const created = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Sidecar Cleanup Page",
+        body: "Initial paragraph.\n",
+      });
+      let row = await pageBySlug(server.deps.db, { workspaceId, system: true }, created.slug);
+
+      // Create 20 revisions, and write sidecars for ONLY 12 of them + a draft sidecar.
+      for (let v = 2; v <= 20; v++) {
+        row = await savePage(server.deps, {
+          row,
+          author: { type: "person", id: ana.user.id },
+          canBypassLock: false,
+          parentVersion: row.version,
+          body: `Revision ${v} body.\n`,
+          note: `rev ${v}`,
+        });
+      }
+      for (let v = 2; v <= 13; v++) {
+        await writeProvenanceSidecar(server.deps.blobs, wikiProvRevKey(workspaceId, row.id, v), {
+          steps: [
+            {
+              body: `Revision ${v} body.\n`,
+              author: { type: "person", id: ana.user.id },
+              at: new Date().toISOString(),
+            },
+          ],
+        });
+      }
+      await writeProvenanceSidecar(server.deps.blobs, wikiProvDraftKey(workspaceId, row.id), {
+        parentVersion: row.version,
+        steps: [
+          {
+            body: "Draft body.\n",
+            author: { type: "person", id: ana.user.id },
+            at: new Date().toISOString(),
+          },
+        ],
+      });
+
+      // Instrument blobs.get to verify ONLY indexed sidecars are read (13 gets: 1 index + 12 rev sidecars, NOT 20!)
+      // and peak concurrency stays <= 8!
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const requestedKeys: string[] = [];
+      const instrumentedBlobs: BlobStore = {
+        ...server.deps.blobs,
+        async get(key: string) {
+          requestedKeys.push(key);
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            await Bun.sleep(5);
+            return await server.deps.blobs.get(key);
+          } finally {
+            inFlight--;
+          }
+        },
+      };
+
+      await provenanceOf(server.deps.db, row, null, instrumentedBlobs);
+      expect(requestedKeys).toHaveLength(13); // 1 index.json + 12 indexed rev-*.json (skipped 8 unindexed revisions!)
+      expect(requestedKeys).not.toContain(wikiProvRevKey(workspaceId, row.id, 14));
+      expect(requestedKeys).not.toContain(wikiProvRevKey(workspaceId, row.id, 20));
+      expect(maxInFlight).toBeLessThanOrEqual(8);
+
+      // Trash and permanently purge the page -> draft.json, index.json, and EVERY rev-*.json sidecar MUST be deleted!
+      const member = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+      const trashed = await trashPage(server.deps, row, member);
+      expect(await purgePage(server.deps, trashed, member)).toBe(true);
+
+      expect(await server.deps.blobs.get(wikiProvIndexKey(workspaceId, row.id))).toBeNull();
+      expect(await server.deps.blobs.get(wikiProvDraftKey(workspaceId, row.id))).toBeNull();
+      for (let v = 2; v <= 13; v++) {
+        expect(await server.deps.blobs.get(wikiProvRevKey(workspaceId, row.id, v))).toBeNull();
       }
     },
     SERVER_TEST_MS,

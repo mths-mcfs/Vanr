@@ -11,7 +11,13 @@ import { RefreshCw, Save, Users } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppearance } from "../../../app/theme.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
-import { parseExcalidraw, sanitizeWhiteboardUrl, serializeExcalidraw } from "./excalidraw-parse.ts";
+import {
+  parseExcalidraw,
+  reconcileExcalidrawDocuments,
+  type SafeExcalidrawDocument,
+  sanitizeWhiteboardUrl,
+  serializeExcalidraw,
+} from "./excalidraw-parse.ts";
 import { EXCALIDRAW_ASSET_URL_PREFIX, installFirstPartyFontFaceGuard } from "./first-party-assets.ts";
 import { useWhiteboardCollab } from "./useWhiteboardCollab.ts";
 
@@ -67,6 +73,11 @@ function sceneSignature(
   });
 }
 
+export interface WhiteboardReloadResult {
+  raw: string;
+  version?: number;
+}
+
 export interface WhiteboardViewProps {
   raw: string;
   title: string;
@@ -78,7 +89,7 @@ export interface WhiteboardViewProps {
   saveError?: string | null;
   conflictVersion?: number | null;
   onSave?: (serializedJson: string, parentVersion?: number) => Promise<void> | void;
-  onReloadLatest?: () => Promise<void> | void;
+  onReloadLatest?: () => Promise<WhiteboardReloadResult | string | null | void> | void;
 }
 
 export default function WhiteboardView({
@@ -106,16 +117,62 @@ export default function WhiteboardView({
   const baselineSig = useRef<string>("");
   const lastSentSig = useRef<string>("");
   const applyingRemoteRef = useRef(false);
+  // Tracks the exact Drive file version whose scene has actually been loaded or reconciled locally.
+  // Normal Save uses this version so a client never stamps a newer version onto an older unmerged scene.
+  const syncedVersionRef = useRef<number | undefined>(fileVersion);
+  const currentDocRef = useRef<SafeExcalidrawDocument | null>(parsed.ok ? parsed.document : null);
+  const pendingRemoteRef = useRef<{ sceneJson: string; mode: "merge" | "saved"; version?: number } | null>(
+    null,
+  );
+  const reloadPendingRef = useRef(false);
 
-  // Reset dirty flag when a new persisted snapshot arrives, UNLESS there is an active 409 conflict
-  // (in which case the user's pending edits MUST stay preserved on screen until explicitly resolved).
+  const applyDocumentToCanvas = useCallback((doc: SafeExcalidrawDocument) => {
+    const api = apiRef.current;
+    if (!api) return false;
+    applyingRemoteRef.current = true;
+    try {
+      if (typeof api.addFiles === "function") {
+        const fileList = Object.values(doc.files);
+        if (fileList.length > 0) {
+          api.addFiles(fileList as unknown as Parameters<ExcalidrawImperativeAPI["addFiles"]>[0]);
+        }
+      }
+      if (typeof api.updateScene === "function") {
+        api.updateScene({
+          elements: doc.elements as unknown as Parameters<
+            ExcalidrawImperativeAPI["updateScene"]
+          >[0]["elements"],
+        });
+      }
+      currentDocRef.current = doc;
+      return true;
+    } finally {
+      applyingRemoteRef.current = false;
+    }
+  }, []);
+
+  // Reset dirty flag and apply fresh persisted snapshot when `raw` changes outside a 409 conflict
+  // (or when a reload requested a fresh snapshot from the parent).
   if (prevRaw !== raw) {
     setPrevRaw(raw);
     if (conflictVersion === null) {
       setDirty(false);
       setLocalError(null);
+      if (fileVersion !== undefined) syncedVersionRef.current = fileVersion;
+      if (parsed.ok) currentDocRef.current = parsed.document;
     }
   }
+
+  useEffect(() => {
+    if (!reloadPendingRef.current || !parsed.ok) return;
+    reloadPendingRef.current = false;
+    const sig = sceneSignature(parsed.document.elements, parsed.document.files);
+    applyDocumentToCanvas(parsed.document);
+    baselineSig.current = sig;
+    lastSentSig.current = sig;
+    if (fileVersion !== undefined) syncedVersionRef.current = fileVersion;
+    setDirty(false);
+  }, [applyDocumentToCanvas, fileVersion, parsed]);
 
   const initialData = useMemo<ExcalidrawInitialDataState | null>(() => {
     if (!parsed.ok) return null;
@@ -123,6 +180,10 @@ export default function WhiteboardView({
     const sig = sceneSignature(elements, files);
     baselineSig.current = sig;
     lastSentSig.current = sig;
+    currentDocRef.current = parsed.document;
+    if (conflictVersion === null && fileVersion !== undefined) {
+      syncedVersionRef.current = fileVersion;
+    }
     return {
       elements: elements as unknown as ExcalidrawInitialDataState["elements"],
       appState: {
@@ -136,59 +197,77 @@ export default function WhiteboardView({
       },
       files: files as unknown as ExcalidrawInitialDataState["files"],
     };
-  }, [parsed, theme]);
+  }, [conflictVersion, fileVersion, parsed, theme]);
 
-  const applyRemoteScene = useCallback((sceneJson: string, markSaved: boolean) => {
-    const incoming = parseExcalidraw(sceneJson);
-    if (!incoming.ok) return;
-    const sig = sceneSignature(incoming.document.elements, incoming.document.files);
-    if (sig === lastSentSig.current) {
-      if (markSaved) {
-        baselineSig.current = sig;
-        setDirty(false);
-      }
-      return;
-    }
+  const readLocalDocument = useCallback((): SafeExcalidrawDocument | null => {
     const api = apiRef.current;
-    if (!api) return;
-    applyingRemoteRef.current = true;
-    try {
-      if (typeof api.addFiles === "function") {
-        const fileList = Object.values(incoming.document.files);
-        if (fileList.length > 0) {
-          api.addFiles(fileList as unknown as Parameters<ExcalidrawImperativeAPI["addFiles"]>[0]);
-        }
+    if (api && typeof api.getSceneElements === "function") {
+      const serialized = serializeExcalidraw({
+        elements: api.getSceneElements(),
+        appState: (typeof api.getAppState === "function" ? api.getAppState() : {}) as Record<string, unknown>,
+        files: (typeof api.getFiles === "function" ? api.getFiles() : {}) as Record<string, unknown>,
+      });
+      if (serialized.ok) {
+        const reparsed = parseExcalidraw(serialized.json);
+        if (reparsed.ok) return reparsed.document;
       }
-      if (typeof api.updateScene === "function") {
-        api.updateScene({
-          elements: incoming.document.elements as unknown as Parameters<
-            ExcalidrawImperativeAPI["updateScene"]
-          >[0]["elements"],
-        });
-      }
-      lastSentSig.current = sig;
-      if (markSaved) {
-        baselineSig.current = sig;
-        setDirty(false);
-      } else {
-        setDirty(sig !== baselineSig.current);
-      }
-    } finally {
-      applyingRemoteRef.current = false;
     }
+    return currentDocRef.current;
   }, []);
+
+  const applyRemoteScene = useCallback(
+    (sceneJson: string, mode: "merge" | "saved", remoteVersion?: number) => {
+      const incoming = parseExcalidraw(sceneJson);
+      if (!incoming.ok) return;
+      const incomingSig = sceneSignature(incoming.document.elements, incoming.document.files);
+      if (!apiRef.current) {
+        pendingRemoteRef.current = { sceneJson, mode, version: remoteVersion };
+        return;
+      }
+
+      const localDoc = readLocalDocument();
+      const mergedResult = localDoc
+        ? reconcileExcalidrawDocuments(localDoc, incoming.document)
+        : { ok: true as const, document: incoming.document, json: sceneJson };
+      if (!mergedResult.ok) return;
+
+      const mergedDoc = mergedResult.document;
+      const mergedSig = sceneSignature(mergedDoc.elements, mergedDoc.files);
+      const localSig = localDoc ? sceneSignature(localDoc.elements, localDoc.files) : "";
+
+      if (mergedSig !== localSig) {
+        applyDocumentToCanvas(mergedDoc);
+      } else {
+        currentDocRef.current = mergedDoc;
+      }
+
+      lastSentSig.current = mergedSig;
+      if (remoteVersion !== undefined) {
+        const prevVer = syncedVersionRef.current ?? 0;
+        if (remoteVersion > prevVer) syncedVersionRef.current = remoteVersion;
+      }
+
+      if (mode === "saved") {
+        baselineSig.current = incomingSig;
+        setDirty(mergedSig !== incomingSig);
+      } else {
+        setDirty(mergedSig !== baselineSig.current);
+      }
+    },
+    [applyDocumentToCanvas, readLocalDocument],
+  );
 
   const collab = useWhiteboardCollab({
     workspaceId,
     fileId,
     enabled: editable && parsed.ok && Boolean(workspaceId) && Boolean(fileId),
-    onRemoteScene: (sceneJson) => {
+    onRemoteScene: (sceneJson, baseVersion) => {
       if (conflictVersion !== null) return;
-      applyRemoteScene(sceneJson, false);
+      applyRemoteScene(sceneJson, "merge", baseVersion);
     },
-    onRemoteSaved: (_version, sceneJson) => {
+    onRemoteSaved: (version, sceneJson) => {
       if (conflictVersion !== null) return;
-      if (sceneJson) applyRemoteScene(sceneJson, true);
+      if (sceneJson) applyRemoteScene(sceneJson, "saved", version);
     },
   });
 
@@ -202,15 +281,19 @@ export default function WhiteboardView({
       const sig = sceneSignature(elements, files);
       const changed = sig !== baselineSig.current;
       setDirty((prev) => (prev === changed ? prev : changed));
-      if (collab.connected && sig !== lastSentSig.current) {
+      if (sig !== lastSentSig.current) {
         const serialized = serializeExcalidraw({
           elements,
           appState: (appState ?? {}) as Record<string, unknown>,
           files,
         });
         if (serialized.ok) {
-          lastSentSig.current = sig;
-          collab.sendScene(serialized.json);
+          const reparsed = parseExcalidraw(serialized.json);
+          if (reparsed.ok) currentDocRef.current = reparsed.document;
+          if (collab.connected) {
+            lastSentSig.current = sig;
+            collab.sendScene(serialized.json);
+          }
         }
       }
     },
@@ -231,7 +314,9 @@ export default function WhiteboardView({
         );
         return;
       }
-      const parentVersion = explicitParentVersion ?? conflictVersion ?? collab.liveVersion ?? fileVersion;
+      // Only explicit conflict-overwrite passes `explicitParentVersion`; normal Save uses the exact
+      // version whose scene this client actually loaded/reconciled, preventing silent clobbering!
+      const parentVersion = explicitParentVersion ?? syncedVersionRef.current ?? fileVersion;
       try {
         await onSave(serialized.json, parentVersion);
       } catch {
@@ -244,29 +329,43 @@ export default function WhiteboardView({
       );
       baselineSig.current = sig;
       lastSentSig.current = sig;
+      if (parentVersion !== undefined) {
+        syncedVersionRef.current = parentVersion + 1;
+      }
       setDirty(false);
     },
-    [collab.liveVersion, conflictVersion, fileVersion, onSave, t],
+    [fileVersion, onSave, t],
   );
 
   const handleReload = useCallback(async () => {
     setLocalError(null);
-    await onReloadLatest?.();
-    const fresh = parseExcalidraw(raw);
-    if (fresh.ok && apiRef.current && typeof apiRef.current.updateScene === "function") {
-      applyingRemoteRef.current = true;
-      try {
-        apiRef.current.updateScene({
-          elements: fresh.document.elements as unknown as Parameters<
-            ExcalidrawImperativeAPI["updateScene"]
-          >[0]["elements"],
-        });
-      } finally {
-        applyingRemoteRef.current = false;
+    const reloaded = await onReloadLatest?.();
+    const freshRaw =
+      typeof reloaded === "string"
+        ? reloaded
+        : reloaded && typeof reloaded === "object" && typeof reloaded.raw === "string"
+          ? reloaded.raw
+          : null;
+    const freshVersion =
+      reloaded && typeof reloaded === "object" && typeof reloaded.version === "number"
+        ? reloaded.version
+        : undefined;
+    if (freshRaw !== null) {
+      const fresh = parseExcalidraw(freshRaw);
+      if (fresh.ok) {
+        const sig = sceneSignature(fresh.document.elements, fresh.document.files);
+        applyDocumentToCanvas(fresh.document);
+        baselineSig.current = sig;
+        lastSentSig.current = sig;
+        if (freshVersion !== undefined) syncedVersionRef.current = freshVersion;
+        setDirty(false);
+        return;
       }
     }
+    // Fallback when caller refreshes `raw` asynchronously via props rather than returning it directly.
+    reloadPendingRef.current = true;
     setDirty(false);
-  }, [onReloadLatest, raw]);
+  }, [applyDocumentToCanvas, onReloadLatest]);
 
   if (!parsed.ok || initialData === null) {
     return (
@@ -354,6 +453,11 @@ export default function WhiteboardView({
         <Excalidraw
           excalidrawAPI={(api) => {
             apiRef.current = api;
+            const pending = pendingRemoteRef.current;
+            if (pending !== null) {
+              pendingRemoteRef.current = null;
+              applyRemoteScene(pending.sceneJson, pending.mode, pending.version);
+            }
           }}
           initialData={initialData}
           theme={theme}

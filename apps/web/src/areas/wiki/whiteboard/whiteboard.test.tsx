@@ -1,6 +1,8 @@
 // Tests for Excalidraw (.excalidraw) safe parser/sanitizer, lazy-loaded WhiteboardView,
 // self-hosted asset path, Vanr light/dark theme sync, Drive sync, and isolation from .canvas.
 import { describe, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act, screen, waitFor } from "@testing-library/react";
 import type { SocketLike } from "@vanr/client";
 import { useEffect, useRef, useState } from "react";
@@ -59,6 +61,7 @@ mock.module("@excalidraw/excalidraw", () => ({
         data-lang={props.langCode}
         data-readonly={String(Boolean(props.viewModeEnabled))}
         data-element-count={String(elements.length)}
+        data-element-ids={elements.map((el) => String((el as { id?: string }).id ?? "")).join(",")}
       >
         <button
           type="button"
@@ -787,8 +790,212 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     const link = await screen.findByRole("link", { name: "arch.excalidraw" });
     await app.user.click(link);
     // Opens WhiteboardDialog in-place without navigating to /files!
-    await screen.findByTestId("mock-excalidraw");
+    const board = await screen.findByTestId("mock-excalidraw");
+    expect(board.closest(".wiki-whiteboard__canvas")).not.toBeNull();
     expect(app.address()).toBe("/workspace/workspace_birchwood/wiki/system-map");
+    app.unmount();
+  });
+
+  test("P1 #1: renders .wiki-whiteboard__canvas matched by explicit non-zero height CSS in wiki.css", async () => {
+    const css = readFileSync(join(import.meta.dir, "../../../styles/wiki.css"), "utf8");
+    expect(css).toContain(".wiki-whiteboard__canvas");
+    expect(css).not.toContain(".wiki-whiteboard__stage");
+    expect(css).toMatch(/\.wiki-whiteboard__canvas\s*\{[^}]*height:\s*62vh;[^}]*min-height:\s*24rem;/s);
+
+    const server = newServer();
+    const boardJson = createEmptyExcalidraw("light");
+    server.files.files.push({
+      id: "fil_canvas_height",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "sized.excalidraw",
+      kind: "file",
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" },
+          note: null,
+          content: {
+            kind: "file",
+            name: "sized.excalidraw",
+            size: boardJson.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: boardJson,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none",
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_canvas_height",
+      signedInAs: "usr_ana",
+      server,
+    });
+    const board = await screen.findByTestId("mock-excalidraw");
+    expect(board.closest(".wiki-whiteboard__canvas")).not.toBeNull();
+    app.unmount();
+  });
+
+  test("P1 #3: Reload latest applies freshly fetched v2 elements (not stale raw closure) and client merges disjoint remote drawings", async () => {
+    const server = newServer();
+    const v1Json = createEmptyExcalidraw("light");
+    const v2Json = JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      source: "vanr",
+      elements: [
+        {
+          id: "server_v2_shape",
+          type: "ellipse",
+          x: 90,
+          y: 90,
+          width: 80,
+          height: 80,
+          version: 1,
+          versionNonce: 777,
+        },
+      ],
+      appState: { gridSize: 20 },
+      files: {},
+    });
+    const fileRecord = {
+      id: "fil_reload_board",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "reload.excalidraw",
+      kind: "file" as const,
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" as const },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" as const },
+          note: null as string | null,
+          content: {
+            kind: "file" as const,
+            name: "reload.excalidraw",
+            size: v1Json.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: v1Json,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none" as const,
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    };
+    server.files.files.push(fileRecord);
+
+    // Custom socket lets us inject a disjoint remote drawing without overwriting local shapes!
+    let clientSock: SocketLike | null = null;
+    const makeSocket = (): SocketLike => {
+      let state = 1;
+      const sock: SocketLike = {
+        get readyState() {
+          return state;
+        },
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send() {},
+        close() {
+          state = 3;
+        },
+      };
+      clientSock = sock;
+      queueMicrotask(() => {
+        sock.onopen?.({});
+        sock.onmessage?.({
+          data: JSON.stringify({ type: "welcome", baseVersion: 1, scene: null, peers: [] }),
+        });
+      });
+      return sock;
+    };
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_reload_board",
+      signedInAs: "usr_ana",
+      server,
+      whiteboardSocket: makeSocket,
+    });
+    const board = await screen.findByTestId("mock-excalidraw");
+
+    // 1. User draws locally (`rect_1`), then receives a disjoint remote element (`remote_diamond`) -> BOTH MUST remain!
+    await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
+    await waitFor(() => expect(board.getAttribute("data-element-ids")).toContain("rect_1"));
+
+    const remoteDisjoint = JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      source: "vanr",
+      elements: [
+        {
+          id: "remote_diamond",
+          type: "diamond",
+          x: 220,
+          y: 40,
+          width: 60,
+          height: 60,
+          version: 1,
+          versionNonce: 333,
+        },
+      ],
+      appState: { gridSize: 20 },
+      files: {},
+    });
+    await act(async () => {
+      clientSock?.onmessage?.({
+        data: JSON.stringify({ type: "scene", scene: remoteDisjoint, baseVersion: 1 }),
+      });
+    });
+    await waitFor(() => {
+      const ids = (board.getAttribute("data-element-ids") ?? "").split(",").filter(Boolean).sort();
+      expect(ids).toEqual(["rect_1", "remote_diamond"]);
+    });
+
+    // 2. Another editor commits v2 on the server -> Ana hits 409 conflict -> clicks "Reload latest" ->
+    // MUST apply freshly fetched `server_v2_shape` (NOT stale v1 empty scene!).
+    fileRecord.versions.push({
+      version: 2,
+      createdAt: "2026-11-10T10:05:00Z",
+      author: { id: "usr_iris", type: "person" as const },
+      note: "iris v2",
+      content: {
+        kind: "file" as const,
+        name: "reload.excalidraw",
+        size: v2Json.length,
+        contentType: "application/json",
+        detectedType: "application/json",
+        text: v2Json,
+        hasPreview: false,
+        hasThumb: false,
+        extract: "none" as const,
+        extractError: null,
+        totalPages: 0,
+      },
+    });
+    await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
+    const reloadBtn = await screen.findByRole("button", { name: "Reload latest" });
+    await app.user.click(reloadBtn);
+
+    await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("server_v2_shape"));
     app.unmount();
   });
 });

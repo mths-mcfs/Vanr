@@ -50,13 +50,35 @@ function proseNodeBlockType(name: string): WikiProvenanceBlockType {
   }
 }
 
-function collectDocBlocks(doc: Node): DocBlockNode[] {
+/**
+ * Extracts normalized block text from a ProseMirror top-level node matching `splitMarkdownBlocks`:
+ * separates child blocks (list items, table cells, multi-paragraph quotes) with spaces and
+ * extracts display text from inline `wiki_link`, `wiki_raw`, `image`, and `hardbreak` atoms.
+ */
+export function extractProseBlockText(node: Node): string {
+  return node.textBetween(0, node.content.size, " ", (leaf) => {
+    if (leaf.type.name === "wiki_link") {
+      const raw = String(leaf.attrs.raw ?? "");
+      const inner = raw.replace(/^!?\[\[/, "").replace(/\]\]$/, "");
+      const pipe = inner.indexOf("|");
+      return pipe >= 0 ? inner.slice(pipe + 1) : inner;
+    }
+    if (leaf.type.name === "wiki_raw") {
+      return String(leaf.attrs.raw ?? "");
+    }
+    if (leaf.type.name === "hardbreak") return " ";
+    if (leaf.type.name === "image") return String(leaf.attrs.alt ?? "");
+    return "";
+  });
+}
+
+export function collectDocBlocks(doc: Node): DocBlockNode[] {
   const out: DocBlockNode[] = [];
   let offset = 0;
   for (let index = 0; index < doc.childCount; index++) {
     const child = doc.child(index);
     const blockType = proseNodeBlockType(child.type.name);
-    const text = blockType === "thematic_break" ? "" : child.textContent;
+    const text = blockType === "thematic_break" ? "" : extractProseBlockText(child);
     out.push({
       index,
       offset,

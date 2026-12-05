@@ -133,8 +133,10 @@ export interface WikiGitTestOverrides {
   limits?: Partial<WikiGitLimits>;
   /** Optional test hooks to inject deterministic mid-sync concurrency races. */
   onAfterFetch?: () => Promise<void>;
+  onBeforeCommitWrite?: (tx: Pick<Db, "select" | "update">) => Promise<void>;
   onBeforeTrash?: () => Promise<void>;
   onBeforePush?: () => Promise<void>;
+  onBeforeGitUpload?: () => Promise<void>;
   onBeforeFinalize?: () => Promise<void>;
 }
 
@@ -260,7 +262,43 @@ function secretsOf(secret: Pick<StoredWikiGitSecret, "token" | "username">): str
   ].filter((s): s is string => !!s);
 }
 
-/** Strips URL-embedded `user:pass@` and Authorization tokens, then redacts all secret encodings. */
+function secretForms(secret: string): string[] {
+  const encoded = encodeURIComponent(secret);
+  return [
+    secret,
+    Buffer.from(secret).toString("base64"),
+    Buffer.from(secret).toString("base64").replace(/=+$/, ""),
+    Buffer.from(secret).toString("base64url"),
+    encoded,
+    encoded.replace(/%20/g, "+"),
+    new URLSearchParams([["k", secret]]).toString().slice("k=".length),
+  ];
+}
+
+function secretPattern(form: string): RegExp {
+  const parts = form
+    .split(/(%[0-9A-Fa-f]{2})/)
+    .map((part, i) =>
+      i % 2 === 1
+        ? `%${[...part.slice(1)].map((d) => `[${d.toLowerCase()}${d.toUpperCase()}]`).join("")}`
+        : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+    );
+  return new RegExp(parts.join(""), "g");
+}
+
+function scrubGitSecrets(raw: string, secrets: ReadonlyArray<string | null | undefined>): string {
+  let text = raw
+    .replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1[redacted]@")
+    .replace(/\b(Basic|Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]");
+  const all = new Set<string>();
+  for (const s of secrets) if (s) for (const f of secretForms(s)) if (f) all.add(f);
+  for (const f of [...all].sort((a, b) => b.length - a.length)) {
+    text = text.replace(secretPattern(f), "[redacted]");
+  }
+  return text;
+}
+
+/** Strips URL-embedded `user:pass@` and Authorization tokens, then redacts all secret encodings (capped for errors/logs). */
 export function redactGitText(raw: unknown, secrets: ReadonlyArray<string | null | undefined>): string {
   const msg = raw instanceof Error ? raw.message : String(raw);
   const scrubbed = msg
@@ -269,20 +307,39 @@ export function redactGitText(raw: unknown, secrets: ReadonlyArray<string | null
   return outsideText(scrubbed, secrets);
 }
 
+/**
+ * Redacts all secret encodings from multi-line conflict previews independently of `outsideText`'s
+ * 300-character error cap, preserving Markdown newlines and enforcing `maxChars` directly.
+ */
+export function redactGitPreview(
+  raw: string,
+  secrets: ReadonlyArray<string | null | undefined>,
+  maxChars: number,
+): string {
+  const scrubbed = scrubGitSecrets(raw, secrets);
+  // Strip NUL and non-newline/tab control characters while preserving Markdown line breaks.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are intentionally stripped
+  const cleaned = scrubbed.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]+/g, " ");
+  return capConflictText(cleaned, maxChars) ?? "";
+}
+
 function redactConflict(
   conflict: WikiGitConflict,
   secrets: ReadonlyArray<string | null | undefined>,
   maxChars: number,
 ): WikiGitConflict {
-  const redactOpt = (value: string | null | undefined): string | null =>
-    value === null || value === undefined ? null : capConflictText(redactGitText(value, secrets), maxChars);
+  const redactPreviewOpt = (value: string | null | undefined): string | null =>
+    value === null || value === undefined ? null : redactGitPreview(value, secrets, maxChars);
+  const redactDetailOpt = (value: string | null | undefined): string | null =>
+    value === null || value === undefined ? null : redactGitPreview(value, secrets, Math.min(maxChars, 1024));
   return {
     ...conflict,
     path: redactGitText(conflict.path, secrets),
+    slug: conflict.slug === null ? null : redactGitText(conflict.slug, secrets),
     title: redactGitText(conflict.title, secrets),
-    localContent: redactOpt(conflict.localContent),
-    remoteContent: redactOpt(conflict.remoteContent),
-    ...(conflict.detail !== undefined ? { detail: redactOpt(conflict.detail) } : {}),
+    localContent: redactPreviewOpt(conflict.localContent),
+    remoteContent: redactPreviewOpt(conflict.remoteContent),
+    ...(conflict.detail !== undefined ? { detail: redactDetailOpt(conflict.detail) } : {}),
   };
 }
 
@@ -350,7 +407,11 @@ export function validateGitBaseDir(raw: string | undefined): string {
 export async function validateGitRemoteUrl(
   raw: string,
   policy: NetPolicy = DEFAULT_GIT_NET_POLICY,
+  signal?: AbortSignal,
 ): Promise<string> {
+  if (signal?.aborted) {
+    throw new HttpError(504, "wiki.git.timeout", "Git sync exceeded operation deadline");
+  }
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 1000) {
     throw new HttpError(400, "invalid_url", "That is not a valid address");
@@ -361,7 +422,24 @@ export async function validateGitRemoteUrl(
       throw new HttpError(400, "invalid_url", "That is not a valid address");
     }
   }
-  const url = await checkServerUrl(trimmed, policy.allowPrivate, policy.resolve, policy.allowPlaintext);
+  const checkPromise = checkServerUrl(trimmed, policy.allowPrivate, policy.resolve, policy.allowPlaintext);
+  let url: URL;
+  if (signal) {
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(new HttpError(504, "wiki.git.timeout", "Git sync exceeded operation deadline"));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      url = await Promise.race([checkPromise, abortPromise]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      checkPromise.catch(() => {});
+    }
+  } else {
+    url = await checkPromise;
+  }
   if (url.username || url.password) {
     throw new HttpError(400, "invalid_url", "Git remote URL cannot contain embedded credentials");
   }
@@ -528,13 +606,22 @@ export function createGuardedGitHttpClient(opts: {
       }
       const data = await readBoundedResponse(res, downloaded, maxBytes, deadlineMs, now);
       // Inspect and bound packfiles BEFORE handing bytes to isomorphic-git for indexing/inflation.
+      // Pass the exact inspected single buffer directly to isomorphic-git (zero re-read divergence).
       const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-      if (
+      const method = (req.method ?? "GET").toUpperCase();
+      const isUploadPackResult =
         res.status >= 200 &&
         res.status < 300 &&
-        (ct.includes("git-upload-pack-result") || req.url.includes("git-upload-pack"))
-      ) {
-        await inspectAndBoundPackPayload(data, { ...packLimits, maxRepoBytes: maxBytes }, deadlineMs, now);
+        (ct.includes("git-upload-pack-result") || (method === "POST" && req.url.includes("git-upload-pack")));
+      let responseBody = data;
+      if (isUploadPackResult) {
+        const inspected = await inspectAndBoundPackPayload(
+          data,
+          { ...packLimits, maxRepoBytes: maxBytes },
+          deadlineMs,
+          now,
+        );
+        if (inspected) responseBody = inspected.verifiedBody;
       }
       const resHeaders: Record<string, string> = {};
       res.headers.forEach((value, key) => {
@@ -544,7 +631,7 @@ export function createGuardedGitHttpClient(opts: {
         url: res.url || req.url,
         method: req.method ?? "GET",
         headers: resHeaders,
-        body: singleChunk(data),
+        body: singleChunk(responseBody),
         statusCode: res.status,
         statusMessage: res.statusText || "",
       };
@@ -912,11 +999,13 @@ async function filterSummaryForViewer(
 
   const ids = new Set<string>();
   const slugs = new Set<string>();
-  for (const c of secret.lastSync.conflicts) {
-    const mappedId = secret.conflictPageIds[c.path];
+  const pageIdForConflict = (c: WikiGitConflict, index: number): string | undefined =>
+    secret.conflictPageIds[`idx:${index}`] ?? secret.conflictPageIds[c.path];
+  secret.lastSync.conflicts.forEach((c, index) => {
+    const mappedId = pageIdForConflict(c, index);
     if (mappedId) ids.add(mappedId);
     if (c.slug) slugs.add(c.slug);
-  }
+  });
 
   const pageFilters = [];
   if (ids.size > 0) pageFilters.push(inArray(knowledgePages.id, [...ids]));
@@ -950,14 +1039,14 @@ async function filterSummaryForViewer(
     }
   }
 
-  const sanitizedConflicts: WikiGitConflict[] = secret.lastSync.conflicts.map((conflict) => {
+  const sanitizedConflicts: WikiGitConflict[] = secret.lastSync.conflicts.map((conflict, index) => {
     if (conflict.kind === "restricted_collision") {
       return { ...conflict, slug: null, localContent: null, remoteContent: null };
     }
     if (conflict.localContent === null && conflict.slug === null) {
       return conflict;
     }
-    const mappedId = secret.conflictPageIds[conflict.path];
+    const mappedId = pageIdForConflict(conflict, index);
     const allowed =
       (mappedId !== undefined && readableWorkspaceWideIds.has(mappedId)) ||
       (mappedId === undefined && conflict.slug !== null && readableWorkspaceWideSlugs.has(conflict.slug));
@@ -1052,7 +1141,9 @@ export async function saveWikiGitConfig(
   };
 
   await writeStoredRow(deps, me.workspaceId, me.userId, remoteUrl, nextSecret);
-  return toPublicConfig(remoteUrl, nextSecret);
+  const viewer: WikiViewer = { workspaceId: me.workspaceId, userId: me.userId };
+  const safeSummary = await filterSummaryForViewer(deps, me.workspaceId, nextSecret, viewer);
+  return toPublicConfig(remoteUrl, nextSecret, safeSummary);
 }
 
 export async function deleteWikiGitConfig(deps: AppDeps, me: WorkspaceMember): Promise<void> {
@@ -1071,34 +1162,62 @@ export async function deleteWikiGitConfig(deps: AppDeps, me: WorkspaceMember): P
 
 // ---- Per-workspace ownership-fenced atomic sync lease & whole-operation deadline ----
 
-interface SyncLease {
-  owner: string;
-  configLabel: string;
-  deadlineMs: number;
+interface SyncDeadline {
+  monoDeadline: number;
+  wallDeadlineMs: number;
   abort: AbortController;
   timer: ReturnType<typeof setTimeout>;
 }
 
-const activeWorkspaceSyncs = new Map<string, { owner: string; deadlineMs: number }>();
+interface SyncLease extends SyncDeadline {
+  owner: string;
+  configLabel: string;
+  deadlineMs: number;
+}
+
+const activeWorkspaceSyncs = new Map<
+  string,
+  { owner: string; monoDeadline: number; wallDeadlineMs: number }
+>();
+
+function startSyncDeadline(deps: AppDeps, timeoutMs: number): SyncDeadline {
+  const wallDeadlineMs = deps.now().getTime() + timeoutMs;
+  const monoDeadline = performance.now() + timeoutMs;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(new Error("wiki.git.timeout")), timeoutMs);
+  return { monoDeadline, wallDeadlineMs, abort, timer };
+}
+
+function remainingBudgetMs(deps: AppDeps, deadline: SyncDeadline): number {
+  if (deadline.abort.signal.aborted) return 0;
+  return Math.min(deadline.monoDeadline - performance.now(), deadline.wallDeadlineMs - deps.now().getTime());
+}
 
 async function acquireSyncLock(
   deps: AppDeps,
   workspaceId: string,
   configVersion: number,
-  timeoutMs: number,
+  deadline: SyncDeadline,
 ): Promise<SyncLease> {
   const now = deps.now();
   const nowMs = now.getTime();
+  const nowMono = performance.now();
+  if (remainingBudgetMs(deps, deadline) <= 0) {
+    throw new HttpError(504, "wiki.git.timeout", "Git sync exceeded operation deadline");
+  }
   const current = activeWorkspaceSyncs.get(workspaceId);
-  if (current && nowMs < current.deadlineMs) {
+  if (current && nowMono < current.monoDeadline && nowMs < current.wallDeadlineMs) {
     throw new HttpError(409, "wiki.git.sync_in_progress", "A Wiki Git sync is already running");
   }
 
   const owner = `lease:${randomUUID()}`;
   const configLabel = configLabelFor(configVersion);
-  const deadlineMs = nowMs + timeoutMs;
-  const expiresAt = new Date(deadlineMs);
-  activeWorkspaceSyncs.set(workspaceId, { owner, deadlineMs });
+  const expiresAt = new Date(deadline.wallDeadlineMs);
+  activeWorkspaceSyncs.set(workspaceId, {
+    owner,
+    monoDeadline: deadline.monoDeadline,
+    wallDeadlineMs: deadline.wallDeadlineMs,
+  });
 
   try {
     const claimed = await deps.db
@@ -1151,22 +1270,25 @@ async function acquireSyncLock(
     throw err;
   }
 
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(new Error("wiki.git.timeout")), timeoutMs);
-  return { owner, configLabel, deadlineMs, abort, timer };
+  return { ...deadline, owner, configLabel, deadlineMs: deadline.wallDeadlineMs };
 }
 
-function assertNotExpired(deps: AppDeps, lease: SyncLease): void {
-  if (lease.abort.signal.aborted || deps.now().getTime() >= lease.deadlineMs) {
+function assertNotExpired(deps: AppDeps, deadline: SyncDeadline): void {
+  if (remainingBudgetMs(deps, deadline) <= 0) {
     throw new HttpError(504, "wiki.git.timeout", "Git sync exceeded operation deadline");
   }
 }
 
-/** Verifies this worker still owns an unexpired lease on the exact config version started with. */
-async function assertLeaseHeld(deps: AppDeps, workspaceId: string, lease: SyncLease): Promise<void> {
+/** Verifies this worker still owns an unexpired lease on the exact config version started with (works in-tx too). */
+async function assertLeaseHeldInDb(
+  db: Pick<Db, "select">,
+  deps: AppDeps,
+  workspaceId: string,
+  lease: SyncLease,
+): Promise<void> {
   assertNotExpired(deps, lease);
   const now = deps.now();
-  const [row] = await deps.db
+  const [row] = await db
     .select({ id: connections.id })
     .from(connections)
     .where(
@@ -1189,6 +1311,10 @@ async function assertLeaseHeld(deps: AppDeps, workspaceId: string, lease: SyncLe
   }
 }
 
+async function assertLeaseHeld(deps: AppDeps, workspaceId: string, lease: SyncLease): Promise<void> {
+  return assertLeaseHeldInDb(deps.db, deps, workspaceId, lease);
+}
+
 /**
  * Persists sync results or sanitized error status ONLY if the row still exists, matches our
  * exact configVersion, and is still held by our unexpired lease owner token. Never uses upsert,
@@ -1202,7 +1328,7 @@ async function finalizeSyncRow(
   secret: StoredWikiGitSecret,
 ): Promise<boolean> {
   const now = deps.now();
-  if (lease.abort.signal.aborted || now.getTime() >= lease.deadlineMs) return false;
+  if (remainingBudgetMs(deps, lease) <= 0) return false;
   const sealed = gitSealer(deps).seal(JSON.stringify(secret));
   const updated = await deps.db
     .update(connections)
@@ -1431,9 +1557,10 @@ async function readRemoteMarkdownTree(
       // Never follow or accept symlinks (120000) or submodules (160000).
       if (entry.mode === "120000" || entry.mode === "160000" || entry.type === "commit") {
         const rel = stripBaseDir(baseDir, fullPath);
-        if (rel !== null) {
+        const coversBaseDir = baseDir !== "" && (fullPath === baseDir || baseDir.startsWith(`${fullPath}/`));
+        if (rel !== null || coversBaseDir) {
           rejectedEntries.push({
-            path: rel,
+            path: rel ?? "",
             reason:
               entry.mode === "120000"
                 ? "Symbolic links are not supported"
@@ -1447,8 +1574,14 @@ async function readRemoteMarkdownTree(
       if (entry.type === "tree") {
         if (entry.path.startsWith(".")) {
           const rel = stripBaseDir(baseDir, fullPath);
-          if (rel !== null) {
-            rejectedEntries.push({ path: rel, reason: "Hidden directories are skipped", isHidden: true });
+          const coversBaseDir =
+            baseDir !== "" && (fullPath === baseDir || baseDir.startsWith(`${fullPath}/`));
+          if (rel !== null || coversBaseDir) {
+            rejectedEntries.push({
+              path: rel ?? "",
+              reason: "Hidden directories are skipped",
+              isHidden: true,
+            });
           }
           continue;
         }
@@ -1637,6 +1770,8 @@ interface StagedRemoteDelete {
   relPath: string;
   fullPath: string;
   prevManifestEntry: ManifestEntry;
+  /** When set, this old path is being removed atomically as part of moving `pageId` to `movedToPath`. */
+  movedToPath?: string;
 }
 
 /**
@@ -1664,11 +1799,18 @@ export async function syncWikiGit(
   const policy = overrides?.netPolicy ?? DEFAULT_GIT_NET_POLICY;
   const direction = input.direction ?? "both";
   const secretsForRedaction = secretsOf(secretState);
+  const viewer: WikiViewer = { workspaceId: me.workspaceId, userId: me.userId };
 
-  // Re-validate remote URL under active SSRF policy before connecting (defends against DNS changes).
-  await validateGitRemoteUrl(remoteUrl, policy);
-
-  const lease = await acquireSyncLock(deps, me.workspaceId, secretState.configVersion, limits.timeoutMs);
+  // Start the monotonic whole-operation deadline & AbortController BEFORE initial DNS validation and lease acquisition!
+  const deadline = startSyncDeadline(deps, limits.timeoutMs);
+  let lease: SyncLease;
+  try {
+    await validateGitRemoteUrl(remoteUrl, policy, deadline.abort.signal);
+    lease = await acquireSyncLock(deps, me.workspaceId, secretState.configVersion, deadline);
+  } catch (err) {
+    clearTimeout(deadline.timer);
+    throw err;
+  }
 
   const dir = "/repo";
   const fs = createMemoryGitFs(limits.maxRepoBytes, limits.maxFiles * 12 + 4000);
@@ -1700,9 +1842,11 @@ export async function syncWikiGit(
 
   const recordConflict = (conflict: WikiGitConflict, pageId?: string) => {
     if (conflicts.length < limits.maxConflicts) {
+      const index = conflicts.length;
       conflicts.push(redactConflict(conflict, secretsForRedaction, limits.maxConflictContentChars));
+      // Key internal pageId by conflict index (independent of redacted display path or slug).
+      if (pageId) conflictPageIds[`idx:${index}`] = pageId;
     }
-    if (pageId) conflictPageIds[conflict.path] = pageId;
   };
 
   try {
@@ -1779,7 +1923,9 @@ export async function syncWikiGit(
           "Wiki Git sync lease expired or configuration changed mid-sync",
         );
       }
-      return { config: toPublicConfig(remoteUrl, nextSecret, summary), summary };
+      const filteredSummary =
+        (await filterSummaryForViewer(deps, me.workspaceId, nextSecret, viewer)) ?? summary;
+      return { config: toPublicConfig(remoteUrl, nextSecret, filteredSummary), summary: filteredSummary };
     }
 
     if (remoteHeadOid) {
@@ -1884,28 +2030,28 @@ export async function syncWikiGit(
       assignLocalPath(p, rel);
     }
 
-    // Protect any tracked/local path affected by rejected remote tree entries (never treat as deleted!).
+    // Protect ANY tracked/local path matching or descending from ANY rejected remote tree entry
+    // (symlinks, submodules, hidden dirs, over-depth dirs, invalid paths, case collisions — case-insensitively).
     const rejectedByLower = new Map<string, RejectedTreeEntry>();
-    const rejectedDirPrefixes: string[] = [];
+    const rejectedDirPrefixes: { prefix: string; entry: RejectedTreeEntry }[] = [];
+    let rootRejection: RejectedTreeEntry | null = null;
     for (const rej of rejectedEntries) {
-      rejectedByLower.set(rej.path.toLowerCase(), rej);
-      if (rej.reason.includes("depth") || rej.reason.includes("Hidden directories")) {
-        rejectedDirPrefixes.push(`${rej.path.toLowerCase()}/`);
+      const normRej = rej.path.replace(/^\/+|\/+$/g, "").toLowerCase();
+      if (normRej === "") {
+        rootRejection ??= rej;
+        continue;
       }
+      if (!rejectedByLower.has(normRej)) rejectedByLower.set(normRej, rej);
+      rejectedDirPrefixes.push({ prefix: `${normRej}/`, entry: rej });
     }
     const matchingRejectionFor = (relPath: string): RejectedTreeEntry | null => {
+      if (rootRejection) return rootRejection;
       const lower = relPath.toLowerCase();
       const exact = rejectedByLower.get(lower);
       if (exact) return exact;
-      for (const prefix of rejectedDirPrefixes) {
+      for (const { prefix, entry } of rejectedDirPrefixes) {
         if (lower.startsWith(prefix)) {
-          return (
-            rejectedByLower.get(prefix.slice(0, -1)) ?? {
-              path: relPath,
-              reason: "Parent path rejected",
-              isHidden: false,
-            }
-          );
+          return entry;
         }
       }
       return null;
@@ -2007,6 +2153,37 @@ export async function syncWikiGit(
             if (prevManifest) nextManifest[existingLocalPath] = prevManifest;
           }
         }
+      }
+    }
+
+    // Detect cross-side case collisions between local paths and remote paths (e.g., local `Alpha.md` vs
+    // remote `alpha.md`) BEFORE classification so sync NEVER writes both casings into the repository!
+    const remoteByLower = new Map<string, string>();
+    for (const rp of remoteFiles.keys()) {
+      if (!preHandledPaths.has(rp)) remoteByLower.set(rp.toLowerCase(), rp);
+    }
+    for (const [lp, localEntry] of localByPath.entries()) {
+      if (preHandledPaths.has(lp)) continue;
+      const matchingRemote = remoteByLower.get(lp.toLowerCase());
+      if (matchingRemote && matchingRemote !== lp) {
+        recordConflict(
+          {
+            path: lp,
+            kind: "path_unsupported",
+            slug: localEntry.page.slug,
+            title: localEntry.page.title,
+            localContent: localEntry.content,
+            remoteContent: remoteFiles.get(matchingRemote) ?? null,
+            detail: `Case-colliding local and remote paths ("${lp}" vs "${matchingRemote}")`,
+          },
+          localEntry.page.id,
+        );
+        preHandledPaths.add(lp);
+        preHandledPaths.add(matchingRemote);
+        const prevLocal = secretState.manifest[lp];
+        if (prevLocal) nextManifest[lp] = prevLocal;
+        const prevRemote = secretState.manifest[matchingRemote];
+        if (prevRemote) nextManifest[matchingRemote] = prevRemote;
       }
     }
 
@@ -2157,12 +2334,14 @@ export async function syncWikiGit(
           });
           nextManifest[relPath] = nextEntry;
         } else if (baseEntry) {
-          // Local page was deleted (and not restricted, checked above) -> stage remove from remote.
+          // Local page was either deleted OR moved to another folder/path (`movedToPath`).
+          const movedTo = localPathByPageId.get(baseEntry.pageId);
           stagedDeletes.push({
             pageId: baseEntry.pageId,
             relPath,
             fullPath: full,
             prevManifestEntry: baseEntry,
+            ...(movedTo && movedTo !== relPath ? { movedToPath: movedTo } : {}),
           });
         }
         continue;
@@ -2399,6 +2578,13 @@ export async function syncWikiGit(
     // Verify lease is still valid before committing ANY local database mutations.
     await assertLeaseHeld(deps, me.workspaceId, lease);
 
+    const fenceWriteTx = async (tx: Pick<Db, "select" | "update">) => {
+      if (overrides?.onBeforeCommitWrite) {
+        await overrides.onBeforeCommitWrite(tx);
+      }
+      await assertLeaseHeldInDb(tx, deps, me.workspaceId, lease);
+    };
+
     // 5. Commit local wiki writes (pulls & clean 3-way merges).
     const schemaChanged = JSON.stringify(defs) !== JSON.stringify(schemaNow.defs);
     let createdCount = 0;
@@ -2423,6 +2609,7 @@ export async function syncWikiGit(
         actor,
         inputs,
         schemaChanged ? { defs, version: schemaNow.version } : undefined,
+        fenceWriteTx,
       );
       createdCount = createdRows.length;
       for (let i = 0; i < createdRows.length; i++) {
@@ -2442,7 +2629,7 @@ export async function syncWikiGit(
         };
       }
     } else if (schemaChanged && pagesToUpdate.length > 0) {
-      await savePropSchema(deps, me.workspaceId, defs, schemaNow.version, actor);
+      await savePropSchema(deps, me.workspaceId, defs, schemaNow.version, actor, fenceWriteTx);
     }
 
     for (const item of pagesToUpdate) {
@@ -2461,7 +2648,8 @@ export async function syncWikiGit(
           aliases: item.note.aliases,
           props: item.note.props,
           note: "git sync",
-          inTx: async (_tx, locked) => {
+          inTx: async (tx, locked) => {
+            await fenceWriteTx(tx);
             // Enforce workspace-wide ACL inside locked transaction so a concurrent restriction cannot be bypassed.
             if (locked.access !== null) {
               throw new HttpError(
@@ -2548,7 +2736,8 @@ export async function syncWikiGit(
     for (const item of pagesToTrash) {
       await assertLeaseHeld(deps, me.workspaceId, lease);
       try {
-        await trashPage(deps, item.row, me, async (_tx, locked) => {
+        await trashPage(deps, item.row, me, async (tx, locked) => {
+          await fenceWriteTx(tx);
           // Recheck workspace-wide ACL and exact planned version under the committing page lock!
           if (locked.access !== null) {
             throw new HttpError(
@@ -2612,6 +2801,9 @@ export async function syncWikiGit(
 
     const repoWrites = new Map<string, Uint8Array>();
     const repoDeletes = new Set<string>();
+    const acceptedWrites: StagedRemoteWrite[] = [];
+    const acceptedDeletes: StagedRemoteDelete[] = [];
+    const acceptedWriteByPageId = new Map<string, StagedRemoteWrite>();
 
     if (direction !== "pull" && (stagedWrites.length > 0 || stagedDeletes.length > 0)) {
       await assertLeaseHeld(deps, me.workspaceId, lease);
@@ -2690,11 +2882,32 @@ export async function syncWikiGit(
           continue;
         }
         repoWrites.set(write.fullPath, write.bytes);
+        acceptedWrites.push(write);
+        acceptedWriteByPageId.set(write.pageId, write);
         nextManifest[write.relPath] = write.nextManifestEntry;
       }
 
       for (const del of stagedDeletes) {
         const current = freshById.get(del.pageId);
+        if (del.movedToPath) {
+          // Authorized folder move: permit deleting old remote path ONLY when the new path write
+          // for the exact same page passed live ACL & version checks and is staged in this commit!
+          const movedWrite = acceptedWriteByPageId.get(del.pageId);
+          if (
+            !movedWrite ||
+            movedWrite.relPath !== del.movedToPath ||
+            !current ||
+            current.deletedAt !== null ||
+            current.access !== null
+          ) {
+            if (current?.access !== null) skippedRestricted++;
+            nextManifest[del.relPath] = del.prevManifestEntry;
+            continue;
+          }
+          repoDeletes.add(del.fullPath);
+          acceptedDeletes.push(del);
+          continue;
+        }
         if (current && current.deletedAt === null) {
           // Page was restored or became restricted mid-sync -> do not delete from remote!
           if (current.access !== null) skippedRestricted++;
@@ -2702,6 +2915,7 @@ export async function syncWikiGit(
           continue;
         }
         repoDeletes.add(del.fullPath);
+        acceptedDeletes.push(del);
       }
     }
 
@@ -2737,25 +2951,121 @@ export async function syncWikiGit(
           },
         });
         await git.writeRef({ fs, dir, ref: refName, value: newCommitOid, force: true });
-        await assertLeaseHeld(deps, me.workspaceId, lease);
-        const pushResult = await git.push({
-          fs,
-          http,
-          dir,
-          url: remoteUrl,
-          ref: secretState.branch,
-          remoteRef: refName,
-          onAuth,
-        });
-        if (!pushResult.ok) {
-          throw new HttpError(
-            409,
-            "wiki.git.push_rejected",
-            redactGitText(pushResult.error ?? "Remote rejected push", secretsForRedaction),
-          );
+
+        if (overrides?.onBeforeGitUpload) {
+          await overrides.onBeforeGitUpload();
         }
-        finalCommitSha = newCommitOid;
-        pushedCount = repoWrites.size + repoDeletes.size;
+        // Final upload-time ACL, version, and lease recheck IMMEDIATELY before git.push!
+        await assertLeaseHeld(deps, me.workspaceId, lease);
+        const uploadCheckIds = [
+          ...new Set([...acceptedWrites.map((w) => w.pageId), ...acceptedDeletes.map((d) => d.pageId)]),
+        ];
+        const uploadFreshRows =
+          uploadCheckIds.length > 0
+            ? await deps.db
+                .select({
+                  id: knowledgePages.id,
+                  slug: knowledgePages.slug,
+                  title: knowledgePages.title,
+                  version: knowledgePages.version,
+                  access: knowledgePages.access,
+                  deletedAt: knowledgePages.deletedAt,
+                })
+                .from(knowledgePages)
+                .where(
+                  and(
+                    eq(knowledgePages.workspaceId, me.workspaceId),
+                    inArray(knowledgePages.id, uploadCheckIds),
+                  ),
+                )
+            : [];
+        const uploadFreshById = new Map(uploadFreshRows.map((r) => [r.id, r]));
+        let uploadAborted = false;
+
+        for (const write of acceptedWrites) {
+          const current = uploadFreshById.get(write.pageId);
+          if (!current || current.deletedAt !== null) {
+            uploadAborted = true;
+            const { baseTitle } = titleFromRelPath(write.relPath);
+            recordConflict({
+              path: write.relPath,
+              kind: "delete_modify",
+              slug: null,
+              title: baseTitle,
+              localContent: null,
+              remoteContent: null,
+              detail: "Page was deleted concurrently right before Git upload",
+            });
+          } else if (current.access !== null) {
+            uploadAborted = true;
+            skippedRestricted++;
+            const { baseTitle } = titleFromRelPath(write.relPath);
+            recordConflict({
+              path: write.relPath,
+              kind: "restricted_collision",
+              slug: null,
+              title: baseTitle,
+              localContent: null,
+              remoteContent: null,
+            });
+          } else if (current.version !== write.plannedVersion) {
+            uploadAborted = true;
+            recordConflict(
+              {
+                path: write.relPath,
+                kind: "content",
+                slug: current.slug,
+                title: current.title,
+                localContent: null,
+                remoteContent: null,
+                detail:
+                  "Page changed concurrently right before Git upload; re-run sync to push the latest version",
+              },
+              current.id,
+            );
+          }
+        }
+        for (const del of acceptedDeletes) {
+          const current = uploadFreshById.get(del.pageId);
+          if (del.movedToPath) {
+            if (!current || current.deletedAt !== null || current.access !== null) {
+              uploadAborted = true;
+            }
+          } else if (current && current.deletedAt === null) {
+            uploadAborted = true;
+            if (current.access !== null) skippedRestricted++;
+          }
+        }
+
+        if (uploadAborted) {
+          // Roll back unpushed manifest updates so nothing is marked synced when upload is aborted.
+          for (const write of acceptedWrites) {
+            if (write.prevManifestEntry) nextManifest[write.relPath] = write.prevManifestEntry;
+            else delete nextManifest[write.relPath];
+          }
+          for (const del of acceptedDeletes) {
+            nextManifest[del.relPath] = del.prevManifestEntry;
+          }
+        } else {
+          const pushResult = await git.push({
+            fs,
+            http,
+            dir,
+            url: remoteUrl,
+            ref: secretState.branch,
+            remoteRef: refName,
+            onAuth,
+          });
+          if (!pushResult.ok) {
+            throw new HttpError(
+              409,
+              "wiki.git.push_rejected",
+              redactGitText(pushResult.error ?? "Remote rejected push", secretsForRedaction),
+            );
+          }
+          finalCommitSha = newCommitOid;
+          pushedCount = repoWrites.size + repoDeletes.size;
+        }
       }
     }
 
@@ -2794,9 +3104,11 @@ export async function syncWikiGit(
       );
     }
 
+    const filteredSummary =
+      (await filterSummaryForViewer(deps, me.workspaceId, updatedSecret, viewer)) ?? summary;
     return {
-      config: toPublicConfig(remoteUrl, updatedSecret),
-      summary,
+      config: toPublicConfig(remoteUrl, updatedSecret, filteredSummary),
+      summary: filteredSummary,
     };
   } catch (err) {
     const safeError = redactGitText(err, secretsForRedaction) || "Wiki Git sync failed";

@@ -247,11 +247,128 @@ const provenanceSidecarSchema = z.object({
   steps: z.array(provenanceStepSchema).max(64),
 });
 
+const provenanceIndexSchema = z.object({
+  versions: z.array(z.number().int().min(1)).max(MAX_PROVENANCE_REVISIONS * 4),
+  hasDraft: z.boolean().optional(),
+});
+
+const SIDECAR_IO_CONCURRENCY = 8;
+
+export const wikiProvIndexKey = (workspaceId: string, pageId: string) =>
+  `wiki-prov/${workspaceId}/${pageId}/index.json`;
+
 export const wikiProvDraftKey = (workspaceId: string, pageId: string) =>
   `wiki-prov/${workspaceId}/${pageId}/draft.json`;
 
 export const wikiProvRevKey = (workspaceId: string, pageId: string, version: number) =>
   `wiki-prov/${workspaceId}/${pageId}/rev-${version}.json`;
+
+async function runBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const limit = Math.min(Math.max(1, concurrency), items.length);
+  const runners = Array.from({ length: limit }, async () => {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx] as T, idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+function parseSidecarKeyMeta(
+  key: string,
+):
+  | { workspaceId: string; pageId: string; kind: "draft" }
+  | { workspaceId: string; pageId: string; kind: "rev"; version: number }
+  | null {
+  const m = /^wiki-prov\/([^/]+)\/([^/]+)\/(draft|rev-(\d+))\.json$/.exec(key);
+  if (!m) return null;
+  const workspaceId = m[1] ?? "";
+  const pageId = m[2] ?? "";
+  if (m[3] === "draft") return { workspaceId, pageId, kind: "draft" };
+  const version = Number.parseInt(m[4] ?? "", 10);
+  return Number.isInteger(version) && version >= 1 ? { workspaceId, pageId, kind: "rev", version } : null;
+}
+
+async function readProvenanceIndex(
+  blobs: BlobStore | undefined,
+  workspaceId: string,
+  pageId: string,
+): Promise<{ versions: number[]; hasDraft: boolean } | null> {
+  if (!blobs) return null;
+  try {
+    const entry = await blobs.get(wikiProvIndexKey(workspaceId, pageId));
+    if (!entry) return null;
+    const raw: unknown = JSON.parse(new TextDecoder("utf-8").decode(entry.bytes));
+    const parsed = provenanceIndexSchema.safeParse(raw);
+    if (!parsed.success) return null;
+    return { versions: parsed.data.versions, hasDraft: parsed.data.hasDraft ?? false };
+  } catch {
+    return null;
+  }
+}
+
+async function updateProvenanceIndex(
+  blobs: BlobStore,
+  meta: NonNullable<ReturnType<typeof parseSidecarKeyMeta>>,
+  present: boolean,
+): Promise<void> {
+  const key = wikiProvIndexKey(meta.workspaceId, meta.pageId);
+  const current = (await readProvenanceIndex(blobs, meta.workspaceId, meta.pageId)) ?? {
+    versions: [],
+    hasDraft: false,
+  };
+  const versions = new Set(current.versions);
+  let hasDraft = current.hasDraft;
+  if (meta.kind === "draft") {
+    hasDraft = present;
+  } else if (present) {
+    versions.add(meta.version);
+  } else {
+    versions.delete(meta.version);
+  }
+  const sortedVersions = [...versions].sort((a, b) => a - b);
+  if (sortedVersions.length === 0 && !hasDraft) {
+    await blobs.delete(key);
+    return;
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify({ versions: sortedVersions, hasDraft }));
+  await blobs.put(key, bytes, "application/json");
+}
+
+/** Deletes all provenance sidecar blobs (draft, indexed revisions, and index manifest) for a purged page. */
+export async function deletePageProvenanceSidecars(
+  blobs: BlobStore | undefined,
+  workspaceId: string,
+  pageId: string,
+): Promise<void> {
+  if (!blobs) return;
+  try {
+    const index = await readProvenanceIndex(blobs, workspaceId, pageId);
+    const keys = new Set<string>([
+      wikiProvDraftKey(workspaceId, pageId),
+      wikiProvIndexKey(workspaceId, pageId),
+    ]);
+    if (index) {
+      for (const version of index.versions) {
+        keys.add(wikiProvRevKey(workspaceId, pageId, version));
+      }
+    }
+    await runBounded([...keys], SIDECAR_IO_CONCURRENCY, async (key) => {
+      await blobs.delete(key).catch(() => {});
+    });
+  } catch {
+    // Non-fatal: blob cleanup never fails an already-committed purge.
+  }
+}
 
 export async function readProvenanceSidecar(
   blobs: BlobStore | undefined,
@@ -284,9 +401,11 @@ export async function writeProvenanceSidecar(
   payload: { parentVersion?: number; steps: readonly LiveProvenanceStep[] },
 ): Promise<void> {
   if (!blobs) return;
+  const meta = parseSidecarKeyMeta(key);
   try {
     if (payload.steps.length === 0) {
       await blobs.delete(key);
+      if (meta) await updateProvenanceIndex(blobs, meta, false);
       return;
     }
     const bytes = new TextEncoder().encode(
@@ -296,6 +415,7 @@ export async function writeProvenanceSidecar(
       }),
     );
     await blobs.put(key, bytes, "application/json");
+    if (meta) await updateProvenanceIndex(blobs, meta, true);
   } catch {
     // Non-fatal: provenance sidecars never block wiki edits or publishes.
   }
@@ -303,8 +423,8 @@ export async function writeProvenanceSidecar(
 
 /**
  * Derives per-line and per-block authorship provenance from the page's committed revision history
- * (`page_revisions`), multi-author collaborative publish sidecars, and optional live Hocuspocus edits.
- * Callers MUST verify page read access before calling.
+ * (`page_revisions`), indexed multi-author publish sidecars (read with bounded concurrency), and
+ * optional live Hocuspocus edits. Callers MUST verify page read access before calling.
  */
 export async function provenanceOf(
   db: Db,
@@ -324,15 +444,28 @@ export async function provenanceOf(
     .orderBy(desc(pageRevisions.version))
     .limit(MAX_PROVENANCE_REVISIONS);
   const ordered = recent.reverse();
-  const subStepsByRev = blobs
-    ? await Promise.all(
-        ordered.map((r) => readProvenanceSidecar(blobs, wikiProvRevKey(row.workspaceId, row.id, r.version))),
-      )
-    : ordered.map(() => null);
+  const sidecarByVersion = new Map<number, LiveProvenanceStep[]>();
+  if (blobs && ordered.length > 0) {
+    const index = await readProvenanceIndex(blobs, row.workspaceId, row.id);
+    if (index && index.versions.length > 0) {
+      const indexedSet = new Set(index.versions);
+      const versionsToFetch = ordered.map((r) => r.version).filter((v) => indexedSet.has(v));
+      const fetched = await runBounded(versionsToFetch, SIDECAR_IO_CONCURRENCY, (version) =>
+        readProvenanceSidecar(blobs, wikiProvRevKey(row.workspaceId, row.id, version)),
+      );
+      for (let i = 0; i < versionsToFetch.length; i++) {
+        const v = versionsToFetch[i];
+        const steps = fetched[i];
+        if (v !== undefined && steps && steps.length > 0) {
+          sidecarByVersion.set(v, steps);
+        }
+      }
+    }
+  }
   const snapshots: RevisionSnapshot[] =
     ordered.length > 0
-      ? ordered.map((r, idx) => {
-          const subSteps = subStepsByRev[idx];
+      ? ordered.map((r) => {
+          const subSteps = sidecarByVersion.get(r.version);
           return {
             version: r.version,
             body: r.body,
@@ -485,6 +618,7 @@ export async function createPages(
   author: Author,
   inputs: readonly NewPage[],
   propSchema?: { defs: PropDef[]; version: number },
+  inTx?: (tx: Tx) => Promise<void>,
 ): Promise<WikiRow[]> {
   for (const input of inputs) {
     checkTitle(input.title);
@@ -495,6 +629,7 @@ export async function createPages(
   const at = deps.now();
   const rows = await writeTx(deps.db, async (tx) => {
     await requireWriter(tx, workspaceId, author);
+    if (inTx) await inTx(tx);
     if (propSchema) await writePropSchema(tx, workspaceId, propSchema.defs, propSchema.version, at);
     const out: WikiRow[] = [];
     for (const input of inputs) out.push(await insertPage(tx, { ...input, workspaceId }, at));
@@ -981,7 +1116,10 @@ export async function purgePage(deps: AppDeps, row: WikiRow, me?: WorkspaceMembe
     await unindex(tx, deps, { kind: "wiki", id: row.id });
     return true;
   });
-  if (gone) deps.wikiLive.pageClosed(row);
+  if (gone) {
+    deps.wikiLive.pageClosed(row);
+    await deletePageProvenanceSidecars(deps.blobs, row.workspaceId, row.id);
+  }
   return gone;
 }
 
@@ -1022,9 +1160,11 @@ export async function savePropSchema(
   defs: PropDef[],
   parentVersion: number,
   author: Author,
+  inTx?: (tx: Tx) => Promise<void>,
 ): Promise<{ defs: PropDef[]; version: number }> {
   return writeTx(deps.db, async (tx) => {
     await requireWriter(tx, workspaceId, author);
+    if (inTx) await inTx(tx);
     return writePropSchema(tx, workspaceId, defs, parentVersion, deps.now());
   });
 }

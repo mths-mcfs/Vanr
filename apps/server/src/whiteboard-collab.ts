@@ -1,8 +1,15 @@
 // Authenticated live Excalidraw whiteboard co-editing rooms mounted at `/api/v1/wiki/whiteboard/collab`.
-// Enforces session cookie, Origin, workspace membership, and Drive file read/write ACLs (`canSeeFile`)
-// on upgrade AND on every incoming scene update, broadcasts validated `.excalidraw` scene snapshots
-// between co-editors on the same Drive file, and coordinates persisted version bumps from `addVersion`.
+// Enforces session cookie, Origin, workspace membership, and live Drive file ACLs (`canSeeFile`)
+// on upgrade AND on EVERY incoming message AND EVERY outgoing recipient broadcast (zero stale cache),
+// validates every scene through `@vanr/engine/wiki/whiteboard`, reconciles concurrent disjoint edits
+// deterministically at element/file level, and enforces per-socket and per-room rate limits.
 import { schema } from "@vanr/engine/db";
+import {
+  EXCALIDRAW_MAX_BYTES,
+  parseExcalidraw,
+  reconcileExcalidrawDocuments,
+  type SafeExcalidrawDocument,
+} from "@vanr/engine/wiki/whiteboard";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "./context";
 import { canSeeFile, type FileRow, fileFor, versionOf } from "./drive";
@@ -12,11 +19,27 @@ import { log } from "./logger";
 const { files, members, sessions: authSessions } = schema;
 
 export const WHITEBOARD_COLLAB_PATH = "/api/v1/wiki/whiteboard/collab";
-export const WHITEBOARD_MAX_FRAME = 2 * 1024 * 1024 + 64 * 1024;
-const WHITEBOARD_MAX_SCENE_BYTES = 2 * 1024 * 1024;
-const RIGHT_TTL_MS = 5_000;
+export const WHITEBOARD_MAX_FRAME = EXCALIDRAW_MAX_BYTES + 64 * 1024;
 const MAX_CONNECTIONS_PER_ROOM = 16;
 const MAX_CONNECTIONS_PER_USER = 32;
+
+export interface WhiteboardRateLimitOptions {
+  windowMs: number;
+  socketMaxMessages: number;
+  socketMaxBytes: number;
+  roomMaxMessages: number;
+  roomMaxBytes: number;
+  maxViolationsBeforeClose: number;
+}
+
+export const DEFAULT_WHITEBOARD_RATE_LIMITS: WhiteboardRateLimitOptions = {
+  windowMs: 10_000,
+  socketMaxMessages: 60,
+  socketMaxBytes: 8 * 1024 * 1024,
+  roomMaxMessages: 240,
+  roomMaxBytes: 24 * 1024 * 1024,
+  maxViolationsBeforeClose: 3,
+};
 
 const CLOSE = {
   sessionEnded: [4401, "session-ended"],
@@ -24,7 +47,45 @@ const CLOSE = {
   malformed: [4400, "malformed-message"],
   tooLarge: [4413, "content-too-large"],
   tooMany: [4429, "too-many-connections"],
+  rateLimited: [4429, "rate-limited"],
 } as const satisfies Record<string, readonly [number, string]>;
+
+interface RateEntry {
+  at: number;
+  bytes: number;
+}
+
+interface RateBucket {
+  entries: RateEntry[];
+  totalBytes: number;
+  violations: number;
+}
+
+function createRateBucket(): RateBucket {
+  return { entries: [], totalBytes: 0, violations: 0 };
+}
+
+function consumeRate(
+  bucket: RateBucket,
+  nowMs: number,
+  bytes: number,
+  windowMs: number,
+  maxMessages: number,
+  maxBytes: number,
+): boolean {
+  const cutoff = nowMs - windowMs;
+  while (bucket.entries.length > 0 && (bucket.entries[0]?.at ?? 0) <= cutoff) {
+    const expired = bucket.entries.shift();
+    if (expired) bucket.totalBytes -= expired.bytes;
+  }
+  if (bucket.entries.length + 1 > maxMessages || bucket.totalBytes + bytes > maxBytes) {
+    bucket.violations += 1;
+    return false;
+  }
+  bucket.entries.push({ at: nowMs, bytes });
+  bucket.totalBytes += bytes;
+  return true;
+}
 
 export interface WhiteboardSocketData {
   kind: "whiteboard";
@@ -34,7 +95,7 @@ export interface WhiteboardSocketData {
   name: string;
   sessionId: string;
   sessionExpiresAt: number;
-  rightReadAt: number;
+  rate: RateBucket;
 }
 
 export interface WhiteboardLive {
@@ -53,8 +114,10 @@ interface RoomState {
   workspaceId: string;
   fileId: string;
   baseVersion: number;
+  doc: SafeExcalidrawDocument | null;
   scene: string | null;
   sockets: Set<Bun.ServerWebSocket<WhiteboardSocketData>>;
+  rate: RateBucket;
 }
 
 const roomKey = (workspaceId: string, fileId: string) => `${workspaceId}:${fileId}`;
@@ -63,23 +126,56 @@ function isExcalidrawFileName(name: string | null | undefined): boolean {
   return typeof name === "string" && name.trim().toLowerCase().endsWith(".excalidraw");
 }
 
-function isValidExcalidrawEnvelope(raw: string): boolean {
-  if (!raw || Buffer.byteLength(raw, "utf8") > WHITEBOARD_MAX_SCENE_BYTES || raw.includes("\0")) {
-    return false;
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    return (parsed as { type?: unknown }).type === "excalidraw";
-  } catch {
-    return false;
-  }
+function parseValidatedScene(raw: string | null | undefined): {
+  doc: SafeExcalidrawDocument;
+  json: string;
+} | null {
+  if (!raw) return null;
+  const parsed = parseExcalidraw(raw);
+  if (!parsed.ok) return null;
+  return { doc: parsed.document, json: JSON.stringify(parsed.document, null, 2) };
 }
 
-export function createWhiteboardCollab(getDeps: () => AppDeps) {
+export function createWhiteboardCollab(
+  getDeps: () => AppDeps,
+  rateOverrides?: Partial<WhiteboardRateLimitOptions>,
+) {
+  const limits: WhiteboardRateLimitOptions = { ...DEFAULT_WHITEBOARD_RATE_LIMITS, ...rateOverrides };
   const rooms = new Map<string, RoomState>();
+  const roomQueues = new Map<string, Promise<void>>();
   const allSockets = new Set<Bun.ServerWebSocket<WhiteboardSocketData>>();
   let closing = false;
+
+  const serialRoom = (key: string, fn: () => Promise<void>): Promise<void> => {
+    const prev = roomQueues.get(key) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(fn)
+      .finally(() => {
+        if (roomQueues.get(key) === next) roomQueues.delete(key);
+      });
+    roomQueues.set(key, next);
+    return next;
+  };
+
+  const detachSocket = (
+    ws: Bun.ServerWebSocket<WhiteboardSocketData>,
+    closeArgs?: readonly [number, string],
+  ) => {
+    allSockets.delete(ws);
+    const room = rooms.get(roomKey(ws.data.workspaceId, ws.data.fileId));
+    if (room) {
+      room.sockets.delete(ws);
+      if (room.sockets.size === 0) rooms.delete(room.key);
+    }
+    if (closeArgs) {
+      try {
+        ws.close(closeArgs[0], closeArgs[1]);
+      } catch {
+        // Socket already closing.
+      }
+    }
+  };
 
   const peerList = (room: RoomState) => {
     const unique = new Map<string, { userId: string; name: string }>();
@@ -89,38 +185,28 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
     return [...unique.values()];
   };
 
-  const broadcast = (
-    room: RoomState,
-    payload: Record<string, unknown>,
-    except?: Bun.ServerWebSocket<WhiteboardSocketData>,
-  ) => {
-    const text = JSON.stringify(payload);
-    for (const ws of room.sockets) {
-      if (ws === except) continue;
-      try {
-        ws.send(text);
-      } catch {
-        // Socket closing; cleaned up in `close`.
-      }
-    }
-  };
-
+  /**
+   * Live DB verification (zero TTL cache) checking session validity, workspace membership,
+   * non-trashed file row, and Drive `canSeeFile` ACL. Revoked sockets are closed immediately.
+   */
   async function verifyLiveAccess(ws: Bun.ServerWebSocket<WhiteboardSocketData>): Promise<boolean> {
-    if (closing) return false;
+    if (closing) {
+      detachSocket(ws, CLOSE.revoked);
+      return false;
+    }
     const deps = getDeps();
     const nowMs = deps.now().getTime();
     if (nowMs >= ws.data.sessionExpiresAt) {
-      ws.close(...CLOSE.sessionEnded);
+      detachSocket(ws, CLOSE.sessionEnded);
       return false;
     }
-    if (nowMs - ws.data.rightReadAt < RIGHT_TTL_MS) return true;
 
     const [sess] = await deps.db
       .select({ expiresAt: authSessions.expiresAt })
       .from(authSessions)
       .where(eq(authSessions.id, ws.data.sessionId));
     if (!sess || sess.expiresAt.getTime() <= nowMs) {
-      ws.close(...CLOSE.sessionEnded);
+      detachSocket(ws, CLOSE.sessionEnded);
       return false;
     }
     ws.data.sessionExpiresAt = sess.expiresAt.getTime();
@@ -130,7 +216,7 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
       .from(members)
       .where(and(eq(members.workspaceId, ws.data.workspaceId), eq(members.userId, ws.data.userId)));
     if (!m) {
-      ws.close(...CLOSE.revoked);
+      detachSocket(ws, CLOSE.revoked);
       return false;
     }
 
@@ -143,12 +229,51 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
       row.deletedAt !== null ||
       !(await canSeeFile(deps.db, row, { type: "person", id: ws.data.userId }))
     ) {
-      ws.close(...CLOSE.revoked);
+      detachSocket(ws, CLOSE.revoked);
       return false;
     }
 
-    ws.data.rightReadAt = nowMs;
     return true;
+  }
+
+  /**
+   * Re-verifies live ACLs for EVERY recipient before delivering a broadcast.
+   * Any passive recipient whose access was revoked is immediately disconnected and receives nothing.
+   */
+  async function broadcastAuthorized(
+    room: RoomState,
+    payload: Record<string, unknown>,
+    except?: Bun.ServerWebSocket<WhiteboardSocketData>,
+  ): Promise<void> {
+    const text = JSON.stringify(payload);
+    const targets = [...room.sockets].filter((ws) => ws !== except);
+    let evicted = false;
+    const allowed: Bun.ServerWebSocket<WhiteboardSocketData>[] = [];
+    for (const target of targets) {
+      if (await verifyLiveAccess(target)) {
+        allowed.push(target);
+      } else {
+        evicted = true;
+      }
+    }
+    for (const target of allowed) {
+      if (!room.sockets.has(target)) continue;
+      try {
+        target.send(text);
+      } catch {
+        // Socket closing; cleaned up in `close`.
+      }
+    }
+    if (evicted && rooms.get(room.key) === room && room.sockets.size > 0) {
+      const peersMsg = JSON.stringify({ type: "peers", peers: peerList(room) });
+      for (const remaining of [...room.sockets]) {
+        try {
+          remaining.send(peersMsg);
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   async function upgrade(
@@ -204,23 +329,26 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
       return fail(429, "too_many_connections", "Too many whiteboard connections open");
     }
 
-    // Seed room state if not yet loaded.
+    // Seed room state if not yet loaded, validating through the full Excalidraw allowlist.
     const key = roomKey(workspaceId, fileId);
     if (!rooms.has(key)) {
-      let initialScene = latest.text;
-      if (!initialScene && latest.blobKey) {
+      let initialRaw = latest.text;
+      if (!initialRaw && latest.blobKey) {
         const blob = await deps.blobs.get(latest.blobKey).catch(() => null);
-        if (blob && blob.bytes.byteLength <= WHITEBOARD_MAX_SCENE_BYTES) {
-          initialScene = new TextDecoder("utf-8").decode(blob.bytes);
+        if (blob && blob.bytes.byteLength <= EXCALIDRAW_MAX_BYTES) {
+          initialRaw = new TextDecoder("utf-8").decode(blob.bytes);
         }
       }
+      const validated = parseValidatedScene(initialRaw);
       rooms.set(key, {
         key,
         workspaceId,
         fileId,
         baseVersion: row.version,
-        scene: initialScene && isValidExcalidrawEnvelope(initialScene) ? initialScene : null,
+        doc: validated?.doc ?? null,
+        scene: validated?.json ?? null,
         sockets: new Set(),
+        rate: createRateBucket(),
       });
     }
 
@@ -239,7 +367,7 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
         name: session.user.name || session.user.email || "Member",
         sessionId: session.session.id,
         sessionExpiresAt: Number.isFinite(expiresAt) ? expiresAt : deps.now().getTime() + 3600_000,
-        rightReadAt: deps.now().getTime(),
+        rate: createRateBucket(),
       },
     };
   }
@@ -259,8 +387,10 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
           workspaceId: ws.data.workspaceId,
           fileId: ws.data.fileId,
           baseVersion: 1,
+          doc: null,
           scene: null,
           sockets: new Set(),
+          rate: createRateBucket(),
         };
         rooms.set(key, room);
       }
@@ -274,85 +404,161 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
           peers,
         }),
       );
-      broadcast(room, { type: "peers", peers }, ws);
+      void serialRoom(key, async () => {
+        const liveRoom = rooms.get(key);
+        if (!liveRoom) return;
+        await broadcastAuthorized(liveRoom, { type: "peers", peers: peerList(liveRoom) }, ws);
+      });
     },
 
     async message(ws: Bun.ServerWebSocket<WhiteboardSocketData>, raw: string | Buffer) {
       const byteLen = typeof raw === "string" ? Buffer.byteLength(raw, "utf8") : raw.byteLength;
       if (byteLen > WHITEBOARD_MAX_FRAME) {
-        ws.close(...CLOSE.tooLarge);
-        return;
-      }
-      if (!(await verifyLiveAccess(ws))) return;
-
-      const text = typeof raw === "string" ? raw : raw.toString("utf8");
-      let msg: unknown;
-      try {
-        msg = JSON.parse(text);
-      } catch {
-        ws.close(...CLOSE.malformed);
-        return;
-      }
-      if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
-        ws.close(...CLOSE.malformed);
-        return;
-      }
-      const { type, scene } = msg as { type?: unknown; scene?: unknown };
-      if (type === "ping") {
-        ws.send(JSON.stringify({ type: "pong" }));
-        return;
-      }
-      if (type !== "scene" || typeof scene !== "string") {
-        return;
-      }
-      if (!isValidExcalidrawEnvelope(scene)) {
-        ws.send(JSON.stringify({ type: "error", code: "invalid_scene" }));
+        detachSocket(ws, CLOSE.tooLarge);
         return;
       }
 
       const key = roomKey(ws.data.workspaceId, ws.data.fileId);
-      const room = rooms.get(key);
-      if (!room) return;
-      room.scene = scene;
-      broadcast(
-        room,
-        {
+      await serialRoom(key, async () => {
+        const room = rooms.get(key);
+        if (!room || !room.sockets.has(ws)) return;
+
+        // Enforce per-socket and per-room message & byte rate limits BEFORE heavy parsing or DB work.
+        const nowMs = getDeps().now().getTime();
+        const socketAllowed = consumeRate(
+          ws.data.rate,
+          nowMs,
+          byteLen,
+          limits.windowMs,
+          limits.socketMaxMessages,
+          limits.socketMaxBytes,
+        );
+        const roomAllowed = socketAllowed
+          ? consumeRate(
+              room.rate,
+              nowMs,
+              byteLen,
+              limits.windowMs,
+              limits.roomMaxMessages,
+              limits.roomMaxBytes,
+            )
+          : false;
+        if (!socketAllowed || !roomAllowed) {
+          try {
+            ws.send(JSON.stringify({ type: "error", code: "rate_limited" }));
+          } catch {
+            // ignore
+          }
+          if (ws.data.rate.violations >= limits.maxViolationsBeforeClose) {
+            detachSocket(ws, CLOSE.rateLimited);
+          }
+          return;
+        }
+
+        // Revalidate sender's live session, membership, and Drive ACL with zero caching.
+        if (!(await verifyLiveAccess(ws))) return;
+
+        const text = typeof raw === "string" ? raw : raw.toString("utf8");
+        let msg: unknown;
+        try {
+          msg = JSON.parse(text);
+        } catch {
+          detachSocket(ws, CLOSE.malformed);
+          return;
+        }
+        if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+          detachSocket(ws, CLOSE.malformed);
+          return;
+        }
+        const { type, scene } = msg as { type?: unknown; scene?: unknown };
+        if (type === "ping") {
+          ws.send(JSON.stringify({ type: "pong" }));
+          return;
+        }
+        if (type !== "scene" || typeof scene !== "string") {
+          return;
+        }
+
+        // Validate full Excalidraw element/file schema (not envelope-only!).
+        const parsed = parseExcalidraw(scene);
+        if (!parsed.ok) {
+          ws.send(JSON.stringify({ type: "error", code: parsed.error }));
+          return;
+        }
+
+        // Reconcile deterministically against current room document so disjoint drawings merge cleanly!
+        let nextDoc: SafeExcalidrawDocument;
+        let nextJson: string;
+        const incomingNormalized = JSON.stringify(parsed.document, null, 2);
+        if (room.doc) {
+          const reconciled = reconcileExcalidrawDocuments(room.doc, parsed.document);
+          if (!reconciled.ok) {
+            ws.send(JSON.stringify({ type: "error", code: reconciled.error }));
+            return;
+          }
+          nextDoc = reconciled.document;
+          nextJson = reconciled.json;
+        } else {
+          nextDoc = parsed.document;
+          nextJson = incomingNormalized;
+        }
+
+        room.doc = nextDoc;
+        room.scene = nextJson;
+
+        const payload = {
           type: "scene",
-          scene,
+          scene: nextJson,
           baseVersion: room.baseVersion,
           senderId: ws.data.userId,
           senderName: ws.data.name,
-        },
-        ws,
-      );
+        };
+        // Broadcast reconciled scene to EVERY authorized peer (revalidating each recipient's ACL!).
+        await broadcastAuthorized(room, payload, ws);
+        // If reconciliation merged concurrent edits from other peers that the sender lacked,
+        // also echo the reconciled snapshot back to the sender so all peers converge immediately.
+        if (nextJson !== incomingNormalized && room.sockets.has(ws)) {
+          try {
+            ws.send(JSON.stringify(payload));
+          } catch {
+            // ignore
+          }
+        }
+      });
     },
 
     close(ws: Bun.ServerWebSocket<WhiteboardSocketData>) {
-      allSockets.delete(ws);
       const key = roomKey(ws.data.workspaceId, ws.data.fileId);
+      detachSocket(ws);
       const room = rooms.get(key);
-      if (!room) return;
-      room.sockets.delete(ws);
-      if (room.sockets.size === 0) {
-        rooms.delete(key);
-      } else {
-        broadcast(room, { type: "peers", peers: peerList(room) });
+      if (room && room.sockets.size > 0) {
+        void serialRoom(key, async () => {
+          const liveRoom = rooms.get(key);
+          if (!liveRoom) return;
+          await broadcastAuthorized(liveRoom, { type: "peers", peers: peerList(liveRoom) });
+        });
       }
     },
   };
 
   const live: WhiteboardLive = {
     fileSaved(row, sceneText) {
-      const room = rooms.get(roomKey(row.workspaceId, row.id));
-      if (!room) return;
-      room.baseVersion = row.version;
-      if (sceneText && isValidExcalidrawEnvelope(sceneText)) {
-        room.scene = sceneText;
-      }
-      broadcast(room, {
-        type: "saved",
-        version: row.version,
-        scene: room.scene,
+      const key = roomKey(row.workspaceId, row.id);
+      if (!rooms.has(key)) return;
+      void serialRoom(key, async () => {
+        const room = rooms.get(key);
+        if (!room) return;
+        room.baseVersion = row.version;
+        const validated = parseValidatedScene(sceneText);
+        if (validated) {
+          room.doc = validated.doc;
+          room.scene = validated.json;
+        }
+        await broadcastAuthorized(room, {
+          type: "saved",
+          version: row.version,
+          scene: room.scene,
+        });
       });
     },
 
@@ -361,11 +567,7 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
       const room = rooms.get(key);
       if (!room) return;
       for (const ws of [...room.sockets]) {
-        try {
-          ws.close(...CLOSE.revoked);
-        } catch {
-          // ignore
-        }
+        detachSocket(ws, CLOSE.revoked);
       }
       rooms.delete(key);
     },
@@ -373,11 +575,7 @@ export function createWhiteboardCollab(getDeps: () => AppDeps) {
     sessionEnded(sessionId) {
       for (const ws of [...allSockets]) {
         if (ws.data.sessionId === sessionId) {
-          try {
-            ws.close(...CLOSE.sessionEnded);
-          } catch {
-            // ignore
-          }
+          detachSocket(ws, CLOSE.sessionEnded);
         }
       }
     },

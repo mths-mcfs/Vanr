@@ -20,13 +20,14 @@ import {
   createMemoryGitFs,
   deleteWikiGitConfig,
   getWikiGitConfig,
+  redactGitPreview,
   redactGitText,
   saveWikiGitConfig,
   syncWikiGit,
   validateCanonicalGitPath,
   WIKI_GIT_CONNECTOR,
 } from "../src/wiki-git";
-import { inspectAndBoundPackPayload } from "../src/wiki-git-pack";
+import { extractPackBytes, inspectAndBoundPackPayload } from "../src/wiki-git-pack";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
@@ -194,9 +195,9 @@ async function startLocalGitRemote(branch = "main"): Promise<LocalGitRemote> {
     },
     async commitSymlink(relPath, target) {
       refreshWork();
-      // Remove any existing file at relPath so a symlink can replace it cleanly.
+      // Remove any existing file or directory at relPath so a symlink can replace it cleanly.
       try {
-        runGit(workDir, ["rm", "-f", "--cached", relPath]);
+        runGit(workDir, ["rm", "-rf", "--cached", relPath]);
       } catch {
         // ignore if not tracked
       }
@@ -1323,6 +1324,481 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           userId: ana.user.id,
         });
         expect(JSON.stringify(cfgResp)).not.toContain(secretToken);
+      } finally {
+        await remote.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #9)", () => {
+  test(
+    "P1 #2: replacing a synced directory with a symlink protects ALL tracked descendants from trashing",
+    async () => {
+      const remote = await startLocalGitRemote("main");
+      try {
+        const { workspaceId, ana } = await team();
+        const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+        await saveWikiGitConfig(
+          server.deps,
+          adminMember,
+          { remoteUrl: remote.url, branch: "main" },
+          { netPolicy: LOOPBACK_TEST_POLICY },
+        );
+
+        const guide = await ana.api.wiki.createWikiPage(workspaceId, {
+          title: "Runbook",
+          folder: "Ops",
+          body: "Critical production steps.\n",
+        });
+
+        // Initial push tracks `Ops/Runbook.md`.
+        const push = await syncWikiGit(server.deps, adminMember, { direction: "both" }, loopbackOverrides());
+        expect(push.summary.pushed).toBe(1);
+        expect(remote.readHeadFile("Ops/Runbook.md")).toContain("Critical production steps.");
+
+        // Remote replaces the entire `Ops` directory with a symlink `120000` -> tracked descendant MUST NOT be trashed!
+        await remote.commitSymlink("Ops", "/etc");
+        const afterSymlink = await syncWikiGit(
+          server.deps,
+          adminMember,
+          { direction: "both" },
+          loopbackOverrides(),
+        );
+        expect(afterSymlink.summary.status).toBe("conflict");
+        expect(afterSymlink.summary.deleted).toBe(0);
+        expect(
+          afterSymlink.summary.conflicts.some(
+            (c) => c.kind === "path_unsupported" && c.path === "Ops/Runbook.md",
+          ),
+        ).toBe(true);
+
+        // Descendant page is STILL live and untouched in Vanr!
+        const stillLive = await ana.api.wiki.getWikiPage(workspaceId, guide.slug);
+        expect(stillLive.body).toContain("Critical production steps.");
+      } finally {
+        await remote.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("P1 #5: bounds OFS_DELTA expansion bombs, deep delta chains, malformed side-band framing, and returns single buffer", async () => {
+    const encodeObjHeader = (type: number, size: number): Uint8Array => {
+      const bytes: number[] = [];
+      let c = (type << 4) | (size & 0x0f);
+      let rem = size >> 4;
+      while (rem > 0) {
+        bytes.push(c | 0x80);
+        c = rem & 0x7f;
+        rem >>= 7;
+      }
+      bytes.push(c);
+      return new Uint8Array(bytes);
+    };
+    const encodeVarint = (n: number): number[] => {
+      const out: number[] = [];
+      let v = n;
+      do {
+        let b = v & 0x7f;
+        v = Math.floor(v / 128);
+        if (v > 0) b |= 0x80;
+        out.push(b);
+      } while (v > 0);
+      return out;
+    };
+    const encodeOfsOffset = (dist: number): Uint8Array => {
+      const bytes: number[] = [dist & 0x7f];
+      let d = dist >> 7;
+      while (d > 0) {
+        d -= 1;
+        bytes.unshift(0x80 | (d & 0x7f));
+        d >>= 7;
+      }
+      return new Uint8Array(bytes);
+    };
+    const buildDeltaCopyPayload = (srcSize: number, copies: number): Uint8Array => {
+      const targetSize = srcSize * copies;
+      const bytes: number[] = [...encodeVarint(srcSize), ...encodeVarint(targetSize)];
+      // Copy full base (`srcSize` bytes from offset 0) `copies` times using copy opcode 0x80 | 0x10 | 0x20.
+      for (let c = 0; c < copies; c++) {
+        bytes.push(0x80 | 0x10 | 0x20, srcSize & 0xff, (srcSize >> 8) & 0xff);
+      }
+      return new Uint8Array(bytes);
+    };
+    const buildOfsPack = (
+      entries: Array<
+        { kind: "blob"; data: Uint8Array } | { kind: "ofs_delta"; baseIdx: number; delta: Uint8Array }
+      >,
+    ) => {
+      const head = new Uint8Array(12);
+      head.set(Buffer.from("PACK"), 0);
+      const dv = new DataView(head.buffer);
+      dv.setUint32(4, 2, false);
+      dv.setUint32(8, entries.length, false);
+      const parts: Uint8Array[] = [head];
+      const offsets: number[] = [];
+      let cur = 12;
+      for (const e of entries) {
+        offsets.push(cur);
+        if (e.kind === "blob") {
+          const h = encodeObjHeader(3, e.data.byteLength);
+          const z = new Uint8Array(deflateSync(e.data));
+          parts.push(h, z);
+          cur += h.byteLength + z.byteLength;
+        } else {
+          const baseOff = offsets[e.baseIdx] ?? 12;
+          const h = encodeObjHeader(6, e.delta.byteLength);
+          const ofs = encodeOfsOffset(cur - baseOff);
+          const z = new Uint8Array(deflateSync(e.delta));
+          parts.push(h, ofs, z);
+          cur += h.byteLength + ofs.byteLength + z.byteLength;
+        }
+      }
+      parts.push(new Uint8Array(20));
+      return Buffer.concat(parts);
+    };
+
+    // 1. OFS_DELTA expansion bomb: tiny 256-byte base + tiny 200-byte delta reconstructing 25,600 bytes (> 1024 cap)!
+    const baseData = Buffer.alloc(256, 65);
+    const bombDelta = buildDeltaCopyPayload(256, 100); // targetSize = 25,600 bytes
+    const deltaBombPack = buildOfsPack([
+      { kind: "blob", data: baseData },
+      { kind: "ofs_delta", baseIdx: 0, delta: bombDelta },
+    ]);
+    await expect(
+      inspectAndBoundPackPayload(
+        deltaBombPack,
+        {
+          maxObjects: 50,
+          maxBlobBytes: 1024,
+          maxObjectBytes: 1024,
+          maxDecodedBytes: 4096,
+          maxRepoBytes: 100_000,
+        },
+        Date.now() + 5000,
+        () => new Date(),
+      ),
+    ).rejects.toMatchObject({ status: 413 });
+
+    // 2. Deep OFS_DELTA chain (depth 12 > maxDeltaDepth 8) -> rejected BEFORE isomorphic-git!
+    const chainEntries: Array<
+      { kind: "blob"; data: Uint8Array } | { kind: "ofs_delta"; baseIdx: number; delta: Uint8Array }
+    > = [{ kind: "blob", data: Buffer.from("hello world!") }];
+    for (let d = 0; d < 12; d++) {
+      chainEntries.push({ kind: "ofs_delta", baseIdx: d, delta: buildDeltaCopyPayload(12, 1) });
+    }
+    const deepChainPack = buildOfsPack(chainEntries);
+    await expect(
+      inspectAndBoundPackPayload(
+        deepChainPack,
+        {
+          maxObjects: 50,
+          maxBlobBytes: 1024,
+          maxObjectBytes: 1024,
+          maxDecodedBytes: 8192,
+          maxDeltaDepth: 8,
+          maxRepoBytes: 100_000,
+        },
+        Date.now() + 5000,
+        () => new Date(),
+      ),
+    ).rejects.toMatchObject({ status: 413, code: "wiki.git.too_large" });
+
+    // 3. Malformed / truncated pkt-line side-band framing -> fails closed with 502 wiki.git.invalid_pack!
+    const malformed = new TextEncoder().encode("ZZZZgarbage");
+    expect(() => extractPackBytes(malformed, 100_000, { strict: true })).toThrow(/pkt-line/);
+    const truncated = new TextEncoder().encode("0020\x01PACK");
+    expect(() => extractPackBytes(truncated, 100_000, { strict: true })).toThrow(/pkt-line/);
+
+    // 4. Valid small OFS_DELTA pack passes and returns the exact same single buffer (`verifiedBody === input`).
+    const validPack = buildOfsPack([
+      { kind: "blob", data: Buffer.from("hello world!") },
+      { kind: "ofs_delta", baseIdx: 0, delta: buildDeltaCopyPayload(12, 2) },
+    ]);
+    const ok = await inspectAndBoundPackPayload(
+      validPack,
+      {
+        maxObjects: 50,
+        maxBlobBytes: 1024,
+        maxObjectBytes: 1024,
+        maxDecodedBytes: 4096,
+        maxRepoBytes: 100_000,
+      },
+      Date.now() + 5000,
+      () => new Date(),
+    );
+    expect(ok?.objectCount).toBe(2);
+    expect(ok?.reconstructedBytes).toBe(36); // 12 + 24
+    expect(ok?.verifiedBody).toBe(validPack);
+  });
+
+  test(
+    "P1 #6: aborts push on ACL restriction right before git.push and filters conflict previews on PUT config and POST sync",
+    async () => {
+      const remote = await startLocalGitRemote("main");
+      try {
+        const { workspaceId, ana } = await team();
+        const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+        const privChan = await seedChannel(server, workspaceId, {
+          name: "secret-upload",
+          visibility: "private",
+          members: [ana],
+        });
+        await saveWikiGitConfig(
+          server.deps,
+          adminMember,
+          { remoteUrl: remote.url, branch: "main" },
+          { netPolicy: LOOPBACK_TEST_POLICY },
+        );
+
+        const page = await ana.api.wiki.createWikiPage(workspaceId, {
+          title: "LateRestrict",
+          body: "Should never reach remote if restricted right before upload.\n",
+        });
+
+        // Restrict the page AFTER commit creation (`writeRef`) and IMMEDIATELY BEFORE `git.push`!
+        const res = await syncWikiGit(
+          server.deps,
+          adminMember,
+          { direction: "both" },
+          loopbackOverrides({
+            onBeforeGitUpload: async () => {
+              await server.deps.db
+                .update(schema.knowledgePages)
+                .set({ access: { kind: "channel", channelId: privChan } })
+                .where(eq(schema.knowledgePages.slug, page.slug));
+            },
+          }),
+        );
+        expect(res.summary.pushed).toBe(0);
+        expect(res.summary.status).toBe("conflict");
+        expect(res.summary.conflicts.some((c) => c.kind === "restricted_collision")).toBe(true);
+        expect(remote.readHeadFile("LateRestrict.md")).toBeNull();
+
+        // Create a workspace-wide content conflict, then restrict the page and verify BOTH PUT config & GET filter it!
+        const conflicted = await ana.api.wiki.createWikiPage(workspaceId, {
+          title: "FilterMe",
+          body: "Local sensitive content before restriction.\n",
+        });
+        await remote.commitFile("FilterMe.md", "Remote differing content.\n");
+        const conflictSync = await syncWikiGit(
+          server.deps,
+          adminMember,
+          { direction: "both" },
+          loopbackOverrides(),
+        );
+        expect(
+          conflictSync.summary.conflicts.some((c) => c.path === "FilterMe.md" && c.localContent !== null),
+        ).toBe(true);
+
+        // Restrict `FilterMe` now -> PUT config update MUST return filtered lastSync (slug & localContent stripped)!
+        await server.deps.db
+          .update(schema.knowledgePages)
+          .set({ access: { kind: "channel", channelId: privChan } })
+          .where(eq(schema.knowledgePages.slug, conflicted.slug));
+
+        const afterPut = await saveWikiGitConfig(
+          server.deps,
+          adminMember,
+          { remoteUrl: remote.url, branch: "main", username: "updated-bot" },
+          { netPolicy: LOOPBACK_TEST_POLICY },
+        );
+        const putConflict = afterPut.lastSync?.conflicts.find((c) => c.path === "FilterMe.md");
+        expect(putConflict?.slug).toBeNull();
+        expect(putConflict?.localContent).toBeNull();
+      } finally {
+        await remote.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "P2 #7: folder move removes old remote path atomically (no duplicate) and local/remote case collision conflicts instead of writing both",
+    async () => {
+      const remote = await startLocalGitRemote("main");
+      try {
+        const { workspaceId, ana } = await team();
+        const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+        await saveWikiGitConfig(
+          server.deps,
+          adminMember,
+          { remoteUrl: remote.url, branch: "main" },
+          { netPolicy: LOOPBACK_TEST_POLICY },
+        );
+
+        // Part A: Folder move removes Old/Movable.md and writes New/Movable.md with zero duplicate!
+        const movable = await ana.api.wiki.createWikiPage(workspaceId, {
+          title: "Movable",
+          folder: "Old",
+          body: "Moving across folders cleanly.\n",
+        });
+        const firstPush = await syncWikiGit(
+          server.deps,
+          adminMember,
+          { direction: "both" },
+          loopbackOverrides(),
+        );
+        expect(firstPush.summary.pushed).toBe(1);
+        expect(remote.listHeadFiles()).toEqual(["Old/Movable.md"]);
+
+        await ana.api.wiki.moveWikiPage(workspaceId, movable.slug, "New");
+        const afterMove = await syncWikiGit(
+          server.deps,
+          adminMember,
+          { direction: "both" },
+          loopbackOverrides(),
+        );
+        expect(afterMove.summary.status).toBe("ok");
+        expect(remote.listHeadFiles()).toEqual(["New/Movable.md"]);
+        expect(remote.readHeadFile("Old/Movable.md")).toBeNull();
+        expect(remote.readHeadFile("New/Movable.md")).toContain("Moving across folders cleanly.");
+
+        // Part B: Local `Alpha.md` vs remote `alpha.md` (different title) MUST conflict instead of writing both!
+        await remote.commitFile("alpha.md", "---\ntitle: Remote Different Title\n---\nRemote body.\n");
+        await ana.api.wiki.createWikiPage(workspaceId, {
+          title: "Alpha",
+          body: "Local body.\n",
+        });
+        const caseRes = await syncWikiGit(
+          server.deps,
+          adminMember,
+          { direction: "both" },
+          loopbackOverrides(),
+        );
+        expect(caseRes.summary.status).toBe("conflict");
+        expect(
+          caseRes.summary.conflicts.some((c) => c.kind === "path_unsupported" && c.path === "Alpha.md"),
+        ).toBe(true);
+        const headFiles = remote.listHeadFiles();
+        expect(headFiles).toContain("alpha.md");
+        expect(headFiles).not.toContain("Alpha.md");
+      } finally {
+        await remote.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "P2 #8 & P2 #9: enforces deadline BEFORE DNS, fences DB page writes in-tx, redacts slug, and keeps >300-char conflict previews",
+    async () => {
+      const remote = await startLocalGitRemote("main");
+      try {
+        const { workspaceId, ana } = await team();
+        const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+
+        // P2 #8a: Slow DNS resolver on a hostname exceeding timeoutMs aborts with 504 BEFORE acquiring sync lock!
+        await saveWikiGitConfig(
+          server.deps,
+          adminMember,
+          { remoteUrl: "https://slow-dns.example.test/wiki.git", branch: "main" },
+          {
+            netPolicy: { allowPrivate: false, allowPlaintext: false, resolve: async () => ["93.184.216.34"] },
+          },
+        );
+        await expect(
+          syncWikiGit(
+            server.deps,
+            adminMember,
+            { direction: "both" },
+            {
+              limits: { timeoutMs: 40 },
+              netPolicy: {
+                allowPrivate: false,
+                allowPlaintext: false,
+                resolve: async () => {
+                  await Bun.sleep(200);
+                  return ["93.184.216.34"];
+                },
+              },
+            },
+          ),
+        ).rejects.toMatchObject({ status: 504, code: "wiki.git.timeout" });
+
+        // Reconfigure to local loopback remote for parts 8b & 9.
+        await saveWikiGitConfig(
+          server.deps,
+          adminMember,
+          { remoteUrl: remote.url, branch: "main" },
+          { netPolicy: LOOPBACK_TEST_POLICY },
+        );
+
+        // P2 #8b: In-tx write lease fence rolls back Wiki page creation when lease is lost inside writeTx!
+        await remote.commitFile("ShouldRollback.md", "Never committed if lease is lost in-tx.\n");
+        await expect(
+          syncWikiGit(
+            server.deps,
+            adminMember,
+            { direction: "pull" },
+            loopbackOverrides({
+              onBeforeCommitWrite: async (tx) => {
+                await tx
+                  .update(schema.connections)
+                  .set({ accountDisplayName: "lease:hijacked-worker" })
+                  .where(
+                    and(
+                      eq(schema.connections.workspaceId, workspaceId),
+                      eq(schema.connections.connector, WIKI_GIT_CONNECTOR),
+                    ),
+                  );
+              },
+            }),
+          ),
+        ).rejects.toMatchObject({ status: 409, code: "wiki.git.lease_lost" });
+        // Rolled back cleanly: `ShouldRollback` does NOT exist in workspace!
+        const allPages = await ana.api.wiki.listWikiPages(workspaceId);
+        expect(allPages.some((p) => p.title === "ShouldRollback")).toBe(false);
+
+        // P2 #9: Preview redaction keeps >300-char multi-line previews while scrubbing secrets, AND redacts conflict slug!
+        const secret = "super-secret-pat-xyz-98765";
+        const longText = `${"line of markdown content\n".repeat(25)}leaked=${secret}\n${"trailing line\n".repeat(15)}`;
+        const scrubbedPreview = redactGitPreview(longText, [secret], 4096);
+        expect(scrubbedPreview.length).toBeGreaterThan(600);
+        expect(scrubbedPreview).toContain("\n");
+        expect(scrubbedPreview).not.toContain(secret);
+        expect(scrubbedPreview).toContain("[redacted]");
+
+        // Slug containing secret is also redacted in sync conflict summary!
+        await server.deps.db
+          .update(schema.connections)
+          .set({ accountDisplayName: null, vettedAt: null })
+          .where(
+            and(
+              eq(schema.connections.workspaceId, workspaceId),
+              eq(schema.connections.connector, WIKI_GIT_CONNECTOR),
+            ),
+          );
+        remote.setRequiredToken(secret);
+        await saveWikiGitConfig(
+          server.deps,
+          adminMember,
+          { remoteUrl: remote.url, branch: "main", username: "wiki-bot", token: secret },
+          { netPolicy: LOOPBACK_TEST_POLICY },
+        );
+        const secretSlugPage = await ana.api.wiki.createWikiPage(workspaceId, {
+          title: `Note ${secret}`,
+          body: `${"Long local conflict preview line.\n".repeat(20)}token=${secret}\n`,
+        });
+        await remote.commitFile(
+          `Note ${secret}.md`,
+          `${"Long remote conflict preview line.\n".repeat(20)}remote=${secret}\n`,
+        );
+        const conflictRes = await syncWikiGit(
+          server.deps,
+          adminMember,
+          { direction: "both" },
+          loopbackOverrides(),
+        );
+        expect(conflictRes.summary.status).toBe("conflict");
+        expect(JSON.stringify(conflictRes)).not.toContain(secret);
+        expect(secretSlugPage.slug).toContain(secret.toLowerCase());
+        const c = conflictRes.summary.conflicts[0];
+        expect(c?.slug).toContain("[redacted]");
+        expect(c?.localContent?.length ?? 0).toBeGreaterThan(400);
+        expect(c?.remoteContent?.length ?? 0).toBeGreaterThan(400);
       } finally {
         await remote.close();
       }

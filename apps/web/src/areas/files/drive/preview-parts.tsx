@@ -204,7 +204,12 @@ function Uploaded({
             onReloadLatest: async () => {
               setBoardConflictVersion(null);
               setBoardSaveError(null);
+              const fresh = await client.api.getFile({ workspaceId, fileId: detail.id });
               await onUpdated?.();
+              if (fresh.content.kind === "file" && fresh.content.text !== null) {
+                return { raw: fresh.content.text, version: fresh.version };
+              }
+              return null;
             },
             onSave: async (json: string, parentVersion?: number) => {
               await saveBoard.mutateAsync({

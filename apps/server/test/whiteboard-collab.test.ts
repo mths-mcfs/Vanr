@@ -1,6 +1,8 @@
 // Server tests for conditional Drive file versioning (`parentVersion` 409 conflicts) and
 // authenticated live Excalidraw whiteboard co-editing rooms (`/api/v1/wiki/whiteboard/collab`).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { schema } from "@vanr/engine/db";
+import { and, eq } from "drizzle-orm";
 import type { RunningServer } from "../src/server";
 import { WHITEBOARD_COLLAB_PATH } from "../src/whiteboard-collab";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -219,6 +221,148 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         expect(delRes.status).toBe(204);
         await sockBeto.waitFor((_msgs, code) => code === 4403);
         expect(sockBeto.closedCode()).toBe(4403);
+      } finally {
+        sockAna.ws.close();
+        sockBeto.ws.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "P1 #3: reconciles disjoint concurrent drawings across 3 WS peers without clobbering and rejects invalid elements",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const carol = await memberOf(server, workspaceId, "Carol", email("carol"));
+      const v1Json = makeBoardJson([]);
+      const created = await uploadBoard(ana, workspaceId, "merge-board.excalidraw", v1Json);
+      expect(created.status).toBe(200);
+      const fileId = String(created.body.id);
+
+      const sockAna = openBoardSocket(ana.browser, workspaceId, fileId);
+      const sockBeto = openBoardSocket(beto.browser, workspaceId, fileId);
+      let sockCarol: ReturnType<typeof openBoardSocket> | null = null;
+      try {
+        expect(await sockAna.opened).toBe(true);
+        expect(await sockBeto.opened).toBe(true);
+        await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
+        await sockBeto.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
+
+        // Invalid XSS element (`iframe`) MUST be rejected by server schema validation (not broadcast!).
+        const badScene = makeBoardJson([{ id: "evil", type: "iframe", x: 0, y: 0, width: 100, height: 100 }]);
+        sockAna.ws.send(JSON.stringify({ type: "scene", scene: badScene }));
+        await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "error" && m.code === "invalid_schema"));
+
+        // Peer 1 draws rect_ana; Peer 2 concurrently draws ellipse_beto (starting from empty scene without rect_ana!).
+        const anaScene = makeBoardJson([
+          {
+            id: "rect_ana",
+            type: "rectangle",
+            x: 10,
+            y: 10,
+            width: 80,
+            height: 50,
+            version: 1,
+            versionNonce: 11,
+          },
+        ]);
+        const betoScene = makeBoardJson([
+          {
+            id: "ellipse_beto",
+            type: "ellipse",
+            x: 180,
+            y: 40,
+            width: 90,
+            height: 90,
+            version: 1,
+            versionNonce: 22,
+          },
+        ]);
+        sockAna.ws.send(JSON.stringify({ type: "scene", scene: anaScene }));
+        sockBeto.ws.send(JSON.stringify({ type: "scene", scene: betoScene }));
+
+        // Both Ana and Beto converge to the reconciled scene containing BOTH shapes!
+        const hasBoth = (msgs: Record<string, unknown>[]) =>
+          msgs.some(
+            (m) =>
+              m.type === "scene" &&
+              typeof m.scene === "string" &&
+              m.scene.includes("rect_ana") &&
+              m.scene.includes("ellipse_beto"),
+          );
+        await sockAna.waitFor(hasBoth);
+        await sockBeto.waitFor(hasBoth);
+
+        // Peer 3 joins after both concurrent edits and immediately receives BOTH drawings in `welcome`!
+        sockCarol = openBoardSocket(carol.browser, workspaceId, fileId);
+        expect(await sockCarol.opened).toBe(true);
+        await sockCarol.waitFor((msgs) =>
+          msgs.some(
+            (m) =>
+              m.type === "welcome" &&
+              typeof m.scene === "string" &&
+              m.scene.includes("rect_ana") &&
+              m.scene.includes("ellipse_beto"),
+          ),
+        );
+      } finally {
+        sockAna.ws.close();
+        sockBeto.ws.close();
+        sockCarol?.ws.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "P1 #4: immediately revokes passive WS recipients on ACL loss (zero stale TTL leak) and enforces rate limits",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const privChan = await seedChannel(server, workspaceId, {
+        name: "revoked-boards",
+        visibility: "private",
+        members: [ana, beto],
+      });
+      const v1Json = makeBoardJson([]);
+      const created = await uploadBoard(ana, workspaceId, "priv-live.excalidraw", v1Json, privChan);
+      expect(created.status).toBe(200);
+      const fileId = String(created.body.id);
+
+      const sockAna = openBoardSocket(ana.browser, workspaceId, fileId);
+      const sockBeto = openBoardSocket(beto.browser, workspaceId, fileId);
+      try {
+        expect(await sockAna.opened).toBe(true);
+        expect(await sockBeto.opened).toBe(true);
+        await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
+        await sockBeto.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
+
+        // Immediately remove Beto from the private channel (< 100ms after connect — well inside old 5s TTL!).
+        await server.deps.db
+          .delete(schema.channelMemberships)
+          .where(
+            and(
+              eq(schema.channelMemberships.channelId, privChan),
+              eq(schema.channelMemberships.memberType, "person"),
+              eq(schema.channelMemberships.memberId, beto.user.id),
+            ),
+          );
+
+        // Ana sends a secret drawing -> server MUST recheck Beto's live ACL, send ZERO secret bytes, and close Beto (4403)!
+        const secretScene = makeBoardJson([
+          { id: "top_secret_shape", type: "rectangle", x: 1, y: 2, width: 30, height: 30, version: 1 },
+        ]);
+        sockAna.ws.send(JSON.stringify({ type: "scene", scene: secretScene }));
+        await sockBeto.waitFor((_msgs, code) => code === 4403);
+        expect(sockBeto.closedCode()).toBe(4403);
+        expect(JSON.stringify(sockBeto.inbox)).not.toContain("top_secret_shape");
+
+        // Rate limit enforcement: rapid flood past 60 msgs / 10s returns `rate_limited` and closes with 4429.
+        const pingPayload = JSON.stringify({ type: "ping" });
+        for (let i = 0; i < 65; i++) {
+          sockAna.ws.send(pingPayload);
+        }
+        await sockAna.waitFor((msgs, code) => msgs.some((m) => m.code === "rate_limited") && code === 4429);
+        expect(sockAna.closedCode()).toBe(4429);
       } finally {
         sockAna.ws.close();
         sockBeto.ws.close();

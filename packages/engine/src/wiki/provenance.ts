@@ -51,10 +51,27 @@ const isAtxHeading = (line: string) => /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line);
 const isSetextUnderline = (line: string) => /^ {0,3}(?:=+|-+)[ \t]*$/.test(line);
 const isThematicBreak = (line: string) => /^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/.test(line);
 const isBlockquote = (line: string) => /^ {0,3}>/.test(line);
-const isListStart = (line: string) => /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.test(line);
+const isIndentedCode = (line: string) => /^(?: {4}|\t)/.test(line);
+const listMarkerMatch = (line: string) => /^ {0,3}([-+*]|\d{1,9}([.)]))(?:[ \t]+|$)/.exec(line);
+const listKeyOf = (line: string): string | null => {
+  const m = listMarkerMatch(line);
+  if (!m) return null;
+  // CommonMark separates lists by bullet character (`-`, `*`, `+`) and ordered delimiter (`.` vs `)`).
+  return m[2] ? `ol:${m[2]}` : `ul:${m[1]}`;
+};
+const isListStart = (line: string) => listMarkerMatch(line) !== null;
 const isTableRow = (line: string) => line.includes("|") && !isBlank(line);
 const isTableDelimiter = (line: string) =>
   /^ {0,3}\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/.test(line);
+const interruptsParagraph = (lines: readonly string[], idx: number): boolean => {
+  const cur = lines[idx] ?? "";
+  if (isBlank(cur)) return true;
+  if (fenceMatch(cur) || isAtxHeading(cur) || isThematicBreak(cur) || isBlockquote(cur)) return true;
+  if (isTableRow(cur) && idx + 1 < lines.length && isTableDelimiter(lines[idx + 1] ?? "")) return true;
+  // CommonMark: a bullet list or ordered list starting with `1.`/`1)` interrupts a paragraph (non-empty item).
+  const lm = /^ {0,3}(?:[-+*]|1[.)])[ \t]+\S/.test(cur);
+  return lm;
+};
 
 /** Normalizes plain text so Markdown blocks and ProseMirror top-level nodes produce matching fingerprints. */
 export function normalizeProvenanceText(text: string): string {
@@ -80,8 +97,8 @@ function stripInlineMarkdown(text: string): string {
   return text
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
-    .replace(/\[\[([^\]]+)\]\]/g, "$1")
+    .replace(/!?\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
+    .replace(/!?\[\[([^\]]+)\]\]/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/(\*\*|__|~~|\*|_)/g, "")
     .replace(/\\([\\`*_{}[\]()#+\-.!|])/g, "$1");
@@ -99,17 +116,35 @@ function markdownBlockPlainText(blockType: WikiProvenanceBlockType, lines: reado
       return stripInlineMarkdown(first);
     }
     case "code": {
-      const inner = lines.slice(1);
-      if (inner.length > 0 && /^ {0,3}(?:`{3,}|~{3,})[ \t]*$/.test(inner[inner.length - 1] ?? "")) {
-        inner.pop();
+      const first = lines[0] ?? "";
+      if (fenceMatch(first)) {
+        const inner = lines.slice(1);
+        if (inner.length > 0 && /^ {0,3}(?:`{3,}|~{3,})[ \t]*$/.test(inner[inner.length - 1] ?? "")) {
+          inner.pop();
+        }
+        return inner.join("\n");
       }
-      return inner.join("\n");
+      // Indented code block: strip up to 4 leading spaces or 1 leading tab.
+      return lines.map((l) => l.replace(/^(?: {1,4}|\t)/, "")).join("\n");
     }
     case "blockquote":
-      return stripInlineMarkdown(lines.map((l) => l.replace(/^ {0,3}> ?/, "")).join(" "));
+      return stripInlineMarkdown(
+        lines
+          .map((l) =>
+            l
+              .replace(/^(?: {0,3}> ?)+/, "")
+              .replace(/^ {0,3}#{1,6}[ \t]*/, "")
+              .replace(/^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, ""),
+          )
+          .filter((l) => !isBlank(l))
+          .join(" "),
+      );
     case "list":
       return stripInlineMarkdown(
-        lines.map((l) => l.replace(/^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, "")).join(" "),
+        lines
+          .map((l) => l.replace(/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, ""))
+          .filter((l) => !isBlank(l))
+          .join(" "),
       );
     case "table": {
       const dataRows = lines.filter((_, idx) => idx !== 1);
@@ -122,7 +157,8 @@ function markdownBlockPlainText(blockType: WikiProvenanceBlockType, lines: reado
 
 /**
  * Splits normalized markdown into top-level block ranges (1-based inclusive) aligned with
- * CommonMark / GFM top-level blocks rendered by Milkdown, including setext headings.
+ * CommonMark / GFM top-level blocks rendered by Milkdown, including setext headings,
+ * blockquote lazy continuations, CommonMark list delimiter separation, and indented code blocks.
  */
 export function splitMarkdownBlocks(markdown: string): BlockRange[] {
   const norm = normalizeEol(markdown);
@@ -149,6 +185,30 @@ export function splitMarkdownBlocks(markdown: string): BlockRange[] {
       continue;
     }
     const start = i;
+    if (isIndentedCode(line)) {
+      i++;
+      while (i < raw.length) {
+        const cur = raw[i] ?? "";
+        if (isIndentedCode(cur)) {
+          i++;
+          continue;
+        }
+        if (isBlank(cur)) {
+          let look = i + 1;
+          while (look < raw.length && isBlank(raw[look] ?? "")) look++;
+          if (look < raw.length && isIndentedCode(raw[look] ?? "")) {
+            i = look;
+            continue;
+          }
+          break;
+        }
+        break;
+      }
+      let end = i;
+      while (end > start + 1 && isBlank(raw[end - 1] ?? "")) end--;
+      pushBlock("code", start, end);
+      continue;
+    }
     const fence = fenceMatch(line);
     if (fence?.[1]) {
       const marker = fence[1];
@@ -172,8 +232,43 @@ export function splitMarkdownBlocks(markdown: string): BlockRange[] {
       continue;
     }
     if (isBlockquote(line)) {
+      // CommonMark §5.1: consecutive `>` lines belong to the same blockquote, and a non-blank
+      // non-`>` line continues the blockquote lazily when the quote ended on an open paragraph
+      // line and the next line does not start a paragraph-interrupting block.
+      const stripQuoteOnce = (l: string) => l.replace(/^ {0,3}> ?/, "");
+      let innerFenceClose: RegExp | null = null;
+      let canLazyContinue = false;
+      const updateQuoteState = (innerLine: string) => {
+        const stripped = innerLine.replace(/^(?: {0,3}> ?)+/, "");
+        if (innerFenceClose) {
+          if (innerFenceClose.test(stripped)) innerFenceClose = null;
+          canLazyContinue = false;
+          return;
+        }
+        const f = fenceMatch(stripped);
+        if (f?.[1]) {
+          innerFenceClose = new RegExp(`^ {0,3}${f[1][0]}{${f[1].length},}[ \\t]*$`);
+          canLazyContinue = false;
+          return;
+        }
+        canLazyContinue = !isBlank(stripped) && !isAtxHeading(stripped) && !isThematicBreak(stripped);
+      };
+      updateQuoteState(stripQuoteOnce(line));
       i++;
-      while (i < raw.length && !isBlank(raw[i] ?? "") && isBlockquote(raw[i] ?? "")) i++;
+      while (i < raw.length) {
+        const cur = raw[i] ?? "";
+        if (isBlank(cur)) break;
+        if (isBlockquote(cur)) {
+          updateQuoteState(stripQuoteOnce(cur));
+          i++;
+          continue;
+        }
+        if (canLazyContinue && !interruptsParagraph(raw, i)) {
+          i++;
+          continue;
+        }
+        break;
+      }
       pushBlock("blockquote", start, i);
       continue;
     }
@@ -183,7 +278,8 @@ export function splitMarkdownBlocks(markdown: string): BlockRange[] {
       pushBlock("table", start, i);
       continue;
     }
-    if (isListStart(line)) {
+    const startListKey = listKeyOf(line);
+    if (startListKey !== null) {
       i++;
       while (i < raw.length) {
         const cur = raw[i] ?? "";
@@ -191,17 +287,21 @@ export function splitMarkdownBlocks(markdown: string): BlockRange[] {
           let look = i + 1;
           while (look < raw.length && isBlank(raw[look] ?? "")) look++;
           const next = raw[look];
-          if (next !== undefined && (isListStart(next) || /^(?: {2,}|\t)/.test(next))) {
+          if (next !== undefined && (listKeyOf(next) === startListKey || /^(?: {2,}|\t)/.test(next))) {
             i = look;
             continue;
           }
           break;
         }
-        if (
-          isListStart(cur) ||
-          /^(?: {2,}|\t)/.test(cur) ||
-          (!isAtxHeading(cur) && !fenceMatch(cur) && !isThematicBreak(cur) && !isBlockquote(cur))
-        ) {
+        const curListKey = listKeyOf(cur);
+        if (curListKey !== null) {
+          if (curListKey === startListKey || /^(?: {2,}|\t)/.test(cur)) {
+            i++;
+            continue;
+          }
+          break;
+        }
+        if (/^(?: {2,}|\t)/.test(cur) || !interruptsParagraph(raw, i)) {
           i++;
           continue;
         }
@@ -223,15 +323,7 @@ export function splitMarkdownBlocks(markdown: string): BlockRange[] {
         isSetext = true;
         break;
       }
-      if (
-        isBlank(cur) ||
-        fenceMatch(cur) ||
-        isAtxHeading(cur) ||
-        isThematicBreak(cur) ||
-        isBlockquote(cur) ||
-        isListStart(cur) ||
-        (isTableRow(cur) && i + 1 < raw.length && isTableDelimiter(raw[i + 1] ?? ""))
-      ) {
+      if (interruptsParagraph(raw, i)) {
         break;
       }
       i++;
