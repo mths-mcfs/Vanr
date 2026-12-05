@@ -18,7 +18,6 @@ import {
   readdirSync,
   readlinkSync,
   readSync,
-  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -26,7 +25,7 @@ import {
   writeSync,
 } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { inside, RunnerError } from "../access";
+import { inside, RunnerError, realExisting } from "../access";
 
 export interface FileRevision {
   readonly dev: bigint;
@@ -143,7 +142,7 @@ export function verifyAncestorsNoSymlink(
   displayPath: string,
   opts: { requireAllExist?: boolean; includeLeafAsDir?: boolean } = {},
 ): void {
-  const root = realpathSync(canonicalRoot);
+  const root = realExisting(canonicalRoot);
   const full = resolve(targetPath);
   if (!inside(full, root)) {
     throw new RunnerError("outside_work_dir", `${displayPath} leaves the allowed folder`);
@@ -188,7 +187,7 @@ export function openDirectorySafe(
   dirPath: string,
   displayPath: string,
 ): OpenedDirectory {
-  const root = realpathSync(canonicalRoot);
+  const root = realExisting(canonicalRoot);
   const full = resolve(dirPath);
   if (!inside(full, root)) {
     throw new RunnerError("outside_work_dir", `${displayPath} leaves the allowed folder`);
@@ -290,7 +289,7 @@ export function ensureParentDirsSafe(
   displayPath: string,
   checkLive?: () => void,
 ): string[] {
-  const root = realpathSync(canonicalRoot);
+  const root = realExisting(canonicalRoot);
   const full = resolve(targetPath);
   if (!inside(full, root)) {
     throw new RunnerError("outside_work_dir", `${displayPath} leaves the allowed folder`);
@@ -301,7 +300,7 @@ export function ensureParentDirsSafe(
   const created: string[] = [];
 
   const rootDir = openDirectorySafe(root, root, displayPath);
-  let curFd = rootDir.fd;
+  let curFd: number | null = rootDir.fd;
   let curStat = rootDir.stat;
   let curPath = root;
 
@@ -372,11 +371,29 @@ export function ensureParentDirsSafe(
       }
     }
     return created;
+  } catch (err) {
+    // Release the held directory FD first, then roll back every directory created by this failed call.
+    if (curFd !== null) {
+      try {
+        closeSync(curFd);
+      } catch {
+        // ignore
+      }
+      curFd = null;
+    }
+    for (let i = created.length - 1; i >= 0; i--) {
+      const dir = created[i];
+      if (!dir) continue;
+      rmdirIfEmptySafe(root, dir);
+    }
+    throw err;
   } finally {
-    try {
-      closeSync(curFd);
-    } catch {
-      // ignore
+    if (curFd !== null) {
+      try {
+        closeSync(curFd);
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -398,7 +415,7 @@ export function openRegularFileSafe(
   targetPath: string,
   displayPath: string,
 ): OpenedRegularFile {
-  const root = realpathSync(canonicalRoot);
+  const root = realExisting(canonicalRoot);
   const full = resolve(targetPath);
   if (!inside(full, root)) {
     throw new RunnerError("outside_work_dir", `${displayPath} leaves the allowed folder`);
@@ -547,7 +564,7 @@ export interface AtomicWriteOptions {
  */
 export function atomicWriteFileSafe(opts: AtomicWriteOptions): FileRevision {
   opts.checkLive?.();
-  const root = realpathSync(opts.root);
+  const root = realExisting(opts.root);
   const full = resolve(opts.targetPath);
   if (!inside(full, root)) {
     throw new RunnerError("outside_work_dir", `${opts.displayPath} leaves the allowed folder`);
@@ -647,7 +664,7 @@ export function unlinkVerifiedFileSafe(opts: {
   readonly checkLive?: () => void;
 }): void {
   opts.checkLive?.();
-  const root = realpathSync(opts.root);
+  const root = realExisting(opts.root);
   const full = resolve(opts.targetPath);
   if (!inside(full, root)) {
     throw new RunnerError("outside_work_dir", `${opts.displayPath} leaves the allowed folder`);
@@ -671,7 +688,7 @@ export function unlinkVerifiedFileSafe(opts: {
  * refusing symlinks or directories outside `canonicalRoot`.
  */
 export function rmdirIfEmptySafe(canonicalRoot: string, dirPath: string): void {
-  const root = realpathSync(canonicalRoot);
+  const root = realExisting(canonicalRoot);
   const full = resolve(dirPath);
   if (full === root || !inside(full, root)) return;
   const parentDir = dirname(full);

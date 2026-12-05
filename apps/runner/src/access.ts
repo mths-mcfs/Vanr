@@ -1,7 +1,15 @@
 // What each agent may touch in this environment. A relative path stays in the agent's folder inside the
 // work folder; an absolute path only counts inside a folder allowed for it. A symlink is resolved before
 // deciding, and system folders can never be allowed.
-import { type Dirent, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import {
+  type Dirent,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RunnerAccess } from "@vanr/contract";
@@ -204,6 +212,54 @@ export function rejectedFolder(path: string, ctx: { runnerHome: string; workDir:
   return null;
 }
 
+/**
+ * Canonicalizes an existing path, preserving literal backslashes on POSIX (working around runtimes
+ * whose `realpathSync` rewrites `\` to `/` on POSIX).
+ */
+export function realExisting(path: string): string {
+  if (process.platform === "win32" || !path.includes("\\")) return realpathSync(path);
+  const abs = resolve(path);
+  let cur = "/";
+  const queue = abs.split("/").filter(Boolean);
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift() as string;
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      cur = dirname(cur);
+      continue;
+    }
+    const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+    const st = lstatSync(next);
+    if (st.isSymbolicLink()) {
+      hops++;
+      if (hops > 40) {
+        const err = new Error(
+          `ELOOP: too many symbolic links encountered, realpath '${path}'`,
+        ) as NodeJS.ErrnoException;
+        err.code = "ELOOP";
+        throw err;
+      }
+      const target = readlinkSync(next);
+      if (target.startsWith("/")) cur = "/";
+      queue.unshift(...target.split("/").filter(Boolean));
+      continue;
+    }
+    if (queue.length > 0 && !st.isDirectory()) {
+      const err = new Error(`ENOTDIR: not a directory, realpath '${next}'`) as NodeJS.ErrnoException;
+      err.code = "ENOTDIR";
+      throw err;
+    }
+    cur = next;
+  }
+  if (path.endsWith("/") && !lstatSync(cur).isDirectory()) {
+    const err = new Error(`ENOTDIR: not a directory, realpath '${path}'`) as NodeJS.ErrnoException;
+    err.code = "ENOTDIR";
+    throw err;
+  }
+  return cur;
+}
+
 /** Real path (follows symlinks); if it does not exist yet, resolves the part that exists. */
 export function real(path: string): string {
   let cur = resolve(path);
@@ -216,7 +272,7 @@ export function real(path: string): string {
     rest.unshift(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
     cur = parent;
   }
-  return join(realpathSync(cur), ...rest);
+  return join(realExisting(cur), ...rest);
 }
 
 export class Access {
@@ -240,8 +296,8 @@ export class Access {
       throw new RunnerError("outside_work_dir", "Agent folder leaves the work folder");
     try {
       mkdirSync(root, { recursive: true, mode: 0o700 });
-      const resolved = realpathSync(root);
-      if (!inside(resolved, realpathSync(ws)))
+      const resolved = realExisting(root);
+      if (!inside(resolved, realExisting(ws)))
         throw new RunnerError("outside_work_dir", "Agent folder leaves the work folder");
       return resolved;
     } catch (err) {

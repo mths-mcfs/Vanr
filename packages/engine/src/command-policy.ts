@@ -1143,8 +1143,27 @@ function commandMatches(argv: readonly string[], prefix: string, exact = false):
   );
 }
 
-/** A normalized path without touching the disk: `a/./b/../c` becomes `a/c`; handles POSIX and Windows separators. */
-export function normalizePath(p: string): string {
+export type PathFlavor = "posix" | "win32";
+
+/**
+ * A normalized path without touching the disk: `a/./b/../c` becomes `a/c`.
+ * Under `"posix"` (default), backslashes remain literal filename characters; under `"win32"`,
+ * backslashes are normalized to `/` and drive roots (`C:/`) are recognized as absolute.
+ */
+export function normalizePath(p: string, flavor: PathFlavor = "posix"): string {
+  if (flavor === "posix") {
+    const abs = p.startsWith("/");
+    const out: string[] = [];
+    for (const seg of p.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (out.length && out.at(-1) !== "..") out.pop();
+        else if (!abs) out.push("..");
+      } else out.push(seg);
+    }
+    const s = out.join("/");
+    return abs ? `/${s}` : s || ".";
+  }
   const slash = p.replace(/\\/g, "/");
   const drive = /^[A-Za-z]:\//.exec(slash)?.[0];
   const abs = drive ? true : slash.startsWith("/");
@@ -1162,19 +1181,20 @@ export function normalizePath(p: string): string {
   return abs ? `/${s}` : s || ".";
 }
 
-const isAbsoluteNormalized = (p: string) => p.startsWith("/") || /^[a-z]:\//.test(p);
+const isAbsoluteNormalized = (p: string, flavor: PathFlavor) =>
+  flavor === "win32" ? p.startsWith("/") || /^[a-z]:\//.test(p) : p.startsWith("/");
 
 /**
  * A path rule matches the folder or the file and everything under it. Relative is from the agent's folder;
  * absolute, from the allowed folders. Relative against absolute can't be compared without the disk: it
  * returns `unknown`, and the caller asks.
  */
-function pathMatches(path: string, prefix: string): boolean | "unknown" {
-  const p = normalizePath(path);
-  const q = normalizePath(prefix);
-  if (isAbsoluteNormalized(p) !== isAbsoluteNormalized(q)) return "unknown";
+function pathMatches(path: string, prefix: string, flavor: PathFlavor = "posix"): boolean | "unknown" {
+  const p = normalizePath(path, flavor);
+  const q = normalizePath(prefix, flavor);
+  if (isAbsoluteNormalized(p, flavor) !== isAbsoluteNormalized(q, flavor)) return "unknown";
   if (q === "/" || q === ".") return true;
-  if (/^[a-z]:\/$/.test(q)) return p.startsWith(q);
+  if (flavor === "win32" && /^[a-z]:\/$/.test(q)) return p.startsWith(q);
   return p === q || p.startsWith(`${q}/`);
 }
 
@@ -1219,11 +1239,11 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
 }
 
 /** `write_file` and `import_file`: the same policy, through the path rules. */
-export function judgePath(path: string, policy: ApprovalPolicy): Verdict {
+export function judgePath(path: string, policy: ApprovalPolicy, flavor: PathFlavor = "posix"): Verdict {
   const { rules, mode } = policy;
   const ask = (why: AskWhy[]): Verdict => ({ kind: "ask", why, deletes: [], opaque: [] });
   const hits = (action: CommandRuleAction) =>
-    ruleFor(rules, "path", action).map((r) => [r, pathMatches(path, r.prefix)] as const);
+    ruleFor(rules, "path", action).map((r) => [r, pathMatches(path, r.prefix, flavor)] as const);
   const deny = hits("deny");
   const sure = deny.find(([, m]) => m === true);
   if (sure) return { kind: "deny", rule: sure[0] };

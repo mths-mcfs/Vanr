@@ -4,14 +4,20 @@
 // mandatory live OS sandbox (`bubblewrap`/`seatbelt`), atomic `FileJournal` snapshots, linear-time
 // interruptible `glob`/`grep` matchers, and `StreamMasker`.
 
-import { closeSync, type Dirent, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { closeSync, type Dir, type Dirent, lstatSync, mkdirSync, opendirSync } from "node:fs";
+import { opendir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type ApprovalPolicy, judgeCommand, judgePath, type Verdict } from "@vanr/engine/command-policy";
+import {
+  type ApprovalPolicy,
+  judgeCommand,
+  judgePath,
+  type PathFlavor,
+  type Verdict,
+} from "@vanr/engine/command-policy";
 import type { ApprovalPolicyFrame, NetworkPolicyFrame } from "@vanr/engine/runner-protocol";
 import { cutText } from "@vanr/engine/text";
 import { z } from "zod";
-import { inside, protectedPath, RunnerError, real } from "../access";
+import { inside, protectedPath, RunnerError, real, realExisting } from "../access";
 import { execOp, type OpContext } from "../ops";
 import { isolated } from "../sandbox";
 import {
@@ -215,9 +221,36 @@ function toPosix(p: string): string {
   return sep === "/" ? p : p.split(sep).join("/");
 }
 
-/** Normalizes any native host path into slash-delimited form for `command-policy.ts`'s `judgePath`. */
-function toPolicyPath(p: string): string {
-  return p.replace(/\\/g, "/");
+/** Formats a host path for `command-policy.ts`'s `judgePath`, preserving literal `\` on POSIX. */
+function toPolicyPath(p: string, flavor: PathFlavor): string {
+  return flavor === "win32" ? p.replace(/\\/g, "/") : p;
+}
+
+const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+
+/** Returns true if `index` splits a UTF-16 surrogate pair inside `text`. */
+function splitsSurrogatePair(text: string, index: number): boolean {
+  return (
+    index > 0 &&
+    index < text.length &&
+    isHighSurrogate(text.charCodeAt(index - 1)) &&
+    isLowSurrogate(text.charCodeAt(index))
+  );
+}
+
+/** Returns true if `s` contains any unpaired UTF-16 surrogate code unit. */
+function hasLoneSurrogate(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (isHighSurrogate(c)) {
+      if (i + 1 >= s.length || !isLowSurrogate(s.charCodeAt(i + 1))) return true;
+      i++;
+    } else if (isLowSurrogate(c)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function compareStrings(a: string, b: string): number {
@@ -226,7 +259,7 @@ function compareStrings(a: string, b: string): number {
 
 function realOrSelf(p: string): string {
   try {
-    return realpathSync(p);
+    return realExisting(p);
   } catch {
     return resolve(p);
   }
@@ -243,9 +276,9 @@ interface ScratchAudit {
 }
 
 /**
- * Audits `scratchDir` fail-closed: tracks file count, directory count, nesting depth, per-file
- * size, total size, symlinks/hardlinks/non-regular entries, and reports ANY inspection error
- * (e.g. `chmod 000` hiding contents) instead of ignoring it.
+ * Audits `scratchDir` fail-closed using bounded streaming (`opendirSync` on verified directory FDs):
+ * stops immediately on the first illegal entry, directory/depth/file/byte quota violation, or I/O error
+ * without materializing huge directories into memory.
  */
 function auditScratchDir(root: string): ScratchAudit {
   let bytes = 0;
@@ -256,75 +289,121 @@ function auditScratchDir(root: string): ScratchAudit {
   let illegalEntry: string | null = null;
   let auditError: string | null = null;
 
+  const snap = (): ScratchAudit => ({
+    bytes,
+    files,
+    dirs,
+    maxDepth,
+    maxFileBytes,
+    illegalEntry,
+    auditError,
+  });
+
   const queue: { dir: string; depth: number }[] = [{ dir: root, depth: 0 }];
   while (queue.length > 0) {
     const item = queue.shift() as { dir: string; depth: number };
     if (item.depth > maxDepth) maxDepth = item.depth;
-    if (item.depth > SCRATCH_MAX_DEPTH) {
-      return { bytes, files, dirs, maxDepth, maxFileBytes, illegalEntry, auditError };
-    }
+    if (item.depth > SCRATCH_MAX_DEPTH) return snap();
 
     let opened: ReturnType<typeof openDirectorySafe>;
     try {
       opened = openDirectorySafe(root, item.dir, relative(root, item.dir) || ".");
     } catch (err) {
       auditError = `Could not inspect scratchDir (${err instanceof Error ? err.message : String(err)})`;
-      return { bytes, files, dirs, maxDepth, maxFileBytes, illegalEntry, auditError };
+      return snap();
     }
 
     try {
-      let entries: Dirent[];
+      let dirHandle: Dir;
       try {
-        entries = readdirSync(opened.anchor, { withFileTypes: true });
+        dirHandle = opendirSync(opened.anchor);
       } catch (err) {
         auditError = `Could not list scratchDir (${err instanceof Error ? err.message : String(err)})`;
-        return { bytes, files, dirs, maxDepth, maxFileBytes, illegalEntry, auditError };
+        return snap();
       }
-      for (const e of entries) {
-        const name = String(e.name);
-        const full = join(item.dir, name);
-        const childAnchor = join(opened.anchor, name);
-        let st: ReturnType<typeof lstatSync>;
+      try {
+        while (true) {
+          let e: Dirent | null;
+          try {
+            e = dirHandle.readSync();
+          } catch (err) {
+            auditError = `Could not read scratchDir (${err instanceof Error ? err.message : String(err)})`;
+            return snap();
+          }
+          if (e === null) break;
+          const name = String(e.name);
+          const full = join(item.dir, name);
+          const childAnchor = join(opened.anchor, name);
+          let st: ReturnType<typeof lstatSync>;
+          try {
+            st = lstatSync(childAnchor);
+          } catch (err) {
+            auditError = `Could not stat scratch entry ${relative(root, full)} (${err instanceof Error ? err.message : String(err)})`;
+            return snap();
+          }
+          if (st.isSymbolicLink()) {
+            illegalEntry = `symlink ${relative(root, full)}`;
+            return snap();
+          }
+          if (st.isDirectory()) {
+            dirs++;
+            const childDepth = item.depth + 1;
+            if (childDepth > maxDepth) maxDepth = childDepth;
+            if (dirs > SCRATCH_MAX_DIRS || childDepth > SCRATCH_MAX_DEPTH) return snap();
+            queue.push({ dir: full, depth: childDepth });
+          } else if (st.isFile()) {
+            if (st.nlink > 1) {
+              illegalEntry = `hard link ${relative(root, full)}`;
+              return snap();
+            }
+            files++;
+            bytes += st.size;
+            if (st.size > maxFileBytes) maxFileBytes = st.size;
+            if (
+              files > SCRATCH_MAX_FILES ||
+              maxFileBytes > SCRATCH_FILE_MAX_BYTES ||
+              bytes > SCRATCH_TOTAL_MAX_BYTES
+            ) {
+              return snap();
+            }
+          } else {
+            illegalEntry = `non-regular file ${relative(root, full)}`;
+            return snap();
+          }
+        }
+      } finally {
         try {
-          st = lstatSync(childAnchor);
-        } catch (err) {
-          auditError = `Could not stat scratch entry ${relative(root, full)} (${err instanceof Error ? err.message : String(err)})`;
-          return { bytes, files, dirs, maxDepth, maxFileBytes, illegalEntry, auditError };
-        }
-        if (st.isSymbolicLink()) {
-          illegalEntry ??= `symlink ${relative(root, full)}`;
-          continue;
-        }
-        if (st.isDirectory()) {
-          dirs++;
-          if (dirs > SCRATCH_MAX_DIRS) {
-            return {
-              bytes,
-              files,
-              dirs,
-              maxDepth: Math.max(maxDepth, item.depth + 1),
-              maxFileBytes,
-              illegalEntry,
-              auditError,
-            };
-          }
-          queue.push({ dir: full, depth: item.depth + 1 });
-        } else if (st.isFile()) {
-          if (st.nlink > 1) {
-            illegalEntry ??= `hard link ${relative(root, full)}`;
-          }
-          files++;
-          bytes += st.size;
-          if (st.size > maxFileBytes) maxFileBytes = st.size;
-        } else {
-          illegalEntry ??= `non-regular file ${relative(root, full)}`;
+          dirHandle.closeSync();
+        } catch {
+          // ignore close error
         }
       }
     } finally {
       closeSync(opened.fd);
     }
   }
-  return { bytes, files, dirs, maxDepth, maxFileBytes, illegalEntry, auditError };
+  return snap();
+}
+
+/**
+ * Checks whether a `ScratchAudit` failed or short-circuited on any existing violation.
+ * Because `auditScratchDir` stops early on the first limit breach, callers MUST reject
+ * any existing violation before treating `usage.bytes`/`usage.files`/`usage.dirs` as full totals.
+ */
+function scratchAuditViolation(usage: ScratchAudit): CallReply | null {
+  if (usage.auditError) return toolError("tool-error", usage.auditError);
+  if (usage.illegalEntry) return denyError("not_allowed", `Disallowed scratch entry (${usage.illegalEntry})`);
+  if (usage.dirs > SCRATCH_MAX_DIRS)
+    return toolError("too_large", `scratchDir exceeds ${SCRATCH_MAX_DIRS} directories`);
+  if (usage.maxDepth > SCRATCH_MAX_DEPTH)
+    return toolError("too_large", `scratchDir exceeds directory depth limit (${SCRATCH_MAX_DEPTH})`);
+  if (usage.maxFileBytes > SCRATCH_FILE_MAX_BYTES)
+    return toolError("too_large", `scratchDir exceeds per-file limit (${SCRATCH_FILE_MAX_BYTES} bytes)`);
+  if (usage.files > SCRATCH_MAX_FILES)
+    return toolError("too_large", `scratchDir exceeds ${SCRATCH_MAX_FILES} files`);
+  if (usage.bytes > SCRATCH_TOTAL_MAX_BYTES)
+    return toolError("too_large", `scratchDir exceeds ${SCRATCH_TOTAL_MAX_BYTES} bytes`);
+  return null;
 }
 
 function resetScratchDir(dir: string): void {
@@ -384,6 +463,8 @@ export interface RunnerCodeHostOptions {
   readonly deadlineMs: number;
   readonly masks: () => [string, string][];
   readonly maxReadSourceBytes?: number;
+  readonly maxWalkEntries?: number;
+  readonly pathFlavor?: PathFlavor;
 }
 
 /**
@@ -394,6 +475,7 @@ export class RunnerCodeHost {
   readonly #ctx: OpContext;
   readonly #agentRoot: string;
   readonly #realScratchDir: string;
+  readonly #pathFlavor: PathFlavor;
   readonly #effectivePolicy: ApprovalPolicy;
   readonly #anchoredPolicy: ApprovalPolicy;
   readonly #anchoredRawPathRules: readonly {
@@ -405,6 +487,7 @@ export class RunnerCodeHost {
   readonly #deadlineMs: number;
   readonly #masks: () => [string, string][];
   readonly #maxReadSourceBytes: number;
+  readonly #maxWalkEntries: number;
   readonly #journal = new FileJournal();
   readonly #blockedHosts = new Set<string>();
   #readExternal = false;
@@ -414,6 +497,7 @@ export class RunnerCodeHost {
     this.#ctx = opts.ctx;
     this.#agentRoot = opts.ctx.access.agentRoot(opts.ctx.agent);
     this.#realScratchDir = real(opts.scratchDir);
+    this.#pathFlavor = opts.pathFlavor ?? (process.platform === "win32" ? "win32" : "posix");
     // Never trust a caller claiming sandboxed=true when the runner's actual sandbox is off or unavailable.
     const runnerSandboxed = isolated(opts.ctx.sandbox.status()) && process.platform !== "win32";
     this.#effectivePolicy = {
@@ -422,10 +506,14 @@ export class RunnerCodeHost {
       sandboxed: (opts.policy?.sandboxed ?? runnerSandboxed) && runnerSandboxed,
     };
     const anchorNative = (p: string) => {
-      const cleaned = p.replace(/\\/g, "/");
-      return isAbsolute(p) || /^[A-Za-z]:\//.test(cleaned)
-        ? resolve(p)
-        : resolve(this.#agentRoot, cleaned.replace(/^\/?workspace\//, ""));
+      if (this.#pathFlavor === "win32") {
+        const cleaned = p.replace(/\\/g, "/");
+        return isAbsolute(p) || /^[A-Za-z]:\//.test(cleaned)
+          ? resolve(p)
+          : resolve(this.#agentRoot, cleaned.replace(/^\/?workspace\//, ""));
+      }
+      // On POSIX, backslashes are literal filename characters — never rewrite them to `/`.
+      return isAbsolute(p) ? resolve(p) : resolve(this.#agentRoot, p.replace(/^\/?workspace\//, ""));
     };
     this.#anchoredRawPathRules = this.#effectivePolicy.rules
       .filter((r) => r.kind === "path")
@@ -437,7 +525,7 @@ export class RunnerCodeHost {
     this.#anchoredPolicy = {
       ...this.#effectivePolicy,
       rules: this.#effectivePolicy.rules.map((r) =>
-        r.kind === "path" ? { ...r, prefix: toPolicyPath(anchorNative(r.prefix)) } : r,
+        r.kind === "path" ? { ...r, prefix: toPolicyPath(anchorNative(r.prefix), this.#pathFlavor) } : r,
       ),
     };
     this.#network = opts.network ?? NO_NETWORK;
@@ -447,6 +535,7 @@ export class RunnerCodeHost {
       16,
       Math.min(READ_MAX_SOURCE_BYTES, opts.maxReadSourceBytes ?? READ_MAX_SOURCE_BYTES),
     );
+    this.#maxWalkEntries = Math.max(1, Math.min(GLOB_WALK_MAX, opts.maxWalkEntries ?? GLOB_WALK_MAX));
   }
 
   get readExternal(): boolean {
@@ -565,7 +654,7 @@ export class RunnerCodeHost {
   }
 
   #judgeCanonicalPath(path: string): Verdict {
-    return judgePath(toPolicyPath(path), this.#anchoredPolicy);
+    return judgePath(toPolicyPath(path, this.#pathFlavor), this.#anchoredPolicy, this.#pathFlavor);
   }
 
   /**
@@ -696,64 +785,75 @@ export class RunnerCodeHost {
       }
 
       try {
-        let entries: Dirent[];
+        let dirStream: Dir;
         try {
-          entries = await readdir(openedDir.anchor, { withFileTypes: true });
+          dirStream = await opendir(openedDir.anchor);
         } catch {
           continue;
         }
-        this.#assertLive(callSignal);
-        verifyDirectoryFdContinuity(openedDir.fd, openedDir.stat, dir, root, relative(root, dir) || ".");
-
-        // Mask visible names BEFORE sorting so raw secret-bearing filenames cannot leak ordering.
-        const named = entries.map((e) => {
-          const name = String(e.name);
-          return { entry: e, name, maskedName: maskSecrets(name, masks) };
-        });
-        named.sort((a, b) => compareStrings(a.maskedName, b.maskedName));
-
-        for (const item of named) {
-          seen++;
-          if (seen > opts.maxEntries) {
-            truncated = true;
-            return { files: out, truncated };
-          }
-          if (seen % 64 === 0) {
-            this.#assertLive(callSignal);
-            if (performance.now() - lastYield >= HOST_YIELD_MS) {
-              await yieldMacrotask();
-              lastYield = performance.now();
+        const subdirs: { full: string; maskedName: string }[] = [];
+        try {
+          verifyDirectoryFdContinuity(openedDir.fd, openedDir.stat, dir, root, relative(root, dir) || ".");
+          let batchCount = 0;
+          while (true) {
+            if (batchCount % 32 === 0) {
               this.#assertLive(callSignal);
+              if (performance.now() - lastYield >= HOST_YIELD_MS) {
+                await yieldMacrotask();
+                lastYield = performance.now();
+                this.#assertLive(callSignal);
+              }
+            }
+            let e: Dirent | null;
+            try {
+              e = await dirStream.read();
+            } catch {
+              break;
+            }
+            if (e === null) break;
+            batchCount++;
+            seen++;
+            // Enforce enumeration bound BEFORE materializing, masking, or sorting wide directories.
+            if (seen > opts.maxEntries) {
+              truncated = true;
+              return { files: out, truncated };
+            }
+
+            const name = String(e.name);
+            if (opts.skipNodeModules && name === "node_modules") continue;
+            if (name === ".git") continue;
+            if (e.isSymbolicLink()) continue;
+
+            const full = join(dir, name);
+            if (!inside(full, root)) continue;
+            if (secrets.has(full)) continue;
+            if (this.#checkReadPathPolicy(full)) continue;
+
+            const childAnchor = join(openedDir.anchor, name);
+            let st: ReturnType<typeof lstatSync>;
+            try {
+              st = lstatSync(childAnchor, { bigint: true });
+            } catch {
+              continue;
+            }
+            if (st.isSymbolicLink()) continue;
+            if (st.isDirectory()) {
+              const key = `${st.dev}:${st.ino}`;
+              if (visitedDirs.has(key)) continue;
+              visitedDirs.add(key);
+              subdirs.push({ full, maskedName: maskSecrets(name, masks) });
+            } else if (st.isFile() && st.nlink === 1n) {
+              const safeRel = maskSecrets(toPosix(relative(baseDir, full)), masks);
+              out.push({ full, root, safeRel });
             }
           }
-          const { entry: e, name } = item;
-          if (opts.skipNodeModules && name === "node_modules") continue;
-          if (name === ".git") continue;
-          if (e.isSymbolicLink()) continue;
-
-          const full = join(dir, name);
-          if (!inside(full, root)) continue;
-          if (secrets.has(full)) continue;
-          if (this.#checkReadPathPolicy(full)) continue;
-
-          const childAnchor = join(openedDir.anchor, name);
-          let st: ReturnType<typeof lstatSync>;
-          try {
-            st = lstatSync(childAnchor, { bigint: true });
-          } catch {
-            continue;
-          }
-          if (st.isSymbolicLink()) continue;
-          if (st.isDirectory()) {
-            const key = `${st.dev}:${st.ino}`;
-            if (visitedDirs.has(key)) continue;
-            visitedDirs.add(key);
-            queue.push(full);
-          } else if (st.isFile() && st.nlink === 1n) {
-            const safeRel = maskSecrets(toPosix(relative(baseDir, full)), masks);
-            out.push({ full, root, safeRel });
-          }
+        } finally {
+          await dirStream.close().catch(() => {});
         }
+        this.#assertLive(callSignal);
+        // Sort only the bounded collected subdirectories strictly by their masked visible name.
+        subdirs.sort((a, b) => compareStrings(a.maskedName, b.maskedName));
+        for (const sub of subdirs) queue.push(sub.full);
       } finally {
         closeSync(openedDir.fd);
       }
@@ -866,7 +966,7 @@ export class RunnerCodeHost {
       verifiedBase,
       root,
       masks,
-      { skipNodeModules, maxEntries: GLOB_WALK_MAX },
+      { skipNodeModules, maxEntries: this.#maxWalkEntries },
       callSignal,
     );
 
@@ -954,7 +1054,7 @@ export class RunnerCodeHost {
         masks,
         {
           skipNodeModules: !(args.glob?.includes("node_modules") ?? false),
-          maxEntries: GLOB_WALK_MAX,
+          maxEntries: this.#maxWalkEntries,
         },
         callSignal,
       );
@@ -1125,9 +1225,8 @@ export class RunnerCodeHost {
     if (isScratch) {
       const existingSize = existingBytes ? existingBytes.byteLength : 0;
       const usage = auditScratchDir(this.#realScratchDir);
-      if (usage.auditError) return toolError("tool-error", usage.auditError);
-      if (usage.illegalEntry)
-        return denyError("not_allowed", `Disallowed scratch entry (${usage.illegalEntry})`);
+      const violation = scratchAuditViolation(usage);
+      if (violation) return violation;
       const relParts = relative(this.#realScratchDir, targetPath).split(sep).filter(Boolean);
       const targetDepth = Math.max(0, relParts.length - 1);
       if (targetDepth > SCRATCH_MAX_DEPTH) {
@@ -1255,6 +1354,13 @@ export class RunnerCodeHost {
     // Recheck per-call cancellation and deadline immediately after awaiting masks.
     this.#assertLive(callSignal);
 
+    if (hasLoneSurrogate(args.oldText) || hasLoneSurrogate(args.newText)) {
+      return toolError(
+        "invalid-args",
+        "oldText and newText must contain valid Unicode scalar values (no unpaired surrogates)",
+      );
+    }
+
     // Run ALL visible match/count/error decisions strictly on the masked text so `edit` can NEVER
     // act as a secret-probing oracle or leak raw match counts.
     const { masked, segments } = maskSecretsWithSpans(raw, masks);
@@ -1263,8 +1369,13 @@ export class RunnerCodeHost {
     while (searchFrom <= masked.length - args.oldText.length) {
       const idx = masked.indexOf(args.oldText, searchFrom);
       if (idx === -1) break;
-      matches.push({ start: idx, end: idx + args.oldText.length });
-      searchFrom = idx + args.oldText.length;
+      const end = idx + args.oldText.length;
+      if (splitsSurrogatePair(masked, idx) || splitsSurrogatePair(masked, end)) {
+        searchFrom = idx + 1;
+        continue;
+      }
+      matches.push({ start: idx, end });
+      searchFrom = end;
     }
 
     const safeDisplay = maskSecrets(args.path, masks);
@@ -1281,6 +1392,11 @@ export class RunnerCodeHost {
     if (!rawEdits) {
       return denyError("not_allowed", "Cannot edit text overlapping a masked secret span");
     }
+    for (const span of rawEdits) {
+      if (splitsSurrogatePair(raw, span.rawStart) || splitsSurrogatePair(raw, span.rawEnd)) {
+        return toolError("invalid-args", "Edit boundary cannot split a UTF-16 surrogate pair");
+      }
+    }
 
     // Check exact expected UTF-8 byte size BEFORE allocating or encoding the replacement output.
     const oldUtf8Bytes = Buffer.byteLength(args.oldText, "utf8");
@@ -1290,12 +1406,13 @@ export class RunnerCodeHost {
       return toolError("too_large", `Edited file exceeds ${maxBytes} bytes`);
     }
 
+    let scratchUsageBytes = 0;
     if (isScratch) {
       const usage = auditScratchDir(this.#realScratchDir);
-      if (usage.auditError) return toolError("tool-error", usage.auditError);
-      if (usage.illegalEntry)
-        return denyError("not_allowed", `Disallowed scratch entry (${usage.illegalEntry})`);
-      if (usage.bytes - rawBytes.byteLength + expectedOutBytes > SCRATCH_TOTAL_MAX_BYTES) {
+      const violation = scratchAuditViolation(usage);
+      if (violation) return violation;
+      scratchUsageBytes = usage.bytes;
+      if (scratchUsageBytes - rawBytes.byteLength + expectedOutBytes > SCRATCH_TOTAL_MAX_BYTES) {
         return toolError("too_large", `scratchDir exceeds ${SCRATCH_TOTAL_MAX_BYTES} bytes`);
       }
     }
@@ -1310,6 +1427,13 @@ export class RunnerCodeHost {
     const outBytes = Buffer.from(parts.join(""), "utf8");
     if (outBytes.byteLength > maxBytes) {
       return toolError("too_large", `Edited file exceeds ${maxBytes} bytes`);
+    }
+    // Enforce scratch total quota against the actual encoded UTF-8 byte count before committing.
+    if (
+      isScratch &&
+      scratchUsageBytes - rawBytes.byteLength + outBytes.byteLength > SCRATCH_TOTAL_MAX_BYTES
+    ) {
+      return toolError("too_large", `scratchDir exceeds ${SCRATCH_TOTAL_MAX_BYTES} bytes`);
     }
 
     const commitJournal = isScratch
@@ -1460,15 +1584,15 @@ export class RunnerCodeHost {
       resetScratchDir(this.#realScratchDir);
       return toolError("tool-error", preAudit.auditError);
     }
-    if (
-      preAudit.files > SCRATCH_MAX_FILES ||
-      preAudit.dirs > SCRATCH_MAX_DIRS ||
-      preAudit.maxDepth > SCRATCH_MAX_DEPTH ||
-      preAudit.bytes > SCRATCH_TOTAL_MAX_BYTES ||
-      preAudit.maxFileBytes > SCRATCH_FILE_MAX_BYTES
-    ) {
-      return toolError("too_large", "scratchDir quota already exceeded");
+    if (preAudit.illegalEntry) {
+      resetScratchDir(this.#realScratchDir);
+      return denyError(
+        "not_allowed",
+        `Disallowed scratch entry (${preAudit.illegalEntry}); scratchDir reset`,
+      );
     }
+    const preViolation = scratchAuditViolation(preAudit);
+    if (preViolation) return preViolation;
 
     const remainingMs = this.#deadlineMs - Date.now();
     if (remainingMs <= 0) return toolError("timeout", "No time remaining for bash command");

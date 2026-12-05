@@ -13,7 +13,7 @@ import {
   MAX_CODE_MODE_LOGS,
   type NetworkPolicyFrame,
 } from "@vanr/engine/runner-protocol";
-import { inside, RunnerError, real } from "../access";
+import { inside, RunnerError, realExisting } from "../access";
 import type { OpContext } from "../ops";
 import { maskSecrets } from "../secrets";
 import { forceRemoveTree } from "./fs-safe";
@@ -37,12 +37,30 @@ export interface CodeModeExtraOptions {
   readonly sandbox?: RunnerCodeSandboxOptions;
   readonly memoryBytes?: number;
   readonly maxReadSourceBytes?: number;
+  readonly maxWalkEntries?: number;
+}
+
+function requireExistingRealDir(path: string, label: string): string {
+  let canonical: string;
+  try {
+    canonical = realExisting(path);
+    if (!statSync(canonical).isDirectory()) {
+      throw new Error("not a directory");
+    }
+  } catch {
+    throw new RunnerError(
+      "sandbox_not_ready",
+      `Cannot isolate scratchDir: ${label} is missing or not a directory`,
+    );
+  }
+  return canonical;
 }
 
 /**
- * Creates an isolated per-execution `scratchDir` strictly disjoint from `runnerHome`, `agentRoot`,
- * and every allowed workspace folder. Tries `tmpdir()` followed by system temp fallbacks and fails
- * closed if no isolated parent outside those locations can be created.
+ * Creates an isolated per-execution `scratchDir` strictly disjoint from verified existing
+ * `runnerHome`, `agentRoot`, and every allowed workspace folder. Tries `tmpdir()` followed by
+ * system temp fallbacks and fails closed if any required root is invalid or no isolated parent
+ * outside those locations can be created.
  */
 export function createIsolatedScratchDir(
   runnerHome: string,
@@ -50,14 +68,18 @@ export function createIsolatedScratchDir(
   extraForbidden: readonly string[] = [],
   candidates: readonly string[] = [tmpdir(), "/tmp", "/var/tmp"],
 ): string {
-  const forbidden = [runnerHome, agentRoot, ...extraForbidden].map((p) => real(p));
+  const forbidden = [
+    requireExistingRealDir(runnerHome, "runnerHome"),
+    requireExistingRealDir(agentRoot, "agentRoot"),
+    ...extraForbidden.map((p) => requireExistingRealDir(p, "allowed workspace folder")),
+  ];
   const overlapsForbidden = (dir: string) => forbidden.some((f) => inside(dir, f) || inside(f, dir));
 
   const seenParents = new Set<string>();
   for (const rawParent of candidates) {
     let parentReal: string;
     try {
-      parentReal = real(rawParent);
+      parentReal = realExisting(rawParent);
       if (!statSync(parentReal).isDirectory()) continue;
     } catch {
       continue;
@@ -80,7 +102,8 @@ export function createIsolatedScratchDir(
     }
     let canonical: string;
     try {
-      canonical = real(created);
+      canonical = realExisting(created);
+      if (!statSync(canonical).isDirectory()) throw new Error("not a directory");
     } catch {
       forceRemoveTree(created);
       continue;
@@ -135,6 +158,7 @@ export async function runCodeMode(
     deadlineMs,
     masks: combinedMasks,
     maxReadSourceBytes: extra.maxReadSourceBytes,
+    maxWalkEntries: extra.maxWalkEntries,
   });
 
   const maxLogEntries = Math.min(MAX_CODE_MODE_LOGS, extra.sandbox?.maxLogEntries ?? MAX_CODE_MODE_LOGS);

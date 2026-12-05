@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sealSecret } from "@vanr/contract";
-import { judgePath, normalizePath } from "@vanr/engine/command-policy";
+import { judgeCommand, judgePath, normalizePath } from "@vanr/engine/command-policy";
 import {
   type ApprovalPolicyFrame,
   type CodeModeResult,
@@ -35,6 +35,7 @@ import { maskBytesPrefix, SecretStore } from "../secrets";
 import {
   atomicWriteFileSafe,
   ConcurrentFileConflictError,
+  ensureParentDirsSafe,
   fileModeBits,
   sha256Hex,
   unlinkVerifiedFileSafe,
@@ -1214,21 +1215,21 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
 
 describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)", () => {
   test("Round 2 #2: manual-mode mounts reject symlinked/file/protected allow targets and command-policy handles backslash paths", async () => {
-    // 1. Platform-aware path matching in command-policy.ts.
-    expect(normalizePath("C:\\Work\\Agent\\secrets\\k.txt")).toBe("c:/Work/Agent/secrets/k.txt");
+    // 1. Platform-aware path matching in command-policy.ts (explicit win32 flavor vs POSIX default).
+    expect(normalizePath("C:\\Work\\Agent\\secrets\\k.txt", "win32")).toBe("c:/Work/Agent/secrets/k.txt");
     const winPolicy = {
       mode: "auto" as const,
       sandboxed: true,
       rules: [{ kind: "path" as const, prefix: "C:\\Work\\Agent\\secrets", action: "deny" as const }],
     };
-    expect(judgePath("c:/Work/Agent/secrets/k.txt", winPolicy).kind).toBe("deny");
-    expect(judgePath("C:\\Work\\Agent\\secrets2\\k.txt", winPolicy).kind).toBe("run");
+    expect(judgePath("c:/Work/Agent/secrets/k.txt", winPolicy, "win32").kind).toBe("deny");
+    expect(judgePath("C:\\Work\\Agent\\secrets2\\k.txt", winPolicy, "win32").kind).toBe("run");
     const relWinPolicy = {
       mode: "auto" as const,
       sandboxed: true,
       rules: [{ kind: "path" as const, prefix: "secrets\\sub", action: "deny" as const }],
     };
-    expect(judgePath("secrets/sub/a.txt", relWinPolicy).kind).toBe("deny");
+    expect(judgePath("secrets/sub/a.txt", relWinPolicy, "win32").kind).toBe("deny");
 
     // 2. Manual-mode mount selection rejects symlinks (both escaping and pointing to denied dirs),
     //    regular files, and protected escalation directories, mounting ONLY real authorized dirs.
@@ -1522,5 +1523,191 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
     expect(res.kind).toBe("ok");
     const v = JSON.parse(res.result as string);
     expect(v.matches.map((m: { line: number }) => m.line)).toEqual([1, 2]);
+  });
+});
+
+describe("Runner Local Code Mode: Round 3 hardening regressions (Findings 1-5)", () => {
+  test("Round 3 #1: POSIX flavor preserves literal backslashes in filenames and exact command paths; win32 normalizes backslashes", async () => {
+    // Default (POSIX) preserves literal backslashes verbatim; win32 normalizes them.
+    expect(normalizePath("safe\\..\\deny")).toBe("safe\\..\\deny");
+    expect(normalizePath("safe\\..\\deny", "posix")).toBe("safe\\..\\deny");
+    expect(normalizePath("safe\\..\\deny", "win32")).toBe("deny");
+    expect(normalizePath("/opt/a\\b/tool", "posix")).toBe("/opt/a\\b/tool");
+
+    // Exact POSIX executable-path allow rules must NOT conflate `\` with `/`.
+    const cmdPolicy = {
+      mode: "manual" as const,
+      sandboxed: true,
+      rules: [{ kind: "command" as const, prefix: "/opt/a/tool", action: "allow" as const }],
+    };
+    expect(judgeCommand("/opt/a/tool", cmdPolicy).kind).toBe("run");
+    expect(judgeCommand("/opt/a\\tool", cmdPolicy).kind).toBe("ask");
+
+    // End-to-end POSIX filesystem test with literal backslash filenames.
+    if (process.platform !== "win32") {
+      const { ctx, root } = makeEnv();
+      writeFileSync(join(root, "safe\\..\\deny"), "LITERAL-BACKSLASH-SAFE\n");
+      mkdirSync(join(root, "deny"), { recursive: true });
+      writeFileSync(join(root, "deny", "real.txt"), "DENIED-DIR-FILE\n");
+      writeFileSync(join(root, "foo\\bar.txt"), "DENIED-LITERAL-BACKSLASH\n");
+      mkdirSync(join(root, "foo"), { recursive: true });
+      writeFileSync(join(root, "foo", "bar.txt"), "ALLOWED-SUBDIR-FILE\n");
+
+      const res = await runCm(
+        ctx,
+        `
+        const tryRead = async (p) => {
+          try { return (await read(p)).content.trim(); }
+          catch (e) { return e.name + ":" + e.code; }
+        };
+        return {
+          safeBackslash: await tryRead("safe\\\\..\\\\deny"),
+          realDenied: await tryRead("deny/real.txt"),
+          deniedBackslash: await tryRead("foo\\\\bar.txt"),
+          allowedSubdir: await tryRead("foo/bar.txt"),
+        };
+        `,
+        {
+          policy: {
+            mode: "auto",
+            sandboxed: true,
+            rules: [
+              { kind: "path", prefix: "deny", action: "deny" },
+              { kind: "path", prefix: "foo\\bar.txt", action: "deny" },
+            ],
+          },
+        },
+      );
+      expect(res.kind).toBe("ok");
+      expect(JSON.parse(res.result as string)).toEqual({
+        safeBackslash: "LITERAL-BACKSLASH-SAFE",
+        realDenied: "PermissionDenied:policy_denied",
+        deniedBackslash: "PermissionDenied:policy_denied",
+        allowedSubdir: "ALLOWED-SUBDIR-FILE",
+      });
+    }
+  });
+
+  test("Round 3 #2: streaming opendir walk enforces maxWalkEntries before full materialization and honors mid-walk cancellation", async () => {
+    const { ctx, root } = makeEnv();
+    for (let i = 0; i < 120; i++) {
+      writeFileSync(join(root, `entry-${String(i).padStart(3, "0")}.txt`), `line-${i}\n`);
+    }
+
+    const bounded = await runCm(ctx, `return await glob("*.txt");`, {
+      extra: { maxWalkEntries: 15 },
+    });
+    expect(bounded.kind).toBe("ok");
+    const v = JSON.parse(bounded.result as string);
+    expect(v.truncated).toBe(true);
+    expect(v.matches.length).toBeLessThanOrEqual(15);
+
+    // Mid-walk cancellation aborts cleanly during streaming enumeration.
+    const scratch = mkdtempSync(join(tmpdir(), "cm-r3-walk-"));
+    try {
+      const abortCtrl = new AbortController();
+      const host = new RunnerCodeHost({
+        ctx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      abortCtrl.abort();
+      const reply = await host.dispatch("glob", { pattern: "*.txt" }, abortCtrl.signal);
+      expect(reply).toMatchObject({ ok: false, error: { code: "cancelled" } });
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("Round 3 #3: createIsolatedScratchDir fails closed on missing/non-dir roots and auditScratchDir short-circuits on file quota", async () => {
+    const { ctx, root } = makeEnv();
+    const missingRunner = join(baseDir, "does-not-exist-runner-home");
+    const missingAgent = join(baseDir, "does-not-exist-agent-root");
+    const regularFile = join(root, "not-a-dir.txt");
+    writeFileSync(regularFile, "file");
+
+    expect(() => createIsolatedScratchDir(missingRunner, root)).toThrow(/runnerHome/);
+    expect(() => createIsolatedScratchDir(sharedHome, missingAgent)).toThrow(/agentRoot/);
+    expect(() => createIsolatedScratchDir(regularFile, root)).toThrow(/runnerHome/);
+    expect(() => createIsolatedScratchDir(sharedHome, root, [missingAgent])).toThrow(/allowed workspace/);
+
+    // Bash creating > 200 files triggers streaming short-circuit audit rejection and resets scratchDir.
+    const fileCap = await runCm(
+      ctx,
+      `
+      const files = Array.from({ length: 220 }, (_, i) => scratchDir + "/f" + i).join(" ");
+      const err = await bash("touch " + files)
+        .then(() => "ALLOWED")
+        .catch((e) => e.name + ":" + e.code);
+      const after = await glob("*", { path: scratchDir });
+      return { err, after: after.matches };
+      `,
+    );
+    expect(fileCap.kind).toBe("ok");
+    expect(JSON.parse(fileCap.result as string)).toEqual({
+      err: "ToolError:too_large",
+      after: [],
+    });
+  });
+
+  test("Round 3 #4: ensureParentDirsSafe rolls back partially created parent directories on mid-walk cancel/throw", () => {
+    const { root } = makeEnv();
+    const target = join(root, "partial-a", "partial-b", "partial-c", "file.txt");
+    let step = 0;
+    expect(() =>
+      ensureParentDirsSafe(root, target, "partial-a/partial-b/partial-c/file.txt", () => {
+        step++;
+        // Allow `partial-a` to be created, then cancel before creating `partial-b`.
+        if (step === 2) throw new Error("canceled-mid-mkdir");
+      }),
+    ).toThrow("canceled-mid-mkdir");
+    // The partially created `partial-a` directory MUST be rolled back cleanly!
+    expect(existsSync(join(root, "partial-a"))).toBe(false);
+  });
+
+  test("Round 3 #5: edit rejects lone UTF-16 surrogates / split surrogate pairs and checks scratch quota on actual encoded bytes", async () => {
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "emoji.txt"), "😀hello😀\n");
+
+    const res = await runCm(
+      ctx,
+      `
+      const loneOld = await edit("emoji.txt", "\\uD83D", "x").catch((e) => e.name + ":" + e.code);
+      const loneNew = await edit("emoji.txt", "hello", "a\\uDE00b").catch((e) => e.name + ":" + e.code);
+      const validEmoji = await edit("emoji.txt", "😀hello😀", "🎉world🎉");
+      const after = await read("emoji.txt");
+
+      // Scratch emoji edit that pushes a 1 MiB scratch file past SCRATCH_FILE_MAX_BYTES when encoded as UTF-8.
+      await write(scratchDir + "/s.txt", "a".repeat(300_000));
+      const scratchTooBig = await edit(scratchDir + "/s.txt", "a", "😀", { replaceAll: true })
+        .then(() => "ALLOWED")
+        .catch((e) => e.name + ":" + e.code);
+
+      // Scratch emoji edit under per-file cap that pushes total scratchDir usage past 10 MiB.
+      // Keep each write under the 512 KiB per-call IPC JSON argument cap (25 * 400_000 = 10_000_000 bytes).
+      for (let i = 0; i < 25; i++) {
+        await write(scratchDir + "/pad-" + i + ".txt", "x".repeat(400_000));
+      }
+      await write(scratchDir + "/tip.txt", "MARKER" + "b".repeat(500) + "c".repeat(184_494));
+      const scratchTotalTooBig = await edit(
+        scratchDir + "/tip.txt",
+        "MARKER" + "b".repeat(500),
+        "MARKER" + "😀".repeat(500),
+      )
+        .then(() => "ALLOWED")
+        .catch((e) => e.name + ":" + e.code);
+      return { loneOld, loneNew, validEmoji, after: after.content, scratchTooBig, scratchTotalTooBig };
+      `,
+    );
+    expect(res.kind).toBe("ok");
+    const v = JSON.parse(res.result as string);
+    expect(v.loneOld).toBe("ToolError:invalid-args");
+    expect(v.loneNew).toBe("ToolError:invalid-args");
+    expect(v.validEmoji).toMatchObject({ replacements: 1 });
+    expect(v.after).toBe("🎉world🎉\n");
+    expect(v.scratchTooBig).toBe("ToolError:too_large");
+    expect(v.scratchTotalTooBig).toBe("ToolError:too_large");
   });
 });
