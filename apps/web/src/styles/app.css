@@ -283,6 +283,22 @@
     border-radius: 0;
   }
 
+  /* Inside the native desktop window, the OS frame owns the outer chrome. */
+  .frame[data-desktop="true"] {
+    --_gap: 0px;
+    padding: 0;
+    background-color: var(--vr-bg-sunken);
+    background-image: var(--vr-grain-chrome);
+  }
+
+  .frame[data-desktop="true"] .frame__sheet {
+    border-bottom-right-radius: 0;
+  }
+
+  .frame[data-desktop="true"][data-desktop-platform="macos"] .frame__header {
+    padding-inline-start: var(--vr-space-3);
+  }
+
   /* ---------- Tabs ---------- */
 
   .tabs {

@@ -1,5 +1,7 @@
 // Electrobun 2.x desktop packaging config for Vanr.
-// Uses native OS webviews (no bundled CEF) and local open-source builds with no paid auto-updater service.
+// Uses native OS webviews (no bundled CEF), bundles the setup/pairing view and embedded
+// vanr-runner.mjs resource, disables unawaited exitOnLastWindowClosed, and disables paid/built-in
+// desktop auto-updaters (D5-5).
 
 export interface ElectrobunDesktopConfig {
   readonly app: {
@@ -11,7 +13,7 @@ export interface ElectrobunDesktopConfig {
     readonly bun: {
       readonly entrypoint: string;
     };
-    readonly views: Record<string, never>;
+    readonly views: Record<string, { readonly entrypoint: string }>;
     readonly copy: Record<string, string>;
     readonly mac: {
       readonly bundleCEF: boolean;
@@ -25,6 +27,12 @@ export interface ElectrobunDesktopConfig {
       readonly bundleCEF: boolean;
     };
   };
+  readonly runtime: {
+    readonly exitOnLastWindowClosed: boolean;
+  };
+  readonly release: {
+    readonly updateAuthority: "none";
+  };
 }
 
 const config: ElectrobunDesktopConfig = {
@@ -35,10 +43,17 @@ const config: ElectrobunDesktopConfig = {
   },
   build: {
     bun: {
-      entrypoint: "src/index.ts",
+      entrypoint: "src/electrobun-entry.ts",
     },
-    views: {},
-    copy: {},
+    views: {
+      setup: {
+        entrypoint: "src/views/setup/index.ts",
+      },
+    },
+    copy: {
+      "src/views/setup/index.html": "views/setup/index.html",
+      "../runner/dist/vanr-runner.mjs": "runner/vanr-runner.mjs",
+    },
     mac: {
       bundleCEF: false,
       codesign: false,
@@ -50,6 +65,12 @@ const config: ElectrobunDesktopConfig = {
     win: {
       bundleCEF: false,
     },
+  },
+  runtime: {
+    exitOnLastWindowClosed: false,
+  },
+  release: {
+    updateAuthority: "none",
   },
 };
 

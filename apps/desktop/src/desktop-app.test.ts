@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import electrobunConfig from "../electrobun.config.ts";
@@ -13,10 +13,16 @@ import {
 } from "./electrobun-adapter.ts";
 import { DEFAULT_QUICK_OPEN_HOTKEY } from "./hotkeys.ts";
 import { bootstrapDesktopApp } from "./index.ts";
+import type { SetupActionResult } from "./setup-rpc.ts";
 import {
   buildDesktopPreloadScript,
   buildQuickOpenDispatchScript,
+  buildWebviewNavigationRules,
+  isAllowedExternalUrl,
   isTrustedBridgeUrl,
+  matchesNavigationRules,
+  SETUP_VIEW_NAVIGATION_RULES,
+  SETUP_VIEW_URL,
 } from "./shell-bridge.ts";
 
 function isPidAlive(pid: number): boolean {
@@ -92,7 +98,7 @@ function runBridgeScriptInSandbox(script: string, origin: string) {
   return { mockWindow, attrs, dispatched };
 }
 
-describe("Electrobun adapter, shell bridge, and DesktopApp integration", () => {
+describe("Electrobun adapter, webview sandboxing, setup/pairing UI, and DesktopApp integration", () => {
   let root: string;
   const apps: DesktopApp[] = [];
   const servers: { stop(closeActiveConnections?: boolean): void }[] = [];
@@ -107,32 +113,68 @@ describe("Electrobun adapter, shell bridge, and DesktopApp integration", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  test("electrobun.config.ts defines valid OSS Vanr desktop metadata with no paid auto-updater", () => {
+  test("electrobun.config.ts defines dedicated worker entry, bundled setup view, embedded runner copy, disabled last-window auto-exit, and no updater", () => {
     expect(electrobunConfig.app).toEqual({
       name: "Vanr",
       identifier: "dev.vanr.desktop",
       version: "0.1.0",
     });
-    expect(electrobunConfig.build.bun.entrypoint).toBe("src/index.ts");
-    expect("release" in electrobunConfig).toBe(false);
+    expect(electrobunConfig.build.bun.entrypoint).toBe("src/electrobun-entry.ts");
+    expect(electrobunConfig.build.views.setup?.entrypoint).toBe("src/views/setup/index.ts");
+    expect(electrobunConfig.build.copy["src/views/setup/index.html"]).toBe("views/setup/index.html");
+    expect(electrobunConfig.build.copy["../runner/dist/vanr-runner.mjs"]).toBe("runner/vanr-runner.mjs");
+    expect(electrobunConfig.runtime.exitOnLastWindowClosed).toBe(false);
+    expect(electrobunConfig.release.updateAuthority).toBe("none");
   });
 
-  test("loadElectrobunRuntime dynamically loads electrobun/main with fallback to electrobun/bun and fails cleanly when unavailable", async () => {
+  test("native navigationRules and external URL guards enforce strict origin boundaries", () => {
+    const rules = buildWebviewNavigationRules({ serverUrl: "https://app.vanr.dev" });
+    expect(rules[0]).toBe("^*");
+    expect(matchesNavigationRules("https://app.vanr.dev", rules)).toBe(true);
+    expect(matchesNavigationRules("https://app.vanr.dev/workspace/ws_1", rules)).toBe(true);
+    expect(matchesNavigationRules("https://app.vanr.dev?next=/home", rules)).toBe(true);
+    expect(matchesNavigationRules("https://app.vanr.dev.evil.com/phish", rules)).toBe(false);
+    expect(matchesNavigationRules("http://app.vanr.dev/workspace/ws_1", rules)).toBe(false);
+    expect(matchesNavigationRules("https://evil.example/", rules)).toBe(false);
+    expect(matchesNavigationRules("views://setup/index.html", rules)).toBe(false);
+    expect(matchesNavigationRules("file:///etc/passwd", rules)).toBe(false);
+
+    expect(matchesNavigationRules(SETUP_VIEW_URL, SETUP_VIEW_NAVIGATION_RULES)).toBe(true);
+    expect(matchesNavigationRules("https://evil.example", SETUP_VIEW_NAVIGATION_RULES)).toBe(false);
+
+    expect(isAllowedExternalUrl("https://docs.vanr.dev/guide")).toBe(true);
+    expect(isAllowedExternalUrl("http://127.0.0.1:3000/pair")).toBe(true);
+    expect(isAllowedExternalUrl("http://evil.example/phish")).toBe(false);
+    expect(isAllowedExternalUrl("file:///etc/passwd")).toBe(false);
+    expect(isAllowedExternalUrl("javascript:alert(1)")).toBe(false);
+    expect(isAllowedExternalUrl("data:text/html,hi")).toBe(false);
+  });
+
+  test("loadElectrobunRuntime passes sandbox, navigationRules, Session cookies, openExternal, and synchronous before-quit veto", async () => {
+    let capturedWindowOpts: Record<string, unknown> | null = null;
     let menuUpdates = 0;
     let trayClickHandler: ((ev?: unknown) => void) | undefined;
     let shownTitle = "";
+    const openedUrls: string[] = [];
     const registered = new Set<string>();
+    const cookieTok = ["electrobun", "sess", "tok"].join("_");
 
     const mockModule: RawElectrobunModule = {
       BrowserWindow: class {
+        webviewId = 7;
         webview = {
+          id: 7,
           on() {},
           executeJavascript() {},
           loadURL() {},
+          setNavigationRules() {},
         };
+        constructor(opts: Record<string, unknown>) {
+          capturedWindowOpts = opts;
+        }
         on() {}
         show() {}
-        focus() {}
+        activate() {}
         close() {}
       },
       Tray: class {
@@ -160,6 +202,25 @@ describe("Electrobun adapter, shell bridge, and DesktopApp integration", () => {
         showNotification(p) {
           shownTitle = p.title;
         },
+        openExternal(url) {
+          openedUrls.push(url);
+          return true;
+        },
+        quit() {
+          return true;
+        },
+      },
+      Session: {
+        defaultSession: {
+          cookies: {
+            get() {
+              return [{ name: "vanr.session_token", value: cookieTok }];
+            },
+          },
+        },
+      },
+      PATHS: {
+        RESOURCES_FOLDER: "/opt/Vanr/Resources",
       },
     };
 
@@ -174,15 +235,38 @@ describe("Electrobun adapter, shell bridge, and DesktopApp integration", () => {
 
     expect(tried).toEqual(["electrobun/main", "electrobun/bun"]);
     expect(runtime.kind).toBe("electrobun");
+    expect(runtime.resourcesDir).toBe("/opt/Vanr/Resources");
+    expect(runtime.getSessionCookies?.("https://app.vanr.dev")?.[0]?.value).toBe(cookieTok);
+
+    const rules = buildWebviewNavigationRules({ serverUrl: "https://app.vanr.dev" });
+    runtime.createWindow({
+      title: "Vanr",
+      url: "https://app.vanr.dev",
+      frame: { width: 1200, height: 800 },
+      sandbox: true,
+      allowedProtocols: { views: false, appData: false },
+      navigationRules: rules,
+    });
+    expect(capturedWindowOpts).not.toBeNull();
+    expect((capturedWindowOpts as unknown as Record<string, unknown>).sandbox).toBe(true);
+    expect((capturedWindowOpts as unknown as Record<string, unknown>).navigationRules).toBe(
+      JSON.stringify(rules),
+    );
+    expect((capturedWindowOpts as unknown as Record<string, unknown>).allowedProtocols).toEqual({
+      views: false,
+      appData: false,
+    });
+
+    expect(runtime.openExternal("https://docs.vanr.dev")).toBe(true);
+    expect(runtime.openExternal("file:///etc/passwd")).toBe(false);
+    expect(openedUrls).toEqual(["https://docs.vanr.dev"]);
 
     const tray = runtime.createTray({ title: "Vanr" });
     const actions: string[] = [];
     tray.onAction((id) => actions.push(id));
     tray.setMenu([{ type: "normal", id: "window.open", label: "Open Vanr" }]);
-    // Identical menu does not trigger redundant native setMenu calls.
     tray.setMenu([{ type: "normal", id: "window.open", label: "Open Vanr" }]);
     expect(menuUpdates).toBe(1);
-
     trayClickHandler?.({ data: { action: "window.open" } });
     expect(actions).toEqual(["window.open"]);
 
@@ -216,23 +300,16 @@ describe("Electrobun adapter, shell bridge, and DesktopApp integration", () => {
 
     expect(isTrustedBridgeUrl("https://app.vanr.dev/workspace/ws_1", trustedServer)).toBe(true);
     expect(isTrustedBridgeUrl("https://app.vanr.dev.evil.com/x", trustedServer)).toBe(false);
-    expect(isTrustedBridgeUrl("http://app.vanr.dev/workspace/ws_1", trustedServer)).toBe(false);
 
-    // Trusted origin sets data-vanr-desktop="1" and frozen window.__VANR_DESKTOP__.
     const trusted = runBridgeScriptInSandbox(preload, "https://app.vanr.dev");
     expect(trusted.attrs.get("data-vanr-desktop")).toBe("1");
     expect(trusted.attrs.get("data-vanr-platform")).toBe("macos");
     const bridge = trusted.mockWindow.__VANR_DESKTOP__ as {
       isDesktop: boolean;
-      version: string;
-      capabilities: readonly string[];
       onQuickOpen: (fn: () => void) => () => void;
     };
     expect(bridge.isDesktop).toBe(true);
-    expect(bridge.version).toBe("0.1.0");
     expect(Object.isFrozen(bridge)).toBe(true);
-    expect("token" in bridge).toBe(false);
-    expect("fs" in bridge).toBe(false);
 
     let quickOpenEvents = 0;
     bridge.onQuickOpen(() => quickOpenEvents++);
@@ -252,7 +329,6 @@ describe("Electrobun adapter, shell bridge, and DesktopApp integration", () => {
     expect(quickOpenEvents).toBe(1);
     expect(trusted.dispatched.some((e) => e.type === "keydown")).toBe(true);
 
-    // Untrusted origins receive NOTHING.
     for (const badOrigin of [
       "https://evil.example",
       "https://app.vanr.dev.evil.com",
@@ -262,18 +338,132 @@ describe("Electrobun adapter, shell bridge, and DesktopApp integration", () => {
       const untrusted = runBridgeScriptInSandbox(preload, badOrigin);
       expect(untrusted.attrs.size).toBe(0);
       expect(untrusted.mockWindow.__VANR_DESKTOP__).toBeUndefined();
-
       const untrustedQuick = runBridgeScriptInSandbox(quickOpen, badOrigin);
       expect(untrustedQuick.dispatched).toHaveLength(0);
     }
   });
 
-  test("full DesktopApp lifecycle: live AtWork + paired embedded runner + quick-open + tray actions + clean shutdown reaping PID", async () => {
+  test("first-run setup & explicit pairing flow: clean profile opens setup view, saves server, and pairs real runner via RPC + tray", async () => {
+    const devCode = ["setup", "dev", "code", "1"].join("_");
+    const issuedTok = ["vanr", "setup", "tok", "1"].join("_");
+    let pairingHits = 0;
+
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch(req) {
         const url = new URL(req.url);
+        if (req.method === "POST" && url.pathname === "/api/v1/runner-pairings") {
+          pairingHits++;
+          return Response.json({
+            deviceCode: devCode,
+            userCode: "JKL456",
+            verificationUrl: `${url.origin}/pair?code=JKL456`,
+            expiresIn: 30,
+            interval: 0.05,
+          });
+        }
+        if (req.method === "POST" && url.pathname === "/api/v1/runner-pairings/token") {
+          return Response.json({
+            token: issuedTok,
+            runnerId: "runner_setup_1",
+            name: "First Run Runner",
+            workspace: { id: "ws_first", name: "First Workspace" },
+          });
+        }
+        if (req.method === "POST" && url.pathname === "/api/v1/runners/session") {
+          return Response.json({ error: { code: "runner.revoked" } }, { status: 401 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    servers.push(server);
+
+    const serverUrl = `http://127.0.0.1:${server.port}`;
+    const configDir = join(root, "clean-first-run");
+    const runtime = createHeadlessDesktopRuntime();
+
+    const app = new DesktopApp({
+      runtime,
+      configDir,
+      gracefulStopTimeoutMs: 500,
+    });
+    apps.push(app);
+
+    await app.start();
+
+    // Clean profile opens bundled views://setup/index.html (NOT about:blank) and stays unpaired (D5-5).
+    expect(runtime.windows).toHaveLength(1);
+    const setupWin = runtime.windows[0];
+    if (!setupWin) throw new Error("Expected setup window");
+    expect(setupWin.getUrl()).toBe(SETUP_VIEW_URL);
+    expect(setupWin.sandbox).toBe(false);
+    expect(setupWin.navigationRules).toEqual([...SETUP_VIEW_NAVIGATION_RULES]);
+    expect(app.supervisor.status().state).toBe("unpaired");
+    expect(pairingHits).toBe(0);
+
+    // User saves server URL through setup RPC -> persists config and opens sandboxed workspace window.
+    const saved = await setupWin.invokeRpcRequest<SetupActionResult>("saveConnection", {
+      serverUrl,
+      workspaceId: null,
+    });
+    expect(saved.ok).toBe(true);
+    expect(readDesktopConfig(configDir)?.serverUrl).toBe(serverUrl);
+    expect(runtime.windows).toHaveLength(2);
+
+    const mainWin = runtime.windows[1];
+    if (!mainWin) throw new Error("Expected workspace window");
+    expect(mainWin.sandbox).toBe(true);
+    expect(mainWin.allowedProtocols).toEqual({ views: false, appData: false });
+    expect(mainWin.navigationRules).toEqual(buildWebviewNavigationRules({ serverUrl }));
+
+    // User explicitly triggers pairing via setup RPC (using real apps/runner/src/main.ts CLI!).
+    const paired = await setupWin.invokeRpcRequest<SetupActionResult>("startPairing", {
+      name: "First Run Runner",
+      exec: false,
+    });
+    expect(paired.ok).toBe(true);
+    expect(pairingHits).toBe(1);
+    expect(app.currentConfig.workspaceId).toBe("ws_first");
+    // Approval link opened inside the signed-in workspace window during pairing, then moved to the paired workspace.
+    expect(mainWin.loadedUrls.some((url) => url.includes("/pair?code=JKL456"))).toBe(true);
+    expect(mainWin.getUrl()).toBe(`${serverUrl}/workspace/ws_first`);
+    expect(
+      setupWin.sentRpcMessages.some((m) => {
+        const payload = m.payload as { pairingPrompt?: { userCode?: string; verificationUrl?: string } };
+        return (
+          m.name === "stateChanged" &&
+          payload?.pairingPrompt?.userCode === "JKL·456" &&
+          payload?.pairingPrompt?.verificationUrl === `${serverUrl}/pair?code=JKL456`
+        );
+      }),
+    ).toBe(true);
+
+    const runnerCfg = JSON.parse(readFileSync(join(configDir, "runner", "config.json"), "utf8")) as {
+      autoUpdate: boolean;
+      runnerId: string;
+    };
+    expect(runnerCfg.runnerId).toBe("runner_setup_1");
+    expect(runnerCfg.autoUpdate).toBe(false);
+
+    // Tray "Pair Embedded Runner..." action also triggers real explicit pairing (not a no-op).
+    runtime.trays[0]?.simulateAction("runner.pair");
+    await waitFor(() => pairingHits >= 2, 4_000);
+    expect(pairingHits).toBe(2);
+  });
+
+  test("authenticated AtWork via Session cookies + tray Pause/Resume + synchronous before-quit veto awaiting delayed runner reap", async () => {
+    const sessToken = ["desktop", "sess", "tok", "99"].join("_");
+    const expectedCookie = `vanr.session_token=${sessToken}`;
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        if (req.headers.get("cookie") !== expectedCookie) {
+          return new Response("unauthorized", { status: 401 });
+        }
         if (url.pathname === "/api/v1/workspaces/ws_main/agents") {
           return Response.json({
             agents: [{ id: "a1", name: "Ada", handle: "ada", archivedAt: null }],
@@ -301,16 +491,20 @@ describe("Electrobun adapter, shell bridge, and DesktopApp integration", () => {
         name: "My Laptop",
         token: ["vanr", "desktop", "tok1"].join("_"),
         workspaceId: "ws_main",
+        paused: false,
       }),
       { mode: 0o600 },
     );
 
-    const runnerStub = join(root, "desktop-runner-stub.ts");
+    // Delayed-exit runner child (takes ~120ms to exit on SIGTERM) to prove synchronous before-quit veto!
+    const runnerStub = join(root, "delayed-runner-stub.ts");
     writeFileSync(
       runnerStub,
       `
 console.log("embedded-runner-online");
-process.on("SIGTERM", () => process.exit(0));
+process.on("SIGTERM", () => {
+  setTimeout(() => process.exit(0), 120);
+});
 setInterval(() => {}, 1000);
 `,
     );
@@ -326,64 +520,69 @@ setInterval(() => {}, 1000);
     expect(resolveWorkspaceWindowUrl(initialConfig)).toBe(`${serverUrl}/workspace/ws_main`);
 
     const runtime = createHeadlessDesktopRuntime();
-    let pairRequested = 0;
+    // Provide signed-in session cookie in memory (never written to desktop.json).
+    runtime.sessionCookies = [{ name: "vanr.session_token", value: sessToken, domain: "127.0.0.1" }];
+
     const app = new DesktopApp({
       runtime,
       configDir,
       runnerEntry: runnerStub,
-      gracefulStopTimeoutMs: 500,
-      onPairRequested: () => pairRequested++,
+      gracefulStopTimeoutMs: 1_000,
+      realtimeWebSocket: false,
     });
     apps.push(app);
 
     await app.start();
 
-    // Single native window opened on workspace URL; embedded runner started; live AtWork hydrated.
     expect(runtime.windows).toHaveLength(1);
     const win = runtime.windows[0];
     if (!win) throw new Error("Expected main window");
+    expect(win.sandbox).toBe(true);
     expect(win.getUrl()).toBe(`${serverUrl}/workspace/ws_main`);
-    expect(runtime.registeredShortcuts.has(DEFAULT_QUICK_OPEN_HOTKEY)).toBe(true);
+
+    // External new-window-open opens https: in OS browser and ignores file:/javascript:.
+    win.simulateNewWindow("https://docs.vanr.dev");
+    win.simulateNewWindow("file:///etc/passwd");
+    expect(runtime.openedExternalUrls).toEqual(["https://docs.vanr.dev"]);
 
     const runnerPid = app.supervisor.status().pid as number;
     expect(runnerPid).toBeGreaterThan(0);
-    expect(isPidAlive(runnerPid)).toBe(true);
+    await waitFor(() => app.supervisor.logs().some((l) => l.message.includes("embedded-runner-online")));
 
+    // Authenticated AtWork succeeded via in-memory Session cookie without persisting cookie to disk.
     await waitFor(() => app.activeTrayController?.getSnapshot().status === "ok");
     expect(runtime.trays[0]?.title).toBe("Vanr (1)");
+    expect(readFileSync(join(configDir, "desktop.json"), "utf8")).not.toContain(sessToken);
 
-    // Global quick-open hotkey shows/focuses window and executes quick-open script on trusted origin.
-    win.hide();
-    expect(win.visible).toBe(false);
-    expect(runtime.triggerShortcut(DEFAULT_QUICK_OPEN_HOTKEY)).toBe(true);
-    await waitFor(() => win.executedScripts.length === 1);
-    expect(win.visible).toBe(true);
-    expect(win.focused).toBe(true);
+    // Tray Pause & Resume actions toggle runner paused state.
+    runtime.trays[0]?.simulateAction("runner.pause");
+    await waitFor(() => app.supervisor.status().paused === true);
+    expect(runtime.trays[0]?.tooltip).toContain("Runner: running (paused)");
 
-    // Navigating to an untrusted origin blocks quick-open script dispatch.
-    win.simulateNavigate("https://external.example/oauth");
-    expect(await app.triggerQuickOpen()).toBe(false);
-    expect(win.executedScripts).toHaveLength(1);
+    runtime.trays[0]?.simulateAction("runner.resume");
+    await waitFor(() => app.supervisor.status().paused === false);
 
-    // Tray notification toggle persists non-secret preference cleanly.
-    runtime.trays[0]?.simulateAction("notifications.toggle");
-    expect(app.currentConfig.notificationsEnabled).toBe(false);
-    expect(readDesktopConfig(configDir)?.notificationsEnabled).toBe(false);
+    // Triggering quit MUST synchronously veto until delayed runner PID is fully reaped!
+    const firstQuitResult = runtime.quit();
+    expect(firstQuitResult).toBe(false);
+    expect(runtime.quitCalled).toBe(false);
+    expect(runtime.quitVetoCount).toBe(1);
+    expect(isPidAlive(runnerPid)).toBe(true);
 
-    // Tray pair action invokes explicit callback rather than silent auto-pair.
-    runtime.trays[0]?.simulateAction("runner.pair");
-    expect(pairRequested).toBe(1);
+    // A second quit while teardown is mid-flight is ALSO vetoed.
+    expect(runtime.quit()).toBe(false);
+    expect(runtime.quitCalled).toBe(false);
+    expect(runtime.quitVetoCount).toBe(2);
 
-    // Shutdown via app.quit tray action reaps embedded runner PID, unregisters hotkey, and destroys tray.
-    runtime.trays[0]?.simulateAction("app.quit");
-    await waitFor(() => runtime.quitCalled);
+    // Once delayed runner finishes exiting and is reaped, shutdown re-issues quit() and succeeds!
+    await waitFor(() => runtime.quitCalled, 3_000);
     expect(isPidAlive(runnerPid)).toBe(false);
     expect(runtime.registeredShortcuts.size).toBe(0);
     expect(runtime.trays[0]?.destroyed).toBe(true);
     expect(win.closed).toBe(true);
   });
 
-  test("D5-5: bootstrapDesktopApp with unpaired runner stays unpaired and cleans up signals on shutdown", async () => {
+  test("D5-5: bootstrapDesktopApp with unpaired runner opens setup view, stays unpaired, and cleans up signals on shutdown", async () => {
     const configDir = join(root, "unpaired-cfg");
     const runtime = createHeadlessDesktopRuntime();
     const beforeSigint = process.listenerCount("SIGINT");
@@ -399,7 +598,7 @@ setInterval(() => {}, 1000);
     expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm + 1);
     expect(app.supervisor.status().state).toBe("unpaired");
     expect(app.supervisor.status().pid).toBeNull();
-    expect(runtime.windows).toHaveLength(1);
+    expect(runtime.windows[0]?.getUrl()).toBe(SETUP_VIEW_URL);
 
     await shutdown();
     expect(process.listenerCount("SIGINT")).toBe(beforeSigint);

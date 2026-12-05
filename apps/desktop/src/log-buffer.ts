@@ -1,6 +1,7 @@
 // Bounded, secret-redacting log ring buffer for the desktop app and embedded runner.
 // Enforces max entry count, max total UTF-8 bytes, and per-line length caps, stripping ANSI/control
-// chars and redacting credentials before storing anything in memory.
+// chars and redacting credentials across the full input BEFORE fragmenting or truncating so
+// split/continued/oversized lines never leak unredacted credential suffixes.
 
 export type LogStream = "stdout" | "stderr" | "system";
 
@@ -22,25 +23,26 @@ export const DEFAULT_MAX_LOG_ENTRIES = 500;
 export const DEFAULT_MAX_LOG_BYTES = 256 * 1024;
 export const DEFAULT_MAX_LINE_LENGTH = 4_096;
 
+const MAX_REDACT_INPUT_CHARS = 256 * 1024;
 const REDACTED = "[REDACTED]";
 const TRUNCATION_SUFFIX = "… [truncated]";
 const encoder = new TextEncoder();
 
-// Secret patterns applied in order before storing any log entry.
+// Secret patterns applied across full sanitized text before truncating or splitting into entries.
 const URL_CREDENTIAL_RE = /\b(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi;
 const AUTH_HEADER_RE = /\b(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+/gi;
 const BEARER_TOKEN_RE = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{4,}/gi;
 const API_KEY_HEADER_RE = /\b(x-api-key\s*[:=]\s*)\S+/gi;
 const COOKIE_HEADER_RE = /\b((?:set-)?cookie\s*:\s*)[^\r\n]+/gi;
 const JSON_SECRET_RE =
-  /("(?:token|access_token|refresh_token|apiKey|api_key|secret|password|passwd|credential|deviceCode|pairingCode|session|cookie|authorization)"\s*:\s*")([^"]*)(")/gi;
+  /("(?:token|access_token|refresh_token|apiKey|api_key|secret|password|passwd|credential|deviceCode|userCode|pairingCode|verificationUrl|session|cookie|authorization)"\s*:\s*")([^"]*)(")/gi;
 const KV_SECRET_RE =
-  /\b(token|access_token|refresh_token|api_key|apikey|secret|password|passwd|credential|device_code|pairing_code|session_id|session)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&;,\]})]+)/gi;
+  /\b(token|access_token|refresh_token|api_key|apikey|secret|password|passwd|credential|device_code|user_code|pairing_code|session_id|session)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&;,\]})]+)/gi;
 const PREFIXED_TOKEN_RE = /\b(?:pair|vanr|vr|ghp|gho|pat|tok)_[A-Za-z0-9._-]{4,}\b/g;
 const SK_PREFIX_TOKEN_RE = /\bsk-[A-Za-z0-9._-]{8,}\b/g;
 
 /** Strips ANSI escape codes (CSI, OSC, ESC) and C0/C1 control characters in linear time. */
-export function stripAnsiAndControl(input: string): string {
+export function stripAnsiAndControl(input: string, preserveNewlines = false): string {
   let out = "";
   let i = 0;
   let pendingSpace = false;
@@ -51,7 +53,6 @@ export function stripAnsiAndControl(input: string): string {
     if (code === 0x1b) {
       const next = input.charCodeAt(i + 1);
       if (next === 0x5b) {
-        // CSI: ESC [ <params 0x30-0x3f>* <intermediates 0x20-0x2f>* <final 0x40-0x7e>
         i += 2;
         while (i < input.length) {
           const c = input.charCodeAt(i);
@@ -61,7 +62,6 @@ export function stripAnsiAndControl(input: string): string {
         continue;
       }
       if (next === 0x5d) {
-        // OSC: ESC ] ... (BEL | ESC \)
         i += 2;
         while (i < input.length) {
           const c = input.charCodeAt(i);
@@ -82,6 +82,17 @@ export function stripAnsiAndControl(input: string): string {
         continue;
       }
       i++;
+      continue;
+    }
+
+    if (preserveNewlines && (code === 0x0a || code === 0x0d)) {
+      pendingSpace = false;
+      if (code === 0x0d && input.charCodeAt(i + 1) === 0x0a) {
+        i += 2;
+      } else {
+        i++;
+      }
+      out += "\n";
       continue;
     }
 
@@ -108,7 +119,7 @@ export function stripAnsiAndControl(input: string): string {
   return out;
 }
 
-/** Redacts credentials, tokens, pairing codes, headers, and registered secrets from a sanitized log line. */
+/** Redacts credentials, tokens, pairing codes, headers, and registered secrets from sanitized text. */
 export function redactSecrets(input: string, extraSecrets?: ReadonlySet<string> | readonly string[]): string {
   let out = input
     .replace(URL_CREDENTIAL_RE, `$1${REDACTED}:${REDACTED}@`)
@@ -145,7 +156,6 @@ export function truncateUtf8(
 
   const suffixBytes = encoder.encode(TRUNCATION_SUFFIX).byteLength;
   if (maxBytes <= suffixBytes) {
-    // Extremely tiny maxBytes: fit as many whole code points as possible without suffix.
     let out = "";
     let usedBytes = 0;
     for (const ch of input) {
@@ -171,7 +181,11 @@ export function truncateUtf8(
   return { text, bytes: usedBytes + suffixBytes };
 }
 
-/** Sanitizes and redacts a single log line before storage or error reporting. */
+/**
+ * Sanitizes and redacts a complete log line BEFORE truncating to `maxLineLength` / `maxBytes`.
+ * When an input exceeds `MAX_REDACT_INPUT_CHARS`, its redacted prefix is kept and the remainder
+ * is dropped rather than emitted as an uncontexted fragment.
+ */
 export function sanitizeLogLine(
   line: string,
   options?: {
@@ -182,12 +196,13 @@ export function sanitizeLogLine(
 ): { text: string; bytes: number } {
   const maxLineLength = options?.maxLineLength ?? DEFAULT_MAX_LINE_LENGTH;
   const maxBytes = options?.maxBytes ?? maxLineLength * 4;
-  // Bound raw input before regex passes to guard against pathological multi-megabyte lines.
-  const preCap = Math.max(maxLineLength * 4, 16_384);
-  const boundedRaw = line.length > preCap ? `${line.slice(0, preCap)}${TRUNCATION_SUFFIX}` : line;
-  const cleaned = stripAnsiAndControl(boundedRaw);
+  const cleaned = stripAnsiAndControl(
+    line.length > MAX_REDACT_INPUT_CHARS ? line.slice(0, MAX_REDACT_INPUT_CHARS) : line,
+    false,
+  );
   const redacted = redactSecrets(cleaned, options?.extraSecrets);
-  return truncateUtf8(redacted, maxLineLength, maxBytes);
+  const finalSource = line.length > MAX_REDACT_INPUT_CHARS ? `${redacted}${TRUNCATION_SUFFIX}` : redacted;
+  return truncateUtf8(finalSource, maxLineLength, maxBytes);
 }
 
 export class LogRingBuffer {
@@ -249,36 +264,31 @@ export class LogRingBuffer {
       maxBytes: this.maxBytes,
       extraSecrets: this.extraSecrets,
     });
-
-    while (this.count >= this.maxEntries || (this.count > 0 && this.totalBytes + bytes > this.maxBytes)) {
-      this.evictOldest();
-    }
-
-    const entry: LogEntry = {
-      seq: this.nextSeq++,
-      timestamp: now.toISOString(),
-      stream,
-      message: text,
-      bytes,
-    };
-
-    this.items.push(entry);
-    this.count++;
-    this.totalBytes += bytes;
-    this.compactIfNeeded();
-    return entry;
+    return this.appendSanitized(stream, text, bytes, now);
   }
 
+  /**
+   * Sanitizes and redacts a multi-line chunk BEFORE splitting into individual log entries so
+   * multi-line headers or JSON secret payloads never leak fragments across line breaks.
+   */
   pushChunk(stream: LogStream, chunk: string, now: Date = new Date()): LogEntry[] {
     if (!chunk) return [];
-    const lines = chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-    // Drop the trailing empty segment created by a newline-terminated chunk.
+    const bounded = chunk.length > MAX_REDACT_INPUT_CHARS ? chunk.slice(0, MAX_REDACT_INPUT_CHARS) : chunk;
+    const cleanedMultiline = stripAnsiAndControl(bounded, true);
+    const redactedWhole = redactSecrets(cleanedMultiline, this.extraSecrets);
+
+    const lines = redactedWhole.split("\n");
     if (lines.length > 1 && lines[lines.length - 1] === "") {
       lines.pop();
     }
     const created: LogEntry[] = [];
     for (const line of lines) {
-      created.push(this.push(stream, line, now));
+      const { text, bytes } = sanitizeLogLine(line, {
+        maxLineLength: this.maxLineLength,
+        maxBytes: this.maxBytes,
+        extraSecrets: this.extraSecrets,
+      });
+      created.push(this.appendSanitized(stream, text, bytes, now));
     }
     return created;
   }
@@ -302,6 +312,26 @@ export class LogRingBuffer {
     this.head = 0;
     this.count = 0;
     this.totalBytes = 0;
+  }
+
+  private appendSanitized(stream: LogStream, text: string, bytes: number, now: Date): LogEntry {
+    while (this.count >= this.maxEntries || (this.count > 0 && this.totalBytes + bytes > this.maxBytes)) {
+      this.evictOldest();
+    }
+
+    const entry: LogEntry = {
+      seq: this.nextSeq++,
+      timestamp: now.toISOString(),
+      stream,
+      message: text,
+      bytes,
+    };
+
+    this.items.push(entry);
+    this.count++;
+    this.totalBytes += bytes;
+    this.compactIfNeeded();
+    return entry;
   }
 
   private evictOldest(): void {

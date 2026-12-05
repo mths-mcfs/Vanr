@@ -15,7 +15,11 @@ const sidebar = () => screen.getByRole("complementary", { name: "Workspace sideb
 const working = () => screen.getByRole("region", { name: "At work" });
 const calls = (app: App, method: string) => app.server.calls.filter((call) => call.method === method).length;
 
-afterEach(() => setViewportWidth(1024));
+afterEach(() => {
+  setViewportWidth(1024);
+  delete document.documentElement.dataset.vanrDesktop;
+  delete document.documentElement.dataset.vanrPlatform;
+});
 
 describe("navigation", () => {
   test("the rail leads to the six places, and says which one the open screen is in", async () => {
@@ -654,5 +658,26 @@ describe("leaving a workspace", () => {
       expect(app.server.openSockets().map((socket) => socket.workspaceId)).toEqual(["workspace_nightshift"]),
     );
     expect(app.server.closed).toEqual([{ workspaceId: "workspace_birchwood", code: 1000 }]);
+  });
+});
+
+describe("desktop host chrome", () => {
+  test("keeps the floating window chrome in a normal browser and drops it when hosted by Vanr Desktop", async () => {
+    const browserView = await open();
+    await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
+    const browserFrame = browserView.container.querySelector(".frame");
+    expect(browserFrame?.getAttribute("data-desktop")).toBeNull();
+    expect(browserView.container.querySelector(".frame__window")).not.toBeNull();
+
+    // Setting the desktop marker dynamically (as shell-bridge preload does) adapts the frame in place.
+    await act(async () => {
+      document.documentElement.dataset.vanrDesktop = "1";
+      document.documentElement.dataset.vanrPlatform = "macos";
+    });
+    await waitFor(() => {
+      expect(browserFrame?.getAttribute("data-desktop")).toBe("true");
+      expect(browserFrame?.getAttribute("data-desktop-platform")).toBe("macos");
+      expect(browserView.container.querySelector(".frame__window")).toBeNull();
+    });
   });
 });

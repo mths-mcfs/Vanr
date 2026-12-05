@@ -1,5 +1,8 @@
-// Desktop shell controller wiring the single native Vanr BrowserWindow, live AtWork system tray,
-// global quick-open hotkey, native notification bridge, and embedded vanr-runner supervisor.
+// Desktop shell controller wiring the single native Vanr BrowserWindow (sandboxed with strict
+// navigation rules), bundled first-run setup & explicit pairing view (`views://setup/index.html`),
+// live AtWork system tray with WebSocket realtime & Pause/Resume controls, global quick-open
+// hotkey, native notifications, embedded vanr-runner supervisor, and synchronous `before-quit`
+// veto ensuring runner cleanup completes before exiting.
 import { PRODUCT } from "@vanr/product";
 import {
   type AtWorkClient,
@@ -7,7 +10,9 @@ import {
   type AtWorkSnapshot,
   type AtWorkTransition,
   AtWorkTrayController,
+  formatCookieHeader,
   HttpAtWorkClient,
+  type RealtimeSocketFactory,
 } from "./at-work-tray.ts";
 import {
   type DesktopConfig,
@@ -16,6 +21,7 @@ import {
   loadDesktopConfig,
   parseDesktopConfig,
   resolveDesktopConfigDir,
+  validateServerUrl,
   writeDesktopConfig,
 } from "./config.ts";
 import type { DesktopRuntime, DesktopTray, DesktopWindow, TitleBarStyle } from "./electrobun-adapter.ts";
@@ -23,15 +29,29 @@ import { QuickOpenHotkeyManager } from "./hotkeys.ts";
 import { type LogEntry, LogRingBuffer } from "./log-buffer.ts";
 import { NotificationBridge, type NotificationRequest, type NotificationResult } from "./notifications.ts";
 import {
+  type PairPromptInfo,
   type PairRequest,
   type PairResult,
   type RunnerStatus,
   RunnerSupervisor,
 } from "./runner-supervisor.ts";
 import {
+  buildSetupViewState,
+  createSetupRpcHandlers,
+  type SaveConnectionParams,
+  type SetupActionResult,
+  type SetupHostController,
+  type SetupViewState,
+  type StartPairingParams,
+} from "./setup-rpc.ts";
+import {
   buildDesktopPreloadScript,
   buildQuickOpenDispatchScript,
+  buildWebviewNavigationRules,
+  isAllowedExternalUrl,
   isTrustedBridgeUrl,
+  SETUP_VIEW_NAVIGATION_RULES,
+  SETUP_VIEW_URL,
 } from "./shell-bridge.ts";
 
 export interface DesktopAppOptions {
@@ -50,6 +70,8 @@ export interface DesktopAppOptions {
   readonly atWorkClient?: AtWorkClient | null;
   readonly getAuthHeaders?: () => Record<string, string>;
   readonly fetch?: AtWorkFetchLike;
+  readonly createWebSocket?: RealtimeSocketFactory;
+  readonly realtimeWebSocket?: boolean;
   readonly ssePath?: string;
   readonly onPairRequested?: () => void;
   readonly onAtWorkTransition?: (transition: AtWorkTransition) => void;
@@ -60,14 +82,16 @@ export interface DesktopAppSnapshot {
   readonly shuttingDown: boolean;
   readonly config: DesktopConfig;
   readonly windowUrl: string | null;
+  readonly setupWindowOpen: boolean;
   readonly quickOpenHotkey: string | null;
   readonly runner: RunnerStatus;
   readonly atWork: AtWorkSnapshot | null;
+  readonly pairingPrompt: PairPromptInfo | null;
 }
 
-/** Resolves the initial URL loaded inside the single native Vanr BrowserWindow. */
+/** Resolves the initial URL loaded inside the sandboxed Vanr workspace BrowserWindow. */
 export function resolveWorkspaceWindowUrl(config: DesktopConfig): string {
-  if (!config.serverUrl) return "about:blank";
+  if (!config.serverUrl) return SETUP_VIEW_URL;
   if (config.workspaceId) {
     return `${config.serverUrl}/workspace/${encodeURIComponent(config.workspaceId)}`;
   }
@@ -91,18 +115,26 @@ export class DesktopApp {
   private readonly explicitAtWorkClient?: AtWorkClient | null;
   private readonly getAuthHeaders?: () => Record<string, string>;
   private readonly fetchImpl?: AtWorkFetchLike;
+  private readonly createWebSocket?: RealtimeSocketFactory;
+  private readonly realtimeWebSocket: boolean;
   private readonly ssePath?: string;
   private readonly onPairRequested?: () => void;
   private readonly onAtWorkTransition?: (transition: AtWorkTransition) => void;
 
   private config: DesktopConfig;
   private window: DesktopWindow | null = null;
+  private setupWindow: DesktopWindow | null = null;
   private tray: DesktopTray | null = null;
   private trayController: AtWorkTrayController | null = null;
   private started = false;
   private shuttingDown = false;
+  private shutdownCompleted = false;
   private startPromise: Promise<void> | null = null;
   private shutdownPromise: Promise<void> | null = null;
+  private pairingPrompt: PairPromptInfo | null = null;
+  private pairingInProgress = false;
+  private pairingError: string | null = null;
+  private beforeQuitUnsub: (() => void) | null = null;
   private readonly cleanups: (() => void)[] = [];
 
   constructor(options: DesktopAppOptions) {
@@ -117,6 +149,8 @@ export class DesktopApp {
     this.explicitAtWorkClient = options.atWorkClient;
     this.getAuthHeaders = options.getAuthHeaders;
     this.fetchImpl = options.fetch;
+    this.createWebSocket = options.createWebSocket;
+    this.realtimeWebSocket = options.realtimeWebSocket ?? true;
     this.ssePath = options.ssePath;
     this.onPairRequested = options.onPairRequested;
     this.onAtWorkTransition = options.onAtWorkTransition;
@@ -130,6 +164,7 @@ export class DesktopApp {
     this.supervisor = new RunnerSupervisor({
       runnerHome: this.runnerHome,
       runnerEntry: options.runnerEntry,
+      resourcesDir: this.runtime.resourcesDir,
       execPath: options.runnerExecPath,
       extraEnv: options.runnerExtraEnv,
       logBuffer: this.logBuffer,
@@ -146,6 +181,10 @@ export class DesktopApp {
     return this.window;
   }
 
+  get activeSetupWindow(): DesktopWindow | null {
+    return this.setupWindow;
+  }
+
   get activeTray(): DesktopTray | null {
     return this.tray;
   }
@@ -154,7 +193,7 @@ export class DesktopApp {
     return this.trayController;
   }
 
-  /** Boots the single native window, system tray, quick-open shortcut, and (if paired) embedded runner. */
+  /** Boots the native window (workspace or first-run setup), tray, hotkey, and paired runner. */
   start(): Promise<void> {
     if (this.shutdownPromise) {
       throw new Error("DesktopApp has already shut down");
@@ -164,25 +203,44 @@ export class DesktopApp {
     return this.startPromise;
   }
 
-  /** Focuses and reveals the single native Vanr window. */
+  /** Focuses and reveals the main Vanr workspace window, or the setup view if unconfigured. */
   showWindow(): DesktopWindow | null {
     if (this.shuttingDown) return null;
+    if (!this.config.serverUrl) {
+      return this.openSetupWindow();
+    }
     if (!this.window) {
-      this.window = this.createMainWindow();
+      this.window = this.createMainWindow(this.config.serverUrl);
     }
     this.window.show();
     this.window.focus();
     return this.window;
   }
 
+  /** Opens or focuses the bundled local `views://setup/index.html` setup & explicit pairing window. */
+  openSetupWindow(): DesktopWindow | null {
+    if (this.shuttingDown) return null;
+    if (!this.setupWindow) {
+      this.setupWindow = this.createSetupWindow();
+    }
+    this.setupWindow.show();
+    this.setupWindow.focus();
+    this.pushSetupState();
+    return this.setupWindow;
+  }
+
   /**
-   * Brings Vanr to the foreground and dispatches quick-open inside the webview only if the active
-   * page matches the configured trusted server origin.
+   * Brings Vanr to the foreground and dispatches quick-open inside the workspace webview only when
+   * the active page matches the configured trusted server origin.
    */
   async triggerQuickOpen(): Promise<boolean> {
     if (this.shuttingDown) return false;
+    if (!this.config.serverUrl) {
+      this.openSetupWindow();
+      return false;
+    }
     const win = this.showWindow();
-    if (!win || !this.config.serverUrl) return false;
+    if (!win) return false;
 
     const currentUrl = win.getUrl();
     if (!isTrustedBridgeUrl(currentUrl, this.config.serverUrl)) {
@@ -198,7 +256,7 @@ export class DesktopApp {
     return true;
   }
 
-  /** Updates desktop preferences, applies live side effects (hotkey, notifications, tray), and persists them. */
+  /** Updates desktop preferences, applies live side effects (hotkey, nav rules, tray), and persists them. */
   updatePreferences(patch: Partial<DesktopConfigInput>): DesktopConfig {
     const next = this.persistConfig
       ? writeDesktopConfig(this.configDir, { ...this.config, ...patch })
@@ -229,11 +287,20 @@ export class DesktopApp {
         client: this.createAtWorkClient(next),
         pollIntervalMs: next.trayPollIntervalMs,
       });
-      if (this.window && (next.serverUrl !== prevServer || next.workspaceId !== prevWorkspace)) {
-        this.window.loadUrl(resolveWorkspaceWindowUrl(next));
+
+      if (next.serverUrl && (next.serverUrl !== prevServer || next.workspaceId !== prevWorkspace)) {
+        const nextUrl = resolveWorkspaceWindowUrl(next);
+        const nextRules = buildWebviewNavigationRules({ serverUrl: next.serverUrl });
+        if (this.window) {
+          this.window.setNavigationRules(nextRules);
+          this.window.loadUrl(nextUrl);
+        } else {
+          this.window = this.createMainWindow(next.serverUrl);
+        }
       }
     }
 
+    this.pushSetupState();
     return next;
   }
 
@@ -257,8 +324,99 @@ export class DesktopApp {
     return this.supervisor.restart();
   }
 
+  pauseRunner(): Promise<RunnerStatus> {
+    return this.supervisor.pause();
+  }
+
+  resumeRunner(): Promise<RunnerStatus> {
+    return this.supervisor.resume();
+  }
+
   pairRunner(request: PairRequest): Promise<PairResult> {
     return this.supervisor.pair(request);
+  }
+
+  /**
+   * Starts the explicit device-confirmation pairing flow, surfacing the verification code and
+   * approval link in the setup/pairing UI and opening the approval URL cleanly on the trusted origin.
+   */
+  async startInteractivePairing(params: StartPairingParams = {}): Promise<SetupActionResult> {
+    const rawServer = params.serverUrl?.trim() || this.config.serverUrl || "";
+    if (!rawServer) {
+      this.pairingError = "Configure a Vanr server URL before pairing the embedded runner.";
+      this.pushSetupState();
+      return { ok: false, error: this.pairingError, state: this.getSetupState() };
+    }
+
+    let validatedServer: string;
+    try {
+      validatedServer = validateServerUrl(rawServer);
+    } catch (err) {
+      this.pairingError = err instanceof Error ? err.message : "Invalid server URL";
+      this.pushSetupState();
+      return { ok: false, error: this.pairingError, state: this.getSetupState() };
+    }
+
+    if (!this.config.serverUrl) {
+      this.updatePreferences({ serverUrl: validatedServer });
+    }
+
+    this.pairingInProgress = true;
+    this.pairingError = null;
+    this.pairingPrompt = null;
+    this.pushSetupState();
+
+    let openedApproval = false;
+    try {
+      const result = await this.supervisor.pair({
+        serverUrl: validatedServer,
+        name: params.name,
+        workDir: params.workDir,
+        exec: params.exec,
+        fresh: params.fresh,
+        onPrompt: (prompt) => {
+          this.pairingPrompt = prompt;
+          this.pushSetupState();
+          if (
+            !openedApproval &&
+            prompt.verificationUrl &&
+            isSameTrustedOriginForApproval(prompt.verificationUrl, validatedServer)
+          ) {
+            openedApproval = true;
+            this.openTrustedApprovalUrl(prompt.verificationUrl, validatedServer);
+          }
+        },
+      });
+
+      this.pairingInProgress = false;
+      this.pairingPrompt = null;
+      this.pairingError = null;
+
+      if (result.workspaceId && !this.config.workspaceId) {
+        this.updatePreferences({ workspaceId: result.workspaceId });
+      }
+      if (this.config.autoStartRunner) {
+        await this.supervisor.start();
+      }
+      this.pushSetupState();
+      return { ok: true, state: this.getSetupState() };
+    } catch (err) {
+      this.pairingInProgress = false;
+      this.pairingPrompt = null;
+      this.pairingError = err instanceof Error ? err.message : String(err);
+      this.pushSetupState();
+      return { ok: false, error: this.pairingError, state: this.getSetupState() };
+    }
+  }
+
+  getSetupState(): SetupViewState {
+    return buildSetupViewState({
+      config: this.config,
+      runner: this.supervisor.status(),
+      pairingPrompt: this.pairingPrompt,
+      pairingInProgress: this.pairingInProgress,
+      pairingError: this.pairingError,
+    });
   }
 
   logs(limit?: number): LogEntry[] {
@@ -270,16 +428,19 @@ export class DesktopApp {
       started: this.started,
       shuttingDown: this.shuttingDown,
       config: this.config,
-      windowUrl: this.window?.getUrl() ?? null,
+      windowUrl: this.window?.getUrl() ?? this.setupWindow?.getUrl() ?? null,
+      setupWindowOpen: this.setupWindow !== null,
       quickOpenHotkey: this.hotkeys.currentAccelerator,
       runner: this.supervisor.status(),
       atWork: this.trayController?.getSnapshot() ?? null,
+      pairingPrompt: this.pairingPrompt,
     };
   }
 
   /**
-   * Deterministic, idempotent clean shutdown: unregisters global hotkeys, aborts AtWork polling,
-   * destroys the tray, closes the window, and awaits full embedded runner PID reap.
+   * Deterministic, idempotent clean shutdown: unregisters global hotkeys, aborts AtWork polling
+   * and WebSocket/SSE streams, destroys the tray, closes windows, and awaits full embedded runner
+   * process-tree reap before marking `shutdownCompleted = true`.
    */
   shutdown(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
@@ -299,11 +460,24 @@ export class DesktopApp {
         }
       }
 
-      const win = this.window;
+      const setupWin = this.setupWindow;
+      this.setupWindow = null;
+      setupWin?.close();
+
+      const mainWin = this.window;
       this.window = null;
-      win?.close();
+      mainWin?.close();
 
       await this.supervisor.dispose();
+      this.shutdownCompleted = true;
+      if (this.beforeQuitUnsub) {
+        try {
+          this.beforeQuitUnsub();
+        } catch {
+          // Best-effort cleanup.
+        }
+        this.beforeQuitUnsub = null;
+      }
       this.logBuffer.push("system", "Desktop app shutdown complete");
     })();
 
@@ -313,10 +487,22 @@ export class DesktopApp {
   private async startInternal(): Promise<void> {
     this.started = true;
 
-    const beforeQuitUnsub = this.runtime.onBeforeQuit(() => this.shutdown());
-    this.cleanups.push(beforeQuitUnsub);
+    // Electrobun dispatches `before-quit` synchronously and inspects `event.response = { allow: false }`.
+    // Keep this veto active throughout async shutdown so a second quit during runner teardown is also
+    // vetoed until `supervisor.dispose()` finishes, then re-issue `runtime.quit()`.
+    this.beforeQuitUnsub = this.runtime.onBeforeQuit((event) => {
+      if (this.shutdownCompleted) return;
+      event.response = { allow: false };
+      void this.shutdown().then(() => {
+        this.runtime.quit();
+      });
+    });
 
-    this.window = this.createMainWindow();
+    if (this.config.serverUrl) {
+      this.window = this.createMainWindow(this.config.serverUrl);
+    } else {
+      this.setupWindow = this.createSetupWindow();
+    }
 
     const hotkeyOk = this.hotkeys.register(this.config.quickOpenHotkey, () => {
       void this.triggerQuickOpen();
@@ -346,6 +532,7 @@ export class DesktopApp {
 
     const runnerUnsub = this.supervisor.subscribe((status) => {
       this.trayController?.updateRunnerStatus(status);
+      this.pushSetupState();
     });
     this.cleanups.push(runnerUnsub);
 
@@ -357,15 +544,14 @@ export class DesktopApp {
     }
   }
 
-  private createMainWindow(): DesktopWindow {
+  private createMainWindow(serverUrl: string): DesktopWindow {
     const initialUrl = resolveWorkspaceWindowUrl(this.config);
-    const preloadScript = this.config.serverUrl
-      ? buildDesktopPreloadScript({
-          serverUrl: this.config.serverUrl,
-          version: this.appVersion,
-          platform: this.platform,
-        })
-      : undefined;
+    const preloadScript = buildDesktopPreloadScript({
+      serverUrl,
+      version: this.appVersion,
+      platform: this.platform,
+    });
+    const navigationRules = buildWebviewNavigationRules({ serverUrl });
 
     const win = this.runtime.createWindow({
       title: PRODUCT.name,
@@ -373,6 +559,9 @@ export class DesktopApp {
       frame: this.config.windowBounds,
       titleBarStyle: this.titleBarStyle,
       preloadScript,
+      sandbox: true,
+      allowedProtocols: { views: false, appData: false },
+      navigationRules,
     });
 
     const closeUnsub = win.onClose(() => {
@@ -382,13 +571,27 @@ export class DesktopApp {
         return;
       }
       this.window = null;
-      void this.shutdown();
+      if (!this.setupWindow) {
+        void this.shutdown().then(() => {
+          this.runtime.quit();
+        });
+      }
     });
     this.cleanups.push(closeUnsub);
 
     const navUnsub = win.onNavigate((nextUrl) => {
       if (this.shuttingDown || !this.config.serverUrl) return;
       if (!isTrustedBridgeUrl(nextUrl, this.config.serverUrl)) return;
+
+      // Capture workspaceId from `/workspace/<id>` navigations when none was set yet.
+      const workspaceMatch = /^\/workspace\/([a-zA-Z0-9_-]{1,128})(?:\/|$)/.exec(new URL(nextUrl).pathname);
+      if (workspaceMatch?.[1] && !this.config.workspaceId) {
+        this.updatePreferences({ workspaceId: workspaceMatch[1] });
+      } else if (this.trayController?.getSnapshot().status === "auth_required") {
+        // User may have just signed in inside the webview; refresh authenticated AtWork immediately.
+        void this.trayController.refreshNow();
+      }
+
       const script = buildDesktopPreloadScript({
         serverUrl: this.config.serverUrl,
         version: this.appVersion,
@@ -398,7 +601,124 @@ export class DesktopApp {
     });
     this.cleanups.push(navUnsub);
 
+    const newWinUnsub = win.onNewWindow((targetUrl) => {
+      if (this.shuttingDown) return;
+      if (this.config.serverUrl && isTrustedBridgeUrl(targetUrl, this.config.serverUrl)) {
+        win.loadUrl(targetUrl);
+        return;
+      }
+      if (isAllowedExternalUrl(targetUrl)) {
+        this.runtime.openExternal(targetUrl);
+      }
+    });
+    this.cleanups.push(newWinUnsub);
+
     return win;
+  }
+
+  private createSetupWindow(): DesktopWindow {
+    const controller: SetupHostController = {
+      getState: () => this.getSetupState(),
+      saveConnection: (params: SaveConnectionParams) => this.handleSaveConnection(params),
+      startPairing: (params?: StartPairingParams) => this.startInteractivePairing(params),
+      openVerificationUrl: async () => {
+        const url = this.pairingPrompt?.verificationUrl;
+        if (!url || !isAllowedExternalUrl(url)) {
+          return { ok: false, error: "No valid verification URL is active." };
+        }
+        const opened = this.runtime.openExternal(url);
+        return opened ? { ok: true } : { ok: false, error: "Could not open approval URL in browser." };
+      },
+      openWorkspace: async () => {
+        if (!this.config.serverUrl) {
+          return { ok: false, error: "Configure a server URL first." };
+        }
+        this.showWindow();
+        return { ok: true };
+      },
+      startRunner: async () => {
+        await this.startRunner();
+        return { ok: true, state: this.getSetupState() };
+      },
+      stopRunner: async () => {
+        await this.stopRunner();
+        return { ok: true, state: this.getSetupState() };
+      },
+      pauseRunner: async () => {
+        await this.pauseRunner();
+        return { ok: true, state: this.getSetupState() };
+      },
+      resumeRunner: async () => {
+        await this.resumeRunner();
+        return { ok: true, state: this.getSetupState() };
+      },
+    };
+
+    const win = this.runtime.createWindow({
+      title: `${PRODUCT.name} Setup`,
+      url: SETUP_VIEW_URL,
+      frame: { width: 640, height: 680 },
+      titleBarStyle: "default",
+      sandbox: false,
+      allowedProtocols: { views: true, appData: false },
+      navigationRules: SETUP_VIEW_NAVIGATION_RULES,
+      rpcHandlers: createSetupRpcHandlers(controller),
+    });
+
+    const closeUnsub = win.onClose(() => {
+      if (this.shuttingDown) return;
+      this.setupWindow = null;
+      if (!this.window && !this.hideOnClose) {
+        void this.shutdown().then(() => {
+          this.runtime.quit();
+        });
+      }
+    });
+    this.cleanups.push(closeUnsub);
+
+    const newWinUnsub = win.onNewWindow((targetUrl) => {
+      if (isAllowedExternalUrl(targetUrl)) {
+        this.runtime.openExternal(targetUrl);
+      }
+    });
+    this.cleanups.push(newWinUnsub);
+
+    return win;
+  }
+
+  private async handleSaveConnection(params: SaveConnectionParams): Promise<SetupActionResult> {
+    try {
+      const workspaceId = params.workspaceId?.trim() || null;
+      this.updatePreferences({
+        serverUrl: params.serverUrl,
+        workspaceId,
+      });
+      this.showWindow();
+      return { ok: true, state: this.getSetupState() };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        state: this.getSetupState(),
+      };
+    }
+  }
+
+  private openTrustedApprovalUrl(verificationUrl: string, trustedServerUrl: string): void {
+    if (!isTrustedBridgeUrl(verificationUrl, trustedServerUrl)) return;
+    if (this.window) {
+      this.window.loadUrl(verificationUrl);
+      this.window.show();
+      this.window.focus();
+      return;
+    }
+    if (isAllowedExternalUrl(verificationUrl)) {
+      this.runtime.openExternal(verificationUrl);
+    }
+  }
+
+  private pushSetupState(): void {
+    this.setupWindow?.sendRpcMessage("stateChanged", this.getSetupState());
   }
 
   private createAtWorkClient(config: DesktopConfig): AtWorkClient | null {
@@ -408,11 +728,26 @@ export class DesktopApp {
     if (!config.serverUrl || !config.workspaceId) {
       return null;
     }
+    const targetServer = config.serverUrl;
+    const getAuthHeaders = (): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      const cookies = this.runtime.getSessionCookies?.(targetServer);
+      if (cookies && cookies.length > 0) {
+        const cookieHeader = formatCookieHeader(cookies, targetServer);
+        if (cookieHeader) headers.cookie = cookieHeader;
+      }
+      const extra = this.getAuthHeaders?.();
+      if (extra) Object.assign(headers, extra);
+      return headers;
+    };
+
     return new HttpAtWorkClient({
-      serverUrl: config.serverUrl,
+      serverUrl: targetServer,
       workspaceId: config.workspaceId,
-      getAuthHeaders: this.getAuthHeaders,
+      getAuthHeaders,
       fetch: this.fetchImpl,
+      createWebSocket: this.createWebSocket,
+      realtimeWebSocket: this.realtimeWebSocket,
       ssePath: this.ssePath,
     });
   }
@@ -428,8 +763,20 @@ export class DesktopApp {
       void this.triggerQuickOpen();
       return;
     }
+    if (actionId === "app.setup") {
+      this.openSetupWindow();
+      return;
+    }
     if (actionId === "runner.start") {
       void this.startRunner();
+      return;
+    }
+    if (actionId === "runner.pause") {
+      void this.pauseRunner();
+      return;
+    }
+    if (actionId === "runner.resume") {
+      void this.resumeRunner();
       return;
     }
     if (actionId === "runner.stop") {
@@ -441,9 +788,12 @@ export class DesktopApp {
       return;
     }
     if (actionId === "runner.pair") {
-      // Explicit pairing only (D5-5): focus window and let the user initiate pairing.
-      this.showWindow();
+      // Explicit pairing only (D5-5): open the setup/pairing UI so the user confirms pairing.
+      this.openSetupWindow();
       this.onPairRequested?.();
+      if (this.config.serverUrl && !this.pairingInProgress) {
+        void this.startInteractivePairing({ serverUrl: this.config.serverUrl });
+      }
       return;
     }
     if (actionId === "notifications.toggle") {
@@ -451,9 +801,12 @@ export class DesktopApp {
       return;
     }
     if (actionId === "app.quit") {
-      void this.shutdown().then(() => {
-        this.runtime.quit();
-      });
+      // Routes through the same synchronous before-quit veto -> awaited shutdown -> final quit path.
+      this.runtime.quit();
     }
   }
+}
+
+function isSameTrustedOriginForApproval(candidate: string, serverUrl: string): boolean {
+  return isTrustedBridgeUrl(candidate, serverUrl) && isAllowedExternalUrl(candidate);
 }

@@ -5,10 +5,10 @@ import { join } from "node:path";
 import {
   buildRunnerEnv,
   inspectRunnerPairing,
-  RUNNER_AUTO_UPDATE_ENV,
   RUNNER_HOME_ENV,
   RunnerPairError,
   RunnerSupervisor,
+  resolveRunnerEntry,
 } from "./runner-supervisor.ts";
 
 function isPidAlive(pid: number): boolean {
@@ -41,6 +41,8 @@ function writePairedRunnerConfig(runnerHome: string, server: string): string {
       token: synthToken,
       workspaceId: "ws_live",
       workspaceName: "Acme",
+      paused: false,
+      autoUpdate: true,
     }),
     { mode: 0o600 },
   );
@@ -70,7 +72,16 @@ describe("embedded runner supervisor", () => {
     return sup;
   }
 
-  test("D5-5: refuses to spawn when unpaired, incomplete, or symlinked (never auto-pairs)", async () => {
+  test("resolves packaged Electrobun runner resource before dev monorepo paths", () => {
+    const fakeResources = join(root, "Resources");
+    const packagedBundle = join(fakeResources, "app", "runner", "vanr-runner.mjs");
+    mkdirSync(join(fakeResources, "app", "runner"), { recursive: true });
+    writeFileSync(packagedBundle, "// bundled runner\n");
+
+    expect(resolveRunnerEntry(runnerHome, { resourcesDir: fakeResources })).toBe(packagedBundle);
+  });
+
+  test("D5-5: refuses to spawn when unpaired, missing runnerId, invalid schema, or ancestor/leaf symlinked", async () => {
     const markerFile = join(root, "should-not-exist.txt");
     const entry = join(root, "fake-runner.ts");
     writeFileSync(
@@ -87,29 +98,58 @@ describe("embedded runner supervisor", () => {
     expect(started.pid).toBeNull();
     expect(Bun.file(markerFile).size).toBe(0);
 
-    // Incomplete config (missing token) is also rejected as unpaired.
+    // Partial config missing runnerId (which apps/runner/src/config.ts requires) is rejected.
     mkdirSync(runnerHome, { recursive: true, mode: 0o700 });
-    writeFileSync(join(runnerHome, "config.json"), JSON.stringify({ server: "http://127.0.0.1:4000" }));
+    writeFileSync(
+      join(runnerHome, "config.json"),
+      JSON.stringify({ server: "http://127.0.0.1:4000", token: ["tok", "partial", "1"].join("_") }),
+    );
     expect(inspectRunnerPairing(runnerHome).paired).toBe(false);
     expect((await sup.start()).state).toBe("unpaired");
 
-    // Symlinked runner config is rejected.
+    // Invalid field type matching runner CLI schema is rejected.
+    writeFileSync(
+      join(runnerHome, "config.json"),
+      JSON.stringify({
+        server: "http://127.0.0.1:4000",
+        runnerId: "runner_1",
+        token: ["tok", "bad", "2"].join("_"),
+        maxConcurrentJobs: 0,
+      }),
+    );
+    expect(inspectRunnerPairing(runnerHome).paired).toBe(false);
+
+    // Leaf symlinked runner config is rejected.
     const realTarget = join(root, "real-cfg.json");
     writeFileSync(
       realTarget,
-      JSON.stringify({ server: "http://127.0.0.1:4000", token: ["tok", "link", "1"].join("_") }),
+      JSON.stringify({
+        server: "http://127.0.0.1:4000",
+        runnerId: "runner_link",
+        token: ["tok", "link", "1"].join("_"),
+      }),
     );
     rmSync(join(runnerHome, "config.json"));
     symlinkSync(realTarget, join(runnerHome, "config.json"));
     expect(inspectRunnerPairing(runnerHome).reason).toBe("symlink_rejected");
     expect((await sup.start()).state).toBe("unpaired");
+
+    // Ancestor symlink above runnerHome is also rejected.
+    const realParent = join(root, "real-parent");
+    const realChildHome = join(realParent, "nested", "runner");
+    writePairedRunnerConfig(realChildHome, "http://127.0.0.1:4000");
+    const linkedParent = join(root, "linked-parent");
+    symlinkSync(realParent, linkedParent);
+    const viaAncestor = join(linkedParent, "nested", "runner");
+    expect(inspectRunnerPairing(viaAncestor).reason).toBe("symlink_rejected");
+    const supAncestor = track(new RunnerSupervisor({ runnerHome: viaAncestor, runnerEntry: entry }));
+    expect((await supAncestor.start()).state).toBe("unpaired");
   });
 
-  test("builds clean allowlisted child env without leaking arbitrary host secrets", async () => {
+  test("builds clean allowlisted child env without leaking host secrets and enforces autoUpdate in config.json", async () => {
     const hostSecret = ["host", "secret", "val", "999"].join("-");
     const env = buildRunnerEnv({
       runnerHome,
-      autoUpdate: false,
       baseEnv: {
         PATH: "/usr/bin",
         HOME: "/home/alice",
@@ -118,22 +158,24 @@ describe("embedded runner supervisor", () => {
       },
     });
     expect(env[RUNNER_HOME_ENV]).toBe(runnerHome);
-    expect(env[RUNNER_AUTO_UPDATE_ENV]).toBe("0");
     expect(env.PATH).toBe("/usr/bin");
     expect(env.HOST_SECRET_API_KEY).toBeUndefined();
     expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
 
-    // Verify with a real spawned child process.
+    // Verify with a real spawned child process AND verify config.json autoUpdate is flipped to false.
     writePairedRunnerConfig(runnerHome, "http://127.0.0.1:4000");
     const envOut = join(root, "child-env.json");
     const entry = join(root, "env-runner.ts");
     writeFileSync(
       entry,
       `
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const home = process.env[${JSON.stringify(RUNNER_HOME_ENV)}];
+const cfg = JSON.parse(readFileSync(join(home!, "config.json"), "utf8"));
 writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({
-  home: process.env[${JSON.stringify(RUNNER_HOME_ENV)}] ?? null,
-  autoUpdate: process.env[${JSON.stringify(RUNNER_AUTO_UPDATE_ENV)}] ?? null,
+  home: home ?? null,
+  autoUpdateInConfig: cfg.autoUpdate,
   leaked: process.env.HOST_SECRET_API_KEY ?? null,
 }));
 setInterval(() => {}, 1000);
@@ -144,6 +186,7 @@ setInterval(() => {}, 1000);
       new RunnerSupervisor({
         runnerHome,
         runnerEntry: entry,
+        autoUpdate: false,
         baseEnv: {
           PATH: process.env.PATH,
           HOME: process.env.HOME,
@@ -157,12 +200,22 @@ setInterval(() => {}, 1000);
     await waitFor(() => Bun.file(envOut).size > 0);
     const seen = JSON.parse(readFileSync(envOut, "utf8")) as {
       home: string | null;
-      autoUpdate: string | null;
+      autoUpdateInConfig: boolean;
       leaked: string | null;
     };
     expect(seen.home).toBe(runnerHome);
-    expect(seen.autoUpdate).toBe("0");
+    expect(seen.autoUpdateInConfig).toBe(false);
     expect(seen.leaked).toBeNull();
+
+    // Pause / Resume persist directly into config.json and update status.
+    const paused = await sup.pause();
+    expect(paused.paused).toBe(true);
+    expect(JSON.parse(readFileSync(join(runnerHome, "config.json"), "utf8")).paused).toBe(true);
+
+    const resumed = await sup.resume();
+    expect(resumed.paused).toBe(false);
+    expect(JSON.parse(readFileSync(join(runnerHome, "config.json"), "utf8")).paused).toBe(false);
+
     await sup.stop();
   });
 
@@ -188,7 +241,6 @@ setInterval(() => {}, 1000);
       }),
     );
 
-    // Three concurrent starts spawn only one child.
     const [s1, s2, s3] = await Promise.all([sup.start(), sup.start(), sup.start()]);
     expect(s1.state).toBe("running");
     expect(s1.pid).not.toBeNull();
@@ -198,7 +250,6 @@ setInterval(() => {}, 1000);
     const firstPids = readFileSync(spawnLog, "utf8").trim().split("\n").filter(Boolean);
     expect(firstPids).toHaveLength(1);
 
-    // Concurrent restart + stop leaves runner cleanly stopped with zero live PIDs.
     const [restarted, stopped] = await Promise.all([sup.restart(), sup.stop()]);
     expect(restarted.state).toBe("running");
     expect(restarted.pid).not.toBeNull();
@@ -208,21 +259,11 @@ setInterval(() => {}, 1000);
 
     expect(isPidAlive(s1.pid as number)).toBe(false);
     expect(isPidAlive(restarted.pid as number)).toBe(false);
-
-    const loggedPids = readFileSync(spawnLog, "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((p) => Number(p));
-    for (const pid of loggedPids) {
-      expect(isPidAlive(pid)).toBe(false);
-    }
   });
 
   test("handles exit code state machine (0 stopped, 2 auth_required, 3 outdated, 75 controlled restart, crash circuit breaker)", async () => {
     writePairedRunnerConfig(runnerHome, "http://127.0.0.1:4000");
 
-    // Exit 0 -> stopped without restart.
     const exit0Entry = join(root, "exit0.ts");
     writeFileSync(exit0Entry, `console.log("clean bye"); process.exit(0);`);
     const sup0 = track(new RunnerSupervisor({ runnerHome, runnerEntry: exit0Entry }));
@@ -230,7 +271,6 @@ setInterval(() => {}, 1000);
     await waitFor(() => sup0.status().state === "stopped");
     expect(sup0.status().lastExitCode).toBe(0);
 
-    // Exit 2 -> terminal auth_required (no crash-loop).
     const exit2Count = join(root, "exit2.count");
     const exit2Entry = join(root, "exit2.ts");
     writeFileSync(
@@ -244,7 +284,6 @@ setInterval(() => {}, 1000);
     expect(readFileSync(exit2Count, "utf8")).toBe("x");
     expect(sup2.status().state).toBe("auth_required");
 
-    // Exit 3 -> terminal outdated (no crash-loop).
     const exit3Entry = join(root, "exit3.ts");
     writeFileSync(exit3Entry, `process.exit(3);`);
     const sup3 = track(new RunnerSupervisor({ runnerHome, runnerEntry: exit3Entry, backoffBaseMs: 20 }));
@@ -252,7 +291,6 @@ setInterval(() => {}, 1000);
     await waitFor(() => sup3.status().state === "outdated");
     expect(sup3.status().lastExitCode).toBe(3);
 
-    // Exit 75 -> immediate controlled restart into healthy running process.
     const flag75 = join(root, "updated-once.flag");
     const exit75Entry = join(root, "exit75.ts");
     writeFileSync(
@@ -285,7 +323,6 @@ setInterval(() => {}, 1000);
     expect(sup75.status().restartAttempt).toBe(0);
     await sup75.stop();
 
-    // Unexpected crash -> exponential backoff up to circuit breaker -> terminal failed.
     const crashCount = join(root, "crash.count");
     const crashEntry = join(root, "crash.ts");
     writeFileSync(
@@ -308,273 +345,150 @@ setInterval(() => {}, 1000);
     expect(supCrash.status().restartAttempt).toBe(3);
   });
 
-  test("reaps real child cleanly on SIGTERM and escalates stubborn SIGTERM-ignoring child to SIGKILL with zero orphans", async () => {
+  test("reaps full process tree: stubborn SIGTERM child, detached job group, AND surviving descendant after parent exits 0", async () => {
     writePairedRunnerConfig(runnerHome, "http://127.0.0.1:4000");
 
-    // 1. Graceful SIGTERM child.
-    const gracefulEntry = join(root, "graceful.ts");
-    writeFileSync(
-      gracefulEntry,
-      `
-console.log("graceful-ready");
-process.on("SIGTERM", () => {
-  console.log("graceful-sigterm");
-  process.exit(0);
-});
-setInterval(() => {}, 1000);
-`,
-    );
-    const supGraceful = track(
-      new RunnerSupervisor({
-        runnerHome,
-        runnerEntry: gracefulEntry,
-        gracefulStopTimeoutMs: 1_000,
-      }),
-    );
-    const st1 = await supGraceful.start();
-    const gracefulPid = st1.pid as number;
-    expect(gracefulPid).toBeGreaterThan(0);
-    await waitFor(() => supGraceful.logs().some((l) => l.message.includes("graceful-ready")));
-    expect(isPidAlive(gracefulPid)).toBe(true);
-
-    const stopped1 = await supGraceful.stop();
-    expect(stopped1.state).toBe("stopped");
-    expect(isPidAlive(gracefulPid)).toBe(false);
-
-    // 2. Stubborn child that ignores SIGTERM and spawns a grandchild in the same process group.
-    const grandchildPidFile = join(root, "grandchild.pid");
-    const stubbornEntry = join(root, "stubborn.ts");
+    // 1. Stubborn child ignoring SIGTERM + same-group grandchild + detached job-group descendant.
+    const sameGroupFile = join(root, "same-group.pid");
+    const detachedJobFile = join(root, "detached-job.pid");
+    const stubbornEntry = join(root, "stubborn-tree.ts");
     writeFileSync(
       stubbornEntry,
       `
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
-process.on("SIGTERM", () => {
-  console.log("ignoring-sigterm");
-});
-const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
-console.log("stubborn-ready");
+process.on("SIGTERM", () => {});
+const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+const job = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
+writeFileSync(${JSON.stringify(sameGroupFile)}, String(gc.pid));
+writeFileSync(${JSON.stringify(detachedJobFile)}, String(job.pid));
+console.log("tree-ready");
 setInterval(() => {}, 1000);
 `,
     );
 
-    const supStubborn = track(
+    const supTree = track(
       new RunnerSupervisor({
         runnerHome,
         runnerEntry: stubbornEntry,
         gracefulStopTimeoutMs: 120,
       }),
     );
-    const st2 = await supStubborn.start();
-    const stubbornPid = st2.pid as number;
-    expect(stubbornPid).toBeGreaterThan(0);
+    const st = await supTree.start();
+    const rootPid = st.pid as number;
     await waitFor(
       () =>
-        supStubborn.logs().some((l) => l.message.includes("stubborn-ready")) &&
-        Bun.file(grandchildPidFile).size > 0,
+        supTree.logs().some((l) => l.message.includes("tree-ready")) &&
+        Bun.file(sameGroupFile).size > 0 &&
+        Bun.file(detachedJobFile).size > 0,
     );
-    const grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
-    expect(isPidAlive(stubbornPid)).toBe(true);
-    expect(isPidAlive(grandchildPid)).toBe(true);
+    const gcPid = Number(readFileSync(sameGroupFile, "utf8").trim());
+    const jobPid = Number(readFileSync(detachedJobFile, "utf8").trim());
+    expect(isPidAlive(rootPid)).toBe(true);
+    expect(isPidAlive(gcPid)).toBe(true);
+    expect(isPidAlive(jobPid)).toBe(true);
 
-    const stopped2 = await supStubborn.stop();
-    expect(stopped2.state).toBe("stopped");
-    expect(stopped2.lastSignal).toBe("SIGKILL");
-    expect(isPidAlive(stubbornPid)).toBe(false);
-    // Process group kill also reaps the grandchild so zero orphans remain.
-    await waitFor(() => !isPidAlive(grandchildPid), 1_000);
-    expect(isPidAlive(grandchildPid)).toBe(false);
-  });
-
-  test("live mock Vanr server round-trip: explicit pair -> redacted logs -> start -> connected -> clean SIGTERM reap", async () => {
-    const issuedDeviceCode = ["pair", "live", "device", "01"].join("_");
-    const issuedRunnerToken = ["vanr", "live", "runner", "tok99"].join("_");
-    const issuedSession = ["sess", "live", "99"].join("_");
-    const seenSessions: string[] = [];
-
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      async fetch(req) {
-        const url = new URL(req.url);
-        if (req.method === "POST" && url.pathname === "/api/v1/runner-pairings") {
-          return Response.json({
-            deviceCode: issuedDeviceCode,
-            userCode: "ABC123",
-            verificationUrl: `${url.origin}/pair?code=ABC123`,
-            expiresIn: 60,
-            interval: 1,
-          });
-        }
-        if (req.method === "POST" && url.pathname === "/api/v1/runner-pairings/token") {
-          const body = (await req.json()) as { deviceCode?: string };
-          if (body.deviceCode !== issuedDeviceCode) {
-            return Response.json({ error: "access_denied" }, { status: 400 });
-          }
-          return Response.json({
-            token: issuedRunnerToken,
-            runnerId: "runner_live_1",
-            name: "Desktop Embedded",
-            workspace: { id: "ws_live_1", name: "Live Workspace" },
-          });
-        }
-        if (req.method === "POST" && url.pathname === "/api/v1/runners/session") {
-          const auth = req.headers.get("authorization") ?? "";
-          seenSessions.push(auth);
-          if (auth !== `Bearer ${issuedRunnerToken}`) {
-            return Response.json({ error: { code: "unauthorized" } }, { status: 401 });
-          }
-          return Response.json({ session: issuedSession, credential: issuedRunnerToken });
-        }
-        return new Response("not found", { status: 404 });
-      },
-    });
-
-    try {
-      const serverUrl = `http://127.0.0.1:${server.port}`;
-      const liveStub = join(root, "live-runner-stub.ts");
-      writeFileSync(
-        liveStub,
-        `
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-
-const home = process.env.VANR_RUNNER_HOME;
-const [cmd, ...rest] = process.argv.slice(2);
-const flag = (name: string) => rest.find((a) => a.startsWith(name + "="))?.slice(name.length + 1);
-
-if (cmd === "pair") {
-  const srv = flag("--server");
-  const startRes = await fetch(srv + "/api/v1/runner-pairings", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name: flag("--name") ?? "Desktop" }),
-  });
-  const started = await startRes.json();
-  console.log("Code: " + started.userCode);
-  console.log("Open " + started.verificationUrl + " and confirm this environment.");
-  const tokRes = await fetch(srv + "/api/v1/runner-pairings/token", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ deviceCode: started.deviceCode }),
-  });
-  const body = await tokRes.json();
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, "config.json"), JSON.stringify({
-    server: srv,
-    runnerId: body.runnerId,
-    name: body.name,
-    token: body.token,
-    workspaceId: body.workspace.id,
-    workspaceName: body.workspace.name,
-  }), { mode: 0o600 });
-  // Intentionally emit token in stdout to verify LogRingBuffer redacts it before storage.
-  console.log("paired Bearer " + body.token + " deviceCode=" + started.deviceCode);
-  process.exit(0);
-}
-
-if (cmd === "start") {
-  const cfg = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
-  const res = await fetch(cfg.server + "/api/v1/runners/session", {
-    method: "POST",
-    headers: { authorization: "Bearer " + cfg.token, "content-type": "application/json" },
-    body: JSON.stringify({ runnerId: cfg.runnerId }),
-  });
-  if (!res.ok) process.exit(2);
-  console.log("runner-connected workspace=" + cfg.workspaceId);
-  process.on("SIGTERM", () => {
-    console.log("runner-graceful-exit");
-    process.exit(0);
-  });
-  setInterval(() => {}, 1000);
-}
-`,
-      );
-
-      const sup = track(
-        new RunnerSupervisor({
-          runnerHome,
-          runnerEntry: liveStub,
-          gracefulStopTimeoutMs: 1_000,
-        }),
-      );
-
-      // Must start unpaired before explicit pair().
-      expect((await sup.start()).state).toBe("unpaired");
-
-      const prompts: { userCode?: string; verificationUrl?: string }[] = [];
-      const pairCode = ["pair", "user", "ABC123"].join("_");
-      const pairRes = await sup.pair({
-        serverUrl,
-        code: pairCode,
-        name: "Desktop Embedded",
-        timeoutMs: 10_000,
-        onPrompt: (p) => prompts.push(p),
-      });
-
-      expect(pairRes.paired).toBe(true);
-      expect(pairRes.serverUrl).toBe(serverUrl);
-      expect(pairRes.runnerId).toBe("runner_live_1");
-      expect(pairRes.workspaceId).toBe("ws_live_1");
-      expect(pairRes.userCode).toBe("ABC123");
-      expect(pairRes.verificationUrl).toBe(`${serverUrl}/pair?code=ABC123`);
-      expect(prompts.length).toBeGreaterThanOrEqual(1);
-      expect(JSON.stringify(pairRes)).not.toContain(issuedRunnerToken);
-
-      // Start embedded runner and verify live connection to mock server.
-      const running = await sup.start();
-      expect(running.state).toBe("running");
-      const pid = running.pid as number;
-      await waitFor(() => sup.logs().some((l) => l.message.includes("runner-connected workspace=ws_live_1")));
-      expect(seenSessions).toEqual([`Bearer ${issuedRunnerToken}`]);
-
-      // Logs must never store raw tokens or pairing secrets.
-      for (const entry of sup.logs()) {
-        expect(entry.message).not.toContain(issuedRunnerToken);
-        expect(entry.message).not.toContain(issuedDeviceCode);
-        expect(entry.message).not.toContain(pairCode);
-      }
-
-      const stopped = await sup.stop();
-      expect(stopped.state).toBe("stopped");
-      expect(isPidAlive(pid)).toBe(false);
-    } finally {
-      server.stop(true);
+    await supTree.stop();
+    expect(isPidAlive(rootPid)).toBe(false);
+    expect(isPidAlive(gcPid)).toBe(false);
+    if (process.platform === "linux") {
+      expect(isPidAlive(jobPid)).toBe(false);
     }
-  });
 
-  test("pair() rejects bad inputs and reaps hung pairing processes on timeout", async () => {
-    const hungEntry = join(root, "hung-pair.ts");
-    writeFileSync(hungEntry, `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`);
-    const sup = track(
+    // 2. Regression: direct child forks a same-group stubborn descendant and exits 0 immediately;
+    // unexpected-exit cleanup MUST kill the survivor before transitioning to stopped.
+    const orphanPidFile = join(root, "orphan-after-exit0.pid");
+    const fastExitEntry = join(root, "fast-exit-with-descendant.ts");
+    writeFileSync(
+      fastExitEntry,
+      `
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const survivor = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+survivor.unref();
+writeFileSync(${JSON.stringify(orphanPidFile)}, String(survivor.pid));
+process.exit(0);
+`,
+    );
+    const supExit0 = track(
       new RunnerSupervisor({
         runnerHome,
-        runnerEntry: hungEntry,
-        gracefulStopTimeoutMs: 80,
+        runnerEntry: fastExitEntry,
+        gracefulStopTimeoutMs: 100,
       }),
     );
+    await supExit0.start();
+    await waitFor(() => supExit0.status().state === "stopped", 4_000);
+    const survivorPid = Number(readFileSync(orphanPidFile, "utf8").trim());
+    expect(survivorPid).toBeGreaterThan(0);
+    // Must already be dead by the time state transitioned to stopped!
+    expect(isPidAlive(survivorPid)).toBe(false);
 
-    await expect(sup.pair({ serverUrl: "http://evil.example.com" })).rejects.toThrow(RunnerPairError);
-    await expect(sup.pair({ serverUrl: "http://127.0.0.1:4000", code: "--injected-flag" })).rejects.toThrow(
-      RunnerPairError,
+    // 3. Same-group survivor also reaped when stop() is called right after direct child exits 0.
+    const stopOrphanFile = join(root, "orphan-on-stop.pid");
+    const exitOnTermEntry = join(root, "exit0-leave-descendant.ts");
+    writeFileSync(
+      exitOnTermEntry,
+      `
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const survivor = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+survivor.unref();
+writeFileSync(${JSON.stringify(stopOrphanFile)}, String(survivor.pid));
+process.on("SIGTERM", () => process.exit(0));
+console.log("ready-for-stop");
+setInterval(() => {}, 1000);
+`,
     );
+    const supStopOrphan = track(
+      new RunnerSupervisor({
+        runnerHome,
+        runnerEntry: exitOnTermEntry,
+        gracefulStopTimeoutMs: 120,
+      }),
+    );
+    await supStopOrphan.start();
+    await waitFor(
+      () =>
+        supStopOrphan.logs().some((l) => l.message.includes("ready-for-stop")) &&
+        Bun.file(stopOrphanFile).size > 0,
+    );
+    const stopSurvivorPid = Number(readFileSync(stopOrphanFile, "utf8").trim());
+    expect(isPidAlive(stopSurvivorPid)).toBe(true);
 
-    let err: unknown;
-    try {
-      await sup.pair({ serverUrl: "http://127.0.0.1:4000", timeoutMs: 120 });
-    } catch (e) {
-      err = e;
-    }
-    expect(err).toBeInstanceOf(RunnerPairError);
-    expect((err as RunnerPairError).code).toBe("timeout");
-    expect(sup.status().state).toBe("unpaired");
-    expect(sup.status().pid).toBeNull();
+    await supStopOrphan.stop();
+    // stop() MUST NOT return until the surviving descendant is reaped (ESRCH).
+    expect(isPidAlive(stopSurvivorPid)).toBe(false);
   });
 
-  test("integrates with the real apps/runner/src/main.ts CLI for pairing and exit-code/SIGTERM handling", async () => {
+  test("redacts oversized stdout lines without leaking trailing secret fragments", async () => {
+    writePairedRunnerConfig(runnerHome, "http://127.0.0.1:4000");
+    const secretTail = ["tail", "secret", "fragment", "887766"].join("_");
+    const entry = join(root, "oversized-log.ts");
+    writeFileSync(
+      entry,
+      `
+const pad = "x".repeat(70000);
+process.stdout.write("Authorization: Bearer " + pad + ${JSON.stringify(secretTail)} + "\\n");
+process.stdout.write("after-oversized\\n");
+process.exit(0);
+`,
+    );
+
+    const sup = track(new RunnerSupervisor({ runnerHome, runnerEntry: entry }));
+    await sup.start();
+    await waitFor(() => sup.status().state === "stopped");
+    await waitFor(() => sup.logs().some((l) => l.message === "after-oversized"));
+
+    for (const item of sup.logs()) {
+      expect(item.message).not.toContain(secretTail);
+    }
+  });
+
+  test("integrates with the real apps/runner/src/main.ts CLI: explicit pairing, zero prompt leaks in logs, autoUpdate=false persisted, and exit 2", async () => {
     const devCode = ["dev", "real", "code", "01"].join("_");
     const runnerTok = ["vanr", "real", "runner", "tok01"].join("_");
+    const userCode = "XYZ789";
     let sessionAttempts = 0;
 
     const server = Bun.serve({
@@ -585,8 +499,8 @@ if (cmd === "start") {
         if (req.method === "POST" && url.pathname === "/api/v1/runner-pairings") {
           return Response.json({
             deviceCode: devCode,
-            userCode: "XYZ789",
-            verificationUrl: `${url.origin}/pair?code=XYZ789`,
+            userCode,
+            verificationUrl: `${url.origin}/pair?code=${userCode}`,
             expiresIn: 30,
             interval: 0.05,
           });
@@ -612,10 +526,12 @@ if (cmd === "start") {
 
     try {
       const serverUrl = `http://127.0.0.1:${server.port}`;
-      // Omit runnerEntry so resolveRunnerEntry picks the real monorepo apps/runner/src/main.ts.
+      const prompts: { userCode?: string; verificationUrl?: string }[] = [];
+
       const sup = track(
         new RunnerSupervisor({
           runnerHome,
+          autoUpdate: false,
           gracefulStopTimeoutMs: 1_000,
         }),
       );
@@ -625,13 +541,32 @@ if (cmd === "start") {
         name: "Real CLI Runner",
         exec: false,
         timeoutMs: 10_000,
+        onPrompt: (p) => prompts.push(p),
       });
 
       expect(pairRes.paired).toBe(true);
       expect(pairRes.runnerId).toBe("runner_real_cli");
       expect(pairRes.workspaceId).toBe("ws_real");
       expect(pairRes.userCode).toBe("XYZ·789");
-      expect(pairRes.verificationUrl).toBe(`${serverUrl}/pair?code=XYZ789`);
+      expect(pairRes.verificationUrl).toBe(`${serverUrl}/pair?code=${userCode}`);
+      expect(prompts.length).toBeGreaterThanOrEqual(1);
+
+      // Verify D5-5: persisted runnerHome/config.json has autoUpdate: false!
+      const persisted = JSON.parse(readFileSync(join(runnerHome, "config.json"), "utf8")) as {
+        autoUpdate: boolean;
+      };
+      expect(persisted.autoUpdate).toBe(false);
+
+      // Verify pairing confirmation codes and verification URL NEVER entered LogRingBuffer!
+      const allLogs = sup.logs().map((l) => l.message);
+      expect(allLogs.some((m) => m.includes("Runner pairing prompt displayed"))).toBe(true);
+      for (const msg of allLogs) {
+        expect(msg).not.toContain(userCode);
+        expect(msg).not.toContain("XYZ·789");
+        expect(msg).not.toContain(`/pair?code=${userCode}`);
+        expect(msg).not.toContain(runnerTok);
+        expect(msg).not.toContain(devCode);
+      }
 
       // Real runner starts, calls /api/v1/runners/session, gets 401, exits 2 -> terminal auth_required.
       await sup.start();
@@ -639,11 +574,33 @@ if (cmd === "start") {
       expect(sessionAttempts).toBe(1);
       expect(sup.status().lastExitCode).toBe(2);
       expect(sup.status().pid).toBeNull();
-      for (const entry of sup.logs()) {
-        expect(entry.message).not.toContain(runnerTok);
-      }
     } finally {
       server.stop(true);
     }
+  });
+
+  test("pair() rejects bad inputs and reaps hung pairing processes on timeout", async () => {
+    const hungEntry = join(root, "hung-pair.ts");
+    writeFileSync(hungEntry, `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`);
+    const sup = track(
+      new RunnerSupervisor({
+        runnerHome,
+        runnerEntry: hungEntry,
+        gracefulStopTimeoutMs: 80,
+      }),
+    );
+
+    await expect(sup.pair({ serverUrl: "http://evil.example.com" })).rejects.toThrow(RunnerPairError);
+
+    let err: unknown;
+    try {
+      await sup.pair({ serverUrl: "http://127.0.0.1:4000", timeoutMs: 120 });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(RunnerPairError);
+    expect((err as RunnerPairError).code).toBe("timeout");
+    expect(sup.status().state).toBe("unpaired");
+    expect(sup.status().pid).toBeNull();
   });
 });

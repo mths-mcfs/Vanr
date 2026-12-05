@@ -99,9 +99,25 @@ describe("log ring buffer and secret redaction", () => {
     expect(sanitizeLogLine(`Bearer ${bearerVal}`).text).toBe("Bearer [REDACTED]");
   });
 
-  test("splits multi-line chunks cleanly", () => {
-    const buf = new LogRingBuffer();
+  test("splits multi-line chunks cleanly and redacts oversized/continued secret payloads before truncating", () => {
+    const buf = new LogRingBuffer({ maxEntries: 20, maxBytes: 8192, maxLineLength: 120 });
     const added = buf.pushChunk("stdout", "line 1\r\nline 2\nline 3\n");
     expect(added.map((e) => e.message)).toEqual(["line 1", "line 2", "line 3"]);
+
+    const longSecret = ["bearer", "secret", "tail", "x".repeat(80), "END999"].join("_");
+    const oversized = `prefix ${"a".repeat(90)} Authorization: Bearer ${longSecret} suffix`;
+    const entry = buf.push("stdout", oversized);
+    expect(entry.message.length).toBeLessThanOrEqual(120);
+    expect(entry.message).not.toContain(longSecret);
+    expect(entry.message).not.toContain("END999");
+
+    const jsonSecret = ["pair", "code", "secret", "7788"].join("_");
+    const multiline = buf.pushChunk(
+      "stdout",
+      `{"userCode":"${jsonSecret}","verificationUrl":"https://app.vanr.dev/pair?code=${jsonSecret}"}\nnext line\n`,
+    );
+    for (const item of multiline) {
+      expect(item.message).not.toContain(jsonSecret);
+    }
   });
 });

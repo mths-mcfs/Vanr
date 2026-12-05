@@ -1,18 +1,24 @@
 // Embedded vanr-runner process supervisor.
-// Enforces explicit pairing (D5-5: never silently auto-pairs), isolated allowlisted env,
-// serialized lifecycle mutations (zero race / zero duplicate child spawns), runner exit-code
-// semantics (0, 2, 3, 75, bounded crash backoff with circuit breaker), secret-redacted ring
-// logging, and zero-orphan SIGTERM -> SIGKILL + awaited exit reap shutdown.
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+// Enforces explicit pairing (D5-5: never silently auto-pairs), real runner config contract
+// validation (server + runnerId + token + typed access/update fields), ancestor-verified storage
+// I/O, packaged app resource resolution, isolated allowlisted env, serialized lifecycle mutations,
+// full process-tree / descendant cleanup on stop AND unexpected exit, pairing-prompt log isolation,
+// and persisted `autoUpdate` policy enforcement directly in `runnerHome/config.json`.
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
-import { DesktopConfigError, ensurePrivateDir, readPrivateFile, validateServerUrl } from "./config.ts";
+import {
+  DesktopConfigError,
+  ensurePrivateDir,
+  readPrivateFile,
+  validateServerUrl,
+  writePrivateFileAtomic,
+} from "./config.ts";
 import { type LogEntry, LogRingBuffer, sanitizeLogLine } from "./log-buffer.ts";
 
 export const RUNNER_HOME_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_HOME`;
-export const RUNNER_AUTO_UPDATE_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_AUTO_UPDATE`;
 
 export const RUNNER_EXIT_OK = 0;
 export const RUNNER_EXIT_AUTH_REQUIRED = 2;
@@ -20,6 +26,7 @@ export const RUNNER_EXIT_OUTDATED = 3;
 export const RUNNER_EXIT_UPDATED = 75;
 
 const MAX_RUNNER_CONFIG_BYTES = 128 * 1024;
+const MAX_LINE_BUFFER_CHARS = 64 * 1024;
 const DEFAULT_GRACEFUL_STOP_MS = 5_000;
 const DEFAULT_PAIR_TIMEOUT_MS = 120_000;
 const DEFAULT_BACKOFF_BASE_MS = 1_000;
@@ -27,6 +34,8 @@ const DEFAULT_BACKOFF_MAX_MS = 60_000;
 const DEFAULT_UPDATED_RESTART_DELAY_MS = 50;
 const DEFAULT_STABLE_RUN_MS = 30_000;
 const DEFAULT_MAX_CRASH_RESTARTS = 5;
+const TREE_POLL_INTERVAL_MS = 15;
+const HARD_KILL_WAIT_CAP_MS = 5_000;
 
 const ENV_ALLOWLIST: readonly string[] = [
   "PATH",
@@ -83,10 +92,12 @@ export type RunnerState =
 
 export interface RunnerPairingSummary {
   readonly serverUrl: string;
-  readonly runnerId: string | null;
+  readonly runnerId: string;
   readonly runnerName: string | null;
   readonly workspaceId: string | null;
   readonly workspaceName: string | null;
+  readonly paused: boolean;
+  readonly autoUpdate: boolean;
 }
 
 export interface RunnerPairingInspection {
@@ -98,6 +109,7 @@ export interface RunnerPairingInspection {
 export interface RunnerStatus {
   readonly state: RunnerState;
   readonly paired: boolean;
+  readonly paused: boolean;
   readonly pid: number | null;
   readonly serverUrl: string | null;
   readonly runnerId: string | null;
@@ -117,9 +129,9 @@ export interface PairPromptInfo {
   readonly verificationUrl?: string;
 }
 
+/** Matches `apps/runner/src/main.ts` (`vanr-runner pair --server <url> [--name] [--dir] [--no-exec] [--new]`). */
 export interface PairRequest {
   readonly serverUrl: string;
-  readonly code?: string;
   readonly name?: string;
   readonly workDir?: string;
   readonly exec?: boolean;
@@ -131,7 +143,7 @@ export interface PairRequest {
 export interface PairResult {
   readonly paired: true;
   readonly serverUrl: string;
-  readonly runnerId: string | null;
+  readonly runnerId: string;
   readonly runnerName: string | null;
   readonly workspaceId: string | null;
   readonly workspaceName: string | null;
@@ -154,8 +166,11 @@ export class RunnerPairError extends Error {
 export interface RunnerSupervisorOptions {
   readonly runnerHome: string;
   readonly runnerEntry?: string;
+  /** Packaged Electrobun `Resources/` directory so packaged apps locate `Resources/app/runner/vanr-runner.mjs`. */
+  readonly resourcesDir?: string | null;
   readonly execPath?: string;
   readonly logBuffer?: LogRingBuffer;
+  /** Desired runner `autoUpdate` flag persisted into `runnerHome/config.json` (D5-5 default: `false`). */
   readonly autoUpdate?: boolean;
   readonly gracefulStopTimeoutMs?: number;
   readonly backoffBaseMs?: number;
@@ -169,16 +184,36 @@ export interface RunnerSupervisorOptions {
   readonly now?: () => number;
 }
 
+/** Mirrors `apps/runner/src/config.ts` config schema so desktop & runner CLI agree on valid configs. */
+const runnerAccessSchema = z.object({
+  folders: z.array(z.object({ path: z.string(), agents: z.array(z.string()) })),
+  tools: z.object({
+    claude: z.boolean(),
+    codex: z.boolean(),
+    commands: z.boolean(),
+    browser: z.boolean(),
+  }),
+});
+
 const runnerConfigFileSchema = z
   .object({
-    server: z.string().trim().min(1).optional(),
-    token: z.string().trim().min(1).optional(),
-    runnerId: z.string().trim().min(1).optional(),
+    server: z.string().trim().min(1),
+    runnerId: z.string().trim().min(1),
+    token: z.string().trim().min(1),
     name: z.string().optional(),
     workspaceId: z.string().optional(),
     workspaceName: z.string().optional(),
+    workDir: z.string().optional(),
+    access: runnerAccessSchema.optional(),
+    paused: z.boolean().optional(),
+    maxConcurrentJobs: z.number().int().min(1).optional(),
+    jobMaxSeconds: z.number().min(1).optional(),
+    sandbox: z.boolean().optional(),
+    autoUpdate: z.boolean().optional(),
   })
   .passthrough();
+
+type ParsedRunnerConfigFile = z.infer<typeof runnerConfigFileSchema>;
 
 interface ManagedExit {
   readonly code: number | null;
@@ -189,10 +224,13 @@ interface ManagedExit {
 interface ManagedChild {
   readonly child: ChildProcess;
   readonly pid: number | null;
+  readonly pgid: number | null;
   readonly detached: boolean;
   readonly startedAt: number;
   readonly exited: Promise<ManagedExit>;
   readonly streamsDone: Promise<void>;
+  readonly trackedGroups: Set<number>;
+  readonly trackedPids: Set<number>;
   isExited(): boolean;
 }
 
@@ -204,61 +242,119 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-/**
- * Inspects `runnerHome/config.json` without following symlinks and without returning secrets.
- * Requires a valid `server` URL and non-empty `token` to report `paired: true`.
- */
-export function inspectRunnerPairing(runnerHome: string): RunnerPairingInspection {
+function readParsedRunnerConfig(
+  runnerHome: string,
+):
+  | { ok: true; data: ParsedRunnerConfigFile; serverUrl: string }
+  | { ok: false; reason: "missing" | "invalid" | "symlink_rejected" } {
   let rawText: string | null;
   try {
     rawText = readPrivateFile(runnerHome, join(runnerHome, "config.json"), MAX_RUNNER_CONFIG_BYTES);
   } catch (err) {
     if (err instanceof DesktopConfigError && err.code === "symlink_rejected") {
-      return { paired: false, reason: "symlink_rejected", summary: null };
+      return { ok: false, reason: "symlink_rejected" };
     }
-    return { paired: false, reason: "invalid", summary: null };
+    return { ok: false, reason: "invalid" };
   }
 
   if (rawText === null) {
-    return { paired: false, reason: "missing", summary: null };
+    return { ok: false, reason: "missing" };
   }
 
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(rawText);
   } catch {
-    return { paired: false, reason: "invalid", summary: null };
+    return { ok: false, reason: "invalid" };
   }
 
   const parsed = runnerConfigFileSchema.safeParse(parsedJson);
-  if (!parsed.success || !parsed.data.server || !parsed.data.token) {
-    return { paired: false, reason: "invalid", summary: null };
+  if (!parsed.success) {
+    return { ok: false, reason: "invalid" };
   }
 
   let serverUrl: string;
   try {
     serverUrl = validateServerUrl(parsed.data.server);
   } catch {
-    return { paired: false, reason: "invalid", summary: null };
+    return { ok: false, reason: "invalid" };
   }
 
+  return { ok: true, data: parsed.data, serverUrl };
+}
+
+/**
+ * Inspects `runnerHome/config.json` via ancestor-verified private I/O using the exact runner CLI
+ * contract (`server` + `runnerId` + `token` + typed fields), never returning `token`.
+ */
+export function inspectRunnerPairing(runnerHome: string): RunnerPairingInspection {
+  const result = readParsedRunnerConfig(runnerHome);
+  if (!result.ok) {
+    return { paired: false, reason: result.reason, summary: null };
+  }
+
+  const { data, serverUrl } = result;
   return {
     paired: true,
     reason: "ok",
     summary: {
       serverUrl,
-      runnerId: parsed.data.runnerId ?? null,
-      runnerName: parsed.data.name?.trim() || null,
-      workspaceId: parsed.data.workspaceId?.trim() || null,
-      workspaceName: parsed.data.workspaceName?.trim() || null,
+      runnerId: data.runnerId,
+      runnerName: data.name?.trim() || null,
+      workspaceId: data.workspaceId?.trim() || null,
+      workspaceName: data.workspaceName?.trim() || null,
+      paused: data.paused === true,
+      autoUpdate: data.autoUpdate !== false,
     },
   };
 }
 
-/** Builds a clean allowlisted environment for the embedded runner process without leaking arbitrary host secrets. */
+/**
+ * Atomically updates non-secret runner policy fields (`autoUpdate`, `paused`) directly inside
+ * `runnerHome/config.json` (which the runner CLI reads and hot-reloads) using ancestor-safe I/O.
+ */
+export function updateRunnerConfigPolicy(
+  runnerHome: string,
+  patch: { readonly autoUpdate?: boolean; readonly paused?: boolean },
+): RunnerPairingSummary | null {
+  const current = readParsedRunnerConfig(runnerHome);
+  if (!current.ok) return null;
+
+  const nextAutoUpdate =
+    patch.autoUpdate !== undefined ? patch.autoUpdate : current.data.autoUpdate !== false;
+  const nextPaused = patch.paused !== undefined ? patch.paused : current.data.paused === true;
+
+  const needsWrite =
+    (patch.autoUpdate !== undefined && current.data.autoUpdate !== nextAutoUpdate) ||
+    (patch.paused !== undefined && current.data.paused !== nextPaused);
+
+  if (needsWrite) {
+    const updated: ParsedRunnerConfigFile = {
+      ...current.data,
+      autoUpdate: nextAutoUpdate,
+      paused: nextPaused,
+    };
+    writePrivateFileAtomic(
+      runnerHome,
+      join(runnerHome, "config.json"),
+      `${JSON.stringify(updated, null, 2)}\n`,
+    );
+  }
+
+  return {
+    serverUrl: current.serverUrl,
+    runnerId: current.data.runnerId,
+    runnerName: current.data.name?.trim() || null,
+    workspaceId: current.data.workspaceId?.trim() || null,
+    workspaceName: current.data.workspaceName?.trim() || null,
+    paused: nextPaused,
+    autoUpdate: nextAutoUpdate,
+  };
+}
+
+/** Builds a clean allowlisted environment for the embedded runner process without leaking host secrets. */
 export function buildRunnerEnv(options: {
   readonly runnerHome: string;
-  readonly autoUpdate?: boolean;
   readonly baseEnv?: Record<string, string | undefined>;
   readonly extraEnv?: Record<string, string>;
 }): Record<string, string> {
@@ -276,19 +372,40 @@ export function buildRunnerEnv(options: {
     }
   }
   env[RUNNER_HOME_ENV] = options.runnerHome;
-  env[RUNNER_AUTO_UPDATE_ENV] = options.autoUpdate ? "1" : "0";
   return env;
 }
 
-/** Resolves the runner entrypoint: explicit override, installed bundle, workspace bundle, or monorepo source. */
-export function resolveRunnerEntry(runnerHome: string, explicitEntry?: string): string {
-  if (explicitEntry) return resolve(explicitEntry);
+/**
+ * Resolves the embedded runner entrypoint in priority order:
+ * 1. Explicit override (tests / custom path)
+ * 2. Packaged Electrobun app resource (`Resources/app/runner/vanr-runner.mjs` or sibling `../runner/vanr-runner.mjs`)
+ * 3. User runner home bundle (`<runnerHome>/vanr-runner.mjs`)
+ * 4. Monorepo dev fallbacks (`apps/runner/dist/vanr-runner.mjs`, `apps/runner/src/main.ts`)
+ */
+export function resolveRunnerEntry(
+  runnerHome: string,
+  options?: string | { readonly explicitEntry?: string; readonly resourcesDir?: string | null },
+): string {
+  const opts = typeof options === "string" ? { explicitEntry: options } : (options ?? {});
+  if (opts.explicitEntry) return resolve(opts.explicitEntry);
 
-  const installedBundle = join(runnerHome, `${PRODUCT.runnerName}.mjs`);
-  if (existsSync(installedBundle)) return installedBundle;
+  const bundleName = `${PRODUCT.runnerName}.mjs`;
+  const candidates: string[] = [];
 
-  const monorepoDistBundle = resolve(import.meta.dir, "../../runner/dist", `${PRODUCT.runnerName}.mjs`);
-  if (existsSync(monorepoDistBundle)) return monorepoDistBundle;
+  if (opts.resourcesDir) {
+    candidates.push(join(resolve(opts.resourcesDir), "app", "runner", bundleName));
+    candidates.push(join(resolve(opts.resourcesDir), "runner", bundleName));
+  }
+
+  // Packaged Electrobun Bun worker lives in `Resources/app/bun/index.js` -> `../runner/vanr-runner.mjs`.
+  candidates.push(resolve(import.meta.dir, "..", "runner", bundleName));
+  candidates.push(resolve(import.meta.dir, "runner", bundleName));
+  candidates.push(join(resolve(runnerHome), bundleName));
+  candidates.push(resolve(import.meta.dir, "../../runner/dist", bundleName));
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
 
   return resolve(import.meta.dir, "../../runner/src/main.ts");
 }
@@ -307,24 +424,152 @@ export function computeCrashBackoffMs(
   return Math.max(10, Math.round(raw * factor));
 }
 
-function sendSignal(child: ManagedChild, signal: NodeJS.Signals): void {
-  if (child.isExited()) return;
-  const pid = child.pid;
-  if (pid && child.detached && process.platform !== "win32") {
-    try {
-      process.kill(-pid, signal);
-      return;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return;
-    }
-  }
+function isPosixGroupAlive(pgid: number): boolean {
+  if (pgid <= 1 || pgid === process.pid) return false;
   try {
-    child.child.kill(signal);
+    process.kill(-pgid, 0);
+    return true;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") {
-      // Fallback if pid already exited between checks.
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code !== "ESRCH";
+  }
+}
+
+function isPosixPidAlive(pid: number): boolean {
+  if (pid <= 1 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code !== "ESRCH";
+  }
+}
+
+/**
+ * On Linux, scans `/proc/<pid>/stat` to collect live descendant PIDs and their process groups
+ * (including detached job process groups spawned by `apps/runner/src/jobs.ts`).
+ */
+function snapshotLinuxTree(child: ManagedChild): void {
+  if (process.platform !== "linux" || child.pid === null) return;
+
+  interface ProcRow {
+    readonly pid: number;
+    readonly ppid: number;
+    readonly pgrp: number;
+    readonly zombie: boolean;
+  }
+
+  const rows: ProcRow[] = [];
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid <= 1 || pid === process.pid) continue;
+    try {
+      const raw = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const closeParen = raw.lastIndexOf(")");
+      if (closeParen < 0) continue;
+      const fields = raw
+        .slice(closeParen + 2)
+        .trim()
+        .split(/\s+/);
+      const state = fields[0];
+      const ppid = Number(fields[1]);
+      const pgrp = Number(fields[2]);
+      if (!Number.isInteger(ppid) || !Number.isInteger(pgrp)) continue;
+      rows.push({ pid, ppid, pgrp, zombie: state === "Z" });
+    } catch {
+      // Process exited while scanning.
     }
   }
+
+  const childrenByParent = new Map<number, ProcRow[]>();
+  for (const row of rows) {
+    let list = childrenByParent.get(row.ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(row.ppid, list);
+    }
+    list.push(row);
+  }
+
+  const queue: number[] = [child.pid, ...child.trackedPids];
+  for (const row of rows) {
+    if (!row.zombie && child.trackedGroups.has(row.pgrp)) {
+      queue.push(row.pid);
+    }
+  }
+
+  const visited = new Set<number>();
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (cur === undefined || visited.has(cur) || cur <= 1 || cur === process.pid) continue;
+    visited.add(cur);
+    if (cur !== child.pid) {
+      child.trackedPids.add(cur);
+    }
+    for (const sub of childrenByParent.get(cur) ?? []) {
+      if (sub.zombie || sub.pid === process.pid) continue;
+      child.trackedPids.add(sub.pid);
+      if (sub.pgrp > 1 && sub.pgrp !== process.pid && sub.pgrp !== process.ppid) {
+        child.trackedGroups.add(sub.pgrp);
+      }
+      queue.push(sub.pid);
+    }
+  }
+}
+
+function signalTrackedTreePosix(child: ManagedChild, signal: NodeJS.Signals): void {
+  snapshotLinuxTree(child);
+
+  for (const pgid of child.trackedGroups) {
+    if (pgid <= 1 || pgid === process.pid) continue;
+    try {
+      process.kill(-pgid, signal);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") {
+        // Ignore EPERM on already-transitioning processes.
+      }
+    }
+  }
+
+  for (const pid of child.trackedPids) {
+    if (pid <= 1 || pid === process.pid) continue;
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Already dead.
+    }
+  }
+
+  if (!child.isExited() && child.pid && child.pid > 1) {
+    try {
+      child.child.kill(signal);
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
+function hasLiveTreeMembersPosix(child: ManagedChild): boolean {
+  if (!child.isExited()) return true;
+  snapshotLinuxTree(child);
+
+  for (const pgid of [...child.trackedGroups]) {
+    if (isPosixGroupAlive(pgid)) return true;
+  }
+  for (const pid of [...child.trackedPids]) {
+    if (isPosixPidAlive(pid)) return true;
+    child.trackedPids.delete(pid);
+  }
+  return false;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -336,7 +581,6 @@ function sleep(ms: number): Promise<void> {
 
 function validatePairInput(input: PairRequest): {
   serverUrl: string;
-  code?: string;
   name?: string;
   workDir?: string;
   timeoutMs: number;
@@ -349,21 +593,6 @@ function validatePairInput(input: PairRequest): {
       "invalid_input",
       err instanceof Error ? err.message : "Invalid pairing server URL",
     );
-  }
-
-  let code: string | undefined;
-  if (input.code !== undefined) {
-    const trimmed = input.code.trim();
-    if (
-      trimmed.length < 4 ||
-      trimmed.length > 64 ||
-      trimmed.startsWith("-") ||
-      hasControlChars(trimmed) ||
-      !/^[A-Za-z0-9._·-]+$/.test(trimmed)
-    ) {
-      throw new RunnerPairError("invalid_input", "Pairing code contains invalid characters or length");
-    }
-    code = trimmed;
   }
 
   let name: string | undefined;
@@ -389,7 +618,7 @@ function validatePairInput(input: PairRequest): {
     ? Math.max(100, Math.min(600_000, Math.floor(rawTimeout)))
     : DEFAULT_PAIR_TIMEOUT_MS;
 
-  return { serverUrl, code, name, workDir, timeoutMs };
+  return { serverUrl, name, workDir, timeoutMs };
 }
 
 export class RunnerSupervisor {
@@ -398,6 +627,7 @@ export class RunnerSupervisor {
 
   private readonly execPath: string;
   private readonly explicitRunnerEntry?: string;
+  private readonly resourcesDir?: string | null;
   private readonly autoUpdate: boolean;
   private readonly gracefulStopTimeoutMs: number;
   private readonly backoffBaseMs: number;
@@ -421,6 +651,7 @@ export class RunnerSupervisor {
   constructor(options: RunnerSupervisorOptions) {
     this.runnerHome = resolve(options.runnerHome);
     this.explicitRunnerEntry = options.runnerEntry;
+    this.resourcesDir = options.resourcesDir;
     this.execPath = options.execPath ?? process.execPath;
     this.logBuffer = options.logBuffer ?? new LogRingBuffer();
     this.autoUpdate = options.autoUpdate ?? false;
@@ -442,6 +673,7 @@ export class RunnerSupervisor {
     this.currentStatus = {
       state: initial.paired ? "stopped" : "unpaired",
       paired: initial.paired,
+      paused: initial.summary?.paused ?? false,
       pid: null,
       serverUrl: initial.summary?.serverUrl ?? null,
       runnerId: initial.summary?.runnerId ?? null,
@@ -474,21 +706,21 @@ export class RunnerSupervisor {
 
   /**
    * Starts the embedded runner if and only if `runnerHome/config.json` already holds a valid
-   * explicit pairing. Never silently auto-pairs (D5-5). Serialized against concurrent lifecycle calls.
+   * explicit pairing matching the real runner config contract. Never silently auto-pairs (D5-5).
    */
   start(): Promise<RunnerStatus> {
     return this.enqueue(() => this.startInternal(true));
   }
 
   /**
-   * Cleanly terminates and reaps the embedded runner child process (`SIGTERM` -> grace timeout ->
-   * `SIGKILL` -> awaited `exited`), cancelling any pending restart timer. Leaves zero orphans.
+   * Cleanly terminates and reaps the embedded runner and its entire process tree (`SIGTERM` ->
+   * grace wait until every process/group returns `ESRCH` -> `SIGKILL` -> await full tree reap).
    */
   stop(): Promise<RunnerStatus> {
     return this.enqueue(() => this.stopInternal());
   }
 
-  /** Stops any active runner process and starts a fresh instance, serialized cleanly. */
+  /** Stops any active runner process tree and starts a fresh instance, serialized cleanly. */
   restart(): Promise<RunnerStatus> {
     return this.enqueue(async () => {
       await this.stopInternal();
@@ -496,15 +728,23 @@ export class RunnerSupervisor {
     });
   }
 
+  /** Sets `paused: true` in `runnerHome/config.json` (matching `vanr-runner pause` hot-reload). */
+  pause(): Promise<RunnerStatus> {
+    return this.enqueue(() => this.setPausedInternal(true));
+  }
+
+  /** Sets `paused: false` in `runnerHome/config.json` (matching `vanr-runner resume` hot-reload). */
+  resume(): Promise<RunnerStatus> {
+    return this.enqueue(() => this.setPausedInternal(false));
+  }
+
   /**
-   * Runs the explicit runner pairing CLI flow (`vanr-runner pair --server=...`) with strict input
-   * validation, clean environment, bounded timeout, and redacted logging.
+   * Runs the explicit runner pairing CLI flow (`vanr-runner pair --server=... [--name] [--dir] [--no-exec] [--new]`),
+   * keeping confirmation codes and verification URLs out of `LogRingBuffer` and enforcing D5-5
+   * `autoUpdate` preference directly in `runnerHome/config.json`.
    */
   async pair(request: PairRequest): Promise<PairResult> {
     const validated = validatePairInput(request);
-    if (validated.code) {
-      this.logBuffer.registerSecret(validated.code);
-    }
 
     return this.enqueue(async () => {
       await this.stopInternal();
@@ -512,7 +752,10 @@ export class RunnerSupervisor {
       const pairGeneration = ++this.generation;
       this.clearRestartTimer();
 
-      const entry = resolveRunnerEntry(this.runnerHome, this.explicitRunnerEntry);
+      const entry = resolveRunnerEntry(this.runnerHome, {
+        explicitEntry: this.explicitRunnerEntry,
+        resourcesDir: this.resourcesDir,
+      });
       if (!existsSync(entry)) {
         this.transition({
           state: "failed",
@@ -525,7 +768,7 @@ export class RunnerSupervisor {
         ensurePrivateDir(this.runnerHome);
       } catch (err) {
         const message = sanitizeLogLine(err instanceof Error ? err.message : String(err)).text;
-        this.transition({ state: "unpaired", paired: false, lastError: message });
+        this.transition({ state: "unpaired", paired: false, paused: false, lastError: message });
         throw new RunnerPairError("failed", message);
       }
 
@@ -538,7 +781,6 @@ export class RunnerSupervisor {
       });
 
       const args = [entry, "pair", `--server=${validated.serverUrl}`];
-      if (validated.code) args.push(`--code=${validated.code}`);
       if (validated.name) args.push(`--name=${validated.name}`);
       if (validated.workDir) args.push(`--dir=${validated.workDir}`);
       if (request.exec === false) args.push("--no-exec");
@@ -546,24 +788,65 @@ export class RunnerSupervisor {
 
       let userCode: string | null = null;
       let verificationUrl: string | null = null;
+      let promptLogged = false;
       let lastStderrLine: string | null = null;
+      const pairingSecrets = new Set<string>();
+
+      const recordPairingSecret = (value: string) => {
+        const trimmed = value.trim();
+        if (trimmed.length >= 4) {
+          pairingSecrets.add(trimmed);
+          this.logBuffer.registerSecret(trimmed);
+        }
+      };
 
       const child = this.spawnManaged(args, (stream, line) => {
-        if (stream === "stderr" && line.trim().length > 0) {
-          lastStderrLine = sanitizeLogLine(line, { maxLineLength: 400 }).text;
+        const trimmed = line.trim();
+        if (stream === "stderr" && trimmed.length > 0) {
+          lastStderrLine = sanitizeLogLine(line, {
+            maxLineLength: 400,
+            extraSecrets: pairingSecrets,
+          }).text;
+          return true;
         }
         if (stream === "stdout") {
-          const codeMatch = /^Code:\s*(\S+)/.exec(line.trim());
+          const codeMatch = /^Code:\s*(\S+)/i.exec(trimmed);
           if (codeMatch?.[1]) {
             userCode = codeMatch[1];
+            recordPairingSecret(userCode);
+            const compactCode = userCode.replace(/[·-]/g, "");
+            if (compactCode.length >= 4) recordPairingSecret(compactCode);
+            if (!promptLogged) {
+              promptLogged = true;
+              this.logBuffer.push("system", "Runner pairing prompt displayed (awaiting user confirmation)");
+            }
             request.onPrompt?.({ userCode, ...(verificationUrl ? { verificationUrl } : {}) });
+            // Never log confirmation codes into LogRingBuffer.
+            return false;
           }
-          const urlMatch = /^Open\s+(https?:\/\/\S+)/.exec(line.trim());
+
+          const urlMatch = /^Open\s+(https?:\/\/\S+)/i.exec(trimmed);
           if (urlMatch?.[1]) {
             verificationUrl = urlMatch[1];
+            recordPairingSecret(verificationUrl);
+            try {
+              const parsed = new URL(verificationUrl);
+              for (const val of parsed.searchParams.values()) {
+                recordPairingSecret(val);
+              }
+            } catch {
+              // Ignore non-URL prompt text.
+            }
+            if (!promptLogged) {
+              promptLogged = true;
+              this.logBuffer.push("system", "Runner pairing prompt displayed (awaiting user confirmation)");
+            }
             request.onPrompt?.({ ...(userCode ? { userCode } : {}), verificationUrl });
+            // Never log pairing verification URLs into LogRingBuffer.
+            return false;
           }
         }
+        return true;
       });
 
       this.transition({ pid: child.pid });
@@ -585,7 +868,7 @@ export class RunnerSupervisor {
       if (timeoutHandle) clearTimeout(timeoutHandle);
 
       if (race.kind === "timeout" || timedOut) {
-        await this.terminateManaged(child);
+        await this.terminateManagedTree(child);
         if (pairGeneration === this.generation) {
           const after = inspectRunnerPairing(this.runnerHome);
           this.applyPairingInspection(after, after.paired ? "stopped" : "unpaired", "Pairing timed out");
@@ -593,21 +876,27 @@ export class RunnerSupervisor {
         throw new RunnerPairError("timeout", `Runner pairing timed out after ${validated.timeoutMs} ms`);
       }
 
-      await Promise.race([child.streamsDone, sleep(100)]);
+      // Ensure no stray descendants outlived the pairing CLI before inspecting config.
+      await this.terminateManagedTree(child);
       const { code, signal, spawnError } = race.result;
 
       if (spawnError || code !== 0) {
         const rawErr = spawnError
           ? spawnError.message
           : (lastStderrLine ?? `Pairing exited with code ${code ?? "null"}${signal ? ` (${signal})` : ""}`);
-        const safeErr = sanitizeLogLine(rawErr, { maxLineLength: 400 }).text;
+        const safeErr = sanitizeLogLine(rawErr, {
+          maxLineLength: 400,
+          extraSecrets: pairingSecrets,
+        }).text;
         const after = inspectRunnerPairing(this.runnerHome);
         this.applyPairingInspection(after, after.paired ? "stopped" : "unpaired", safeErr);
         throw new RunnerPairError("failed", safeErr);
       }
 
+      // Enforce desktop's D5-5 autoUpdate preference directly in runnerHome/config.json.
+      const enforced = updateRunnerConfigPolicy(this.runnerHome, { autoUpdate: this.autoUpdate });
       const inspection = inspectRunnerPairing(this.runnerHome);
-      if (!inspection.paired || !inspection.summary) {
+      if (!enforced || !inspection.paired || !inspection.summary) {
         this.applyPairingInspection(
           inspection,
           "unpaired",
@@ -619,7 +908,7 @@ export class RunnerSupervisor {
       this.applyPairingInspection(inspection, "stopped", null);
       this.logBuffer.push(
         "system",
-        `Paired embedded runner ${inspection.summary.runnerName ?? inspection.summary.runnerId ?? ""}`.trim(),
+        `Paired embedded runner ${inspection.summary.runnerName ?? inspection.summary.runnerId}`.trim(),
       );
 
       return {
@@ -635,7 +924,7 @@ export class RunnerSupervisor {
     });
   }
 
-  /** Stops the embedded runner and detaches all status listeners. */
+  /** Stops the embedded runner (reaping all descendants) and detaches all status listeners. */
   async dispose(): Promise<void> {
     await this.stop();
     this.listeners.clear();
@@ -665,6 +954,7 @@ export class RunnerSupervisor {
     this.transition({
       state,
       paired: inspection.paired,
+      paused: inspection.summary?.paused ?? false,
       pid: null,
       serverUrl: inspection.summary?.serverUrl ?? null,
       runnerId: inspection.summary?.runnerId ?? null,
@@ -674,6 +964,26 @@ export class RunnerSupervisor {
       nextRestartAt: null,
       lastError,
     });
+  }
+
+  private async setPausedInternal(paused: boolean): Promise<RunnerStatus> {
+    const updated = updateRunnerConfigPolicy(this.runnerHome, { paused });
+    if (!updated) {
+      const inspection = inspectRunnerPairing(this.runnerHome);
+      this.applyPairingInspection(inspection, "unpaired", "Cannot pause or resume an unpaired runner");
+      return this.status();
+    }
+    this.logBuffer.push("system", paused ? "Paused embedded runner" : "Resumed embedded runner");
+    this.transition({
+      paired: true,
+      paused: updated.paused,
+      serverUrl: updated.serverUrl,
+      runnerId: updated.runnerId,
+      runnerName: updated.runnerName,
+      workspaceId: updated.workspaceId,
+      workspaceName: updated.workspaceName,
+    });
+    return this.status();
   }
 
   private async startInternal(resetBackoff: boolean): Promise<RunnerStatus> {
@@ -694,7 +1004,14 @@ export class RunnerSupervisor {
       return this.status();
     }
 
-    const entry = resolveRunnerEntry(this.runnerHome, this.explicitRunnerEntry);
+    // Ensure `autoUpdate` preference in runnerHome/config.json matches desktop policy before spawning.
+    const enforced = updateRunnerConfigPolicy(this.runnerHome, { autoUpdate: this.autoUpdate });
+    const summary = enforced ?? inspection.summary;
+
+    const entry = resolveRunnerEntry(this.runnerHome, {
+      explicitEntry: this.explicitRunnerEntry,
+      resourcesDir: this.resourcesDir,
+    });
     if (!existsSync(entry)) {
       const errMsg = `Runner entrypoint not found: ${entry}`;
       this.logBuffer.push("system", errMsg);
@@ -710,12 +1027,13 @@ export class RunnerSupervisor {
     this.transition({
       state: "starting",
       paired: true,
+      paused: summary.paused,
       pid: null,
-      serverUrl: inspection.summary.serverUrl,
-      runnerId: inspection.summary.runnerId,
-      runnerName: inspection.summary.runnerName,
-      workspaceId: inspection.summary.workspaceId,
-      workspaceName: inspection.summary.workspaceName,
+      serverUrl: summary.serverUrl,
+      runnerId: summary.runnerId,
+      runnerName: summary.runnerName,
+      workspaceId: summary.workspaceId,
+      workspaceName: summary.workspaceName,
       restartAttempt: this.consecutiveCrashes,
       nextRestartAt: null,
       lastError: null,
@@ -730,7 +1048,7 @@ export class RunnerSupervisor {
     }
 
     void child.exited.then((exit) => {
-      this.handleUnexpectedExit(runGeneration, child, exit);
+      void this.handleUnexpectedExit(runGeneration, child, exit);
     });
 
     return this.status();
@@ -744,14 +1062,14 @@ export class RunnerSupervisor {
     this.active = null;
     this.consecutiveCrashes = 0;
 
-    if (!current || current.isExited()) {
+    if (!current) {
       const inspection = inspectRunnerPairing(this.runnerHome);
       this.applyPairingInspection(inspection, inspection.paired ? "stopped" : "unpaired", null);
       return this.status();
     }
 
     this.transition({ state: "stopping", nextRestartAt: null });
-    const exit = await this.terminateManaged(current);
+    const exit = await this.terminateManagedTree(current);
     this.logBuffer.push(
       "system",
       `Stopped embedded runner (pid ${current.pid ?? "unknown"}, code ${exit.code ?? "null"}, signal ${exit.signal ?? "none"})`,
@@ -761,6 +1079,7 @@ export class RunnerSupervisor {
     this.transition({
       state: inspection.paired ? "stopped" : "unpaired",
       paired: inspection.paired,
+      paused: inspection.summary?.paused ?? false,
       pid: null,
       serverUrl: inspection.summary?.serverUrl ?? null,
       runnerId: inspection.summary?.runnerId ?? null,
@@ -776,8 +1095,18 @@ export class RunnerSupervisor {
     return this.status();
   }
 
-  private handleUnexpectedExit(runGeneration: number, child: ManagedChild, exit: ManagedExit): void {
+  private async handleUnexpectedExit(
+    runGeneration: number,
+    child: ManagedChild,
+    exit: ManagedExit,
+  ): Promise<void> {
     if (runGeneration !== this.generation) return;
+
+    // Always reap any surviving process-group or descendant processes even when the direct child
+    // exited on its own (exit 0, crash, auth_required, or updated restart).
+    await this.terminateManagedTree(child);
+    if (runGeneration !== this.generation) return;
+
     if (this.active === child) {
       this.active = null;
     }
@@ -786,7 +1115,9 @@ export class RunnerSupervisor {
     const { code, signal, spawnError } = exit;
 
     if (spawnError) {
-      const msg = sanitizeLogLine(`Runner spawn failed: ${spawnError.message}`, { maxLineLength: 400 }).text;
+      const msg = sanitizeLogLine(`Runner spawn failed: ${spawnError.message}`, {
+        maxLineLength: 400,
+      }).text;
       this.logBuffer.push("system", msg);
       this.transition({
         state: "failed",
@@ -864,7 +1195,6 @@ export class RunnerSupervisor {
       return;
     }
 
-    // Unexpected crash: reset counter if the runner stayed healthy long enough.
     if (uptimeMs >= this.stableRunMs) {
       this.consecutiveCrashes = 0;
     }
@@ -921,12 +1251,12 @@ export class RunnerSupervisor {
 
   private spawnManaged(
     args: readonly string[],
-    onLine?: (stream: "stdout" | "stderr", line: string) => void,
+    /** Return `false` to suppress writing the line to `LogRingBuffer` (used for pairing prompts). */
+    onLine?: (stream: "stdout" | "stderr", line: string) => boolean,
   ): ManagedChild {
     const detached = process.platform !== "win32";
     const env = buildRunnerEnv({
       runnerHome: this.runnerHome,
-      autoUpdate: this.autoUpdate,
       baseEnv: this.baseEnv,
       extraEnv: this.extraEnv,
     });
@@ -963,30 +1293,56 @@ export class RunnerSupervisor {
       if (!stream) return Promise.resolve();
       return new Promise((done) => {
         let remainder = "";
-        const maxPartial = this.logBuffer.maxLineLength * 2;
-        const flushLine = (rawLine: string) => {
-          onLine?.(streamName, rawLine);
-          this.logBuffer.push(streamName, rawLine);
+        let discardingOversized = false;
+
+        const emitCompleteLine = (rawLine: string) => {
+          const shouldStore = onLine ? onLine(streamName, rawLine) : true;
+          if (shouldStore) {
+            this.logBuffer.push(streamName, rawLine);
+          }
         };
 
         stream.on("data", (chunk: Buffer | string) => {
           const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-          remainder += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-          let nl = remainder.indexOf("\n");
-          while (nl >= 0) {
-            flushLine(remainder.slice(0, nl));
-            remainder = remainder.slice(nl + 1);
-            nl = remainder.indexOf("\n");
-          }
-          if (remainder.length > maxPartial) {
-            flushLine(remainder);
-            remainder = "";
+          const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+          let offset = 0;
+          while (offset < normalized.length) {
+            const nl = normalized.indexOf("\n", offset);
+            if (discardingOversized) {
+              if (nl < 0) return;
+              discardingOversized = false;
+              offset = nl + 1;
+              continue;
+            }
+
+            if (nl >= 0) {
+              remainder += normalized.slice(offset, nl);
+              emitCompleteLine(remainder);
+              remainder = "";
+              offset = nl + 1;
+              continue;
+            }
+
+            const piece = normalized.slice(offset);
+            if (remainder.length + piece.length > MAX_LINE_BUFFER_CHARS) {
+              // Redact and store the prefix once, then discard the rest until the next newline so
+              // an oversized secret tail is never emitted as a separate uncontexted fragment.
+              const head = `${remainder}${piece}`.slice(0, MAX_LINE_BUFFER_CHARS);
+              emitCompleteLine(`${head}… [truncated]`);
+              remainder = "";
+              discardingOversized = true;
+              return;
+            }
+
+            remainder += piece;
+            return;
           }
         });
 
         const end = () => {
-          if (remainder.length > 0) {
-            flushLine(remainder);
+          if (!discardingOversized && remainder.length > 0) {
+            emitCompleteLine(remainder);
             remainder = "";
           }
           done();
@@ -1002,37 +1358,77 @@ export class RunnerSupervisor {
       pipeStream("stderr", child.stderr),
     ]).then(() => undefined);
 
+    const pid = child.pid ?? null;
+    const pgid = detached && pid !== null ? pid : null;
+    const trackedGroups = new Set<number>();
+    if (pgid !== null && pgid > 1) trackedGroups.add(pgid);
+
     return {
       child,
-      pid: child.pid ?? null,
+      pid,
+      pgid,
       detached,
       startedAt: this.now(),
       exited,
       streamsDone,
+      trackedGroups,
+      trackedPids: new Set<number>(),
       isExited: () => settled,
     };
   }
 
-  private async terminateManaged(child: ManagedChild): Promise<ManagedExit> {
-    if (!child.isExited()) {
-      sendSignal(child, "SIGTERM");
+  /**
+   * Terminates and reaps the direct child AND every process in its process group and tracked
+   * descendant tree. Never returns early when the direct child exits if same-group or detached
+   * descendants are still alive.
+   */
+  private async terminateManagedTree(child: ManagedChild): Promise<ManagedExit> {
+    if (process.platform === "win32") {
+      if (!child.isExited() && child.pid) {
+        try {
+          spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+            timeout: this.gracefulStopTimeoutMs,
+          });
+        } catch {
+          try {
+            child.child.kill("SIGKILL");
+          } catch {
+            // Best effort.
+          }
+        }
+      }
+      const exit = await child.exited;
+      child.child.stdout?.destroy();
+      child.child.stderr?.destroy();
+      await Promise.race([child.streamsDone, sleep(100)]);
+      return exit;
+    }
 
-      let graceTimer: ReturnType<typeof setTimeout> | null = null;
-      const graceful = await Promise.race([
-        child.exited.then(() => true),
-        new Promise<boolean>((resolveGrace) => {
-          graceTimer = setTimeout(() => resolveGrace(false), this.gracefulStopTimeoutMs);
-          graceTimer.unref?.();
-        }),
-      ]);
-      if (graceTimer) clearTimeout(graceTimer);
+    // POSIX: capture descendant tree BEFORE signaling so detached runner jobs are included.
+    if (hasLiveTreeMembersPosix(child)) {
+      signalTrackedTreePosix(child, "SIGTERM");
 
-      if (!graceful && !child.isExited()) {
-        sendSignal(child, "SIGKILL");
+      const graceDeadline = Date.now() + this.gracefulStopTimeoutMs;
+      while (hasLiveTreeMembersPosix(child) && Date.now() < graceDeadline) {
+        await Promise.race([
+          child.isExited() ? sleep(TREE_POLL_INTERVAL_MS) : child.exited,
+          sleep(TREE_POLL_INTERVAL_MS),
+        ]);
+      }
+
+      if (hasLiveTreeMembersPosix(child)) {
+        signalTrackedTreePosix(child, "SIGKILL");
+        const killDeadline = Date.now() + HARD_KILL_WAIT_CAP_MS;
+        while (hasLiveTreeMembersPosix(child) && Date.now() < killDeadline) {
+          await Promise.race([
+            child.isExited() ? sleep(TREE_POLL_INTERVAL_MS) : child.exited,
+            sleep(TREE_POLL_INTERVAL_MS),
+          ]);
+        }
       }
     }
 
-    // Always await actual process exit so the PID is fully reaped before resolving (zero orphans).
     const exit = await child.exited;
     child.child.stdout?.destroy();
     child.child.stderr?.destroy();

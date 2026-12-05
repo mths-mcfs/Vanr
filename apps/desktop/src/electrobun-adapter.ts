@@ -1,12 +1,22 @@
-// Strongly typed desktop runtime contracts with a dynamic Electrobun 2.x loader and a headless
-// in-memory runtime for CI and unit tests.
-// Avoids static top-level imports of "electrobun" or "electrobun/main" so typecheck and headless
-// bun test pass cleanly before Hutch projects .hutch/devkit.
+// Strongly typed desktop runtime contracts with an Electrobun 2.0.8 adapter (fed statically by
+// `electrobun-entry.ts` in packaged builds, or dynamically for loader tests) and a headless
+// in-memory runtime mirroring Electrobun's synchronous `before-quit` veto semantics for CI/tests.
 import type { WindowBounds } from "./config.ts";
 import type { ShortcutBackend } from "./hotkeys.ts";
 import type { NotificationBackend, NotificationPayload } from "./notifications.ts";
+import { isAllowedExternalUrl } from "./shell-bridge.ts";
 
 export type TitleBarStyle = "default" | "hidden" | "hiddenInset";
+
+export interface AllowedProtocols {
+  readonly views?: boolean;
+  readonly appData?: boolean;
+}
+
+export interface WindowRpcConfig {
+  readonly requests?: Record<string, (params?: unknown) => unknown>;
+  readonly messages?: Record<string, (payload?: unknown) => void>;
+}
 
 export interface WindowOptions {
   readonly title: string;
@@ -14,6 +24,13 @@ export interface WindowOptions {
   readonly frame: WindowBounds;
   readonly titleBarStyle?: TitleBarStyle;
   readonly preloadScript?: string;
+  /** Native Electrobun webview sandbox (defaults to `true` for remote content). */
+  readonly sandbox?: boolean;
+  readonly allowedProtocols?: AllowedProtocols;
+  /** Native Electrobun last-match navigation rules (e.g. `["^*", "https://app.vanr.dev/*"]`). */
+  readonly navigationRules?: readonly string[] | null;
+  /** Host-side RPC handlers (only active on local trusted views with `sandbox: false`). */
+  readonly rpcHandlers?: WindowRpcConfig;
 }
 
 export interface DesktopWindow {
@@ -24,9 +41,12 @@ export interface DesktopWindow {
   loadUrl(url: string): void;
   getUrl(): string;
   setTitle(title: string): void;
+  setNavigationRules(rules: readonly string[]): void;
   executeJavaScript(script: string): Promise<void>;
+  sendRpcMessage(name: string, payload?: unknown): void;
   onClose(handler: () => void): () => void;
   onNavigate(handler: (url: string) => void): () => void;
+  onNewWindow(handler: (url: string) => void): () => void;
 }
 
 export type TrayMenuItem =
@@ -62,14 +82,37 @@ export interface DesktopShortcutManager extends ShortcutBackend {
 
 export type DesktopNotifier = NotificationBackend;
 
+export interface DesktopCookie {
+  readonly name: string;
+  readonly value: string;
+  readonly domain?: string;
+  readonly path?: string;
+  readonly secure?: boolean;
+  readonly httpOnly?: boolean;
+  readonly expirationDate?: number;
+}
+
+/** Matches Electrobun 2.0.8's synchronous `before-quit` event veto (`event.response = { allow: false }`). */
+export interface BeforeQuitEvent {
+  response?: { allow: boolean };
+}
+
 export interface DesktopRuntime {
   readonly kind: "electrobun" | "headless";
+  /** Packaged Electrobun `Resources/` folder when running inside an app bundle. */
+  readonly resourcesDir?: string | null;
   createWindow(options: WindowOptions): DesktopWindow;
   createTray(options: TrayOptions): DesktopTray;
   readonly shortcuts: DesktopShortcutManager;
   readonly notifications: DesktopNotifier;
-  onBeforeQuit(handler: () => void | Promise<void>): () => void;
-  quit(): void;
+  /** Opens a validated `https:` (or loopback `http:`) URL in the OS default browser. */
+  openExternal(url: string): boolean;
+  /** Reads in-memory session cookies for the given trusted URL (never written to desktop config). */
+  getSessionCookies?(url: string): readonly DesktopCookie[];
+  /** Registers a synchronous `before-quit` handler; set `event.response = { allow: false }` to veto. */
+  onBeforeQuit(handler: (event: BeforeQuitEvent) => void): () => void;
+  /** Requests application quit (returns `false` if vetoed by a `before-quit` handler). */
+  quit(): boolean;
 }
 
 export class ElectrobunUnavailableError extends Error {
@@ -82,17 +125,31 @@ export class ElectrobunUnavailableError extends Error {
   }
 }
 
+interface RawElectrobunRPC {
+  send?: Record<string, (payload?: unknown) => void>;
+}
+
 interface RawElectrobunWebview {
+  id?: number;
+  rpc?: RawElectrobunRPC;
   loadURL?(url: string): void;
+  setNavigationRules?(rules: string[]): void;
   executeJavascript?(script: string): unknown;
   executeJavaScript?(script: string): unknown;
   on?(event: string, listener: (ev?: unknown) => void): void;
   off?(event: string, listener: (ev?: unknown) => void): void;
 }
 
+interface RawElectrobunBrowserViewStatic {
+  defineRPC?(config: { handlers: WindowRpcConfig }): RawElectrobunRPC;
+}
+
 interface RawElectrobunWindow {
+  id?: number;
+  webviewId?: number;
   webview?: RawElectrobunWebview;
   show?(): void;
+  activate?(): void;
   focus?(): void;
   hide?(): void;
   minimize?(): void;
@@ -103,16 +160,20 @@ interface RawElectrobunWindow {
 }
 
 interface RawElectrobunTray {
+  id?: number;
   setTitle?(title: string): void;
   setTooltip?(tooltip: string): void;
   setMenu?(
-    items: readonly {
-      type: "normal" | "divider";
-      label?: string;
-      action?: string;
-      enabled?: boolean;
-      checked?: boolean;
-    }[],
+    items: (
+      | { type: "divider" }
+      | {
+          type: "normal";
+          label: string;
+          action?: string;
+          enabled?: boolean;
+          checked?: boolean;
+        }
+    )[],
   ): void;
   on?(event: string, listener: (ev?: unknown) => void): void;
   off?(event: string, listener: (ev?: unknown) => void): void;
@@ -122,26 +183,43 @@ interface RawElectrobunTray {
 
 interface RawElectrobunGlobalShortcut {
   register(accelerator: string, callback: () => void): boolean;
-  unregister(accelerator: string): void;
+  unregister(accelerator: string): unknown;
   unregisterAll?(): void;
   isRegistered?(accelerator: string): boolean;
 }
 
 interface RawElectrobunUtils {
-  showNotification?(payload: { title: string; subtitle?: string; body?: string }): void;
-  quit?(): void;
+  openExternal?(url: string): boolean;
+  showNotification?(payload: { title: string; subtitle?: string; body?: string }): unknown;
+  quit?(code?: number): boolean;
+}
+
+interface RawElectrobunSession {
+  defaultSession?: {
+    cookies?: {
+      get?(filter?: { url?: string }): DesktopCookie[];
+    };
+  };
+}
+
+interface RawElectrobunPaths {
+  RESOURCES_FOLDER?: string;
+  VIEWS_FOLDER?: string;
 }
 
 interface RawElectrobunEvents {
-  on?(event: string, listener: () => void | Promise<void>): void;
-  off?(event: string, listener: () => void | Promise<void>): void;
+  on?(event: string, listener: (ev: BeforeQuitEvent | unknown) => void): void;
+  off?(event: string, listener: (ev: BeforeQuitEvent | unknown) => void): void;
 }
 
 export interface RawElectrobunModule {
   BrowserWindow?: new (options: Record<string, unknown>) => RawElectrobunWindow;
+  BrowserView?: RawElectrobunBrowserViewStatic;
   Tray?: new (options: Record<string, unknown>) => RawElectrobunTray;
   GlobalShortcut?: RawElectrobunGlobalShortcut;
   Utils?: RawElectrobunUtils;
+  Session?: RawElectrobunSession;
+  PATHS?: RawElectrobunPaths;
   default?: { events?: RawElectrobunEvents } & Partial<RawElectrobunModule>;
   events?: RawElectrobunEvents;
 }
@@ -153,10 +231,20 @@ function extractNavigationUrl(event: unknown): string | null {
   if (!event || typeof event !== "object") return null;
   const obj = event as Record<string, unknown>;
   if (typeof obj.url === "string") return obj.url;
+  if (typeof obj.detail === "string") return obj.detail;
   const data = obj.data;
   if (typeof data === "string") return data;
-  if (data && typeof data === "object" && typeof (data as Record<string, unknown>).url === "string") {
-    return (data as Record<string, unknown>).url as string;
+  if (data && typeof data === "object") {
+    const dataObj = data as Record<string, unknown>;
+    if (typeof dataObj.url === "string") return dataObj.url;
+    if (typeof dataObj.detail === "string") return dataObj.detail;
+    if (
+      dataObj.detail &&
+      typeof dataObj.detail === "object" &&
+      typeof (dataObj.detail as Record<string, unknown>).url === "string"
+    ) {
+      return (dataObj.detail as Record<string, unknown>).url as string;
+    }
   }
   return null;
 }
@@ -173,11 +261,19 @@ function extractTrayAction(event: unknown): string | null {
   return null;
 }
 
-function createElectrobunAdapter(mod: RawElectrobunModule): DesktopRuntime {
+/**
+ * Builds a `DesktopRuntime` adapter directly from an Electrobun 2.0.8 main module.
+ * Used statically by `electrobun-entry.ts` inside packaged Electrobun builds (so the bundler
+ * resolves `electrobun/main` at build time) and by tests verifying adapter behavior.
+ */
+export function createElectrobunRuntimeFromModule(mod: RawElectrobunModule): DesktopRuntime {
   const BrowserWindowCtor = mod.BrowserWindow ?? mod.default?.BrowserWindow;
+  const BrowserViewStatic = mod.BrowserView ?? mod.default?.BrowserView;
   const TrayCtor = mod.Tray ?? mod.default?.Tray;
   const GlobalShortcut = mod.GlobalShortcut ?? mod.default?.GlobalShortcut;
   const Utils = mod.Utils ?? mod.default?.Utils;
+  const Session = mod.Session ?? mod.default?.Session;
+  const Paths = mod.PATHS ?? mod.default?.PATHS;
   const events = mod.events ?? mod.default?.events;
 
   if (typeof BrowserWindowCtor !== "function") {
@@ -229,21 +325,42 @@ function createElectrobunAdapter(mod: RawElectrobunModule): DesktopRuntime {
 
   return {
     kind: "electrobun",
+    resourcesDir: Paths?.RESOURCES_FOLDER ?? null,
+
     createWindow(options: WindowOptions): DesktopWindow {
       let currentUrl = options.url;
+      let closed = false;
+      const sandbox = options.sandbox ?? true;
+      const allowedProtocols = {
+        views: options.allowedProtocols?.views ?? false,
+        appData: options.allowedProtocols?.appData ?? false,
+      };
       const closeHandlers = new Set<() => void>();
       const navigateHandlers = new Set<(url: string) => void>();
+      const newWindowHandlers = new Set<(url: string) => void>();
+
+      const rpc =
+        !sandbox && options.rpcHandlers && typeof BrowserViewStatic?.defineRPC === "function"
+          ? BrowserViewStatic.defineRPC({ handlers: options.rpcHandlers })
+          : undefined;
 
       const rawWin = new BrowserWindowCtor({
         title: options.title,
         url: options.url,
         frame: {
-          x: options.frame.x ?? 120,
-          y: options.frame.y ?? 80,
+          ...(options.frame.x !== undefined ? { x: options.frame.x } : {}),
+          ...(options.frame.y !== undefined ? { y: options.frame.y } : {}),
           width: options.frame.width,
           height: options.frame.height,
         },
         ...(options.titleBarStyle ? { titleBarStyle: options.titleBarStyle } : {}),
+        ...(options.preloadScript ? { preload: options.preloadScript } : {}),
+        sandbox,
+        allowedProtocols,
+        ...(options.navigationRules !== undefined
+          ? { navigationRules: options.navigationRules ? JSON.stringify(options.navigationRules) : null }
+          : {}),
+        ...(rpc ? { rpc } : {}),
       });
 
       const runJs = async (script: string): Promise<void> => {
@@ -253,12 +370,32 @@ function createElectrobunAdapter(mod: RawElectrobunModule): DesktopRuntime {
         }
       };
 
+      const webviewId = rawWin.webview?.id ?? rawWin.webviewId;
+      const newWindowEventName = typeof webviewId === "number" ? `new-window-open-${webviewId}` : null;
+
+      const onNewWindowEvent = (ev?: unknown) => {
+        if (closed) return;
+        const targetUrl = extractNavigationUrl(ev);
+        if (!targetUrl) return;
+        for (const handler of newWindowHandlers) handler(targetUrl);
+      };
+
+      if (newWindowEventName) {
+        events?.on?.(newWindowEventName, onNewWindowEvent);
+      }
+
       const onCloseEvent = () => {
+        if (closed) return;
+        closed = true;
+        if (newWindowEventName) {
+          events?.off?.(newWindowEventName, onNewWindowEvent);
+        }
         for (const handler of closeHandlers) handler();
       };
       rawWin.on?.("close", onCloseEvent);
 
       const onNavEvent = (ev?: unknown) => {
+        if (closed) return;
         const nextUrl = extractNavigationUrl(ev);
         if (nextUrl) {
           currentUrl = nextUrl;
@@ -269,24 +406,28 @@ function createElectrobunAdapter(mod: RawElectrobunModule): DesktopRuntime {
         }
       };
       rawWin.webview?.on?.("dom-ready", () => {
+        if (closed) return;
         if (options.preloadScript) {
           void runJs(options.preloadScript).catch(() => {});
         }
       });
       rawWin.webview?.on?.("did-navigate", onNavEvent);
+      rawWin.webview?.on?.("did-navigate-in-page", onNavEvent);
 
       return {
         show(): void {
           rawWin.show?.();
         },
         focus(): void {
-          rawWin.focus?.();
+          if (typeof rawWin.activate === "function") rawWin.activate();
+          else rawWin.focus?.();
         },
         hide(): void {
           if (typeof rawWin.hide === "function") rawWin.hide();
           else rawWin.minimize?.();
         },
         close(): void {
+          if (closed) return;
           rawWin.close?.();
         },
         loadUrl(url: string): void {
@@ -299,7 +440,17 @@ function createElectrobunAdapter(mod: RawElectrobunModule): DesktopRuntime {
         setTitle(title: string): void {
           rawWin.setTitle?.(title);
         },
+        setNavigationRules(rules: readonly string[]): void {
+          rawWin.webview?.setNavigationRules?.([...rules]);
+        },
         executeJavaScript: runJs,
+        sendRpcMessage(name: string, payload?: unknown): void {
+          const activeRpc = rawWin.webview?.rpc ?? rpc;
+          const sender = activeRpc?.send?.[name];
+          if (typeof sender === "function") {
+            sender(payload);
+          }
+        },
         onClose(handler: () => void): () => void {
           closeHandlers.add(handler);
           return () => {
@@ -310,6 +461,12 @@ function createElectrobunAdapter(mod: RawElectrobunModule): DesktopRuntime {
           navigateHandlers.add(handler);
           return () => {
             navigateHandlers.delete(handler);
+          };
+        },
+        onNewWindow(handler: (url: string) => void): () => void {
+          newWindowHandlers.add(handler);
+          return () => {
+            newWindowHandlers.delete(handler);
           };
         },
       };
@@ -385,27 +542,45 @@ function createElectrobunAdapter(mod: RawElectrobunModule): DesktopRuntime {
     shortcuts,
     notifications,
 
-    onBeforeQuit(handler: () => void | Promise<void>): () => void {
-      events?.on?.("before-quit", handler);
+    openExternal(url: string): boolean {
+      if (!isAllowedExternalUrl(url)) return false;
+      return Boolean(Utils?.openExternal?.(url));
+    },
+
+    getSessionCookies(url: string): readonly DesktopCookie[] {
+      try {
+        const list = Session?.defaultSession?.cookies?.get?.({ url });
+        return Array.isArray(list) ? list : [];
+      } catch {
+        return [];
+      }
+    },
+
+    onBeforeQuit(handler: (event: BeforeQuitEvent) => void): () => void {
+      const listener = (ev: unknown) => {
+        if (ev && typeof ev === "object") {
+          handler(ev as BeforeQuitEvent);
+        }
+      };
+      events?.on?.("before-quit", listener);
       return () => {
-        events?.off?.("before-quit", handler);
+        events?.off?.("before-quit", listener);
       };
     },
 
-    quit(): void {
+    quit(): boolean {
       if (typeof Utils?.quit === "function") {
-        Utils.quit();
-      } else {
-        process.exit(0);
+        return Boolean(Utils.quit(0));
       }
+      process.exit(0);
     },
   };
 }
 
 /**
  * Dynamically loads the Electrobun 2.x main-process runtime (`electrobun/main`, fallback `electrobun/bun`).
- * Uses a runtime specifier variable so static TypeScript analysis and headless CI tests do not fail
- * when `.hutch/devkit` has not been projected yet.
+ * Packaged builds use static imports in `electrobun-entry.ts`; this loader supports dynamic invocation
+ * and adapter tests.
  */
 export async function loadElectrobunRuntime(options?: {
   readonly importer?: ModuleImporter;
@@ -418,7 +593,7 @@ export async function loadElectrobunRuntime(options?: {
     try {
       const mod = (await importer(specifier)) as RawElectrobunModule | null | undefined;
       if (mod && typeof mod === "object") {
-        return createElectrobunAdapter(mod);
+        return createElectrobunRuntimeFromModule(mod);
       }
     } catch (err) {
       lastError = err;
@@ -435,12 +610,19 @@ export async function loadElectrobunRuntime(options?: {
 
 export interface HeadlessDesktopWindow extends DesktopWindow {
   readonly options: WindowOptions;
+  readonly sandbox: boolean;
+  readonly allowedProtocols: AllowedProtocols;
+  navigationRules: string[] | null;
   title: string;
   visible: boolean;
   focused: boolean;
   closed: boolean;
   readonly executedScripts: string[];
+  readonly loadedUrls: string[];
+  readonly sentRpcMessages: { name: string; payload: unknown }[];
+  invokeRpcRequest<T = unknown>(method: string, params?: unknown): Promise<T>;
   simulateNavigate(url: string): void;
+  simulateNewWindow(url: string): void;
   simulateClose(): void;
 }
 
@@ -455,16 +637,22 @@ export interface HeadlessDesktopTray extends DesktopTray {
 
 export interface HeadlessDesktopRuntime extends DesktopRuntime {
   readonly kind: "headless";
+  resourcesDir: string | null;
   createWindow(options: WindowOptions): HeadlessDesktopWindow;
   createTray(options: TrayOptions): HeadlessDesktopTray;
   readonly windows: HeadlessDesktopWindow[];
   readonly trays: HeadlessDesktopTray[];
   readonly registeredShortcuts: Map<string, () => void>;
   readonly notificationsShown: NotificationPayload[];
+  readonly openedExternalUrls: string[];
+  sessionCookies: DesktopCookie[];
   quitCalled: boolean;
+  quitAttempts: number;
+  quitVetoCount: number;
   rejectShortcutRegistration: boolean;
   triggerShortcut(accelerator: string): boolean;
-  triggerBeforeQuit(): Promise<void>;
+  /** Mirrors Electrobun's synchronous `before-quit` dispatch; returns `false` if vetoed. */
+  triggerBeforeQuit(): boolean;
 }
 
 export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
@@ -472,29 +660,56 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
   const trays: HeadlessDesktopTray[] = [];
   const registeredShortcuts = new Map<string, () => void>();
   const notificationsShown: NotificationPayload[] = [];
-  const beforeQuitHandlers = new Set<() => void | Promise<void>>();
+  const openedExternalUrls: string[] = [];
+  const beforeQuitHandlers = new Set<(event: BeforeQuitEvent) => void>();
+
+  const dispatchBeforeQuit = (): boolean => {
+    const event: BeforeQuitEvent = {};
+    for (const handler of [...beforeQuitHandlers]) {
+      handler(event);
+    }
+    if (event.response?.allow === false) {
+      runtime.quitVetoCount++;
+      return false;
+    }
+    return true;
+  };
 
   const runtime: HeadlessDesktopRuntime = {
     kind: "headless",
+    resourcesDir: null,
     windows,
     trays,
     registeredShortcuts,
     notificationsShown,
+    openedExternalUrls,
+    sessionCookies: [],
     quitCalled: false,
+    quitAttempts: 0,
+    quitVetoCount: 0,
     rejectShortcutRegistration: false,
 
     createWindow(options: WindowOptions): HeadlessDesktopWindow {
       let currentUrl = options.url;
       const closeHandlers = new Set<() => void>();
       const navigateHandlers = new Set<(url: string) => void>();
+      const newWindowHandlers = new Set<(url: string) => void>();
 
       const win: HeadlessDesktopWindow = {
         options,
+        sandbox: options.sandbox ?? true,
+        allowedProtocols: {
+          views: options.allowedProtocols?.views ?? false,
+          appData: options.allowedProtocols?.appData ?? false,
+        },
+        navigationRules: options.navigationRules ? [...options.navigationRules] : null,
         title: options.title,
         visible: true,
         focused: true,
         closed: false,
         executedScripts: [],
+        loadedUrls: [options.url],
+        sentRpcMessages: [],
         show(): void {
           if (!win.closed) win.visible = true;
         },
@@ -517,6 +732,7 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
         },
         loadUrl(url: string): void {
           currentUrl = url;
+          win.loadedUrls.push(url);
         },
         getUrl(): string {
           return currentUrl;
@@ -524,8 +740,24 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
         setTitle(title: string): void {
           win.title = title;
         },
+        setNavigationRules(rules: readonly string[]): void {
+          win.navigationRules = [...rules];
+        },
         async executeJavaScript(script: string): Promise<void> {
           win.executedScripts.push(script);
+        },
+        sendRpcMessage(name: string, payload?: unknown): void {
+          win.sentRpcMessages.push({ name, payload });
+        },
+        async invokeRpcRequest<T = unknown>(method: string, params?: unknown): Promise<T> {
+          if (win.sandbox) {
+            throw new Error("RPC is disabled on sandboxed windows");
+          }
+          const handler = options.rpcHandlers?.requests?.[method];
+          if (!handler) {
+            throw new Error(`Unknown RPC request method: ${method}`);
+          }
+          return (await handler(params)) as T;
         },
         onClose(handler: () => void): () => void {
           closeHandlers.add(handler);
@@ -539,9 +771,18 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
             navigateHandlers.delete(handler);
           };
         },
+        onNewWindow(handler: (url: string) => void): () => void {
+          newWindowHandlers.add(handler);
+          return () => {
+            newWindowHandlers.delete(handler);
+          };
+        },
         simulateNavigate(url: string): void {
           currentUrl = url;
           for (const handler of navigateHandlers) handler(url);
+        },
+        simulateNewWindow(url: string): void {
+          for (const handler of newWindowHandlers) handler(url);
         },
         simulateClose(): void {
           win.close();
@@ -619,15 +860,28 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
       },
     },
 
-    onBeforeQuit(handler: () => void | Promise<void>): () => void {
+    openExternal(url: string): boolean {
+      if (!isAllowedExternalUrl(url)) return false;
+      openedExternalUrls.push(url);
+      return true;
+    },
+
+    getSessionCookies(): readonly DesktopCookie[] {
+      return [...runtime.sessionCookies];
+    },
+
+    onBeforeQuit(handler: (event: BeforeQuitEvent) => void): () => void {
       beforeQuitHandlers.add(handler);
       return () => {
         beforeQuitHandlers.delete(handler);
       };
     },
 
-    quit(): void {
+    quit(): boolean {
+      runtime.quitAttempts++;
+      if (!dispatchBeforeQuit()) return false;
       runtime.quitCalled = true;
+      return true;
     },
 
     triggerShortcut(accelerator: string): boolean {
@@ -637,10 +891,8 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
       return true;
     },
 
-    async triggerBeforeQuit(): Promise<void> {
-      for (const handler of [...beforeQuitHandlers]) {
-        await handler();
-      }
+    triggerBeforeQuit(): boolean {
+      return runtime.quit();
     },
   };
 

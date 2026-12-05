@@ -1,13 +1,14 @@
 // Live AtWork system tray controller.
 // Fetches workspace agents + active runs matching `apps/web/src/frame/at-work.ts` semantics
-// (non-archived agents with active runs) over a strict-origin, size-bounded, abortable HTTP/SSE
-// client with exponential backoff, maps live state to native tray presentation, and notifies on
-// agent work transitions.
+// (non-archived agents with active runs) over a strict-origin, size-bounded, abortable HTTP client
+// with authenticated in-memory session cookies, real Vanr WebSocket realtime (`/api/v1/realtime`)
+// plus reconnect-on-EOF SSE support, exponential backoff, tray Pause/Resume runner actions, and
+// agent transition notifications.
 import type { Agent, WorkingRun } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 import { isSameTrustedOrigin, validateServerUrl } from "./config.ts";
-import type { DesktopTray, TrayMenuItem } from "./electrobun-adapter.ts";
+import type { DesktopCookie, DesktopTray, TrayMenuItem } from "./electrobun-adapter.ts";
 import { sanitizeLogLine } from "./log-buffer.ts";
 import type { NotificationBridge } from "./notifications.ts";
 import { computeCrashBackoffMs, type RunnerStatus } from "./runner-supervisor.ts";
@@ -50,9 +51,30 @@ export interface TrayPresentation {
 
 export type AtWorkFetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
+export interface RealtimeSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onclose: ((ev: { code: number; reason: string }) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+}
+
+export type RealtimeSocketFactory = (url: string, headers: Record<string, string>) => RealtimeSocketLike;
+
+export interface AtWorkEventCallbacks {
+  readonly onRelevantEvent: (eventType: string) => void;
+  readonly onAuthEnded?: (code: number) => void;
+  readonly onReconnect?: () => void;
+}
+
 export interface AtWorkClient {
   fetchAtWork(signal: AbortSignal): Promise<AtWorkData>;
-  connectEvents?(signal: AbortSignal, onRelevantEvent: (eventType: string) => void): Promise<void>;
+  connectEvents?(
+    signal: AbortSignal,
+    callbacks: AtWorkEventCallbacks | ((eventType: string) => void),
+  ): Promise<void>;
 }
 
 export type AtWorkClientErrorCode =
@@ -83,8 +105,15 @@ export interface HttpAtWorkClientOptions {
   readonly fetch?: AtWorkFetchLike;
   readonly maxResponseBytes?: number;
   readonly requestTimeoutMs?: number;
-  /** Optional relative SSE path (same origin) to trigger immediate tray refreshes on run events. */
+  /** Enables Vanr's native `/api/v1/realtime?workspaceId=...` WebSocket subscription (default `true`). */
+  readonly realtimeWebSocket?: boolean;
+  /** Optional relative SSE path (same origin) to use instead of or alongside WebSocket realtime. */
   readonly ssePath?: string;
+  readonly createWebSocket?: RealtimeSocketFactory;
+  readonly realtimeReconnectBaseMs?: number;
+  readonly realtimeReconnectMaxMs?: number;
+  readonly realtimePingMs?: number;
+  readonly random?: () => number;
 }
 
 export interface AtWorkTrayControllerOptions {
@@ -105,9 +134,16 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 export const DEFAULT_TRAY_POLL_MS = 15_000;
 export const DEFAULT_TRAY_MAX_BACKOFF_MS = 120_000;
 
+const DEFAULT_REALTIME_RECONNECT_BASE_MS = 1_000;
+const DEFAULT_REALTIME_RECONNECT_MAX_MS = 30_000;
+const DEFAULT_REALTIME_PING_MS = 25_000;
+const WS_CLOSE_SESSION_ENDED = 4401;
+const WS_CLOSE_REMOVED = 4003;
+const WS_READY_OPEN = 1;
+
 const MAX_TRAY_AGENT_ITEMS = 8;
 const MAX_SSE_LINE_BYTES = 64 * 1024;
-const RELEVANT_SSE_EVENTS: ReadonlySet<string> = new Set([
+const RELEVANT_RUN_EVENTS: ReadonlySet<string> = new Set([
   "run.status_changed",
   "run.completed",
   "run.idle",
@@ -146,6 +182,44 @@ const activeRunsPayloadSchema = z.object({
 });
 
 /**
+ * Formats in-memory session cookies matching the target trusted URL into a `Cookie` header value.
+ * Filters expired cookies, `Secure` cookies on non-HTTPS URLs, and mismatched domains/paths.
+ */
+export function formatCookieHeader(
+  cookies: readonly DesktopCookie[],
+  targetUrl: string,
+  nowMs: number = Date.now(),
+): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname || "/";
+  const isHttps = parsed.protocol === "https:";
+  const nowSec = nowMs / 1000;
+  const pairs: string[] = [];
+
+  for (const cookie of cookies) {
+    if (!cookie.name || /[\r\n;=]/.test(cookie.name) || /[\r\n;]/.test(cookie.value)) continue;
+    if (cookie.secure && !isHttps) continue;
+    if (typeof cookie.expirationDate === "number" && cookie.expirationDate <= nowSec) continue;
+
+    if (cookie.domain) {
+      const normalized = cookie.domain.toLowerCase().replace(/^\./, "");
+      if (host !== normalized && !host.endsWith(`.${normalized}`)) continue;
+    }
+    if (cookie.path && !path.startsWith(cookie.path)) continue;
+
+    pairs.push(`${cookie.name}=${cookie.value}`);
+  }
+
+  return pairs.length > 0 ? pairs.join("; ") : null;
+}
+
+/**
  * Computes active agents matching `apps/web/src/frame/at-work.ts`:
  * agents that have at least one active run, in agent list order, excluding archived agents.
  */
@@ -157,7 +231,16 @@ export function selectAgentsAtWork<T extends AtWorkAgent>(
   return agents.filter((agent) => busy.has(agent.id) && agent.archivedAt === null);
 }
 
-/** Reads an HTTP response body as UTF-8 while enforcing a strict upper byte bound. */
+/** Builds Vanr's realtime WebSocket URL (`ws(s)://<origin>/api/v1/realtime?workspaceId=...`). */
+export function buildRealtimeWebSocketUrl(serverUrl: string, workspaceId: string): string {
+  const normalized = validateServerUrl(serverUrl);
+  if (!workspaceIdRe.test(workspaceId)) {
+    throw new AtWorkClientError("invalid_config", "Workspace ID is missing or invalid");
+  }
+  const wsBase = normalized.replace(/^http/, "ws");
+  return `${wsBase}/api/v1/realtime?workspaceId=${encodeURIComponent(workspaceId)}`;
+}
+
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
   const declared = response.headers.get("content-length");
   if (declared !== null) {
@@ -253,21 +336,74 @@ function combineAbortSignals(
   };
 }
 
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function createBunWebSocket(url: string, headers: Record<string, string>): RealtimeSocketLike {
+  // Bun's WebSocket constructor accepts `{ headers }` as its second argument for Cookie + Origin.
+  const WebSocketCtor = WebSocket as unknown as new (
+    url: string,
+    init?: { headers?: Record<string, string> },
+  ) => WebSocket;
+  const ws = new WebSocketCtor(url, { headers });
+  const adapter: RealtimeSocketLike = {
+    get readyState() {
+      return ws.readyState;
+    },
+    send(data: string) {
+      ws.send(data);
+    },
+    close(code?: number, reason?: string) {
+      ws.close(code, reason);
+    },
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+  };
+  ws.onopen = (ev) => adapter.onopen?.(ev);
+  ws.onmessage = (ev) => adapter.onmessage?.({ data: ev.data });
+  ws.onclose = (ev) => adapter.onclose?.({ code: ev.code, reason: ev.reason });
+  ws.onerror = (ev) => adapter.onerror?.(ev);
+  return adapter;
+}
+
 /**
- * Strict-origin, size-bounded HTTP/SSE client for Vanr workspace `listAgents` + `listActiveRuns`.
- * Refuses cross-origin requests and redirects (`redirect: "manual"`) so credentials never leak.
+ * Strict-origin, size-bounded HTTP + realtime client for Vanr workspace `listAgents`,
+ * `listActiveRuns`, and `/api/v1/realtime` WebSocket (plus optional SSE with reconnect-on-EOF).
  */
 export class HttpAtWorkClient implements AtWorkClient {
   readonly serverUrl: string;
   readonly workspaceId: string;
+  private readonly trustedOrigin: string;
   private readonly getAuthHeaders?: () => Record<string, string>;
   private readonly doFetch: AtWorkFetchLike;
   private readonly maxResponseBytes: number;
   private readonly requestTimeoutMs: number;
+  private readonly realtimeWebSocket: boolean;
   private readonly ssePath?: string;
+  private readonly createWebSocket: RealtimeSocketFactory;
+  private readonly realtimeReconnectBaseMs: number;
+  private readonly realtimeReconnectMaxMs: number;
+  private readonly realtimePingMs: number;
+  private readonly random: () => number;
 
   constructor(options: HttpAtWorkClientOptions) {
     this.serverUrl = validateServerUrl(options.serverUrl);
+    this.trustedOrigin = new URL(this.serverUrl).origin;
     if (!workspaceIdRe.test(options.workspaceId)) {
       throw new AtWorkClientError("invalid_config", "Workspace ID is missing or invalid");
     }
@@ -276,6 +412,19 @@ export class HttpAtWorkClient implements AtWorkClient {
     this.doFetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
     this.maxResponseBytes = Math.max(1_024, options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES);
     this.requestTimeoutMs = Math.max(100, options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+    this.realtimeWebSocket = options.realtimeWebSocket ?? true;
+    this.createWebSocket = options.createWebSocket ?? createBunWebSocket;
+    this.realtimeReconnectBaseMs = Math.max(
+      20,
+      options.realtimeReconnectBaseMs ?? DEFAULT_REALTIME_RECONNECT_BASE_MS,
+    );
+    this.realtimeReconnectMaxMs = Math.max(
+      this.realtimeReconnectBaseMs,
+      options.realtimeReconnectMaxMs ?? DEFAULT_REALTIME_RECONNECT_MAX_MS,
+    );
+    this.realtimePingMs = Math.max(100, options.realtimePingMs ?? DEFAULT_REALTIME_PING_MS);
+    this.random = options.random ?? Math.random;
+
     if (options.ssePath !== undefined) {
       if (!options.ssePath.startsWith("/") || options.ssePath.startsWith("//")) {
         throw new AtWorkClientError("cross_origin", "SSE path must be a same-origin relative path");
@@ -306,9 +455,213 @@ export class HttpAtWorkClient implements AtWorkClient {
     };
   }
 
-  async connectEvents(signal: AbortSignal, onRelevantEvent: (eventType: string) => void): Promise<void> {
+  async connectEvents(
+    signal: AbortSignal,
+    callbacksOrFn: AtWorkEventCallbacks | ((eventType: string) => void),
+  ): Promise<void> {
+    const callbacks: AtWorkEventCallbacks =
+      typeof callbacksOrFn === "function" ? { onRelevantEvent: callbacksOrFn } : callbacksOrFn;
+
+    if (this.ssePath) {
+      await this.runSseReconnectLoop(signal, callbacks);
+      return;
+    }
+    if (this.realtimeWebSocket) {
+      await this.runWebSocketReconnectLoop(signal, callbacks);
+    }
+  }
+
+  private async runWebSocketReconnectLoop(
+    signal: AbortSignal,
+    callbacks: AtWorkEventCallbacks,
+  ): Promise<void> {
+    const wsUrl = buildRealtimeWebSocketUrl(this.serverUrl, this.workspaceId);
+    let attempt = 0;
+    let everConnected = false;
+
+    while (!signal.aborted) {
+      const headers: Record<string, string> = {
+        origin: this.trustedOrigin,
+        ...this.getAuthHeaders?.(),
+      };
+
+      const outcome = await this.openSingleWebSocket(wsUrl, headers, signal, {
+        onOpen: () => {
+          const wasReconnect = everConnected;
+          everConnected = true;
+          attempt = 0;
+          if (wasReconnect) {
+            callbacks.onReconnect?.();
+          }
+        },
+        onRelevantEvent: callbacks.onRelevantEvent,
+      });
+
+      if (signal.aborted) return;
+      if (outcome.code === WS_CLOSE_SESSION_ENDED || outcome.code === WS_CLOSE_REMOVED) {
+        callbacks.onAuthEnded?.(outcome.code);
+        return;
+      }
+
+      attempt++;
+      const delay = computeCrashBackoffMs(
+        attempt,
+        this.realtimeReconnectBaseMs,
+        this.realtimeReconnectMaxMs,
+        this.random,
+      );
+      await abortableSleep(delay, signal);
+    }
+  }
+
+  private openSingleWebSocket(
+    wsUrl: string,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+    handlers: {
+      readonly onOpen: () => void;
+      readonly onRelevantEvent: (eventType: string) => void;
+    },
+  ): Promise<{ code: number }> {
+    return new Promise((resolve) => {
+      if (signal.aborted) {
+        resolve({ code: 1000 });
+        return;
+      }
+
+      let settled = false;
+      let pingTimer: ReturnType<typeof setInterval> | null = null;
+      let socket: RealtimeSocketLike;
+
+      const finish = (code: number) => {
+        if (settled) return;
+        settled = true;
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        signal.removeEventListener("abort", onAbort);
+        resolve({ code });
+      };
+
+      const onAbort = () => {
+        try {
+          socket?.close(1000, "aborted");
+        } catch {
+          // Best effort.
+        }
+        finish(1000);
+      };
+
+      try {
+        socket = this.createWebSocket(wsUrl, headers);
+      } catch {
+        finish(1006);
+        return;
+      }
+
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      socket.onopen = () => {
+        if (settled || signal.aborted) return;
+        handlers.onOpen();
+        pingTimer = setInterval(() => {
+          if (socket.readyState === WS_READY_OPEN) {
+            try {
+              socket.send(JSON.stringify({ type: "ping" }));
+            } catch {
+              // Socket close handler triggers reconnect.
+            }
+          }
+        }, this.realtimePingMs);
+        pingTimer.unref?.();
+      };
+
+      socket.onmessage = (ev) => {
+        if (settled || signal.aborted || typeof ev.data !== "string") return;
+        if (ev.data.length > MAX_SSE_LINE_BYTES) return;
+        try {
+          const frame = JSON.parse(ev.data) as {
+            type?: unknown;
+            event?: { type?: unknown };
+          };
+          if (
+            frame.type === "event" &&
+            frame.event &&
+            typeof frame.event.type === "string" &&
+            RELEVANT_RUN_EVENTS.has(frame.event.type)
+          ) {
+            handlers.onRelevantEvent(frame.event.type);
+          }
+        } catch {
+          // Ignore malformed or binary frames.
+        }
+      };
+
+      socket.onerror = () => {
+        // Close event follows onerror; let onclose resolve cleanly.
+      };
+
+      socket.onclose = (ev) => {
+        finish(typeof ev?.code === "number" ? ev.code : 1006);
+      };
+    });
+  }
+
+  private async runSseReconnectLoop(signal: AbortSignal, callbacks: AtWorkEventCallbacks): Promise<void> {
     if (!this.ssePath) return;
-    const url = this.buildSameOriginUrl(this.ssePath);
+    let attempt = 0;
+    let everConnected = false;
+
+    while (!signal.aborted) {
+      try {
+        const result = await this.consumeSingleSseStream(this.ssePath, signal, {
+          onConnected: () => {
+            const wasReconnect = everConnected;
+            everConnected = true;
+            attempt = 0;
+            if (wasReconnect) {
+              callbacks.onReconnect?.();
+            }
+          },
+          onRelevantEvent: callbacks.onRelevantEvent,
+        });
+
+        if (signal.aborted) return;
+        if (result === "stop") return;
+      } catch (err) {
+        if (signal.aborted) return;
+        if (err instanceof AtWorkClientError) {
+          if (err.code === "auth_required") {
+            callbacks.onAuthEnded?.(err.status ?? 401);
+            return;
+          }
+          if (err.code === "cross_origin") {
+            throw err;
+          }
+        }
+      }
+
+      attempt++;
+      const delay = computeCrashBackoffMs(
+        attempt,
+        this.realtimeReconnectBaseMs,
+        this.realtimeReconnectMaxMs,
+        this.random,
+      );
+      await abortableSleep(delay, signal);
+    }
+  }
+
+  private async consumeSingleSseStream(
+    ssePath: string,
+    signal: AbortSignal,
+    handlers: {
+      readonly onConnected: () => void;
+      readonly onRelevantEvent: (eventType: string) => void;
+    },
+  ): Promise<"eof" | "stop"> {
+    const url = this.buildSameOriginUrl(ssePath);
     const headers: Record<string, string> = {
       accept: "text/event-stream",
       ...this.getAuthHeaders?.(),
@@ -329,11 +682,16 @@ export class HttpAtWorkClient implements AtWorkClient {
       await res.body?.cancel().catch(() => {});
       throw new AtWorkClientError("auth_required", `SSE authentication failed (${res.status})`, res.status);
     }
+    if (res.status === 404 || res.status === 405) {
+      await res.body?.cancel().catch(() => {});
+      return "stop";
+    }
     if (!res.ok || !res.body) {
       await res.body?.cancel().catch(() => {});
-      return;
+      return "eof";
     }
 
+    handlers.onConnected();
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -353,8 +711,8 @@ export class HttpAtWorkClient implements AtWorkClient {
           const line = buffer.slice(0, nl);
           buffer = buffer.slice(nl + 1);
           if (line === "") {
-            if (RELEVANT_SSE_EVENTS.has(currentEvent)) {
-              onRelevantEvent(currentEvent);
+            if (RELEVANT_RUN_EVENTS.has(currentEvent)) {
+              handlers.onRelevantEvent(currentEvent);
             }
             currentEvent = "message";
           } else if (line.startsWith("event:")) {
@@ -370,7 +728,7 @@ export class HttpAtWorkClient implements AtWorkClient {
                     : typeof parsed.event === "string"
                       ? parsed.event
                       : null;
-                if (kind && RELEVANT_SSE_EVENTS.has(kind)) {
+                if (kind && RELEVANT_RUN_EVENTS.has(kind)) {
                   currentEvent = kind;
                 }
               } catch {
@@ -381,6 +739,7 @@ export class HttpAtWorkClient implements AtWorkClient {
           nl = buffer.indexOf("\n");
         }
       }
+      return "eof";
     } finally {
       await reader.cancel().catch(() => {});
       reader.releaseLock();
@@ -488,7 +847,8 @@ export function buildTrayPresentation(
     workSummary = `${activeCount} agent${activeCount === 1 ? "" : "s"} at work: ${names.join(", ")}${overflow}`;
   }
 
-  const tooltip = `${PRODUCT.name}: ${workSummary} | Runner: ${runner.state}`;
+  const runnerStateLabel = runner.state === "running" && runner.paused ? "running (paused)" : runner.state;
+  const tooltip = `${PRODUCT.name}: ${workSummary} | Runner: ${runnerStateLabel}`;
 
   const menu: TrayMenuItem[] = [];
 
@@ -528,18 +888,27 @@ export function buildTrayPresentation(
   menu.push({ type: "divider" });
   menu.push({ type: "normal", id: "window.open", label: `Open ${PRODUCT.name}`, enabled: true });
   menu.push({ type: "normal", id: "window.quick_open", label: "Quick Open", enabled: true });
+  menu.push({ type: "normal", id: "app.setup", label: "Setup & Pairing...", enabled: true });
 
   menu.push({ type: "divider" });
   menu.push({
     type: "normal",
     id: "status.runner",
-    label: `Embedded Runner: ${runner.state}`,
+    label: `Embedded Runner: ${runnerStateLabel}`,
     enabled: false,
   });
 
   if (runner.state === "unpaired" || runner.state === "auth_required") {
     menu.push({ type: "normal", id: "runner.pair", label: "Pair Embedded Runner...", enabled: true });
-  } else if (runner.state === "running" || runner.state === "starting" || runner.state === "restarting") {
+  } else if (runner.state === "running") {
+    menu.push(
+      runner.paused
+        ? { type: "normal", id: "runner.resume", label: "Resume Runner", enabled: true }
+        : { type: "normal", id: "runner.pause", label: "Pause Runner", enabled: true },
+    );
+    menu.push({ type: "normal", id: "runner.stop", label: "Stop Runner", enabled: true });
+    menu.push({ type: "normal", id: "runner.restart", label: "Restart Runner", enabled: true });
+  } else if (runner.state === "starting" || runner.state === "restarting") {
     menu.push({ type: "normal", id: "runner.stop", label: "Stop Runner", enabled: true });
     menu.push({ type: "normal", id: "runner.restart", label: "Restart Runner", enabled: true });
   } else if (runner.state === "pairing" || runner.state === "stopping") {
@@ -583,6 +952,7 @@ export class AtWorkTrayController {
   private sessionAbort: AbortController | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollInFlight: Promise<void> | null = null;
+  private realtimeRunning = false;
   private hydrated = false;
   private previousActiveById = new Map<string, AtWorkAgent>();
   private snapshot: AtWorkSnapshot = {
@@ -623,17 +993,18 @@ export class AtWorkTrayController {
     this.sessionAbort = new AbortController();
     this.renderTray();
     if (this.client) {
-      this.startSseLoop(gen, this.sessionAbort.signal);
+      this.startRealtimeLoop(gen, this.sessionAbort.signal);
       void this.pollOnce(gen);
     }
   }
 
-  /** Immediately aborts any in-flight HTTP/SSE request and cancels scheduled poll timers. */
+  /** Immediately aborts any in-flight HTTP/WS/SSE connection and cancels scheduled poll timers. */
   stop(): void {
     this.started = false;
     this.generation++;
     this.clearPollTimer();
     this.pollInFlight = null;
+    this.realtimeRunning = false;
     if (this.sessionAbort) {
       this.sessionAbort.abort(new Error("tray_stopped"));
       this.sessionAbort = null;
@@ -677,7 +1048,7 @@ export class AtWorkTrayController {
     this.renderTray();
   }
 
-  /** Triggers an immediate poll (useful for SSE notifications or tests). */
+  /** Triggers an immediate poll and restarts realtime if auth recovered after `auth_required`. */
   async refreshNow(): Promise<AtWorkSnapshot> {
     if (!this.client) return this.getSnapshot();
     const gen = this.generation;
@@ -685,6 +1056,9 @@ export class AtWorkTrayController {
     this.clearPollTimer();
     await this.runSinglePoll(gen, controller.signal);
     if (this.started && gen === this.generation) {
+      if (this.snapshot.status === "ok" && !this.realtimeRunning && this.sessionAbort) {
+        this.startRealtimeLoop(gen, this.sessionAbort.signal);
+      }
       this.scheduleNextPoll(gen);
     }
     return this.getSnapshot();
@@ -717,23 +1091,54 @@ export class AtWorkTrayController {
     this.pollTimer.unref?.();
   }
 
-  private startSseLoop(gen: number, signal: AbortSignal): void {
+  private startRealtimeLoop(gen: number, signal: AbortSignal): void {
     const client = this.client;
-    if (!client?.connectEvents) return;
+    if (!client?.connectEvents || this.realtimeRunning) return;
+    this.realtimeRunning = true;
     void client
-      .connectEvents(signal, () => {
-        if (gen !== this.generation || signal.aborted) return;
-        this.clearPollTimer();
-        void this.pollOnce(gen);
+      .connectEvents(signal, {
+        onRelevantEvent: () => {
+          if (gen !== this.generation || signal.aborted) return;
+          this.clearPollTimer();
+          void this.pollOnce(gen);
+        },
+        onReconnect: () => {
+          if (gen !== this.generation || signal.aborted) return;
+          this.clearPollTimer();
+          void this.pollOnce(gen);
+        },
+        onAuthEnded: () => {
+          if (gen !== this.generation || signal.aborted) return;
+          this.snapshot = {
+            ...this.snapshot,
+            status: "auth_required",
+            lastError: "Session ended; sign in again",
+          };
+          this.renderTray();
+        },
       })
       .catch(() => {
-        // Polling remains authoritative if SSE disconnects or is unsupported.
+        // Polling remains authoritative if realtime fails.
+      })
+      .finally(() => {
+        if (gen === this.generation) {
+          this.realtimeRunning = false;
+        }
       });
   }
 
   private async pollOnce(gen: number): Promise<void> {
     if (!this.started || gen !== this.generation || !this.sessionAbort) return;
     await this.runSinglePoll(gen, this.sessionAbort.signal);
+    if (
+      this.started &&
+      gen === this.generation &&
+      this.snapshot.status === "ok" &&
+      !this.realtimeRunning &&
+      this.sessionAbort
+    ) {
+      this.startRealtimeLoop(gen, this.sessionAbort.signal);
+    }
     this.scheduleNextPoll(gen);
   }
 

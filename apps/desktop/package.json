@@ -9,8 +9,8 @@
     "./*": "./src/*.ts"
   },
   "scripts": {
-    "dev": "electrobun dev",
-    "build": "electrobun build",
+    "dev": "bun run --cwd ../runner build && electrobun dev",
+    "build": "bun run --cwd ../runner build && electrobun build",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

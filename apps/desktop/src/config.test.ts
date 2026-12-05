@@ -188,6 +188,28 @@ describe("desktop config", () => {
     expect(() => writeDesktopConfig(dirWithFileLink, createDefaultDesktopConfig())).toThrow(
       DesktopConfigError,
     );
+
+    // Ancestor symlink component above the target config dir is also refused on read and write.
+    const realAncestor = join(root, "real-ancestor");
+    const realNested = join(realAncestor, "nested", "vanr-desktop");
+    writeDesktopConfig(realNested, createDefaultDesktopConfig());
+    const linkedAncestor = join(root, "linked-ancestor");
+    symlinkSync(realAncestor, linkedAncestor);
+    const viaAncestorLink = join(linkedAncestor, "nested", "vanr-desktop");
+
+    for (const op of [
+      () => readDesktopConfig(viaAncestorLink),
+      () => writeDesktopConfig(viaAncestorLink, createDefaultDesktopConfig()),
+    ]) {
+      let caught: unknown;
+      try {
+        op();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DesktopConfigError);
+      expect((caught as DesktopConfigError).code).toBe("symlink_rejected");
+    }
   });
 
   test("rejects secret fields and invalid schema values strictly", () => {
