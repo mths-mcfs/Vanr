@@ -963,8 +963,9 @@ export class StreamMasker {
         list.length === this.source.length &&
         list.every((m, i) => m === this.source?.[i]));
     if (!same) {
+      const next = prepare(list);
+      this.prepared = next;
       this.source = list;
-      this.prepared = prepare(list);
     }
     return this.prepared;
   }
@@ -1171,6 +1172,7 @@ function byteForms(masks: readonly [string, string][]): PreparedForm[] {
     formKey: string;
     encoding: ByteEncoding;
     encodings: Set<ByteEncoding>;
+    sources: { encoding: ByteEncoding; textForm: string }[];
     label: string;
     credId: string;
     credIds: Set<string>;
@@ -1187,6 +1189,7 @@ function byteForms(masks: readonly [string, string][]): PreparedForm[] {
       // Preserve every credential and encoding that maps to identical raw bytes (e.g. UTF-8 "AB" and UTF-16LE "\u4241").
       existing.credIds.add(credId);
       existing.encodings.add(encoding);
+      existing.sources.push({ encoding, textForm: f });
       return;
     }
     const entry: RawByteEntry = {
@@ -1194,6 +1197,7 @@ function byteForms(masks: readonly [string, string][]): PreparedForm[] {
       formKey,
       encoding,
       encodings: new Set([encoding]),
+      sources: [{ encoding, textForm: f }],
       label,
       credId,
       credIds: new Set([credId]),
@@ -1220,6 +1224,16 @@ function byteForms(masks: readonly [string, string][]): PreparedForm[] {
     return cached;
   };
 
+  const isPureAscii = (s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) > 0x7f) return false;
+    }
+    return true;
+  };
+  const sameTextEncoding = (a: ByteEncoding, b: ByteEncoding, textForm: string) =>
+    a === b ||
+    ((a === "utf8" || a === "latin1") && (b === "utf8" || b === "latin1") && isPureAscii(textForm));
+
   const out: PreparedForm[] = [];
   for (const entry of rawEntries) {
     const { formKey, encoding, label, credId, credIds } = entry;
@@ -1232,6 +1246,7 @@ function byteForms(masks: readonly [string, string][]): PreparedForm[] {
       emittedBytes = getFallback(encoding);
     } else {
       const candidateBytes = encodeBytes(label, encoding);
+      const labelForms = secretTextForms(label);
       const collides = rawEntries.some((other) => {
         const hasOtherCred =
           ownerCredId === null || other.credIds.size > 1 || !other.credIds.has(ownerCredId);
@@ -1242,8 +1257,19 @@ function byteForms(masks: readonly [string, string][]): PreparedForm[] {
             hasByteBoundaryOverlap(candidateBytes, other.formBytes)
           );
         }
-        // Single-credential own forms: allow strict self-containment and exempt ONLY pure-0x00
-        // boundary overlaps between opposite UTF-16 endiannesses of the same single credential.
+        // Single-credential own forms: allow `candidateBytes` to contain `other.formBytes` ONLY when
+        // every source of `other` is a genuine text self-reference of `label` in the same encoding
+        // (never exempting cross-encoding byte containment such as UTF-16LE bytes inside a UTF-8 label).
+        const genuineSameEncodingSelfRef = other.sources.every(
+          (src) =>
+            sameTextEncoding(encoding, src.encoding, src.textForm) &&
+            labelForms.some((lf) => lf.includes(src.textForm)),
+        );
+        if (!genuineSameEncodingSelfRef && bytesContain(candidateBytes, other.formBytes)) {
+          return true;
+        }
+        // Exempt ONLY pure-0x00 boundary overlaps between opposite UTF-16 endiannesses of the same
+        // single credential.
         const oppositeUtf16Only =
           (encoding === "utf16le" && other.encodings.size === 1 && other.encodings.has("utf16be")) ||
           (encoding === "utf16be" && other.encodings.size === 1 && other.encodings.has("utf16le"));

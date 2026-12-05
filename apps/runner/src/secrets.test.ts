@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { maskBytes, maskSecrets, StreamMasker } from "./secrets";
 
 // Mask of the live output: a secret cut between pieces, and a multi-line secret that comes back from a
@@ -408,5 +408,71 @@ describe("self-referential and overlapping mask labels", () => {
     const maskedAdjacent = maskBytes(adjacentInput, utf16NonNulMasks);
     expect(maskedAdjacent.includes(beSecret)).toBe(false);
     expect(maskedAdjacent.includes(leSecret)).toBe(false);
+  });
+
+  test("single-credential cross-encoding byte containment uses a safe placeholder without breaking text self-reference", () => {
+    // Zero text overlap between `\u6572` and `[secret:S]`, yet UTF-8 `[secret:S]` contains `0x72 0x65`
+    // ("re"), which is the exact UTF-16LE byte form of `\u6572`.
+    const crossEncMasks: [string, string][] = [["\u6572", "[secret:S]"]];
+    const utf8Form = Buffer.from("\u6572", "utf8");
+    const utf16leForm = Buffer.from("\u6572", "utf16le");
+    const utf16beForm = Buffer.from("\u6572", "utf16le").swap16();
+    expect(Buffer.from("[secret:S]", "utf8").includes(utf16leForm)).toBe(true);
+    for (const input of [utf8Form, utf16leForm, utf16beForm]) {
+      const masked = maskBytes(input, crossEncMasks);
+      expect(masked.includes(utf8Form)).toBe(false);
+      expect(masked.includes(utf16leForm)).toBe(false);
+      expect(masked.includes(utf16beForm)).toBe(false);
+      expect(masked.byteLength).toBeGreaterThan(0);
+    }
+
+    // Latin-1 single byte 0xA9 (`\u00a9`) appears inside the UTF-8 sequence `0xC3 0xA9` of `é` in `[secret:café]`.
+    const latin1CrossMasks: [string, string][] = [["\u00a9", "[secret:caf\u00e9]"]];
+    const latin1Byte = Buffer.from("\u00a9", "latin1");
+    expect(Buffer.from("[secret:caf\u00e9]", "utf8").includes(latin1Byte)).toBe(true);
+    const maskedLatin1Cross = maskBytes(Buffer.from("\u00a9", "utf8"), latin1CrossMasks);
+    expect(maskedLatin1Cross.includes(latin1Byte)).toBe(false);
+    expect(maskedLatin1Cross.includes(Buffer.from("\u00a9", "utf8"))).toBe(false);
+
+    // Genuine single-credential same-encoding text self-reference remains idempotent in StreamMasker & maskBytes.
+    const selfRef: [string, string][] = [["TOKEN", "[secret:TOKEN]"]];
+    const once = stream(["TO", "KEN"], selfRef);
+    expect(once).toBe("[secret:TOKEN]");
+    expect(stream(["[secret:", "TOKEN]"], selfRef)).toBe("[secret:TOKEN]");
+    expect(maskBytes(Buffer.from("TOKEN", "utf8"), selfRef).toString("utf8")).toBe("[secret:TOKEN]");
+  });
+
+  test("StreamMasker does not cache a failed mask refresh or fall back to stale masks on retry", () => {
+    let active: [string, string][] = [["old-secret", "[secret:OLD]"]];
+    const masker = new StreamMasker(() => active);
+    expect(masker.push("old-secret ")).toBe("[secret:OLD] ");
+
+    const nextMasks: [string, string][] = [
+      ["old-secret", "[secret:OLD]"],
+      ["new-secret", "[secret:NEW]"],
+    ];
+    active = nextMasks;
+
+    const origStringify = JSON.stringify;
+    let fail = true;
+    const spy = spyOn(JSON, "stringify").mockImplementation(((...args: Parameters<typeof JSON.stringify>) => {
+      if (fail && args[0] === "new-secret") throw new Error("simulated prepare failure");
+      return origStringify(...args);
+    }) as typeof JSON.stringify);
+
+    try {
+      // First refresh fails during prepare().
+      expect(() => masker.push("new-secret")).toThrow("simulated prepare failure");
+      // Retrying push() and end() with the exact same `nextMasks` reference MUST retry prepare()
+      // (and throw again) rather than reusing the stale previous masker and leaking `new-secret`.
+      expect(() => masker.push("new-secret")).toThrow("simulated prepare failure");
+      expect(() => masker.end()).toThrow("simulated prepare failure");
+
+      // Once prepare() can succeed, the same `nextMasks` reference prepares cleanly and masks `new-secret`.
+      fail = false;
+      expect(masker.push("new-secret") + masker.end()).toBe("[secret:NEW]");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
