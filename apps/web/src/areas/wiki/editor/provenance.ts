@@ -7,7 +7,13 @@ import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import type { WikiProvenanceBlock, WikiProvenanceBlockType } from "@vanr/contract";
-import { provenanceBlockHash } from "@vanr/engine/wiki/provenance";
+import {
+  extractProseBlockText,
+  proseNodeBlockType,
+  provenanceBlockHash,
+} from "@vanr/engine/wiki/provenance-hash";
+
+export { extractProseBlockText };
 
 export interface ProvenanceOverlay {
   blocks: readonly WikiProvenanceBlock[];
@@ -26,50 +32,6 @@ interface DocBlockNode {
   nodeSize: number;
   blockType: WikiProvenanceBlockType;
   textHash: string;
-}
-
-function proseNodeBlockType(name: string): WikiProvenanceBlockType {
-  switch (name) {
-    case "heading":
-      return "heading";
-    case "code_block":
-    case "fence":
-      return "code";
-    case "blockquote":
-      return "blockquote";
-    case "bullet_list":
-    case "ordered_list":
-      return "list";
-    case "table":
-      return "table";
-    case "hr":
-    case "horizontal_rule":
-      return "thematic_break";
-    default:
-      return "paragraph";
-  }
-}
-
-/**
- * Extracts normalized block text from a ProseMirror top-level node matching `splitMarkdownBlocks`:
- * separates child blocks (list items, table cells, multi-paragraph quotes) with spaces and
- * extracts display text from inline `wiki_link`, `wiki_raw`, `image`, and `hardbreak` atoms.
- */
-export function extractProseBlockText(node: Node): string {
-  return node.textBetween(0, node.content.size, " ", (leaf) => {
-    if (leaf.type.name === "wiki_link") {
-      const raw = String(leaf.attrs.raw ?? "");
-      const inner = raw.replace(/^!?\[\[/, "").replace(/\]\]$/, "");
-      const pipe = inner.indexOf("|");
-      return pipe >= 0 ? inner.slice(pipe + 1) : inner;
-    }
-    if (leaf.type.name === "wiki_raw") {
-      return String(leaf.attrs.raw ?? "");
-    }
-    if (leaf.type.name === "hardbreak") return " ";
-    if (leaf.type.name === "image") return String(leaf.attrs.alt ?? "");
-    return "";
-  });
 }
 
 export function collectDocBlocks(doc: Node): DocBlockNode[] {

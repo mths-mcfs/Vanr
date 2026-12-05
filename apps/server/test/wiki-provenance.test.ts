@@ -485,4 +485,165 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "Round 3 P2 #5: matches real Milkdown editor 1-to-1 on indented code in blockquotes and headings after multi-digit lists",
+    async () => {
+      const md = [
+        ">     indented code in quote",
+        "unquoted paragraph after code in quote",
+        "",
+        "10. Tenth list item",
+        "  ## Two-space heading after 10.",
+        "",
+        "10. Nested list item",
+        "    ## Four-space heading inside 10.",
+        "",
+        "| A | B |",
+        "| --- | --- |",
+        "| [[Target|Alias]] | **bold** `code` |",
+      ].join("\n");
+
+      const wm = await wikiMarkdown();
+      const doc = wm.parse(md);
+      const blocks = splitMarkdownBlocks(md);
+
+      expect(blocks).toHaveLength(doc.childCount);
+      expect(blocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+        ["blockquote", 1, 1],
+        ["paragraph", 2, 2],
+        ["list", 4, 4],
+        ["heading", 5, 5],
+        ["list", 7, 8],
+        ["table", 10, 12],
+      ]);
+
+      const proseBlockType = (name: string) => {
+        if (name === "heading") return "heading";
+        if (name === "code_block" || name === "fence") return "code";
+        if (name === "blockquote") return "blockquote";
+        if (name === "bullet_list" || name === "ordered_list") return "list";
+        if (name === "table") return "table";
+        if (name === "hr" || name === "horizontal_rule") return "thematic_break";
+        return "paragraph";
+      };
+
+      for (let i = 0; i < doc.childCount; i++) {
+        const child = doc.child(i);
+        expect(blocks[i]?.blockType).toBe(proseBlockType(child.type.name));
+        const proseText = child.textBetween(0, child.content.size, " ", (leaf) => {
+          if (leaf.type.name === "wiki_link") {
+            const raw = String(leaf.attrs.raw ?? "");
+            const inner = raw.replace(/^!?\[\[/, "").replace(/\]\]$/, "");
+            const pipe = inner.indexOf("|");
+            return pipe >= 0 ? inner.slice(pipe + 1) : inner;
+          }
+          if (leaf.type.name === "wiki_raw") return String(leaf.attrs.raw ?? "");
+          if (leaf.type.name === "hardbreak") return " ";
+          if (leaf.type.name === "image") return String(leaf.attrs.alt ?? "");
+          return "";
+        });
+        expect(blocks[i]?.textHash).toBe(provenanceBlockHash(proseText));
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Round 3 P2 #6: handles >2000 indexed sidecars without read cliff and purges ALL sidecars even when index.json is missing",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const member = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+
+      // Case A: > 2,000 revision sidecars (2,005 entries in index.json) + draft.json ->
+      // read/write past 2,000 works without failing index validation, and purgePage removes EVERY blob!
+      const bigPage = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Huge History Sidecars",
+        body: "Body v1.\n",
+      });
+      const bigRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, bigPage.slug);
+      const versions = Array.from({ length: 2005 }, (_, i) => i + 1);
+      const payload = new TextEncoder().encode(
+        JSON.stringify({
+          steps: [
+            { body: "Body.\n", author: { type: "person", id: ana.user.id }, at: new Date().toISOString() },
+          ],
+        }),
+      );
+      for (const v of versions) {
+        await server.deps.blobs.put(wikiProvRevKey(workspaceId, bigRow.id, v), payload, "application/json");
+      }
+      await server.deps.blobs.put(
+        wikiProvIndexKey(workspaceId, bigRow.id),
+        new TextEncoder().encode(JSON.stringify({ versions, hasDraft: true })),
+        "application/json",
+      );
+      await server.deps.blobs.put(wikiProvDraftKey(workspaceId, bigRow.id), payload, "application/json");
+
+      // Adding sidecar #2006 via writeProvenanceSidecar MUST preserve all 2,005 prior versions (no 2,000-entry cliff!).
+      await writeProvenanceSidecar(server.deps.blobs, wikiProvRevKey(workspaceId, bigRow.id, 2006), {
+        steps: [
+          {
+            body: "Body v2006.\n",
+            author: { type: "person", id: ana.user.id },
+            at: new Date().toISOString(),
+          },
+        ],
+      });
+      const indexEntry = await server.deps.blobs.get(wikiProvIndexKey(workspaceId, bigRow.id));
+      expect(indexEntry).not.toBeNull();
+      const parsedIndex = JSON.parse(new TextDecoder().decode(indexEntry!.bytes)) as { versions: number[] };
+      expect(parsedIndex.versions).toHaveLength(2006);
+
+      // Purge page -> ALL 2,006 rev sidecars, draft.json, and index.json MUST be deleted!
+      const bigTrashed = await trashPage(server.deps, bigRow, member);
+      expect(await purgePage(server.deps, bigTrashed, member)).toBe(true);
+      const remainingBig = (await server.deps.blobs.keys()).filter((k) =>
+        k.startsWith(`wiki-prov/${workspaceId}/${bigRow.id}/`),
+      );
+      expect(remainingBig).toEqual([]);
+
+      // Case B: Missing / corrupted index.json (partial write) -> purgePage STILL deletes ALL rev-*.json & draft.json!
+      const missingIdxPage = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Missing Index Sidecars",
+        body: "Initial.\n",
+      });
+      let missingRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, missingIdxPage.slug);
+      for (let v = 2; v <= 5; v++) {
+        missingRow = await savePage(server.deps, {
+          row: missingRow,
+          author: { type: "person", id: ana.user.id },
+          canBypassLock: false,
+          parentVersion: missingRow.version,
+          body: `Rev ${v}.\n`,
+          note: `rev ${v}`,
+        });
+        await writeProvenanceSidecar(server.deps.blobs, wikiProvRevKey(workspaceId, missingRow.id, v), {
+          steps: [
+            {
+              body: `Rev ${v}.\n`,
+              author: { type: "person", id: ana.user.id },
+              at: new Date().toISOString(),
+            },
+          ],
+        });
+      }
+      // Also write an unindexed orphan rev-99 sidecar AND delete index.json to simulate partial write crash!
+      await server.deps.blobs.put(
+        wikiProvRevKey(workspaceId, missingRow.id, 99),
+        payload,
+        "application/json",
+      );
+      await server.deps.blobs.put(wikiProvDraftKey(workspaceId, missingRow.id), payload, "application/json");
+      await server.deps.blobs.delete(wikiProvIndexKey(workspaceId, missingRow.id));
+
+      const missingTrashed = await trashPage(server.deps, missingRow, member);
+      expect(await purgePage(server.deps, missingTrashed, member)).toBe(true);
+      const remainingMissing = (await server.deps.blobs.keys()).filter((k) =>
+        k.startsWith(`wiki-prov/${workspaceId}/${missingRow.id}/`),
+      );
+      expect(remainingMissing).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
 });

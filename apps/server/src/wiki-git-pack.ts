@@ -1,7 +1,9 @@
 // Bounded Git Smart HTTP packfile inspector.
-// Strictly validates git-upload-pack pkt-line / side-band framing, object counts, per-object &
-// aggregate inflated bytes, OFS_DELTA/REF_DELTA base references, delta chain depth, and
-// reconstructed target sizes BEFORE isomorphic-git indexes or inflates a packfile.
+// Strictly validates git-upload-pack pkt-line / side-band framing (including terminal 0000 flush
+// and channel-3 fatal error fail-closed), object counts, per-object & aggregate inflated bytes,
+// OFS_DELTA / REF_DELTA base references (including REF_DELTA-of-delta chains via bounded OID
+// reconstruction), delta chain depth, and reconstructed target sizes BEFORE isomorphic-git indexes
+// or inflates a packfile.
 import { createInflate } from "node:zlib";
 import { HttpError } from "./http";
 
@@ -70,7 +72,8 @@ function isControlPktLine(payload: Uint8Array): boolean {
 
 /**
  * Extracts raw PACK bytes from a Git Smart HTTP upload-pack response.
- * Fails closed on malformed/truncated pkt-line framing, unexpected payloads, or trailing garbage.
+ * Fails closed on malformed/truncated pkt-line framing, missing terminal `0000` flush packet in
+ * side-band responses, fatal side-band channel 3 errors, unexpected payloads, or trailing garbage.
  * Supports side-band-64k pkt-line framing (channel 1 = pack data) and raw PACK payloads.
  * Returns null only for valid packless protocol responses (e.g., pure NAK/ACK).
  */
@@ -92,11 +95,13 @@ export function extractPackBytes(
   const chunks: Uint8Array[] = [];
   let total = 0;
   let offset = 0;
+  let sawSideBand = false;
   let sawSideBandPack = false;
+  let sawTerminalFlush = false;
 
   while (offset < response.byteLength) {
     // Raw non-sideband PACK directly following control pkt-lines (e.g., NAK\nPACK...).
-    if (!sawSideBandPack && isPackHeaderAt(response, offset)) {
+    if (!sawSideBand && isPackHeaderAt(response, offset)) {
       const pack = response.subarray(offset);
       if (pack.byteLength > maxBytes) {
         throw new HttpError(413, "wiki.git.too_large", "Remote packfile exceeds size limit", { maxBytes });
@@ -129,9 +134,19 @@ export function extractPackBytes(
 
     const pktLen = Number.parseInt(lenHex, 16);
     if (pktLen === 0 || pktLen === 1 || pktLen === 2) {
-      // flush-pkt / delim-pkt / response-end-pkt
+      // flush-pkt (0000) / delim-pkt (0001) / response-end-pkt (0002)
       offset += 4;
+      if (sawSideBandPack && (pktLen === 0 || pktLen === 2)) {
+        sawTerminalFlush = true;
+      }
       continue;
+    }
+    if (sawTerminalFlush && strict) {
+      throw new HttpError(
+        502,
+        "wiki.git.invalid_pack",
+        "Remote repository sent unexpected trailing packets after terminal flush",
+      );
     }
     if (pktLen < 4 || offset + pktLen > response.byteLength) {
       if (strict) {
@@ -150,6 +165,7 @@ export function extractPackBytes(
 
     const band = payload[0];
     if (band === 0x01) {
+      sawSideBand = true;
       sawSideBandPack = true;
       const part = payload.subarray(1);
       if (part.byteLength > 0) {
@@ -163,11 +179,16 @@ export function extractPackBytes(
       }
       continue;
     }
-    if (band === 0x02 || band === 0x03) {
-      // Side-band channel 2 (progress) and channel 3 (error message).
+    if (band === 0x02) {
+      // Side-band channel 2 (progress).
+      sawSideBand = true;
       continue;
     }
-    if (!sawSideBandPack && isControlPktLine(payload)) {
+    if (band === 0x03) {
+      // Side-band channel 3 carries a fatal remote error message: fail closed immediately!
+      throw new HttpError(502, "wiki.git.remote_error", "Remote Git repository reported a side-band error");
+    }
+    if (!sawSideBand && isControlPktLine(payload)) {
       continue;
     }
     if (strict) {
@@ -177,6 +198,14 @@ export function extractPackBytes(
         "Remote repository sent unexpected Git upload-pack packet framing",
       );
     }
+  }
+
+  if (sawSideBandPack && !sawTerminalFlush && strict) {
+    throw new HttpError(
+      502,
+      "wiki.git.invalid_pack",
+      "Remote repository side-band stream ended without a terminal flush packet",
+    );
   }
 
   if (chunks.length === 0) return null;
@@ -386,6 +415,79 @@ class DeltaStreamInspector {
 }
 
 /**
+ * Applies a pre-validated Git delta byte stream onto `baseBytes` into a strictly bounded output
+ * buffer of exact size `targetSize`. Only called AFTER `DeltaStreamInspector` has verified all caps.
+ */
+function applyValidatedDelta(baseBytes: Uint8Array, deltaBytes: Uint8Array, targetSize: number): Uint8Array {
+  const src = readDeltaSizeVarint(deltaBytes, 0);
+  const dst = readDeltaSizeVarint(deltaBytes, src.nextPos);
+  if (src.value !== baseBytes.byteLength || dst.value !== targetSize) {
+    throw new HttpError(502, "wiki.git.invalid_pack", "Git delta header mismatch during reconstruction");
+  }
+  const out = new Uint8Array(targetSize);
+  let pos = dst.nextPos;
+  let outPos = 0;
+
+  while (pos < deltaBytes.byteLength) {
+    const cmd = deltaBytes[pos++] ?? 0;
+    if ((cmd & 0x80) !== 0) {
+      let cpOffset = 0;
+      if (cmd & 0x01) cpOffset |= deltaBytes[pos++] ?? 0;
+      if (cmd & 0x02) cpOffset |= (deltaBytes[pos++] ?? 0) << 8;
+      if (cmd & 0x04) cpOffset |= (deltaBytes[pos++] ?? 0) << 16;
+      if (cmd & 0x08) cpOffset |= (deltaBytes[pos++] ?? 0) << 24;
+      let cpSize = 0;
+      if (cmd & 0x10) cpSize |= deltaBytes[pos++] ?? 0;
+      if (cmd & 0x20) cpSize |= (deltaBytes[pos++] ?? 0) << 8;
+      if (cmd & 0x40) cpSize |= (deltaBytes[pos++] ?? 0) << 16;
+      if (cpSize === 0) cpSize = 0x10000;
+      if (cpOffset < 0 || cpOffset + cpSize > baseBytes.byteLength || outPos + cpSize > targetSize) {
+        throw new HttpError(502, "wiki.git.invalid_pack", "Git delta copy out of bounds");
+      }
+      out.set(baseBytes.subarray(cpOffset, cpOffset + cpSize), outPos);
+      outPos += cpSize;
+    } else if (cmd > 0) {
+      if (pos + cmd > deltaBytes.byteLength || outPos + cmd > targetSize) {
+        throw new HttpError(502, "wiki.git.invalid_pack", "Git delta insert out of bounds");
+      }
+      out.set(deltaBytes.subarray(pos, pos + cmd), outPos);
+      pos += cmd;
+      outPos += cmd;
+    } else {
+      throw new HttpError(502, "wiki.git.invalid_pack", "Reserved 0x00 opcode in Git delta stream");
+    }
+  }
+  if (outPos !== targetSize) {
+    throw new HttpError(502, "wiki.git.invalid_pack", "Truncated Git delta output");
+  }
+  return out;
+}
+
+function hashGitObject(objType: number, bytes: Uint8Array): string {
+  const typeName = OBJ_TYPE_NAMES[objType];
+  if (!typeName) {
+    throw new HttpError(502, "wiki.git.invalid_pack", "Unknown Git object type for hashing");
+  }
+  const hasher = new Bun.CryptoHasher("sha1");
+  hasher.update(`${typeName} ${bytes.byteLength}\0`);
+  hasher.update(bytes);
+  return hasher.digest("hex");
+}
+
+function concatChunks(chunks: readonly Uint8Array[], totalLen: number): Uint8Array {
+  if (chunks.length === 1 && chunks[0]?.byteLength === totalLen) {
+    return chunks[0];
+  }
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
  * Inflates one zlib-compressed Git pack object starting at `offset` with a strict native
  * `maxOutputLength` cap so compressed bombs abort immediately without buffering unbounded memory.
  */
@@ -397,10 +499,11 @@ async function inflatePackEntryBounded(
   deadlineMs: number,
   nowMs: () => number,
   onChunk?: (chunk: Uint8Array) => void,
-): Promise<{ consumed: number; emitted: number }> {
+): Promise<{ consumed: number; emitted: number; bytes: Uint8Array }> {
   checkDeadline(deadlineMs, nowMs);
   return new Promise((resolve, reject) => {
     const inf = createInflate({ maxOutputLength: Math.max(1, maxOutputBytes) });
+    const chunks: Uint8Array[] = [];
     let emitted = 0;
     let settled = false;
 
@@ -416,7 +519,7 @@ async function inflatePackEntryBounded(
       settled = true;
       const consumed = inf.bytesWritten;
       inf.destroy();
-      resolve({ consumed, emitted });
+      resolve({ consumed, emitted, bytes: concatChunks(chunks, emitted) });
     };
 
     inf.on("data", (chunk: Buffer) => {
@@ -438,9 +541,12 @@ async function inflatePackEntryBounded(
         fail(new HttpError(504, "wiki.git.timeout", "Git sync exceeded operation deadline"));
         return;
       }
+      const copy = new Uint8Array(chunk.byteLength);
+      copy.set(chunk);
+      chunks.push(copy);
       if (onChunk) {
         try {
-          onChunk(chunk);
+          onChunk(copy);
         } catch (err) {
           fail(err);
         }
@@ -495,15 +601,35 @@ interface PackObjectMeta {
   type: number;
   reconstructedSize: number;
   depth: number;
+  bytes: Uint8Array;
 }
+
+type PendingDelta =
+  | {
+      kind: "ref";
+      entryOffset: number;
+      baseOid: string;
+      deltaBytes: Uint8Array;
+      sourceSize: number;
+      targetSize: number;
+    }
+  | {
+      kind: "ofs";
+      entryOffset: number;
+      baseOffset: number;
+      deltaBytes: Uint8Array;
+      sourceSize: number;
+      targetSize: number;
+    };
 
 /**
  * Inspects a Git Smart HTTP upload-pack response BEFORE isomorphic-git indexes or inflates it.
  * Enforces hard caps on:
- * - strict pkt-line / side-band framing (fail closed on malformed or truncated frames)
+ * - strict pkt-line / side-band framing (terminal 0000 flush, fail-closed on channel 3 error)
  * - object count (`limits.maxObjects`)
  * - per-blob and per-object inflated & reconstructed sizes (`limits.maxBlobBytes`, `limits.maxObjectBytes`)
- * - OFS_DELTA / REF_DELTA base references, chain depth (`maxDeltaDepth`), and reconstructed target sizes
+ * - OFS_DELTA / REF_DELTA base references (including REF_DELTA-of-delta chains via bounded OID reconstruction)
+ * - delta chain depth (`maxDeltaDepth`, default 50)
  * - aggregate inflated AND reconstructed bytes across ALL objects (`limits.maxDecodedBytes`)
  * - whole-operation monotonic deadline (`deadlineMs`)
  *
@@ -553,6 +679,61 @@ export async function inspectAndBoundPackPayload(
 
   const entryByOffset = new Map<number, PackObjectMeta>();
   const entryByOid = new Map<string, PackObjectMeta>();
+  const pendingOffsets = new Set<number>();
+  const pendingDeltas: PendingDelta[] = [];
+
+  const finalizeResolvedDelta = (
+    entryOffset: number,
+    deltaBase: PackObjectMeta,
+    deltaBytes: Uint8Array,
+    sourceSize: number,
+    targetSize: number,
+  ) => {
+    if (deltaBase.depth + 1 > maxDeltaDepth) {
+      throw new HttpError(
+        413,
+        "wiki.git.too_large",
+        "Git packfile delta chain exceeds maximum allowed depth",
+        { maxDeltaDepth },
+      );
+    }
+    if (sourceSize !== deltaBase.reconstructedSize) {
+      throw new HttpError(
+        502,
+        "wiki.git.invalid_pack",
+        "Git delta source size does not match base object size",
+      );
+    }
+    const resolvedCap = deltaBase.type === OBJ_BLOB ? limits.maxBlobBytes : maxObjectCap;
+    if (targetSize > resolvedCap) {
+      throw new HttpError(
+        413,
+        deltaBase.type === OBJ_BLOB ? "wiki.git.blob_too_large" : "wiki.git.too_large",
+        deltaBase.type === OBJ_BLOB
+          ? "A reconstructed file in the remote repository is too large"
+          : "A reconstructed Git object in the remote repository is too large",
+        { maxBytes: resolvedCap },
+      );
+    }
+    totalReconstructed += targetSize;
+    if (totalReconstructed > limits.maxDecodedBytes) {
+      throw new HttpError(413, "wiki.git.too_large", "Remote repository exceeds decoded size limit", {
+        maxBytes: limits.maxDecodedBytes,
+      });
+    }
+    // Reconstruct bounded target bytes and register its exact Git SHA-1 OID so downstream
+    // REF_DELTA entries referencing this delta resolve cleanly!
+    const reconstructedBytes = applyValidatedDelta(deltaBase.bytes, deltaBytes, targetSize);
+    const deltaOid = hashGitObject(deltaBase.type, reconstructedBytes);
+    const meta: PackObjectMeta = {
+      type: deltaBase.type,
+      reconstructedSize: targetSize,
+      depth: deltaBase.depth + 1,
+      bytes: reconstructedBytes,
+    };
+    entryByOffset.set(entryOffset, meta);
+    entryByOid.set(deltaOid, meta);
+  };
 
   for (let i = 0; i < objectCount; i++) {
     checkDeadline(deadlineMs, nowMs);
@@ -602,6 +783,8 @@ export async function inspectAndBoundPackPayload(
     }
 
     let deltaBase: PackObjectMeta | undefined;
+    let pendingRefBaseOid: string | null = null;
+    let pendingOfsBaseOffset: number | null = null;
     if (objType === OBJ_OFS_DELTA) {
       if (offset >= packBodyEnd) {
         throw new HttpError(502, "wiki.git.invalid_pack", "Invalid OFS_DELTA header in Git packfile");
@@ -618,19 +801,23 @@ export async function inspectAndBoundPackPayload(
       }
       const baseOffset = entryOffset - negOffset;
       deltaBase = entryByOffset.get(baseOffset);
-      if (!deltaBase) {
+      if (deltaBase) {
+        if (deltaBase.depth + 1 > maxDeltaDepth) {
+          throw new HttpError(
+            413,
+            "wiki.git.too_large",
+            "Git packfile delta chain exceeds maximum allowed depth",
+            { maxDeltaDepth },
+          );
+        }
+      } else if (pendingOffsets.has(baseOffset)) {
+        // Earlier entry is a deferred REF_DELTA; resolve this OFS_DELTA in the fixpoint pass.
+        pendingOfsBaseOffset = baseOffset;
+      } else {
         throw new HttpError(
           502,
           "wiki.git.invalid_pack",
           "OFS_DELTA references an unknown base offset in Git packfile",
-        );
-      }
-      if (deltaBase.depth + 1 > maxDeltaDepth) {
-        throw new HttpError(
-          413,
-          "wiki.git.too_large",
-          "Git packfile delta chain exceeds maximum allowed depth",
-          { maxDeltaDepth },
         );
       }
     } else if (objType === OBJ_REF_DELTA) {
@@ -640,20 +827,18 @@ export async function inspectAndBoundPackPayload(
       const baseOid = Buffer.from(pack.subarray(offset, offset + 20)).toString("hex");
       offset += 20;
       deltaBase = entryByOid.get(baseOid);
-      if (!deltaBase) {
-        throw new HttpError(
-          502,
-          "wiki.git.invalid_pack",
-          "REF_DELTA references an unknown base object outside the packfile",
-        );
-      }
-      if (deltaBase.depth + 1 > maxDeltaDepth) {
-        throw new HttpError(
-          413,
-          "wiki.git.too_large",
-          "Git packfile delta chain exceeds maximum allowed depth",
-          { maxDeltaDepth },
-        );
+      if (deltaBase) {
+        if (deltaBase.depth + 1 > maxDeltaDepth) {
+          throw new HttpError(
+            413,
+            "wiki.git.too_large",
+            "Git packfile delta chain exceeds maximum allowed depth",
+            { maxDeltaDepth },
+          );
+        }
+      } else {
+        // Base OID may appear later in the same packfile; defer until fixpoint pass.
+        pendingRefBaseOid = baseOid;
       }
     }
 
@@ -665,16 +850,24 @@ export async function inspectAndBoundPackPayload(
     }
     const maxEntryOut = Math.min(objCap, remainingAggregate);
 
-    if (isDelta && deltaBase) {
-      const resolvedCap = deltaBase.type === OBJ_BLOB ? limits.maxBlobBytes : maxObjectCap;
+    if (isDelta) {
+      const resolvedCap = deltaBase
+        ? deltaBase.type === OBJ_BLOB
+          ? limits.maxBlobBytes
+          : maxObjectCap
+        : maxObjectCap;
       const remainingReconstructed = limits.maxDecodedBytes - totalReconstructed;
       const targetCap = Math.min(resolvedCap, Math.max(0, remainingReconstructed));
       const deltaInspector = new DeltaStreamInspector(targetCap);
-      const { consumed, emitted } = await inflatePackEntryBounded(
+      const {
+        consumed,
+        emitted,
+        bytes: deltaBytes,
+      } = await inflatePackEntryBounded(
         pack,
         offset,
         maxEntryOut,
-        deltaBase.type === OBJ_BLOB ? "wiki.git.blob_too_large" : "wiki.git.too_large",
+        deltaBase?.type === OBJ_BLOB ? "wiki.git.blob_too_large" : "wiki.git.too_large",
         deadlineMs,
         nowMs,
         (chunk) => deltaInspector.feed(chunk),
@@ -686,50 +879,44 @@ export async function inspectAndBoundPackPayload(
         throw new HttpError(502, "wiki.git.invalid_pack", "Git pack delta size does not match header");
       }
       const { sourceSize, targetSize } = deltaInspector.finish();
-      if (sourceSize !== deltaBase.reconstructedSize) {
-        throw new HttpError(
-          502,
-          "wiki.git.invalid_pack",
-          "Git delta source size does not match base object size",
-        );
-      }
-      if (targetSize > resolvedCap) {
-        throw new HttpError(
-          413,
-          deltaBase.type === OBJ_BLOB ? "wiki.git.blob_too_large" : "wiki.git.too_large",
-          deltaBase.type === OBJ_BLOB
-            ? "A reconstructed file in the remote repository is too large"
-            : "A reconstructed Git object in the remote repository is too large",
-          { maxBytes: resolvedCap },
-        );
-      }
       offset += consumed;
       totalExpanded += emitted;
-      totalReconstructed += targetSize;
-      if (totalExpanded > limits.maxDecodedBytes || totalReconstructed > limits.maxDecodedBytes) {
+      if (totalExpanded > limits.maxDecodedBytes) {
         throw new HttpError(413, "wiki.git.too_large", "Remote repository exceeds decoded size limit", {
           maxBytes: limits.maxDecodedBytes,
         });
       }
-      entryByOffset.set(entryOffset, {
-        type: deltaBase.type,
-        reconstructedSize: targetSize,
-        depth: deltaBase.depth + 1,
-      });
-    } else {
-      const typeName = OBJ_TYPE_NAMES[objType];
-      const hasher = typeName ? new Bun.CryptoHasher("sha1") : null;
-      if (hasher && typeName) {
-        hasher.update(`${typeName} ${declaredSize}\0`);
+      if (deltaBase) {
+        finalizeResolvedDelta(entryOffset, deltaBase, deltaBytes, sourceSize, targetSize);
+      } else if (pendingRefBaseOid) {
+        pendingOffsets.add(entryOffset);
+        pendingDeltas.push({
+          kind: "ref",
+          entryOffset,
+          baseOid: pendingRefBaseOid,
+          deltaBytes,
+          sourceSize,
+          targetSize,
+        });
+      } else if (pendingOfsBaseOffset !== null) {
+        pendingOffsets.add(entryOffset);
+        pendingDeltas.push({
+          kind: "ofs",
+          entryOffset,
+          baseOffset: pendingOfsBaseOffset,
+          deltaBytes,
+          sourceSize,
+          targetSize,
+        });
       }
-      const { consumed, emitted } = await inflatePackEntryBounded(
+    } else {
+      const { consumed, emitted, bytes } = await inflatePackEntryBounded(
         pack,
         offset,
         maxEntryOut,
         overflowCode,
         deadlineMs,
         nowMs,
-        hasher ? (chunk) => hasher.update(chunk) : undefined,
       );
       if (consumed <= 0 || offset + consumed > packBodyEnd) {
         throw new HttpError(502, "wiki.git.invalid_pack", "Invalid compressed object stream in Git packfile");
@@ -745,17 +932,46 @@ export async function inspectAndBoundPackPayload(
           maxBytes: limits.maxDecodedBytes,
         });
       }
-      const meta: PackObjectMeta = { type: objType, reconstructedSize: emitted, depth: 0 };
+      const oid = hashGitObject(objType, bytes);
+      const meta: PackObjectMeta = { type: objType, reconstructedSize: emitted, depth: 0, bytes };
       entryByOffset.set(entryOffset, meta);
-      if (hasher) {
-        entryByOid.set(hasher.digest("hex"), meta);
-      }
+      entryByOid.set(oid, meta);
     }
   }
 
   // Reject trailing unparsed bytes between the final object and the 20-byte pack checksum.
   if (offset !== packBodyEnd) {
     throw new HttpError(502, "wiki.git.invalid_pack", "Unexpected trailing bytes in Git packfile");
+  }
+
+  // Resolve any forward-referenced REF_DELTA (and dependent OFS_DELTA) entries until fixpoint.
+  while (pendingDeltas.length > 0) {
+    checkDeadline(deadlineMs, nowMs);
+    let resolvedAny = false;
+    for (let idx = pendingDeltas.length - 1; idx >= 0; idx--) {
+      const pending = pendingDeltas[idx];
+      if (!pending) continue;
+      const base =
+        pending.kind === "ref" ? entryByOid.get(pending.baseOid) : entryByOffset.get(pending.baseOffset);
+      if (!base) continue;
+      pendingDeltas.splice(idx, 1);
+      pendingOffsets.delete(pending.entryOffset);
+      finalizeResolvedDelta(
+        pending.entryOffset,
+        base,
+        pending.deltaBytes,
+        pending.sourceSize,
+        pending.targetSize,
+      );
+      resolvedAny = true;
+    }
+    if (!resolvedAny) {
+      throw new HttpError(
+        502,
+        "wiki.git.invalid_pack",
+        "REF_DELTA references an unknown base object outside the packfile",
+      );
+    }
   }
 
   return {

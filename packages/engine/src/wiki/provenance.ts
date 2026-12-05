@@ -1,5 +1,18 @@
 // Per-line and per-block authorship provenance for wiki pages, derived from revision history
 // (page_revisions) and optional live Hocuspocus session steps.
+import {
+  Editor,
+  config as milkdownConfig,
+  init as milkdownInit,
+  parser as milkdownParser,
+  schema as milkdownSchema,
+  remarkCtx,
+  schemaCtx,
+} from "@milkdown/kit/core";
+import { Clock, Container, Ctx } from "@milkdown/kit/ctx";
+import * as commonmarkPreset from "@milkdown/kit/preset/commonmark";
+import * as gfmPreset from "@milkdown/kit/preset/gfm";
+import { ParserState } from "@milkdown/kit/transformer";
 import type {
   ActorRef,
   WikiPageProvenance,
@@ -8,6 +21,15 @@ import type {
   WikiProvenanceLine,
 } from "@vanr/contract";
 import { diffLines } from "diff";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "./milkdown";
+import {
+  extractProseBlockText,
+  normalizeProvenanceText,
+  proseNodeBlockType,
+  provenanceBlockHash,
+} from "./provenance-hash";
+
+export { normalizeProvenanceText, provenanceBlockHash };
 
 export type ProvenanceAuthor = ActorRef & { actingFor?: string };
 
@@ -41,294 +63,182 @@ export interface BlockRange {
   textHash: string;
 }
 
+interface MdastPosition {
+  start?: { line?: number };
+  end?: { line?: number };
+}
+
+interface MdastNode {
+  type: string;
+  value?: string;
+  alt?: string | null;
+  children?: MdastNode[];
+  position?: MdastPosition;
+}
+
 const normalizeEol = (text: string) => text.replace(/\r\n?/g, "\n");
 const toDiffLines = (text: string) => (text === "" ? [] : text.split(/(?<=\n)/));
 const stripEol = (line: string) => (line.endsWith("\n") ? line.slice(0, -1) : line);
-
 const isBlank = (line: string) => line.trim() === "";
-const fenceMatch = (line: string) => /^ {0,3}(`{3,}|~{3,})/.exec(line);
-const isAtxHeading = (line: string) => /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line);
-const isSetextUnderline = (line: string) => /^ {0,3}(?:=+|-+)[ \t]*$/.test(line);
-const isThematicBreak = (line: string) => /^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/.test(line);
-const isBlockquote = (line: string) => /^ {0,3}>/.test(line);
-const isIndentedCode = (line: string) => /^(?: {4}|\t)/.test(line);
-const listMarkerMatch = (line: string) => /^ {0,3}([-+*]|\d{1,9}([.)]))(?:[ \t]+|$)/.exec(line);
-const listKeyOf = (line: string): string | null => {
-  const m = listMarkerMatch(line);
-  if (!m) return null;
-  // CommonMark separates lists by bullet character (`-`, `*`, `+`) and ordered delimiter (`.` vs `)`).
-  return m[2] ? `ol:${m[2]}` : `ul:${m[1]}`;
-};
-const isListStart = (line: string) => listMarkerMatch(line) !== null;
-const isTableRow = (line: string) => line.includes("|") && !isBlank(line);
-const isTableDelimiter = (line: string) =>
-  /^ {0,3}\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/.test(line);
-const interruptsParagraph = (lines: readonly string[], idx: number): boolean => {
-  const cur = lines[idx] ?? "";
-  if (isBlank(cur)) return true;
-  if (fenceMatch(cur) || isAtxHeading(cur) || isThematicBreak(cur) || isBlockquote(cur)) return true;
-  if (isTableRow(cur) && idx + 1 < lines.length && isTableDelimiter(lines[idx + 1] ?? "")) return true;
-  // CommonMark: a bullet list or ordered list starting with `1.`/`1)` interrupts a paragraph (non-empty item).
-  const lm = /^ {0,3}(?:[-+*]|1[.)])[ \t]+\S/.test(cur);
-  return lm;
-};
 
-/** Normalizes plain text so Markdown blocks and ProseMirror top-level nodes produce matching fingerprints. */
-export function normalizeProvenanceText(text: string): string {
-  return text.replace(/\s+/g, " ").trim().toLowerCase();
+// Boot Milkdown's exact headless CommonMark + GFM + wikiSyntax remark/ProseMirror parser once
+// (no DOM needed). Sharing the same parser & schema as the wiki editor guarantees 1:1 block
+// boundaries, types, and text hashes on every CommonMark/GFM construct.
+async function createHeadlessWikiParser() {
+  const presets = new Set([...commonmarkPreset.commonmark, ...gfmPreset.gfm]);
+  const parsing = new Set([
+    ...commonmarkPreset.schema,
+    ...gfmPreset.schema,
+    ...commonmarkPreset.remarkInlineLinkPlugin,
+    ...commonmarkPreset.remarkPreserveEmptyLinePlugin,
+    ...commonmarkPreset.remarkHtmlTransformer,
+    ...commonmarkPreset.remarkLineBreak,
+    ...commonmarkPreset.remarkMarker,
+    ...commonmarkPreset.remarkAddOrderInListPlugin,
+    ...gfmPreset.remarkGFMPlugin,
+  ]);
+  const ctx = new Ctx(new Container(), new Clock());
+  const plugins = [
+    milkdownSchema,
+    milkdownParser,
+    milkdownInit(Editor.make()),
+    milkdownConfig(configureWikiMarkdown),
+    ...wikiMarkdownPlugins.filter((p) => !presets.has(p) || parsing.has(p)),
+  ];
+  const runners = plugins.map((p) => p(ctx));
+  await Promise.all(runners.map((run) => run()));
+  const remark = ctx.get(remarkCtx);
+  const schema = ctx.get(schemaCtx);
+  const parseFromTree = ParserState.create(schema, {
+    parse: (tree: unknown) => tree,
+    runSync: (tree: unknown) => tree,
+  } as never);
+  return { remark, parseFromTree };
 }
 
-/** Pure, browser-safe 64-bit FNV-1a fingerprint (16 hex chars) for aligning blocks across Markdown and ProseMirror. */
-export function provenanceBlockHash(text: string): string {
-  const norm = normalizeProvenanceText(text);
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < norm.length; i++) {
-    const ch = norm.charCodeAt(i);
-    h1 ^= ch;
-    h1 = Math.imul(h1, 0x01000193) >>> 0;
-    h2 ^= ch + i;
-    h2 = Math.imul(h2, 0x01000193) >>> 0;
-  }
-  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
-}
+const headlessWikiParser = await createHeadlessWikiParser();
 
-function stripInlineMarkdown(text: string): string {
-  return text
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/!?\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
-    .replace(/!?\[\[([^\]]+)\]\]/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/(\*\*|__|~~|\*|_)/g, "")
-    .replace(/\\([\\`*_{}[\]()#+\-.!|])/g, "$1");
-}
-
-function markdownBlockPlainText(blockType: WikiProvenanceBlockType, lines: readonly string[]): string {
-  switch (blockType) {
-    case "thematic_break":
-      return "";
-    case "heading": {
-      if (lines.length >= 2 && isSetextUnderline(lines[lines.length - 1] ?? "")) {
-        return stripInlineMarkdown(lines.slice(0, -1).join(" "));
-      }
-      const first = (lines[0] ?? "").replace(/^ {0,3}#{1,6}[ \t]*/, "").replace(/[ \t]+#+[ \t]*$/, "");
-      return stripInlineMarkdown(first);
-    }
-    case "code": {
-      const first = lines[0] ?? "";
-      if (fenceMatch(first)) {
-        const inner = lines.slice(1);
-        if (inner.length > 0 && /^ {0,3}(?:`{3,}|~{3,})[ \t]*$/.test(inner[inner.length - 1] ?? "")) {
-          inner.pop();
-        }
-        return inner.join("\n");
-      }
-      // Indented code block: strip up to 4 leading spaces or 1 leading tab.
-      return lines.map((l) => l.replace(/^(?: {1,4}|\t)/, "")).join("\n");
-    }
+function mdastBlockType(nodeType: string): WikiProvenanceBlockType {
+  switch (nodeType) {
+    case "heading":
+      return "heading";
+    case "code":
+      return "code";
     case "blockquote":
-      return stripInlineMarkdown(
-        lines
-          .map((l) =>
-            l
-              .replace(/^(?: {0,3}> ?)+/, "")
-              .replace(/^ {0,3}#{1,6}[ \t]*/, "")
-              .replace(/^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, ""),
-          )
-          .filter((l) => !isBlank(l))
-          .join(" "),
-      );
+      return "blockquote";
     case "list":
-      return stripInlineMarkdown(
-        lines
-          .map((l) => l.replace(/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, ""))
-          .filter((l) => !isBlank(l))
-          .join(" "),
-      );
-    case "table": {
-      const dataRows = lines.filter((_, idx) => idx !== 1);
-      return stripInlineMarkdown(dataRows.map((row) => row.replace(/\|/g, " ")).join(" "));
-    }
-    case "paragraph":
-      return stripInlineMarkdown(lines.join(" "));
+      return "list";
+    case "table":
+      return "table";
+    case "thematicBreak":
+      return "thematic_break";
+    default:
+      return "paragraph";
   }
+}
+
+const BLOCK_CONTAINER_TYPES = new Set([
+  "root",
+  "blockquote",
+  "list",
+  "listItem",
+  "table",
+  "tableRow",
+  "footnoteDefinition",
+]);
+
+function mdastPlainText(node: MdastNode): string {
+  switch (node.type) {
+    case "thematicBreak":
+    case "html":
+      return "";
+    case "break":
+      return " ";
+    case "image":
+      return node.alt ?? "";
+    case "wikiLink": {
+      const inner = (node.value ?? "").replace(/^!?\[\[/, "").replace(/\]\]$/, "");
+      const pipe = inner.indexOf("|");
+      return pipe >= 0 ? inner.slice(pipe + 1) : inner;
+    }
+    case "wikiRaw":
+    case "text":
+    case "inlineCode":
+    case "code":
+      return node.value ?? "";
+    default: {
+      if (!node.children || node.children.length === 0) return "";
+      const sep = BLOCK_CONTAINER_TYPES.has(node.type) ? " " : "";
+      return node.children.map(mdastPlainText).join(sep);
+    }
+  }
+}
+
+function mdastLineSpan(node: MdastNode): { start: number; end: number } | null {
+  const start = node.position?.start?.line;
+  const end = node.position?.end?.line;
+  if (typeof start === "number" && typeof end === "number" && start >= 1 && end >= start) {
+    return { start, end };
+  }
+  if (!node.children || node.children.length === 0) return null;
+  let min = Number.POSITIVE_INFINITY;
+  let max = 0;
+  for (const child of node.children) {
+    const span = mdastLineSpan(child);
+    if (!span) continue;
+    if (span.start < min) min = span.start;
+    if (span.end > max) max = span.end;
+  }
+  return max >= min ? { start: min, end: max } : null;
 }
 
 /**
- * Splits normalized markdown into top-level block ranges (1-based inclusive) aligned with
- * CommonMark / GFM top-level blocks rendered by Milkdown, including setext headings,
- * blockquote lazy continuations, CommonMark list delimiter separation, and indented code blocks.
+ * Splits normalized markdown into top-level block ranges (1-based inclusive) directly from
+ * Milkdown's CommonMark + GFM + wikiSyntax parser so block boundaries, types, and text hashes
+ * stay 1-to-1 aligned with the rendered editor document.
  */
 export function splitMarkdownBlocks(markdown: string): BlockRange[] {
   const norm = normalizeEol(markdown);
-  if (norm === "") return [];
-  const raw = toDiffLines(norm).map(stripEol);
-  const blocks: BlockRange[] = [];
+  if (norm.trim() === "") return [];
+  const lineCount = toDiffLines(norm).length;
+  const parsed = headlessWikiParser.remark.parse(norm);
+  const tree = headlessWikiParser.remark.runSync(parsed, norm) as MdastNode;
+  const children = tree.children ?? [];
+  if (children.length === 0) return [];
 
-  const pushBlock = (blockType: WikiProvenanceBlockType, startIdx: number, endIdxExclusive: number) => {
-    const slice = raw.slice(startIdx, endIdxExclusive);
+  const pmDoc = headlessWikiParser.parseFromTree(tree as never);
+  const useProseNodes = pmDoc !== null && pmDoc.childCount === children.length;
+
+  const blocks: BlockRange[] = [];
+  let prevEndLine = 0;
+  for (let idx = 0; idx < children.length; idx++) {
+    const astNode = children[idx];
+    if (!astNode) continue;
+    const span = mdastLineSpan(astNode);
+    const startLine = span
+      ? Math.max(1, Math.min(span.start, lineCount))
+      : Math.max(1, Math.min(prevEndLine + 1, lineCount));
+    const endLine = span ? Math.max(startLine, Math.min(span.end, lineCount)) : startLine;
+    prevEndLine = endLine;
+
+    let blockType: WikiProvenanceBlockType;
+    let plainText: string;
+    if (useProseNodes) {
+      const pmNode = pmDoc.child(idx);
+      blockType = proseNodeBlockType(pmNode.type.name);
+      plainText = blockType === "thematic_break" ? "" : extractProseBlockText(pmNode);
+    } else {
+      blockType = mdastBlockType(astNode.type);
+      plainText = blockType === "thematic_break" ? "" : mdastPlainText(astNode);
+    }
+
     blocks.push({
       blockIndex: blocks.length,
       blockType,
-      startLine: startIdx + 1,
-      endLine: endIdxExclusive,
-      textHash: provenanceBlockHash(markdownBlockPlainText(blockType, slice)),
+      startLine,
+      endLine,
+      textHash: provenanceBlockHash(plainText),
     });
-  };
-
-  let i = 0;
-  while (i < raw.length) {
-    const line = raw[i] ?? "";
-    if (isBlank(line)) {
-      i++;
-      continue;
-    }
-    const start = i;
-    if (isIndentedCode(line)) {
-      i++;
-      while (i < raw.length) {
-        const cur = raw[i] ?? "";
-        if (isIndentedCode(cur)) {
-          i++;
-          continue;
-        }
-        if (isBlank(cur)) {
-          let look = i + 1;
-          while (look < raw.length && isBlank(raw[look] ?? "")) look++;
-          if (look < raw.length && isIndentedCode(raw[look] ?? "")) {
-            i = look;
-            continue;
-          }
-          break;
-        }
-        break;
-      }
-      let end = i;
-      while (end > start + 1 && isBlank(raw[end - 1] ?? "")) end--;
-      pushBlock("code", start, end);
-      continue;
-    }
-    const fence = fenceMatch(line);
-    if (fence?.[1]) {
-      const marker = fence[1];
-      const ch = marker[0] ?? "`";
-      const minLen = marker.length;
-      const closeRe = new RegExp(`^ {0,3}${ch}{${minLen},}[ \\t]*$`);
-      i++;
-      while (i < raw.length && !closeRe.test(raw[i] ?? "")) i++;
-      if (i < raw.length) i++;
-      pushBlock("code", start, i);
-      continue;
-    }
-    if (isAtxHeading(line)) {
-      i++;
-      pushBlock("heading", start, i);
-      continue;
-    }
-    if (isThematicBreak(line)) {
-      i++;
-      pushBlock("thematic_break", start, i);
-      continue;
-    }
-    if (isBlockquote(line)) {
-      // CommonMark §5.1: consecutive `>` lines belong to the same blockquote, and a non-blank
-      // non-`>` line continues the blockquote lazily when the quote ended on an open paragraph
-      // line and the next line does not start a paragraph-interrupting block.
-      const stripQuoteOnce = (l: string) => l.replace(/^ {0,3}> ?/, "");
-      let innerFenceClose: RegExp | null = null;
-      let canLazyContinue = false;
-      const updateQuoteState = (innerLine: string) => {
-        const stripped = innerLine.replace(/^(?: {0,3}> ?)+/, "");
-        if (innerFenceClose) {
-          if (innerFenceClose.test(stripped)) innerFenceClose = null;
-          canLazyContinue = false;
-          return;
-        }
-        const f = fenceMatch(stripped);
-        if (f?.[1]) {
-          innerFenceClose = new RegExp(`^ {0,3}${f[1][0]}{${f[1].length},}[ \\t]*$`);
-          canLazyContinue = false;
-          return;
-        }
-        canLazyContinue = !isBlank(stripped) && !isAtxHeading(stripped) && !isThematicBreak(stripped);
-      };
-      updateQuoteState(stripQuoteOnce(line));
-      i++;
-      while (i < raw.length) {
-        const cur = raw[i] ?? "";
-        if (isBlank(cur)) break;
-        if (isBlockquote(cur)) {
-          updateQuoteState(stripQuoteOnce(cur));
-          i++;
-          continue;
-        }
-        if (canLazyContinue && !interruptsParagraph(raw, i)) {
-          i++;
-          continue;
-        }
-        break;
-      }
-      pushBlock("blockquote", start, i);
-      continue;
-    }
-    if (isTableRow(line) && i + 1 < raw.length && isTableDelimiter(raw[i + 1] ?? "")) {
-      i += 2;
-      while (i < raw.length && isTableRow(raw[i] ?? "")) i++;
-      pushBlock("table", start, i);
-      continue;
-    }
-    const startListKey = listKeyOf(line);
-    if (startListKey !== null) {
-      i++;
-      while (i < raw.length) {
-        const cur = raw[i] ?? "";
-        if (isBlank(cur)) {
-          let look = i + 1;
-          while (look < raw.length && isBlank(raw[look] ?? "")) look++;
-          const next = raw[look];
-          if (next !== undefined && (listKeyOf(next) === startListKey || /^(?: {2,}|\t)/.test(next))) {
-            i = look;
-            continue;
-          }
-          break;
-        }
-        const curListKey = listKeyOf(cur);
-        if (curListKey !== null) {
-          if (curListKey === startListKey || /^(?: {2,}|\t)/.test(cur)) {
-            i++;
-            continue;
-          }
-          break;
-        }
-        if (/^(?: {2,}|\t)/.test(cur) || !interruptsParagraph(raw, i)) {
-          i++;
-          continue;
-        }
-        break;
-      }
-      let end = i;
-      while (end > start + 1 && isBlank(raw[end - 1] ?? "")) end--;
-      pushBlock("list", start, end);
-      continue;
-    }
-
-    // Paragraph (or CommonMark setext heading when immediately followed by `===` or `---` underline).
-    let isSetext = false;
-    i++;
-    while (i < raw.length) {
-      const cur = raw[i] ?? "";
-      if (isSetextUnderline(cur)) {
-        i++;
-        isSetext = true;
-        break;
-      }
-      if (interruptsParagraph(raw, i)) {
-        break;
-      }
-      i++;
-    }
-    pushBlock(isSetext ? "heading" : "paragraph", start, i);
   }
   return blocks;
 }

@@ -121,9 +121,12 @@ export default function WhiteboardView({
   // Normal Save uses this version so a client never stamps a newer version onto an older unmerged scene.
   const syncedVersionRef = useRef<number | undefined>(fileVersion);
   const currentDocRef = useRef<SafeExcalidrawDocument | null>(parsed.ok ? parsed.document : null);
-  const pendingRemoteRef = useRef<{ sceneJson: string; mode: "merge" | "saved"; version?: number } | null>(
-    null,
-  );
+  const pendingRemoteRef = useRef<{
+    sceneJson: string;
+    mode: "merge" | "saved";
+    version?: number;
+    persistedSceneJson?: string | null;
+  } | null>(null);
   const reloadPendingRef = useRef(false);
 
   const applyDocumentToCanvas = useCallback((doc: SafeExcalidrawDocument) => {
@@ -216,12 +219,22 @@ export default function WhiteboardView({
   }, []);
 
   const applyRemoteScene = useCallback(
-    (sceneJson: string, mode: "merge" | "saved", remoteVersion?: number) => {
+    (
+      sceneJson: string,
+      mode: "merge" | "saved",
+      remoteVersion?: number,
+      persistedSceneJson?: string | null,
+    ) => {
       const incoming = parseExcalidraw(sceneJson);
       if (!incoming.ok) return;
       const incomingSig = sceneSignature(incoming.document.elements, incoming.document.files);
+      const persistedParsed = persistedSceneJson ? parseExcalidraw(persistedSceneJson) : null;
+      const persistedSig =
+        persistedParsed && persistedParsed.ok
+          ? sceneSignature(persistedParsed.document.elements, persistedParsed.document.files)
+          : incomingSig;
       if (!apiRef.current) {
-        pendingRemoteRef.current = { sceneJson, mode, version: remoteVersion };
+        pendingRemoteRef.current = { sceneJson, mode, version: remoteVersion, persistedSceneJson };
         return;
       }
 
@@ -248,8 +261,8 @@ export default function WhiteboardView({
       }
 
       if (mode === "saved") {
-        baselineSig.current = incomingSig;
-        setDirty(mergedSig !== incomingSig);
+        baselineSig.current = persistedSig;
+        setDirty(mergedSig !== persistedSig);
       } else {
         setDirty(mergedSig !== baselineSig.current);
       }
@@ -265,9 +278,9 @@ export default function WhiteboardView({
       if (conflictVersion !== null) return;
       applyRemoteScene(sceneJson, "merge", baseVersion);
     },
-    onRemoteSaved: (version, sceneJson) => {
+    onRemoteSaved: (version, sceneJson, persistedSceneJson) => {
       if (conflictVersion !== null) return;
-      if (sceneJson) applyRemoteScene(sceneJson, "saved", version);
+      if (sceneJson) applyRemoteScene(sceneJson, "saved", version, persistedSceneJson);
     },
   });
 
@@ -456,7 +469,7 @@ export default function WhiteboardView({
             const pending = pendingRemoteRef.current;
             if (pending !== null) {
               pendingRemoteRef.current = null;
-              applyRemoteScene(pending.sceneJson, pending.mode, pending.version);
+              applyRemoteScene(pending.sceneJson, pending.mode, pending.version, pending.persistedSceneJson);
             }
           }}
           initialData={initialData}

@@ -248,4 +248,37 @@ describe("deriveWikiProvenance", () => {
       { type: "heading", start: 15, end: 15 },
     ]);
   });
+
+  test("Round 3 P2 #5: matches CommonMark parser on indented code inside blockquotes and two-space headings after multi-digit lists", () => {
+    const md = [
+      ">     indented code in quote",
+      "unquoted paragraph after code in quote",
+      "",
+      "10. Tenth list item",
+      "  ## Two-space heading after 10.",
+      "",
+      "10. Nested list item",
+      "    ## Four-space heading inside 10.",
+      "",
+      "$$",
+      "x^2 + y^2 = z^2",
+      "$$",
+      "",
+      "[ref]: https://example.com",
+      "",
+      "<br />",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks.map((b) => ({ type: b.blockType, start: b.startLine, end: b.endLine }))).toEqual([
+      { type: "blockquote", start: 1, end: 1 },
+      { type: "paragraph", start: 2, end: 2 },
+      { type: "list", start: 4, end: 4 },
+      { type: "heading", start: 5, end: 5 },
+      { type: "list", start: 7, end: 8 },
+      { type: "paragraph", start: 10, end: 12 },
+      { type: "paragraph", start: 14, end: 14 },
+      { type: "paragraph", start: 16, end: 16 },
+    ]);
+  });
 });

@@ -370,4 +370,149 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "Round 3 P1 #1: persisting an older snapshot reconciles into live room state instead of erasing another peer's drawing",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const carol = await memberOf(server, workspaceId, "Carol", email("carol"));
+      const v1Json = makeBoardJson([]);
+      const created = await uploadBoard(ana, workspaceId, "save-preserves-peer.excalidraw", v1Json);
+      expect(created.status).toBe(200);
+      const fileId = String(created.body.id);
+
+      const sockAna = openBoardSocket(ana.browser, workspaceId, fileId);
+      const sockBeto = openBoardSocket(beto.browser, workspaceId, fileId);
+      let sockCarol: ReturnType<typeof openBoardSocket> | null = null;
+      try {
+        expect(await sockAna.opened).toBe(true);
+        expect(await sockBeto.opened).toBe(true);
+        await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
+        await sockBeto.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
+
+        // Ana draws rect_ana and Beto draws ellipse_beto live in the room.
+        const anaOnlyScene = makeBoardJson([
+          {
+            id: "rect_ana",
+            type: "rectangle",
+            x: 10,
+            y: 10,
+            width: 60,
+            height: 40,
+            version: 1,
+            versionNonce: 1,
+          },
+        ]);
+        const betoOnlyScene = makeBoardJson([
+          {
+            id: "ellipse_beto",
+            type: "ellipse",
+            x: 140,
+            y: 20,
+            width: 70,
+            height: 70,
+            version: 1,
+            versionNonce: 2,
+          },
+        ]);
+        sockAna.ws.send(JSON.stringify({ type: "scene", scene: anaOnlyScene }));
+        sockBeto.ws.send(JSON.stringify({ type: "scene", scene: betoOnlyScene }));
+        await sockAna.waitFor((msgs) =>
+          msgs.some(
+            (m) =>
+              m.type === "scene" &&
+              typeof m.scene === "string" &&
+              m.scene.includes("rect_ana") &&
+              m.scene.includes("ellipse_beto"),
+          ),
+        );
+
+        // Ana saves an in-flight snapshot that ONLY contains rect_ana (pre-Beto snapshot!).
+        const saved = await uploadBoardVersion(
+          ana,
+          workspaceId,
+          fileId,
+          "save-preserves-peer.excalidraw",
+          anaOnlyScene,
+          1,
+        );
+        expect(saved.status).toBe(200);
+
+        // The `saved` broadcast MUST preserve BOTH rect_ana AND ellipse_beto in live `scene`,
+        // while exposing the actual persisted snapshot in `persistedScene`!
+        await sockBeto.waitFor((msgs) =>
+          msgs.some(
+            (m) =>
+              m.type === "saved" &&
+              m.version === 2 &&
+              typeof m.scene === "string" &&
+              m.scene.includes("rect_ana") &&
+              m.scene.includes("ellipse_beto") &&
+              typeof m.persistedScene === "string" &&
+              m.persistedScene.includes("rect_ana") &&
+              !m.persistedScene.includes("ellipse_beto"),
+          ),
+        );
+
+        // A latecomer joining after Ana's save MUST STILL receive Beto's live drawing in `welcome`!
+        sockCarol = openBoardSocket(carol.browser, workspaceId, fileId);
+        expect(await sockCarol.opened).toBe(true);
+        await sockCarol.waitFor((msgs) =>
+          msgs.some(
+            (m) =>
+              m.type === "welcome" &&
+              m.baseVersion === 2 &&
+              typeof m.scene === "string" &&
+              m.scene.includes("rect_ana") &&
+              m.scene.includes("ellipse_beto"),
+          ),
+        );
+      } finally {
+        sockAna.ws.close();
+        sockBeto.ws.close();
+        sockCarol?.ws.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Round 3 P2 #3: room-only rate-limit violations still escalate to 4429 close on offending socket",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const created = await uploadBoard(ana, workspaceId, "room-rate-limit.excalidraw", makeBoardJson([]));
+      expect(created.status).toBe(200);
+      const fileId = String(created.body.id);
+
+      const sockets = Array.from({ length: 6 }, () => openBoardSocket(ana.browser, workspaceId, fileId));
+      try {
+        for (const s of sockets) {
+          expect(await s.opened).toBe(true);
+          await s.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
+        }
+
+        // First 5 sockets send 48 pings each (= 240 room messages, exhausting the room bucket
+        // while keeping every individual socket well under the 60/socket cap).
+        const pingPayload = JSON.stringify({ type: "ping" });
+        for (let i = 0; i < 5; i++) {
+          for (let n = 0; n < 48; n++) {
+            sockets[i]?.ws.send(pingPayload);
+          }
+        }
+        // Wait briefly so all 240 pings are processed before socket #6 floods past the room cap.
+        await Bun.sleep(100);
+
+        // Socket #6 sends 5 pings (well under its own 60/socket limit, but hitting room-only limit > 3 times!).
+        const offender = sockets[5]!;
+        for (let n = 0; n < 5; n++) {
+          offender.ws.send(pingPayload);
+        }
+        await offender.waitFor((msgs, code) => msgs.some((m) => m.code === "rate_limited") && code === 4429);
+        expect(offender.closedCode()).toBe(4429);
+      } finally {
+        for (const s of sockets) s.ws.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });

@@ -1279,30 +1279,46 @@ function assertNotExpired(deps: AppDeps, deadline: SyncDeadline): void {
   }
 }
 
-/** Verifies this worker still owns an unexpired lease on the exact config version started with (works in-tx too). */
+/**
+ * Verifies this worker still owns an unexpired lease on the exact config version started with.
+ * When `lockRow` is true (inside a committing Wiki write transaction), executes `SELECT ... FOR SHARE`
+ * on the `connections` row so PostgreSQL holds the row lock until commit/rollback, blocking any
+ * concurrent config edit, delete, or lease takeover under `READ COMMITTED`.
+ */
 async function assertLeaseHeldInDb(
   db: Pick<Db, "select">,
   deps: AppDeps,
   workspaceId: string,
   lease: SyncLease,
+  options?: { lockRow?: boolean },
 ): Promise<void> {
   assertNotExpired(deps, lease);
   const now = deps.now();
-  const [row] = await db
-    .select({ id: connections.id })
+  const baseQuery = db
+    .select({
+      id: connections.id,
+      label: connections.label,
+      accountDisplayName: connections.accountDisplayName,
+      revokedAt: connections.revokedAt,
+      vettedAt: connections.vettedAt,
+    })
     .from(connections)
     .where(
       and(
         eq(connections.id, rowIdFor(workspaceId)),
         eq(connections.workspaceId, workspaceId),
         eq(connections.connector, WIKI_GIT_CONNECTOR),
-        eq(connections.label, lease.configLabel),
-        eq(connections.accountDisplayName, lease.owner),
-        isNull(connections.revokedAt),
-        gt(connections.vettedAt, now),
       ),
     );
-  if (!row) {
+  const [row] = await (options?.lockRow ? baseQuery.for("share") : baseQuery);
+  if (
+    !row ||
+    row.label !== lease.configLabel ||
+    row.accountDisplayName !== lease.owner ||
+    row.revokedAt !== null ||
+    row.vettedAt === null ||
+    row.vettedAt <= now
+  ) {
     throw new HttpError(
       409,
       "wiki.git.lease_lost",
@@ -2582,7 +2598,7 @@ export async function syncWikiGit(
       if (overrides?.onBeforeCommitWrite) {
         await overrides.onBeforeCommitWrite(tx);
       }
-      await assertLeaseHeldInDb(tx, deps, me.workspaceId, lease);
+      await assertLeaseHeldInDb(tx, deps, me.workspaceId, lease, { lockRow: true });
     };
 
     // 5. Commit local wiki writes (pulls & clean 3-way merges).

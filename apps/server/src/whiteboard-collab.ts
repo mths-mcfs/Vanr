@@ -114,8 +114,11 @@ interface RoomState {
   workspaceId: string;
   fileId: string;
   baseVersion: number;
-  doc: SafeExcalidrawDocument | null;
-  scene: string | null;
+  /** Latest persisted Drive snapshot for `baseVersion` (kept separate from reconciled live room state). */
+  persistedDoc: SafeExcalidrawDocument | null;
+  /** Reconciled live room document combining persisted Drive baseline + in-flight/live peer drawings. */
+  liveDoc: SafeExcalidrawDocument | null;
+  liveScene: string | null;
   sockets: Set<Bun.ServerWebSocket<WhiteboardSocketData>>;
   rate: RateBucket;
 }
@@ -345,8 +348,9 @@ export function createWhiteboardCollab(
         workspaceId,
         fileId,
         baseVersion: row.version,
-        doc: validated?.doc ?? null,
-        scene: validated?.json ?? null,
+        persistedDoc: validated?.doc ?? null,
+        liveDoc: validated?.doc ?? null,
+        liveScene: validated?.json ?? null,
         sockets: new Set(),
         rate: createRateBucket(),
       });
@@ -387,8 +391,9 @@ export function createWhiteboardCollab(
           workspaceId: ws.data.workspaceId,
           fileId: ws.data.fileId,
           baseVersion: 1,
-          doc: null,
-          scene: null,
+          persistedDoc: null,
+          liveDoc: null,
+          liveScene: null,
           sockets: new Set(),
           rate: createRateBucket(),
         };
@@ -400,7 +405,7 @@ export function createWhiteboardCollab(
         JSON.stringify({
           type: "welcome",
           baseVersion: room.baseVersion,
-          scene: room.scene,
+          scene: room.liveScene,
           peers,
         }),
       );
@@ -444,6 +449,10 @@ export function createWhiteboardCollab(
             )
           : false;
         if (!socketAllowed || !roomAllowed) {
+          // Charge room-only limit violations against the offending socket too so repeated room spam closes with 4429.
+          if (socketAllowed && !roomAllowed) {
+            ws.data.rate.violations += 1;
+          }
           try {
             ws.send(JSON.stringify({ type: "error", code: "rate_limited" }));
           } catch {
@@ -486,12 +495,12 @@ export function createWhiteboardCollab(
           return;
         }
 
-        // Reconcile deterministically against current room document so disjoint drawings merge cleanly!
+        // Reconcile deterministically against current live room document so disjoint drawings merge cleanly!
         let nextDoc: SafeExcalidrawDocument;
         let nextJson: string;
         const incomingNormalized = JSON.stringify(parsed.document, null, 2);
-        if (room.doc) {
-          const reconciled = reconcileExcalidrawDocuments(room.doc, parsed.document);
+        if (room.liveDoc) {
+          const reconciled = reconcileExcalidrawDocuments(room.liveDoc, parsed.document);
           if (!reconciled.ok) {
             ws.send(JSON.stringify({ type: "error", code: reconciled.error }));
             return;
@@ -503,8 +512,8 @@ export function createWhiteboardCollab(
           nextJson = incomingNormalized;
         }
 
-        room.doc = nextDoc;
-        room.scene = nextJson;
+        room.liveDoc = nextDoc;
+        room.liveScene = nextJson;
 
         const payload = {
           type: "scene",
@@ -551,13 +560,28 @@ export function createWhiteboardCollab(
         room.baseVersion = row.version;
         const validated = parseValidatedScene(sceneText);
         if (validated) {
-          room.doc = validated.doc;
-          room.scene = validated.json;
+          // Keep persisted Drive snapshot separate from live room state: reconcile into `liveDoc`
+          // so another peer's concurrent live drawing is NEVER erased by an in-flight save snapshot!
+          room.persistedDoc = validated.doc;
+          if (room.liveDoc) {
+            const reconciled = reconcileExcalidrawDocuments(room.liveDoc, validated.doc);
+            if (reconciled.ok) {
+              room.liveDoc = reconciled.document;
+              room.liveScene = reconciled.json;
+            } else {
+              room.liveDoc = validated.doc;
+              room.liveScene = validated.json;
+            }
+          } else {
+            room.liveDoc = validated.doc;
+            room.liveScene = validated.json;
+          }
         }
         await broadcastAuthorized(room, {
           type: "saved",
           version: row.version,
-          scene: room.scene,
+          scene: room.liveScene,
+          persistedScene: validated?.json ?? null,
         });
       });
     },

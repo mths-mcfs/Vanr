@@ -22,7 +22,7 @@ interface UseWhiteboardCollabOptions {
   fileId?: string;
   enabled: boolean;
   onRemoteScene: (sceneJson: string, baseVersion: number) => void;
-  onRemoteSaved: (version: number, sceneJson: string | null) => void;
+  onRemoteSaved: (version: number, sceneJson: string | null, persistedSceneJson: string | null) => void;
 }
 
 const BROADCAST_THROTTLE_MS = 120;
@@ -86,6 +86,7 @@ export function useWhiteboardCollab({
       const msg = parsed as {
         type?: unknown;
         scene?: unknown;
+        persistedScene?: unknown;
         baseVersion?: unknown;
         version?: unknown;
         peers?: unknown;
@@ -122,7 +123,11 @@ export function useWhiteboardCollab({
         onSceneRef.current(msg.scene, version);
       } else if (msg.type === "saved" && typeof msg.version === "number") {
         setLiveVersion(msg.version);
-        onSavedRef.current(msg.version, typeof msg.scene === "string" ? msg.scene : null);
+        onSavedRef.current(
+          msg.version,
+          typeof msg.scene === "string" ? msg.scene : null,
+          typeof msg.persistedScene === "string" ? msg.persistedScene : null,
+        );
       }
     };
 

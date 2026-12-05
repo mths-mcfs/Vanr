@@ -248,11 +248,12 @@ const provenanceSidecarSchema = z.object({
 });
 
 const provenanceIndexSchema = z.object({
-  versions: z.array(z.number().int().min(1)).max(MAX_PROVENANCE_REVISIONS * 4),
+  versions: z.array(z.number().int().min(1)),
   hasDraft: z.boolean().optional(),
 });
 
 const SIDECAR_IO_CONCURRENCY = 8;
+const provenanceIndexLocks = new Map<string, Promise<void>>();
 
 export const wikiProvIndexKey = (workspaceId: string, pageId: string) =>
   `wiki-prov/${workspaceId}/${pageId}/index.json`;
@@ -321,45 +322,78 @@ async function updateProvenanceIndex(
   meta: NonNullable<ReturnType<typeof parseSidecarKeyMeta>>,
   present: boolean,
 ): Promise<void> {
-  const key = wikiProvIndexKey(meta.workspaceId, meta.pageId);
-  const current = (await readProvenanceIndex(blobs, meta.workspaceId, meta.pageId)) ?? {
-    versions: [],
-    hasDraft: false,
-  };
-  const versions = new Set(current.versions);
-  let hasDraft = current.hasDraft;
-  if (meta.kind === "draft") {
-    hasDraft = present;
-  } else if (present) {
-    versions.add(meta.version);
-  } else {
-    versions.delete(meta.version);
+  const lockKey = `${meta.workspaceId}:${meta.pageId}`;
+  const prev = provenanceIndexLocks.get(lockKey) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const key = wikiProvIndexKey(meta.workspaceId, meta.pageId);
+      const current = (await readProvenanceIndex(blobs, meta.workspaceId, meta.pageId)) ?? {
+        versions: [],
+        hasDraft: false,
+      };
+      const versions = new Set(current.versions);
+      let hasDraft = current.hasDraft;
+      if (meta.kind === "draft") {
+        hasDraft = present;
+      } else if (present) {
+        versions.add(meta.version);
+      } else {
+        versions.delete(meta.version);
+      }
+      const sortedVersions = [...versions].sort((a, b) => a - b);
+      if (sortedVersions.length === 0 && !hasDraft) {
+        await blobs.delete(key);
+        return;
+      }
+      const bytes = new TextEncoder().encode(JSON.stringify({ versions: sortedVersions, hasDraft }));
+      await blobs.put(key, bytes, "application/json");
+    });
+  provenanceIndexLocks.set(lockKey, next);
+  try {
+    await next;
+  } finally {
+    if (provenanceIndexLocks.get(lockKey) === next) {
+      provenanceIndexLocks.delete(lockKey);
+    }
   }
-  const sortedVersions = [...versions].sort((a, b) => a - b);
-  if (sortedVersions.length === 0 && !hasDraft) {
-    await blobs.delete(key);
-    return;
-  }
-  const bytes = new TextEncoder().encode(JSON.stringify({ versions: sortedVersions, hasDraft }));
-  await blobs.put(key, bytes, "application/json");
 }
 
-/** Deletes all provenance sidecar blobs (draft, indexed revisions, and index manifest) for a purged page. */
+/**
+ * Deletes all provenance sidecar blobs (draft, index manifest, known revision versions, indexed
+ * versions, and any matching keys under the page prefix) for a purged page.
+ */
 export async function deletePageProvenanceSidecars(
   blobs: BlobStore | undefined,
   workspaceId: string,
   pageId: string,
+  knownVersions: readonly number[] = [],
 ): Promise<void> {
   if (!blobs) return;
   try {
-    const index = await readProvenanceIndex(blobs, workspaceId, pageId);
+    const prefix = `wiki-prov/${workspaceId}/${pageId}/`;
+    const [index, allKeys] = await Promise.all([
+      readProvenanceIndex(blobs, workspaceId, pageId),
+      blobs.keys().catch(() => [] as string[]),
+    ]);
     const keys = new Set<string>([
       wikiProvDraftKey(workspaceId, pageId),
       wikiProvIndexKey(workspaceId, pageId),
     ]);
+    for (const version of knownVersions) {
+      if (Number.isInteger(version) && version >= 1) {
+        keys.add(wikiProvRevKey(workspaceId, pageId, version));
+      }
+    }
     if (index) {
       for (const version of index.versions) {
         keys.add(wikiProvRevKey(workspaceId, pageId, version));
+      }
+    }
+    for (const rawKey of allKeys) {
+      const normalized = rawKey.replaceAll("\\", "/");
+      if (normalized.startsWith(prefix)) {
+        keys.add(normalized);
       }
     }
     await runBounded([...keys], SIDECAR_IO_CONCURRENCY, async (key) => {
@@ -1106,21 +1140,26 @@ export async function untrashPage(deps: AppDeps, row: WikiRow, me: WorkspaceMemb
  * be allowed when it commits; the trash tick passes none and checks the page is still due.
  */
 export async function purgePage(deps: AppDeps, row: WikiRow, me?: WorkspaceMember) {
-  const gone = await writeTx(deps.db, async (tx) => {
+  const purgedRevisions = await writeTx(deps.db, async (tx) => {
     if (me) await deletablePage(tx, row.id, me, true, pageLock.forDelete);
     else {
       const page = await pageLock.forDelete(tx, row.id);
-      if (!page?.deletedAt || !page.expungeAt || page.expungeAt > deps.now()) return false;
+      if (!page?.deletedAt || !page.expungeAt || page.expungeAt > deps.now()) return null;
     }
+    const revRows = await tx
+      .select({ version: pageRevisions.version })
+      .from(pageRevisions)
+      .where(eq(pageRevisions.pageId, row.id));
     await tx.delete(knowledgePages).where(eq(knowledgePages.id, row.id));
     await unindex(tx, deps, { kind: "wiki", id: row.id });
-    return true;
+    return revRows.map((r) => r.version);
   });
-  if (gone) {
+  if (purgedRevisions !== null) {
     deps.wikiLive.pageClosed(row);
-    await deletePageProvenanceSidecars(deps.blobs, row.workspaceId, row.id);
+    await deletePageProvenanceSidecars(deps.blobs, row.workspaceId, row.id, purgedRevisions);
+    return true;
   }
-  return gone;
+  return false;
 }
 
 /** A page written outside createPage (redoing an undone creation): links and search. */

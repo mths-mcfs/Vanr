@@ -1805,4 +1805,191 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
     },
     SERVER_TEST_MS,
   );
+
+  test("Round 3 P2 #2: accepts valid REF_DELTA-of-delta chains and fails closed on missing side-band 0000 flush or channel-3 error", async () => {
+    const encodeObjHeader = (type: number, size: number): Uint8Array => {
+      const bytes: number[] = [];
+      let c = (type << 4) | (size & 0x0f);
+      let rem = size >> 4;
+      while (rem > 0) {
+        bytes.push(c | 0x80);
+        c = rem & 0x7f;
+        rem >>= 7;
+      }
+      bytes.push(c);
+      return new Uint8Array(bytes);
+    };
+    const encodeVarint = (n: number): number[] => {
+      const out: number[] = [];
+      let v = n;
+      do {
+        let b = v & 0x7f;
+        v = Math.floor(v / 128);
+        if (v > 0) b |= 0x80;
+        out.push(b);
+      } while (v > 0);
+      return out;
+    };
+    const encodeOfsOffset = (dist: number): Uint8Array => {
+      const bytes: number[] = [dist & 0x7f];
+      let d = dist >> 7;
+      while (d > 0) {
+        d -= 1;
+        bytes.unshift(0x80 | (d & 0x7f));
+        d >>= 7;
+      }
+      return new Uint8Array(bytes);
+    };
+    const hashBlobOid = (data: Uint8Array): Uint8Array => {
+      const h = new Bun.CryptoHasher("sha1");
+      h.update(`blob ${data.byteLength}\0`);
+      h.update(data);
+      return new Uint8Array(h.digest());
+    };
+    const deltaDouble = (srcSize: number): Uint8Array =>
+      new Uint8Array([
+        ...encodeVarint(srcSize),
+        ...encodeVarint(srcSize * 2),
+        0x80 | 0x10,
+        srcSize & 0xff,
+        0x80 | 0x10,
+        srcSize & 0xff,
+      ]);
+    const deltaAppendBang = (srcSize: number): Uint8Array =>
+      new Uint8Array([
+        ...encodeVarint(srcSize),
+        ...encodeVarint(srcSize + 1),
+        0x80 | 0x10,
+        srcSize & 0xff,
+        0x01,
+        0x21, // "!"
+      ]);
+    type EntrySpec =
+      | { kind: "blob"; data: Uint8Array }
+      | { kind: "ofs_delta"; baseIdx: number; delta: Uint8Array }
+      | { kind: "ref_delta"; baseOid: Uint8Array; delta: Uint8Array };
+    const buildPack = (entries: EntrySpec[]): Uint8Array => {
+      const head = new Uint8Array(12);
+      head.set(Buffer.from("PACK"), 0);
+      const dv = new DataView(head.buffer);
+      dv.setUint32(4, 2, false);
+      dv.setUint32(8, entries.length, false);
+      const parts: Uint8Array[] = [head];
+      const offsets: number[] = [];
+      let cur = 12;
+      for (const e of entries) {
+        offsets.push(cur);
+        if (e.kind === "blob") {
+          const h = encodeObjHeader(3, e.data.byteLength);
+          const z = new Uint8Array(deflateSync(e.data));
+          parts.push(h, z);
+          cur += h.byteLength + z.byteLength;
+        } else if (e.kind === "ofs_delta") {
+          const baseOff = offsets[e.baseIdx] ?? 12;
+          const h = encodeObjHeader(6, e.delta.byteLength);
+          const ofs = encodeOfsOffset(cur - baseOff);
+          const z = new Uint8Array(deflateSync(e.delta));
+          parts.push(h, ofs, z);
+          cur += h.byteLength + ofs.byteLength + z.byteLength;
+        } else {
+          const h = encodeObjHeader(7, e.delta.byteLength);
+          const z = new Uint8Array(deflateSync(e.delta));
+          parts.push(h, e.baseOid, z);
+          cur += h.byteLength + 20 + z.byteLength;
+        }
+      }
+      parts.push(new Uint8Array(20));
+      return Buffer.concat(parts);
+    };
+    const pktLine = (payload: Uint8Array): Uint8Array => {
+      const lenHex = (payload.byteLength + 4).toString(16).padStart(4, "0");
+      return Buffer.concat([Buffer.from(lenHex, "ascii"), payload]);
+    };
+
+    // 1. Valid REF_DELTA-of-OFS_DELTA and REF_DELTA-of-REF_DELTA chain (depth 3):
+    //    blob(12) -> OFS_DELTA(24) -> REF_DELTA(48) -> REF_DELTA(49).
+    const base = Buffer.from("hello world!");
+    const ofsTarget = Buffer.concat([base, base]); // 24 bytes
+    const ref1Target = Buffer.concat([ofsTarget, ofsTarget]); // 48 bytes
+    const chainedPack = buildPack([
+      { kind: "blob", data: base },
+      { kind: "ofs_delta", baseIdx: 0, delta: deltaDouble(12) },
+      { kind: "ref_delta", baseOid: hashBlobOid(ofsTarget), delta: deltaDouble(24) },
+      { kind: "ref_delta", baseOid: hashBlobOid(ref1Target), delta: deltaAppendBang(48) },
+    ]);
+    const chainedOk = await inspectAndBoundPackPayload(
+      chainedPack,
+      {
+        maxObjects: 20,
+        maxBlobBytes: 1024,
+        maxObjectBytes: 1024,
+        maxDecodedBytes: 4096,
+        maxRepoBytes: 100_000,
+      },
+      Date.now() + 5000,
+      () => new Date(),
+    );
+    expect(chainedOk?.objectCount).toBe(4);
+    expect(chainedOk?.reconstructedBytes).toBe(12 + 24 + 48 + 49);
+
+    // 2. Forward-referenced REF_DELTA (delta appears BEFORE its base blob) resolves via fixpoint pass!
+    const forwardPack = buildPack([
+      { kind: "ref_delta", baseOid: hashBlobOid(base), delta: deltaDouble(12) },
+      { kind: "blob", data: base },
+    ]);
+    const forwardOk = await inspectAndBoundPackPayload(
+      forwardPack,
+      {
+        maxObjects: 20,
+        maxBlobBytes: 1024,
+        maxObjectBytes: 1024,
+        maxDecodedBytes: 4096,
+        maxRepoBytes: 100_000,
+      },
+      Date.now() + 5000,
+      () => new Date(),
+    );
+    expect(forwardOk?.objectCount).toBe(2);
+    expect(forwardOk?.reconstructedBytes).toBe(12 + 24);
+
+    // 3. REF_DELTA referencing an unknown OID outside the pack still fails closed (502 wiki.git.invalid_pack).
+    const unknownRefPack = buildPack([
+      { kind: "blob", data: base },
+      { kind: "ref_delta", baseOid: new Uint8Array(20).fill(0xab), delta: deltaDouble(12) },
+    ]);
+    await expect(
+      inspectAndBoundPackPayload(
+        unknownRefPack,
+        {
+          maxObjects: 20,
+          maxBlobBytes: 1024,
+          maxObjectBytes: 1024,
+          maxDecodedBytes: 4096,
+          maxRepoBytes: 100_000,
+        },
+        Date.now() + 5000,
+        () => new Date(),
+      ),
+    ).rejects.toMatchObject({ status: 502, code: "wiki.git.invalid_pack" });
+
+    // 4. Valid side-band response WITH terminal `0000` flush succeeds; missing `0000` flush fails closed;
+    //    channel-3 fatal error fails closed with `wiki.git.remote_error`; trailing packet after `0000` fails closed.
+    const nakPkt = pktLine(Buffer.from("NAK\n"));
+    const progPkt = pktLine(Buffer.concat([Buffer.from([0x02]), Buffer.from("Counting objects\n")]));
+    const dataPkt = pktLine(Buffer.concat([Buffer.from([0x01]), chainedPack]));
+    const flushPkt = Buffer.from("0000", "ascii");
+    const errPkt = pktLine(Buffer.concat([Buffer.from([0x03]), Buffer.from("fatal: pack failed\n")]));
+
+    const validSideBand = Buffer.concat([nakPkt, progPkt, dataPkt, flushPkt]);
+    expect(extractPackBytes(validSideBand, 100_000, { strict: true })).toEqual(chainedPack);
+
+    const missingFlush = Buffer.concat([nakPkt, progPkt, dataPkt]);
+    expect(() => extractPackBytes(missingFlush, 100_000, { strict: true })).toThrow(/terminal flush packet/);
+
+    const channel3Error = Buffer.concat([nakPkt, dataPkt, errPkt, flushPkt]);
+    expect(() => extractPackBytes(channel3Error, 100_000, { strict: true })).toThrow(/side-band error/);
+
+    const trailingAfterFlush = Buffer.concat([nakPkt, dataPkt, flushPkt, progPkt]);
+    expect(() => extractPackBytes(trailingAfterFlush, 100_000, { strict: true })).toThrow(/trailing packets/);
+  });
 });
