@@ -1696,4 +1696,142 @@ describe("incremental message cache patching", () => {
 
     qc.clear();
   });
+
+  test("prevents delayed message.posted echoes from reversing retractions, resurrecting scrubbed quotes, or un-deleting file flags", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+
+    // 1. Entering retraction (un-retracted -> retracted) still patches cleanly in place with editedAt: null.
+    const original = makeMessage({
+      id: "msg_ret",
+      author: { type: "agent", id: "agt_1" },
+      body: "Original agent post",
+      createdAt: "2026-11-03T09:00:00.000Z",
+      editedAt: null,
+    });
+    qc.setQueryData(liveKey, [original]);
+
+    const retracted = makeMessage({
+      ...original,
+      body: "",
+      meta: { retracted: { actorUserId: "usr_ada", at: "2026-11-03T09:01:00.000Z" } },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: retracted },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("");
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    // 2. Delayed original message.posted arriving after retraction must NOT restore body or clear meta.retracted;
+    //    it routes to fallback invalidation instead.
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: original },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("");
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // 3. After message.deleted scrubs Q's replyTo.excerpt to "", a delayed message.posted for Q
+    //    (editedAt: null, original non-empty excerpt) must NOT resurrect the deleted excerpt.
+    const target = makeMessage({
+      id: "msg_target",
+      body: "Secret target",
+      createdAt: "2026-11-03T09:10:00.000Z",
+    });
+    const quotingOriginal = makeMessage({
+      id: "msg_quoting",
+      body: "Replying to target",
+      createdAt: "2026-11-03T09:11:00.000Z",
+      editedAt: null,
+      meta: {
+        replyTo: {
+          author: { type: "person", id: "usr_ada" },
+          authorName: "Ada",
+          excerpt: "Secret target",
+          messageId: "msg_target",
+          threadId: null,
+        },
+      },
+    });
+    qc.setQueryData(liveKey, [target, quotingOriginal]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.deleted",
+        payload: { messageId: "msg_target", channelId: "ch_1", threadId: null },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[1]?.meta.replyTo?.excerpt).toBe("");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: quotingOriginal },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[1]?.meta.replyTo?.excerpt).toBe("");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // 4. Delayed message.posted echo cannot un-delete a file attachment's deleted flag.
+    const withDeletedFile = makeMessage({
+      id: "msg_file",
+      body: "Attachment",
+      createdAt: "2026-11-03T09:20:00.000Z",
+      meta: {
+        files: [{ id: "file_1", title: "spec.pdf", version: 1, deleted: true }],
+      },
+    });
+    const staleFileEcho = makeMessage({
+      ...withDeletedFile,
+      meta: {
+        files: [{ id: "file_1", title: "spec.pdf", version: 1, deleted: false }],
+      },
+    });
+    qc.setQueryData(liveKey, [withDeletedFile]);
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: staleFileEcho },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.files?.[0]?.deleted).toBe(true);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    qc.clear();
+  });
 });

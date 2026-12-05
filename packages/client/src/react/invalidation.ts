@@ -467,12 +467,37 @@ function isAmbiguousMainFeedInsert(current: readonly Message[], message: Message
   return false;
 }
 
-function classifyEditOrder(existing: Message, incoming: Message): "apply" | "stale" | "tie" {
-  // Deletions and retraction state transitions are authoritative even when `editedAt` is unchanged.
-  if (incoming.deletedAt != null) return "apply";
-  if ((existing.meta?.retracted !== undefined) !== (incoming.meta?.retracted !== undefined)) {
-    return "apply";
+function unDeletesFileAttachment(existing: Message, incoming: Message): boolean {
+  const existingFiles = existing.meta?.files;
+  if (!existingFiles || existingFiles.length === 0) return false;
+  const incomingById = new Map((incoming.meta?.files ?? []).map((file) => [file.id, file]));
+  for (const file of existingFiles) {
+    if (file.deleted === true) {
+      const nextFile = incomingById.get(file.id);
+      if (nextFile !== undefined && nextFile.deleted !== true) return true;
+    }
   }
+  return false;
+}
+
+function classifyEditOrder(existing: Message, incoming: Message): "apply" | "stale" | "tie" {
+  // Deletions and entering retraction are authoritative even when `editedAt` is unchanged.
+  if (incoming.deletedAt != null) return "apply";
+  const wasRetracted = existing.meta?.retracted !== undefined;
+  const isRetracted = incoming.meta?.retracted !== undefined;
+  if (!wasRetracted && isRetracted) return "apply";
+  // Leaving retraction could be a legitimate redo or a delayed original `message.posted` echo:
+  // route to fallback reconciliation so a stale echo never resurrects retracted content.
+  if (wasRetracted && !isRetracted) return "tie";
+  // Never let a delayed echo resurrect a scrubbed quote excerpt or un-delete a file attachment flag.
+  if (
+    existing.meta?.replyTo?.excerpt === "" &&
+    incoming.meta?.replyTo !== undefined &&
+    incoming.meta.replyTo.excerpt !== ""
+  ) {
+    return "tie";
+  }
+  if (unDeletesFileAttachment(existing, incoming)) return "tie";
   if (existing.editedAt === null) return "apply";
   if (incoming.editedAt === null) return "stale";
   const cmp = compareIsoTimestamps(incoming.editedAt, existing.editedAt);
