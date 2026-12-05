@@ -10,6 +10,16 @@
         "typescript": "7.0.2",
       },
     },
+    "apps/desktop": {
+      "name": "@vanr/desktop",
+      "version": "0.1.0",
+      "dependencies": {
+        "@vanr/contract": "workspace:*",
+        "@vanr/product": "workspace:*",
+        "electrobun": "2.0.8",
+        "zod": "4.6.7",
+      },
+    },
     "apps/runner": {
       "name": "@vanr/runner",
       "version": "0.1.0",
@@ -1058,6 +1068,8 @@
 
     "@vanr/contract": ["@vanr/contract@workspace:packages/contract"],
 
+    "@vanr/desktop": ["@vanr/desktop@workspace:apps/desktop"],
+
     "@vanr/engine": ["@vanr/engine@workspace:packages/engine"],
 
     "@vanr/product": ["@vanr/product@workspace:packages/product"],
@@ -1409,6 +1421,8 @@
     "e2b": ["e2b@2.59.0", "", { "dependencies": { "@bufbuild/protobuf": "^2.16.0", "@connectrpc/connect": "^2.2.0", "@connectrpc/connect-web": "^2.2.0", "@e2b/dockerfile-utils": "^0.1.1", "chalk": "^5.6.2", "compare-versions": "^6.1.1", "glob": "^13.0.6", "openapi-fetch": "^0.17.0", "platform": "^1.3.6", "tar": "^7.5.22", "undici": "^8.11.2" } }, "sha512-8AKPlhIM572I+TOue2NZCK1kgP+j02XX3/HovRH43SgOmCZgeVQZjnUCTOGfBV1hpeDm5kG9AYvr5eqARdHQGQ=="],
 
     "ecdsa-sig-formatter": ["ecdsa-sig-formatter@1.0.11", "", { "dependencies": { "safe-buffer": "^5.0.1" } }, "sha512-nagl3RYrbNv6kQkeJIpt6NJZy8twLB/2vtz6yN9Z4vRKHN4/QZJIEbqohALSgwKdnksuY3k5Addp5lg8sVoVcQ=="],
+
+    "electrobun": ["electrobun@2.0.8", "", { "bin": { "electrobun": "bin/electrobun.cjs" } }, "sha512-qqagv5beJtyBmw7NptqPed72hOvk74m6YsOJphjYQS68g9I7dcDCkI6LCF6Hky80d54dyF5iK84/0Fo8jDmSTw=="],
 
     "elkjs": ["elkjs@0.12.2", "", {}, "sha512-YC42gyUwsOeKWB/EVTr1abEnNhDEoz+qeLshCBufNW0qrJPcxk+/s1lih4Sbke4BOgjficJGvJ2D9jL/QTC/ew=="],
 

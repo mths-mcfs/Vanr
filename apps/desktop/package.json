@@ -1,0 +1,23 @@
+{
+  "name": "@vanr/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "dev": "bun run --cwd ../runner build && electrobun dev",
+    "build": "bun run --cwd ../runner build && electrobun build",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@vanr/contract": "workspace:*",
+    "@vanr/product": "workspace:*",
+    "electrobun": "2.0.8",
+    "zod": "4.6.7"
+  }
+}

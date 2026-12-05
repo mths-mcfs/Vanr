@@ -97,6 +97,7 @@ export const BROWSER_EVENTS = {
   "draft.created": s.object({ draft: C.ReplyDraft }),
   "draft.updated": s.object({ draftId: id, channelId: id, status: s.literal("posted", "discarded") }),
   "thread.info_changed": s.object({ threadId: id, channelId: opt(id), replyCount: opt(s.number) }),
+  "channel.created": s.object({ channelId: id }),
   "channel.unread": s.object({ channelId: opt(id), unreadCount: opt(s.number) }),
   "channel.budget": s.object({
     channelId: id,

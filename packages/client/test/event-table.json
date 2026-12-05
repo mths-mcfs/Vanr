@@ -28,6 +28,7 @@
     "calendar_proposal.list_updated",
     "calendar_proposal.updated",
     "channel.budget",
+    "channel.created",
     "channel.general",
     "channel.name_taken",
     "channel.unread",
