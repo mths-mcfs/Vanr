@@ -37,7 +37,16 @@ import {
   toTable,
   toView,
 } from "../bases/core";
-import { createFromCsv, databaseFromFile, exportCsv, importCsv } from "../bases/io";
+import {
+  createFromCsv,
+  createFromXlsx,
+  databaseFromFile,
+  exportCsv,
+  exportXlsx,
+  importCsv,
+  importXlsx,
+  XLSX_LIMITS,
+} from "../bases/io";
 import { aggregateRows, MAX_SUMMARIES, queryRows, summarizeRows } from "../bases/query";
 import {
   bulkRows,
@@ -56,7 +65,7 @@ import {
   viewIn,
 } from "../bases/write";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
-import { HttpError, notFound, param, readJson } from "../http";
+import { HttpError, notFound, param, readJson, readQuery } from "../http";
 import { viewerOf } from "../wiki";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
@@ -68,8 +77,63 @@ const icon = z.string().max(40).nullable();
 const id = z.string().min(1).max(100);
 /** A CSV in the JSON body: up to 10 MB of text (the reader rejects more than that). */
 const csv = z.string().min(1).max(10_000_000);
-/** The body that carries a CSV: its 10 MB of text and the JSON around it, past the default JSON limit. */
+/** The body that carries a CSV: up to 10 MB of text and JSON wrapper, past the default JSON limit. */
 export const CSV_BODY_LIMIT = 10 * 1024 * 1024 + 64 * 1024;
+
+const isXlsxBinaryContentType = (type: string | undefined) =>
+  /^application\/(?:octet-stream|vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet)(?:\s*;|$)/i.test(
+    type ?? "",
+  );
+
+/** Reads a raw binary `.xlsx` request body with a hard streaming byte cap (no base64 JSON wrapper). */
+async function readXlsxBinaryBody(c: Context, limit = XLSX_LIMITS.maxBytes): Promise<Uint8Array> {
+  if (!isXlsxBinaryContentType(c.req.header("content-type"))) {
+    throw new HttpError(
+      415,
+      "unsupported_media_type",
+      "Send binary XLSX bytes (application/vnd.openxmlformats-officedocument.spreadsheetml.sheet or application/octet-stream)",
+    );
+  }
+  const req = c.req.raw;
+  const declared = Number(req.headers.get("content-length") ?? Number.NaN);
+  if (declared > limit) {
+    throw new HttpError(413, "base.xlsx_too_large", "This spreadsheet is too large", { max: limit });
+  }
+  if (!req.body) {
+    throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.byteLength;
+      if (size > limit) {
+        throw new HttpError(413, "base.xlsx_too_large", "This spreadsheet is too large", { max: limit });
+      }
+      chunks.push(next.value);
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  if (size === 0) {
+    throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
+  }
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function attachmentHeader(fileName: string): string {
+  const ascii = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "database.xlsx";
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+}
 
 // A NUL or half a surrogate pair doesn't go into Postgres (the insert and the LIKE would give a 500): the edge rejects it.
 async function readBody<S extends ZodType>(c: Context, schema: S, limit?: number): Promise<z.infer<S>> {
@@ -133,6 +197,18 @@ export function registerBases(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const input = await readBody(c, z.object({ title, csv }).strict(), CSV_BODY_LIMIT);
     const row = await createFromCsv(deps, me.workspaceId, input.title, input.csv, me$(me));
+    return c.json(await toBase(deps.db, row, me), 201);
+  });
+
+  app.post(`${B}/import.xlsx`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { title: baseTitle } = readQuery(c, z.object({ title }));
+    if (!isStorable(baseTitle)) {
+      throw new HttpError(400, "base.invalid_text", "Text with a NUL or a broken character");
+    }
+    const bytes = await readXlsxBinaryBody(c);
+    const row = await createFromXlsx(deps, me.workspaceId, baseTitle, bytes, me$(me));
     return c.json(await toBase(deps.db, row, me), 201);
   });
 
@@ -457,6 +533,21 @@ export function registerBases(app: Hono<AppEnv>) {
     });
   });
 
+  app.post(`${B}/:baseId/tables/:tableId/import.xlsx`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await database(c, me);
+    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const bytes = await readXlsxBinaryBody(c);
+    const r = await importXlsx(deps, table, bytes, me$(me));
+    return c.json({
+      created: r.created,
+      skipped: r.skipped,
+      addedProps: r.addedProps,
+      table: toTable(r.table),
+    });
+  });
+
   app.post(`${B}/:baseId/tables/:tableId/export`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -467,5 +558,29 @@ export function registerBases(app: Hono<AppEnv>) {
     if (view && view.tableId !== table.id)
       throw new HttpError(400, "base.view_table", "This view shows another table");
     return c.json(await exportCsv(deps, table, view, me$(me)));
+  });
+
+  app.get(`${B}/:baseId/tables/:tableId/export.xlsx`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await database(c, me);
+    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const { viewId } = readQuery(c, z.object({ viewId: id.optional() }));
+    const view = viewId ? await viewIn(deps.db, row, viewId) : null;
+    if (view && view.tableId !== table.id)
+      throw new HttpError(400, "base.view_table", "This view shows another table");
+    const out = await exportXlsx(deps, table, view, me$(me));
+    const bodyBytes = new Uint8Array(out.bytes.byteLength);
+    bodyBytes.set(out.bytes);
+    return new Response(bodyBytes, {
+      status: 200,
+      headers: {
+        "Content-Type": out.mimeType,
+        "Content-Disposition": attachmentHeader(out.fileName),
+        "Content-Length": String(bodyBytes.byteLength),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      },
+    });
   });
 }

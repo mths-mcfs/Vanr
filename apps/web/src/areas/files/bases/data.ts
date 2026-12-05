@@ -209,7 +209,7 @@ export function useSaveRow(workspaceId: string, baseId: string) {
 
 /** Saves a text as a file on the person's machine (the exported CSV). A BOM keeps accents in spreadsheets. */
 export function downloadText(fileName: string, text: string, type = "text/csv;charset=utf-8") {
-  const url = URL.createObjectURL(new Blob(["﻿", text], { type }));
+  const url = URL.createObjectURL(new Blob(["\uFEFF", text], { type }));
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = fileName;
@@ -217,4 +217,23 @@ export function downloadText(fileName: string, text: string, type = "text/csv;ch
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** Saves a Blob as a file on the person's machine (downloaded binary XLSX workbooks). */
+export function downloadBlob(fileName: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** Saves binary bytes as a file on the person's machine (client-generated BI XLSX workbooks). */
+export function downloadBytes(fileName: string, bytes: Uint8Array, type: string) {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  downloadBlob(fileName, new Blob([copy], { type }));
 }

@@ -1,9 +1,12 @@
-// Bases (databases inside the workspace): tables, schema, rows, views, CSV import and export.
+// Bases (databases inside the workspace): tables, schema, rows, views, CSV/XLSX import and export.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
-import { endpoint as e, NOTHING } from "../endpoint.ts";
+import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
-import { BaseCsvExport, BaseImportResult, BaseQueryResult, BaseRowDetail } from "./shapes.ts";
+import { BaseImportResult, BaseQueryResult, BaseRowDetail } from "./shapes.ts";
+
+/** CSV export payload. */
+const BaseTableExport = s.object({ fileName: s.string, csv: s.string });
 
 export interface BaseQueryBody {
   viewId?: string;
@@ -39,6 +42,9 @@ export const bases = {
     title: string;
     csv: string;
   }>(),
+  importBaseXlsx: e("POST", "/api/v1/workspaces/:workspaceId/bases/import.xlsx", C.Base)
+    .bytes()
+    .query<{ title: string }>(),
   createBaseFromFile: e("POST", "/api/v1/workspaces/:workspaceId/bases/from-file", C.Base).body<{
     fileId: string;
   }>(),
@@ -72,11 +78,21 @@ export const bases = {
     "/api/v1/workspaces/:workspaceId/bases/:baseId/tables/:tableId/import",
     BaseImportResult,
   ).body<{ csv: string }>(),
+  importBaseTableXlsx: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/bases/:baseId/tables/:tableId/import.xlsx",
+    BaseImportResult,
+  ).bytes(),
   exportBaseTable: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/bases/:baseId/tables/:tableId/export",
-    BaseCsvExport,
+    BaseTableExport,
   ).body<{ viewId?: string }>(),
+  exportBaseTableXlsx: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/bases/:baseId/tables/:tableId/export.xlsx",
+    DOWNLOAD,
+  ).query<{ viewId?: string }>(),
   getBaseRow: e("GET", "/api/v1/workspaces/:workspaceId/bases/:baseId/rows/:rowId", BaseRowDetail),
   updateBaseRow: e("PATCH", "/api/v1/workspaces/:workspaceId/bases/:baseId/rows/:rowId", C.BaseRow).body<
     BaseRowBody & { parentVersion?: number }

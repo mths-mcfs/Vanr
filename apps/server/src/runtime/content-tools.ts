@@ -48,7 +48,9 @@ import {
   versionOf,
   visibleFilesSql,
 } from "../drive";
+import { artifactSpecSchema, generateAndStoreArtifact } from "../drive-artifacts";
 import { HttpError } from "../http";
+import { allowance, grantsOf } from "../integrations/access";
 import { requireInScope, startSession } from "../issue-sessions";
 import {
   columnsOf,
@@ -307,6 +309,98 @@ const shareFile = defineStored({
       files: [{ id: row.id, version: row.version, title: row.title, deleted: false }],
     });
     return `Shared "${row.title}" here.`;
+  },
+});
+
+const generateDriveArtifactTool = defineStored({
+  name: "generate_drive_artifact",
+  description:
+    "Generate a binary PDF, DOCX, PPTX, or XLSX file from a structured declarative spec and save it in the Drive (attached to this conversation). Pass fileId and parentVersion to save a new version of an existing binary Drive file.",
+  effect: "K1",
+  input: z.object({
+    title: z.string().trim().min(1).max(200),
+    fileName: z.string().trim().min(1).max(255).optional(),
+    spec: artifactSpecSchema,
+    note: z.string().max(300).optional(),
+    fileId: z.string().min(1).optional(),
+    parentVersion: z.number().int().min(1).optional(),
+    share: z.boolean().default(false),
+  }),
+  async run(ctx, input) {
+    const grants = await grantsOf(ctx.deps.db, ctx.agent.id);
+    const allow = allowance(grants);
+    const hasOwnTool = grants.some(
+      (g) => g.connectionId === "" && g.scope === "tool:generate_drive_artifact",
+    );
+    const requiredBuiltin = input.fileId ? "update_drive_file" : "create_drive_file";
+    if (
+      allow.denied("generate_drive_artifact") ||
+      allow.denied(requiredBuiltin) ||
+      (!allow.builtin(requiredBuiltin) && !hasOwnTool)
+    ) {
+      throw new ToolInputError(
+        input.fileId
+          ? "You do not have permission to update files in the Drive"
+          : "You do not have permission to write files to the Drive",
+      );
+    }
+
+    if (input.fileId) {
+      if (input.parentVersion === undefined) {
+        throw new ToolInputError("parentVersion is required when saving a new version of an existing file");
+      }
+      const existingRow = await visibleFile(ctx, input.fileId);
+      if (input.share && existingRow.channelId && existingRow.channelId !== ctx.channel.id) {
+        throw new ToolInputError(
+          `"${existingRow.title}" belongs to another channel; this conversation's people may not all see it`,
+        );
+      }
+      const saved = await domain(
+        generateAndStoreArtifact(ctx.deps, {
+          workspaceId: ctx.workspaceId,
+          title: input.title,
+          fileName: input.fileName,
+          author: self(ctx),
+          spec: input.spec,
+          note: input.note ?? null,
+          existing: { row: existingRow, parentVersion: input.parentVersion },
+        }),
+      );
+      await ctx.recordAction({
+        kind: "file_updated",
+        target: { type: "file", id: saved.row.id, title: saved.row.title },
+        params: { fromVersion: existingRow.version, toVersion: saved.row.version },
+      });
+      if (input.share) {
+        await ctx.postCard(saved.row.title, {
+          files: [{ id: saved.row.id, version: saved.row.version, title: saved.row.title, deleted: false }],
+        });
+      }
+      return `Saved version ${saved.row.version} of "${saved.row.title}" (${saved.row.id}, ${saved.artifact.fileName}, ${saved.artifact.bytes.byteLength} bytes).`;
+    }
+
+    const saved = await domain(
+      generateAndStoreArtifact(ctx.deps, {
+        workspaceId: ctx.workspaceId,
+        title: input.title,
+        fileName: input.fileName,
+        author: self(ctx),
+        spec: input.spec,
+        channelId: ctx.channel.id,
+        threadId: ctx.threadId,
+        note: input.note ?? null,
+      }),
+    );
+    await ctx.recordAction({
+      kind: "file_created",
+      target: { type: "file", id: saved.row.id, title: saved.row.title },
+    });
+    if (input.share) {
+      await ctx.postCard(saved.row.title, {
+        files: [{ id: saved.row.id, version: saved.row.version, title: saved.row.title, deleted: false }],
+      });
+    }
+    return `Created ${saved.artifact.format.toUpperCase()} "${saved.row.title}" (${saved.row.id}, ${saved.artifact.fileName}, ${saved.artifact.bytes.byteLength} bytes).`;
   },
 });
 
@@ -1486,6 +1580,7 @@ export const CONTENT_TOOLS: readonly ToolDef<unknown>[] = [
   createFileTool,
   updateFileTool,
   shareFile,
+  generateDriveArtifactTool,
   readWikiPage,
   createWikiPage,
   updateWikiPage,

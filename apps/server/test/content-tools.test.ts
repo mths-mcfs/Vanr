@@ -1029,4 +1029,42 @@ describe("content tools", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "Drive artifacts: deny:update_drive_file blocks versioning an existing file while still allowing new creations",
+    async () => {
+      const { workspaceId: ws, beto, lia, call } = await team();
+      await server.deps.db.delete(schema.agentGrants).where(eq(schema.agentGrants.agentId, lia.id));
+      await server.deps.db.insert(schema.agentGrants).values([
+        { agentId: lia.id, workspaceId: ws, connectionId: "", scope: "drive:write" },
+        { agentId: lia.id, workspaceId: ws, connectionId: "", scope: "deny:update_drive_file" },
+      ]);
+
+      // Creating a new binary artifact succeeds under drive:write even when update_drive_file is denied.
+      const created = await call("generate_drive_artifact", {
+        title: "Policy Report",
+        spec: { format: "pdf", title: "Policy Report", blocks: [{ type: "paragraph", text: "v1" }] },
+      });
+      expect(created.isError).toBe(false);
+
+      const files = await wikiApi(beto.browser).listFiles(ws);
+      const file = files.find((f) => f.title === "Policy Report");
+      expect(file).toBeDefined();
+
+      // Updating / saving a new version of that existing file is blocked by deny:update_drive_file.
+      const updated = await call("generate_drive_artifact", {
+        title: "Policy Report v2",
+        fileId: String(file?.id),
+        parentVersion: 1,
+        spec: { format: "pdf", title: "Policy Report v2", blocks: [{ type: "paragraph", text: "v2" }] },
+      });
+      expect(updated.isError).toBe(true);
+      expect(updated.content).toContain("permission to update");
+
+      // Version remains 1.
+      const detail = await api<FileDetail>(beto, ws, "GET", `/files/${file?.id}`);
+      expect(detail.version).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
 });

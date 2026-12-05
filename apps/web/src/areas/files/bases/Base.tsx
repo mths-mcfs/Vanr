@@ -14,10 +14,12 @@ import type {
 } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, EmptyState, Icon, Input, useToast } from "@vanr/ui";
 import {
+  BarChart3,
   CalendarDays,
   ChartColumn,
   ClipboardList,
   Download,
+  FileSpreadsheet,
   FoldHorizontal,
   LayoutGrid,
   List,
@@ -36,7 +38,7 @@ import { DOCKED_SIDEBAR_QUERY, useFrameLayout, useMediaQuery } from "../../../fr
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
-import { downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
+import { downloadBlob, downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
 import { FormView } from "./FormView.tsx";
 import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./model.ts";
 import { PropertyDialog } from "./PropertyDialog.tsx";
@@ -48,6 +50,7 @@ import { GalleryView, ListView, TableView, type ViewProps } from "./views.tsx";
 const BoardView = lazy(() => import("./BoardView.tsx"));
 const ChartView = lazy(() => import("./ChartView.tsx"));
 const CalendarView = lazy(() => import("./CalendarView.tsx"));
+const BiQueryPanel = lazy(() => import("./BiQueryPanel.tsx"));
 
 const VIEW_TYPES: readonly BaseViewType[] = [
   "table",
@@ -159,7 +162,17 @@ function Loaded({
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [biOpen, setBiOpen] = useState(false);
+  const [imported, setImported] = useState<{
+    baseId: string;
+    tableId: string;
+    created: number;
+    skipped: number;
+  } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const xlsxPicker = useRef<HTMLInputElement>(null);
+  const importSeq = useRef(0);
+  const appliedImportSeq = useRef(0);
   const writes = useRef(0);
   const viewWrites = useRef<Promise<unknown>>(Promise.resolve());
   // Each opening of the property dialog: a save that answers after it closed or another opened
@@ -301,7 +314,36 @@ function Loaded({
   const exportCsv = useApiMutation("exportBaseTable", {
     onSuccess: (file) => downloadText(file.fileName, file.csv),
   });
+  const exportXlsx = useApiMutation("exportBaseTableXlsx", {
+    onSuccess: async (download) => {
+      try {
+        downloadBlob(download.fileName ?? `${base.title}.xlsx`, await download.blob());
+      } catch (error) {
+        toast.push({ tone: "danger", title: t("base.exportXlsx"), description: describe(error) });
+      }
+    },
+  });
+  const applyImportResult = (
+    seq: number,
+    targetBaseId: string,
+    targetTableId: string,
+    result: { created: number; skipped: number },
+  ) => {
+    // Ignore out-of-order completion from an earlier import submission so a delayed response
+    // never overwrites the status banner of a newer completed import.
+    if (seq < appliedImportSeq.current) return;
+    appliedImportSeq.current = seq;
+    setImported({
+      baseId: targetBaseId,
+      tableId: targetTableId,
+      created: result.created,
+      skipped: result.skipped,
+    });
+  };
   const importCsv = useApiMutation("importBaseTable", {
+    invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
+  });
+  const importXlsx = useApiMutation("importBaseTableXlsx", {
     invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
   });
 
@@ -342,9 +384,19 @@ function Loaded({
     onEditProperty: edit,
     name: viewName(view, (type) => t(`view.type.${type}`)),
   };
-  const failure = [rename, remove, addView, removeView, exportCsv, importCsv, newRow].find(
-    (each) => each.isError,
-  );
+  const failure = [
+    rename,
+    remove,
+    addView,
+    removeView,
+    exportCsv,
+    exportXlsx,
+    importCsv,
+    importXlsx,
+    newRow,
+  ].find((each) => each.isError);
+  const importedResult =
+    imported !== null && imported.baseId === base.id && imported.tableId === table.id ? imported : null;
 
   return (
     <div className="page files bases">
@@ -417,6 +469,21 @@ function Loaded({
           >
             {t("base.export")}
           </Button>
+          <Button
+            variant="ghost"
+            icon={<Icon icon={FileSpreadsheet} />}
+            loading={exportXlsx.isPending}
+            onClick={() =>
+              exportXlsx.mutate({
+                workspaceId,
+                baseId: base.id,
+                tableId: table.id,
+                query: checking === null ? { viewId: view.id } : {},
+              })
+            }
+          >
+            {t("base.exportXlsx")}
+          </Button>
           {base.kind === "database" && (
             <>
               <Button
@@ -426,6 +493,14 @@ function Loaded({
                 onClick={() => picker.current?.click()}
               >
                 {t("base.import")}
+              </Button>
+              <Button
+                variant="ghost"
+                icon={<Icon icon={Upload} />}
+                loading={importXlsx.isPending}
+                onClick={() => xlsxPicker.current?.click()}
+              >
+                {t("base.importXlsx")}
               </Button>
               <input
                 ref={picker}
@@ -437,12 +512,48 @@ function Loaded({
                   const file = event.target.files?.[0];
                   event.target.value = "";
                   if (file !== undefined) {
-                    importCsv.mutate({
-                      workspaceId,
-                      baseId: base.id,
-                      tableId: table.id,
-                      body: { csv: await file.text() },
-                    });
+                    const seq = ++importSeq.current;
+                    const targetBaseId = base.id;
+                    const targetTableId = table.id;
+                    try {
+                      const csv = await file.text();
+                      const result = await importCsv.mutateAsync({
+                        workspaceId,
+                        baseId: targetBaseId,
+                        tableId: targetTableId,
+                        body: { csv },
+                      });
+                      applyImportResult(seq, targetBaseId, targetTableId, result);
+                    } catch {
+                      // Mutation error state is rendered via `failure`.
+                    }
+                  }
+                }}
+              />
+              <input
+                ref={xlsxPicker}
+                type="file"
+                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                hidden
+                aria-label={t("base.importXlsx")}
+                onChange={async (event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (file !== undefined) {
+                    const seq = ++importSeq.current;
+                    const targetBaseId = base.id;
+                    const targetTableId = table.id;
+                    try {
+                      const result = await importXlsx.mutateAsync({
+                        workspaceId,
+                        baseId: targetBaseId,
+                        tableId: targetTableId,
+                        body: file,
+                      });
+                      applyImportResult(seq, targetBaseId, targetTableId, result);
+                    } catch {
+                      // Mutation error state is rendered via `failure`.
+                    }
                   }
                 }}
               />
@@ -455,9 +566,9 @@ function Loaded({
           )}
         </div>
       </header>
-      {importCsv.data !== undefined && (
+      {importedResult !== null && (
         <p className="files__meta" role="status">
-          {t("base.imported", { created: importCsv.data.created, skipped: importCsv.data.skipped })}
+          {t("base.imported", { created: importedResult.created, skipped: importedResult.skipped })}
         </p>
       )}
       {failure?.error != null && (
@@ -535,6 +646,9 @@ function Loaded({
               : t(`panel.${each}`)}
           </Button>
         ))}
+        <Button size="sm" variant="ghost" icon={<Icon icon={BarChart3} />} onClick={() => setBiOpen(true)}>
+          {t("base.bi")}
+        </Button>
         <Button size="sm" icon={<Icon icon={Plus} />} onClick={() => edit("new")}>
           {t("property.new")}
         </Button>
@@ -649,6 +763,17 @@ function Loaded({
           onChange={setConfig}
           onClose={() => setPanel(null)}
         />
+      )}
+      {biOpen && (
+        <Suspense fallback={<ScreenLoading />}>
+          <BiQueryPanel
+            key={`${base.id}:${table.id}`}
+            workspaceId={workspaceId}
+            currentBase={base}
+            activeTableId={table.id}
+            onClose={() => setBiOpen(false)}
+          />
+        </Suspense>
       )}
       {editing !== null && (
         <PropertyDialog
