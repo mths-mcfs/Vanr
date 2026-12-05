@@ -4,9 +4,23 @@
 // Excel worksheet name normalization.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createClient } from "@vanr/client";
+import { schema } from "@vanr/engine/db";
+import { eq } from "drizzle-orm";
 import ExcelJS from "exceljs";
 import { zipSync } from "fflate";
-import { parseXlsxBuffer, scanMergeCellRefs, XLSX_MIME } from "../src/bases/io";
+import { databaseById } from "../src/bases/core";
+import {
+  exportBaseName,
+  exportCsv,
+  exportXlsx,
+  numFmtHasTime,
+  parseXlsxBuffer,
+  parseXlsxGrid,
+  safeExcelSheetName,
+  scanMergeCellRefs,
+  XLSX_MIME,
+} from "../src/bases/io";
+import { importRows } from "../src/bases/write";
 import type { RunningServer } from "../src/server";
 import { basesApi } from "./bases-api";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -710,6 +724,301 @@ describe("bases XLSX export and import", () => {
       expect(queried.total).toBe(1);
       expect(queried.rows[0]?.props[tbl.titlePropId]).toBe("Venda");
       expect(queried.rows[0]?.props[col2?.id ?? ""]).toBe(1250);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "preserves falsy ExcelJS formula results (0 and false) while keeping empty/error formulas blank",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("formula"));
+      const { workspaceId: ws } = await seedWorkspace(server, ana, "Formula XLSX Lab");
+      const api = basesApi(ana.browser);
+
+      const wb = new ExcelJS.Workbook();
+      const wsSheet = wb.addWorksheet("Formulas");
+      wsSheet.addRow(["Name", "Delta", "Passed", "Missing", "Broken"]);
+      wsSheet.getCell("A2").value = "ZeroCase";
+      wsSheet.getCell("B2").value = { formula: "1-1", result: 0 };
+      wsSheet.getCell("C2").value = { formula: "1=2", result: false };
+      wsSheet.getCell("D2").value = { formula: "SUM(Z1:Z2)" };
+      wsSheet.getCell("E2").value = { formula: "1/0", result: { error: "#DIV/0!" } };
+      wsSheet.getCell("A3").value = "PosCase";
+      wsSheet.getCell("B3").value = { formula: "2+3", result: 5 };
+      wsSheet.getCell("C3").value = { formula: "1=1", result: true };
+      wsSheet.getCell("D3").value = { formula: "SUM(Z1:Z2)" };
+      wsSheet.getCell("E3").value = { formula: "1/0", result: { error: "#DIV/0!" } };
+      const bytes = new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+
+      const grid = await parseXlsxGrid(bytes);
+      expect(grid.rows[0]?.[1]).toEqual({ kind: "number", text: "0", numberValue: 0 });
+      expect(grid.rows[0]?.[2]).toEqual({ kind: "boolean", text: "false", booleanValue: false });
+      expect(grid.rows[0]?.[3]).toEqual({ kind: "empty", text: "" });
+      expect(grid.rows[0]?.[4]).toEqual({ kind: "empty", text: "" });
+
+      const createRes = await ana.browser.fetch(
+        `/api/v1/workspaces/${ws}/bases/import.xlsx?title=${encodeURIComponent("Formula Results")}`,
+        {
+          method: "POST",
+          headers: { "content-type": XLSX_MIME },
+          body: new Uint8Array(bytes),
+        },
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await body(createRes)) as {
+        id: string;
+        tables: { id: string; defs: { id: string; name: string; type: string }[]; titlePropId: string }[];
+      };
+      const tbl = created.tables[0];
+      if (!tbl) throw new Error("missing table");
+      const deltaDef = tbl.defs.find((d) => d.name === "Delta");
+      const passedDef = tbl.defs.find((d) => d.name === "Passed");
+      const missingDef = tbl.defs.find((d) => d.name === "Missing");
+      const brokenDef = tbl.defs.find((d) => d.name === "Broken");
+      expect(deltaDef?.type).toBe("number");
+      expect(passedDef?.type).toBe("checkbox");
+
+      const queried = await api.query(ws, created.id, tbl.id);
+      const zeroRow = queried.rows.find((r) => r.props[tbl.titlePropId] === "ZeroCase");
+      const posRow = queried.rows.find((r) => r.props[tbl.titlePropId] === "PosCase");
+      expect(zeroRow?.props[deltaDef?.id ?? ""]).toBe(0);
+      expect(zeroRow?.props[passedDef?.id ?? ""]).toBe(false);
+      expect(zeroRow?.props[missingDef?.id ?? ""]).toBeUndefined();
+      expect(zeroRow?.props[brokenDef?.id ?? ""]).toBeUndefined();
+      expect(posRow?.props[deltaDef?.id ?? ""]).toBe(5);
+      expect(posRow?.props[passedDef?.id ?? ""]).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "prevents trimmed header + missing fallback column collision and rejects explicit duplicate headers",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("dupcol"));
+      const { workspaceId: ws } = await seedWorkspace(server, ana, "Duplicate Header Lab");
+      const api = basesApi(ana.browser);
+
+      const base = await api.create(ws, { title: "Collision Base" });
+      const table = base.tables[0];
+      if (!table) throw new Error("missing table");
+      const updatedTable = await api.saveSchema(ws, base.id, table.id, {
+        parentVersion: table.schemaVersion,
+        defs: [...table.defs, { id: "col2_prop", name: "Column 2", type: "text" }],
+      });
+
+      // Exact regression: A1=" Column 2 ", A2="Original", B1 missing, B2="Substituto"
+      // Must NOT synthesize "Column 2" for B and overwrite A's "Original" value.
+      const wb = new ExcelJS.Workbook();
+      const wsSheet = wb.addWorksheet("Trimmed");
+      wsSheet.getCell("A1").value = " Column 2 ";
+      wsSheet.getCell("A2").value = "Original";
+      wsSheet.getCell("B2").value = "Substituto";
+      const bytes = new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+
+      const importRes = await ana.browser.fetch(
+        `/api/v1/workspaces/${ws}/bases/${base.id}/tables/${updatedTable.id}/import.xlsx`,
+        {
+          method: "POST",
+          headers: { "content-type": XLSX_MIME },
+          body: new Uint8Array(bytes),
+        },
+      );
+      expect(importRes.status).toBe(200);
+      const imported = (await body(importRes)) as {
+        created: number;
+        skipped: number;
+        addedProps: string[];
+        table: { defs: { id: string; name: string }[] };
+      };
+      expect(imported.created).toBe(1);
+      expect(imported.skipped).toBe(0);
+      expect(imported.addedProps).toHaveLength(1);
+      const extraCol = imported.table.defs.find((d) => d.id === imported.addedProps[0]);
+      expect(extraCol?.name).toBe("Column 2 2");
+
+      const queried = await api.query(ws, base.id, updatedTable.id);
+      expect(queried.total).toBe(1);
+      expect(queried.rows[0]?.props.col2_prop).toBe("Original");
+      expect(queried.rows[0]?.props[extraCol?.id ?? ""]).toBe("Substituto");
+
+      // Explicit duplicate headers mapping to the same existing property must be rejected with 400.
+      const dupWb = new ExcelJS.Workbook();
+      const dupSheet = dupWb.addWorksheet("Dup");
+      dupSheet.addRow(["Name", " Column 2 ", "Column 2"]);
+      dupSheet.addRow(["Blocked", "First", "Second"]);
+      const dupBytes = new Uint8Array((await dupWb.xlsx.writeBuffer()) as ArrayBuffer);
+      const dupRes = await ana.browser.fetch(
+        `/api/v1/workspaces/${ws}/bases/${base.id}/tables/${updatedTable.id}/import.xlsx`,
+        {
+          method: "POST",
+          headers: { "content-type": XLSX_MIME },
+          body: new Uint8Array(dupBytes),
+        },
+      );
+      expect(dupRes.status).toBe(400);
+      const dupBody = (await body(dupRes)) as { error?: { code?: string } };
+      expect(dupBody.error?.code).toBe("base.xlsx_duplicate_column");
+      expect((await api.query(ws, base.id, updatedTable.id)).total).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "runs multi-page CSV and XLSX exports inside a single REPEATABLE READ READ ONLY snapshot transaction",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("snap"));
+      const { workspaceId: ws } = await seedWorkspace(server, ana, "Export Snapshot Lab");
+      const api = basesApi(ana.browser);
+
+      const base = await api.create(ws, { title: "MultiPage Export" });
+      const tableMeta = base.tables[0];
+      if (!tableMeta) throw new Error("missing table");
+
+      const [tableRow] = await server.deps.db
+        .select()
+        .from(schema.dbTables)
+        .where(eq(schema.dbTables.id, tableMeta.id));
+      if (!tableRow) throw new Error("missing table row");
+
+      // Seed 520 rows (> 500 page size) so both exportCsv and exportXlsx span 2 paginated queryRows calls.
+      const actor = { type: "person" as const, id: ana.user.id };
+      await importRows(server.deps, tableRow, {
+        defs: null,
+        rows: () =>
+          Array.from({ length: 520 }, (_, i) => ({
+            [tableRow.titlePropId]: `Row-${String(i + 1).padStart(4, "0")}`,
+          })),
+        actor,
+      });
+
+      const txConfigs: unknown[] = [];
+      const proxiedDb = new Proxy(server.deps.db, {
+        get(target, prop) {
+          if (prop === "transaction") {
+            return (
+              fn: Parameters<typeof target.transaction>[0],
+              config?: Parameters<typeof target.transaction>[1],
+            ) => {
+              txConfigs.push(config);
+              return target.transaction(fn, config);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const spyDeps = { ...server.deps, db: proxiedDb };
+
+      const dbRow = await databaseById(server.deps.db, ws, base.id);
+      expect(dbRow.title).toBe("MultiPage Export");
+
+      const csvOut = await exportCsv(spyDeps, tableRow, null, actor);
+      const csvLines = csvOut.csv.split("\r\n");
+      expect(csvLines).toHaveLength(521);
+      expect(new Set(csvLines.slice(1)).size).toBe(520);
+
+      const xlsxOut = await exportXlsx(spyDeps, tableRow, null, actor);
+      const parsedXlsx = await parseXlsxBuffer(xlsxOut.bytes);
+      expect(parsedXlsx).toHaveLength(521);
+      expect(new Set(parsedXlsx.slice(1).map((r) => r[0])).size).toBe(520);
+
+      // Exactly one REPEATABLE READ READ ONLY snapshot transaction per export.
+      expect(txConfigs).toEqual([
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "truncates filenames by code points, parses quoted semicolons in numFmt, preserves case-sensitive text columns, and sanitizes edge-apostrophe sheet names",
+    async () => {
+      // Quick Win 4: code-point-safe filename truncation never splits astral surrogate pairs
+      const astralTitle = `${"a".repeat(79)}𠀀extra`;
+      const stem = exportBaseName(astralTitle);
+      expect(stem).toBe(`${"a".repeat(79)}𠀀`);
+      expect(Array.from(stem)).toHaveLength(80);
+      expect(() => encodeURIComponent(`${stem}.xlsx`)).not.toThrow();
+
+      // Quick Win 5: quoted semicolons and escapes in numFmt keep time tokens intact
+      expect(numFmtHasTime('"Dia; "yyyy-mm-dd hh:mm:ss')).toBe(true);
+      expect(numFmtHasTime('"Dia; "yyyy-mm-dd')).toBe(false);
+      expect(numFmtHasTime("yyyy\\;mm-dd hh:mm")).toBe(true);
+      expect(numFmtHasTime("yyyy_;mm-dd hh:mm")).toBe(true);
+      expect(numFmtHasTime('"hours; "yyyy-mm-dd')).toBe(false);
+      expect(numFmtHasTime("yyyy-mm-dd\\\\;hh:mm:ss")).toBe(false);
+
+      // Quick Win 7: single-pass edge whitespace + apostrophe stripping preserves internal apostrophes
+      expect(safeExcelSheetName("' 'Resumo' '")).toBe("Resumo");
+      expect(safeExcelSheetName("O'Brien")).toBe("O'Brien");
+      expect(safeExcelSheetName("' 'History' '")).toBe("History (1)");
+      expect(safeExcelSheetName("'   '")).toBe("Data");
+      expect(safeExcelSheetName(`${"a".repeat(29)} 'b`)).toBe("a".repeat(29));
+
+      const ana = await signedIn(server, "Ana", email("quickwins"));
+      const { workspaceId: ws } = await seedWorkspace(server, ana, "Quick Wins Lab");
+      const api = basesApi(ana.browser);
+
+      // End-to-end HTTP export with 79 ASCII chars + astral ideograph succeeds (no URIError in Content-Disposition)
+      const astralBase = await api.create(ws, { title: astralTitle });
+      const astralTbl = astralBase.tables[0];
+      if (!astralTbl) throw new Error("missing astral table");
+      const dlRes = await ana.browser.fetch(
+        `/api/v1/workspaces/${ws}/bases/${astralBase.id}/tables/${astralTbl.id}/export.xlsx`,
+      );
+      expect(dlRes.status).toBe(200);
+      expect(dlRes.headers.get("content-disposition")).toContain("filename*=UTF-8''");
+
+      // Quick Win 5 + Quick Win 6 end-to-end XLSX import:
+      // - midnight Date with `"Dia; "yyyy-mm-dd hh:mm:ss` keeps `withTime: true`
+      // - repeated strings differing only by case ("SKU-A" vs "sku-a") stay "text" (not "select")
+      const wb = new ExcelJS.Workbook();
+      const sheet = wb.addWorksheet("Cases");
+      sheet.addRow(["Name", "Timestamp", "Code"]);
+      const midnight = new Date(Date.UTC(2026, 4, 15, 0, 0, 0));
+      const sampleRows: [string, Date, string][] = [
+        ["R1", midnight, "SKU-A"],
+        ["R2", midnight, "sku-a"],
+        ["R3", midnight, "SKU-A"],
+        ["R4", midnight, "sku-a"],
+      ];
+      for (const [name, dt, code] of sampleRows) {
+        const added = sheet.addRow([name, dt, code]);
+        added.getCell(2).numFmt = '"Dia; "yyyy-mm-dd hh:mm:ss';
+      }
+      const bytes = new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+
+      const createRes = await ana.browser.fetch(
+        `/api/v1/workspaces/${ws}/bases/import.xlsx?title=${encodeURIComponent("Case And Fmt")}`,
+        {
+          method: "POST",
+          headers: { "content-type": XLSX_MIME },
+          body: new Uint8Array(bytes),
+        },
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await body(createRes)) as {
+        id: string;
+        tables: {
+          id: string;
+          defs: { id: string; name: string; type: string; withTime?: boolean }[];
+          titlePropId: string;
+        }[];
+      };
+      const tbl = created.tables[0];
+      if (!tbl) throw new Error("missing table");
+      const tsDef = tbl.defs.find((d) => d.name === "Timestamp");
+      const codeDef = tbl.defs.find((d) => d.name === "Code");
+      expect(tsDef?.type).toBe("date");
+      expect(tsDef?.withTime).toBe(true);
+      expect(codeDef?.type).toBe("text");
+
+      const queried = await api.query(ws, created.id, tbl.id);
+      const byName = new Map(queried.rows.map((r) => [String(r.props[tbl.titlePropId]), r.props]));
+      expect(byName.get("R1")?.[codeDef?.id ?? ""]).toBe("SKU-A");
+      expect(byName.get("R2")?.[codeDef?.id ?? ""]).toBe("sku-a");
+      expect(byName.get("R1")?.[tsDef?.id ?? ""]).toEqual({ start: "2026-05-15T00:00:00.000Z" });
     },
     SERVER_TEST_MS,
   );

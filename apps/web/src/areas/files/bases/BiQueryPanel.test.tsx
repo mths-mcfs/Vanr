@@ -25,22 +25,39 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     expect(screen.getByRole("button", { name: "Import XLSX" })).toBeDefined();
 
     const downloadedNames: string[] = [];
+    const downloadedBlobs: Blob[] = [];
     const origClick = HTMLAnchorElement.prototype.click;
+    const origCreateObjectUrl = URL.createObjectURL;
     HTMLAnchorElement.prototype.click = function () {
       downloadedNames.push(this.download);
+    };
+    URL.createObjectURL = (obj: Blob | MediaSource) => {
+      if (obj instanceof Blob) downloadedBlobs.push(obj);
+      return "blob:fake-xlsx";
     };
     try {
       await app.user.click(screen.getByRole("button", { name: "Export XLSX" }));
       await waitFor(() => {
         const exportCall = server.calls.find((c) => c.method === "exportBaseTableXlsx");
         expect(exportCall).toBeDefined();
+        expect(downloadedBlobs.length).toBeGreaterThan(0);
       });
       expect(server.calls.some((c) => c.method === "exportBaseTable")).toBe(false);
     } finally {
       HTMLAnchorElement.prototype.click = origClick;
+      URL.createObjectURL = origCreateObjectUrl;
     }
 
+    // FakeServer exportBaseTableXlsx produces a valid OOXML workbook ZIP
+    const zipBytes = new Uint8Array(await (downloadedBlobs[0] as Blob).arrayBuffer());
+    const zipText = new TextDecoder().decode(zipBytes);
+    expect(zipBytes[0]).toBe(0x50);
+    expect(zipBytes[1]).toBe(0x4b);
+    expect(zipText).toContain("xl/workbook.xml");
+    expect(zipText).toContain("xl/worksheets/sheet1.xml");
+
     const xlsxInput = screen.getByLabelText("Import XLSX") as HTMLInputElement;
+    const rowsBefore = tasks.rows.length;
     const sampleFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "tasks.xlsx", {
       type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     });
@@ -50,6 +67,16 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
       expect(importCall).toBeDefined();
     });
     expect(server.calls.some((c) => c.method === "importBaseTable")).toBe(false);
+    // FakeServer inserts a real fixture row so created: 1 matches base.rows
+    expect(tasks.rows.length).toBe(rowsBefore + 1);
+    await screen.findByText("1 rows added, 0 skipped.");
+
+    // Importing CSV right after XLSX updates the shared status banner to the latest CSV result
+    const csvInput = screen.getByLabelText("Import CSV") as HTMLInputElement;
+    const csvFile = new File(["Name\nRow A\nRow B"], "tasks.csv", { type: "text/csv" });
+    await app.user.upload(csvInput, csvFile);
+    await screen.findByText("2 rows added, 0 skipped.");
+    expect(tasks.rows.length).toBe(rowsBefore + 3);
   });
 
   test("Bases screen Import XLSX uploads raw binary File via importBaseXlsx (zero base64 JSON)", async () => {

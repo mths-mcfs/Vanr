@@ -7,7 +7,7 @@ import { createFile, type DriveQuotaDeps, workspaceDriveUsageBytes } from "../sr
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { seedWorkspace } from "./seed";
-import { seedAgent, toolRun } from "./tool-run";
+import { seedAgent, toolRun, undo } from "./tool-run";
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -196,6 +196,32 @@ describe("workspace-wide Drive storage quota", () => {
         // Exactly one new blob was persisted; the losing writer's blob was discarded cleanly
         const blobsAfterRace = (await server.deps.blobs.keys()).filter((k) => k.startsWith(`files/${wsA}/`));
         expect(blobsAfterRace.length).toBe(blobsBeforeRace.size + 1);
+
+        // 8. Undo/redo of agent-created binary artifact uses quota-before-row lock order and enforces quota on redo
+        deps.workspaceDriveQuotaBytes = 50_000;
+        const createdArt = await run.call("generate_drive_artifact", {
+          title: "Undoable Sheet",
+          spec: {
+            format: "xlsx",
+            sheets: [{ name: "Data", columns: ["Col"], rows: [["Val"]] }],
+          },
+        });
+        expect(createdArt.isError).toBe(false);
+        const createdAct = await run.action("file_created");
+        const usageBeforeUndo = await workspaceDriveUsageBytes(server.deps.db, wsA);
+        expect((await undo(ana, wsA, createdAct, "undo")).status).toBe(200);
+        const usageAfterUndo = await workspaceDriveUsageBytes(server.deps.db, wsA);
+        expect(usageAfterUndo).toBeLessThan(usageBeforeUndo);
+
+        // Tightening quota below the trashed file's size blocks redo cleanly with 413 drive.quota_exceeded
+        deps.workspaceDriveQuotaBytes = usageAfterUndo + 10;
+        const blockedRedo = await undo(ana, wsA, createdAct, "redo");
+        expect(blockedRedo).toEqual({ status: 413, code: "drive.quota_exceeded" });
+
+        // Raising quota lets redo succeed cleanly
+        deps.workspaceDriveQuotaBytes = 50_000;
+        expect((await undo(ana, wsA, createdAct, "redo")).status).toBe(200);
+        expect(await workspaceDriveUsageBytes(server.deps.db, wsA)).toBe(usageBeforeUndo);
       } finally {
         deps.workspaceDriveQuotaBytes = prevQuota;
       }

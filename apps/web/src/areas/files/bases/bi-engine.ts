@@ -803,10 +803,9 @@ function buildStoreZip(entries: readonly { name: string; content: string }[]): U
 export function biResultToXlsx(result: BiResult, sheetName = "BI Query"): Uint8Array {
   const cleanedSheet = sheetName
     .replace(/[[\]:*?/\\]/g, " ")
-    .trim()
+    .replace(/^[\s']+|[\s']+$/g, "")
     .slice(0, 31)
-    .replace(/^'+|'+$/g, "")
-    .trim();
+    .replace(/^[\s']+|[\s']+$/g, "");
   const safeSheet = !cleanedSheet
     ? "BI Query"
     : /^history$/i.test(cleanedSheet)

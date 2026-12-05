@@ -18,6 +18,7 @@ import {
   canSeeFile,
   contentOf,
   type FileVersionRow,
+  lockDriveQuota,
   restoreFile,
   type StructuredContent,
   trashFile,
@@ -76,8 +77,13 @@ async function lockedFile(deps: AppDeps, id: string, workspaceId: string) {
   return file;
 }
 
-/** Whoever undoes must see the file (a file of a channel they don't read is not theirs to change). */
-async function seenFile(deps: AppDeps, row: ActionRow, actorUserId: string) {
+/**
+ * Whoever undoes must see the file (a file of a channel they don't read is not theirs to change).
+ * Paths that later take the workspace Drive quota lock (`restoreFile`, `addVersion`) acquire it here
+ * BEFORE locking the `files` row so lock ordering matches HTTP uploads/restores (`drive-quota` -> `files`).
+ */
+async function seenFile(deps: AppDeps, row: ActionRow, actorUserId: string, locksQuota = false) {
+  if (locksQuota) await lockDriveQuota(deps.db, row.workspaceId);
   const file = await lockedFile(deps, row.target.id, row.workspaceId);
   if (!(await canSeeFile(deps.db, file, person(actorUserId)))) throw forbidden("You can't see this file");
   return file;
@@ -100,7 +106,7 @@ async function payloadOf(deps: AppDeps, v: FileVersionRow) {
 }
 
 async function copyVersion(deps: AppDeps, row: ActionRow, actorUserId: string, expect: number, from: number) {
-  const file = await seenFile(deps, row, actorUserId);
+  const file = await seenFile(deps, row, actorUserId, true);
   if (file.deletedAt) throw gone("The file is in the trash");
   if (file.version !== expect) throw changed("Someone saved a newer version");
   const saved = await addVersion(deps, {
@@ -367,7 +373,7 @@ export const CONTENT_UNDOERS: Record<
       await trashFile(deps, file, person(actorUserId));
     },
     async redo(deps, row, actorUserId) {
-      const file = await seenFile(deps, row, actorUserId);
+      const file = await seenFile(deps, row, actorUserId, true);
       if (!file.deletedAt) throw changed("The file is not in the trash");
       await restoreFile(deps, file);
     },

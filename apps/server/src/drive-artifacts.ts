@@ -1079,18 +1079,14 @@ async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8
 function uniqueSheetName(raw: string, used: Set<string>, index: number): string {
   const cleaned = raw
     .replace(/[[\]:*?/\\]/g, " ")
-    .trim()
+    .replace(/^[\s']+|[\s']+$/g, "")
     .slice(0, 31)
-    .replace(/^'+|'+$/g, "")
-    .trim();
+    .replace(/^[\s']+|[\s']+$/g, "");
   const base = !cleaned ? `Sheet ${index + 1}` : /^history$/i.test(cleaned) ? `${cleaned} (1)` : cleaned;
   let candidate = base;
   for (let n = 2; used.has(candidate.toLowerCase()); n++) {
     const suffix = ` ${n}`;
-    const stem = base
-      .slice(0, 31 - suffix.length)
-      .replace(/^'+|'+$/g, "")
-      .trim();
+    const stem = base.slice(0, 31 - suffix.length).replace(/^[\s']+|[\s']+$/g, "");
     candidate = `${stem || "Sheet"}${suffix}`;
   }
   used.add(candidate.toLowerCase());

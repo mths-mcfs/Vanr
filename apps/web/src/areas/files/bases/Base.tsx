@@ -163,6 +163,12 @@ function Loaded({
   const [deleting, setDeleting] = useState(false);
   const [adding, setAdding] = useState(false);
   const [biOpen, setBiOpen] = useState(false);
+  const [imported, setImported] = useState<{
+    baseId: string;
+    tableId: string;
+    created: number;
+    skipped: number;
+  } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const xlsxPicker = useRef<HTMLInputElement>(null);
   const writes = useRef(0);
@@ -317,9 +323,23 @@ function Loaded({
   });
   const importCsv = useApiMutation("importBaseTable", {
     invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
+    onSuccess: (result, vars) =>
+      setImported({
+        baseId: vars.baseId,
+        tableId: vars.tableId,
+        created: result.created,
+        skipped: result.skipped,
+      }),
   });
   const importXlsx = useApiMutation("importBaseTableXlsx", {
     invalidates: () => [...rowsStale, { method: "getBase", args: { workspaceId, baseId: base.id } }],
+    onSuccess: (result, vars) =>
+      setImported({
+        baseId: vars.baseId,
+        tableId: vars.tableId,
+        created: result.created,
+        skipped: result.skipped,
+      }),
   });
 
   const createView = (type: BaseViewType) => {
@@ -370,7 +390,8 @@ function Loaded({
     importXlsx,
     newRow,
   ].find((each) => each.isError);
-  const importedResult = importXlsx.data ?? importCsv.data;
+  const importedResult =
+    imported !== null && imported.baseId === base.id && imported.tableId === table.id ? imported : null;
 
   return (
     <div className="page files bases">
@@ -523,7 +544,7 @@ function Loaded({
           )}
         </div>
       </header>
-      {importedResult !== undefined && (
+      {importedResult !== null && (
         <p className="files__meta" role="status">
           {t("base.imported", { created: importedResult.created, skipped: importedResult.skipped })}
         </p>

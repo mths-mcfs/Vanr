@@ -236,6 +236,12 @@ async function createWithRows(
 
 // ---------- Shared export preparation ----------
 
+/** Builds a safe export filename stem, truncating by Unicode code points so UTF-16 surrogate pairs are never split. */
+export function exportBaseName(title: string | null | undefined): string {
+  const cleaned = (title ?? "database").replace(/[^\p{L}\p{N} _-]+/gu, "").trim();
+  return Array.from(cleaned).slice(0, 80).join("").trim() || "database";
+}
+
 async function prepareExport(deps: AppDeps, table: TableRow, view: ViewRow | null) {
   const fresh = await refreshVolatile(deps, table);
   if (fresh.calcDoneVersion < fresh.calcVersion) await scheduleRecalc(deps, fresh.id);
@@ -248,37 +254,41 @@ async function prepareExport(deps: AppDeps, table: TableRow, view: ViewRow | nul
   ].filter((d) => !hidden.has(d.id) || d.id === fresh.titlePropId);
   const title = defs.find((d) => d.id === fresh.titlePropId);
   const cols = title ? [title, ...defs.filter((d) => d !== title)] : defs;
-  const names = await namesOf(deps.db, fresh.workspaceId);
   const filter = effectiveFilter(cfg, fresh.defs);
-  const [db] = await deps.db
-    .select({ title: dbDatabases.title })
-    .from(dbDatabases)
-    .where(eq(dbDatabases.id, fresh.databaseId));
-  const baseName =
-    (db?.title ?? "database")
-      .replace(/[^\p{L}\p{N} _-]+/gu, "")
-      .trim()
-      .slice(0, 80) || "database";
-  return { table: fresh, cfg, cols, names, filter, baseName };
+  return { table: fresh, cfg, cols, filter };
 }
 
 /** The source's CSV: in the order, the filter and the columns of the view, if there is one. */
 export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
-  const { table: fresh, cfg, cols, names, filter, baseName } = await prepareExport(deps, table, view);
-  const lines: string[][] = [cols.map((d) => d.name)];
-  let cursor: string | null = null;
-  do {
-    const page = await queryRows(
-      deps.db,
-      fresh,
-      { filter, sorts: cfg.sorts, limit: 500, cursor },
-      { now: deps.now().getTime(), me },
-    );
-    // a relation goes out as the titles of the linked rows (an id says nothing in a spreadsheet)
-    const linked = await linkedTitles(deps.db, fresh, page.rows);
-    for (const r of page.rows) lines.push(cols.map((d) => cellText(d, r, names, linked)));
-    cursor = page.nextCursor;
-  } while (cursor);
+  const { table: fresh, cfg, cols, filter } = await prepareExport(deps, table, view);
+  const now = deps.now().getTime();
+  // Read all pages, actor names, and linked titles under a single REPEATABLE READ READ ONLY snapshot so
+  // concurrent inserts/deletes between 500-row pages can never skip or duplicate rows.
+  const { baseName, lines } = await deps.db.transaction(
+    async (tx) => {
+      const names = await namesOf(tx, fresh.workspaceId);
+      const [db] = await tx
+        .select({ title: dbDatabases.title })
+        .from(dbDatabases)
+        .where(eq(dbDatabases.id, fresh.databaseId));
+      const out: string[][] = [cols.map((d) => d.name)];
+      let cursor: string | null = null;
+      do {
+        const page = await queryRows(
+          tx,
+          fresh,
+          { filter, sorts: cfg.sorts, limit: 500, cursor },
+          { now, me },
+        );
+        // a relation goes out as the titles of the linked rows (an id says nothing in a spreadsheet)
+        const linked = await linkedTitles(tx, fresh, page.rows);
+        for (const r of page.rows) out.push(cols.map((d) => cellText(d, r, names, linked)));
+        cursor = page.nextCursor;
+      } while (cursor);
+      return { baseName: exportBaseName(db?.title), lines: out };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
   return { fileName: `${baseName}.csv`, csv: toCsv(lines) };
 }
 
@@ -339,10 +349,9 @@ function xlsxCellValue(
 export function safeExcelSheetName(raw: string, fallback = "Data"): string {
   const cleaned = raw
     .replace(/[[\]:*?/\\]/g, " ")
-    .trim()
+    .replace(/^[\s']+|[\s']+$/g, "")
     .slice(0, 31)
-    .replace(/^'+|'+$/g, "")
-    .trim();
+    .replace(/^[\s']+|[\s']+$/g, "");
   if (!cleaned) return fallback;
   if (/^history$/i.test(cleaned)) return `${cleaned} (1)`;
   return cleaned;
@@ -350,37 +359,54 @@ export function safeExcelSheetName(raw: string, fallback = "Data"): string {
 
 /** The source's XLSX workbook: typed numbers/booleans/dates/text with formula-injection protection. */
 export async function exportXlsx(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
-  const { table: fresh, cfg, cols, names, filter, baseName } = await prepareExport(deps, table, view);
+  const { table: fresh, cfg, cols, filter } = await prepareExport(deps, table, view);
   const wb = new ExcelJS.Workbook();
   wb.creator = "Vanr";
-  const sheetName = safeExcelSheetName(baseName, "Data");
-  const ws = wb.addWorksheet(sheetName);
+  const now = deps.now().getTime();
 
-  const headerRow = ws.addRow(cols.map((d) => protectCell(d.name)));
-  headerRow.font = { bold: true };
+  // Read all pages, actor names, and linked titles under a single REPEATABLE READ READ ONLY snapshot so
+  // concurrent inserts/deletes between 500-row pages can never skip or duplicate rows.
+  const baseName = await deps.db.transaction(
+    async (tx) => {
+      const names = await namesOf(tx, fresh.workspaceId);
+      const [db] = await tx
+        .select({ title: dbDatabases.title })
+        .from(dbDatabases)
+        .where(eq(dbDatabases.id, fresh.databaseId));
+      const stem = exportBaseName(db?.title);
+      const sheetName = safeExcelSheetName(stem, "Data");
+      const ws = wb.addWorksheet(sheetName);
 
-  let cursor: string | null = null;
-  do {
-    const page = await queryRows(
-      deps.db,
-      fresh,
-      { filter, sorts: cfg.sorts, limit: 500, cursor },
-      { now: deps.now().getTime(), me },
-    );
-    const linked = await linkedTitles(deps.db, fresh, page.rows);
-    for (const r of page.rows) {
-      const cells = cols.map((d) => xlsxCellValue(d, r, names, linked));
-      const added = ws.addRow(cells.map((c) => c.value));
-      cells.forEach((cell, idx) => {
-        if (cell.numFmt) added.getCell(idx + 1).numFmt = cell.numFmt;
+      const headerRow = ws.addRow(cols.map((d) => protectCell(d.name)));
+      headerRow.font = { bold: true };
+
+      let cursor: string | null = null;
+      do {
+        const page = await queryRows(
+          tx,
+          fresh,
+          { filter, sorts: cfg.sorts, limit: 500, cursor },
+          { now, me },
+        );
+        const linked = await linkedTitles(tx, fresh, page.rows);
+        for (const r of page.rows) {
+          const cells = cols.map((d) => xlsxCellValue(d, r, names, linked));
+          const added = ws.addRow(cells.map((c) => c.value));
+          cells.forEach((cell, idx) => {
+            if (cell.numFmt) added.getCell(idx + 1).numFmt = cell.numFmt;
+          });
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+
+      cols.forEach((d, idx) => {
+        ws.getColumn(idx + 1).width = Math.min(48, Math.max(12, d.name.length + 4));
       });
-    }
-    cursor = page.nextCursor;
-  } while (cursor);
 
-  cols.forEach((d, idx) => {
-    ws.getColumn(idx + 1).width = Math.min(48, Math.max(12, d.name.length + 4));
-  });
+      return stem;
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 
   const buf = await wb.xlsx.writeBuffer();
   const bytes = new Uint8Array(buf instanceof ArrayBuffer ? buf : (buf as Uint8Array));
@@ -915,11 +941,10 @@ const EMPTY_XLSX_CELL: XlsxCell = { kind: "empty", text: "" };
 /** True when an Excel number format string includes time components (h, s, AM/PM, or elapsed [m]). */
 export function numFmtHasTime(numFmt: string | undefined): boolean {
   if (!numFmt) return false;
-  const primary = numFmt.split(";")[0] ?? "";
-  const stripped = primary
-    .replace(/"[^"]*"/g, "")
-    .replace(/\\./g, "")
-    .replace(/\[(?!(?:h+|m+|s+)\])[^\]]*\]/gi, "");
+  // Strip quoted literals and backslash/underscore escapes before splitting on `;` so semicolons
+  // inside literals or escapes (e.g. `"Dia; "yyyy-mm-dd hh:mm:ss`) don't truncate the primary section.
+  const primary = numFmt.replace(/"[^"]*"|\\.|_./gu, "").split(";")[0] ?? "";
+  const stripped = primary.replace(/\[(?!(?:h+|m+|s+)\])[^\]]*\]/gi, "");
   return /(?:[hs]|am\/pm|a\/p|\[m+\])/i.test(stripped);
 }
 
@@ -983,22 +1008,28 @@ function excelCellToTyped(cell: ExcelJS.Cell, depth = 0): XlsxCell {
         }
       }
       return EMPTY_XLSX_CELL;
-    case ExcelJS.ValueType.Formula:
-      if (typeof value === "object" && "result" in value && value.result !== undefined) {
-        const res = value.result as unknown;
-        if (typeof res === "number" && Number.isFinite(res)) {
-          return { kind: "number", text: String(res), numberValue: res };
-        }
-        if (typeof res === "boolean") {
-          return { kind: "boolean", text: res ? "true" : "false", booleanValue: res };
-        }
-        if (res instanceof Date) return dateToXlsxCell(res, cell.numFmt);
-        if (typeof res === "string") return stringToXlsxCell(res);
-        if (res && typeof res === "object" && "richText" in res && Array.isArray(res.richText)) {
-          return richTextToXlsxCell(res.richText as { text?: string }[]);
-        }
+    case ExcelJS.ValueType.Formula: {
+      // ExcelJS 4.4.0 omits falsy cached results (`0`, `false`) from `cell.value`,
+      // whereas `cell.result` preserves them.
+      const res: unknown =
+        cell.result !== undefined
+          ? cell.result
+          : typeof value === "object" && "result" in value
+            ? value.result
+            : undefined;
+      if (typeof res === "number" && Number.isFinite(res)) {
+        return { kind: "number", text: String(res), numberValue: res };
+      }
+      if (typeof res === "boolean") {
+        return { kind: "boolean", text: res ? "true" : "false", booleanValue: res };
+      }
+      if (res instanceof Date) return dateToXlsxCell(res, cell.numFmt);
+      if (typeof res === "string") return stringToXlsxCell(res);
+      if (res && typeof res === "object" && "richText" in res && Array.isArray(res.richText)) {
+        return richTextToXlsxCell(res.richText as { text?: string }[]);
       }
       return EMPTY_XLSX_CELL;
+    }
   }
 
   // Fallback for any synthetic cell value whose runtime JS type is known.
@@ -1055,7 +1086,12 @@ function inferXlsxColumns(
     if (cells.every((c) => c.kind === "string")) {
       const values = cells.map((c) => c.text.trim()).filter(Boolean);
       const distinct = [...new Set(values)];
+      // Stay "text" if distinct values collide case-insensitively (e.g. "SKU-A" vs "sku-a")
+      // because `parsePropText` matches select options case-insensitively and would collapse casing.
+      const normalizedCount = new Set(distinct.map((v) => v.toLowerCase())).size;
       if (
+        distinct.length > 0 &&
+        normalizedCount === distinct.length &&
         distinct.length <= 25 &&
         distinct.every((v) => v.length <= 100 && !v.includes(",")) &&
         values.length >= distinct.length * 2
@@ -1195,11 +1231,14 @@ export async function parseXlsxGrid(
   const [headerRow = [], ...dataRows] = typedRows;
   const header = headerRow.map((cell) => cell.text);
   // If data rows extend past row 1's headers, pad the header row with deterministic unique column names
-  // so trailing columns are never silently dropped on import.
+  // normalized the same way `matchHeader` compares them so trailing columns never collide or get dropped.
   if (header.length < maxCol) {
     const missingPlaceholders: string[] = [];
     for (let i = header.length; i < maxCol; i++) missingPlaceholders.push(`Column ${i + 1}`);
-    const paddedNames = uniqueNames(missingPlaceholders, header);
+    const paddedNames = uniqueNames(
+      missingPlaceholders,
+      header.map((h) => h.trim()),
+    );
     header.push(...paddedNames);
   }
   return { header, rows: dataRows };
@@ -1222,7 +1261,7 @@ export async function importXlsx(deps: AppDeps, table: TableRow, bytes: Uint8Arr
   const inferred = inferXlsxColumns(header, rows, newOptionId);
   const names = uniqueNames(
     missing.map((m) => m.name || `Column ${m.i + 1}`),
-    table.defs.map((d) => d.name),
+    table.defs.map((d) => d.name.trim()),
   );
   const added: PropDef[] = missing.map((m, k) => {
     const col = inferred[m.i];
@@ -1235,6 +1274,16 @@ export async function importXlsx(deps: AppDeps, table: TableRow, bytes: Uint8Arr
     };
   });
   const cols = header.map((_, i) => matched[i] ?? added[missing.findIndex((m) => m.i === i)] ?? null);
+  const seenPropIds = new Set<string>();
+  for (const col of cols) {
+    if (!col) continue;
+    if (seenPropIds.has(col.id)) {
+      throw new HttpError(400, "base.xlsx_duplicate_column", `Duplicate column header "${col.name}"`, {
+        column: col.name,
+      });
+    }
+    seenPropIds.add(col.id);
+  }
   const textRows = rows.map((r) => r.map((c) => c.text));
   const defs = addMissingOptions([...table.defs, ...added], cols, textRows);
   let skipped = 0;

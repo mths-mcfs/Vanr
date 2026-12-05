@@ -228,6 +228,25 @@ describe("drive-artifacts pure binary writers", () => {
     );
     expect(historyWb.worksheets.map((s) => s.name)).toEqual(["History (1)", "history (1) 2"]);
     expect(historyWb.worksheets[0]?.getRow(2).getCell(1).value).toBe("Created");
+
+    // Nested whitespace + apostrophes at sheet name edges are stripped in one pass while keeping internal apostrophes
+    const quoteArtifact = await generateArtifact({
+      format: "xlsx",
+      title: "Apostrophes",
+      sheets: [
+        { name: "' 'Resumo' '", columns: ["Item"], rows: [["OK"]] },
+        { name: "O'Brien", columns: ["Item"], rows: [["OK"]] },
+        { name: "' 'History' '", columns: ["Item"], rows: [["OK"]] },
+      ],
+    });
+    const quoteWb = new ExcelJS.Workbook();
+    await quoteWb.xlsx.load(
+      quoteArtifact.bytes.buffer.slice(
+        quoteArtifact.bytes.byteOffset,
+        quoteArtifact.bytes.byteOffset + quoteArtifact.bytes.byteLength,
+      ) as ArrayBuffer,
+    );
+    expect(quoteWb.worksheets.map((s) => s.name)).toEqual(["Resumo", "O'Brien", "History (1)"]);
   });
 
   test("enforces strict bounds on pages, bytes, filenames, and invalid specs", async () => {

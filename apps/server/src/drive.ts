@@ -56,6 +56,11 @@ export async function workspaceDriveUsageBytes(db: Db, workspaceId: string): Pro
   return Number.isFinite(total) ? total : 0;
 }
 
+/** Serializes workspace Drive quota checks/writes before locking individual file rows (prevents AB/BA deadlocks). */
+export async function lockDriveQuota(db: Db, workspaceId: string): Promise<void> {
+  await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`drive-quota:${workspaceId}`}, 0))`);
+}
+
 async function assertDriveQuota(
   db: Db,
   deps: DriveQuotaDeps,
@@ -65,9 +70,7 @@ async function assertDriveQuota(
 ): Promise<void> {
   if (incomingBytes <= 0) return;
   const quotaBytes = workspaceDriveQuotaBytes(deps);
-  if (lock) {
-    await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`drive-quota:${workspaceId}`}, 0))`);
-  }
+  if (lock) await lockDriveQuota(db, workspaceId);
   const usedBytes = await workspaceDriveUsageBytes(db, workspaceId);
   if (usedBytes + incomingBytes > quotaBytes) {
     throw new HttpError(413, "drive.quota_exceeded", "Workspace Drive storage quota exceeded", {
@@ -529,9 +532,7 @@ export async function trashFile(deps: AppDeps, row: FileRow, by: ActorRef): Prom
 
 export async function restoreFile(deps: AppDeps, row: FileRow): Promise<FileRow> {
   const updated = await deps.db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`drive-quota:${row.workspaceId}`}, 0))`,
-    );
+    await lockDriveQuota(tx, row.workspaceId);
     const [current] = await tx.select().from(files).where(eq(files.id, row.id));
     if (!current) throw notFound("File not found");
     if (current.deletedAt !== null) {

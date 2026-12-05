@@ -469,10 +469,18 @@ describe("bi-engine", () => {
     expect(res.rows.map((r) => r[rightKeyOf("c_region")])).toEqual(["North", null]);
   });
 
-  test("biResultToXlsx normalizes reserved Excel worksheet name History", () => {
+  test("biResultToXlsx normalizes reserved Excel worksheet name History and strips edge apostrophes/spaces in one pass", () => {
     const res = runBiQuery({ primary: ordersDataset });
-    const xlsx = biResultToXlsx(res, "History");
-    const raw = new TextDecoder().decode(xlsx);
-    expect(raw).toContain('name="History (1)"');
+    const historyXml = new TextDecoder().decode(biResultToXlsx(res, "History"));
+    expect(historyXml).toContain('name="History (1)"');
+
+    const nestedQuotesXml = new TextDecoder().decode(biResultToXlsx(res, "' 'Resumo' '"));
+    expect(nestedQuotesXml).toContain('name="Resumo"');
+
+    const internalQuoteXml = new TextDecoder().decode(biResultToXlsx(res, "O'Brien"));
+    expect(internalQuoteXml).toContain('name="O&apos;Brien"');
+
+    const quotedHistoryXml = new TextDecoder().decode(biResultToXlsx(res, "' 'History' '"));
+    expect(quotedHistoryXml).toContain('name="History (1)"');
   });
 });

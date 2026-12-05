@@ -3,6 +3,7 @@
 // conflict. Changes announce themselves on the workspace's socket. Never part of the production build.
 import type * as T from "@vanr/contract";
 import { keyBetween } from "@vanr/engine/bases/position";
+import { biResultToXlsx } from "../src/areas/files/bases/bi-engine.ts";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type FakeRow = Omit<T.BaseRow, "computed"> & { body: string };
@@ -524,26 +525,55 @@ export class FakeBases {
           ),
         }),
       ),
-      exportBaseTableXlsx: inBase(() => ({
-        status: 200,
-        body: null,
-        bytes: {
-          data: new Uint8Array([0x50, 0x4b, 0x03, 0x04]),
-          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        },
-      })),
+      exportBaseTableXlsx: inBase((base) => {
+        const rows = base.rows.map((row) => ({
+          name: String(row.props[base.table.titlePropId] ?? ""),
+        }));
+        return {
+          status: 200,
+          body: null,
+          bytes: {
+            data: biResultToXlsx(
+              {
+                columns: [{ key: "name", label: "Name", source: "primary", type: "text" }],
+                rows,
+                totalResultRows: rows.length,
+                partialSources: [],
+                truncated: false,
+                joinTruncated: false,
+              },
+              base.title,
+            ),
+            type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          },
+        };
+      }),
+      importBaseTable: inBase((base, params, user) => {
+        const csv = text(params.csv)?.trim() ?? "";
+        if (csv === "") return fail(400, "base.csv_empty", "Can't read this CSV");
+        const lines = csv.split(/\r?\n/).filter((line) => line.trim() !== "");
+        const dataLines = lines.slice(1);
+        for (const line of dataLines) {
+          const title = (line.split(",")[0] ?? "").trim() || "Imported row";
+          this.row(base, { [base.table.titlePropId]: title }, me(user));
+        }
+        this.touched(base, "base.rows");
+        return reply(200, { created: dataLines.length, skipped: 0, addedProps: [], table: base.table });
+      }),
       importBaseXlsx: within((scope, params, raw) => {
         const title = text(params.title)?.trim();
         if (title === undefined || title === "") return fail(400, "invalid_request", "Invalid title");
         const size = raw instanceof Blob ? raw.size : raw instanceof Uint8Array ? raw.byteLength : 0;
         if (size === 0) return fail(400, "base.xlsx_empty", "This spreadsheet is empty");
         const base = this.make(scope.workspaceId, title, me(scope.user));
+        this.row(base, { [base.table.titlePropId]: "Imported row" }, me(scope.user));
         this.host.emit(scope.workspaceId, { type: "base.created", baseId: base.id });
         return reply(201, this.detail(base));
       }),
-      importBaseTableXlsx: inBase((base, _params, _user, raw) => {
+      importBaseTableXlsx: inBase((base, _params, user, raw) => {
         const size = raw instanceof Blob ? raw.size : raw instanceof Uint8Array ? raw.byteLength : 0;
         if (size === 0) return fail(400, "base.xlsx_empty", "This spreadsheet is empty");
+        this.row(base, { [base.table.titlePropId]: "Imported row" }, me(user));
         this.touched(base, "base.rows");
         return reply(200, { created: 1, skipped: 0, addedProps: [], table: base.table });
       }),
