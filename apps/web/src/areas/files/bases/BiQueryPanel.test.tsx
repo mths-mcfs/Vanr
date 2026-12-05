@@ -209,4 +209,52 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
       expect(queriedTables).toContain(tasks.table.id);
     });
   });
+
+  test("switches secondary Base without re-selecting previous secondary join keys while the new dataset loads", async () => {
+    const server = newServer();
+    const ana = { type: "person" as const, id: "usr_ana" };
+    const tasks = server.bases.bases[0];
+    const projects = server.bases.bases[1];
+    if (!tasks || !projects) throw new Error("missing seeded bases");
+
+    // Third base matches Tasks only by column name ("Hours"), whereas Projects links via a relation to Tasks.
+    const notes = server.bases.make("workspace_birchwood", "Notes", ana, [
+      { id: "hours", name: "Hours", type: "number" },
+    ]);
+    const notesTitleDef = notes.table.defs[0];
+    if (notesTitleDef) notesTitleDef.name = "Note";
+    server.bases.row(notes, { [notes.table.titlePropId]: "Sprint 1", hours: 2 }, ana);
+
+    const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
+    await screen.findByRole("table", { name: "Grid" });
+
+    await app.user.click(screen.getByRole("button", { name: "Analytics (BI)" }));
+    const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
+    await within(dialog).findByRole("table");
+
+    // 1. Join with Notes -> picks name-matched Hours pair (left:hours / right:hours).
+    const secondarySelect = within(dialog).getByLabelText("Join with base");
+    await app.user.selectOptions(secondarySelect, notes.id);
+    await waitFor(() => {
+      expect((within(dialog).getByLabelText("Left key") as HTMLSelectElement).value).toBe("left:hours");
+      expect((within(dialog).getByLabelText("Right key") as HTMLSelectElement).value).toBe("right:hours");
+    });
+
+    // 2. Hold Projects load and switch secondary Base from Notes to Projects.
+    //    Stale Notes dataset must immediately clear so join keys are NOT re-populated from Notes.
+    const pendingProjects = server.hold("getBase");
+    await app.user.selectOptions(secondarySelect, projects.id);
+    await waitFor(() => {
+      expect(within(dialog).queryByLabelText("Left key")).toBeNull();
+    });
+
+    // 3. Release Projects load -> coordinated join keys pick the Tasks<->Projects relation pair.
+    pendingProjects.release();
+    await waitFor(() => {
+      expect((within(dialog).getByLabelText("Left key") as HTMLSelectElement).value).toBe(
+        `left:${tasks.table.titlePropId}`,
+      );
+      expect((within(dialog).getByLabelText("Right key") as HTMLSelectElement).value).toBe("right:tasks");
+    });
+  });
 });

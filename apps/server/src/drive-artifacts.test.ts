@@ -343,6 +343,23 @@ describe("drive-artifacts pure binary writers", () => {
         blocks: [{ type: "table", headers: ["Col"], rows: [[giantCell]] }],
       }),
     ).rejects.toMatchObject({ status: 400, code: "artifact.row_too_tall" });
+
+    // Single PPTX table row (or header) exceeding continuation slide usable height rejected cleanly
+    const tallPptxCell = `${"A\n".repeat(99)}A`;
+    await expect(
+      generateArtifact({
+        format: "pptx",
+        title: "Tall PPTX row",
+        slides: [{ title: "Slide 1", table: { headers: ["Col"], rows: [[tallPptxCell]] } }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.row_too_tall" });
+    await expect(
+      generateArtifact({
+        format: "pptx",
+        title: "Tall PPTX header",
+        slides: [{ title: "Slide 1", table: { headers: [`${"H\n".repeat(40)}H`], rows: [["ok"]] } }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "artifact.row_too_tall" });
   });
 
   test("PPTX splits overflowing slide tables across continuation slides and enforces total slide cap", async () => {

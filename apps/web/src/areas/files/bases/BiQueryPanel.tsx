@@ -134,37 +134,92 @@ function useLoadedDataset(
   const client = useVanrClient();
   const [state, setState] = useState<{
     status: "idle" | "loading" | "ready" | "error";
+    workspaceId: string;
+    baseId: string | null;
+    requestedTableId: string | null;
     base: Base | null;
     data: BiDataset | null;
     error: unknown;
-  }>({ status: baseId ? "loading" : "idle", base: null, data: null, error: null });
+  }>({
+    status: baseId ? "loading" : "idle",
+    workspaceId,
+    baseId,
+    requestedTableId,
+    base: null,
+    data: null,
+    error: null,
+  });
 
   useEffect(() => {
     if (!baseId) {
-      setState({ status: "idle", base: null, data: null, error: null });
+      setState({
+        status: "idle",
+        workspaceId,
+        baseId: null,
+        requestedTableId: null,
+        base: null,
+        data: null,
+        error: null,
+      });
       return;
     }
     const controller = new AbortController();
     setState((prev) => ({
       status: "loading",
-      base: prev.base?.id === baseId ? prev.base : null,
-      data:
-        prev.data?.baseId === baseId && (!requestedTableId || prev.data.tableId === requestedTableId)
-          ? prev.data
-          : null,
+      workspaceId,
+      baseId,
+      requestedTableId,
+      base: prev.workspaceId === workspaceId && prev.base?.id === baseId ? prev.base : null,
+      data: null,
       error: null,
     }));
     loadBaseDataset(client, workspaceId, baseId, requestedTableId, cached, controller.signal)
       .then(({ base, dataset }) => {
-        if (!controller.signal.aborted) setState({ status: "ready", base, data: dataset, error: null });
+        if (!controller.signal.aborted) {
+          setState({
+            status: "ready",
+            workspaceId,
+            baseId,
+            requestedTableId,
+            base,
+            data: dataset,
+            error: null,
+          });
+        }
       })
       .catch((error: unknown) => {
-        if (!controller.signal.aborted) setState({ status: "error", base: null, data: null, error });
+        if (!controller.signal.aborted) {
+          setState({
+            status: "error",
+            workspaceId,
+            baseId,
+            requestedTableId,
+            base: null,
+            data: null,
+            error,
+          });
+        }
       });
     return () => controller.abort();
   }, [client, workspaceId, baseId, requestedTableId, cached]);
 
-  return state;
+  if (!baseId) {
+    return { status: "idle" as const, base: null, data: null, error: null };
+  }
+  const matchesRequest =
+    state.workspaceId === workspaceId &&
+    state.baseId === baseId &&
+    state.requestedTableId === requestedTableId &&
+    (state.data === null || state.data.baseId === baseId);
+  if (!matchesRequest) {
+    return {
+      status: "loading" as const,
+      base: state.workspaceId === workspaceId && state.base?.id === baseId ? state.base : null,
+      data: null,
+      error: null,
+    };
+  }
+  return { status: state.status, base: state.base, data: state.data, error: state.error };
 }
 
 function formatCell(value: BiValue | undefined, locale: string, emptyLabel: string): string {
@@ -234,6 +289,11 @@ export default function BiQueryPanel({
   );
   const primary = primaryState.data;
   const secondary = secondaryId ? secondaryState.data : null;
+  const primaryReady = primaryState.status === "ready" && primary !== null && primary.baseId === primaryId;
+  const secondaryReady =
+    secondaryId === ""
+      ? secondary === null
+      : secondaryState.status === "ready" && secondary !== null && secondary.baseId === secondaryId;
 
   const loading =
     primaryState.status === "loading" || (secondaryId !== "" && secondaryState.status === "loading");
@@ -248,16 +308,16 @@ export default function BiQueryPanel({
 
   // Coordinate default join keys as a single matched pair (preferring relation links, then matching names).
   useEffect(() => {
-    if (!primary || !secondary) return;
+    if (!primaryReady || !secondaryReady || !primary || !secondary) return;
     const picked = pickDefaultJoinKeys(primary, secondary, leftKey, rightKey);
     if (picked.leftKey !== leftKey) setLeftKey(picked.leftKey);
     if (picked.rightKey !== rightKey) setRightKey(picked.rightKey);
-  }, [primary, secondary, leftKey, rightKey]);
+  }, [primaryReady, secondaryReady, primary, secondary, leftKey, rightKey]);
 
   // Prune stale column references when switching/clearing secondary Base or changing tables,
   // while preserving every still-valid primary selection.
   useEffect(() => {
-    if (loading || !primary) return;
+    if (loading || !primaryReady || !secondaryReady || !primary) return;
     const validKeys = new Set(allColumns.map((c) => c.key));
     setFilters((prev) => {
       const next = prev.filter((f) => validKeys.has(f.column));
@@ -272,7 +332,7 @@ export default function BiQueryPanel({
     } else if (aggCol !== "" && !validKeys.has(aggCol)) {
       setAggCol("");
     }
-  }, [loading, primary, allColumns, groupBy, aggFn, aggCol]);
+  }, [loading, primaryReady, secondaryReady, primary, allColumns, groupBy, aggFn, aggCol]);
 
   const result: BiResult | null = useMemo(() => {
     if (!primary) return null;
@@ -309,9 +369,9 @@ export default function BiQueryPanel({
 
   // Prune stale sortCol once active datasets settle while keeping valid primary or aggregate sorts.
   useEffect(() => {
-    if (loading || !result || sortCol === "") return;
+    if (loading || !primaryReady || !secondaryReady || !result || sortCol === "") return;
     if (!result.columns.some((c) => c.key === sortCol)) setSortCol("");
-  }, [loading, result, sortCol]);
+  }, [loading, primaryReady, secondaryReady, result, sortCol]);
 
   const chartSeries = useMemo(() => {
     if (!result || result.rows.length === 0) return null;
@@ -398,6 +458,7 @@ export default function BiQueryPanel({
                       onChange={(event) => {
                         setPrimaryTableId(event.target.value);
                         setLeftKey("");
+                        setRightKey("");
                       }}
                     >
                       {primaryState.base.tables.map((tbl) => (
@@ -441,6 +502,7 @@ export default function BiQueryPanel({
                       value={secondary?.tableId ?? secondaryTableId}
                       onChange={(event) => {
                         setSecondaryTableId(event.target.value);
+                        setLeftKey("");
                         setRightKey("");
                       }}
                     >

@@ -857,10 +857,18 @@ function paginatePptxTable(
   table: NonNullable<z.infer<typeof pptxSlideSchema>["table"]>,
   firstTableY: number,
 ): { firstSlideRows: string[][]; continuationChunks: string[][][] } {
+  const contUsableH = PPTX_SLIDE_BOTTOM_IN - PPTX_CONT_TABLE_Y_IN;
   const colCount = Math.max(1, table.headers.length);
   const headerH = estimatePptxRowHeightIn(table.headers, colCount, true);
+  if (headerH > contUsableH) {
+    throw new HttpError(
+      400,
+      "artifact.row_too_tall",
+      "Table header row exceeds the usable height of a single PPTX slide",
+    );
+  }
   const firstBudget = PPTX_SLIDE_BOTTOM_IN - firstTableY - headerH;
-  const contBudget = PPTX_SLIDE_BOTTOM_IN - PPTX_CONT_TABLE_Y_IN - headerH;
+  const contBudget = contUsableH - headerH;
 
   if (table.rows.length === 0) {
     return firstBudget >= 0
@@ -868,12 +876,25 @@ function paginatePptxTable(
       : { firstSlideRows: [], continuationChunks: [[]] };
   }
 
+  const rowHeights = table.rows.map((row, rowIdx) => {
+    const h = estimatePptxRowHeightIn(row, colCount, false);
+    if (headerH + h > contUsableH || h > contBudget) {
+      throw new HttpError(
+        400,
+        "artifact.row_too_tall",
+        `Table row ${rowIdx + 1} with repeated header exceeds the usable height of a single PPTX slide`,
+        { row: rowIdx + 1 },
+      );
+    }
+    return h;
+  });
+
   const firstSlideRows: string[][] = [];
   let idx = 0;
   let used = 0;
   while (idx < table.rows.length) {
     const row = table.rows[idx] as string[];
-    const h = estimatePptxRowHeightIn(row, colCount, false);
+    const h = rowHeights[idx] as number;
     if (used + h > firstBudget) break;
     firstSlideRows.push(row);
     used += h;
@@ -886,8 +907,8 @@ function paginatePptxTable(
     let chunkUsed = 0;
     while (idx < table.rows.length) {
       const row = table.rows[idx] as string[];
-      const h = estimatePptxRowHeightIn(row, colCount, false);
-      if (chunk.length > 0 && chunkUsed + h > contBudget) break;
+      const h = rowHeights[idx] as number;
+      if (chunkUsed + h > contBudget) break;
       chunk.push(row);
       chunkUsed += h;
       idx += 1;

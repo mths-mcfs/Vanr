@@ -406,6 +406,124 @@ function mergeRangeCellCount(ref: string, limits: XlsxLimits): number | null {
   return span > limits.maxTotalCells ? null : span;
 }
 
+const MERGE_CELL_OPEN_RE = /<(?:[a-z_][a-z0-9_.-]*:)?mergeCell(?=[\s/>]|$)/gi;
+const XML_ATTR_NAME_RE = /[a-z_:][a-z0-9_.:-]*/iy;
+const TRAILING_TAG_NAME_RE = /^<(?:[a-z_][a-z0-9_.-]*:)?[a-z0-9_.-]*$/i;
+
+/**
+ * Tokenizes `<mergeCell ...>` start/empty-element tags across streaming XML chunks.
+ * Uses quote-aware attribute parsing so attributes like `data-ref="A1:A1"`, quoted `>` characters,
+ * or embedded `ref="..."` values inside other attributes can never mask the real `ref` attribute.
+ */
+function scanMergeCellRefs(
+  combined: string,
+  final: boolean,
+): { refs: string[]; tail: string; invalid: boolean } {
+  const refs: string[] = [];
+  let searchFrom = 0;
+
+  while (searchFrom < combined.length) {
+    MERGE_CELL_OPEN_RE.lastIndex = searchFrom;
+    const openMatch = MERGE_CELL_OPEN_RE.exec(combined);
+    if (!openMatch) break;
+
+    const tagStart = openMatch.index;
+    let pos = tagStart + openMatch[0].length;
+    const tagRefs: string[] = [];
+    let closed = false;
+
+    while (pos < combined.length) {
+      while (pos < combined.length && /\s/.test(combined[pos] ?? "")) pos += 1;
+      if (pos >= combined.length) break;
+
+      const ch = combined[pos];
+      if (ch === ">") {
+        pos += 1;
+        closed = true;
+        break;
+      }
+      if (ch === "/") {
+        if (pos + 1 >= combined.length) {
+          if (!final) {
+            const tail = combined.slice(tagStart);
+            return { refs, tail, invalid: tail.length > 4096 };
+          }
+          return { refs, tail: "", invalid: true };
+        }
+        if (combined[pos + 1] !== ">") return { refs, tail: "", invalid: true };
+        pos += 2;
+        closed = true;
+        break;
+      }
+
+      XML_ATTR_NAME_RE.lastIndex = pos;
+      const nameMatch = XML_ATTR_NAME_RE.exec(combined);
+      if (!nameMatch) return { refs, tail: "", invalid: true };
+      const attrName = nameMatch[0];
+      pos += attrName.length;
+
+      if (pos >= combined.length && !final) break;
+
+      while (pos < combined.length && /\s/.test(combined[pos] ?? "")) pos += 1;
+      if (pos >= combined.length) break;
+      if (combined[pos] !== "=") return { refs, tail: "", invalid: true };
+      pos += 1;
+
+      while (pos < combined.length && /\s/.test(combined[pos] ?? "")) pos += 1;
+      if (pos >= combined.length) break;
+      const quote = combined[pos];
+      if (quote !== '"' && quote !== "'") return { refs, tail: "", invalid: true };
+      pos += 1;
+
+      const closeQuote = combined.indexOf(quote, pos);
+      if (closeQuote === -1) {
+        if (!final) {
+          const tail = combined.slice(tagStart);
+          return { refs, tail, invalid: tail.length > 4096 };
+        }
+        return { refs, tail: "", invalid: true };
+      }
+
+      const attrValue = combined.slice(pos, closeQuote);
+      pos = closeQuote + 1;
+
+      if (pos < combined.length && !/[\s/>]/.test(combined[pos] ?? "")) {
+        return { refs, tail: "", invalid: true };
+      }
+
+      const colon = attrName.lastIndexOf(":");
+      const localName = (colon >= 0 ? attrName.slice(colon + 1) : attrName).toLowerCase();
+      if (localName === "ref") {
+        tagRefs.push(attrValue);
+      }
+    }
+
+    if (!closed) {
+      if (!final) {
+        const tail = combined.slice(tagStart);
+        return { refs, tail, invalid: tail.length > 4096 };
+      }
+      return { refs, tail: "", invalid: true };
+    }
+
+    if (tagRefs.length !== 1) return { refs, tail: "", invalid: true };
+    refs.push(tagRefs[0] as string);
+    searchFrom = pos;
+  }
+
+  if (!final) {
+    const lastLt = combined.lastIndexOf("<");
+    if (lastLt >= searchFrom) {
+      const trailing = combined.slice(lastLt);
+      if (trailing.length <= 128 && TRAILING_TAG_NAME_RE.test(trailing)) {
+        return { refs, tail: trailing, invalid: false };
+      }
+    }
+  }
+
+  return { refs, tail: "", invalid: false };
+}
+
 /**
  * Streaming pre-flight check on an uploaded `.xlsx` archive before handing it to ExcelJS.
  * Rejects non-ZIP files, path traversal entries, zip bombs (both header-declared and chunked stream-inflated),
@@ -504,26 +622,14 @@ function inspectXlsxZip(bytes: Uint8Array, limits: XlsxLimits): void {
           xmlTail = slice.slice(-24);
 
           if (isSheetXml) {
-            const combined = mergeTail + text;
-            const lastOpen = combined.lastIndexOf("<");
-            const lastClose = combined.lastIndexOf(">");
-            let scanEnd = combined.length;
-            if (!final && lastOpen > lastClose) {
-              scanEnd = lastOpen;
-              mergeTail = combined.slice(lastOpen);
-              if (mergeTail.length > 4096) {
-                fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet XML tag is too large"));
-                entry.terminate();
-                return;
-              }
-            } else {
-              mergeTail = "";
+            const scanned = scanMergeCellRefs(mergeTail + text, final);
+            if (scanned.invalid) {
+              fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet merged cell markup is invalid"));
+              entry.terminate();
+              return;
             }
-            const scannable = combined.slice(0, scanEnd);
-            for (const match of scannable.matchAll(/<(?:[a-z0-9_-]+:)?mergeCell\b[^>]*>/gi)) {
-              const tag = match[0];
-              const refMatch = /\bref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-              const ref = refMatch?.[1] ?? refMatch?.[2] ?? "";
+            mergeTail = scanned.tail;
+            for (const ref of scanned.refs) {
               const span = mergeRangeCellCount(ref, limits);
               if (span === null) {
                 fail(

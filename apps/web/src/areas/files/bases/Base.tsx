@@ -728,6 +728,7 @@ function Loaded({
       {biOpen && (
         <Suspense fallback={<ScreenLoading />}>
           <BiQueryPanel
+            key={`${base.id}:${table.id}`}
             workspaceId={workspaceId}
             currentBase={base}
             activeTableId={table.id}

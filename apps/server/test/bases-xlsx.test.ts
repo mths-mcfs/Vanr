@@ -286,28 +286,45 @@ describe("bases XLSX export and import", () => {
 
       // Huge <mergeCell ref="A1:XFD1048576"/> DoS payload rejected before ExcelJS xlsx.load runs.
       const enc = new TextEncoder();
-      const mergeBomb = zipSync({
-        "[Content_Types].xml": enc.encode(
-          '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
-        ),
-        "_rels/.rels": enc.encode(
-          '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
-        ),
-        "xl/workbook.xml": enc.encode(
-          '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
-        ),
-        "xl/_rels/workbook.xml.rels": enc.encode(
-          '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
-        ),
-        "xl/worksheets/sheet1.xml": enc.encode(
-          '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells></worksheet>',
-        ),
-      });
-      const mergeBombRes = await postImport(Buffer.from(mergeBomb).toString("base64"));
-      expect(mergeBombRes.status).toBe(400);
-      expect(mergeBombRes.body.error?.code).toBe("base.xlsx_unsafe");
+      const makeSheetZip = (mergeCellsXml: string) =>
+        zipSync({
+          "[Content_Types].xml": enc.encode(
+            '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+          ),
+          "_rels/.rels": enc.encode(
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+          ),
+          "xl/workbook.xml": enc.encode(
+            '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+          ),
+          "xl/_rels/workbook.xml.rels": enc.encode(
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+          ),
+          "xl/worksheets/sheet1.xml": enc.encode(
+            `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Note</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Ok</t></is></c></row></sheetData>${mergeCellsXml}</worksheet>`,
+          ),
+        });
 
-      // Small valid merged cell range imports cleanly.
+      for (const badMerge of [
+        '<mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells>',
+        '<mergeCells count="1"><mergeCell data-ref="A1:A1" ref="A1:XFD1048576"/></mergeCells>',
+        '<mergeCells count="1"><mergeCell xmlns:x="urn:x" x:ref="A1:B2" ref="A1:XFD1048576"/></mergeCells>',
+        '<mergeCells count="1"><mergeCell foo=\'ref="A1:A1"\' ref="A1:XFD1048576"/></mergeCells>',
+        '<mergeCells count="1"><mergeCell foo="a>b" ref="A1:XFD1048576"/></mergeCells>',
+        '<mergeCells count="1"><mergeCell ref="A1:A1" ref="A1:XFD1048576"/></mergeCells>',
+      ]) {
+        const mergeBombRes = await postImport(Buffer.from(makeSheetZip(badMerge)).toString("base64"));
+        expect(mergeBombRes.status).toBe(400);
+        expect(mergeBombRes.body.error?.code).toBe("base.xlsx_unsafe");
+      }
+
+      // Small valid merged cell range (both with extra non-ref attributes and from ExcelJS) imports cleanly.
+      const extraAttrValid = makeSheetZip(
+        '<mergeCells count="1"><mergeCell data-ref="ignored" ref="A2:B2"/></mergeCells>',
+      );
+      const extraAttrRes = await postImport(Buffer.from(extraAttrValid).toString("base64"));
+      expect(extraAttrRes.status).toBe(200);
+
       const smallMergeWb = new ExcelJS.Workbook();
       const smSheet = smallMergeWb.addWorksheet("Merged");
       smSheet.addRow(["Name", "Note"]);
