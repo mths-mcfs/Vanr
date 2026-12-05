@@ -5,22 +5,33 @@ import type {
   AgentCommandPolicy,
   EnvironmentTarget,
   MoveAgentsResult,
+  RunTerminalInputResult,
+  RunTerminalResizeResult,
+  RunTerminalStatus,
   SandboxSettings,
 } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { RUNNER_PROTOCOL } from "@vanr/engine/runner-protocol";
+import { RUNNER_PROTOCOL, TERMINAL_INPUT_MAX_BYTES } from "@vanr/engine/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
+import { lockActiveAgent } from "../agent-memory";
 import { agentInWorkspace, requireActiveAgent, requireAgentEditor } from "../agents";
 import { type AppDeps, type AppEnv, requireUser } from "../context";
 import { conflict, forbidden, HttpError, notFound, param, readJson } from "../http";
+import { log } from "../logger";
+import { readableRun } from "../run-access";
 import { commandPolicyInput, storedPolicy, workspaceRequiresApproval } from "../runners/approval";
 import { endLiveView, endLiveViewsOf, updateRunnerAccess } from "../runners/browser-live";
 import { closeCloud, cloudUsageOf } from "../runners/cloud";
 import { mintSession, revokeRunner } from "../runners/credentials";
-import { RunnerCallError } from "../runners/hub";
+import {
+  RunnerCallError,
+  type TerminalLiveChunk,
+  type TerminalLiveCloseReason,
+  type TerminalSessionStatus,
+} from "../runners/hub";
 import { installScript, runnerBundle } from "../runners/install";
 import { decideNetwork, toNetworkRequest } from "../runners/network";
 import {
@@ -56,6 +67,7 @@ const {
   sandboxPolicies,
   runnerJobs,
   networkRequests,
+  messages,
 } = schema;
 
 const offline = () => conflict("runner.offline", "The runner is offline");
@@ -785,4 +797,662 @@ export function registerRunners(app: Hono<AppEnv>) {
     });
     return c.json(await sandboxOf(deps, me.workspaceId));
   });
+
+  // ---- live interactive terminal keyboard takeover (run-scoped, D5-1) ----
+
+  /**
+   * Strict operator rule (D5-1): caller must see the run (`readableRun`) AND be either the run's initiator
+   * (`initiatedBy`) or a workspace admin/owner, and must still be permitted to use the owning runner.
+   * Channel viewers and cancel-only users (such as non-admin agent owners) never get keyboard control.
+   */
+  const resolveTerminalAccess = async (
+    deps: AppDeps,
+    me: ReturnType<typeof requireMember>,
+    runId: string,
+    expectedRunnerId?: string | null,
+  ): Promise<{
+    runId: string;
+    agentId: string;
+    agentArchived: boolean;
+    session: TerminalSessionStatus;
+    isAuthorized: boolean;
+  }> => {
+    const run = await readableRun(me.workspaceId, me.userId, runId, deps.db);
+    const nowMs = deps.now().getTime();
+    const session = deps.runners.getTerminalStatus(me.workspaceId, run.id, nowMs);
+    const live = deps.runtime.liveInfo(run.id);
+    let initiatedBy = live?.initiatedBy ?? session.initiatedBy;
+    if (initiatedBy === null && run.sourceMessageId) {
+      const [source] = await deps.db
+        .select({ authorKind: messages.authorKind, authorId: messages.authorId })
+        .from(messages)
+        .where(eq(messages.id, run.sourceMessageId));
+      if (source?.authorKind === "person") initiatedBy = source.authorId;
+    }
+    const isOperator =
+      me.role === "admin" || me.role === "owner" || (initiatedBy !== null && initiatedBy === me.userId);
+    const runnerIdToCheck = expectedRunnerId ?? session.runnerId;
+    let runnerAllowed = true;
+    if (isOperator && runnerIdToCheck) {
+      const [runner] = await deps.db
+        .select({
+          pairedByUserId: runners.pairedByUserId,
+          removedAt: runners.removedAt,
+          revokedAt: runners.revokedAt,
+        })
+        .from(runners)
+        .where(and(eq(runners.id, runnerIdToCheck), eq(runners.workspaceId, me.workspaceId)));
+      runnerAllowed = !!runner && !runner.removedAt && !runner.revokedAt && canUseRunner(me, runner);
+    }
+    const [agentRow] = await deps.db
+      .select({ archivedAt: agents.archivedAt })
+      .from(agents)
+      .where(and(eq(agents.id, run.agentId), eq(agents.workspaceId, me.workspaceId)));
+    const agentArchived = !agentRow || agentRow.archivedAt !== null;
+    return {
+      runId: run.id,
+      agentId: run.agentId,
+      agentArchived,
+      session,
+      isAuthorized: isOperator && runnerAllowed,
+    };
+  };
+
+  const withActiveTerminalAgent = async <T>(
+    deps: AppDeps,
+    workspaceId: string,
+    runId: string,
+    agentId: string,
+    userId: string,
+    target: { attemptId: string | null; runnerId: string | null; leaseId?: string | null },
+    fn: () => T,
+  ): Promise<T> => {
+    try {
+      return await deps.db.transaction(async (tx) => {
+        await lockActiveAgent(tx, agentId);
+        return fn();
+      });
+    } catch (err) {
+      deps.runners.releaseTerminalIfHeldBy(workspaceId, runId, userId, deps.now().getTime(), target);
+      throw err;
+    }
+  };
+
+  const toTerminalStatus = (
+    session: TerminalSessionStatus,
+    userId: string,
+    canTakeover: boolean,
+    callerLeaseId: string | null = null,
+  ): RunTerminalStatus => ({
+    active: session.active,
+    attemptId: session.attemptId,
+    canTakeover,
+    controllerUserId: session.controllerUserId,
+    expiresAt: session.expiresAt,
+    heldByMe:
+      session.controllerUserId === userId &&
+      callerLeaseId !== null &&
+      callerLeaseId.length > 0 &&
+      session.leaseId === callerLeaseId,
+    interactive: session.interactive,
+    reason: session.reason,
+  });
+
+  const terminalLeaseFields = {
+    attemptId: z.string().min(1).max(128),
+    leaseId: z.string().min(1).max(128),
+  };
+
+  app.get(`${WORKSPACE}/runs/:runId/terminal`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { session, isAuthorized, agentArchived } = await resolveTerminalAccess(deps, me, param(c, "runId"));
+    const callerLeaseId = c.req.header("x-terminal-lease-id")?.trim() || null;
+    return c.json(toTerminalStatus(session, me.userId, isAuthorized && !agentArchived, callerLeaseId), 200, {
+      "cache-control": "no-store",
+    });
+  });
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/status`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { session, isAuthorized, agentArchived } = await resolveTerminalAccess(deps, me, param(c, "runId"));
+    const input = await readJson(
+      c,
+      z.object({
+        leaseId: z.string().min(1).max(128).optional(),
+      }),
+    );
+    const callerLeaseId = input.leaseId ?? c.req.header("x-terminal-lease-id")?.trim() ?? null;
+    return c.json(toTerminalStatus(session, me.userId, isAuthorized && !agentArchived, callerLeaseId), 200, {
+      "cache-control": "no-store",
+    });
+  });
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/takeover`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { runId, agentId, agentArchived, session, isAuthorized } = await resolveTerminalAccess(
+      deps,
+      me,
+      param(c, "runId"),
+    );
+    if (!isAuthorized) {
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
+        attemptId: session.attemptId,
+        runnerId: session.runnerId,
+        leaseId: session.leaseId,
+      });
+      throw forbidden();
+    }
+    const input = await readJson(
+      c,
+      z.object({
+        action: z.enum(["acquire", "release"]),
+        ...terminalLeaseFields,
+      }),
+    );
+    const target = { attemptId: input.attemptId, runnerId: session.runnerId };
+    const releaseTarget = { ...target, leaseId: input.leaseId };
+    // Acquiring control of an archived agent's terminal is refused while holding the agent row lock across
+    // the synchronous hub dispatch; releasing stays open.
+    const res =
+      input.action === "acquire"
+        ? await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, releaseTarget, () =>
+            deps.runners.takeoverTerminal(
+              me.workspaceId,
+              runId,
+              me.userId,
+              input.action,
+              input.attemptId,
+              input.leaseId,
+              deps.now().getTime(),
+              target,
+            ),
+          )
+        : deps.runners.takeoverTerminal(
+            me.workspaceId,
+            runId,
+            me.userId,
+            input.action,
+            input.attemptId,
+            input.leaseId,
+            deps.now().getTime(),
+            target,
+          );
+    if (!res.ok) throw conflict(res.code, res.message);
+    log.info("runner.terminal_takeover", {
+      workspaceId: me.workspaceId,
+      runId,
+      operatorId: me.userId,
+      event: input.action,
+      attemptId: res.status.attemptId,
+    });
+    return c.json(
+      toTerminalStatus(
+        res.status,
+        me.userId,
+        input.action === "acquire" || !agentArchived,
+        input.action === "acquire" ? input.leaseId : null,
+      ),
+      200,
+      { "cache-control": "no-store" },
+    );
+  });
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/input`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { runId, agentId, session, isAuthorized } = await resolveTerminalAccess(
+      deps,
+      me,
+      param(c, "runId"),
+    );
+    if (!isAuthorized) {
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
+        attemptId: session.attemptId,
+        runnerId: session.runnerId,
+        leaseId: session.leaseId,
+      });
+      throw forbidden();
+    }
+    const input = await readJson(
+      c,
+      z.object({
+        ...terminalLeaseFields,
+        data: z.string().min(1).max(TERMINAL_INPUT_MAX_BYTES),
+      }),
+    );
+    const bytes = Buffer.byteLength(input.data, "utf8");
+    if (bytes > TERMINAL_INPUT_MAX_BYTES) {
+      throw new HttpError(
+        400,
+        "bad_request",
+        `Terminal input exceeds ${TERMINAL_INPUT_MAX_BYTES} UTF-8 bytes`,
+      );
+    }
+    const target = { attemptId: input.attemptId, runnerId: session.runnerId };
+    const releaseTarget = { ...target, leaseId: input.leaseId };
+    const res = await withActiveTerminalAgent(
+      deps,
+      me.workspaceId,
+      runId,
+      agentId,
+      me.userId,
+      releaseTarget,
+      () =>
+        deps.runners.sendTerminalInput(
+          me.workspaceId,
+          runId,
+          me.userId,
+          input.attemptId,
+          input.leaseId,
+          input.data,
+          deps.now().getTime(),
+          target,
+        ),
+    );
+    if (!res.ok) throw new HttpError(res.status, res.code, res.message);
+    const body: RunTerminalInputResult = { ok: true, expiresAt: res.expiresAt };
+    return c.json(body);
+  });
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/resize`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { runId, agentId, session, isAuthorized } = await resolveTerminalAccess(
+      deps,
+      me,
+      param(c, "runId"),
+    );
+    if (!isAuthorized) {
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
+        attemptId: session.attemptId,
+        runnerId: session.runnerId,
+        leaseId: session.leaseId,
+      });
+      throw forbidden();
+    }
+    const input = await readJson(
+      c,
+      z.object({
+        ...terminalLeaseFields,
+        cols: z.number().int().min(1).max(1000),
+        rows: z.number().int().min(1).max(1000),
+      }),
+    );
+    const target = { attemptId: input.attemptId, runnerId: session.runnerId };
+    const releaseTarget = { ...target, leaseId: input.leaseId };
+    const res = await withActiveTerminalAgent(
+      deps,
+      me.workspaceId,
+      runId,
+      agentId,
+      me.userId,
+      releaseTarget,
+      () =>
+        deps.runners.resizeTerminal(
+          me.workspaceId,
+          runId,
+          me.userId,
+          input.attemptId,
+          input.leaseId,
+          input.cols,
+          input.rows,
+          deps.now().getTime(),
+          target,
+        ),
+    );
+    if (!res.ok) throw conflict(res.code, res.message);
+    const body: RunTerminalResizeResult = { cols: res.cols, rows: res.rows, expiresAt: res.expiresAt };
+    return c.json(body);
+  });
+
+  const STREAM_HEARTBEAT_MS = 2_000;
+
+  /**
+   * Ephemeral live-only SSE stream for post-input interactive PTY output.
+   * Only the authorized active lease holder (`readableRun` + D5-1 operator + active agent + matching
+   * `(userId, attemptId, leaseId)`) can subscribe; revalidates session, membership, run readability,
+   * D5-1 access, runner permission, and agent archival on every delivered chunk and periodic heartbeat.
+   * Never persisted to DB or `run_events`.
+   */
+  const openTerminalLiveStream = async (
+    c: Context<AppEnv>,
+    parseParams: () => Promise<{ attemptId: string; leaseId: string; afterOffset: number }>,
+  ) => {
+    const me = requireMember(c);
+    const sessionId = c.get("sessionId");
+    const deps = c.get("deps");
+    const { runId, agentId, session, isAuthorized } = await resolveTerminalAccess(
+      deps,
+      me,
+      param(c, "runId"),
+    );
+    if (!isAuthorized) {
+      deps.runners.releaseTerminalIfHeldBy(me.workspaceId, runId, me.userId, deps.now().getTime(), {
+        attemptId: session.attemptId,
+        runnerId: session.runnerId,
+        leaseId: session.leaseId,
+      });
+      throw forbidden();
+    }
+    const params = await parseParams();
+    const originalRunnerId = session.runnerId;
+    const target = { attemptId: params.attemptId, runnerId: originalRunnerId };
+    const releaseTarget = { ...target, leaseId: params.leaseId };
+    const encoder = new TextEncoder();
+    const formatSseEvent = (chunk: TerminalLiveChunk) =>
+      `id: ${chunk.offset}\nevent: output\ndata: ${JSON.stringify(chunk)}\n\n`;
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let started = false;
+    let closed = false;
+    let normalEnded = false;
+    let pendingNormalEnd = false;
+    const queued: TerminalLiveChunk[] = [];
+    let deliveryChain: Promise<void> = Promise.resolve();
+    let unsubscribe = () => {};
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+    const reqSignal = c.req.raw.signal;
+
+    const stopTimers = () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (expiryTimer) {
+        clearTimeout(expiryTimer);
+        expiryTimer = null;
+      }
+    };
+
+    const onRequestAbort = () => closeStreamNow("abort");
+
+    const closeStreamNow = (mode: "normal" | "abort" = "abort") => {
+      if (closed) return;
+      closed = true;
+      stopTimers();
+      reqSignal.removeEventListener("abort", onRequestAbort);
+      unsubscribe();
+      try {
+        // Reserve controller.close() strictly for normal terminal-ended EOF; on abnormal closure
+        // (revocation, demotion, expiry, DB error, abnormal disconnect), error the stream so Bun's
+        // ReadableStream immediately discards any unread buffered chunks instead of letting a slow
+        // reader continue draining them.
+        if (mode === "normal") controller?.close();
+        else controller?.error(new Error("terminal stream revoked"));
+      } catch {
+        // Stream may already be closed, errored, or canceled by the client.
+      }
+    };
+
+    const revalidateStreamAccess = async (requireActiveLease: boolean): Promise<boolean> => {
+      if (closed) return false;
+      try {
+        const nowMs = deps.now().getTime();
+        if (sessionId) {
+          const [sess] = await deps.db
+            .select({ id: schema.sessions.id, expiresAt: schema.sessions.expiresAt })
+            .from(schema.sessions)
+            .where(and(eq(schema.sessions.id, sessionId), eq(schema.sessions.userId, me.userId)));
+          if (!sess || sess.expiresAt.getTime() <= nowMs) return false;
+        }
+        const [memberRow] = await deps.db
+          .select({ role: schema.members.role, handle: schema.members.handle })
+          .from(schema.members)
+          .where(and(eq(schema.members.workspaceId, me.workspaceId), eq(schema.members.userId, me.userId)));
+        if (!memberRow) return false;
+        const freshMe = {
+          workspaceId: me.workspaceId,
+          userId: me.userId,
+          role: memberRow.role,
+          handle: memberRow.handle,
+        };
+        const access = await resolveTerminalAccess(deps, freshMe, runId, originalRunnerId);
+        if (!access.isAuthorized || access.agentArchived) return false;
+        if (requireActiveLease) {
+          return (
+            access.session.interactive &&
+            access.session.attemptId === params.attemptId &&
+            access.session.runnerId === originalRunnerId &&
+            access.session.controllerUserId === me.userId &&
+            access.session.leaseId === params.leaseId
+          );
+        }
+        return (
+          access.session.attemptId === null ||
+          (access.session.attemptId === params.attemptId && access.session.runnerId === originalRunnerId)
+        );
+      } catch {
+        return false;
+      }
+    };
+
+    const revokeAndClose = () => {
+      deps.runners.releaseTerminalIfHeldBy(
+        me.workspaceId,
+        runId,
+        me.userId,
+        deps.now().getTime(),
+        releaseTarget,
+      );
+      closeStreamNow();
+    };
+
+    const queueDelivery = (step: () => Promise<void> | void) => {
+      deliveryChain = deliveryChain.then(step).catch(() => {
+        revokeAndClose();
+      });
+    };
+
+    const enqueueChunk = (chunk: TerminalLiveChunk) => {
+      if (closed) return;
+      if (!started) {
+        queued.push(chunk);
+        return;
+      }
+      queueDelivery(async () => {
+        if (closed) return;
+        const ok = await revalidateStreamAccess(false);
+        if (closed) return;
+        if (!ok) {
+          revokeAndClose();
+          return;
+        }
+        try {
+          controller?.enqueue(encoder.encode(formatSseEvent(chunk)));
+        } catch {
+          closeStreamNow();
+        }
+      });
+    };
+
+    const handleHubClose = (reason: TerminalLiveCloseReason) => {
+      if (reason === "lease_ended") {
+        closeStreamNow();
+        return;
+      }
+      // On normal terminal exit, stop lease/heartbeat timers immediately so an in-flight or upcoming
+      // heartbeat check does not abort the drain, then flush already-queued final chunks through the
+      // access gate before EOF.
+      normalEnded = true;
+      stopTimers();
+      if (!started) {
+        pendingNormalEnd = true;
+        return;
+      }
+      queueDelivery(() => {
+        closeStreamNow("normal");
+      });
+    };
+
+    const sub = await withActiveTerminalAgent(
+      deps,
+      me.workspaceId,
+      runId,
+      agentId,
+      me.userId,
+      releaseTarget,
+      () =>
+        deps.runners.subscribeTerminalLiveOutput(
+          me.workspaceId,
+          runId,
+          params.attemptId,
+          me.userId,
+          params.leaseId,
+          params.afterOffset,
+          { onChunk: enqueueChunk, onClose: handleHubClose },
+          deps.now().getTime(),
+          target,
+        ),
+    );
+    if (!sub.ok) throw conflict(sub.code, sub.message);
+    unsubscribe = sub.unsubscribe;
+
+    const scheduleExpiryCheck = (expiresAtIso: string | null) => {
+      if (closed || normalEnded || !expiresAtIso) return;
+      const ms = Math.max(50, Date.parse(expiresAtIso) - deps.now().getTime() + 50);
+      expiryTimer = setTimeout(() => {
+        if (closed || normalEnded) return;
+        const st = deps.runners.getTerminalStatus(me.workspaceId, runId, deps.now().getTime());
+        if (
+          st.interactive &&
+          st.attemptId === params.attemptId &&
+          st.controllerUserId === me.userId &&
+          st.leaseId === params.leaseId &&
+          st.expiresAt
+        ) {
+          scheduleExpiryCheck(st.expiresAt);
+        } else {
+          closeStreamNow();
+        }
+      }, ms);
+    };
+
+    const body = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        controller = ctrl;
+        started = true;
+        if (closed || reqSignal.aborted) {
+          closeStreamNow("abort");
+          try {
+            ctrl.error(new Error("terminal stream revoked"));
+          } catch {
+            // Stream may already be closed or errored.
+          }
+          return;
+        }
+        reqSignal.addEventListener("abort", onRequestAbort, { once: true });
+        try {
+          ctrl.enqueue(encoder.encode(": connected\n\n"));
+        } catch {
+          closeStreamNow();
+          return;
+        }
+        // Route both initial replay chunks and any chunks queued before start() through the serialized
+        // access-revalidation gate so a revocation between request auth and stream start emits zero bytes.
+        for (const chunk of sub.initialChunks) {
+          enqueueChunk(chunk);
+        }
+        for (const chunk of queued.splice(0)) {
+          enqueueChunk(chunk);
+        }
+        if (pendingNormalEnd) {
+          queueDelivery(() => {
+            closeStreamNow("normal");
+          });
+          return;
+        }
+        scheduleExpiryCheck(sub.expiresAt);
+        heartbeatTimer = setInterval(() => {
+          if (closed || normalEnded) return;
+          queueDelivery(async () => {
+            if (closed || normalEnded) return;
+            const ok = await revalidateStreamAccess(true);
+            if (closed) return;
+            if (!ok) {
+              if (normalEnded) return;
+              revokeAndClose();
+              return;
+            }
+            if (normalEnded) return;
+            try {
+              controller?.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              closeStreamNow();
+            }
+          });
+        }, STREAM_HEARTBEAT_MS);
+      },
+      cancel() {
+        closeStreamNow();
+      },
+    });
+
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      },
+    });
+  };
+
+  const streamSchema = z.object({
+    ...terminalLeaseFields,
+    afterOffset: z.number().int().min(0).max(10_000_000).optional().default(0),
+  });
+
+  const parseOffsetParam = (raw: string | undefined | null): number => {
+    if (raw === undefined || raw === null || raw.trim() === "") return 0;
+    const n = Number(raw.trim());
+    return Number.isFinite(n) ? n : -1;
+  };
+
+  app.get(`${WORKSPACE}/runs/:runId/terminal/stream`, async (c) =>
+    openTerminalLiveStream(c, async () => {
+      const rawAttempt = c.req.query("attemptId")?.trim() ?? "";
+      const rawLease = c.req.header("x-terminal-lease-id")?.trim() || "";
+      const rawAfter = c.req.query("afterOffset") ?? c.req.query("afterSeq") ?? c.req.header("last-event-id");
+      const parsed = streamSchema.safeParse({
+        attemptId: rawAttempt,
+        leaseId: rawLease,
+        afterOffset: parseOffsetParam(rawAfter),
+      });
+      if (!parsed.success) {
+        throw new HttpError(400, "bad_request", "Valid attemptId, leaseId, and afterOffset are required");
+      }
+      return parsed.data;
+    }),
+  );
+
+  app.post(`${WORKSPACE}/runs/:runId/terminal/stream`, async (c) =>
+    openTerminalLiveStream(c, async () => {
+      const headerLease = c.req.header("x-terminal-lease-id")?.trim();
+      const headerLastEventId = c.req.header("last-event-id");
+      const raw = await readJson(
+        c,
+        z.object({
+          attemptId: terminalLeaseFields.attemptId,
+          leaseId: terminalLeaseFields.leaseId.optional(),
+          afterOffset: z.number().int().min(0).max(10_000_000).optional(),
+          afterSeq: z.number().int().min(0).max(10_000_000).optional(),
+        }),
+      );
+      const leaseId = raw.leaseId ?? headerLease ?? "";
+      const afterOffset = raw.afterOffset ?? raw.afterSeq ?? parseOffsetParam(headerLastEventId);
+      const parsed = streamSchema.safeParse({
+        attemptId: raw.attemptId,
+        leaseId,
+        afterOffset,
+      });
+      if (!parsed.success) {
+        throw new HttpError(400, "bad_request", "Valid attemptId, leaseId, and afterOffset are required");
+      }
+      return parsed.data;
+    }),
+  );
 }

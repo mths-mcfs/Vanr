@@ -44,6 +44,12 @@ export default {
   "run.ended": "Concluída",
   "run.failed": "Falhou",
   "run.canceled": "Interrompida",
+  "terminal.takeover": "Assumir teclado",
+  "terminal.release": "Soltar teclado",
+  "terminal.active": "Teclado ativo · Esc para soltar",
+  "terminal.busy": "Outra pessoa controla este terminal",
+  "terminal.ended": "Terminal voltou ao modo somente leitura",
+  "terminal.inputFailed": "O envio da entrada foi interrompido; o restante do texto não foi enviado",
 
   "palette.title": "Buscar ou ir para",
   "palette.placeholder": "Um canal, um agente, uma área ou uma ação",

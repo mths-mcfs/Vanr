@@ -188,3 +188,38 @@ export interface Job {
   threadId: string | null;
   title: string;
 }
+
+export type RunTerminalReason =
+  | "exited"
+  | "inactive"
+  | "older_runner"
+  | "pending"
+  | "pipe"
+  | "pty"
+  | "secrets"
+  | "timeout"
+  | "unsupported";
+
+/** Interactive PTY availability and keyboard takeover state for a running command. */
+export interface RunTerminalStatus {
+  active: boolean;
+  attemptId: string | null;
+  canTakeover: boolean;
+  controllerUserId: string | null;
+  expiresAt: string | null;
+  /** True only when the requesting tab's lease matches the active controller lease. */
+  heldByMe: boolean;
+  interactive: boolean;
+  reason: RunTerminalReason;
+}
+
+export interface RunTerminalInputResult {
+  expiresAt: string;
+  ok: boolean;
+}
+
+export interface RunTerminalResizeResult {
+  cols: number;
+  expiresAt: string;
+  rows: number;
+}

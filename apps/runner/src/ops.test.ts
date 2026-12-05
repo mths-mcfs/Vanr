@@ -2,8 +2,10 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { RunnerFrame, TerminalState } from "@vanr/engine/runner-protocol";
 import { Access } from "./access";
-import { execOp, listOp, type OpContext, readOp } from "./ops";
+import { RunnerClient } from "./client";
+import { execOp, type InteractiveTerminalHandle, listOp, type OpContext, ptyAvailable, readOp } from "./ops";
 import { serialize } from "./outbound";
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import { maskBytes, type SecretStore } from "./secrets";
@@ -191,4 +193,234 @@ test("serialized JSON masks escaped secrets in every file encoding", async () =>
     const text = encoding === "utf16be" ? bytes.swap16().toString("utf16le") : bytes.toString(encoding);
     expect(JSON.parse(text)).toEqual({ key: "[secret:S]" });
   }
+});
+
+function noSecretCtx(
+  streamed: string[],
+  onTerminal?: (handle: InteractiveTerminalHandle | null, state: TerminalState) => void,
+): OpContext {
+  const tools = { claude: false, codex: false, commands: true, browser: false };
+  const store = {
+    materialize: async () => ({ env: {}, masks: [] as [string, string][], release: () => {} }),
+    masks: async () => [],
+    secretFiles: () => [],
+  } as unknown as SecretStore;
+  return {
+    access: new Access(() => ({
+      access: { folders: [], tools },
+      workDir: join(dir, "ws-pty"),
+      paused: false,
+    })),
+    secrets: store,
+    sandbox: sandboxOff(),
+    policy: defaultPolicyContext(join(dir, "home-pty")),
+    agent: { id: "agt_0000000012345678", handle: "lia" },
+    signal: new AbortController().signal,
+    onOutput: (_stream, chunk) => streamed.push(chunk),
+    onTerminal,
+  };
+}
+
+test("interactive POSIX PTY accepts live stdin and resize, then closes cleanly on exit", async () => {
+  if (!ptyAvailable()) return;
+  const streamed: string[] = [];
+  const states: TerminalState[] = [];
+  let outputBeforeClosed = "";
+  let handle: InteractiveTerminalHandle | null = null;
+  let readyResolve = () => {};
+  const ready = new Promise<void>((resolve) => {
+    readyResolve = resolve;
+  });
+  const c = noSecretCtx(streamed, (h, state) => {
+    states.push(state);
+    if (h && state.state === "ready" && state.interactive) {
+      handle = h;
+      readyResolve();
+    }
+    if (state.state === "closed") {
+      outputBeforeClosed = streamed.join("");
+    }
+  });
+  const run = execOp(c, {
+    command: 'read -r answer && stty size && echo "GOT:$answer"',
+    pty: { cols: 80, rows: 24 },
+    interactive: true,
+    timeoutSeconds: 10,
+  });
+  await ready;
+  expect(handle).not.toBeNull();
+  const activeHandle = handle as InteractiveTerminalHandle | null;
+  expect(activeHandle?.resize(132, 40)).toBe(true);
+  expect(activeHandle?.write("hello-pty\n")).toBe(true);
+  const res = await run;
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toContain("40 132");
+  expect(res.stdout).toContain("GOT:hello-pty");
+  expect(outputBeforeClosed).toContain("GOT:hello-pty");
+  expect(states).toEqual([
+    { state: "ready", interactive: true, reason: "pty" },
+    { state: "closed", interactive: false, reason: "exited" },
+  ]);
+  // Handle refuses input and resize after command exit.
+  expect(activeHandle?.write("late\n")).toBe(false);
+  expect(activeHandle?.resize(90, 30)).toBe(false);
+});
+
+test("non-interactive PTY keeps /dev/null stdin redirect and gets immediate EOF", async () => {
+  if (!ptyAvailable()) return;
+  const c = noSecretCtx([]);
+  const res = await execOp(c, {
+    command: 'read -r answer; echo "RC:$?"',
+    pty: { cols: 80, rows: 24 },
+    timeoutSeconds: 10,
+  });
+  expect(res.stdout).toContain("RC:1");
+});
+
+test("interactive POSIX PTY disables line-discipline echo before advertising ready", async () => {
+  if (!ptyAvailable()) return;
+  const streamed: string[] = [];
+  const typedProbe = "no-echo-probe-value-424242";
+  const base = noSecretCtx(streamed);
+  const res = await execOp(
+    {
+      ...base,
+      onTerminal: (h, state) => {
+        if (state.state === "ready" && h) {
+          // Write immediately upon ready to prove `stty -echo` ran before the ready barrier.
+          expect(h.write(`${typedProbe}\n`)).toBe(true);
+        }
+      },
+    },
+    {
+      command: 'read -r answer && echo "DONE"',
+      pty: { cols: 80, rows: 24 },
+      interactive: true,
+      timeoutSeconds: 10,
+    },
+  );
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toContain("DONE");
+  expect(res.stdout).not.toContain(typedProbe);
+  expect(res.stdout).not.toContain("vanr:pty-ready");
+  expect(streamed.join("")).not.toContain(typedProbe);
+  expect(streamed.join("")).not.toContain("vanr:pty-ready");
+});
+
+test("interactive request with materialized secrets refuses PTY and emits secrets fallback", async () => {
+  const streamed: string[] = [];
+  const states: TerminalState[] = [];
+  let gotHandle: InteractiveTerminalHandle | null = null;
+  const base = ctx(streamed);
+  const res = await execOp(
+    {
+      ...base,
+      onTerminal: (h, state) => {
+        if (h) gotHandle = h;
+        states.push(state);
+      },
+    },
+    {
+      command: `if [ -t 1 ]; then echo tty; else echo pipe; fi; printf '%s' '${SECRET}'`,
+      pty: { cols: 80, rows: 24 },
+      interactive: true,
+    },
+  );
+  expect(gotHandle).toBeNull();
+  expect(states).toEqual([{ state: "closed", interactive: false, reason: "secrets" }]);
+  expect(res.stdout).toBe("pipe\n[secret:S]");
+  expect(streamed.join("")).not.toContain(SECRET);
+});
+
+test("RunnerClient flushes outbound StreamMasker tail strictly before sending terminal closed frame", async () => {
+  const otherSecret = "CROSS-AGENT-SUPER-SECRET-TOKEN";
+  const otherMasks: [string, string][] = [[otherSecret, "[secret:OTHER]"]];
+  const sent: RunnerFrame[] = [];
+  const fake = Object.create(RunnerClient.prototype) as Record<string, unknown>;
+  Object.assign(fake, {
+    ws: { readyState: WebSocket.OPEN, send: (raw: string) => sent.push(JSON.parse(raw) as RunnerFrame) },
+    inflight: new Map(),
+    terminals: new Map(),
+    maskState: { kind: "known", byAgent: new Map([["agt_other", otherMasks]]), all: otherMasks },
+    heldFrames: [],
+    reading: null,
+    readFailures: 0,
+    secrets: { masks: async () => [] },
+    opts: { log: () => {} },
+  });
+  Reflect.set(fake, "run", async (_op: string, _args: unknown, opCtx: OpContext) => {
+    const handle: InteractiveTerminalHandle = { write: () => true, resize: () => true };
+    opCtx.onTerminal?.(handle, { state: "ready", interactive: true, reason: "pty" });
+    // Emit a short tail (< otherSecret.length) so the cross-agent StreamMasker holds it until flush.
+    opCtx.onOutput?.("stdout", "FINAL-TAIL");
+    opCtx.onTerminal?.(null, { state: "closed", interactive: false, reason: "exited" });
+    return {
+      exitCode: 0,
+      stdout: "FINAL-TAIL",
+      stderr: "",
+      truncated: false,
+      timedOut: false,
+      durationMs: 1,
+      blocked: [],
+    };
+  });
+
+  const onRequest = Reflect.get(fake, "onRequest") as (frame: unknown) => Promise<void>;
+  await onRequest.call(fake, {
+    type: "request",
+    id: "req_tail_1",
+    op: "exec",
+    agent: { id: "agt_0000000012345678", handle: "lia" },
+    stream: true,
+    args: { command: "echo FINAL-TAIL", pty: { cols: 80, rows: 24 }, interactive: true },
+  });
+
+  const summary = sent.map((f) => {
+    if (f.type === "output" && f.terminal) return `terminal:${f.terminal.state}`;
+    if (f.type === "output") return `output:${f.stream}:${f.chunk}`;
+    return f.type;
+  });
+  expect(summary).toEqual(["terminal:ready", "output:stdout:FINAL-TAIL", "terminal:closed", "result"]);
+});
+
+test("interactive POSIX PTY timeout immediately rejects stdin/resize and emits closed reason timeout (not exited)", async () => {
+  if (!ptyAvailable()) return;
+  const streamed: string[] = [];
+  const states: TerminalState[] = [];
+  let handle: InteractiveTerminalHandle | null = null;
+  const onTimeout: { write: boolean | null; resize: boolean | null } = { write: null, resize: null };
+  let readyResolve = () => {};
+  const ready = new Promise<void>((resolve) => {
+    readyResolve = resolve;
+  });
+  const c = noSecretCtx(streamed, (h, state) => {
+    states.push(state);
+    if (h && state.state === "ready" && state.interactive) {
+      handle = h;
+      readyResolve();
+    }
+    if (state.state === "closed" && state.reason === "timeout") {
+      onTimeout.write = handle?.write("after-timeout\n") ?? null;
+      onTimeout.resize = handle?.resize(100, 30) ?? null;
+    }
+  });
+  const run = execOp(c, {
+    command: "sleep 10",
+    pty: { cols: 80, rows: 24 },
+    interactive: true,
+    timeoutSeconds: 0.25,
+  });
+  await ready;
+  const res = await run;
+  expect(res.timedOut).toBe(true);
+  expect(res.exitCode).toBe(124);
+  expect(states).toEqual([
+    { state: "ready", interactive: true, reason: "pty" },
+    { state: "closed", interactive: false, reason: "timeout" },
+  ]);
+  expect(onTimeout.write).toBe(false);
+  expect(onTimeout.resize).toBe(false);
+  const activeHandle = handle as InteractiveTerminalHandle | null;
+  expect(activeHandle?.write("late\n")).toBe(false);
+  expect(activeHandle?.resize(90, 24)).toBe(false);
 });

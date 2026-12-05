@@ -33,13 +33,14 @@ import {
   CODE_EVAL_FEATURE,
   type CodeEvalResult,
   type ExecResult,
+  INTERACTIVE_TERMINAL_FEATURE,
   type ListResult,
   type OpArgs,
   type ReadResult,
   type RunnerOp,
   reservedSecretName,
 } from "@vanr/engine/runner-protocol";
-import { TERMINAL_SIZE } from "@vanr/engine/terminal";
+import { plainTerminal, TERMINAL_SIZE } from "@vanr/engine/terminal";
 import { cutText } from "@vanr/engine/text";
 import { and, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -60,7 +61,7 @@ import {
 } from "../runtime/tools";
 import { approvalPolicyFor, deniedText, planFields } from "./approval";
 import { driverOf, openIntervention, policyFor, recordStep } from "./browser-guard";
-import { RunnerCallError } from "./hub";
+import { RunnerCallError, type TerminalBinding } from "./hub";
 import { blockedText, networkPolicyFor, publishNetwork, recordBlocked, toNetworkRequest } from "./network";
 import {
   INTERVENTION_TTL_MS,
@@ -228,7 +229,14 @@ async function onRunner<O extends RunnerOp, T>(
   ctx: ToolContext,
   op: O,
   args: OpArgs<O>,
-  opts: { timeoutMs?: number; stream?: boolean; runner: RunnerRow; authorized?: () => boolean },
+  opts: {
+    timeoutMs?: number;
+    stream?: boolean;
+    onStreamChunk?: (chunk: string) => void;
+    runner: RunnerRow;
+    authorized?: () => boolean;
+    terminal?: TerminalBinding;
+  },
 ): Promise<{ runner: RunnerRow; data: T }> {
   const { runner } = opts;
   try {
@@ -237,8 +245,16 @@ async function onRunner<O extends RunnerOp, T>(
       signal: ctx.signal,
       timeoutMs: opts.timeoutMs,
       authorized: opts.authorized,
+      terminal: opts.terminal,
       // Live terminal: each piece goes raw to the screen (the runner already batches every 100 ms).
-      ...(opts.stream ? { onOutput: (_s, chunk) => ctx.toolTerminal(chunk) } : {}),
+      ...(opts.stream
+        ? {
+            onOutput: (_s, chunk) => {
+              if (opts.onStreamChunk) opts.onStreamChunk(chunk);
+              else ctx.toolTerminal(chunk);
+            },
+          }
+        : {}),
     });
     await touch(ctx);
     return { runner, data };
@@ -387,12 +403,13 @@ const executeCode = defineStored(
   lent({
     name: "execute_code",
     description:
-      "Run a shell command on your runner, in your own folder (or a folder the owner allowed). Use it to run scripts, tests, git, package managers. Secrets you have are available as environment variables or files.",
+      "Run a shell command on your runner, in your own folder (or a folder the owner allowed). Use it to run scripts, tests, git, package managers. Pass interactive: true only when the command needs live keyboard input from a person; by default stdin is closed. Secrets you have are available as environment variables or files.",
     effect: "K2",
     input: z.object({
       command: z.string().trim().min(1).max(20_000),
       cwd: z.string().max(1024).optional(),
       timeoutSeconds: z.number().int().min(1).max(3600).optional(),
+      interactive: z.boolean().optional(),
     }),
     async plan(ctx, input, checked) {
       const runner = await ready(ctx, checked);
@@ -413,16 +430,77 @@ const executeCode = defineStored(
       const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? 120;
       const timeoutSeconds = Math.min(input.timeoutSeconds ?? limit, limit);
       const network = await networkPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id);
+      const interactive =
+        input.interactive === true && ctx.deps.runners.has(current.id, INTERACTIVE_TERMINAL_FEATURE);
+      const OMITTED_NOTE = "[interactive output omitted after human keyboard input]";
+      const attemptId = input.interactive === true ? newId("ta") : null;
+      let hadHumanInput = false;
+      let omittedNoticeSent = false;
+      let preInputRaw = "";
+      const markHumanInput = () => {
+        hadHumanInput = true;
+        if (!omittedNoticeSent) {
+          omittedNoticeSent = true;
+          ctx.toolTerminal(`\r\n${OMITTED_NOTE}\r\n`);
+        }
+      };
       const { data } = await onRunner<"exec", ExecResult>(
         ctx,
         "exec",
-        { command: input.command, cwd: input.cwd, timeoutSeconds, network, pty: TERMINAL_SIZE },
-        { timeoutMs: (timeoutSeconds + 15) * 1000, stream: true, runner: current },
+        {
+          command: input.command,
+          cwd: input.cwd,
+          timeoutSeconds,
+          network,
+          pty: TERMINAL_SIZE,
+          ...(interactive ? { interactive: true } : {}),
+        },
+        {
+          timeoutMs: (timeoutSeconds + 15) * 1000,
+          stream: true,
+          onStreamChunk: (chunk) => {
+            // Once human keyboard input was delivered, stop forwarding post-input chunks into
+            // `toolTerminal` (so typed input is never persisted in `run_events.data.terminal`),
+            // and route them strictly to the ephemeral live-only stream for the active controller.
+            if (hadHumanInput) {
+              if (attemptId) {
+                ctx.deps.runners.pushTerminalLiveOutput(ctx.workspaceId, ctx.runId, attemptId, chunk);
+              }
+              return;
+            }
+            if (preInputRaw.length < STDOUT_MAX * 2) preInputRaw += chunk;
+            ctx.toolTerminal(chunk);
+          },
+          runner: current,
+          ...(attemptId !== null
+            ? {
+                terminal: {
+                  workspaceId: ctx.workspaceId,
+                  runId: ctx.runId,
+                  attemptId,
+                  initiatedBy: ctx.personId ?? ctx.trigger?.authorId ?? null,
+                  onInput: markHumanInput,
+                },
+              }
+            : {}),
+        },
       );
-      const blocked = data.blocked?.length ? await askForDomains(ctx, data.blocked, input.command) : "";
+      const resultData: ExecResult = hadHumanInput
+        ? {
+            ...data,
+            blocked: [],
+            stdout: plainTerminal(preInputRaw).trimEnd()
+              ? `${plainTerminal(preInputRaw).trimEnd()}\n${OMITTED_NOTE}`
+              : OMITTED_NOTE,
+            stderr: data.stderr ? OMITTED_NOTE : "",
+          }
+        : data;
+      const blocked = resultData.blocked?.length
+        ? await askForDomains(ctx, resultData.blocked, input.command)
+        : "";
       return {
-        content: blocked ? `${execText(data)}\n\n${blocked}` : execText(data),
-        isError: data.exitCode !== 0,
+        content: blocked ? `${execText(resultData)}\n\n${blocked}` : execText(resultData),
+        isError: resultData.exitCode !== 0,
       };
     },
   }),

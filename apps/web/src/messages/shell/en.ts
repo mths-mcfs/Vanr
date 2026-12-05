@@ -44,6 +44,12 @@ export default {
   "run.ended": "Done",
   "run.failed": "Failed",
   "run.canceled": "Stopped",
+  "terminal.takeover": "Take over keyboard",
+  "terminal.release": "Release keyboard",
+  "terminal.active": "Keyboard active · Esc to release",
+  "terminal.busy": "Another person controls this terminal",
+  "terminal.ended": "Terminal returned to read-only",
+  "terminal.inputFailed": "Input delivery was interrupted; remaining text was not sent",
 
   "palette.title": "Search or jump to",
   "palette.placeholder": "A channel, an agent, an area or an action",

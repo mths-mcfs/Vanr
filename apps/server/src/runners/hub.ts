@@ -2,15 +2,23 @@
 // caller that asked for a stream gets the `output` frames on the way. A runner serves at most MAX_INFLIGHT
 // requests at a time; the rest wait for a slot here. If the runner drops, everything pending fails with `offline`.
 
+import type { RunTerminalReason } from "@vanr/contract";
 import { newId } from "@vanr/engine/ids";
 import {
   type AgentRef,
   type HarnessEvent,
+  INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
   type OpArgs,
   type RunnerErrorCode,
   type RunnerOp,
   type ServerFrame,
+  TERMINAL_COLS_MAX,
+  TERMINAL_COLS_MIN,
+  TERMINAL_INPUT_MAX_BYTES,
+  TERMINAL_ROWS_MAX,
+  TERMINAL_ROWS_MIN,
+  type TerminalState,
 } from "@vanr/engine/runner-protocol";
 import type { ServerWebSocket } from "bun";
 import { log } from "../logger";
@@ -28,6 +36,95 @@ export interface RunnerSocketData {
 
 /** Connection transitions a runner may have waiting at once; a runner reconnecting in a loop past it is turned away (close 1013). */
 export const MAX_TRANSITIONS = 8;
+/** Single-controller lease TTL for interactive terminal keyboard takeover (refreshed on input/resize). */
+export const TERMINAL_LEASE_MS = 2 * 60_000;
+/** Token bucket rate limit for keyboard input chunks per active interactive terminal session. */
+export const TERMINAL_INPUT_RATE_PER_SEC = 40;
+export const TERMINAL_INPUT_BURST = 60;
+/** Max UTF-8 bytes kept in the ephemeral in-memory live-only output buffer per active attempt. */
+export const TERMINAL_LIVE_BUFFER_MAX_BYTES = 64 * 1024;
+
+export interface TerminalLiveChunk {
+  offset: number;
+  data: string;
+}
+
+export type TerminalLiveCloseReason = "ended" | "lease_ended";
+
+interface LiveSubscriber {
+  userId: string;
+  leaseId: string;
+  onChunk: (chunk: TerminalLiveChunk) => void;
+  onClose: (reason: TerminalLiveCloseReason) => void;
+}
+
+export interface TerminalBinding {
+  workspaceId: string;
+  runId: string;
+  attemptId: string;
+  initiatedBy: string | null;
+  /** Invoked synchronously before forwarding human `terminal.input` to the runner. */
+  onInput?: () => void;
+}
+
+export interface TerminalTargetExpectation {
+  attemptId?: string | null;
+  runnerId?: string | null;
+}
+
+export interface TerminalSessionStatus {
+  active: boolean;
+  interactive: boolean;
+  attemptId: string | null;
+  runnerId: string | null;
+  initiatedBy: string | null;
+  reason: RunTerminalReason;
+  controllerUserId: string | null;
+  leaseId: string | null;
+  expiresAt: string | null;
+}
+
+interface InputBucket {
+  tokens: number;
+  at: number;
+}
+
+interface ActiveTerminal {
+  workspaceId: string;
+  runId: string;
+  attemptId: string;
+  initiatedBy: string | null;
+  runnerId: string;
+  requestId: string;
+  socket: RunnerSocket;
+  interactive: boolean;
+  reason: RunTerminalReason;
+  controllerUserId: string | null;
+  leaseId: string | null;
+  leaseExpiresAt: number | null;
+  inputBucket: InputBucket;
+  onInput?: () => void;
+  /** Ephemeral live-only output buffer (post-input chunks, NEVER persisted to DB/run_events). */
+  liveChunks: { endOffset: number; data: string; bytes: number }[];
+  liveBytes: number;
+  liveOffset: number;
+  liveBufferLeaseId: string | null;
+  liveSubscribers: Set<LiveSubscriber>;
+}
+
+function takeToken(bucket: InputBucket, now: number): boolean {
+  const elapsedSec = Math.max(0, now - bucket.at) / 1000;
+  bucket.tokens = Math.min(TERMINAL_INPUT_BURST, bucket.tokens + elapsedSec * TERMINAL_INPUT_RATE_PER_SEC);
+  bucket.at = now;
+  if (bucket.tokens < 1) return false;
+  bucket.tokens -= 1;
+  return true;
+}
+
+const clampCols = (cols: number) =>
+  Math.max(TERMINAL_COLS_MIN, Math.min(TERMINAL_COLS_MAX, Math.trunc(cols)));
+const clampRows = (rows: number) =>
+  Math.max(TERMINAL_ROWS_MIN, Math.min(TERMINAL_ROWS_MAX, Math.trunc(rows)));
 
 export type RunnerSocket = ServerWebSocket<RunnerSocketData>;
 
@@ -79,12 +176,15 @@ interface CallOptions {
   onHarnessTool?: HarnessToolHandler;
   signal?: AbortSignal;
   authorized?: () => boolean;
+  /** Binds an `exec` request to its workspace/run/attempt so interactive terminal input can route to it. */
+  terminal?: TerminalBinding;
 }
 
 export class RunnerHub {
   private readonly sockets = new Map<string, RunnerSocket>();
   private readonly features = new Map<string, readonly string[]>();
   private readonly pending = new Map<string, Pending>();
+  private readonly terminals = new Map<string, ActiveTerminal>();
   private readonly busy = new Map<string, number>();
   private readonly waiting = new Map<
     string,
@@ -132,8 +232,12 @@ export class RunnerHub {
     for (const [id, p] of this.pending) {
       if (p.socket !== ws) continue;
       this.pending.delete(id);
+      this.deleteTerminal(id);
       clearTimeout(p.timer);
       p.reject(new RunnerCallError("offline", "The runner went offline"));
+    }
+    for (const [id, term] of [...this.terminals]) {
+      if (term.socket === ws) this.deleteTerminal(id);
     }
   }
 
@@ -268,12 +372,14 @@ export class RunnerHub {
           const p = this.pending.get(id);
           if (!p) return;
           this.pending.delete(id);
+          this.deleteTerminal(id);
           clearTimeout(p.timer);
           this.send(runnerId, { type: "cancel", id });
           reject(canceled());
         };
         const timer = setTimeout(() => {
           this.pending.delete(id);
+          this.deleteTerminal(id);
           this.send(runnerId, { type: "cancel", id });
           reject(new RunnerCallError("timeout", "The runner did not answer in time"));
         }, opts.timeoutMs ?? 60_000);
@@ -295,6 +401,30 @@ export class RunnerHub {
           onHarnessTool: opts.onHarnessTool,
           timer,
         });
+        if (opts.terminal) {
+          const supportsInteractive = this.has(runnerId, INTERACTIVE_TERMINAL_FEATURE);
+          this.terminals.set(id, {
+            workspaceId: opts.terminal.workspaceId,
+            runId: opts.terminal.runId,
+            attemptId: opts.terminal.attemptId,
+            initiatedBy: opts.terminal.initiatedBy,
+            runnerId,
+            requestId: id,
+            socket,
+            interactive: false,
+            reason: supportsInteractive ? "pending" : "older_runner",
+            controllerUserId: null,
+            leaseId: null,
+            leaseExpiresAt: null,
+            inputBucket: { tokens: TERMINAL_INPUT_BURST, at: Date.now() },
+            onInput: opts.terminal.onInput,
+            liveChunks: [],
+            liveBytes: 0,
+            liveOffset: 0,
+            liveBufferLeaseId: null,
+            liveSubscribers: new Set(),
+          });
+        }
         opts.signal?.addEventListener("abort", onAbort, { once: true });
         const sent = this.send(runnerId, {
           type: "request",
@@ -307,6 +437,7 @@ export class RunnerHub {
         if (!sent) {
           clearTimeout(timer);
           this.pending.delete(id);
+          this.deleteTerminal(id);
           reject(new RunnerCallError("offline", "The runner is offline"));
         } else delivered = true;
       });
@@ -318,6 +449,7 @@ export class RunnerHub {
       throw err;
     } finally {
       // However the call ended (result, error, deadline, runner gone, server stopping).
+      this.deleteTerminal(id);
       opts.signal?.removeEventListener("abort", onAbort);
       release();
     }
@@ -337,20 +469,421 @@ export class RunnerHub {
       return;
     }
     this.pending.delete(frame.id);
+    this.deleteTerminal(frame.id, frame.ok ? "ended" : "lease_ended");
     clearTimeout(p.timer);
     if (frame.ok) p.resolve(frame.data);
     else p.reject(new RunnerCallError(frame.error.code, frame.error.message));
   }
 
-  /** A piece of a request's output: only from the runner the request went to. */
-  onOutput(from: RunnerSocket, frame: { id: string; stream: "stdout" | "stderr"; chunk: string }) {
+  /** A piece of a request's output (and optional PTY lifecycle state): only from the runner the request went to. */
+  onOutput(
+    from: RunnerSocket,
+    frame: { id: string; stream: "stdout" | "stderr"; chunk: string; terminal?: TerminalState },
+  ) {
     const p = this.pendingOf(from, frame.id);
     if (!p) {
       if (this.pending.has(frame.id))
         log.warn("runner.foreign_output", { runnerId: from.data.runnerId, id: frame.id });
       return;
     }
-    p.onOutput?.(frame.stream, frame.chunk);
+    const term = frame.terminal ? this.terminals.get(frame.id) : undefined;
+    const ownedTerm = term && term.socket === from ? term : undefined;
+    if (ownedTerm && frame.terminal?.state === "ready" && frame.terminal.interactive) {
+      ownedTerm.interactive = true;
+      ownedTerm.reason = frame.terminal.reason ?? "pty";
+    }
+    // Deliver any chunk carried on this frame BEFORE closing the terminal so the final output tail reaches
+    // live SSE subscribers prior to EOF.
+    if (frame.chunk) p.onOutput?.(frame.stream, frame.chunk);
+    if (ownedTerm && frame.terminal && !(frame.terminal.state === "ready" && frame.terminal.interactive)) {
+      ownedTerm.interactive = false;
+      ownedTerm.reason = frame.terminal.reason ?? "exited";
+      const closeReason: TerminalLiveCloseReason =
+        frame.terminal.state === "closed" &&
+        (frame.terminal.reason === undefined || frame.terminal.reason === "exited")
+          ? "ended"
+          : "lease_ended";
+      this.clearTerminalLease(ownedTerm, closeReason);
+    }
+  }
+
+  private clearLiveBuffer(term: ActiveTerminal) {
+    term.liveChunks.length = 0;
+    term.liveBytes = 0;
+    term.liveOffset = 0;
+    term.liveBufferLeaseId = null;
+  }
+
+  private closeLiveSubscribers(term: ActiveTerminal, reason: TerminalLiveCloseReason) {
+    for (const sub of [...term.liveSubscribers]) {
+      term.liveSubscribers.delete(sub);
+      sub.onClose(reason);
+    }
+  }
+
+  private clearTerminalLease(term: ActiveTerminal, reason: TerminalLiveCloseReason = "lease_ended") {
+    term.controllerUserId = null;
+    term.leaseId = null;
+    term.leaseExpiresAt = null;
+    this.clearLiveBuffer(term);
+    this.closeLiveSubscribers(term, reason);
+  }
+
+  private deleteTerminal(requestId: string, reason: TerminalLiveCloseReason = "lease_ended") {
+    const term = this.terminals.get(requestId);
+    if (!term) return;
+    this.terminals.delete(requestId);
+    this.clearTerminalLease(term, reason);
+  }
+
+  private expireLease(term: ActiveTerminal, now: number) {
+    if (term.controllerUserId !== null && term.leaseExpiresAt !== null && now >= term.leaseExpiresAt) {
+      this.clearTerminalLease(term);
+    }
+  }
+
+  private terminalForRun(workspaceId: string, runId: string, now: number): ActiveTerminal | null {
+    let fallback: ActiveTerminal | null = null;
+    for (const term of this.terminals.values()) {
+      if (term.workspaceId !== workspaceId || term.runId !== runId) continue;
+      if (!this.pending.has(term.requestId) || !this.isCurrent(term.socket)) continue;
+      this.expireLease(term, now);
+      if (term.interactive) return term;
+      fallback = term;
+    }
+    return fallback;
+  }
+
+  getTerminalStatus(workspaceId: string, runId: string, now = Date.now()): TerminalSessionStatus {
+    const term = this.terminalForRun(workspaceId, runId, now);
+    if (!term) {
+      return {
+        active: false,
+        interactive: false,
+        attemptId: null,
+        runnerId: null,
+        initiatedBy: null,
+        reason: "inactive",
+        controllerUserId: null,
+        leaseId: null,
+        expiresAt: null,
+      };
+    }
+    return {
+      active: true,
+      interactive: term.interactive,
+      attemptId: term.attemptId,
+      runnerId: term.runnerId,
+      initiatedBy: term.initiatedBy,
+      reason: term.reason,
+      controllerUserId: term.controllerUserId,
+      leaseId: term.leaseId,
+      expiresAt: term.leaseExpiresAt === null ? null : new Date(term.leaseExpiresAt).toISOString(),
+    };
+  }
+
+  private matchesTarget(term: ActiveTerminal | null, expected?: TerminalTargetExpectation): boolean {
+    if (!term) return false;
+    if (!expected) return true;
+    if (expected.attemptId !== undefined && term.attemptId !== expected.attemptId) return false;
+    if (expected.runnerId !== undefined && term.runnerId !== expected.runnerId) return false;
+    return true;
+  }
+
+  releaseTerminalIfHeldBy(
+    workspaceId: string,
+    runId: string,
+    userId: string,
+    now = Date.now(),
+    expected?: TerminalTargetExpectation & { leaseId?: string | null },
+  ): boolean {
+    const term = this.terminalForRun(workspaceId, runId, now);
+    if (!term || !this.matchesTarget(term, expected) || term.controllerUserId !== userId) return false;
+    if (expected?.leaseId !== undefined && term.leaseId !== expected.leaseId) return false;
+    this.clearTerminalLease(term);
+    return true;
+  }
+
+  /**
+   * Appends post-input interactive PTY output to the ephemeral in-memory live buffer (capped at 64 KB)
+   * strictly while an active unexpired lease is held, and fans out exclusively to active subscribers
+   * whose `(userId, leaseId)` still matches the holder.
+   */
+  pushTerminalLiveOutput(
+    workspaceId: string,
+    runId: string,
+    attemptId: string,
+    data: string,
+    now = Date.now(),
+  ): void {
+    if (!data) return;
+    const term = this.terminalForRun(workspaceId, runId, now);
+    if (!term || term.attemptId !== attemptId || !term.interactive) return;
+    // Never buffer or fan out output when no unexpired lease is currently held.
+    if (term.controllerUserId === null || term.leaseId === null) return;
+    if (term.liveBufferLeaseId !== term.leaseId) {
+      this.clearLiveBuffer(term);
+      term.liveBufferLeaseId = term.leaseId;
+    }
+    const bytes = Buffer.byteLength(data, "utf8");
+    term.liveOffset += data.length;
+    if (bytes > TERMINAL_LIVE_BUFFER_MAX_BYTES) {
+      term.liveChunks.length = 0;
+      term.liveBytes = 0;
+    } else {
+      term.liveChunks.push({ endOffset: term.liveOffset, data, bytes });
+      term.liveBytes += bytes;
+      while (term.liveBytes > TERMINAL_LIVE_BUFFER_MAX_BYTES && term.liveChunks.length > 0) {
+        const removed = term.liveChunks.shift();
+        if (removed) term.liveBytes -= removed.bytes;
+      }
+    }
+    const chunk: TerminalLiveChunk = { offset: term.liveOffset, data };
+    for (const sub of [...term.liveSubscribers]) {
+      if (term.controllerUserId !== sub.userId || term.leaseId !== sub.leaseId) {
+        term.liveSubscribers.delete(sub);
+        sub.onClose("lease_ended");
+        continue;
+      }
+      sub.onChunk(chunk);
+    }
+  }
+
+  /**
+   * Subscribes the authorized active lease holder to ephemeral post-input PTY output after `afterOffset`.
+   * Rejects anyone who does not hold the exact `(userId, attemptId, leaseId)`.
+   */
+  subscribeTerminalLiveOutput(
+    workspaceId: string,
+    runId: string,
+    attemptId: string,
+    userId: string,
+    leaseId: string,
+    afterOffset: number,
+    handlers: {
+      onChunk: (chunk: TerminalLiveChunk) => void;
+      onClose: (reason: TerminalLiveCloseReason) => void;
+    },
+    now = Date.now(),
+    expected?: TerminalTargetExpectation,
+  ):
+    | {
+        ok: true;
+        initialChunks: TerminalLiveChunk[];
+        expiresAt: string | null;
+        unsubscribe: () => void;
+      }
+    | { ok: false; code: string; message: string } {
+    const term = this.terminalForRun(workspaceId, runId, now);
+    const target: TerminalTargetExpectation = { ...expected, attemptId };
+    if (!term?.interactive || !this.matchesTarget(term, target)) {
+      return {
+        ok: false,
+        code: "terminal.not_interactive",
+        message: "No matching interactive terminal is active for this run",
+      };
+    }
+    if (term.controllerUserId !== userId || term.leaseId !== leaseId) {
+      return {
+        ok: false,
+        code: "terminal.not_controller",
+        message: "Take over the keyboard before streaming live terminal output",
+      };
+    }
+    const safeAfter = Math.max(0, Math.trunc(afterOffset));
+    const initialChunks: TerminalLiveChunk[] = [];
+    if (term.liveBufferLeaseId === leaseId) {
+      for (const entry of term.liveChunks) {
+        if (entry.endOffset <= safeAfter) continue;
+        const startOffset = entry.endOffset - entry.data.length;
+        const sliceFrom = Math.max(0, safeAfter - startOffset);
+        const data = sliceFrom > 0 ? entry.data.slice(sliceFrom) : entry.data;
+        if (data) initialChunks.push({ offset: entry.endOffset, data });
+      }
+    }
+    const sub: LiveSubscriber = {
+      userId,
+      leaseId,
+      onChunk: handlers.onChunk,
+      onClose: handlers.onClose,
+    };
+    term.liveSubscribers.add(sub);
+    return {
+      ok: true,
+      initialChunks,
+      expiresAt: term.leaseExpiresAt === null ? null : new Date(term.leaseExpiresAt).toISOString(),
+      unsubscribe: () => {
+        term.liveSubscribers.delete(sub);
+      },
+    };
+  }
+
+  takeoverTerminal(
+    workspaceId: string,
+    runId: string,
+    userId: string,
+    action: "acquire" | "release",
+    attemptId: string,
+    leaseId: string,
+    now = Date.now(),
+    expected?: TerminalTargetExpectation,
+  ): { ok: true; status: TerminalSessionStatus } | { ok: false; code: string; message: string } {
+    const term = this.terminalForRun(workspaceId, runId, now);
+    const target: TerminalTargetExpectation = { ...expected, attemptId };
+    if (action === "release") {
+      if (!term || !this.matchesTarget(term, target)) {
+        return {
+          ok: false,
+          code: "terminal.not_interactive",
+          message: "No matching interactive terminal is active for this run",
+        };
+      }
+      if (term.controllerUserId === null) {
+        return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
+      }
+      if (term.controllerUserId !== userId || term.leaseId !== leaseId) {
+        return {
+          ok: false,
+          code: "terminal.held",
+          message: "Another terminal session currently controls this keyboard",
+        };
+      }
+      this.clearTerminalLease(term);
+      return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
+    }
+    if (!term?.interactive || !this.matchesTarget(term, target)) {
+      return {
+        ok: false,
+        code: "terminal.not_interactive",
+        message: "No matching interactive terminal is active for this run",
+      };
+    }
+    if (term.controllerUserId !== null) {
+      if (term.controllerUserId === userId && term.leaseId === leaseId) {
+        // Idempotent retry of the same tab's acquisition (e.g. after a lost HTTP response).
+        term.leaseExpiresAt = now + TERMINAL_LEASE_MS;
+        return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
+      }
+      return {
+        ok: false,
+        code: "terminal.held",
+        message: "Another terminal session currently controls this keyboard",
+      };
+    }
+    this.clearLiveBuffer(term);
+    term.controllerUserId = userId;
+    term.leaseId = leaseId;
+    term.leaseExpiresAt = now + TERMINAL_LEASE_MS;
+    term.liveBufferLeaseId = leaseId;
+    return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
+  }
+
+  sendTerminalInput(
+    workspaceId: string,
+    runId: string,
+    userId: string,
+    attemptId: string,
+    leaseId: string,
+    data: string,
+    now = Date.now(),
+    expected?: TerminalTargetExpectation,
+  ):
+    | { ok: true; attemptId: string; expiresAt: string }
+    | { ok: false; status: 400 | 409 | 429; code: string; message: string } {
+    if (!data || Buffer.byteLength(data, "utf8") > TERMINAL_INPUT_MAX_BYTES) {
+      return {
+        ok: false,
+        status: 400,
+        code: "bad_request",
+        message: `Terminal input must be between 1 and ${TERMINAL_INPUT_MAX_BYTES} UTF-8 bytes`,
+      };
+    }
+    const term = this.terminalForRun(workspaceId, runId, now);
+    const target: TerminalTargetExpectation = { ...expected, attemptId };
+    if (!term?.interactive || !this.matchesTarget(term, target)) {
+      return {
+        ok: false,
+        status: 409,
+        code: "terminal.not_interactive",
+        message: "No matching interactive terminal is active for this run",
+      };
+    }
+    if (term.controllerUserId !== userId || term.leaseId !== leaseId) {
+      return {
+        ok: false,
+        status: 409,
+        code: "terminal.not_controller",
+        message: "Take over the keyboard before sending input",
+      };
+    }
+    if (!takeToken(term.inputBucket, now)) {
+      return {
+        ok: false,
+        status: 429,
+        code: "terminal.rate_limited",
+        message: "Too much terminal input; slow down",
+      };
+    }
+    // Notify the tool call synchronously before dispatching input so post-input output is omitted from run_events.
+    term.onInput?.();
+    const sent = this.send(term.runnerId, { type: "terminal.input", requestId: term.requestId, data });
+    if (!sent) {
+      this.deleteTerminal(term.requestId);
+      return { ok: false, status: 409, code: "runner.offline", message: "The runner is offline" };
+    }
+    term.leaseExpiresAt = now + TERMINAL_LEASE_MS;
+    return { ok: true, attemptId: term.attemptId, expiresAt: new Date(term.leaseExpiresAt).toISOString() };
+  }
+
+  resizeTerminal(
+    workspaceId: string,
+    runId: string,
+    userId: string,
+    attemptId: string,
+    leaseId: string,
+    cols: number,
+    rows: number,
+    now = Date.now(),
+    expected?: TerminalTargetExpectation,
+  ):
+    | { ok: true; cols: number; rows: number; attemptId: string; expiresAt: string }
+    | { ok: false; code: string; message: string } {
+    const term = this.terminalForRun(workspaceId, runId, now);
+    const target: TerminalTargetExpectation = { ...expected, attemptId };
+    if (!term?.interactive || !this.matchesTarget(term, target)) {
+      return {
+        ok: false,
+        code: "terminal.not_interactive",
+        message: "No matching interactive terminal is active for this run",
+      };
+    }
+    if (term.controllerUserId !== userId || term.leaseId !== leaseId) {
+      return {
+        ok: false,
+        code: "terminal.not_controller",
+        message: "Take over the keyboard before resizing the terminal",
+      };
+    }
+    const clampedCols = clampCols(cols);
+    const clampedRows = clampRows(rows);
+    const sent = this.send(term.runnerId, {
+      type: "terminal.resize",
+      requestId: term.requestId,
+      cols: clampedCols,
+      rows: clampedRows,
+    });
+    if (!sent) {
+      this.deleteTerminal(term.requestId);
+      return { ok: false, code: "runner.offline", message: "The runner is offline" };
+    }
+    term.leaseExpiresAt = now + TERMINAL_LEASE_MS;
+    return {
+      ok: true,
+      cols: clampedCols,
+      rows: clampedRows,
+      attemptId: term.attemptId,
+      expiresAt: new Date(term.leaseExpiresAt).toISOString(),
+    };
   }
 
   /** Only valid for the request this same runner is serving. */
@@ -401,6 +934,7 @@ export class RunnerHub {
       if (p.runnerId !== runnerId || (agentId !== undefined && p.agentId !== agentId) || p.op === exceptOp)
         continue;
       this.pending.delete(id);
+      this.deleteTerminal(id);
       clearTimeout(p.timer);
       this.send(runnerId, { type: "cancel", id });
       p.reject(new RunnerCallError("canceled", "Canceled: the access it ran under changed"));
@@ -413,8 +947,12 @@ export class RunnerHub {
     for (const [id, p] of this.pending) {
       if (p.runnerId !== runnerId) continue;
       this.pending.delete(id);
+      this.deleteTerminal(id);
       clearTimeout(p.timer);
       p.reject(new RunnerCallError(code, message));
+    }
+    for (const [id, term] of [...this.terminals]) {
+      if (term.runnerId === runnerId) this.deleteTerminal(id);
     }
   }
 

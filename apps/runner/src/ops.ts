@@ -14,13 +14,18 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import type {
-  AgentRef,
-  CodeEvalResult,
-  ExecResult,
-  ListResult,
-  NetworkPolicyFrame,
-  ReadResult,
+import {
+  type AgentRef,
+  type CodeEvalResult,
+  type ExecResult,
+  type ListResult,
+  type NetworkPolicyFrame,
+  type ReadResult,
+  TERMINAL_COLS_MAX,
+  TERMINAL_COLS_MIN,
+  TERMINAL_ROWS_MAX,
+  TERMINAL_ROWS_MIN,
+  type TerminalState,
 } from "@vanr/engine/runner-protocol";
 import { plainTerminal } from "@vanr/engine/terminal";
 import { type Access, protectedPath, RunnerError, WALK_MAX } from "./access";
@@ -42,6 +47,11 @@ const STREAM_MAX = 1_000_000;
 const READ_MAX = 5_000_000;
 const LIST_MAX = 5000;
 
+export interface InteractiveTerminalHandle {
+  write(data: string): boolean;
+  resize(cols: number, rows: number): boolean;
+}
+
 export interface OpContext {
   access: Access;
   secrets: SecretStore;
@@ -51,6 +61,8 @@ export interface OpContext {
   signal: AbortSignal;
   /** A chunk of streamed output (only when the server asked for it). */
   onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
+  /** Registers or clears an interactive PTY handle alongside its protocol acknowledgement state. */
+  onTerminal?: (handle: InteractiveTerminalHandle | null, state: TerminalState) => void;
 }
 
 /**
@@ -174,7 +186,8 @@ export function agentEnv(
 }
 
 /** Bun's PTY (POSIX only): the command believes it is in a terminal and sends color and progress. */
-const ptyAvailable = () => process.platform !== "win32" && typeof Bun !== "undefined" && "Terminal" in Bun;
+export const ptyAvailable = () =>
+  process.platform !== "win32" && typeof Bun !== "undefined" && "Terminal" in Bun;
 
 export async function execOp(
   ctx: OpContext,
@@ -185,6 +198,8 @@ export async function execOp(
     network?: NetworkPolicyFrame;
     /** Live terminal: runs in a PTY of this size; without a PTY on the system, through pipes. */
     pty?: { cols: number; rows: number };
+    /** Opt-in interactive PTY: keeps stdin open for keyboard takeover when no secrets are materialized. */
+    interactive?: boolean;
   },
 ): Promise<ExecResult> {
   ctx.access.requireTool("commands");
@@ -226,6 +241,20 @@ export async function execOp(
       // With secrets, no PTY: colors in a terminal can split a secret with escape sequences, which the live masking
       // reads as plain text and wouldn't recognize. Piped, programs print it whole and the masking holds.
       const pty = args.pty && ptyAvailable() && secrets.masks.length === 0 ? args.pty : null;
+      const interactive = Boolean(args.interactive && pty && secrets.masks.length === 0);
+      let terminalOpen = false;
+      let inputOpen = false;
+      const closeTerminal = (reason: TerminalState["reason"] = "exited") => {
+        inputOpen = false;
+        if (!terminalOpen) return;
+        terminalOpen = false;
+        ctx.onTerminal?.(null, { state: "closed", interactive: false, reason });
+      };
+      if (args.interactive && !interactive) {
+        const reason: TerminalState["reason"] =
+          secrets.masks.length > 0 ? "secrets" : !ptyAvailable() ? "unsupported" : "pipe";
+        ctx.onTerminal?.(null, { state: "closed", interactive: false, reason });
+      }
       const out = new Capture(secrets.masks);
       const err = new Capture(secrets.masks);
       let streamed = 0;
@@ -262,10 +291,13 @@ export async function execOp(
       };
       const timer = setTimeout(() => {
         timedOut = true;
+        inputOpen = false;
+        closeTerminal("timeout");
         stop();
       }, timeoutMs);
       const onAbort = () => {
         canceled = true;
+        closeTerminal("exited");
         stop();
       };
       ctx.signal.addEventListener("abort", onAbort, { once: true });
@@ -274,13 +306,16 @@ export async function execOp(
         if (ctx.onOutput) pending.push({ stream, chunk: s });
       };
       const close = (code: number | null) => {
+        inputOpen = false;
         clearTimeout(timer);
         clearInterval(flusher);
         ctx.signal.removeEventListener("abort", onAbort);
         flush();
-        // What the masks still held goes out at the end, masked.
+        // What the masks still held goes out at the end, masked, BEFORE closing the terminal stream
+        // so live interactive subscribers receive the final PTY output tail before SSE EOF.
         emit("stdout", live.stdout.end());
         emit("stderr", live.stderr.end());
+        closeTerminal(timedOut ? "timeout" : "exited");
         const stdout = out.text();
         resolve({
           exitCode: timedOut ? 124 : canceled ? 130 : code,
@@ -295,38 +330,132 @@ export async function execOp(
         });
       };
       if (pty) {
-        // Input closed (`</dev/null`), as with pipes: what asks a question gets end of file instead of waiting
-        // for the time to run out. Output and errors go together to the terminal.
+        // Non-interactive commands close stdin (`</dev/null`), as with pipes: what asks a question gets EOF
+        // instead of waiting for the timeout. Opted-in interactive commands keep PTY stdin open for takeover
+        // and disable PTY line-discipline echo before advertising readiness so typed keystrokes never echo
+        // into runner output streams or persisted run_events.
+        const PTY_READY_MARKER = "\x1b_vanr:pty-ready\x1b\\";
+        const shellCommand = interactive
+          ? `stty -echo 2>/dev/null || true; printf '\\033_vanr:pty-ready\\033\\\\'; ${wrapped?.command ?? args.command}`
+          : `exec </dev/null; ${wrapped?.command ?? args.command}`;
         const decoder = new TextDecoder();
         let drained = () => {};
         const ended = new Promise<void>((r) => {
           drained = r;
         });
+        let readySeen = !interactive;
+        let readyNotified = false;
+        let readyBuf = "";
+        let pendingHandle: InteractiveTerminalHandle | null = null;
+        const notifyReadyIfPossible = () => {
+          if (!interactive || !readySeen || readyNotified || !pendingHandle || !terminalOpen) return;
+          readyNotified = true;
+          ctx.onTerminal?.(pendingHandle, { state: "ready", interactive: true, reason: "pty" });
+        };
+        const pushPtyChunk = (chunk: string) => {
+          if (!chunk) return;
+          if (!readySeen) {
+            readyBuf += chunk;
+            const idx = readyBuf.indexOf(PTY_READY_MARKER);
+            if (idx === -1) return;
+            const before = readyBuf.slice(0, idx);
+            const after = readyBuf.slice(idx + PTY_READY_MARKER.length);
+            readyBuf = "";
+            readySeen = true;
+            notifyReadyIfPossible();
+            if (before) data("stdout", before);
+            if (after) data("stdout", after);
+            return;
+          }
+          data("stdout", chunk);
+        };
         let proc: Bun.Subprocess;
         try {
-          proc = Bun.spawn(["/bin/sh", "-c", `exec </dev/null; ${wrapped?.command ?? args.command}`], {
+          proc = Bun.spawn(["/bin/sh", "-c", shellCommand], {
             cwd,
             env: { ...env, TERM: "xterm-256color", COLUMNS: String(pty.cols), LINES: String(pty.rows) },
             terminal: {
               cols: pty.cols,
               rows: pty.rows,
-              data: (_t, bytes) => data("stdout", decoder.decode(bytes, { stream: true })),
+              data: (_t, bytes) => pushPtyChunk(decoder.decode(bytes, { stream: true })),
               exit: () => drained(),
             },
           });
         } catch (e) {
+          if (interactive) ctx.onTerminal?.(null, { state: "closed", interactive: false, reason: "pipe" });
           err.push(String(e));
           close(null);
           return;
         }
         pid = proc.pid;
         killOne = (signal) => proc.kill(signal);
+        if (interactive) {
+          const term = proc.terminal;
+          if (term) {
+            terminalOpen = true;
+            inputOpen = true;
+            pendingHandle = {
+              write(chunk) {
+                if (
+                  !inputOpen ||
+                  !terminalOpen ||
+                  !readySeen ||
+                  ctx.signal.aborted ||
+                  secrets.masks.length > 0
+                )
+                  return false;
+                try {
+                  term.write(chunk);
+                  return true;
+                } catch {
+                  return false;
+                }
+              },
+              resize(cols, rows) {
+                if (
+                  !inputOpen ||
+                  !terminalOpen ||
+                  !readySeen ||
+                  ctx.signal.aborted ||
+                  secrets.masks.length > 0
+                )
+                  return false;
+                const clampedCols = Math.max(
+                  TERMINAL_COLS_MIN,
+                  Math.min(TERMINAL_COLS_MAX, Math.trunc(cols)),
+                );
+                const clampedRows = Math.max(
+                  TERMINAL_ROWS_MIN,
+                  Math.min(TERMINAL_ROWS_MAX, Math.trunc(rows)),
+                );
+                try {
+                  term.resize(clampedCols, clampedRows);
+                  return true;
+                } catch {
+                  return false;
+                }
+              },
+            };
+            notifyReadyIfPossible();
+          } else {
+            ctx.onTerminal?.(null, { state: "closed", interactive: false, reason: "pipe" });
+          }
+        }
         void proc.exited.then(async (code) => {
+          // Stop accepting stdin/resize immediately on exit, but keep the terminal state open until
+          // all buffered PTY output is drained and flushed to the server.
+          inputOpen = false;
           // What the terminal still had buffered arrives before the end; a background process that holds the
           // terminal doesn't hold the result.
           await Promise.race([ended, Bun.sleep(200)]);
           const rest = decoder.decode();
-          if (rest) data("stdout", rest);
+          if (rest) pushPtyChunk(rest);
+          if (!readySeen && readyBuf) {
+            const flushed = readyBuf.replaceAll(PTY_READY_MARKER, "");
+            readyBuf = "";
+            readySeen = true;
+            if (flushed) data("stdout", flushed);
+          }
           proc.terminal?.close();
           close(proc.signalCode ? null : code);
         });
