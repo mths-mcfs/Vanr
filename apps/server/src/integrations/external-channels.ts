@@ -601,6 +601,7 @@ async function sendProviderRequest(
   init: RequestInit,
   opts?: ExternalChannelRuntimeOpts,
   runFencedSend?: (launch: () => Promise<Response>) => Promise<FencedSendResult>,
+  onLaunch?: () => void,
 ): Promise<FencedSendResult> {
   const basePolicy = netPolicy(deps.config.integrations);
   const policy = { ...basePolicy, ...(opts?.resolve ? { resolve: opts.resolve } : {}) };
@@ -614,6 +615,7 @@ async function sendProviderRequest(
     if (init.signal?.aborted) {
       throw init.signal.reason ?? new DOMException("Aborted", "AbortError");
     }
+    onLaunch?.();
     return prepared.send();
   };
 
@@ -945,13 +947,31 @@ export async function updateExternalChannelBridge(
     const nextBaseUrl = nextBaseUrlCandidate ?? existing.baseUrl;
     const nextInstanceId =
       input.instanceId !== undefined ? input.instanceId?.trim() || undefined : currentSecrets.instanceId;
+    const nextAccountId =
+      input.accountId !== undefined ? input.accountId?.trim() || undefined : currentSecrets.accountId;
+    const nextApiToken = input.apiToken !== undefined ? input.apiToken.trim() : currentSecrets.apiToken;
+    if (input.apiToken !== undefined && !nextApiToken) {
+      throw badRequest("API token cannot be empty", { field: "apiToken" });
+    }
+
+    // UAZAPI selects the WhatsApp instance by `apiToken` behind a shared `baseUrl`, so replacing `apiToken`
+    // switches instances and MUST advance `destinationEpoch` and rotate the inbound webhook token.
+    // Chatwoot switching an existing `accountId` likewise switches destination namespaces.
+    const uazapiInstanceChanged = existing.provider === "uazapi" && nextApiToken !== currentSecrets.apiToken;
+    const chatwootAccountChanged =
+      existing.provider === "chatwoot" &&
+      input.accountId !== undefined &&
+      currentSecrets.accountId !== undefined &&
+      nextAccountId !== currentSecrets.accountId;
 
     const destinationChanged =
       nextBaseUrl !== existing.baseUrl ||
-      (existing.provider === "zapi" && nextInstanceId !== currentSecrets.instanceId);
+      (existing.provider === "zapi" && nextInstanceId !== currentSecrets.instanceId) ||
+      uazapiInstanceChanged ||
+      chatwootAccountChanged;
 
     if (destinationChanged) {
-      if (input.apiToken === undefined || !input.apiToken.trim()) {
+      if (input.apiToken === undefined || !nextApiToken) {
         throw badRequest("Changing the destination URL or instance requires providing a new API token", {
           field: "apiToken",
         });
@@ -964,7 +984,7 @@ export async function updateExternalChannelBridge(
       }
       if (existing.provider === "chatwoot" && input.webhookSecret === undefined) {
         throw badRequest(
-          "Changing the Chatwoot destination URL requires providing a new webhook signing secret",
+          "Changing the Chatwoot destination URL or account requires providing a new webhook signing secret",
           { field: "webhookSecret" },
         );
       }
@@ -978,9 +998,7 @@ export async function updateExternalChannelBridge(
     let rotatedWebhookSecret: string | undefined;
     const nextSecrets: ExternalChannelSecrets = { ...currentSecrets };
     if (input.apiToken !== undefined) {
-      const trimmed = input.apiToken.trim();
-      if (!trimmed) throw badRequest("API token cannot be empty", { field: "apiToken" });
-      nextSecrets.apiToken = trimmed;
+      nextSecrets.apiToken = nextApiToken;
       secretsChanged = true;
     }
     if (input.webhookSecret !== undefined) {
@@ -1566,6 +1584,7 @@ export async function sendExternalChannelReply(
   ok: boolean;
   status: number | null;
   retryable?: boolean;
+  ambiguous?: boolean;
   revoked?: boolean;
   deleted?: boolean;
   aborted?: boolean;
@@ -1620,6 +1639,7 @@ export async function sendExternalChannelReply(
 
   const timeoutSignal = AbortSignal.timeout(OUTBOUND_TIMEOUT_MS);
   const signal = handoff?.signal ? AbortSignal.any([handoff.signal, timeoutSignal]) : timeoutSignal;
+  let launched = false;
 
   try {
     const out = await sendProviderRequest(
@@ -1633,6 +1653,9 @@ export async function sendExternalChannelReply(
       },
       opts,
       handoff?.runFencedSend,
+      () => {
+        launched = true;
+      },
     );
     if (out.kind === "revoked") {
       return {
@@ -1650,10 +1673,32 @@ export async function sendExternalChannelReply(
       return { ok: true, status: res.status };
     }
     const errText = await readCappedResponseText(res);
+    // Only 429 proves the provider rate-limited before accepting the POST. 5xx responses (e.g. 500/502/503/504)
+    // are uncertain post-dispatch outcomes because providers do not guarantee server-side POST deduplication:
+    // mark them `ambiguous` instead of blindly sending a duplicate message.
+    if (res.status === 429) {
+      return {
+        ok: false,
+        status: res.status,
+        retryable: true,
+        ambiguous: false,
+        error: outsideText(errText || `HTTP ${res.status}`, redactedSecrets),
+      };
+    }
+    if (res.status >= 500) {
+      return {
+        ok: false,
+        status: res.status,
+        retryable: false,
+        ambiguous: true,
+        error: outsideText(errText || `HTTP ${res.status}`, redactedSecrets),
+      };
+    }
     return {
       ok: false,
       status: res.status,
-      retryable: res.status === 429 || res.status >= 500,
+      retryable: false,
+      ambiguous: false,
       error: outsideText(errText || `HTTP ${res.status}`, redactedSecrets),
     };
   } catch (err) {
@@ -1683,13 +1728,27 @@ export async function sendExternalChannelReply(
         error: reason,
       };
     }
-    const nonRetryable =
+    const preDispatchPolicyError =
       err instanceof HttpError &&
-      (err.code === "blocked_host" || err.code === "redirect_blocked" || err.code === "invalid_url");
+      (err.code === "blocked_host" ||
+        err.code === "redirect_blocked" ||
+        err.code === "invalid_url" ||
+        err.code === "unreachable");
+    if (preDispatchPolicyError || !launched) {
+      return {
+        ok: false,
+        status: null,
+        retryable: false,
+        ambiguous: false,
+        error: outsideText(err, redactedSecrets),
+      };
+    }
+    // Transport/timeout error AFTER the HTTP request was launched: outcome is uncertain, never blind-retry.
     return {
       ok: false,
       status: null,
-      retryable: !nonRetryable,
+      retryable: false,
+      ambiguous: true,
       error: outsideText(err, redactedSecrets),
     };
   }
@@ -2161,6 +2220,21 @@ function schedulePendingExternalDispatch(
             return;
           }
           lastError = sent.error ?? `HTTP ${sent.status ?? "error"}`;
+          if (sent.ambiguous) {
+            await finishState({
+              outboundStatus: "ambiguous",
+              replyMessageId: replyRow.id,
+              outboundAttempts: attempts,
+              outboundError: lastError,
+            });
+            log.warn("external_channel.outbound_ambiguous", {
+              bridgeId: bridge.id,
+              provider: bridge.provider,
+              attempts,
+              error: lastError,
+            });
+            return;
+          }
           if (!sent.retryable || attempt >= maxAttempts) break;
           if (activeLimits.outboundRetryDelayMs > 0) {
             await new Promise((r) => setTimeout(r, activeLimits.outboundRetryDelayMs * attempt));

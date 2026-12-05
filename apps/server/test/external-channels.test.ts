@@ -812,11 +812,11 @@ describe("external channels bridge", () => {
         outboundStatus: "skipped",
       });
 
-      // Transient 503 on first outbound attempt, then 200 on second attempt!
+      // Transient 429 Too Many Requests on first outbound attempt retries and recovers on second attempt!
       let attempt = 0;
       outboundResponder = () => {
         attempt++;
-        if (attempt === 1) return new Response("Temporary outage", { status: 503 });
+        if (attempt === 1) return new Response("Rate limited", { status: 429 });
         return Response.json({ ok: true }, { status: 200 });
       };
 
@@ -853,22 +853,24 @@ describe("external channels bridge", () => {
       expect(dup.status).toBe(200);
       expect((await jsonOf<{ duplicate?: boolean }>(dup)).duplicate).toBe(true);
 
-      // Persistent 500 failure exhausts bounded retries and records terminal failed status.
-      outboundResponder = () => new Response("Down with test-uaz-retry-placeholder", { status: 500 });
+      // Persistent 429 exhausts bounded retries and records terminal failed status with secret redaction.
+      outboundCalls.length = 0;
+      outboundResponder = () => new Response("Rate limit test-uaz-retry-placeholder", { status: 429 });
       const failRes = await fetch(hookUrl, {
         method: "POST",
         body: JSON.stringify({
           EventType: "messages",
           message: {
-            messageid: "evt-fail-1",
+            messageid: "evt-fail-429",
             sender: "5511999994444@s.whatsapp.net",
-            text: "Will fail upstream",
+            text: "Will exhaust 429 retries",
             fromMe: false,
           },
         }),
       });
       expect(failRes.status).toBe(202);
       await server.deps.runtime.settle();
+      expect(outboundCalls).toHaveLength(3);
 
       const [failedEv] = await server.deps.db
         .select()
@@ -876,13 +878,111 @@ describe("external channels bridge", () => {
         .where(
           and(
             eq(schema.externalChannelEvents.bridgeId, bridgeId),
-            eq(schema.externalChannelEvents.externalEventId, "evt-fail-1"),
+            eq(schema.externalChannelEvents.externalEventId, "evt-fail-429"),
           ),
         );
       expect(failedEv?.outboundStatus).toBe("failed");
       expect(failedEv?.outboundAttempts).toBe(3);
       expect(failedEv?.outboundError).toContain("[redacted]");
       expect(failedEv?.outboundError).not.toContain("test-uaz-retry-placeholder");
+
+      // Uncertain post-dispatch 502 Bad Gateway MUST NOT retry (strictly 1 HTTP POST -> terminal `ambiguous`!).
+      outboundCalls.length = 0;
+      outboundResponder = () => new Response("Bad gateway test-uaz-retry-placeholder", { status: 502 });
+      const ambig502Res = await fetch(hookUrl, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "evt-ambig-502",
+            sender: "5511999994444@s.whatsapp.net",
+            text: "Uncertain 502 response",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(ambig502Res.status).toBe(202);
+      await server.deps.runtime.settle();
+      expect(outboundCalls).toHaveLength(1);
+      const [ambig502Ev] = await server.deps.db
+        .select()
+        .from(schema.externalChannelEvents)
+        .where(
+          and(
+            eq(schema.externalChannelEvents.bridgeId, bridgeId),
+            eq(schema.externalChannelEvents.externalEventId, "evt-ambig-502"),
+          ),
+        );
+      expect(ambig502Ev?.outboundStatus).toBe("ambiguous");
+      expect(ambig502Ev?.outboundAttempts).toBe(1);
+      expect(ambig502Ev?.outboundError).toContain("[redacted]");
+      expect(ambig502Ev?.outboundError).not.toContain("test-uaz-retry-placeholder");
+
+      // Uncertain post-dispatch transport error/timeout MUST NOT retry (strictly 1 HTTP POST -> terminal `ambiguous`!).
+      outboundCalls.length = 0;
+      outboundResponder = () => Promise.reject(new Error("socket hang up after request sent"));
+      const ambigNetRes = await fetch(hookUrl, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "evt-ambig-net",
+            sender: "5511999994444@s.whatsapp.net",
+            text: "Uncertain network drop",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(ambigNetRes.status).toBe(202);
+      await server.deps.runtime.settle();
+      expect(outboundCalls).toHaveLength(1);
+      const [ambigNetEv] = await server.deps.db
+        .select()
+        .from(schema.externalChannelEvents)
+        .where(
+          and(
+            eq(schema.externalChannelEvents.bridgeId, bridgeId),
+            eq(schema.externalChannelEvents.externalEventId, "evt-ambig-net"),
+          ),
+        );
+      expect(ambigNetEv?.outboundStatus).toBe("ambiguous");
+      expect(ambigNetEv?.outboundAttempts).toBe(1);
+      expect(ambigNetEv?.outboundError).toContain("socket hang up");
+
+      // Pausing the bridge mid-429-backoff aborts cleanly with ZERO further HTTP calls!
+      outboundCalls.length = 0;
+      configureExternalChannelLimitsForTest({ maxOutboundAttempts: 3, outboundRetryDelayMs: 30 });
+      outboundResponder = () => {
+        void call(t.admin, "PATCH", `${t.w}/external-channels/${bridgeId}`, { enabled: false });
+        return new Response("Rate limited", { status: 429 });
+      };
+      const pauseBackoffRes = await fetch(hookUrl, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "evt-429-pause",
+            sender: "5511999994444@s.whatsapp.net",
+            text: "Pause during 429 backoff",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(pauseBackoffRes.status).toBe(202);
+      await server.deps.runtime.settle();
+      expect(outboundCalls).toHaveLength(1);
+      const [pauseBackoffEv] = await server.deps.db
+        .select()
+        .from(schema.externalChannelEvents)
+        .where(
+          and(
+            eq(schema.externalChannelEvents.bridgeId, bridgeId),
+            eq(schema.externalChannelEvents.externalEventId, "evt-429-pause"),
+          ),
+        );
+      expect(pauseBackoffEv?.outboundStatus).toBe("revoked");
+      expect(pauseBackoffEv?.outboundError).toBe("bridge_paused");
+      expect(pauseBackoffEv?.outboundAttempts).toBe(1);
     },
     SERVER_TEST_MS,
   );
@@ -1586,6 +1686,100 @@ describe("external channels bridge", () => {
       await server.deps.runtime.settle();
       expect(outboundCalls).toHaveLength(1);
       expect(JSON.parse(outboundCalls[0]?.body ?? "{}").number).toBe("5511999990077@lid");
+
+      // 4) Replacing `apiToken` on a UAZAPI bridge (same baseUrl!) switches WhatsApp instances:
+      //    MUST increment destinationEpoch, auto-rotate webhookSecret/tokenizedWebhookUrl, invalidate
+      //    the old webhook token (401), and isolate reused message/chat IDs into a fresh thread!
+      const [uazBeforeTokenSwap] = await server.deps.db
+        .select({ destinationEpoch: schema.externalChannelBridges.destinationEpoch })
+        .from(schema.externalChannelBridges)
+        .where(eq(schema.externalChannelBridges.id, uazId));
+      expect(uazBeforeTokenSwap?.destinationEpoch).toBe(1);
+
+      const uazSwapped = await call(t.admin, "PATCH", `${t.w}/external-channels/${uazId}`, {
+        apiToken: ["uaz", "inst", "v2"].join("-"),
+      });
+      expect(uazSwapped.status).toBe(200);
+      expect(uazSwapped.body.webhookSecret).toBeTruthy();
+      expect(uazSwapped.body.webhookSecret).not.toBe(uazCreated.body.webhookSecret);
+      expect(uazSwapped.body.tokenizedWebhookUrl).toContain(
+        `/api/v1/hooks/external-channels/${uazId}/${uazSwapped.body.webhookSecret}`,
+      );
+      const [uazAfterTokenSwap] = await server.deps.db
+        .select({ destinationEpoch: schema.externalChannelBridges.destinationEpoch })
+        .from(schema.externalChannelBridges)
+        .where(eq(schema.externalChannelBridges.id, uazId));
+      expect(uazAfterTokenSwap?.destinationEpoch).toBe(2);
+
+      // Old UAZAPI webhook URL is immediately rejected with 401!
+      const oldUazCallback = await fetch(uazHook, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "uaz-stale-inst-1",
+            sender: "5511999990077@s.whatsapp.net",
+            chatId: "5511999990077@s.whatsapp.net",
+            text: "Delayed from old UAZAPI instance",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(oldUazCallback.status).toBe(401);
+
+      // New UAZAPI webhook URL accepts the SAME event id & chatId in epoch 2 -> fresh thread (not duplicate)!
+      outboundCalls.length = 0;
+      const uazHookEpoch2 = `${server.url}/api/v1/hooks/external-channels/${uazId}/${encodeURIComponent(uazSwapped.body.webhookSecret)}`;
+      const newUazInstRes = await fetch(uazHookEpoch2, {
+        method: "POST",
+        body: JSON.stringify({
+          EventType: "messages",
+          message: {
+            messageid: "uaz-chat-1",
+            sender: "9988776655@lid",
+            chatId: "5511999990077@s.whatsapp.net",
+            text: "New UAZAPI instance same event/chat IDs",
+            fromMe: false,
+          },
+        }),
+      });
+      expect(newUazInstRes.status).toBe(202);
+      const newUazInstBody = await jsonOf<{ duplicate?: boolean; threadId?: string }>(newUazInstRes);
+      expect(newUazInstBody.duplicate).toBeUndefined();
+      expect(newUazInstBody.threadId).toBeTruthy();
+      expect(newUazInstBody.threadId).not.toBe(dmBody.threadId);
+      await server.deps.runtime.settle();
+
+      // 5) Switching an existing Chatwoot `accountId` ALSO requires new apiToken + new webhookSecret and bumps epoch!
+      const cwAcctSecret1 = ["cw", "acct", "wh", "v1", "0000"].join("-");
+      const cwAcctSecret2 = ["cw", "acct", "wh", "v2", "0000"].join("-");
+      const cwAcctBridge = await call(t.admin, "POST", `${t.w}/external-channels`, {
+        provider: "chatwoot",
+        label: "Chatwoot Account Switch",
+        channelId: t.general,
+        agentId: t.agent.id,
+        baseUrl: "https://cw-acct.example",
+        apiToken: ["cw", "acct", "api", "v1"].join("-"),
+        accountId: "42",
+        webhookSecret: cwAcctSecret1,
+      });
+      expect(cwAcctBridge.status).toBe(201);
+      const cwAcctId: string = cwAcctBridge.body.bridge.id;
+      expect(
+        (await call(t.admin, "PATCH", `${t.w}/external-channels/${cwAcctId}`, { accountId: "99" })).status,
+      ).toBe(400);
+      const cwAcctSwitched = await call(t.admin, "PATCH", `${t.w}/external-channels/${cwAcctId}`, {
+        accountId: "99",
+        apiToken: ["cw", "acct", "api", "v2"].join("-"),
+        webhookSecret: cwAcctSecret2,
+      });
+      expect(cwAcctSwitched.status).toBe(200);
+      expect(cwAcctSwitched.body.webhookSecret).toBe(cwAcctSecret2);
+      const [cwAcctRow] = await server.deps.db
+        .select({ destinationEpoch: schema.externalChannelBridges.destinationEpoch })
+        .from(schema.externalChannelBridges)
+        .where(eq(schema.externalChannelBridges.id, cwAcctId));
+      expect(cwAcctRow?.destinationEpoch).toBe(2);
     },
     SERVER_TEST_MS,
   );
