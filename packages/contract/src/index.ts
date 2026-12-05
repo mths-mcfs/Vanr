@@ -246,6 +246,38 @@ export type {
   DebateVoteBody,
 } from "./debates.ts";
 export type {
+  CreateDeskBridgeInput,
+  CreateDeskDraftInput,
+  CreateDeskMessageInput,
+  DeskAttachment,
+  DeskAutoReplyOverride,
+  DeskBridge,
+  DeskBridgeCreated,
+  DeskBridgeSecretRotated,
+  DeskBridgeTestResult,
+  DeskBridgeUpdated,
+  DeskConversation,
+  DeskConversationStatus,
+  DeskDeliveryStatus,
+  DeskDraftResult,
+  DeskMessage,
+  DeskMessageDirection,
+  DeskMessagePage,
+  DeskMessagesQuery,
+  DeskPlatform,
+  DeskProvider,
+  DeskSenderType,
+  DeskUntrustedMeta,
+  UpdateDeskBridgeInput,
+  UpdateDeskConversationInput,
+} from "./desk.ts";
+export {
+  DESK_AUTO_REPLY_OVERRIDES,
+  DESK_CONVERSATION_STATUSES,
+  DESK_PLATFORMS,
+  DESK_PROVIDERS,
+} from "./desk.ts";
+export type {
   ExtractStatus,
   File,
   FileContent,

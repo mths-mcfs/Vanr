@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { registerArchivedAgentGuard } from "./agents";
 import type { AppDeps, AppEnv } from "./context";
 import { errorBody, HttpError } from "./http";
+import { redactDeskWebhookPath } from "./integrations/desk-bridges";
 import { log } from "./logger";
 import { registerAccount } from "./routes/account";
 import { registerAgentLab } from "./routes/agent-lab";
@@ -15,6 +16,7 @@ import { registerConnectors } from "./routes/connectors";
 import { registerControl } from "./routes/control";
 import { registerConversation } from "./routes/conversation";
 import { registerDebates } from "./routes/debates";
+import { registerDesk, registerDeskWebhooks } from "./routes/desk";
 import { registerDrive } from "./routes/drive";
 import { registerDriveUploads } from "./routes/drive-upload";
 import { registerIntegrations } from "./routes/integrations";
@@ -58,7 +60,7 @@ const isRawXlsxType = (type: string) =>
  * The signed webhooks: they authenticate by their secret's signature, never by the session cookie, and read the body
  * as text, so any content-type is a sender's choice and not a CSRF risk.
  */
-const SIGNED_HOOK = /^\/api\/v1\/hooks\//;
+const SIGNED_HOOK = /^\/api\/v1\/(?:hooks|webhooks\/bridges)\//;
 
 export function createApp(
   deps: AppDeps,
@@ -69,7 +71,7 @@ export function createApp(
 
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(errorBody(err.code, err.message, err.params), err.status);
-    log.error("request.failed", { path: c.req.path, method: c.req.method, err });
+    log.error("request.failed", { path: redactDeskWebhookPath(c.req.path), method: c.req.method, err });
     return c.json(errorBody("internal", "Internal error"), 500);
   });
 
@@ -143,6 +145,9 @@ export function createApp(
     await next();
   });
 
+  // Cookie-free signed webhooks are mounted before authenticated workspace routes.
+  registerDeskWebhooks(app);
+
   registerWorkspaceScope(app);
   registerArchivedAgentGuard(app);
   registerWaitlist(app);
@@ -173,12 +178,16 @@ export function createApp(
   registerConnectors(app);
   registerMcp(app);
   registerIntegrations(app);
+  registerDesk(app);
   registerRunners(app);
   registerRunnerRequests(app);
   registerAssignments(app);
 
   app.all("/api/*", (c) =>
-    c.json(errorBody("route_not_found", `No route for ${c.req.method} ${c.req.path}`), 404),
+    c.json(
+      errorBody("route_not_found", `No route for ${c.req.method} ${redactDeskWebhookPath(c.req.path)}`),
+      404,
+    ),
   );
   app.get("*", (c) => serveStatic(c.req.path));
 

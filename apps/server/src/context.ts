@@ -230,6 +230,9 @@ export interface WorkspaceMember {
 }
 
 export type AppEnv = {
+  Bindings: {
+    remoteAddress?: string | null;
+  };
   Variables: {
     deps: AppDeps;
     user: SessionUser | null;

@@ -1,0 +1,55 @@
+import type * as T from "@vanr/contract";
+import * as C from "../contract-schemas.ts";
+import { endpoint as e, NOTHING } from "../endpoint.ts";
+import * as s from "../schema.ts";
+
+const B = "/api/v1/workspaces/:workspaceId/desk/bridges" as const;
+const C0 = "/api/v1/workspaces/:workspaceId/desk/conversations" as const;
+
+export const desk = {
+  listDeskBridges: e("GET", B, s.field("bridges", s.array(C.DeskBridge))),
+  createDeskBridge: e("POST", B, C.DeskBridgeCreated).body<T.CreateDeskBridgeInput>(),
+  updateDeskBridge: e("PATCH", `${B}/:bridgeId`, C.DeskBridgeUpdated).body<T.UpdateDeskBridgeInput>(),
+  deleteDeskBridge: e("DELETE", `${B}/:bridgeId`, NOTHING),
+  testDeskBridge: e("POST", `${B}/:bridgeId/test`, C.DeskBridgeTestResult),
+  rotateDeskBridgeSecret: e("POST", `${B}/:bridgeId/rotate-secret`, C.DeskBridgeSecretRotated).body<{
+    webhookSecret?: string;
+    verifyToken?: string;
+  }>(),
+  pauseDeskBridge: e("POST", `${B}/:bridgeId/pause`, s.field("bridge", C.DeskBridge)),
+  resumeDeskBridge: e("POST", `${B}/:bridgeId/resume`, s.field("bridge", C.DeskBridge)),
+  listDeskConversations: e("GET", C0, s.field("conversations", s.array(C.DeskConversation))).query<{
+    platform?: T.DeskPlatform;
+    bridgeId?: string;
+    status?: T.DeskConversationStatus;
+    assignedUserId?: string;
+    q?: string;
+    limit?: number;
+  }>(),
+  getDeskConversation: e("GET", `${C0}/:conversationId`, s.field("conversation", C.DeskConversation)),
+  updateDeskConversation: e(
+    "PATCH",
+    `${C0}/:conversationId`,
+    s.field("conversation", C.DeskConversation),
+  ).body<T.UpdateDeskConversationInput>(),
+  listDeskMessages: e(
+    "GET",
+    `${C0}/:conversationId/messages`,
+    C.DeskMessagePage,
+  ).query<T.DeskMessagesQuery>(),
+  createDeskMessage: e(
+    "POST",
+    `${C0}/:conversationId/messages`,
+    s.field("message", C.DeskMessage),
+  ).body<T.CreateDeskMessageInput>(),
+  retryDeskMessage: e(
+    "POST",
+    `${C0}/:conversationId/messages/:messageId/retry`,
+    s.field("message", C.DeskMessage),
+  ),
+  createDeskDraft: e(
+    "POST",
+    `${C0}/:conversationId/draft`,
+    s.field("draft", C.DeskDraftResult),
+  ).body<T.CreateDeskDraftInput>(),
+};

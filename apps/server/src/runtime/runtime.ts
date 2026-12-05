@@ -75,6 +75,7 @@ import {
 import { debateDeadlines, resumeDebates } from "../debates";
 import { toDraft } from "../drafts";
 import { pollConnectorTasks } from "../integrations/connector-tasks";
+import { recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
 import { pollEmailRoutines } from "../integrations/mail-trigger";
 import { resumeStorageMigrations } from "../integrations/storage";
 import { toolsFor } from "../integrations/tools";
@@ -586,6 +587,7 @@ export class AgentRuntime implements RuntimePort {
     await resumeStorageMigrations(this.deps);
     // Case evaluations and memory consolidations the restart cut become `failed`.
     await failInterruptedAgentJobs(this.deps.db);
+    await recoverPendingDeskDeliveries(this.deps).catch((err) => log.warn("desk.recover_failed", { err }));
     const every = this.opts.tickEveryMs ?? 15_000;
     if (every > 0) {
       // Tracked, so stop() waits for a sweep already under way before the database closes.
@@ -3912,6 +3914,7 @@ export class AgentRuntime implements RuntimePort {
       await purgeReservations(db, this.deps.now());
       await deliverDue(this.deps);
       await resumeUnsettledAgentPosts(this.deps);
+      await recoverPendingDeskDeliveries(this.deps).catch((err) => log.warn("desk.recover_failed", { err }));
       // Outside calendars (ICS, busy only) and Google Calendar (a pending notice, the 15-minute sweep, a push
       // channel to renew) wait on other servers: they run beside the tick, one batch at a time, so a slow
       // calendar doesn't hold reminders and routines.

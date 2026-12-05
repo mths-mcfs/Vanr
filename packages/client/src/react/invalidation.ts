@@ -298,6 +298,21 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("createBaseTableAggregate", { baseId: p.baseId }),
     ],
   },
+  "desk.bridge_updated": { keys: (_p, ctx) => [ws(ctx)("listDeskBridges")] },
+  "desk.conversation_updated": {
+    keys: (p, ctx) => [
+      ws(ctx)("listDeskConversations"),
+      ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
+      ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
+    ],
+  },
+  "desk.message_created": {
+    keys: (p, ctx) => [
+      ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
+      ws(ctx)("listDeskConversations"),
+      ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
+    ],
+  },
 };
 
 /** The prefixes an event makes stale (empty for the ones that change nothing cached). */

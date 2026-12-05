@@ -201,6 +201,11 @@ export const BROWSER_EVENTS = {
   "base.deleted": s.object({ baseId: id }),
   "base.rows": s.object({ baseId: id, tableId: opt(id) }),
   "base.recalc": s.object({ baseId: id, tableId: id, processed: s.number, done: s.boolean }),
+
+  // Atendimento (Desk).
+  "desk.bridge_updated": s.object({ bridgeId: id }),
+  "desk.conversation_updated": s.object({ conversationId: id, bridgeId: opt(id) }),
+  "desk.message_created": s.object({ conversationId: id, messageId: id, bridgeId: opt(id) }),
 } as const;
 
 export type BrowserEventName = keyof typeof BROWSER_EVENTS;
