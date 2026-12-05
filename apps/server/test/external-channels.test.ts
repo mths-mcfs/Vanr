@@ -2744,11 +2744,14 @@ describe("external channels bridge", () => {
   );
 
   test(
-    "classifies live HTTP 429 strictly from status headers even if the error body drops mid-stream and retries to sent",
+    "classifies live HTTP 429 and 408 strictly from status headers (complete or mid-body drop) and retries to sent while keeping other 4xx terminal",
     async () => {
       configureExternalChannelLimitsForTest({ outboundRetryDelayMs: 15 });
 
+      type FirstAttemptMode = "429-drop" | "408-complete" | "408-drop" | "400-terminal";
+      let mode: FirstAttemptMode = "429-drop";
       let postAttempts = 0;
+
       const tcpServer = createServer((socket) => {
         let reqBuf = "";
         let responded = false;
@@ -2766,15 +2769,31 @@ describe("external channels bridge", () => {
           responded = true;
           postAttempts++;
           if (postAttempts === 1) {
-            // Send 429 headers + partial chunked body, then abruptly reset the TCP socket mid-body
-            // so `readCappedResponseText` encounters a real mid-body transport failure.
-            socket.write(
-              "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\npartial\r\n",
-              () => {
-                setTimeout(() => {
-                  socket.resetAndDestroy();
-                }, 10);
-              },
+            if (mode === "429-drop" || mode === "408-drop") {
+              const statusLine =
+                mode === "429-drop" ? "HTTP/1.1 429 Too Many Requests" : "HTTP/1.1 408 Request Timeout";
+              // Send status headers + partial chunked body, then abruptly reset the TCP socket mid-body
+              // so `readCappedResponseText` encounters a real mid-body transport failure.
+              socket.write(
+                `${statusLine}\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\npartial\r\n`,
+                () => {
+                  setTimeout(() => {
+                    socket.resetAndDestroy();
+                  }, 10);
+                },
+              );
+              return;
+            }
+            if (mode === "408-complete") {
+              const body408 = "Request timed out before acceptance";
+              socket.end(
+                `HTTP/1.1 408 Request Timeout\r\nContent-Type: text/plain\r\nContent-Length: ${body408.length}\r\nConnection: close\r\n\r\n${body408}`,
+              );
+              return;
+            }
+            const body400 = "Bad request payload";
+            socket.end(
+              `HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: ${body400.length}\r\nConnection: close\r\n\r\n${body400}`,
             );
             return;
           }
@@ -2804,7 +2823,7 @@ describe("external channels bridge", () => {
 
         const created = await call(owner, "POST", `${w}/external-channels`, {
           provider: "uazapi",
-          label: "Live 429 Body Drop",
+          label: "Live 429/408 Status Classification",
           channelId: general,
           agentId: agent.id,
           baseUrl: `http://127.0.0.1:${port}`,
@@ -2816,28 +2835,47 @@ describe("external channels bridge", () => {
         const bid: string = created.body.bridge.id;
         const hookUrl = `${dropServer.url}/api/v1/hooks/external-channels/${bid}/${encodeURIComponent(created.body.webhookSecret)}`;
 
-        const hookRes = await fetch(hookUrl, {
-          method: "POST",
-          body: JSON.stringify({
-            EventType: "messages",
-            message: {
-              messageid: "evt-429-body-drop",
-              sender: "5511999998811@s.whatsapp.net",
-              text: "Hello through flaky 429",
-              fromMe: false,
-            },
-          }),
-        });
-        expect(hookRes.status).toBe(202);
-        await dropServer.deps.runtime.settle();
+        const runCase = async (
+          caseMode: FirstAttemptMode,
+          eventId: string,
+          expectedPosts: number,
+          expectedStatus: "sent" | "failed",
+        ) => {
+          mode = caseMode;
+          postAttempts = 0;
+          const hookRes = await fetch(hookUrl, {
+            method: "POST",
+            body: JSON.stringify({
+              EventType: "messages",
+              message: {
+                messageid: eventId,
+                sender: "5511999998811@s.whatsapp.net",
+                text: `Hello for ${caseMode}`,
+                fromMe: false,
+              },
+            }),
+          });
+          expect(hookRes.status).toBe(202);
+          await dropServer.deps.runtime.settle();
 
-        expect(postAttempts).toBe(2);
-        const [ev] = await dropServer.deps.db
-          .select()
-          .from(schema.externalChannelEvents)
-          .where(eq(schema.externalChannelEvents.bridgeId, bid));
-        expect(ev?.outboundStatus).toBe("sent");
-        expect(ev?.outboundAttempts).toBe(2);
+          expect(postAttempts).toBe(expectedPosts);
+          const [ev] = await dropServer.deps.db
+            .select()
+            .from(schema.externalChannelEvents)
+            .where(
+              and(
+                eq(schema.externalChannelEvents.bridgeId, bid),
+                eq(schema.externalChannelEvents.externalEventId, eventId),
+              ),
+            );
+          expect(ev?.outboundStatus).toBe(expectedStatus);
+          expect(ev?.outboundAttempts).toBe(expectedPosts);
+        };
+
+        await runCase("429-drop", "evt-429-body-drop", 2, "sent");
+        await runCase("408-complete", "evt-408-complete", 2, "sent");
+        await runCase("408-drop", "evt-408-body-drop", 2, "sent");
+        await runCase("400-terminal", "evt-400-terminal", 1, "failed");
       } finally {
         await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
         await dropServer.stop();

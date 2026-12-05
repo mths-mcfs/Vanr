@@ -1691,12 +1691,12 @@ export async function sendExternalChannelReply(
       return { ok: true, status: res.status };
     }
     // Classify delivery strictly from the received HTTP status: a mid-body stream drop/close while reading
-    // diagnostic error text must NEVER fall into the post-launch catch and turn a confirmed 429/4xx into `ambiguous`.
+    // diagnostic error text must NEVER fall into the post-launch catch and turn a confirmed 408/429/4xx into `ambiguous`.
     const errText = await readBestEffortResponseText(res);
-    // Only 429 proves the provider rate-limited before accepting the POST. 5xx responses (e.g. 500/502/503/504)
-    // are uncertain post-dispatch outcomes because providers do not guarantee server-side POST deduplication:
-    // mark them `ambiguous` instead of blindly sending a duplicate message.
-    if (res.status === 429) {
+    // Only 429 (rate-limited) and 408 (request timeout before acceptance) prove the provider rejected the POST
+    // without executing it. 5xx responses (e.g. 500/502/503/504) are uncertain post-dispatch outcomes because
+    // providers do not guarantee server-side POST deduplication: mark them `ambiguous` instead of blind-retrying.
+    if (res.status === 429 || res.status === 408) {
       return {
         ok: false,
         status: res.status,
