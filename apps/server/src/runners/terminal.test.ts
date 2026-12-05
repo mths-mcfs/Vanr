@@ -590,6 +590,27 @@ describe("interactive live terminal HTTP endpoints", () => {
       controllerUserId: fx.owner.user.id,
       heldByMe: true,
     });
+    // POST /terminal/status (used by @vanr/client to pass leaseId in JSON body) matches identically.
+    const tab1PostStatus = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/status`, {
+      leaseId: tab1,
+    });
+    expect(tab1PostStatus.status).toBe(200);
+    expect(tab1PostStatus.headers.get("cache-control")).toBe("no-store");
+    expect("leaseId" in tab1PostStatus.body).toBe(false);
+    expect(tab1PostStatus.body).toMatchObject({
+      attemptId: attemptA,
+      controllerUserId: fx.owner.user.id,
+      heldByMe: true,
+    });
+    const tab2PostStatus = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/status`, {
+      leaseId: tab2,
+    });
+    expect("leaseId" in tab2PostStatus.body).toBe(false);
+    expect(tab2PostStatus.body).toMatchObject({
+      attemptId: attemptA,
+      controllerUserId: fx.owner.user.id,
+      heldByMe: false,
+    });
 
     // Same user + same leaseId retry is idempotent (200).
     expect(

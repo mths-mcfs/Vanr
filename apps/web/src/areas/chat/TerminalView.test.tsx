@@ -9,12 +9,7 @@ import { RunStepsView } from "../../frame/RunStepsView.tsx";
 import type { LiveStep } from "./live.ts";
 import TerminalView, { chunkUtf8, measureTerminalSize } from "./TerminalView.tsx";
 
-const origGlobalFetch = globalThis.fetch;
-
-afterEach(() => {
-  globalThis.fetch = origGlobalFetch;
-  cleanup();
-});
+afterEach(cleanup);
 
 describe("TerminalView helpers", () => {
   test("chunkUtf8 splits multi-byte strings without exceeding maxBytes", () => {
@@ -154,6 +149,12 @@ describe("RunStepsView interactive terminal takeover", () => {
         calls.push({ method, headerLeaseId: null });
         return statusForCaller(null);
       }
+      if (method === "checkRunTerminal") {
+        const body = (args as { body?: { leaseId?: string } }).body;
+        const leaseId = body?.leaseId ?? null;
+        calls.push({ method: "getRunTerminal", body, headerLeaseId: leaseId });
+        return statusForCaller(leaseId);
+      }
       if (method === "takeoverRunTerminal") {
         const body = (args as { body: { action: "acquire" | "release"; attemptId: string; leaseId: string } })
           .body;
@@ -223,21 +224,6 @@ describe("RunStepsView interactive terminal takeover", () => {
       handleCall("resizeRunTerminal", args, opts)) as typeof client.api.resizeRunTerminal;
     client.api.streamRunTerminal = ((args: unknown, opts?: { signal?: AbortSignal }) =>
       handleCall("streamRunTerminal", args, opts)) as typeof client.api.streamRunTerminal;
-
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const urlStr = typeof input === "string" ? input : input.toString();
-      if (urlStr.includes("/runs/run_live_1/terminal")) {
-        expect(urlStr).not.toContain("leaseId");
-        const headers = new Headers(init?.headers);
-        const headerLeaseId = headers.get("x-terminal-lease-id");
-        calls.push({ method: "getRunTerminal", headerLeaseId });
-        return new Response(JSON.stringify(statusForCaller(headerLeaseId)), {
-          status: 200,
-          headers: { "content-type": "application/json", "cache-control": "no-store" },
-        });
-      }
-      return origGlobalFetch(input, init);
-    }) as typeof globalThis.fetch;
 
     const view = render(
       <AppProviders runtime={runtime}>

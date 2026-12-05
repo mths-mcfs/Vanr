@@ -106,23 +106,6 @@ const TERMINAL_LIVE_MAX_CHARS = 64 * 1024;
 
 const isLeaseEndedStatus = (status: number) => status === 403 || status === 409 || status === 410;
 
-const parseTerminalHttpError = (status: number, statusText: string, text: string): ApiError => {
-  try {
-    const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
-    if (parsed?.error?.message) {
-      return new ApiError({
-        status,
-        code: `http_${status}`,
-        rawCode: parsed.error.code,
-        message: parsed.error.message,
-      });
-    }
-  } catch {
-    // Non-JSON error body falls back to HTTP status text.
-  }
-  return new ApiError({ status, code: `http_${status}`, message: statusText || `HTTP ${status}` });
-};
-
 const createLeaseId = () =>
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
@@ -178,32 +161,18 @@ function CallTerminal({
     refetchInterval: TERMINAL_POLL_MS,
     queryFn: async ({ signal }) => {
       const candidateLeaseId = activeLeaseRef.current?.leaseId ?? pendingAcquireRef.current?.leaseId ?? null;
-      if (!candidateLeaseId) {
-        const res = await client.call(
-          "getRunTerminal",
-          { workspaceId: workspaceId ?? "", runId: runId ?? "" },
-          { signal },
-        );
-        return { data: res, checkedLeaseId: null };
-      }
-      const url = client.transport.url(
-        `/api/v1/workspaces/${encodeURIComponent(workspaceId ?? "")}/runs/${encodeURIComponent(runId ?? "")}/terminal`,
-      );
-      const res = await fetch(url, {
-        method: "GET",
-        credentials: "include",
-        headers: {
-          accept: "application/json",
-          "x-terminal-lease-id": candidateLeaseId,
-        },
-        signal,
-      });
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw parseTerminalHttpError(res.status, res.statusText, text);
-      }
-      const parsed = (await res.json()) as RunTerminalStatus;
-      return { data: parsed, checkedLeaseId: candidateLeaseId };
+      const res = candidateLeaseId
+        ? await client.call(
+            "checkRunTerminal",
+            { workspaceId: workspaceId ?? "", runId: runId ?? "", body: { leaseId: candidateLeaseId } },
+            { signal },
+          )
+        : await client.call(
+            "getRunTerminal",
+            { workspaceId: workspaceId ?? "", runId: runId ?? "" },
+            { signal },
+          );
+      return { data: res, checkedLeaseId: candidateLeaseId };
     },
   });
 

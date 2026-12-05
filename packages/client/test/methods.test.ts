@@ -91,6 +91,8 @@ const EXTRAS: Record<string, string> = {
   stopPrivateDrafts:
     "stops an agent's private drafts for others without showing them (P34, A27); after the table",
   getRunTerminal: "live interactive terminal status and controller lease for a run (#228); after the table",
+  checkRunTerminal:
+    "checks live interactive terminal status with a tab leaseId in the JSON body (#228); after the table",
   takeoverRunTerminal:
     "acquires or releases keyboard control of a live interactive terminal (#228); after the table",
   sendRunTerminalInput: "sends keyboard input to an active interactive terminal (#228); after the table",

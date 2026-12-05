@@ -111,6 +111,11 @@ export const runners = {
     C.NetworkRequest,
   ),
   getRunTerminal: e("GET", "/api/v1/workspaces/:workspaceId/runs/:runId/terminal", C.RunTerminalStatus),
+  checkRunTerminal: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/status",
+    C.RunTerminalStatus,
+  ).body<{ leaseId?: string }>(),
   takeoverRunTerminal: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/runs/:runId/terminal/takeover",

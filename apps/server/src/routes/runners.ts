@@ -907,6 +907,22 @@ export function registerRunners(app: Hono<AppEnv>) {
     });
   });
 
+  app.post(`${WORKSPACE}/runs/:runId/terminal/status`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { session, isAuthorized, agentArchived } = await resolveTerminalAccess(deps, me, param(c, "runId"));
+    const input = await readJson(
+      c,
+      z.object({
+        leaseId: z.string().min(1).max(128).optional(),
+      }),
+    );
+    const callerLeaseId = input.leaseId ?? c.req.header("x-terminal-lease-id")?.trim() ?? null;
+    return c.json(toTerminalStatus(session, me.userId, isAuthorized && !agentArchived, callerLeaseId), 200, {
+      "cache-control": "no-store",
+    });
+  });
+
   app.post(`${WORKSPACE}/runs/:runId/terminal/takeover`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
