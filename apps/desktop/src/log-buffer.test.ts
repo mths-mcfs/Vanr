@@ -127,6 +127,9 @@ describe("log ring buffer and secret redaction", () => {
 
     const cookieA = ["same", "indent", "cookie", "a1"].join("_");
     const cookieB = ["same", "indent", "cookie", "b2"].join("_");
+    const cookieTokA = ["cookie", "named", "tok", "c1"].join("_");
+    const cookieTokOther = ["cookie", "second", "pair", "c2"].join("_");
+    const cookieTokMore = ["cookie", "third", "line", "c3"].join("_");
     const singleQuoteP1 = ["sq", "head", "part1"].join("_");
     const singleQuoteP2 = ["sq", "cont", "part2"].join("_");
     const doubleQuoteP2 = ["dq", "cont", "part3"].join("_");
@@ -137,6 +140,13 @@ describe("log ring buffer and secret redaction", () => {
     push(`refresh=${cookieA};`);
     push(`extra_cookie=${cookieB}`);
     push("Host: app.vanr.dev");
+
+    // 1b. Populated Cookie header without trailing `;`, followed by same-indent `token=...; other=...`,
+    // another same-indent cookie `more=...`, and a colon header `X-Status: ok`.
+    push("Cookie: sid=populated0");
+    push(`token=${cookieTokA}; other=${cookieTokOther}`);
+    push(`more=${cookieTokMore}`);
+    push("X-Status: ok");
 
     // 2. Unclosed single-quoted password containing a double quote, continued across lines.
     push(`password='${singleQuoteP1}"embedded_dq`);
@@ -159,6 +169,9 @@ describe("log ring buffer and secret redaction", () => {
     for (const secret of [
       cookieA,
       cookieB,
+      cookieTokA,
+      cookieTokOther,
+      cookieTokMore,
       singleQuoteP1,
       singleQuoteP2,
       "final_tail",
@@ -170,6 +183,7 @@ describe("log ring buffer and secret redaction", () => {
       }
     }
     expect(msgs).toContain("Host: app.vanr.dev");
+    expect(msgs).toContain("X-Status: ok");
     expect(msgs).toContain("after-single-quote");
     expect(msgs).toContain('  "status": "ok"');
   });

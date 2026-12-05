@@ -423,6 +423,9 @@ export class HttpAtWorkClient implements AtWorkClient {
   private activeSocket: RealtimeSocketLike | null = null;
   private readonly subscribedChannels = new Set<string>();
   private knownChannelIds = new Set<string>();
+  private readonly channelCursors = new Map<string, { seq: number; epoch?: string }>();
+  private readonly replayFromZeroChannels = new Set<string>();
+  private initialChannelSyncDone = false;
   private channelSyncInFlight: Promise<void> | null = null;
   private channelSyncVersion = 0;
   private channelSyncPending = false;
@@ -523,7 +526,15 @@ export class HttpAtWorkClient implements AtWorkClient {
         const nextChannels = new Set<string>();
         for (const ch of parsed.data.channels) {
           nextChannels.add(ch.id);
+          if (
+            this.initialChannelSyncDone &&
+            !this.knownChannelIds.has(ch.id) &&
+            !this.channelCursors.has(ch.id)
+          ) {
+            this.replayFromZeroChannels.add(ch.id);
+          }
         }
+        this.initialChannelSyncDone = true;
         if (startedVersion === this.channelSyncVersion) {
           this.knownChannelIds = nextChannels;
         } else {
@@ -567,8 +578,19 @@ export class HttpAtWorkClient implements AtWorkClient {
 
     for (const channelId of this.knownChannelIds) {
       if (this.subscribedChannels.has(channelId)) continue;
+      const cursor = this.channelCursors.get(channelId);
+      const replayFromZero = !cursor && this.replayFromZeroChannels.has(channelId);
+      const frame: Record<string, unknown> = {
+        type: "subscribe",
+        channelId,
+        ...(cursor
+          ? { afterSeq: cursor.seq, ...(cursor.epoch ? { epoch: cursor.epoch } : {}) }
+          : replayFromZero
+            ? { afterSeq: 0 }
+            : {}),
+      };
       try {
-        socket.send(JSON.stringify({ type: "subscribe", channelId }));
+        socket.send(JSON.stringify(frame));
         this.subscribedChannels.add(channelId);
       } catch {
         return;
@@ -583,6 +605,8 @@ export class HttpAtWorkClient implements AtWorkClient {
         return;
       }
       this.subscribedChannels.delete(channelId);
+      this.channelCursors.delete(channelId);
+      this.replayFromZeroChannels.delete(channelId);
     }
   }
 
@@ -728,11 +752,25 @@ export class HttpAtWorkClient implements AtWorkClient {
             type?: unknown;
             channelId?: unknown;
             code?: unknown;
+            seq?: unknown;
+            epoch?: unknown;
+            resync?: unknown;
             event?: { type?: unknown };
           };
           if (frame.type === "ready" && !syncedForSocket) {
             syncedForSocket = true;
             void this.syncChannelSubscriptions(signal, handlers);
+            return;
+          }
+          if (frame.type === "subscribed" && typeof frame.channelId === "string") {
+            const seq =
+              typeof frame.seq === "number" && Number.isInteger(frame.seq) && frame.seq >= 0 ? frame.seq : 0;
+            const epoch = typeof frame.epoch === "string" && frame.epoch.length > 0 ? frame.epoch : undefined;
+            this.channelCursors.set(frame.channelId, epoch ? { seq, epoch } : { seq });
+            this.replayFromZeroChannels.delete(frame.channelId);
+            if (frame.resync === true) {
+              handlers.onRelevantEvent("channel.resync");
+            }
             return;
           }
           if (
@@ -741,9 +779,25 @@ export class HttpAtWorkClient implements AtWorkClient {
           ) {
             this.subscribedChannels.delete(frame.channelId);
             this.knownChannelIds.delete(frame.channelId);
+            this.channelCursors.delete(frame.channelId);
+            this.replayFromZeroChannels.delete(frame.channelId);
             return;
           }
           if (frame.type === "event" && frame.event && typeof frame.event.type === "string") {
+            if (
+              typeof frame.channelId === "string" &&
+              typeof frame.seq === "number" &&
+              Number.isInteger(frame.seq) &&
+              frame.seq >= 0
+            ) {
+              const prev = this.channelCursors.get(frame.channelId);
+              if (!prev || frame.seq > prev.seq) {
+                this.channelCursors.set(
+                  frame.channelId,
+                  prev?.epoch ? { seq: frame.seq, epoch: prev.epoch } : { seq: frame.seq },
+                );
+              }
+            }
             if (RELEVANT_RUN_EVENTS.has(frame.event.type)) {
               handlers.onRelevantEvent(frame.event.type);
             } else if (CHANNEL_LIST_EVENTS.has(frame.event.type)) {
@@ -753,6 +807,9 @@ export class HttpAtWorkClient implements AtWorkClient {
                   : null;
               this.channelSyncVersion++;
               if (eventChannelId && eventChannelId.length >= 1 && eventChannelId.length <= 64) {
+                if (!this.channelCursors.has(eventChannelId)) {
+                  this.replayFromZeroChannels.add(eventChannelId);
+                }
                 this.knownChannelIds.add(eventChannelId);
                 this.reconcileSocketSubscriptions();
               }

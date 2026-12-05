@@ -754,6 +754,12 @@ setInterval(() => {}, 1000);
     const cookieCont = ["cookie", "cont", "secret", "val3"].join("_");
     const sameIndentCookie = ["same", "indent", "cookie", "val3b"].join("_");
     const stderrCookie = ["stderr", "same", "cookie", "val3c"].join("_");
+    const cookieNamedTok = ["cookie", "tok", "out", "val3d"].join("_");
+    const cookieNamedOther = ["cookie", "other", "out", "val3e"].join("_");
+    const cookieNamedMore = ["cookie", "more", "out", "val3f"].join("_");
+    const errCookieNamedTok = ["cookie", "tok", "err", "val3g"].join("_");
+    const errCookieNamedOther = ["cookie", "other", "err", "val3h"].join("_");
+    const errCookieNamedMore = ["cookie", "more", "err", "val3i"].join("_");
     const jsonNextLine = ["json", "next", "tok", "val4"].join("_");
     const unclosedQuoteCont = ["unclosed", "quote", "val5"].join("_");
     const mixedQuoteHead = ["mixed", "sq", "head", "val5b"].join("_");
@@ -775,6 +781,10 @@ process.stdout.write("Host: app.vanr.dev\\n");
 process.stdout.write("Cookie: session=abc;\\n");
 process.stdout.write("  refresh=" + ${JSON.stringify(cookieCont)} + ";\\n");
 process.stdout.write("same_indent=" + ${JSON.stringify(sameIndentCookie)} + "\\n");
+process.stdout.write("Cookie: sid=pop1\\n");
+process.stdout.write("token=" + ${JSON.stringify(cookieNamedTok)} + "; other=" + ${JSON.stringify(cookieNamedOther)} + "\\n");
+process.stdout.write("more=" + ${JSON.stringify(cookieNamedMore)} + "\\n");
+process.stdout.write("X-Status: ok\\n");
 process.stdout.write("{\\n");
 process.stdout.write("\\"token\\":\\n");
 process.stdout.write("  \\"" + ${JSON.stringify(jsonNextLine)} + "\\",\\n");
@@ -789,6 +799,10 @@ process.stdout.write(${JSON.stringify(pemBody)} + "\\n");
 process.stdout.write(${JSON.stringify(pemEnd)} + "\\n");
 process.stderr.write("Cookie: sid=xyz;\\n");
 process.stderr.write("other=" + ${JSON.stringify(stderrCookie)} + "\\n");
+process.stderr.write("Cookie: sid=pop2\\n");
+process.stderr.write("token=" + ${JSON.stringify(errCookieNamedTok)} + "; other=" + ${JSON.stringify(errCookieNamedOther)} + "\\n");
+process.stderr.write("more=" + ${JSON.stringify(errCookieNamedMore)} + "\\n");
+process.stderr.write("X-Status: err-ok\\n");
 process.stderr.write("password='head\\"dq\\n");
 process.stderr.write(${JSON.stringify(stderrMixedCont)} + "'\\n");
 process.stderr.write("X-API-Key: head1\\\\\\n");
@@ -810,6 +824,12 @@ process.exit(0);
       cookieCont,
       sameIndentCookie,
       stderrCookie,
+      cookieNamedTok,
+      cookieNamedOther,
+      cookieNamedMore,
+      errCookieNamedTok,
+      errCookieNamedOther,
+      errCookieNamedMore,
       jsonNextLine,
       unclosedQuoteCont,
       mixedQuoteHead,
@@ -823,6 +843,8 @@ process.exit(0);
       }
     }
     expect(messages.some((m) => m.includes("Host: app.vanr.dev"))).toBe(true);
+    expect(messages.some((m) => m === "X-Status: ok")).toBe(true);
+    expect(messages.some((m) => m === "X-Status: err-ok")).toBe(true);
     expect(messages.some((m) => m.includes('"status": "healthy"'))).toBe(true);
     expect(messages.some((m) => m === "after-multiline-check")).toBe(true);
   });

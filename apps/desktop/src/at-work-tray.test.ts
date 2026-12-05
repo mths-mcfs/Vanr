@@ -653,11 +653,20 @@ describe("AtWork system tray controller", () => {
       { id: "ch_general", name: "general", visibility: "public" },
     ];
     const subscribedBySocket = new Map<Bun.ServerWebSocket<undefined>, Set<string>>();
+    const bufferedByChannel = new Map<
+      string,
+      { seq: number; event: { type: string; [k: string]: unknown } }[]
+    >();
+    const subscribeFramesSeen: { channelId: string; afterSeq?: number; epoch?: string }[] = [];
     const activeSockets: Bun.ServerWebSocket<undefined>[] = [];
     let runsNow: { agentId: string; runId: string; status: string; channelId: string }[] = [];
 
     const toChannel = (channelId: string, event: { type: string; [k: string]: unknown }) => {
-      const frame = JSON.stringify({ type: "event", channelId, seq: 1, event });
+      const list = bufferedByChannel.get(channelId) ?? [];
+      const seq = list.length + 1;
+      list.push({ seq, event });
+      bufferedByChannel.set(channelId, list);
+      const frame = JSON.stringify({ type: "event", channelId, seq, event });
       for (const [ws, chans] of subscribedBySocket) {
         if (chans.has(channelId)) ws.send(frame);
       }
@@ -699,21 +708,54 @@ describe("AtWork system tray controller", () => {
           ws.send(JSON.stringify({ type: "ready", workspaceId: "ws_newch", userId: "usr_1" }));
         },
         message(ws, raw) {
-          const frame = JSON.parse(String(raw)) as { type?: string; channelId?: string };
+          const frame = JSON.parse(String(raw)) as {
+            type?: string;
+            channelId?: string;
+            afterSeq?: number;
+            epoch?: string;
+          };
           if (frame.type === "ping") {
             ws.send(JSON.stringify({ type: "pong" }));
             return;
           }
           if (frame.type === "subscribe" && typeof frame.channelId === "string") {
+            subscribeFramesSeen.push({
+              channelId: frame.channelId,
+              afterSeq: frame.afterSeq,
+              epoch: frame.epoch,
+            });
             const exists = channelsList.some((c) => c.id === frame.channelId);
             if (!exists) {
               ws.send(JSON.stringify({ type: "error", code: "forbidden", channelId: frame.channelId }));
               return;
             }
-            subscribedBySocket.get(ws)?.add(frame.channelId);
+            const buf = bufferedByChannel.get(frame.channelId) ?? [];
+            const latestSeq = buf.length;
+            const afterSeq = frame.afterSeq;
+            const replay = typeof afterSeq === "number" ? buf.filter((entry) => entry.seq > afterSeq) : [];
+            const needsResync = frame.channelId === "ch_evicted";
             ws.send(
-              JSON.stringify({ type: "subscribed", channelId: frame.channelId, epoch: "gen_1", seq: 0 }),
+              JSON.stringify({
+                type: "subscribed",
+                channelId: frame.channelId,
+                epoch: "gen_1",
+                seq: latestSeq,
+                ...(needsResync ? { resync: true, reason: "evicted" } : {}),
+                ...(replay.length > 0 ? { replayed: replay.length } : {}),
+              }),
             );
+            for (const entry of replay) {
+              ws.send(
+                JSON.stringify({
+                  type: "event",
+                  channelId: frame.channelId,
+                  seq: entry.seq,
+                  replay: true,
+                  event: entry.event,
+                }),
+              );
+            }
+            subscribedBySocket.get(ws)?.add(frame.channelId);
           }
         },
         close(ws) {
@@ -753,13 +795,9 @@ describe("AtWork system tray controller", () => {
     );
     expect(tray.title).toBe("Vanr");
 
-    // A brand-new public channel is created while the tray socket is already connected.
+    // A brand-new public channel is created AND its first run.status_changed hits the Hub at seq 1
+    // BEFORE the tray's subscribe frame arrives (overlap race).
     channelsList.push({ id: "ch_brand_new", name: "launch", visibility: "public" });
-    toWorkspace({ type: "channel.created", channelId: "ch_brand_new" });
-
-    await waitFor(() => isSubscribedTo("ch_brand_new"), 2_000);
-
-    // Very first run.status_changed on the newly created channel immediately updates the tray!
     runsNow = [{ agentId: "a1", runId: "r_first", status: "running", channelId: "ch_brand_new" }];
     toChannel("ch_brand_new", {
       type: "run.status_changed",
@@ -767,9 +805,26 @@ describe("AtWork system tray controller", () => {
       agentId: "a1",
       status: "running",
     });
+    toWorkspace({ type: "channel.created", channelId: "ch_brand_new" });
 
-    await waitFor(() => controller.getSnapshot().activeAgents.length === 1, 2_000);
+    await waitFor(
+      () => isSubscribedTo("ch_brand_new") && controller.getSnapshot().activeAgents.length === 1,
+      2_000,
+    );
+    expect(subscribeFramesSeen.find((f) => f.channelId === "ch_brand_new")?.afterSeq).toBe(0);
     expect(tray.title).toBe("Vanr (1)");
+
+    // When a newly discovered channel reports `resync: true` (evicted replay gap), tray also refreshes immediately.
+    channelsList.push({ id: "ch_evicted", name: "busy", visibility: "public" });
+    runsNow = [];
+    toWorkspace({ type: "channel.created", channelId: "ch_evicted" });
+
+    await waitFor(
+      () => isSubscribedTo("ch_evicted") && controller.getSnapshot().activeAgents.length === 0,
+      2_000,
+    );
+    expect(subscribeFramesSeen.find((f) => f.channelId === "ch_evicted")?.afterSeq).toBe(0);
+    expect(tray.title).toBe("Vanr");
   });
 
   test("invalidates in-flight HTTP 200 polls on 4401 and 4003 auth loss so delayed responses cannot restore active count", async () => {

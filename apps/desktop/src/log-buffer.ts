@@ -367,6 +367,26 @@ export class StreamLineRedactor {
         this.state = { kind: "none" };
         return finalize(cleaned);
       }
+      // Keep cookie continuation active even when a continuation cookie is named `token`/`session`,
+      // handing off only when a non-cookie line (such as a colon header or unclosed quoted secret) arrives.
+      const isSameIndentCookiePair =
+        this.state.isCookie &&
+        indent >= this.state.baseIndent &&
+        COOKIE_CONTINUATION_LINE_RE.test(trimmed) &&
+        !COLON_HEADER_START_RE.test(trimmed) &&
+        !findOpenSecretQuote(cleaned);
+      if (isSameIndentCookiePair) {
+        if (/\\$/.test(trimmed) || /;\s*$/.test(trimmed)) {
+          this.state = {
+            kind: "expect_value",
+            baseIndent: this.state.baseIndent,
+            allowUnindented: true,
+            isCookie: true,
+            isJsonKey: false,
+          };
+        }
+        return finalize(`${leadingWs}${REDACTED}`);
+      }
       // Never swallow a non-secret JSON sibling property (`"status": "ok"`), and hand off a fresh
       // same-indent secret key (`password='...`) so its own continuation state is tracked cleanly.
       if (
@@ -376,12 +396,7 @@ export class StreamLineRedactor {
         this.state = { kind: "none" };
         return finalize(this.analyzeFreshLine(cleaned, extraSecrets));
       }
-      const isSameIndentCookiePair =
-        this.state.isCookie &&
-        indent >= this.state.baseIndent &&
-        COOKIE_CONTINUATION_LINE_RE.test(trimmed) &&
-        !COLON_HEADER_START_RE.test(trimmed);
-      if (indent > this.state.baseIndent || isSameIndentCookiePair) {
+      if (indent > this.state.baseIndent) {
         if (/\\$/.test(trimmed) || (this.state.isCookie && /;\s*$/.test(trimmed))) {
           this.state = {
             kind: "expect_value",
