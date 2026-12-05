@@ -978,9 +978,21 @@ describe("incremental message cache patching", () => {
 
     qc.setQueryData(liveKey, [m1, m2]);
     qc.setQueryData(cursorKey, [m0]);
-    qc.setQueryData(movedThreadKey, { id: "msg_moved_cached", channelId: "ch_1", moved: true });
+    qc.setQueryData(movedThreadKey, {
+      id: "msg_moved_cached",
+      channelId: "ch_1",
+      context: {
+        channelId: "ch_1",
+        count: 1,
+        lastMessageId: "msg_moved_cached",
+        moved: true,
+        omittedMessageIds: [],
+        rootMessageId: "msg_moved_cached",
+      },
+    });
 
-    // 1. Cached moved thread root republished via message.posted: ignored without evicting m1.
+    // 1. Cached moved thread root republished via message.posted: never inserted (m1 is NOT evicted),
+    // and routes to fallback reconciliation in case `return` cleared `source_channel_id` on the server.
     const cachedMovedRoot = makeMessage({
       id: "msg_moved_cached",
       body: "moved out earlier",
@@ -998,6 +1010,10 @@ describe("incremental message cache patching", () => {
       client,
     );
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
+
+    // Reset liveKey to clean non-invalidated state before testing ambiguous uncached moved thread roots.
+    qc.setQueryData(liveKey, [m1, m2]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
 
     // 2. Moved thread root with replies (not in getThread cache) republished via message.posted:
@@ -1043,6 +1059,367 @@ describe("incremental message cache patching", () => {
     expect(cursorRows[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
     expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(false);
 
+    qc.clear();
+  });
+
+  test("preserves reader-hydrated runId, usage, and extras on shared message.posted republish", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    const action = {
+      id: "act_1",
+      kind: "wiki_written" as const,
+      messageId: "msg_agent",
+      agentId: "agt_1",
+      requesterUserId: "usr_ada",
+      target: { id: "doc_1", type: "wiki", title: "Spec" },
+      params: {},
+      revertedAt: null,
+      reverterUserId: null,
+      revertibleUntil: null,
+      createdAt: "2026-11-03T10:00:00.000Z",
+    };
+    const hydratedReply = makeMessage({
+      id: "msg_agent",
+      author: { type: "agent", id: "agt_1" },
+      body: "Here is the answer.",
+      createdAt: "2026-11-03T10:00:00.000Z",
+      runId: "run_agent_1",
+      usage: { inputTokens: 250, outputTokens: 80, model: "claude-sonnet-4" },
+      actions: [action],
+      reactions: [{ reaction: "👍", count: 1, userIds: ["usr_ada"], agentIds: [] }],
+      memories: [{ id: "mem_1", agentId: "agt_1", text: "saved fact" }],
+      receipts: { viewedBy: ["agt_1"], claimedBy: [], handled: [] },
+      meta: {
+        replyTo: {
+          author: { type: "person", id: "usr_ada" },
+          authorName: "Ada",
+          excerpt: "deleted quote text",
+          messageId: "msg_quoted",
+          threadId: null,
+        },
+      },
+    });
+    qc.setQueryData(liveKey, [hydratedReply]);
+
+    // Shared republishMessage event scrubs the quoted excerpt while omitting reader-hydrated runId/usage/extras.
+    const sharedRepublish = makeMessage({
+      id: "msg_agent",
+      author: { type: "agent", id: "agt_1" },
+      body: "Here is the answer.",
+      createdAt: "2026-11-03T10:00:00.000Z",
+      runId: null,
+      usage: null,
+      actions: [],
+      reactions: [],
+      memories: [],
+      receipts: { viewedBy: [], claimedBy: [], handled: [] },
+      meta: {
+        replyTo: {
+          author: { type: "person", id: "usr_ada" },
+          authorName: "Ada",
+          excerpt: "",
+          messageId: "msg_quoted",
+          threadId: null,
+        },
+      },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: sharedRepublish },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+
+    const afterQuoteScrub = (qc.getQueryData(liveKey) as Message[])[0];
+    expect(afterQuoteScrub?.meta.replyTo?.excerpt).toBe("");
+    expect(afterQuoteScrub?.runId).toBe("run_agent_1");
+    expect(afterQuoteScrub?.usage).toEqual({ inputTokens: 250, outputTokens: 80, model: "claude-sonnet-4" });
+    expect(afterQuoteScrub?.actions).toEqual([action]);
+    expect(afterQuoteScrub?.reactions).toEqual([
+      { reaction: "👍", count: 1, userIds: ["usr_ada"], agentIds: [] },
+    ]);
+    expect(afterQuoteScrub?.memories).toEqual([{ id: "mem_1", agentId: "agt_1", text: "saved fact" }]);
+    expect(afterQuoteScrub?.receipts).toEqual({ viewedBy: ["agt_1"], claimedBy: [], handled: [] });
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    // Retraction republish clears body & memories and applies reverted actions while still keeping runId/usage.
+    const revertedAction = { ...action, revertedAt: "2026-11-03T10:05:00.000Z", reverterUserId: "usr_ada" };
+    const retractedRepublish = makeMessage({
+      id: "msg_agent",
+      author: { type: "agent", id: "agt_1" },
+      body: "",
+      createdAt: "2026-11-03T10:00:00.000Z",
+      runId: null,
+      usage: null,
+      actions: [revertedAction],
+      memories: [],
+      meta: { retracted: { actorUserId: "usr_ada", at: "2026-11-03T10:05:00.000Z" } },
+    });
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.posted",
+        payload: { message: retractedRepublish },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+
+    const afterRetract = (qc.getQueryData(liveKey) as Message[])[0];
+    expect(afterRetract?.body).toBe("");
+    expect(afterRetract?.meta.retracted?.actorUserId).toBe("usr_ada");
+    expect(afterRetract?.memories).toEqual([]);
+    expect(afterRetract?.actions).toEqual([revertedAction]);
+    expect(afterRetract?.runId).toBe("run_agent_1");
+    expect(afterRetract?.usage).toEqual({ inputTokens: 250, outputTokens: 80, model: "claude-sonnet-4" });
+
+    qc.clear();
+  });
+
+  test("reconciles in-flight message queries on unseen message.updated and message.deleted without inserting into idle pages", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+
+    const mA = makeMessage({ id: "msg_a", body: "A", createdAt: "2026-11-03T09:00:00.000Z" });
+    const mBv1 = makeMessage({ id: "msg_b", body: "B v1", createdAt: "2026-11-03T09:05:00.000Z" });
+    const mBv2 = makeMessage({
+      id: "msg_b",
+      body: "B v2",
+      createdAt: "2026-11-03T09:05:00.000Z",
+      editedAt: "2026-11-03T09:06:00.000Z",
+    });
+    const mCAlive = makeMessage({ id: "msg_c", body: "C alive", createdAt: "2026-11-03T09:10:00.000Z" });
+    const mCDeleted = makeMessage({
+      id: "msg_c",
+      body: "",
+      createdAt: "2026-11-03T09:10:00.000Z",
+      deletedAt: "2026-11-03T09:11:00.000Z",
+    });
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    qc.setQueryData(liveKey, [mA]);
+
+    let fetches = 0;
+    let releaseStale: ((rows: Message[]) => void) | undefined;
+    let onNextFetchStart: (() => void) | undefined;
+    let freshSnapshot: Message[] = [mA, mBv2];
+
+    const observer = new QueryObserver<Message[]>(qc, {
+      queryKey: liveKey,
+      queryFn: () => {
+        fetches += 1;
+        if (fetches === 1 || fetches === 3) {
+          onNextFetchStart?.();
+          onNextFetchStart = undefined;
+          // Ignore AbortSignal to prove stale resolution cannot overwrite the restarted fetch.
+          return new Promise<Message[]>((resolve) => {
+            releaseStale = resolve;
+          });
+        }
+        return Promise.resolve(freshSnapshot);
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const off = observer.subscribe(() => {});
+
+    // 1. Trigger in-flight refetch on [mA]; message.updated for unseen msg_b arrives mid-fetch.
+    const firstStarted = new Promise<void>((resolve) => {
+      onNextFetchStart = resolve;
+    });
+    const firstRefetch = observer.refetch();
+    await firstStarted;
+    expect(qc.getQueryState(liveKey)?.status).toBe("success");
+    expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
+
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.updated",
+        payload: { message: mBv2 },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    releaseStale?.([mA, mBv1]);
+    await firstRefetch.catch(() => {});
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fetches).toBe(2);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => [m.id, m.body])).toEqual([
+      ["msg_a", "A"],
+      ["msg_b", "B v2"],
+    ]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    // 2. Same race for message.deleted on unseen msg_c during an in-flight refetch.
+    freshSnapshot = [mA, mBv2, mCDeleted];
+    const thirdStarted = new Promise<void>((resolve) => {
+      onNextFetchStart = resolve;
+    });
+    const thirdRefetch = observer.refetch();
+    await thirdStarted;
+    expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
+
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.deleted",
+        payload: { messageId: "msg_c", channelId: "ch_1", threadId: null },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    releaseStale?.([mA, mBv2, mCAlive]);
+    await thirdRefetch.catch(() => {});
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fetches).toBe(4);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => [m.id, m.deletedAt ?? null])).toEqual([
+      ["msg_a", null],
+      ["msg_b", null],
+      ["msg_c", "2026-11-03T09:11:00.000Z"],
+    ]);
+
+    // 3. Once idle, message.updated for an unseen ID must NOT insert it or trigger a refetch.
+    expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("idle");
+    await invalidateForEvent(
+      qc,
+      {
+        type: "message.updated",
+        payload: { message: makeMessage({ id: "msg_unseen", body: "ghost edit" }) },
+        scope: { kind: "channel", channelId: "ch_1" },
+      },
+      "w",
+      client,
+    );
+    expect(fetches).toBe(4);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_a", "msg_b", "msg_c"]);
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+
+    off();
+    qc.clear();
+  });
+
+  test("invalidateForChannelResync cancels and restarts active pending fetches while keeping inactive queries invalidated until remount", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+
+    const liveKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { limit: 50 },
+    });
+    const inactiveCursorKey = queryKey(client, "listChannelMessages", {
+      workspaceId: "w",
+      channelId: "ch_1",
+      query: { before: "msg_old", limit: 50 },
+    });
+
+    const preResync = makeMessage({
+      id: "msg_pre_resync",
+      body: "stale snapshot",
+      createdAt: "2026-11-03T09:00:00.000Z",
+    });
+    const postResync = makeMessage({
+      id: "msg_post_resync",
+      body: "fresh after resync",
+      createdAt: "2026-11-03T10:00:00.000Z",
+    });
+    const oldCursorMsg = makeMessage({
+      id: "msg_old_cursor",
+      body: "older history",
+      createdAt: "2026-11-03T08:00:00.000Z",
+    });
+
+    // Seed an inactive query that must remain invalidated (no refetch) until remounted.
+    qc.setQueryData(inactiveCursorKey, [oldCursorMsg]);
+
+    let activeFetches = 0;
+    let releaseFirst: ((rows: Message[]) => void) | undefined;
+    let offActive: (() => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      const observer = new QueryObserver<Message[]>(qc, {
+        queryKey: liveKey,
+        queryFn: () => {
+          activeFetches += 1;
+          if (activeFetches === 1) {
+            resolve();
+            // Intentionally ignore AbortSignal so a reused pre-resync fetch would win if not cancelled.
+            return new Promise<Message[]>((done) => {
+              releaseFirst = done;
+            });
+          }
+          return Promise.resolve([postResync]);
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      });
+      offActive = observer.subscribe(() => {});
+    });
+
+    await firstStarted;
+    expect(qc.getQueryState(liveKey)?.status).toBe("pending");
+    expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
+    expect(qc.getQueryData(liveKey)).toBeUndefined();
+
+    // Resync arrives while the active query is still on its initial pending fetch.
+    await invalidateForChannelResync(qc, "w", "ch_1", client);
+
+    // Releasing the stale pre-resync fetch must not clobber the restarted fetch.
+    releaseFirst?.([preResync]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(activeFetches).toBe(2);
+    expect(qc.getQueryState(liveKey)?.status).toBe("success");
+    expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
+    expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_post_resync"]);
+
+    // Inactive query stayed invalidated without fetching until remount.
+    expect(qc.getQueryState(inactiveCursorKey)?.isInvalidated).toBe(true);
+    let inactiveFetches = 0;
+    const remountObserver = new QueryObserver<Message[]>(qc, {
+      queryKey: inactiveCursorKey,
+      queryFn: async () => {
+        inactiveFetches += 1;
+        return [oldCursorMsg];
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const remountDone = new Promise<void>((resolve) => {
+      const unsub = remountObserver.subscribe((result) => {
+        if (inactiveFetches > 0 && result.fetchStatus === "idle") {
+          unsub();
+          resolve();
+        }
+      });
+    });
+    const offInactive = remountObserver.subscribe(() => {});
+    await remountDone;
+
+    expect(inactiveFetches).toBe(1);
+    expect(qc.getQueryState(inactiveCursorKey)?.isInvalidated).toBe(false);
+
+    offActive?.();
+    offInactive();
     qc.clear();
   });
 });

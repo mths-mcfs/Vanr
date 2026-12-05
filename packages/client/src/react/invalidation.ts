@@ -412,17 +412,26 @@ function isKnownMovedThread(
 ): boolean {
   const prefix = prefixKey(client, { method: "getThread", args: { workspaceId, threadId } });
   for (const query of qc.getQueryCache().findAll({ queryKey: prefix })) {
-    const data = query.state.data as { moved?: unknown } | undefined;
-    if (data?.moved === true) return true;
+    const data = query.state.data as { context?: { moved?: unknown } } | undefined;
+    if (data?.context?.moved === true) return true;
   }
   return false;
 }
 
-function isAmbiguousMainFeedInsert(current: readonly Message[], message: Message): boolean {
-  // An unseen message cannot be proved to belong in the main channel feed if it carries republish or
-  // existing-thread signals (for example a moved thread root with `source_channel_id != null`
-  // republished on retract, redo, delete, or quote scrub, or an older historical message).
-  if (
+function hasReceipts(receipts: Message["receipts"]): boolean {
+  return (
+    receipts.viewedBy.length > 0 ||
+    receipts.claimedBy.length > 0 ||
+    receipts.handled.length > 0 ||
+    (receipts.blocked?.length ?? 0) > 0 ||
+    (receipts.interruptedBy?.length ?? 0) > 0 ||
+    (receipts.queuedBy?.length ?? 0) > 0 ||
+    (receipts.referenced?.length ?? 0) > 0
+  );
+}
+
+function hasRepublishSignals(message: Message): boolean {
+  return (
     message.deletedAt != null ||
     message.editedAt !== null ||
     message.replyCount > 0 ||
@@ -431,15 +440,44 @@ function isAmbiguousMainFeedInsert(current: readonly Message[], message: Message
     message.actions.length > 0 ||
     message.reactions.length > 0 ||
     message.memories.length > 0 ||
-    message.receipts.claimedBy.length > 0 ||
-    message.receipts.handled.length > 0 ||
-    message.receipts.viewedBy.length > 0
-  ) {
-    return true;
-  }
+    hasReceipts(message.receipts)
+  );
+}
+
+function isAmbiguousMainFeedInsert(current: readonly Message[], message: Message): boolean {
+  // An unseen message cannot be proved to belong in the main channel feed if it carries republish or
+  // existing-thread signals (for example a moved thread root with `source_channel_id != null`
+  // republished on retract, redo, delete, or quote scrub, or an older historical message).
+  if (hasRepublishSignals(message)) return true;
   const last = current.at(-1);
   if (last !== undefined && message.createdAt < last.createdAt) return true;
   return false;
+}
+
+function mergeExistingMessage(existing: Message, incoming: Message): Message {
+  // Shared channel events omit reader-specific fields (`usage` when `seesSpend` is false, `runId`
+  // for closed draft runs) and `postMessage` echoes omit hydrated extras (`actions`, `reactions`,
+  // `memories`, `receipts`). Apply confirmed event fields while preserving hydrated reader state.
+  const isDeleted = incoming.deletedAt != null;
+  const isRetracted = incoming.meta?.retracted !== undefined;
+  return {
+    ...incoming,
+    runId: incoming.runId ?? existing.runId,
+    usage: incoming.usage ?? existing.usage,
+    actions: incoming.actions.length > 0 ? incoming.actions : existing.actions,
+    reactions: isDeleted
+      ? incoming.reactions
+      : incoming.reactions.length > 0
+        ? incoming.reactions
+        : existing.reactions,
+    memories:
+      isDeleted || isRetracted
+        ? incoming.memories
+        : incoming.memories.length > 0
+          ? incoming.memories
+          : existing.memories,
+    receipts: hasReceipts(incoming.receipts) ? incoming.receipts : existing.receipts,
+  };
 }
 
 function patchPosted(
@@ -449,30 +487,33 @@ function patchPosted(
   knownMovedThread: boolean,
 ): PatchResult {
   // Always replace an existing message in place (e.g. retractions or quote updates republished via
-  // `message.posted`), preserving page order and historical cursor boundaries.
+  // `message.posted`), preserving page order, historical cursor boundaries, and hydrated reader fields.
   const existingIndex = current.findIndex((m) => m.id === message.id);
   if (existingIndex >= 0) {
     const existing = current[existingIndex];
-    // Keep a deleted tombstone even if a late post echo arrives afterwards.
-    if (existing?.deletedAt && !message.deletedAt) return { kind: "unchanged" };
-    const next = current.slice();
-    next[existingIndex] = message;
-    return { kind: "patched", next };
+    if (existing !== undefined) {
+      // Keep a deleted tombstone even if a late post echo arrives afterwards.
+      if (existing.deletedAt && !message.deletedAt) return { kind: "unchanged" };
+      const next = current.slice();
+      next[existingIndex] = mergeExistingMessage(existing, message);
+      return { kind: "patched", next };
+    }
   }
 
   // Never append new messages into historical cursor pages (`before` set): preserve pagination boundaries.
   if (parsed.before !== undefined) return { kind: "unchanged" };
   if (parsed.threadId === undefined) {
-    // Channel main feed excludes thread replies, routine test openers, and moved thread roots.
+    // Channel main feed excludes thread replies, routine test openers, and explicitly moved thread roots.
     if (
       message.threadId !== null ||
       message.meta?.routine?.test === true ||
-      hasExplicitSourceChannel(message) ||
-      knownMovedThread
+      hasExplicitSourceChannel(message)
     ) {
       return { kind: "unchanged" };
     }
-    if (isAmbiguousMainFeedInsert(current, message)) return { kind: "fallback" };
+    // Cached moved thread info can be stale after `return` clears `source_channel_id` on the server, so
+    // route known-moved thread republishes to fallback reconciliation rather than dropping permanently.
+    if (knownMovedThread || isAmbiguousMainFeedInsert(current, message)) return { kind: "fallback" };
   } else if (message.threadId !== parsed.threadId && message.id !== parsed.threadId) {
     return { kind: "unchanged" };
   }
@@ -496,9 +537,10 @@ function patchUpdated(current: readonly Message[], message: Message): readonly M
   const index = current.findIndex((m) => m.id === message.id);
   if (index === -1) return current;
   const existing = current[index];
-  if (existing?.deletedAt && !message.deletedAt) return current;
+  if (existing === undefined) return current;
+  if (existing.deletedAt && !message.deletedAt) return current;
   const next = current.slice();
-  next[index] = message;
+  next[index] = mergeExistingMessage(existing, message);
   return next;
 }
 
@@ -567,6 +609,16 @@ function matchesMessageEvent(event: PatchableMessageEvent, parsed: ParsedMessage
   return true;
 }
 
+function shouldReconcileInFlight(event: PatchableMessageEvent, parsed: ParsedMessageKey): boolean {
+  if (!matchesMessageEvent(event, parsed)) return false;
+  // Brand-new `message.posted` events cannot affect historical cursor pages (`before` set),
+  // whereas republishes, edits, and deletes can.
+  if (parsed.before !== undefined && event.type === "message.posted") {
+    return hasRepublishSignals(event.payload.message);
+  }
+  return true;
+}
+
 /**
  * Surgically updates existing cached `listChannelMessages` pages for `message.posted`, `message.updated`,
  * and `message.deleted`. Returns keys of filtered/non-standard queries and in-flight queries that still
@@ -598,14 +650,15 @@ export function patchMessageCacheForEvent(
 
   for (const query of queries) {
     const parsed = parseMessageQueryKey(query.queryKey, scopeId, workspaceId, channelId);
+    const inFlight = query.state.fetchStatus === "fetching";
     if (parsed === null || parsed.hasExtraFilters) {
-      fallbackKeys.push(query.queryKey);
+      if (inFlight) inFlightKeys.push(query.queryKey);
+      else fallbackKeys.push(query.queryKey);
       continue;
     }
-    const inFlight = query.state.fetchStatus === "fetching";
     if (query.state.isInvalidated) {
       // Preserve pending invalidation (e.g. reconnect/resync on an inactive page): never clear it via setQueryData.
-      if (inFlight && parsed.before === undefined && matchesMessageEvent(event, parsed)) {
+      if (inFlight && shouldReconcileInFlight(event, parsed)) {
         inFlightKeys.push(query.queryKey);
       } else {
         fallbackKeys.push(query.queryKey);
@@ -614,7 +667,7 @@ export function patchMessageCacheForEvent(
     }
     if (query.state.status === "error") {
       // Failed queries (even with stale data) recover via fallback invalidation instead of staying stuck.
-      if (inFlight && parsed.before === undefined && matchesMessageEvent(event, parsed)) {
+      if (inFlight && shouldReconcileInFlight(event, parsed)) {
         inFlightKeys.push(query.queryKey);
       } else {
         fallbackKeys.push(query.queryKey);
@@ -622,13 +675,14 @@ export function patchMessageCacheForEvent(
       continue;
     }
     if (query.state.status !== "success") {
-      if (inFlight && parsed.before === undefined && matchesMessageEvent(event, parsed)) {
+      if (inFlight && shouldReconcileInFlight(event, parsed)) {
         inFlightKeys.push(query.queryKey);
       }
       continue;
     }
     if (!Array.isArray(query.state.data)) {
-      fallbackKeys.push(query.queryKey);
+      if (inFlight) inFlightKeys.push(query.queryKey);
+      else fallbackKeys.push(query.queryKey);
       continue;
     }
 
@@ -636,12 +690,14 @@ export function patchMessageCacheForEvent(
     if (event.type === "message.posted") {
       const result = patchPosted(current, event.payload.message, parsed, movedThread);
       if (result.kind === "fallback") {
-        if (inFlight && parsed.before === undefined) inFlightKeys.push(query.queryKey);
+        if (inFlight) inFlightKeys.push(query.queryKey);
         else fallbackKeys.push(query.queryKey);
       } else if (result.kind === "patched") {
         qc.setQueryData(query.queryKey, result.next);
         // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
         if (inFlight) inFlightKeys.push(query.queryKey);
+      } else if (inFlight && shouldReconcileInFlight(event, parsed)) {
+        inFlightKeys.push(query.queryKey);
       }
       continue;
     }
@@ -655,6 +711,10 @@ export function patchMessageCacheForEvent(
       qc.setQueryData(query.queryKey, next);
       // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
       if (inFlight) inFlightKeys.push(query.queryKey);
+    } else if (inFlight && shouldReconcileInFlight(event, parsed)) {
+      // Unseen edited/deleted IDs must not be inserted into idle pages, but an in-flight fetch may have
+      // already read the pre-event row on the server and must be replaced before it resolves.
+      inFlightKeys.push(query.queryKey);
     }
   }
 
@@ -698,19 +758,28 @@ function patchThreadReplyCountForEvent(
   for (const query of queries) {
     const parsed = parseMessageQueryKey(query.queryKey, scopeId, workspaceId, channelId);
     if (parsed === null) continue;
+    const inFlight = query.state.fetchStatus === "fetching";
+    const matchesThread = parsed.threadId === undefined || parsed.threadId === threadId;
     // Never clear a pending invalidation (e.g. after reconnect/resync) with a partial replyCount write.
     if (query.state.isInvalidated) {
-      if (query.state.fetchStatus === "fetching" && parsed.before === undefined) {
+      if (inFlight && matchesThread) {
         inFlightKeys.push(query.queryKey);
       }
       continue;
     }
-    if (query.state.status !== "success" || !Array.isArray(query.state.data)) continue;
+    if (query.state.status !== "success" || !Array.isArray(query.state.data)) {
+      if (inFlight && matchesThread) {
+        inFlightKeys.push(query.queryKey);
+      }
+      continue;
+    }
     const current = query.state.data as readonly Message[];
     const next = patchReplyCount(current, threadId, replyCount);
     if (next !== current) {
       qc.setQueryData(query.queryKey, next);
-      if (query.state.fetchStatus === "fetching") inFlightKeys.push(query.queryKey);
+      if (inFlight) inFlightKeys.push(query.queryKey);
+    } else if (inFlight && matchesThread) {
+      inFlightKeys.push(query.queryKey);
     }
   }
 
@@ -743,7 +812,26 @@ export async function invalidateForChannelResync(
     { method: "getDms", args: { workspaceId } },
     { method: "listThreads", args: { workspaceId } },
   ];
-  await Promise.all(prefixes.map((p) => qc.invalidateQueries({ queryKey: prefixKey(client, p) })));
+  await Promise.all(
+    prefixes.map(async (p) => {
+      const queryKey = prefixKey(client, p);
+      // Cancel matching in-flight fetches that `invalidateQueries` would not replace: initial
+      // no-data fetches (`status === "pending"` / `data === undefined`), which `refetchQueries`
+      // reuses, and inactive/disabled/static fetches that could resolve later and clear `isInvalidated`.
+      const toCancel = qc
+        .getQueryCache()
+        .findAll({ queryKey })
+        .filter(
+          (q) =>
+            q.state.fetchStatus === "fetching" &&
+            (q.state.data === undefined || !q.isActive() || q.isDisabled() || q.isStatic()),
+        );
+      await Promise.all(
+        toCancel.map((q) => qc.cancelQueries({ queryKey: q.queryKey, exact: true }, { revert: true })),
+      );
+      await qc.invalidateQueries({ queryKey });
+    }),
+  );
 }
 
 export async function invalidateForEvent(
