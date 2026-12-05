@@ -1434,43 +1434,51 @@ export class AtWorkTrayController {
       return;
     }
 
-    const run = (async () => {
-      while (gen === this.generation && epoch === this.sessionEpoch && !parentSignal.aborted) {
-        this.pendingFollowUpRefresh = false;
-        const pollController = new AbortController();
-        const onParentAbort = () => pollController.abort(parentSignal.reason);
-        if (parentSignal.aborted) {
-          pollController.abort(parentSignal.reason);
-        } else {
-          parentSignal.addEventListener("abort", onParentAbort, { once: true });
-        }
-        this.pollAbort = pollController;
+    if (gen !== this.generation || epoch !== this.sessionEpoch || parentSignal.aborted) {
+      return;
+    }
 
-        try {
-          await this.executePoll(gen, epoch, pollController.signal);
-        } finally {
-          parentSignal.removeEventListener("abort", onParentAbort);
-          if (this.pollAbort === pollController) {
-            this.pollAbort = null;
+    let finished = false;
+    let run: Promise<void> | null = null;
+    run = (async () => {
+      try {
+        do {
+          this.pendingFollowUpRefresh = false;
+          const pollController = new AbortController();
+          const onParentAbort = () => pollController.abort(parentSignal.reason);
+          if (parentSignal.aborted) {
+            pollController.abort(parentSignal.reason);
+          } else {
+            parentSignal.addEventListener("abort", onParentAbort, { once: true });
           }
-        }
+          this.pollAbort = pollController;
 
-        if (
-          !this.pendingFollowUpRefresh ||
-          gen !== this.generation ||
-          epoch !== this.sessionEpoch ||
-          this.snapshot.status === "auth_required" ||
-          parentSignal.aborted
-        ) {
-          break;
+          try {
+            await this.executePoll(gen, epoch, pollController.signal);
+          } finally {
+            parentSignal.removeEventListener("abort", onParentAbort);
+            if (this.pollAbort === pollController) {
+              this.pollAbort = null;
+            }
+          }
+        } while (
+          this.pendingFollowUpRefresh &&
+          gen === this.generation &&
+          epoch === this.sessionEpoch &&
+          this.snapshot.status !== "auth_required" &&
+          !parentSignal.aborted
+        );
+      } finally {
+        finished = true;
+        if (run !== null && this.pollInFlight === run) {
+          this.pollInFlight = null;
+          this.pendingFollowUpRefresh = false;
         }
       }
-    })().finally(() => {
-      if (this.pollInFlight === run) {
-        this.pollInFlight = null;
-      }
-    });
-    this.pollInFlight = run;
+    })();
+    if (!finished) {
+      this.pollInFlight = run;
+    }
     await run;
   }
 

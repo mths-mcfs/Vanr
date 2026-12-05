@@ -1077,4 +1077,72 @@ describe("AtWork system tray controller", () => {
     expect(controller.getSnapshot().activeAgents).toEqual([]);
     expect(tray.title).toBe("Vanr");
   });
+
+  test("microtask realtime trigger queued from transition callback never strands pendingFollowUpRefresh", async () => {
+    for (const microtaskDepth of [1, 2] as const) {
+      const agents: AtWorkAgent[] = [{ id: "a1", name: "Ada", handle: "ada", archivedAt: null }];
+      let currentRuns: AtWorkRun[] = [];
+      let fetchCount = 0;
+      const rtRef: { trigger: ((eventType: string) => void) | null } = { trigger: null };
+
+      const runtime = createHeadlessDesktopRuntime();
+      const tray = runtime.createTray({ title: "Vanr" });
+
+      const enqueueAtDepth = (depth: number, fn: () => void) => {
+        if (depth <= 1) {
+          queueMicrotask(fn);
+        } else {
+          queueMicrotask(() => enqueueAtDepth(depth - 1, fn));
+        }
+      };
+
+      const controller = new AtWorkTrayController({
+        tray,
+        client: {
+          async fetchAtWork() {
+            fetchCount++;
+            return { agents, runs: [...currentRuns] };
+          },
+          connectEvents(signal, callbacks) {
+            const onRelevant = typeof callbacks === "function" ? callbacks : callbacks.onRelevantEvent;
+            rtRef.trigger = onRelevant;
+            return new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+          },
+        },
+        runnerStatus: makeRunnerStatus("running"),
+        pollIntervalMs: 60_000,
+        onTransition(t) {
+          if (t.started.length === 1) {
+            // Switch server response to empty AND queue realtime trigger in the exact microtask boundary
+            // right after poll 1 settles into Vanr (1).
+            currentRuns = [];
+            enqueueAtDepth(microtaskDepth, () => {
+              rtRef.trigger?.("run.status_changed");
+            });
+          }
+        },
+      });
+      controllers.push(controller);
+
+      // Hydrate initial empty snapshot.
+      controller.start();
+      await waitFor(() => controller.getSnapshot().status === "ok" && rtRef.trigger !== null, 2_000);
+      expect(tray.title).toBe("Vanr");
+      const hydratedFetches = fetchCount;
+
+      // Trigger poll 1 with active agent -> onTransition switches runs to [] and queues microtask refresh.
+      currentRuns = [{ agentId: "a1", runId: "r_micro", status: "running" }];
+      rtRef.trigger?.("run.status_changed");
+
+      await waitFor(
+        () => fetchCount >= hydratedFetches + 2 && controller.getSnapshot().activeAgents.length === 0,
+        2_000,
+      );
+      expect(tray.title).toBe("Vanr");
+      expect(fetchCount).toBe(hydratedFetches + 2);
+      controller.stop();
+    }
+  });
 });
