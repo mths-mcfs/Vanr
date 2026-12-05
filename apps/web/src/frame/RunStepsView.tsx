@@ -109,6 +109,13 @@ const STREAM_DRAIN_TIMEOUT_MS = 5_000;
 
 const isLeaseEndedStatus = (status: number) => status === 403 || status === 409 || status === 410;
 
+const isAuthRevokedError = (err: unknown): boolean =>
+  err instanceof ApiError &&
+  (err.status === 403 ||
+    err.code === "unauthorized" ||
+    err.code === "forbidden" ||
+    (!err.retryable && err.status > 400 && err.status < 404));
+
 const isNormalExitForAttempt = (data: RunTerminalStatus, attemptId: string | null) =>
   !data.interactive &&
   (data.reason === "exited" || data.reason === "inactive") &&
@@ -572,6 +579,14 @@ function CallTerminal({
     }
   }, [client, workspaceId, runId, status, fallbackToReadOnly, reconcileStatus]);
 
+  const matchesCurrentOrDrainedLease = useCallback((lease: LeaseHandle) => {
+    const active = activeLeaseRef.current;
+    if (active && active.attemptId === lease.attemptId && active.leaseId === lease.leaseId) return true;
+    const stream = streamLeaseRef.current;
+    if (stream && stream.attemptId === lease.attemptId && stream.leaseId === lease.leaseId) return true;
+    return streamDrainedAttemptIdRef.current === lease.attemptId;
+  }, []);
+
   const sendInput = useCallback(
     (data: string) => {
       const lease = activeLeaseRef.current;
@@ -602,21 +617,24 @@ function CallTerminal({
             setInputErrorNotice(false);
           }
         } catch (err) {
-          if (
-            !mountedRef.current ||
-            takeoverGenRef.current !== gen ||
-            inputQueueGenRef.current !== queueGen
-          ) {
+          if (!mountedRef.current) return;
+          // Auth revocation must fail closed immediately even if `running` already flipped false or
+          // `inputQueueGenRef` incremented on step finish, aborting any draining SSE stream and
+          // wiping liveOutput / drainedAttemptId for this lease.
+          if (isAuthRevokedError(err) && matchesCurrentOrDrainedLease(lease)) {
+            fallbackToReadOnly(true);
+            void status.refetch();
+            return;
+          }
+          if (takeoverGenRef.current !== gen || inputQueueGenRef.current !== queueGen) {
             return;
           }
           // Abort all remaining queued paste chunks so later chunks never land out of order after a failure.
           inputQueueGenRef.current += 1;
           inputQueueRef.current = Promise.resolve();
-          if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
+          if (err instanceof ApiError && (err.status === 409 || err.status === 410)) {
             if (!runningRef.current) return;
-            if (err.status === 403) {
-              fallbackToReadOnly(true);
-            } else if (streamLeaseRef.current?.attemptId === lease.attemptId) {
+            if (streamLeaseRef.current?.attemptId === lease.attemptId) {
               disableInteractiveOnly(true);
             } else {
               fallbackToReadOnly(true);
@@ -627,7 +645,15 @@ function CallTerminal({
         }
       });
     },
-    [client, workspaceId, runId, status, fallbackToReadOnly, disableInteractiveOnly],
+    [
+      client,
+      workspaceId,
+      runId,
+      status,
+      fallbackToReadOnly,
+      disableInteractiveOnly,
+      matchesCurrentOrDrainedLease,
+    ],
   );
 
   const sendResize = useCallback(
@@ -655,14 +681,19 @@ function CallTerminal({
           }
         })
         .catch((err) => {
-          if (!mountedRef.current || takeoverGenRef.current !== gen) return;
-          if (err instanceof ApiError && isLeaseEndedStatus(err.status)) {
+          if (!mountedRef.current) return;
+          // Auth revocation must fail closed immediately even after step finish or clean drain.
+          if (isAuthRevokedError(err) && matchesCurrentOrDrainedLease(lease)) {
+            fallbackToReadOnly(true);
+            void status.refetch();
+            return;
+          }
+          if (takeoverGenRef.current !== gen) return;
+          if (err instanceof ApiError && (err.status === 409 || err.status === 410)) {
             // In post-finish normal-exit drain mode, ignore late 409/410 from an in-flight resize
             // so the draining SSE reader keeps receiving final output until the server closes it.
             if (!runningRef.current) return;
-            if (err.status === 403) {
-              fallbackToReadOnly(true);
-            } else if (streamLeaseRef.current?.attemptId === lease.attemptId) {
+            if (streamLeaseRef.current?.attemptId === lease.attemptId) {
               disableInteractiveOnly(true);
             } else {
               fallbackToReadOnly(true);
@@ -671,7 +702,15 @@ function CallTerminal({
           }
         });
     },
-    [client, workspaceId, runId, status, fallbackToReadOnly, disableInteractiveOnly],
+    [
+      client,
+      workspaceId,
+      runId,
+      status,
+      fallbackToReadOnly,
+      disableInteractiveOnly,
+      matchesCurrentOrDrainedLease,
+    ],
   );
 
   const poll = status.data;
@@ -693,6 +732,8 @@ function CallTerminal({
   reconcileStatusRef.current = reconcileStatus;
   const fallbackToReadOnlyRef = useRef(fallbackToReadOnly);
   fallbackToReadOnlyRef.current = fallbackToReadOnly;
+  const disableInteractiveOnlyRef = useRef(disableInteractiveOnly);
+  disableInteractiveOnlyRef.current = disableInteractiveOnly;
   const finalizeCleanDrainRef = useRef(finalizeCleanDrain);
   finalizeCleanDrainRef.current = finalizeCleanDrain;
 
@@ -826,17 +867,59 @@ function CallTerminal({
           if (receivedAnyFrame) reconnectAttempt = 0;
         } catch (err) {
           if (!stillOwned()) break;
-          if (!canReconnect()) {
-            // Abnormal SSE error/revocation while draining: fail closed and clear buffered liveOutput.
-            fallbackToReadOnlyRef.current(false);
+          // Any SSE open or body read error (including retryable network errors caused by server-side
+          // controller.error() on revocation) MUST fail closed locally BEFORE any retry or re-check:
+          // disable keyboard control and clear liveOutput immediately.
+          const hadInteractiveControl = activeLeaseRef.current !== null;
+          disableInteractiveOnlyRef.current(false);
+          if (mountedRef.current) setLiveOutput(null);
+
+          const isNonRetryable = err instanceof ApiError && !err.retryable;
+          if (!runningRef.current || !hadInteractiveControl || isNonRetryable) {
+            const showNotice =
+              runningRef.current &&
+              (hadInteractiveControl ||
+                (err instanceof ApiError && (isLeaseEndedStatus(err.status) || err.status === 404)));
+            fallbackToReadOnlyRef.current(showNotice);
+            if (runningRef.current) void refetchStatusRef.current();
             break;
           }
-          if (err instanceof ApiError && !err.retryable) {
-            if (isLeaseEndedStatus(err.status) || err.status === 404) {
+
+          // Retryable transport/stream error while running: require fresh server checkRunTerminal()
+          // confirmation of this exact (attemptId, leaseId) before restoring control or reconnecting.
+          let verified: RunTerminalStatus;
+          try {
+            verified = await clientRef.current.call(
+              "checkRunTerminal",
+              { workspaceId, runId, body: { leaseId: streamLeaseId } },
+              { signal: abort.signal },
+            );
+          } catch {
+            if (stillOwned()) {
               fallbackToReadOnlyRef.current(true);
+              void refetchStatusRef.current();
             }
+            break;
+          }
+          if (!stillOwned() || !runningRef.current) {
+            if (stillOwned()) fallbackToReadOnlyRef.current(false);
+            break;
+          }
+          const verifiedActive =
+            verified.active &&
+            verified.interactive &&
+            verified.heldByMe &&
+            verified.attemptId === streamAttemptId;
+          if (!verifiedActive) {
+            fallbackToReadOnlyRef.current(!isNormalExitForAttempt(verified, streamAttemptId));
             void refetchStatusRef.current();
             break;
+          }
+          const restoredLease: LeaseHandle = { attemptId: streamAttemptId, leaseId: streamLeaseId };
+          activeLeaseRef.current = restoredLease;
+          if (mountedRef.current) {
+            setActiveLease(restoredLease);
+            setExpiresAt(verified.expiresAt);
           }
         }
         if (!canReconnect()) {

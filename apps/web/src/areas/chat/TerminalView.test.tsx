@@ -124,6 +124,7 @@ describe("RunStepsView interactive terminal takeover", () => {
         cols: number;
         rows: number;
       }) => Promise<{ cols: number; rows: number; expiresAt: string }>;
+      onCheckStatus?: (leaseId: string | null) => Promise<RunTerminalStatus>;
       onStream?: (
         body: { attemptId: string; leaseId: string; afterOffset?: number },
         signal?: AbortSignal,
@@ -159,6 +160,7 @@ describe("RunStepsView interactive terminal takeover", () => {
         const body = (args as { body?: { leaseId?: string } }).body;
         const leaseId = body?.leaseId ?? null;
         calls.push({ method: "getRunTerminal", body, headerLeaseId: leaseId });
+        if (overrides?.onCheckStatus) return overrides.onCheckStatus(leaseId);
         return statusForCaller(leaseId);
       }
       if (method === "takeoverRunTerminal") {
@@ -1449,5 +1451,447 @@ describe("RunStepsView interactive terminal takeover", () => {
     });
     expect(regionB.textContent).toContain("POST-EOF-POLL");
     viewB.unmount();
+  });
+
+  test("honors late 403 from both sendInput and sendResize after running flips false by aborting draining SSE and clearing liveOutput", async () => {
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+
+    // Case 1: late 403 from in-flight sendInput arriving AFTER `running` flips false.
+    let streamAbortedInput = false;
+    let controllerInput: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let rejectInput: (err: unknown) => void = () => {};
+    let inputStarted = false;
+
+    const viewInput = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_18",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onInput: () => {
+          inputStarted = true;
+          return new Promise((_resolve, reject) => {
+            rejectInput = reject;
+          });
+        },
+        onStream: async (_body, signal) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controllerInput = controller;
+              const onAbort = () => {
+                streamAbortedInput = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(controllerInput).not.toBeNull());
+
+    const regionInput = await screen.findByRole("region", { name: "The command's terminal" });
+    await act(async () => {
+      controllerInput?.enqueue(
+        encoder.encode(
+          `id: 18\nevent: output\ndata: ${JSON.stringify({ offset: 18, data: "SECRET-BEFORE-403\n" })}\n\n`,
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(regionInput.textContent).toContain("SECRET-BEFORE-403"));
+
+    // Start an in-flight sendInput, then flip `running` to false BEFORE the 403 arrives.
+    const helper = regionInput.querySelector("textarea");
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { getData: (type: string) => (type === "text/plain" ? "cmd" : "") },
+    });
+    await act(async () => {
+      helper?.dispatchEvent(pasteEvent);
+    });
+    await waitFor(() => expect(inputStarted).toBe(true));
+
+    viewInput.setStep({
+      ...step,
+      running: false,
+      output: "[interactive output omitted after human keyboard input]",
+    });
+    await waitFor(() => expect(regionInput.getAttribute("data-interactive")).toBeNull());
+    expect(streamAbortedInput).toBe(false);
+
+    // Late 403 arrives from sendInput: MUST abort the draining SSE stream and clear liveOutput!
+    await act(async () => {
+      rejectInput(new ApiError({ status: 403, code: "forbidden", message: "Demoted" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(streamAbortedInput).toBe(true));
+    await waitFor(() => expect(regionInput.textContent).not.toContain("SECRET-BEFORE-403"));
+    viewInput.unmount();
+
+    // Case 2: late 403 from in-flight sendResize arriving AFTER `running` flips false.
+    let streamAbortedResize = false;
+    let controllerResize: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let rejectResize: (err: unknown) => void = () => {};
+    let resizeStarted = false;
+
+    const viewResize = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_19",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onResize: () => {
+          resizeStarted = true;
+          return new Promise((_resolve, reject) => {
+            rejectResize = reject;
+          });
+        },
+        onStream: async (_body, signal) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controllerResize = controller;
+              const onAbort = () => {
+                streamAbortedResize = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    const regionResize = await screen.findByRole("region", { name: "The command's terminal" });
+    Object.defineProperty(regionResize, "clientWidth", { value: 640, configurable: true });
+    Object.defineProperty(regionResize, "clientHeight", { value: 320, configurable: true });
+
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(controllerResize).not.toBeNull());
+    await waitFor(() => expect(resizeStarted).toBe(true));
+
+    await act(async () => {
+      controllerResize?.enqueue(
+        encoder.encode(
+          `id: 18\nevent: output\ndata: ${JSON.stringify({ offset: 18, data: "RESIZE-BEFORE-403\n" })}\n\n`,
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(regionResize.textContent).toContain("RESIZE-BEFORE-403"));
+
+    viewResize.setStep({
+      ...step,
+      running: false,
+      output: "[interactive output omitted after human keyboard input]",
+    });
+    await waitFor(() => expect(regionResize.getAttribute("data-interactive")).toBeNull());
+    expect(streamAbortedResize).toBe(false);
+
+    // Late 403 arrives from sendResize: MUST abort the draining SSE stream and clear liveOutput!
+    await act(async () => {
+      rejectResize(new ApiError({ status: 403, code: "forbidden", message: "Demoted" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(streamAbortedResize).toBe(true));
+    await waitFor(() => expect(regionResize.textContent).not.toContain("RESIZE-BEFORE-403"));
+    viewResize.unmount();
+  });
+
+  test("fails closed immediately on SSE body rejection and requires fresh checkRunTerminal confirmation before restoring control or reconnecting", async () => {
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+
+    // Case 1: SSE body rejects (simulating server revocation controller.error) and checkRunTerminal returns heldByMe: false.
+    const streamCallsRevoked: { attemptId: string; leaseId: string; afterOffset?: number }[] = [];
+    let controllerRevoked: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let resolvePendingCheck: ((next: RunTerminalStatus) => void) | null = null;
+    let holdNextCheck = false;
+
+    const viewRevoked = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_20",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onCheckStatus: (leaseId) => {
+          if (holdNextCheck) {
+            holdNextCheck = false;
+            return new Promise<RunTerminalStatus>((resolve) => {
+              resolvePendingCheck = resolve;
+            });
+          }
+          return Promise.resolve({
+            active: true,
+            interactive: true,
+            attemptId: "ta_20",
+            reason: "pty",
+            canTakeover: true,
+            controllerUserId: leaseId ? "usr_ana" : null,
+            heldByMe: Boolean(leaseId),
+            expiresAt: leaseId ? new Date(Date.now() + 120_000).toISOString() : null,
+          });
+        },
+        onStream: async (body, signal) => {
+          streamCallsRevoked.push({ ...body });
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controllerRevoked = controller;
+              const onAbort = () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(streamCallsRevoked).toHaveLength(1));
+
+    const regionRevoked = await screen.findByRole("region", { name: "The command's terminal" });
+    await act(async () => {
+      controllerRevoked?.enqueue(
+        encoder.encode(
+          `id: 21\nevent: output\ndata: ${JSON.stringify({ offset: 21, data: "REVOKED-LIVE-SECRET!\n" })}\n\n`,
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(regionRevoked.textContent).toContain("REVOKED-LIVE-SECRET!"));
+    expect(regionRevoked.getAttribute("data-interactive")).toBe("true");
+
+    // Hold the fresh checkRunTerminal() validation and error the SSE body stream (server revocation).
+    holdNextCheck = true;
+    await act(async () => {
+      controllerRevoked?.error(new TypeError("terminal stream revoked"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // IMMEDIATELY while checkRunTerminal is still pending: keyboard MUST be disabled and liveOutput cleared!
+    await waitFor(() => expect(resolvePendingCheck).not.toBeNull());
+    await waitFor(() => expect(regionRevoked.getAttribute("data-interactive")).toBeNull());
+    await waitFor(() => expect(regionRevoked.textContent).not.toContain("REVOKED-LIVE-SECRET!"));
+    expect(streamCallsRevoked).toHaveLength(1);
+
+    // Server check confirms lease is gone (`heldByMe: false`): control stays disabled, liveOutput empty, zero reconnect!
+    viewRevoked.setStatus(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_20",
+        reason: "pty",
+        canTakeover: false,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      null,
+    );
+    await act(async () => {
+      resolvePendingCheck?.({
+        active: true,
+        interactive: true,
+        attemptId: "ta_20",
+        reason: "pty",
+        canTakeover: false,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await Bun.sleep(150);
+    expect(regionRevoked.getAttribute("data-interactive")).toBeNull();
+    expect(regionRevoked.textContent).not.toContain("REVOKED-LIVE-SECRET!");
+    expect(streamCallsRevoked).toHaveLength(1);
+    viewRevoked.unmount();
+
+    // Case 2: Transient body error where fresh checkRunTerminal confirms `heldByMe: true` restores control and reconnects from afterOffset.
+    const streamCallsTransient: { attemptId: string; leaseId: string; afterOffset?: number }[] = [];
+    let controllerTransient: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let resolveTransientCheck: ((next: RunTerminalStatus) => void) | null = null;
+    let holdTransientCheck = false;
+
+    const viewTransient = mountSteps(
+      {
+        active: true,
+        interactive: true,
+        attemptId: "ta_21",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: null,
+        heldByMe: false,
+        expiresAt: null,
+      },
+      {
+        onCheckStatus: (leaseId) => {
+          if (holdTransientCheck) {
+            holdTransientCheck = false;
+            return new Promise<RunTerminalStatus>((resolve) => {
+              resolveTransientCheck = resolve;
+            });
+          }
+          return Promise.resolve({
+            active: true,
+            interactive: true,
+            attemptId: "ta_21",
+            reason: "pty",
+            canTakeover: true,
+            controllerUserId: leaseId ? "usr_ana" : null,
+            heldByMe: Boolean(leaseId),
+            expiresAt: leaseId ? new Date(Date.now() + 120_000).toISOString() : null,
+          });
+        },
+        onStream: async (body, signal) => {
+          streamCallsTransient.push({ ...body });
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controllerTransient = controller;
+              const onAbort = () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed.
+                }
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener("abort", onAbort, { once: true });
+            },
+          });
+          return {
+            body: stream,
+            contentType: "text/event-stream",
+            size: null,
+            fileName: null,
+            blob: async () => new Blob([]),
+          };
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: /execute_code/ }));
+    await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
+    await screen.findByRole("button", { name: "Release keyboard" });
+    await waitFor(() => expect(streamCallsTransient).toHaveLength(1));
+
+    const regionTransient = await screen.findByRole("region", { name: "The command's terminal" });
+    await act(async () => {
+      controllerTransient?.enqueue(
+        encoder.encode(
+          `id: 10\nevent: output\ndata: ${JSON.stringify({ offset: 10, data: "PART-ONE!\n" })}\n\n`,
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(regionTransient.textContent).toContain("PART-ONE!"));
+
+    holdTransientCheck = true;
+    await act(async () => {
+      controllerTransient?.error(new TypeError("transient network drop"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(resolveTransientCheck).not.toBeNull());
+    // Fail-closed while validation is pending.
+    await waitFor(() => expect(regionTransient.getAttribute("data-interactive")).toBeNull());
+    await waitFor(() => expect(regionTransient.textContent).not.toContain("PART-ONE!"));
+
+    // Fresh server check confirms lease is still held -> control restores and SSE reconnects from offset 10.
+    await act(async () => {
+      resolveTransientCheck?.({
+        active: true,
+        interactive: true,
+        attemptId: "ta_21",
+        reason: "pty",
+        canTakeover: true,
+        controllerUserId: "usr_ana",
+        heldByMe: true,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(regionTransient.getAttribute("data-interactive")).toBe("true"));
+    await waitFor(() => expect(streamCallsTransient).toHaveLength(2));
+    expect(streamCallsTransient[1]?.afterOffset).toBe(10);
+
+    await act(async () => {
+      controllerTransient?.enqueue(
+        encoder.encode(
+          `id: 20\nevent: output\ndata: ${JSON.stringify({ offset: 20, data: "PART-TWO!\n" })}\n\n`,
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(regionTransient.textContent).toContain("PART-TWO!"));
+    viewTransient.unmount();
   });
 });
