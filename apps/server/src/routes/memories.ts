@@ -321,10 +321,9 @@ export function registerMemories(app: Hono<AppEnv>) {
           "Nothing to change",
         ),
     );
-    const temporal = parseTemporalWindow(
-      input.validFrom !== undefined ? input.validFrom : (row.validFrom?.toISOString() ?? null),
-      input.validUntil !== undefined ? input.validUntil : (row.validUntil?.toISOString() ?? null),
-    );
+    // Validate explicit request bounds upfront; `changeMemory` re-validates against the locked row AFTER
+    // clearing expired `validUntil` on `archived: false` or applying `archiveValidityPatch` on `archived: true`.
+    const temporal = parseTemporalWindow(input.validFrom, input.validUntil);
     const textChanged = input.text !== undefined && input.text !== row.text;
     const op =
       input.archived === true

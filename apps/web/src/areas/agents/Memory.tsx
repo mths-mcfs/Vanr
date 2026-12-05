@@ -40,6 +40,9 @@ const isInactive = (memory: Memory): boolean =>
   memory.supersededBy != null ||
   (memory.validUntil != null && Date.parse(memory.validUntil) <= Date.now());
 
+const isScheduled = (memory: Memory): boolean =>
+  !isInactive(memory) && memory.validFrom != null && Date.parse(memory.validFrom) > Date.now();
+
 const groupOf = (memory: Memory): Group =>
   isInactive(memory)
     ? "archived"
@@ -51,7 +54,7 @@ const groupOf = (memory: Memory): Group =>
 export function notesIn(memories: readonly Memory[], group: Group, query: string): Memory[] {
   const q = query.trim().toLowerCase();
   return memories
-    .filter((memory) => groupOf(memory) === group)
+    .filter((memory) => !isScheduled(memory) && groupOf(memory) === group)
     .filter((memory) => q === "" || `${memory.about ?? ""} ${memory.text}`.toLowerCase().includes(q))
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
@@ -124,11 +127,36 @@ export function MemoryPanel({
     );
   else {
     const notes = memories.data.filter((memory) => memory.path === null);
+    const q = query.trim().toLowerCase();
+    const scheduled = notes
+      .filter(isScheduled)
+      .filter((memory) => q === "" || `${memory.about ?? ""} ${memory.text}`.toLowerCase().includes(q))
+      .sort((a, b) => Date.parse(a.validFrom ?? "") - Date.parse(b.validFrom ?? ""));
     body = (
       <>
         <Field label={t("memory.search")}>
           <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
         </Field>
+        {scheduled.length > 0 && (
+          <div className="memory-reviews">
+            <div className="memory-reviews__head">
+              <h3 className="memory-reviews__title">
+                {t("memory.scheduledTitle", { count: scheduled.length })}
+              </h3>
+            </div>
+            <ul className="memory-list" aria-label={t("memory.scheduledTitle", { count: scheduled.length })}>
+              {scheduled.map((memory) => (
+                <Note
+                  key={memory.id}
+                  memory={memory}
+                  agentId={agent.id}
+                  workspaceId={workspaceId}
+                  editable={rights.editLook}
+                />
+              ))}
+            </ul>
+          </div>
+        )}
         <Tabs value={tab} onValueChange={(next) => setTab(GROUPS.find((group) => group === next) ?? "known")}>
           <TabsList aria-label={t("memory.title")}>
             {GROUPS.map((group) => (
@@ -270,6 +298,8 @@ function ReviewCard({
         ? t("memory.review.renameTitle")
         : t("memory.review.untrustedTitle");
   const isNonTextMutation = review.op === "archive" || review.op === "rename";
+  const samePathConflict =
+    contradiction && review.path !== null && existing?.path != null && review.path === existing.path;
   const sourceReasons = review.reasons.filter((reason) => reason !== "contradiction");
   const actions = contradiction ? (
     <>
@@ -309,7 +339,8 @@ function ReviewCard({
       <Button
         variant="secondary"
         size="sm"
-        disabled={busy}
+        disabled={busy || samePathConflict}
+        title={samePathConflict ? t("memory.review.samePathNoKeepBoth") : undefined}
         onClick={() =>
           approve.mutate(
             { ...args, body: { resolution: "keep_both" } },
@@ -434,6 +465,7 @@ function Note({
   const label = memory.about ?? memory.text.slice(0, 40);
   const superseded = memory.supersededBy != null;
   const inactive = isInactive(memory);
+  const scheduled = isScheduled(memory);
   return (
     <li className="memory-note">
       {editing ? (
@@ -482,12 +514,22 @@ function Note({
         {memory.verified && <Chip>{t("memory.verified")}</Chip>}
         {memory.untrustedSource && <Chip>{t("memory.untrusted")}</Chip>}
         {memory.supersededBy != null && <Chip>{t("memory.superseded")}</Chip>}
+        {scheduled && <Chip>{t("memory.scheduled")}</Chip>}
         {memory.about !== null && <span>{t("memory.about", { about: memory.about })}</span>}
         {/* The server names the channel with its # already, and only for someone who may read it. */}
         {memory.origin?.channel != null && memory.origin.channel !== "" && (
           <span>{memory.origin.channel}</span>
         )}
         <span className="page__muted">{when}</span>
+        {scheduled && memory.validFrom != null && (
+          <span className="page__muted">
+            {t("memory.validFrom", {
+              when: new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(
+                new Date(memory.validFrom),
+              ),
+            })}
+          </span>
+        )}
         {memory.validUntil != null && (
           <span className="page__muted">
             {t("memory.validUntil", {

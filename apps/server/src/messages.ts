@@ -390,87 +390,91 @@ export async function forgetMessageText(
   q: Db | Tx,
   msg: { id: string; workspaceId: string; channelId?: string | null; body?: string | null },
 ) {
-  await q
-    .update(schema.routineExecutions)
-    .set({ summary: null })
-    .where(eq(schema.routineExecutions.messageId, msg.id));
-  // A run started from it summed it up in its title.
-  await q.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
-  // Scrub matching entries in thread_compaction_archives (by sourceMessageId, plus body fallback for untagged
-  // entries/tool snippets) so deleted or retracted messages never leak via recall_compacted_history.
-  let channelId = msg.channelId ?? null;
-  let body = msg.body ?? null;
-  if (channelId === null || body === null) {
-    const [existing] = await q
-      .select({ channelId: messages.channelId, body: messages.body })
-      .from(messages)
-      .where(and(eq(messages.id, msg.id), eq(messages.workspaceId, msg.workspaceId)));
-    if (channelId === null) channelId = existing?.channelId ?? null;
-    if (body === null) body = existing?.body ?? null;
-  }
-  const needle = body?.trim() ?? "";
-  const archives = await q
-    .select({
-      id: schema.threadCompactionArchives.id,
-      summary: schema.threadCompactionArchives.summary,
-      entriesJson: schema.threadCompactionArchives.entriesJson,
-    })
-    .from(schema.threadCompactionArchives)
-    .where(
-      and(
-        eq(schema.threadCompactionArchives.workspaceId, msg.workspaceId),
-        channelId
-          ? or(
-              eq(schema.threadCompactionArchives.channelId, channelId),
-              eq(schema.threadCompactionArchives.sourceChannelId, channelId),
-            )
-          : undefined,
-      ),
-    );
-  for (const archive of archives) {
-    let dirty = false;
-    const nextEntries = archive.entriesJson.map((entry) => {
-      if (entry.sourceMessageId === msg.id) {
-        const alreadyScrubbed =
-          entry.content.length === 1 &&
-          typeof entry.content[0] === "object" &&
-          entry.content[0] !== null &&
-          (entry.content[0] as Record<string, unknown>).type === "text" &&
-          (entry.content[0] as Record<string, unknown>).text === REMOVED_MESSAGE_TEXT;
-        if (alreadyScrubbed) return entry;
-        dirty = true;
-        return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
-      }
-      if (!entry.sourceMessageId && needle) {
-        const scrubbed = scrubArchivedBlock(entry.content, needle);
-        if (scrubbed.changed) {
-          dirty = true;
-          return { ...entry, content: scrubbed.value as unknown[] };
-        }
-      }
-      return entry;
-    });
-    const scrubbedSummary = needle
-      ? scrubNeedle(archive.summary, needle)
-      : { value: archive.summary, changed: false };
-    if (scrubbedSummary.changed) dirty = true;
-    if (dirty) {
-      await q
-        .update(schema.threadCompactionArchives)
-        .set({ entriesJson: nextEntries, summary: scrubbedSummary.value })
-        .where(eq(schema.threadCompactionArchives.id, archive.id));
+  return q.transaction(async (tx) => {
+    await tx
+      .update(schema.routineExecutions)
+      .set({ summary: null })
+      .where(eq(schema.routineExecutions.messageId, msg.id));
+    // A run started from it summed it up in its title.
+    await tx.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
+    // Lock and scrub matching rows in thread_compaction_archives in deterministic id order so concurrent
+    // deletions touching the same archive can never clobber each other (CWE-362).
+    let channelId = msg.channelId ?? null;
+    let body = msg.body ?? null;
+    if (channelId === null || body === null) {
+      const [existing] = await tx
+        .select({ channelId: messages.channelId, body: messages.body })
+        .from(messages)
+        .where(and(eq(messages.id, msg.id), eq(messages.workspaceId, msg.workspaceId)));
+      if (channelId === null) channelId = existing?.channelId ?? null;
+      if (body === null) body = existing?.body ?? null;
     }
-  }
-  return q
-    .update(schema.notifications)
-    .set({ latest: sql`${schema.notifications.latest} - 'text' - 'quote'` })
-    .where(
-      and(
-        eq(schema.notifications.workspaceId, msg.workspaceId),
-        sql`${schema.notifications.source} ->> 'messageId' = ${msg.id}`,
-      ),
-    )
-    .returning();
+    const needle = body?.trim() ?? "";
+    const archives = await tx
+      .select({
+        id: schema.threadCompactionArchives.id,
+        summary: schema.threadCompactionArchives.summary,
+        entriesJson: schema.threadCompactionArchives.entriesJson,
+      })
+      .from(schema.threadCompactionArchives)
+      .where(
+        and(
+          eq(schema.threadCompactionArchives.workspaceId, msg.workspaceId),
+          channelId
+            ? or(
+                eq(schema.threadCompactionArchives.channelId, channelId),
+                eq(schema.threadCompactionArchives.sourceChannelId, channelId),
+              )
+            : undefined,
+        ),
+      )
+      .orderBy(asc(schema.threadCompactionArchives.id))
+      .for("update");
+    for (const archive of archives) {
+      let dirty = false;
+      const nextEntries = archive.entriesJson.map((entry) => {
+        if (entry.sourceMessageId === msg.id) {
+          const alreadyScrubbed =
+            entry.content.length === 1 &&
+            typeof entry.content[0] === "object" &&
+            entry.content[0] !== null &&
+            (entry.content[0] as Record<string, unknown>).type === "text" &&
+            (entry.content[0] as Record<string, unknown>).text === REMOVED_MESSAGE_TEXT;
+          if (alreadyScrubbed) return entry;
+          dirty = true;
+          return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
+        }
+        if (!entry.sourceMessageId && needle) {
+          const scrubbed = scrubArchivedBlock(entry.content, needle);
+          if (scrubbed.changed) {
+            dirty = true;
+            return { ...entry, content: scrubbed.value as unknown[] };
+          }
+        }
+        return entry;
+      });
+      const scrubbedSummary = needle
+        ? scrubNeedle(archive.summary, needle)
+        : { value: archive.summary, changed: false };
+      if (scrubbedSummary.changed) dirty = true;
+      if (dirty) {
+        await tx
+          .update(schema.threadCompactionArchives)
+          .set({ entriesJson: nextEntries, summary: scrubbedSummary.value })
+          .where(eq(schema.threadCompactionArchives.id, archive.id));
+      }
+    }
+    return tx
+      .update(schema.notifications)
+      .set({ latest: sql`${schema.notifications.latest} - 'text' - 'quote'` })
+      .where(
+        and(
+          eq(schema.notifications.workspaceId, msg.workspaceId),
+          sql`${schema.notifications.source} ->> 'messageId' = ${msg.id}`,
+        ),
+      )
+      .returning();
+  });
 }
 
 /**

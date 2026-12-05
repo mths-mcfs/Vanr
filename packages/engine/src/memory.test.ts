@@ -142,6 +142,26 @@ describe("normalization and contradiction detection", () => {
         { about: "deploy", text: "Deploy window is only Friday." },
       ).contradicts,
     ).toBe(true);
+    // Portuguese accented separator `é` and `abre às` must match Unicode word boundaries.
+    expect(
+      detectMemoryContradiction(
+        { about: null, text: "Moeda de cobrança é real" },
+        { about: null, text: "Moeda de cobrança é dólar" },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: null, text: "O escritório abre às 8h." },
+        { about: null, text: "O escritório abre às 9h." },
+      ).contradicts,
+    ).toBe(true);
+    // Prefix letters like `E` glued onto `123` must NOT be mistaken for Portuguese connector `e` ("and").
+    expect(
+      detectMemoryContradiction(
+        { about: null, text: "Account code is 123" },
+        { about: null, text: "Account code is E123" },
+      ).contradicts,
+    ).toBe(true);
   });
 
   test("does not flag exact duplicates, compatible multi-valued facts, or additive extensions", () => {
@@ -167,6 +187,12 @@ describe("normalization and contradiction detection", () => {
       detectMemoryContradiction(
         { about: "acme", text: "Supported platforms: Linux." },
         { about: "acme", text: "Supported platforms: Linux and Windows." },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Supported platforms: Windows and Linux." },
+        { about: "acme", text: "Supported platforms: Linux." },
       ).contradicts,
     ).toBe(false);
     expect(

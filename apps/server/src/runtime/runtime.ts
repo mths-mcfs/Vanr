@@ -119,6 +119,7 @@ import {
   compactMessages,
   computeHistoryBudget,
   HISTORY_FETCH_LIMIT,
+  hasRequesterScopedBlocks,
 } from "./compaction";
 import { HarnessError, harnessNotice, remoteProvider, type ToolInvoker } from "./remote-harness";
 import {
@@ -2329,14 +2330,24 @@ export class AgentRuntime implements RuntimePort {
         system,
         tools: specs,
       });
-      const archiveScope = () => ({
-        workspaceId: live.workspaceId,
-        channelId: live.channel.id,
-        threadId: live.threadId,
-        runId: live.runId,
-        audienceUserId: live.draftFor ?? (live.person.pinned ? live.person.id : null),
-        sourceChannelId: live.sourceChannelId ?? null,
-      });
+      const archiveScope = (entries: readonly schema.ArchivedCompactionEntry[]) => {
+        const baseAudience = live.draftFor ?? (live.person.pinned ? live.person.id : null);
+        // If the compacted span contains requester-scoped search results, never persist it with a shared
+        // (null) audience: restrict recall to the triggering requester (or this run when no person triggered it).
+        const audienceUserId =
+          baseAudience ??
+          (hasRequesterScopedBlocks(entries)
+            ? (requesterOf(live.trigger) ?? live.person.id ?? `run:${live.runId}`)
+            : null);
+        return {
+          workspaceId: live.workspaceId,
+          channelId: live.channel.id,
+          threadId: live.threadId,
+          runId: live.runId,
+          audienceUserId,
+          sourceChannelId: live.sourceChannelId ?? null,
+        };
+      };
       let historyEntries = await this.history(live);
       const initialCompacted = await compactMessages({
         entries: historyEntries,
@@ -2344,7 +2355,12 @@ export class AgentRuntime implements RuntimePort {
       });
       if (initialCompacted.compacted) {
         historyEntries = initialCompacted.entries;
-        await archiveCompactedSpan(db, archiveScope(), initialCompacted, this.deps.now());
+        await archiveCompactedSpan(
+          db,
+          archiveScope(initialCompacted.archivedEntries),
+          initialCompacted,
+          this.deps.now(),
+        );
       }
       const toolCtx: ToolContext = {
         deps: this.deps,
@@ -2699,7 +2715,7 @@ export class AgentRuntime implements RuntimePort {
         });
         if (compacted.compacted) {
           historyEntries = compacted.entries;
-          await archiveCompactedSpan(db, archiveScope(), compacted, this.deps.now());
+          await archiveCompactedSpan(db, archiveScope(compacted.archivedEntries), compacted, this.deps.now());
         }
         const history = compacted.messages;
         this.emit(live, { type: "run.thinking", turn });

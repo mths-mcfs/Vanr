@@ -517,6 +517,24 @@ export interface CompactionArchiveScope {
 }
 
 /**
+ * Returns true if any archived entry carries `search_result` blocks or `tool_result.searchResults`
+ * (which may hold passages scoped to the triggering requester's wider visibility rather than the whole channel).
+ */
+export function hasRequesterScopedBlocks(entries: readonly ArchivedCompactionEntry[]): boolean {
+  for (const entry of entries) {
+    for (const block of entry.content) {
+      if (typeof block !== "object" || block === null) continue;
+      const rec = block as Record<string, unknown>;
+      if (rec.type === "search_result") return true;
+      if (rec.type === "tool_result" && Array.isArray(rec.searchResults) && rec.searchResults.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Persists a lossless compaction archive span idempotently per `(runId, spanHash)`. Retrying the same
  * compaction pass within a run never inserts duplicate archive rows; concurrent channel deletion fails closed.
  */

@@ -557,6 +557,34 @@ describe("applying", () => {
     expect(merged.validFrom?.toISOString()).toBe(applyAt.toISOString());
     expect(merged.validUntil?.toISOString()).toBe(futureSooner.toISOString());
   });
+
+  test("applyConsolidation refuses to drop a Tier-1 expired memory whose validUntil was extended or cleared", async () => {
+    const agent = await newAgent("expiry_extended");
+    const now = server.deps.now();
+    const past = new Date(now.getTime() - 60_000);
+    const future = new Date(now.getTime() + 86_400_000);
+    const reactivated = await remember(agent, "Temporary holiday rule.", { validUntil: past });
+    const other = await remember(agent, "Other standing rule.");
+
+    const row = await readyConsolidation(
+      agent,
+      [reactivated, other],
+      [
+        item("drop", [reactivated], reactivated.text, "tier1: expired past validUntil"),
+        item("keep", [other], other.text),
+      ],
+    );
+    // User extends validUntil into the future without modifying text!
+    await server.deps.db.update(memories).set({ validUntil: future }).where(eq(memories.id, reactivated.id));
+
+    expect(await failure(applyConsolidation(server.deps, me, agent, row.id))).toEqual({
+      status: 409,
+      code: "memory_consolidation.changed",
+    });
+    const stillLive = await memoryOf(reactivated.id);
+    expect(stillLive.archived).toBe(false);
+    expect(stillLive.validUntil?.toISOString()).toBe(future.toISOString());
+  });
 });
 
 describe("discarding and listing", () => {

@@ -10,6 +10,7 @@ import { contentSha256, MEMORY_ITEM_MAX_BYTES, MEMORY_STORE_MAX_ITEMS } from "@v
 import { and, eq, sql } from "drizzle-orm";
 import { changeMemory, createMemory, memoriesAt, memoryPrompt, storeEntries } from "../src/agent-memory";
 import { channelInWorkspace } from "../src/channels";
+import { HttpError } from "../src/http";
 import { queueMemoryReview } from "../src/memory-reviews";
 import { postMessage } from "../src/messages";
 import {
@@ -891,9 +892,10 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       const t2 = new Date("2026-08-01T11:00:00Z");
       const t3 = new Date("2026-08-01T12:00:00Z");
       const t4 = new Date("2026-08-01T13:00:00Z");
+      const t5 = new Date("2026-08-01T14:00:00Z");
       const origin = (at: Date) => ({ by: null, name: null, channel: null, at: at.toISOString() });
 
-      // memA created at t1, updated later at t4 (so its CURRENT updatedAt is newest, t4).
+      // memA created at t1, updated later at t5 (so its CURRENT updatedAt is strictly newest: t5 > t4).
       const memA = await createMemory(
         server.deps.db,
         t1,
@@ -907,7 +909,7 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         },
         { author: { type: "person", id: t.ana.user.id } },
       );
-      // memB created at t2, then manually archived at t4 WITHOUT validUntil!
+      // memB created at t2, then manually archived at t4 (closing validUntil at t4 under lock).
       const memB = await createMemory(
         server.deps.db,
         t2,
@@ -924,16 +926,16 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       await changeMemory(
         server.deps.db,
         t4,
-        memA.id,
-        { text: "Fact A v2" },
-        { op: "update", author: { type: "person", id: t.ana.user.id } },
-      );
-      await changeMemory(
-        server.deps.db,
-        t4,
         memB.id,
         { archived: true },
         { op: "archive", author: { type: "person", id: t.ana.user.id } },
+      );
+      await changeMemory(
+        server.deps.db,
+        t5,
+        memA.id,
+        { text: "Fact A v2" },
+        { op: "update", author: { type: "person", id: t.ana.user.id } },
       );
 
       const base = and(eq(schema.memories.agentId, t.lia), eq(schema.memories.scope, "agent"));
@@ -944,9 +946,12 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         [memB.id, "Fact B active at t2", false],
         [memA.id, "Fact A v1", false],
       ]);
-      // Limit=1 applies AFTER historical ordering, returning memB (not memA whose current updatedAt is t4).
+      // Limit=1 applies AFTER historical ordering, returning memB (not memA whose current updatedAt is strictly newer t5).
       const histLimited = await memoriesAt(server.deps.db, base, { asOf: t3, recordedAt: t3, limit: 1 });
       expect(histLimited.map((m) => m.id)).toEqual([memB.id]);
+      // At asOf=t5 (after memB was archived at t4): memB's closed validUntil excludes it.
+      const afterArchive = await memoriesAt(server.deps.db, base, { asOf: t5 });
+      expect(afterArchive.map((m) => m.id)).toEqual([memA.id]);
     },
     SERVER_TEST_MS,
   );
@@ -1002,22 +1007,33 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       );
       expect(activeList.memories.some((m) => m.id === note.id)).toBe(true);
 
-      // 2. PATCH { archived: false } on a deleted/expired note also clears past validUntil.
+      // 2. PATCH { archived: false, validFrom: future } on a deleted note clears past validUntil BEFORE window check!
       await changeMemory(
         server.deps.db,
         deletedAt,
         note.id,
-        { archived: true, validUntil: deletedAt },
+        { archived: true },
         { op: "archive", author: { type: "person", id: t.ana.user.id } },
       );
-      const afterPatchRestore = await ok<Memory>(
-        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, { archived: false }),
+      const futureStart = "2026-12-20T00:00:00.000Z";
+      const afterPatchFuture = await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+          archived: false,
+          validFrom: futureStart,
+        }),
       );
-      expect(afterPatchRestore.archived).toBe(false);
-      expect(afterPatchRestore.validUntil).toBeNull();
+      expect(afterPatchFuture.archived).toBe(false);
+      expect(afterPatchFuture.validFrom).toBe(futureStart);
+      expect(afterPatchFuture.validUntil).toBeNull();
+      // Restore back to original validFrom for the inverted-window check.
+      await ok<Memory>(
+        call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
+          validFrom: createdAt.toISOString(),
+        }),
+      );
 
-      // 3. Inverted window rejected inside changeMemory even when called directly.
-      let rejectedWindow = false;
+      // 3. Inverted window rejected inside changeMemory with exact 400 + params.field === "validUntil".
+      let windowErr: unknown = null;
       try {
         await changeMemory(
           server.deps.db,
@@ -1026,10 +1042,14 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
           { validUntil: new Date("2026-11-09T00:00:00Z") },
           { op: "update", author: { type: "person", id: t.ana.user.id } },
         );
-      } catch {
-        rejectedWindow = true;
+      } catch (err) {
+        windowErr = err;
       }
-      expect(rejectedWindow).toBe(true);
+      expect(windowErr).toBeInstanceOf(HttpError);
+      if (windowErr instanceof HttpError) {
+        expect(windowErr.status).toBe(400);
+        expect(windowErr.params).toEqual({ field: "validUntil" });
+      }
 
       // 4. Superseded note cannot be restored via PATCH { archived: false } or version restore.
       const replacement = await createMemory(

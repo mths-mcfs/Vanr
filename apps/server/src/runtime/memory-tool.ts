@@ -21,7 +21,6 @@ import {
 import { z } from "zod";
 import {
   type Author,
-  archiveValidityPatch,
   changeMemory,
   createMemory,
   findConflictingMemory,
@@ -265,7 +264,7 @@ async function write(
   if (memoryWriteNeedsReview(ctx.risk) || conflictFound) {
     return queueWrite(conflictFound);
   }
-  const meta = { author: agentAuthor(ctx), reason: "memory tool" };
+  const meta = { author: agentAuthor(ctx), reason: "memory tool", now: ctx.deps.now };
   try {
     if (op === "create") {
       const row = await createMemory(
@@ -294,7 +293,7 @@ async function write(
     } else if (args.current) {
       const change =
         op === "archive"
-          ? { archived: true, ...archiveValidityPatch(args.current, at) }
+          ? { archived: true }
           : op === "rename"
             ? { path: args.newPath ?? null }
             : { text: args.text };

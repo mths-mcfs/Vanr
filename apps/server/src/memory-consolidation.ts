@@ -8,14 +8,7 @@ import { contentSha256, MEMORY_ITEM_MAX_BYTES, normalizeMemoryText } from "@vanr
 import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { jsonFrom } from "./agent-lab";
-import {
-  archiveValidityPatch,
-  changeMemory,
-  createMemory,
-  lockActiveAgent,
-  type MemoryRow,
-  storeWhere,
-} from "./agent-memory";
+import { changeMemory, createMemory, lockActiveAgent, type MemoryRow, storeWhere } from "./agent-memory";
 import type { AgentRow } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
@@ -472,10 +465,21 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           .for("no key update")
       : [];
     const byId = new Map(current.map((m) => [m.id, m]));
-    const stale = ids.some((mid) => {
-      const m = byId.get(mid);
-      return !m || contentSha256(m.text) !== row.bases[mid];
-    });
+    const expiredNoLongerStale = row.items.some(
+      (item) =>
+        item.action === "drop" &&
+        item.reason.startsWith("tier1: expired") &&
+        item.sources.some((mid) => {
+          const m = byId.get(mid);
+          return !m || m.validUntil === null || m.validUntil.getTime() > at.getTime();
+        }),
+    );
+    const stale =
+      expiredNoLongerStale ||
+      ids.some((mid) => {
+        const m = byId.get(mid);
+        return !m || contentSha256(m.text) !== row.bases[mid];
+      });
     if (stale) return { row, stale: true, closed: false };
     for (const item of row.items) {
       if (item.action === "keep") continue;
@@ -496,17 +500,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
         continue;
       }
       for (const mid of item.sources) {
-        const src = byId.get(mid);
-        await changeMemory(
-          tx,
-          at,
-          mid,
-          {
-            archived: true,
-            ...(src ? archiveValidityPatch(src, at) : { validUntil: at }),
-          },
-          { author, op: "archive", reason, store },
-        );
+        await changeMemory(tx, at, mid, { archived: true }, { author, op: "archive", reason, store });
       }
       if (item.action === "merge") {
         // Propagate finite source expirations to the merged replacement (earliest non-null `validUntil`) so

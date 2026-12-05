@@ -779,4 +779,105 @@ describe("memory reviews", () => {
     ).filter((m) => m.about === "warehouse" && !m.archived);
     expect(activeWarehouse).toHaveLength(1);
   });
+
+  test("rejects keep_both on same-path conflicts, verifies replaces baseSha256 on create, and checks validFrom liveness", async () => {
+    const t1 = new Date("2026-10-01T00:00:00Z");
+    const t2 = new Date("2026-10-02T00:00:00Z");
+    const tFuture = new Date("2026-12-01T00:00:00Z");
+    const depsT2 = { ...server.deps, now: () => t2 };
+
+    // 1. Same-path conflict refuses `keep_both` cleanly (leaving review pending so `supersede` still works).
+    const sharedPath = `policies/same-${newId("p")}.md`;
+    const existingFile = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        path: sharedPath,
+        text: "Billing currency is USD.",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const samePathRev = await review({
+      op: "create",
+      path: sharedPath,
+      text: "Billing currency is EUR.",
+      conflictingMemoryId: existingFile.id,
+      baseSha256: contentSha256(existingFile.text),
+      conflictingBaseSha256: contentSha256(existingFile.text),
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    expect(await code(approveReview(depsT2, ana, samePathRev.id, "keep_both"))).toBe(
+      "memory_review.same_path",
+    );
+    // Review stayed pending and succeeds on `supersede`.
+    expect((await approveReview(depsT2, ana, samePathRev.id, "supersede")).status).toBe("approved");
+
+    // 2. Normal `create` replacement review checks `baseSha256` on the locked `replaces` target.
+    const orig = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        text: "Old note before edit.",
+        validFrom: t1,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const staleReplaceRev = await review({
+      op: "create",
+      path: null,
+      replaces: orig.id,
+      baseSha256: contentSha256(orig.text),
+      text: "New replacement note.",
+      reason: "untrusted_source",
+      reasons: [{ flag: "A", source: "web_fetch example.com" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    await changeMemory(
+      server.deps.db,
+      t2,
+      orig.id,
+      { text: "Old note edited meanwhile." },
+      { op: "update", author: { type: "person", id: ana.userId } },
+    );
+    expect(await code(approveReview(depsT2, ana, staleReplaceRev.id))).toBe("memory_review.changed");
+
+    // 3. Future-scheduled (`validFrom > at`) conflicting memory fails liveness check on `supersede`.
+    const futureMem = await createMemory(
+      server.deps.db,
+      t1,
+      {
+        workspaceId,
+        agentId,
+        scope: "agent",
+        text: "Future billing currency is GBP.",
+        validFrom: tFuture,
+        origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+      },
+      { author: { type: "person", id: ana.userId } },
+    );
+    const futureConflictRev = await review({
+      op: "create",
+      path: null,
+      text: "Billing currency is JPY.",
+      conflictingMemoryId: futureMem.id,
+      conflictingBaseSha256: contentSha256(futureMem.text),
+      reason: "contradiction",
+      reasons: [{ flag: "contradiction", source: "contradiction" }],
+      origin: { at: t1.toISOString(), by: null, channel: null, name: null },
+    });
+    expect(await code(approveReview(depsT2, ana, futureConflictRev.id, "supersede"))).toBe(
+      "memory_review.changed",
+    );
+  });
 });

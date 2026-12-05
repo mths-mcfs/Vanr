@@ -17,6 +17,7 @@ import {
   computeHistoryBudget,
   countMessageTokens,
   HISTORY_FETCH_LIMIT,
+  hasRequesterScopedBlocks,
 } from "./compaction";
 import { recallCompactedHistory, runTool, type ToolContext } from "./tools";
 
@@ -1050,6 +1051,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!chan) throw new Error("missing deep-recall channel");
     const baseTime = Date.parse("2026-12-03T00:00:00Z");
+    const sameRunId = newId("run");
 
     // Archive #1 (oldest of 26): contains a compacted tool_result with searchResults and a standalone search_result block.
     await archiveCompactedSpan(
@@ -1058,7 +1060,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
         workspaceId: workspaceA,
         channelId: chan.id,
         threadId: "thr_deep",
-        runId: newId("run"),
+        runId: sameRunId,
         audienceUserId: null,
         sourceChannelId: null,
       },
@@ -1127,7 +1129,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     }
 
     const hitToolSearch = await runTool(
-      ctxFor({ channel: chan, threadId: "thr_deep" }),
+      ctxFor({ channel: chan, threadId: "thr_deep", runId: sameRunId }),
       [recallCompactedHistory],
       "recall_compacted_history",
       { query: "DEEP_ARCHIVE_26_NEEDLE_7711" },
@@ -1137,12 +1139,169 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(hitToolSearch.content).toContain("Pricing FAQ");
 
     const hitStandaloneSearch = await runTool(
-      ctxFor({ channel: chan, threadId: "thr_deep" }),
+      ctxFor({ channel: chan, threadId: "thr_deep", runId: sameRunId }),
       [recallCompactedHistory],
       "recall_compacted_history",
       { query: "STANDALONE_SEARCH_BLOCK_TEXT_5522" },
     );
     expect(hitStandaloneSearch.isError).toBe(false);
     expect(hitStandaloneSearch.content).toContain("STANDALONE_SEARCH_BLOCK_TEXT_5522");
+
+    // CWE-200 defense-in-depth: another run in the SAME shared thread CANNOT recall requester-scoped searchResults
+    // even if a legacy archive row had audienceUserId: null!
+    const otherRunSearch = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_deep", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "DEEP_ARCHIVE_26_NEEDLE_7711" },
+    );
+    expect(otherRunSearch.content).toContain("No compacted history matched");
+    const otherRunUnfiltered = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_deep", runId: newId("run") }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { limit: 10 },
+    );
+    expect(otherRunUnfiltered.content).not.toContain("DEEP_ARCHIVE_26_NEEDLE_7711");
+    expect(otherRunUnfiltered.content).not.toContain("STANDALONE_SEARCH_BLOCK_TEXT_5522");
+  });
+
+  test("CWE-200: requester-scoped searchResults from user A's shared-thread run never leak to user B", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "shared-search-leak", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing channel");
+    const anaRunId = newId("run");
+    const restrictedEntries = [
+      {
+        role: "user" as const,
+        createdAt: "2026-12-03T10:00:00Z",
+        content: [
+          {
+            type: "tool_result",
+            toolUseId: "tu_priv",
+            content: "[1] wiki · Board Salaries · PRIVATE_PAYROLL_SNIPPET_4411",
+            isError: false,
+            searchResults: [
+              {
+                type: "search_result",
+                source: "wiki/payroll.md",
+                title: "Board Salaries",
+                texts: ["PRIVATE_PAYROLL_FULLTEXT_9988"],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    expect(hasRequesterScopedBlocks(restrictedEntries)).toBe(true);
+
+    // Runtime scopes archives containing searchResults to the triggering requester (Ana), not null.
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: "thr_shared",
+        runId: anaRunId,
+        audienceUserId: hasRequesterScopedBlocks(restrictedEntries) ? anaId : null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: pruned 1 stale tool result(s)]",
+        archivedTokenCount: 200,
+        archivedEntries: restrictedEntries,
+      },
+      server.deps.now(),
+    );
+
+    // Ana's own run and Ana's private draft can recall it.
+    const anaSameRun = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_shared", runId: anaRunId }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      { query: "PRIVATE_PAYROLL_FULLTEXT_9988" },
+    );
+    expect(anaSameRun.content).toContain("PRIVATE_PAYROLL_FULLTEXT_9988");
+
+    // Beto (user B) in the SAME shared thread — both public run and Beto's draft — gets ZERO disclosure!
+    const betoPublic = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_shared", runId: newId("run"), draftFor: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(betoPublic.content).not.toContain("PRIVATE_PAYROLL");
+    const betoDraft = await runTool(
+      ctxFor({ channel: chan, threadId: "thr_shared", runId: newId("run"), draftFor: betoId }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(betoDraft.content).not.toContain("PRIVATE_PAYROLL");
+  });
+
+  test("CWE-362: two concurrent message deletions touching the same archive preserve both scrubs", async () => {
+    const [chan] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("ch"), workspaceId: workspaceA, name: "concurrent-scrub", visibility: "public" })
+      .returning();
+    if (!chan) throw new Error("missing concurrent-scrub channel");
+    const secretOne = "CONCURRENT_DEL_ALPHA_1111";
+    const secretTwo = "CONCURRENT_DEL_BETA_2222";
+    const { message: m1 } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: secretOne,
+      clientId: null,
+    });
+    const { message: m2 } = await postMessage(server.deps, {
+      workspaceId: workspaceA,
+      channel: chan,
+      author: { type: "person", id: anaId },
+      body: secretTwo,
+      clientId: null,
+    });
+    await archiveCompactedSpan(
+      server.deps.db,
+      {
+        workspaceId: workspaceA,
+        channelId: chan.id,
+        threadId: null,
+        runId: newId("run"),
+        audienceUserId: null,
+        sourceChannelId: null,
+      },
+      {
+        compacted: true,
+        archiveSummary: "[Context compacted: omitted 3 earlier message(s)]",
+        archivedTokenCount: 150,
+        archivedEntries: [
+          { role: "user", sourceMessageId: m1.id, content: [{ type: "text", text: `Ana: ${secretOne}` }] },
+          { role: "user", sourceMessageId: m2.id, content: [{ type: "text", text: `Ana: ${secretTwo}` }] },
+          { role: "assistant", content: [{ type: "text", text: "SURVIVING_SAFE_CONTEXT_3333" }] },
+        ],
+      },
+      server.deps.now(),
+    );
+
+    const [row1] = await server.deps.db.select().from(schema.messages).where(eq(schema.messages.id, m1.id));
+    const [row2] = await server.deps.db.select().from(schema.messages).where(eq(schema.messages.id, m2.id));
+    if (!row1 || !row2) throw new Error("missing message rows");
+    const owner = { workspaceId: workspaceA, userId: anaId, role: "owner" as const, handle: "ana" };
+    await Promise.all([deleteMessage(server.deps, owner, row1), deleteMessage(server.deps, owner, row2)]);
+
+    const recalled = await runTool(
+      ctxFor({ channel: chan, threadId: null }),
+      [recallCompactedHistory],
+      "recall_compacted_history",
+      {},
+    );
+    expect(recalled.content).not.toContain(secretOne);
+    expect(recalled.content).not.toContain(secretTwo);
+    expect(recalled.content).toContain("SURVIVING_SAFE_CONTEXT_3333");
   });
 });

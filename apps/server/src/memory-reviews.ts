@@ -8,7 +8,6 @@ import { contentSha256 } from "@vanr/engine/memory";
 import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import {
   type Author,
-  archiveValidityPatch,
   changeMemory,
   createMemory,
   type MemoryRow,
@@ -149,6 +148,18 @@ function isFromUntrusted(row: MemoryReviewRow): boolean {
   );
 }
 
+const isLiveAt = (
+  m: Pick<MemoryRow, "archived" | "supersededBy" | "validFrom" | "validUntil"> | undefined,
+  at: Date,
+): boolean =>
+  Boolean(
+    m &&
+      !m.archived &&
+      m.supersededBy === null &&
+      (m.validFrom === null || m.validFrom.getTime() <= at.getTime()) &&
+      (m.validUntil === null || m.validUntil.getTime() > at.getTime()),
+  );
+
 /** Applies the write the run asked for, as a version by the agent approved by who decided. */
 async function apply(
   deps: AppDeps,
@@ -174,6 +185,25 @@ async function apply(
   // given to a note that had none, makes it change another file.
   const expectedPath = { expectedPath: row.path };
 
+  if (resolution === "keep_both" && row.path !== null && row.conflictingMemoryId) {
+    const [conflicting] = await deps.db
+      .select({
+        path: memories.path,
+        archived: memories.archived,
+        supersededBy: memories.supersededBy,
+        validFrom: memories.validFrom,
+        validUntil: memories.validUntil,
+      })
+      .from(memories)
+      .where(and(eq(memories.id, row.conflictingMemoryId), storeWhere(store)));
+    if (conflicting && isLiveAt(conflicting, at) && conflicting.path === row.path) {
+      throw conflict(
+        "memory_review.same_path",
+        "Cannot keep both memories at the same file path; choose supersede or reject instead",
+      );
+    }
+  }
+
   if (resolution === "supersede") {
     if (!row.conflictingMemoryId) {
       throw badRequest("This review has no conflicting memory to supersede");
@@ -189,13 +219,7 @@ async function apply(
             .from(memories)
             .where(and(eq(memories.id, replacesId), storeWhere(store)))
             .for("update");
-          if (
-            !found ||
-            found.archived ||
-            found.supersededBy !== null ||
-            (found.validUntil !== null && found.validUntil.getTime() <= at.getTime()) ||
-            (base !== undefined && contentSha256(found.text) !== base)
-          ) {
+          if (!found || !isLiveAt(found, at) || (base !== undefined && contentSha256(found.text) !== base)) {
             throw conflict("memory.changed", "The replaced memory changed since this review was queued");
           }
           replacedRow = found;
@@ -228,7 +252,7 @@ async function apply(
             inner,
             at,
             replacedRow.id,
-            { archived: true, ...archiveValidityPatch(replacedRow, at), supersededBy: created.id },
+            { archived: true, supersededBy: created.id },
             { ...meta, op: "archive", expectArchived: false, store },
           );
         }
@@ -250,22 +274,17 @@ async function apply(
         const byId = new Map(lockedRows.map((m) => [m.id, m]));
         const targetRow = byId.get(targetId);
         const conflictRow = byId.get(conflictingId);
-        const isActive = (m: MemoryRow | undefined): m is MemoryRow =>
-          Boolean(
-            m &&
-              !m.archived &&
-              m.supersededBy === null &&
-              (m.validUntil === null || m.validUntil.getTime() > at.getTime()),
-          );
         if (
-          !isActive(targetRow) ||
+          !targetRow ||
+          !isLiveAt(targetRow, at) ||
           targetRow.path !== row.path ||
           (base !== undefined && contentSha256(targetRow.text) !== base)
         ) {
           throw conflict("memory.changed", "The target memory changed since this review was queued");
         }
         if (
-          !isActive(conflictRow) ||
+          !conflictRow ||
+          !isLiveAt(conflictRow, at) ||
           (conflictBase !== undefined && contentSha256(conflictRow.text) !== conflictBase)
         ) {
           throw conflict("memory.changed", "The conflicting memory changed since this review was queued");
@@ -274,7 +293,7 @@ async function apply(
           inner,
           at,
           conflictingId,
-          { archived: true, ...archiveValidityPatch(conflictRow, at), supersededBy: targetId },
+          { archived: true, supersededBy: targetId },
           { ...meta, op: "archive", expectArchived: false, expectedSha256: conflictBase, store },
         );
         return changeMemory(
@@ -294,17 +313,20 @@ async function apply(
         // What replaces a lesson confined to its channel stays confined with it.
         const [replaced] = row.replaces
           ? await inner
-              .select({
-                id: memories.id,
-                channelId: memories.channelId,
-                validFrom: memories.validFrom,
-                validUntil: memories.validUntil,
-                archived: memories.archived,
-              })
+              .select()
               .from(memories)
               .where(and(eq(memories.id, row.replaces), storeWhere(store)))
               .for("update")
           : [];
+        if (row.replaces) {
+          if (
+            !replaced ||
+            !isLiveAt(replaced, at) ||
+            (base !== undefined && contentSha256(replaced.text) !== base)
+          ) {
+            throw conflict("memory.changed", "The replaced memory changed since this review was queued");
+          }
+        }
         const created = await createMemory(
           inner,
           at,
@@ -328,12 +350,12 @@ async function apply(
           },
           meta,
         );
-        if (replaced && !replaced.archived) {
+        if (replaced) {
           await changeMemory(
             inner,
             at,
             replaced.id,
-            { archived: true, ...archiveValidityPatch(replaced, at), supersededBy: created.id },
+            { archived: true, supersededBy: created.id },
             { ...meta, op: "archive", expectArchived: false, store },
           );
         }
@@ -355,26 +377,19 @@ async function apply(
         },
       );
     case "archive":
-      return deps.db.transaction(async (inner) => {
-        const [target] = await inner
-          .select({ validFrom: memories.validFrom, validUntil: memories.validUntil })
-          .from(memories)
-          .where(and(eq(memories.id, row.memoryId ?? ""), storeWhere(store)))
-          .for("update");
-        return changeMemory(
-          inner,
-          at,
-          row.memoryId ?? "",
-          { archived: true, ...(target ? archiveValidityPatch(target, at) : { validUntil: at }) },
-          {
-            ...meta,
-            op: "archive",
-            expectedSha256: base,
-            ...expectedPath,
-            store,
-          },
-        );
-      });
+      return changeMemory(
+        deps.db,
+        at,
+        row.memoryId ?? "",
+        { archived: true },
+        {
+          ...meta,
+          op: "archive",
+          expectedSha256: base,
+          ...expectedPath,
+          store,
+        },
+      );
     case "rename":
       return changeMemory(
         deps.db,

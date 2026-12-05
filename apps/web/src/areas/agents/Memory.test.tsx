@@ -506,4 +506,99 @@ describe("the agent's memory", () => {
     const restoreBtn = within(supersededItem).getByRole("button", { name: "Restore" }) as HTMLButtonElement;
     expect(restoreBtn.disabled).toBe(true);
   });
+
+  test("future-scheduled notes render in the Scheduled section with no Restore button, and same-path conflicts disable Keep both", async () => {
+    const server = newServer();
+    const now = "2026-11-14T12:00:00.000Z";
+    const futureIso = "2099-05-01T00:00:00.000Z";
+    server.agentAccess.memories.push({
+      id: "mem_future_sched",
+      about: "launch",
+      agentId: "agt_scout",
+      archived: false,
+      confidence: 1,
+      createdAt: now,
+      editorUserId: null,
+      kind: "fact",
+      lastUsedAt: null,
+      origin: null,
+      path: null,
+      pinned: false,
+      replaces: null,
+      scope: "agent",
+      sha256: "sha_future",
+      source: "person",
+      supersededBy: null,
+      text: "Summer hours start next quarter.",
+      untrustedSource: false,
+      updatedAt: now,
+      uses: 0,
+      validFrom: futureIso,
+      validUntil: null,
+      verified: true,
+    });
+    const samePathReview: MemoryReview = {
+      id: "mrv_same_path",
+      about: null,
+      agentId: "agt_scout",
+      conflictingMemoryId: "mem_acme_file",
+      conflictingMemory: {
+        id: "mem_acme_file",
+        about: null,
+        confidence: 1,
+        kind: "fact",
+        path: "clients/acme.md",
+        text: "Billing currency is USD.",
+        updatedAt: now,
+        validFrom: null,
+        validUntil: null,
+      },
+      createdAt: now,
+      decidedAt: null,
+      deciderUserId: null,
+      kind: "fact",
+      memoryId: null,
+      newPath: null,
+      note: null,
+      op: "create",
+      origin: { at: now, by: null, channel: "#general", name: null },
+      path: "clients/acme.md",
+      reason: "contradiction",
+      reasons: ["contradiction"],
+      resultMemoryId: null,
+      runId: null,
+      scope: "agent",
+      status: "pending",
+      text: "Billing currency is EUR.",
+      tool: "memory",
+    };
+    const origFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const base = origFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "https://vanr.test");
+        if (parsed.pathname.endsWith("/memory-reviews") && (init.method ?? "GET") === "GET") {
+          return Response.json({ reviews: [samePathReview] });
+        }
+        return base(url, init);
+      };
+    };
+
+    await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana", server });
+    // Future-scheduled note is NOT counted in On record (still 2), Picked up (1), or Set aside (1).
+    expect(await screen.findByRole("tab", { name: "On record (2)" })).toBeDefined();
+    expect(screen.getByRole("tab", { name: "Set aside (1)" })).toBeDefined();
+    const scheduledList = screen.getByRole("list", { name: "Scheduled (1)" });
+    expect(scheduledList.textContent).toContain("Summer hours start next quarter.");
+    expect(scheduledList.textContent).toContain("Scheduled");
+    expect(within(scheduledList).queryByRole("button", { name: "Restore" })).toBeNull();
+    expect(within(scheduledList).getByRole("button", { name: "Archive" })).toBeDefined();
+
+    // Same-path contradiction disables Keep both while leaving Supersede old and Keep existing enabled.
+    const queue = screen.getByRole("list", { name: "Pending reviews (1)" });
+    const keepBothBtn = within(queue).getByRole("button", { name: "Keep both" }) as HTMLButtonElement;
+    const supersedeBtn = within(queue).getByRole("button", { name: "Supersede old" }) as HTMLButtonElement;
+    expect(keepBothBtn.disabled).toBe(true);
+    expect(supersedeBtn.disabled).toBe(false);
+  });
 });

@@ -42,7 +42,6 @@ import { and, desc, eq, inArray, isNull, lt, or, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {
   type Author,
-  archiveValidityPatch,
   changeMemory,
   createMemory,
   findConflictingMemory,
@@ -567,28 +566,51 @@ const remember = define({
         conflict: conflictFound,
       });
     const author = agentAuthor(ctx);
+    const origin = await agentOrigin(ctx);
     let row: MemoryRow;
+    let archivedOld: MemoryRow | null = null;
     try {
-      row = await createMemory(
-        db,
-        at,
-        {
-          workspaceId: ctx.workspaceId,
-          agentId: ctx.agent.id,
-          scope: "agent",
-          text: input.text,
-          kind: input.kind,
-          about: input.about ?? null,
-          source: "conversation",
-          origin: await agentOrigin(ctx),
-          originMessageId: ctx.trigger?.id ?? null,
-          // What replaces a lesson confined to this channel stays confined with it.
-          channelId: targetChannelId,
-          replaces: old?.id ?? null,
-          validFrom: at,
-        },
-        { author, reason: "remember", checkContradiction: true },
-      );
+      const written = await db.transaction(async (tx) => {
+        const created = await createMemory(
+          tx,
+          at,
+          {
+            workspaceId: ctx.workspaceId,
+            agentId: ctx.agent.id,
+            scope: "agent",
+            text: input.text,
+            kind: input.kind,
+            about: input.about ?? null,
+            source: "conversation",
+            origin,
+            originMessageId: ctx.trigger?.id ?? null,
+            // What replaces a lesson confined to this channel stays confined with it.
+            channelId: targetChannelId,
+            replaces: old?.id ?? null,
+            validFrom: at,
+          },
+          { author, reason: "remember", checkContradiction: true, now },
+        );
+        let archived: MemoryRow | null = null;
+        if (old) {
+          archived = await changeMemory(
+            tx,
+            at,
+            old.id,
+            { archived: true, supersededBy: created.id },
+            {
+              op: "archive",
+              author,
+              reason: `replaced by ${created.id}`,
+              expectArchived: false,
+              store: agentStore(ctx),
+            },
+          );
+        }
+        return { created, archived };
+      });
+      row = written.created;
+      archivedOld = written.archived;
     } catch (err) {
       if (err instanceof MemoryContradictionError) {
         return queueForReview(ctx, "remember", "create", {
@@ -603,21 +625,7 @@ const remember = define({
       }
       throw err;
     }
-    if (old) {
-      const archived = await changeMemory(
-        db,
-        at,
-        old.id,
-        { archived: true, ...archiveValidityPatch(old, at), supersededBy: row.id },
-        {
-          op: "archive",
-          author,
-          reason: `replaced by ${row.id}`,
-          store: agentStore(ctx),
-        },
-      );
-      await announceMemory(ctx, archived);
-    }
+    if (archivedOld) await announceMemory(ctx, archivedOld);
     await ctx.recordAction({
       kind: "memory_recorded",
       target: { type: "memory", id: row.id, title: row.text },
@@ -710,6 +718,7 @@ const updateMemory = define({
           reason: "edit_memory",
           store: agentStore(ctx),
           checkContradiction: true,
+          now: ctx.deps.now,
         },
       );
     } catch (err) {
@@ -1222,7 +1231,7 @@ const updatePlan = define({
   },
 });
 
-function formatArchivedBlock(block: unknown): string {
+function formatArchivedBlock(block: unknown, includeRestrictedSearch: boolean): string {
   if (typeof block !== "object" || block === null) return String(block ?? "");
   const rec = block as Record<string, unknown>;
   if (rec.type === "text" && typeof rec.text === "string") return rec.text;
@@ -1232,13 +1241,23 @@ function formatArchivedBlock(block: unknown): string {
   }
   if (rec.type === "tool_result") {
     const id = typeof rec.toolUseId === "string" ? rec.toolUseId : "";
+    const hasSearchResults = Array.isArray(rec.searchResults) && rec.searchResults.length > 0;
+    // Defense-in-depth (CWE-200): search results may include passages visible only to the triggering
+    // requester; never expose snippets or searchResults from another run's shared archive.
+    if (hasSearchResults && !includeRestrictedSearch) {
+      return `[tool_result ${id}: omitted (requester-scoped search)]`;
+    }
     const body = typeof rec.content === "string" ? rec.content : JSON.stringify(rec.content ?? "");
-    const searchResults = Array.isArray(rec.searchResults)
-      ? rec.searchResults.map(formatArchivedBlock).filter(Boolean).join("\n")
+    const searchResults = hasSearchResults
+      ? (rec.searchResults as unknown[])
+          .map((sr) => formatArchivedBlock(sr, includeRestrictedSearch))
+          .filter(Boolean)
+          .join("\n")
       : "";
     return searchResults ? `[tool_result ${id}: ${body}\n${searchResults}]` : `[tool_result ${id}: ${body}]`;
   }
   if (rec.type === "search_result") {
+    if (!includeRestrictedSearch) return "";
     const title = typeof rec.title === "string" ? rec.title : "";
     const source = typeof rec.source === "string" && rec.source ? ` (${rec.source})` : "";
     const texts = Array.isArray(rec.texts)
@@ -1252,10 +1271,17 @@ function formatArchivedBlock(block: unknown): string {
   return JSON.stringify(block);
 }
 
-function formatArchivedEntry(entry: schema.ArchivedCompactionEntry): string {
+function formatArchivedEntry(
+  entry: schema.ArchivedCompactionEntry,
+  includeRestrictedSearch: boolean,
+): string {
   const when = entry.createdAt ? `[${entry.createdAt}] ` : "";
   const tag = entry.pruned ? " (pruned tool_result)" : "";
-  const body = entry.content.map(formatArchivedBlock).filter(Boolean).join("\n");
+  const body = entry.content
+    .map((block) => formatArchivedBlock(block, includeRestrictedSearch))
+    .filter(Boolean)
+    .join("\n");
+  if (!body) return "";
   return `${when}${entry.role}${tag}: ${body}`;
 }
 
@@ -1313,6 +1339,7 @@ export const recallCompactedHistory = define({
     const needle = input.query?.toLocaleLowerCase() ?? "";
     const sections: string[] = [];
     let anyArchive = false;
+    let hitScanCap = false;
     const SCAN_BATCH = 50;
     const MAX_SCAN_BATCHES = 20;
     let cursor: { createdAt: Date; id: string } | null = null;
@@ -1327,19 +1354,28 @@ export const recallCompactedHistory = define({
             ),
           )
         : undefined;
-      const rows: (typeof threadCompactionArchives.$inferSelect)[] = await db
+      const isQueryScan = Boolean(needle && !input.archiveId);
+      const isLastBatch = batch === MAX_SCAN_BATCHES - 1;
+      const fetchLimit = isQueryScan ? (isLastBatch ? SCAN_BATCH + 1 : SCAN_BATCH) : input.limit;
+      const fetched: (typeof threadCompactionArchives.$inferSelect)[] = await db
         .select()
         .from(threadCompactionArchives)
         .where(and(baseFilter, cursorFilter))
         .orderBy(desc(threadCompactionArchives.createdAt), desc(threadCompactionArchives.id))
-        .limit(needle && !input.archiveId ? SCAN_BATCH : input.limit);
+        .limit(fetchLimit);
 
-      if (rows.length === 0) break;
+      if (fetched.length === 0) break;
       anyArchive = true;
+      const hasMoreBeyondCap = isQueryScan && isLastBatch && fetched.length > SCAN_BATCH;
+      const rows = hasMoreBeyondCap ? fetched.slice(0, SCAN_BATCH) : fetched;
 
       for (const archive of rows) {
         if (sections.length >= input.limit) break;
-        const rendered = archive.entriesJson.map(formatArchivedEntry);
+        const includeRestrictedSearch =
+          archive.runId === ctx.runId || (ctx.draftFor != null && archive.audienceUserId === ctx.draftFor);
+        const rendered = archive.entriesJson
+          .map((e) => formatArchivedEntry(e, includeRestrictedSearch))
+          .filter(Boolean);
         const matched = needle
           ? rendered.filter((line) => line.toLocaleLowerCase().includes(needle))
           : rendered;
@@ -1352,7 +1388,12 @@ export const recallCompactedHistory = define({
         );
       }
 
-      if (sections.length >= input.limit || !needle || input.archiveId || rows.length < SCAN_BATCH) break;
+      if (sections.length >= input.limit || !isQueryScan) break;
+      if (hasMoreBeyondCap) {
+        hitScanCap = true;
+        break;
+      }
+      if (rows.length < SCAN_BATCH) break;
       const last = rows[rows.length - 1];
       if (!last) break;
       cursor = { createdAt: last.createdAt, id: last.id };
@@ -1360,9 +1401,16 @@ export const recallCompactedHistory = define({
 
     if (!anyArchive) return "No compacted history found for this conversation.";
     if (sections.length === 0) {
+      if (hitScanCap) {
+        return `No compacted history matched "${input.query}" in the ${SCAN_BATCH * MAX_SCAN_BATCHES} most recent archives; older archives exist beyond the scanned window.`;
+      }
       return `No compacted history matched "${input.query}".`;
     }
-    const text = sections.join("\n\n---\n\n");
+    const suffix =
+      hitScanCap && sections.length < input.limit
+        ? `\n\n[Scanned the ${SCAN_BATCH * MAX_SCAN_BATCHES} most recent archives; older archives exist beyond this window.]`
+        : "";
+    const text = `${sections.join("\n\n---\n\n")}${suffix}`;
     return ctx.redact ? ctx.redact(text) : text;
   },
 });

@@ -132,13 +132,13 @@ export function normalizeMemorySubject(subject: string | null | undefined): stri
 }
 
 const NEGATION_PATTERN =
-  /\b(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|avoid|disabled|disallowed|forbidden|off|false|não|nao|nunca|jamais|evitar|evite|desativad[oa]|desabilitad[oa]|proibid[oa]|sem)\b/iu;
+  /(?<![\p{L}\p{N}_])(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|avoid|disabled|disallowed|forbidden|off|false|não|nao|nunca|jamais|evitar|evite|desativad[oa]|desabilitad[oa]|proibid[oa]|sem)(?![\p{L}\p{N}_])/iu;
 
 const AFFIRMATION_OPPOSITE_PATTERN =
-  /\b(?:always|enabled|allowed|on|true|sempre|ativad[oa]|habilitad[oa]|permitid[oa])\b/iu;
+  /(?<![\p{L}\p{N}_])(?:always|enabled|allowed|on|true|sempre|ativad[oa]|habilitad[oa]|permitid[oa])(?![\p{L}\p{N}_])/iu;
 
 const NEGATION_STRIP =
-  /\b(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|always|avoid|não|nao|nunca|jamais|sempre|evitar|evite)\b/giu;
+  /(?<![\p{L}\p{N}_])(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|always|avoid|não|nao|nunca|jamais|sempre|evitar|evite)(?![\p{L}\p{N}_])/giu;
 
 const STOP_WORDS = new Set([
   "a",
@@ -194,22 +194,25 @@ const STOP_WORDS = new Set([
 
 /**
  * Extracts `<key/predicate>` + `<value>` from single-valued declarative statements (e.g. "Office opens at 9",
- * "Billing currency is USD", "Language: English"). Multi-valued verbs like `uses`, `supports`, or `runs on` are
- * intentionally excluded so compatible facts ("Acme uses Stripe for billing" vs "Acme uses Slack for support")
- * are never flagged as contradictions.
+ * "Billing currency is USD", "Moeda de cobrança é real", "Language: English"). Uses Unicode letter/digit
+ * boundaries instead of ASCII `\b` so accented Portuguese separators like `é` and `às` match reliably.
+ * Multi-valued verbs (`uses`, `supports`, `runs on`) are excluded so compatible facts never trigger conflicts.
  */
 const PREDICATE_VALUE_RE =
-  /^(.+?)\s*(?::|=|\b(?:is|was|opens\s+at|closes\s+at|prefers?|lives\s+in|works\s+at|costs?|defaults?\s+to|set\s+to|orders?\s+.+?\s+on|é|era|abre\s+às|abre\s+as|fecha\s+às|fecha\s+as|prefere|mora\s+em|trabalha\s+em|fica\s+em|custa|definid[oa]\s+como)\b)\s+(.+)$/iu;
+  /^(.+?)\s*(?::|=|(?<![\p{L}\p{N}_])(?:is|was|opens\s+at|closes\s+at|prefers?|lives\s+in|works\s+at|costs?|defaults?\s+to|set\s+to|orders?\s+.+?\s+on|é|era|abre\s+às|abre\s+as|fecha\s+às|fecha\s+as|prefere|mora\s+em|trabalha\s+em|fica\s+em|custa|definid[oa]\s+como)(?![\p{L}\p{N}_]))\s+(.+)$/iu;
 
 const EXCLUSIVITY_OR_REPLACEMENT_RE =
-  /\b(?:only|just|solely|exclusively|instead\s+of|rather\s+than|no\s+longer|replaced|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|apenas|somente|exclusivamente|em\s+vez\s+de|ao\s+inv[eé]s\s+de|n[aã]o\s+mais|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu)\b/iu;
+  /(?<![\p{L}\p{N}_])(?:only|just|solely|exclusively|instead\s+of|rather\s+than|no\s+longer|replaced|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|apenas|somente|exclusivamente|em\s+vez\s+de|ao\s+inv[eé]s\s+de|n[aã]o\s+mais|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu)(?![\p{L}\p{N}_])/iu;
 
 const REPLACEMENT_MARKER_RE =
-  /\b(?:instead\s+of|rather\s+than|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|replaced\s+.+?\s+with|no\s+longer\s+\p{L}+|now\s+(?:uses?|is|runs|opens|closes|prefers?|supports?|only)\b|em\s+vez\s+de|ao\s+inv[eé]s\s+de|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu\s+.+?\s+por|n[aã]o\s+\p{L}+\s+mais|agora\s+(?:usa|é|e|abre|fecha|prefere|apenas|somente)\b)/iu;
+  /(?<![\p{L}\p{N}_])(?:instead\s+of|rather\s+than|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|replaced\s+.+?\s+with|no\s+longer\s+\p{L}+|now\s+(?:uses?|is|runs|opens|closes|prefers?|supports?|only)|em\s+vez\s+de|ao\s+inv[eé]s\s+de|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu\s+.+?\s+por|n[aã]o\s+\p{L}+\s+mais|agora\s+(?:usa|é|e|abre|fecha|prefere|apenas|somente))(?![\p{L}\p{N}_])/iu;
 
-const ADDITIVE_PREFIX_RE =
-  /^(?:,|&|\+|and\b|plus\b|also\b|as\s+well\s+as\b|e\b|tamb[eé]m\b|al[eé]m\s+de\b)/iu;
-const ADDITIVE_SUFFIX_RE = /(?:\b(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)|[,&+])$/iu;
+// Require a whitespace or punctuation boundary between an additive connector and the preserved value so
+// identifiers like `E123` vs `123` are never mistaken for Portuguese `e` ("and") + `123`.
+const ADDITIVE_RAW_TAIL_RE =
+  /^(?:\s*[,&+]\s*|\s+(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)(?:\s+|(?=[,&+])))(?=\S)/iu;
+const ADDITIVE_RAW_HEAD_RE =
+  /(?<=\S)(?:\s*[,&+]\s*|\s+(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)\s+)$/iu;
 
 function isAdditiveExtension(valueA: string, valueB: string): boolean {
   if (EXCLUSIVITY_OR_REPLACEMENT_RE.test(valueA) || EXCLUSIVITY_OR_REPLACEMENT_RE.test(valueB)) {
@@ -218,12 +221,12 @@ function isAdditiveExtension(valueA: string, valueB: string): boolean {
   const [shorter, longer] = valueA.length <= valueB.length ? [valueA, valueB] : [valueB, valueA];
   if (!shorter || shorter === longer) return false;
   if (longer.startsWith(shorter)) {
-    const tail = longer.slice(shorter.length).trim();
-    if (ADDITIVE_PREFIX_RE.test(tail)) return true;
+    const rawTail = longer.slice(shorter.length);
+    if (ADDITIVE_RAW_TAIL_RE.test(rawTail)) return true;
   }
   if (longer.endsWith(shorter)) {
-    const head = longer.slice(0, longer.length - shorter.length).trim();
-    if (ADDITIVE_SUFFIX_RE.test(head)) return true;
+    const rawHead = longer.slice(0, longer.length - shorter.length);
+    if (ADDITIVE_RAW_HEAD_RE.test(rawHead)) return true;
   }
   return false;
 }
