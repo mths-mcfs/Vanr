@@ -373,5 +373,40 @@ describe("self-referential and overlapping mask labels", () => {
       expect(masked.includes(Buffer.from("\u6572", "utf8"))).toBe(false);
       expect(masked.includes(Buffer.from("\u6572", "utf16le").swap16())).toBe(false);
     }
+
+    // Bug 1: Secret `%` (byte 0x25) blocks the U+2588..U+25FF high byte; fallback must scan diverse BMP
+    // high bytes and NEVER emit empty bytes that would glue surrounding `A` + `B` into `AB`.
+    const percentMasks: [string, string][] = [
+      ["XX", "[secret:X]"],
+      ["AB", "[secret:AB]"],
+      ["%", "[secret:PCT]"],
+    ];
+    const utf16leAxxb = Buffer.from("AXXB", "utf16le");
+    const maskedAxxb = maskBytes(utf16leAxxb, percentMasks);
+    expect(maskedAxxb.byteLength).toBeGreaterThan(Buffer.from("AB", "utf16le").byteLength);
+    expect(maskedAxxb.includes(Buffer.from("AB", "utf16le"))).toBe(false);
+    expect(maskedAxxb.includes(Buffer.from("XX", "utf16le"))).toBe(false);
+    expect(maskedAxxb.includes(Buffer.from("%", "utf8"))).toBe(false);
+
+    // Bug 2: UTF-8 `"AB"` and UTF-16LE `"\u4241"` produce identical bytes (0x41 0x42); byte deduplication
+    // must retain both credential IDs so `[secret:AB]` is NOT emitted unmasked.
+    const sameBytesMasks: [string, string][] = [
+      ["AB", "[secret:AB]"],
+      ["\u4241", "[secret:CJK]"],
+    ];
+    const abBytes = Buffer.from("AB", "utf8");
+    expect(Buffer.from("\u4241", "utf16le").equals(abBytes)).toBe(true);
+    expect(maskBytes(abBytes, sameBytesMasks).includes(abBytes)).toBe(false);
+    expect(maskBytes(Buffer.from("xABy", "utf8"), sameBytesMasks).includes(abBytes)).toBe(false);
+
+    // Bug 3: Single-credential UTF-16LE/BE non-0x00 boundary overlap (`\u4142\u435B` BE ends in 0x5B `[`,
+    // which matches the leading 0x5B of UTF-16LE `[secret:S]`) must not synthesize the BE secret.
+    const utf16NonNulMasks: [string, string][] = [["\u4142\u435b", "[secret:S]"]];
+    const beSecret = Buffer.from("\u4142\u435b", "utf16le").swap16();
+    const leSecret = Buffer.from("\u4142\u435b", "utf16le");
+    const adjacentInput = Buffer.concat([Buffer.from([0x41, 0x42, 0x43]), leSecret]);
+    const maskedAdjacent = maskBytes(adjacentInput, utf16NonNulMasks);
+    expect(maskedAdjacent.includes(beSecret)).toBe(false);
+    expect(maskedAdjacent.includes(leSecret)).toBe(false);
   });
 });
