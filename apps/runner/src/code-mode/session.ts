@@ -1,0 +1,333 @@
+// Copyright 2026 The agent-code-mode authors
+// Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0 and NOTICE).
+//
+// MODIFIED by the Vanr authors for Vanr Runner Local Code Mode:
+// - Strictly FIFO-serialized dispatch for runner local ops (`read`, `grep`, `glob`, `edit`, `write`, `bash`, `undo`).
+// - Counts every call attempt before admission (including refused/invalid calls) and aborts + awaits in-flight ops on exit.
+
+import {
+  type CallReply,
+  type ChildMessage,
+  childMessageSchema,
+  errorMessage,
+  type LogLevel,
+  maxWireLogBytes,
+  OOM_EXIT_CODE,
+  type ParentMessage,
+  type RunnerCodeTool,
+  type SandboxLimits,
+  type SandboxOutcome,
+} from "./protocol";
+
+export interface SessionHooks {
+  onCall(tool: RunnerCodeTool, args: unknown, signal: AbortSignal): Promise<CallReply>;
+  onLog(level: LogLevel, text: string): void;
+  send(message: ParentMessage): void;
+  kill(): void;
+}
+
+export interface SessionOptions {
+  readonly limits: SandboxLimits;
+  readonly maxFrameBytes: number;
+  readonly maxTotalBytes: number;
+  readonly deadline: number;
+  readonly timeoutMs: number;
+  readonly hooks: SessionHooks;
+}
+
+const LOG_SLACK_BYTES = 1_024;
+const STDERR_TAIL_CHARS = 2_000;
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+export function killedOutcome(message: string): SandboxOutcome {
+  return { ok: false, kind: "killed", error: { name: "Killed", message } };
+}
+
+interface QueuedCall {
+  readonly id: number;
+  readonly tool: RunnerCodeTool;
+  readonly args: unknown;
+}
+
+/**
+ * Host side of one runner Code Mode execution. Treats child stdout as hostile NDJSON,
+ * enforces frame/byte/call caps, executes valid calls strictly FIFO, and cancels queued
+ * and in-flight calls cleanly on every exit.
+ */
+export class ChildSession {
+  readonly outcome: Promise<SandboxOutcome>;
+  readonly #limits: SandboxLimits;
+  readonly #maxFrameBytes: number;
+  readonly #maxTotalBytes: number;
+  readonly #deadline: number;
+  readonly #timeoutMs: number;
+  readonly #hooks: SessionHooks;
+  readonly #schema: ReturnType<typeof childMessageSchema>;
+  readonly #callController = new AbortController();
+  #resolve!: (outcome: SandboxOutcome) => void;
+  #finished = false;
+  #chunks: Buffer[] = [];
+  #chunkBytes = 0;
+  #totalBytes = 0;
+  #nextCallId = 1;
+  #callAttempts = 0;
+  #logBytes = 0;
+  #stderr = "";
+  #callQueue: QueuedCall[] = [];
+  #drainingCalls = false;
+  #inFlightCall: Promise<void> | null = null;
+
+  constructor(options: SessionOptions) {
+    this.#limits = options.limits;
+    this.#maxFrameBytes = options.maxFrameBytes;
+    this.#maxTotalBytes = options.maxTotalBytes;
+    this.#deadline = options.deadline;
+    this.#timeoutMs = options.timeoutMs;
+    this.#hooks = options.hooks;
+    this.#schema = childMessageSchema(options.limits);
+    this.outcome = new Promise((resolve) => {
+      this.#resolve = resolve;
+    });
+  }
+
+  get finished(): boolean {
+    return this.#finished;
+  }
+
+  get callCount(): number {
+    return this.#callAttempts;
+  }
+
+  feed(chunk: Buffer): void {
+    if (this.#finished) return;
+    const remaining = this.#maxTotalBytes - this.#totalBytes;
+    const overflow = chunk.length > remaining;
+    let rest = chunk.subarray(0, remaining);
+    this.#totalBytes += rest.length;
+    while (!this.#finished && rest.length > 0) {
+      const nl = rest.indexOf(0x0a);
+      if (nl === -1) {
+        this.#chunkBytes += rest.length;
+        if (this.#chunkBytes > this.#maxFrameBytes) {
+          this.kill(`sandbox sent a message larger than ${this.#maxFrameBytes} bytes`);
+          return;
+        }
+        if (!overflow) this.#chunks.push(rest);
+        break;
+      }
+      const head = rest.subarray(0, nl);
+      if (this.#chunkBytes + head.length > this.#maxFrameBytes) {
+        this.kill(`sandbox sent a message larger than ${this.#maxFrameBytes} bytes`);
+        return;
+      }
+      const line = this.#chunks.length === 0 ? head : Buffer.concat([...this.#chunks, head]);
+      this.#chunks = [];
+      this.#chunkBytes = 0;
+      rest = rest.subarray(nl + 1);
+      let text: string;
+      try {
+        text = utf8.decode(line);
+      } catch {
+        this.kill("sandbox sent a message that is not UTF-8");
+        return;
+      }
+      this.handleLine(text);
+    }
+    if (overflow && !this.#finished) {
+      this.finish({
+        ok: false,
+        kind: "oom",
+        error: {
+          name: "OutputLimit",
+          message: `the script sent more than ${this.#maxTotalBytes} bytes of child output`,
+        },
+      });
+    }
+  }
+
+  handleLine(line: string): void {
+    if (this.#finished) return;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line);
+    } catch {
+      this.kill("sandbox sent a message that is not JSON");
+      return;
+    }
+    const parsed = this.#schema.safeParse(raw);
+    if (!parsed.success) {
+      this.kill(`sandbox sent an invalid message: ${parsed.error.issues[0]?.message ?? "unknown issue"}`);
+      return;
+    }
+    if (this.expired()) return;
+    this.#handle(parsed.data);
+  }
+
+  stderr(chunk: Buffer): void {
+    this.#stderr = (this.#stderr + chunk.toString("utf8")).slice(-STDERR_TAIL_CHARS);
+  }
+
+  exited(code: number | null, signal: string | null): void {
+    if (this.#finished) return;
+    if (code === OOM_EXIT_CODE && signal === null) {
+      if (this.expired()) return;
+      this.finish({
+        ok: false,
+        kind: "oom",
+        error: {
+          name: "InternalError",
+          message: "out of memory: the script needed more memory than memoryBytes allows",
+        },
+      });
+      return;
+    }
+    const how = signal !== null ? `signal ${signal}` : `code ${String(code)}`;
+    const tail = this.#stderr.trim();
+    this.kill(`sandbox process exited unexpectedly (${how})${tail ? `: ${tail}` : ""}`);
+  }
+
+  finish(outcome: SandboxOutcome): void {
+    if (this.#finished) return;
+    this.#finished = true;
+    this.#chunks = [];
+    this.#callQueue = [];
+    this.#callController.abort(new Error("sandbox session ended"));
+    try {
+      this.#hooks.kill();
+    } finally {
+      this.#resolve(outcome);
+    }
+  }
+
+  async settleInFlight(): Promise<void> {
+    while (this.#inFlightCall) {
+      const pending = this.#inFlightCall;
+      await pending.catch(() => undefined);
+    }
+  }
+
+  kill(reason: string): void {
+    this.finish(killedOutcome(reason));
+  }
+
+  timeOut(): void {
+    this.finish({
+      ok: false,
+      kind: "timeout",
+      error: { name: "Timeout", message: `the script did not finish within ${this.#timeoutMs} ms` },
+    });
+  }
+
+  expired(): boolean {
+    if (performance.now() < this.#deadline) return false;
+    this.timeOut();
+    return true;
+  }
+
+  #handle(message: ChildMessage): void {
+    switch (message.type) {
+      case "call":
+        this.#call(message.id, message.tool, message.args);
+        break;
+      case "log":
+        this.#log(message.level, message.text);
+        break;
+      case "done":
+        this.#done(message.outcome);
+        break;
+    }
+  }
+
+  #call(id: number, tool: RunnerCodeTool, argsJson: string): void {
+    this.#callAttempts++;
+    if (id !== this.#nextCallId) {
+      this.kill(`sandbox sent call id ${id}, expected ${this.#nextCallId}`);
+      return;
+    }
+    if (this.#callAttempts > this.#limits.maxCalls || id > this.#limits.maxCalls) {
+      this.kill(`sandbox exceeded the limit of ${this.#limits.maxCalls} binding calls`);
+      return;
+    }
+    let args: unknown;
+    try {
+      args = JSON.parse(argsJson);
+    } catch {
+      this.kill("sandbox sent call arguments that are not JSON");
+      return;
+    }
+    if (this.expired()) return;
+    this.#nextCallId++;
+    this.#callQueue.push({ id, tool, args });
+    void this.#drainCalls();
+  }
+
+  async #drainCalls(): Promise<void> {
+    if (this.#drainingCalls) return;
+    this.#drainingCalls = true;
+    try {
+      while (!this.#finished && this.#callQueue.length > 0) {
+        if (this.expired()) break;
+        const next = this.#callQueue.shift();
+        if (!next) break;
+        let reply: CallReply;
+        const work = Promise.resolve()
+          .then(() => this.#hooks.onCall(next.tool, next.args, this.#callController.signal))
+          .catch(
+            (err: unknown): CallReply => ({
+              ok: false,
+              error: { name: "ToolError", code: "tool-error", message: errorMessage(err) },
+            }),
+          );
+        const tracked = work.then((r) => {
+          reply = r;
+        });
+        this.#inFlightCall = tracked;
+        await tracked;
+        if (this.#inFlightCall === tracked) this.#inFlightCall = null;
+        if (this.#finished || this.expired()) break;
+        try {
+          // biome-ignore lint/style/noNonNullAssertion: assigned in `tracked` above before await resolves
+          this.#hooks.send({ type: "reply", id: next.id, reply: reply! });
+        } catch (err) {
+          this.kill(`could not send a reply to the sandbox: ${errorMessage(err)}`);
+          break;
+        }
+      }
+    } finally {
+      this.#drainingCalls = false;
+    }
+  }
+
+  #log(level: LogLevel, text: string): void {
+    const bytes = Buffer.byteLength(text, "utf8") + 1;
+    const wireLimit = maxWireLogBytes(this.#limits.maxLogBytes);
+    if (this.#logBytes + bytes > wireLimit + LOG_SLACK_BYTES) {
+      this.kill(`sandbox sent more than ${wireLimit} bytes of console output`);
+      return;
+    }
+    this.#logBytes += bytes;
+    if (this.expired()) return;
+    this.#hooks.onLog(level, text);
+  }
+
+  #done(outcome: Extract<ChildMessage, { type: "done" }>["outcome"]): void {
+    if (!outcome.ok) {
+      const { name, message, stack } = outcome.error;
+      this.finish({
+        ok: false,
+        kind: outcome.kind,
+        error: stack === undefined ? { name, message } : { name, message, stack },
+      });
+      return;
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(outcome.value);
+    } catch {
+      this.kill("sandbox sent a return value that is not JSON");
+      return;
+    }
+    if (this.expired()) return;
+    this.finish({ ok: true, value });
+  }
+}

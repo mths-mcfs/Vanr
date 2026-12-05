@@ -10,6 +10,7 @@ import { COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { estimateTokens, wireTool } from "@vanr/engine/models/tool-tokens";
 import type { ToolSpec } from "@vanr/engine/models/types";
 import { and, count, desc, eq, gte } from "drizzle-orm";
+import { RUNNER_CODE_MODE_TOOL } from "../runners/agent-tools";
 import { CODE_RUN_TOOL } from "./code-mode/tool";
 
 const { gateDecisions } = schema;
@@ -55,9 +56,12 @@ export async function withLoading(
   const names = new Set(specs.map((s) => s.name));
   const fixed = new Set(pinned.filter((p) => names.has(p)).slice(0, PINNED_MAX));
   // The screen toolset goes whole: the API doesn't defer a toolset through the tool's `defer_loading`.
-  // `code_run` stays pinned when present so the model can discover and batch read tools without an extra search turn.
+  // `code_run` and `runner_code_mode` stay pinned when present so the model can batch tool calls without an extra search turn.
   return specs.map((s) =>
-    fixed.has(s.name) || s.name === CODE_RUN_TOOL || s.builtin === COMPUTER_TOOLSET
+    fixed.has(s.name) ||
+    s.name === CODE_RUN_TOOL ||
+    s.name === RUNNER_CODE_MODE_TOOL ||
+    s.builtin === COMPUTER_TOOLSET
       ? s
       : { ...s, deferLoading: true },
   );

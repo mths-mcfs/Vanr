@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { PRODUCT } from "@vanr/product";
 import { BUNDLE_NAME, bundleRunner } from "@vanr/runner/bundle";
 
@@ -14,7 +15,7 @@ export interface RunnerBundle {
 
 let cached: Promise<RunnerBundle> | null = null;
 
-const PREBUILT = new URL(`../../../runner/dist/${BUNDLE_NAME}`, import.meta.url).pathname;
+const PREBUILT = fileURLToPath(new URL(`../../../runner/dist/${BUNDLE_NAME}`, import.meta.url));
 
 async function build(): Promise<RunnerBundle> {
   const path = process.env.RUNNER_BUNDLE || (existsSync(PREBUILT) ? PREBUILT : null);

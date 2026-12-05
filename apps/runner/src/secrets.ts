@@ -876,6 +876,14 @@ function checkLabelPreservation(
   return hold ? "hold" : "ok";
 }
 
+export interface MaskedSpanSegment {
+  readonly kind: "plain" | "secret";
+  readonly rawStart: number;
+  readonly rawEnd: number;
+  readonly maskedStart: number;
+  readonly maskedEnd: number;
+}
+
 /**
  * One pass over `text`: at each position, the longest secret that starts there is replaced by its label and
  * the scan goes on after it (leftmost match, no overlap). Not `final`: the scan stops at the first position
@@ -886,10 +894,17 @@ function scan(
   masks: readonly PreparedForm[],
   final: boolean,
   labels: readonly PreparedLabel[] = [],
+  segments?: MaskedSpanSegment[],
 ): { out: string; rest: string } {
   let out = "";
   let plain = 0;
   let i = 0;
+  const flushPlain = (end: number) => {
+    if (end <= plain) return;
+    const maskedStart = out.length;
+    out += text.slice(plain, end);
+    segments?.push({ kind: "plain", rawStart: plain, rawEnd: end, maskedStart, maskedEnd: out.length });
+  };
   while (i < text.length) {
     let match: PreparedForm | null = null;
     let open = false;
@@ -916,7 +931,10 @@ function scan(
         const verdict = checkLabelPreservation(text, i, end, labelMatch.credId, masks, final);
         if (verdict === "hold") break;
         if (verdict === "ok") {
-          out += text.slice(plain, i) + labelMatch.form;
+          flushPlain(i);
+          const maskedStart = out.length;
+          out += labelMatch.form;
+          segments?.push({ kind: "secret", rawStart: i, rawEnd: end, maskedStart, maskedEnd: out.length });
           i = end;
           plain = i;
           continue;
@@ -924,18 +942,47 @@ function scan(
       }
     }
     if (match) {
-      out += text.slice(plain, i) + match.label;
+      flushPlain(i);
+      const maskedStart = out.length;
+      out += match.label;
+      segments?.push({
+        kind: "secret",
+        rawStart: i,
+        rawEnd: i + match.form.length,
+        maskedStart,
+        maskedEnd: out.length,
+      });
       i += match.form.length;
       plain = i;
     } else i++;
   }
-  return { out: out + text.slice(plain, i), rest: text.slice(i) };
+  flushPlain(i);
+  return { out, rest: text.slice(i) };
 }
 
 /** Replaces each secret (in all its forms) with its label: leftmost match first, the longest one there, no overlap. */
 export function maskSecrets(text: string, masks: [string, string][]): string {
   const prepared = prepare(masks);
   return prepared.forms.length ? scan(text, prepared.forms, true, prepared.labels).out : text;
+}
+
+/** Masks secrets and returns exact raw-to-masked span mappings so callers can reject edits touching masked spans. */
+export function maskSecretsWithSpans(
+  text: string,
+  masks: [string, string][],
+): { masked: string; segments: MaskedSpanSegment[] } {
+  const prepared = prepare(masks);
+  if (!prepared.forms.length) {
+    return {
+      masked: text,
+      segments: text.length
+        ? [{ kind: "plain", rawStart: 0, rawEnd: text.length, maskedStart: 0, maskedEnd: text.length }]
+        : [],
+    };
+  }
+  const segments: MaskedSpanSegment[] = [];
+  const { out } = scan(text, prepared.forms, true, prepared.labels, segments);
+  return { masked: out, segments };
 }
 
 /**
@@ -1326,24 +1373,40 @@ export function maskBytes(data: Uint8Array, masks: [string, string][]): Buffer {
   return Buffer.from(scan(latin1(data), forms, true, labels).out, "latin1");
 }
 
+/** Maximum encoded byte length of any configured secret form (used for bounded read lookahead). */
+export function maxSecretFormBytes(masks: [string, string][]): number {
+  const { forms, labels } = byteForms(masks);
+  if (!forms.length && !labels.length) return 0;
+  return Math.max(0, ...forms.map((f) => f.form.length), ...labels.map((l) => l.form.length));
+}
+
 /**
  * The first `max` bytes of `maskBytes(data)`, without masking all of a large file: it masks a growing window
  * that stops where a secret could still go on, which is always a prefix of the mask of the whole file.
+ * When `sourceTruncated` is true, `data` is itself a prefix of a larger file, so EOF is never assumed and
+ * any trailing bytes that could start a secret are held rather than emitted unmasked.
  */
 export function maskBytesPrefix(
   data: Uint8Array,
   masks: [string, string][],
   max: number,
+  sourceTruncated = false,
 ): { bytes: Buffer; truncated: boolean } {
   const { forms, labels } = byteForms(masks);
   const text = latin1(data);
   if (!forms.length)
-    return { bytes: Buffer.from(text.slice(0, max), "latin1"), truncated: text.length > max };
+    return {
+      bytes: Buffer.from(text.slice(0, max), "latin1"),
+      truncated: sourceTruncated || text.length > max,
+    };
   const longest = Math.max(...forms.map((f) => f.form.length), ...labels.map((l) => l.form.length));
   for (let end = Math.min(text.length, max + longest); ; end = Math.min(text.length, end * 2)) {
     if (end >= text.length) {
-      const out = scan(text, forms, true, labels).out;
-      return { bytes: Buffer.from(out.slice(0, max), "latin1"), truncated: out.length > max };
+      const { out, rest } = scan(text, forms, !sourceTruncated, labels);
+      return {
+        bytes: Buffer.from(out.slice(0, max), "latin1"),
+        truncated: sourceTruncated || rest.length > 0 || out.length > max,
+      };
     }
     const { out } = scan(text.slice(0, end), forms, false, labels);
     if (out.length >= max) return { bytes: Buffer.from(out.slice(0, max), "latin1"), truncated: true };
