@@ -1991,5 +1991,22 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
 
     const trailingAfterFlush = Buffer.concat([nakPkt, dataPkt, flushPkt, progPkt]);
     expect(() => extractPackBytes(trailingAfterFlush, 100_000, { strict: true })).toThrow(/trailing packets/);
+
+    // Round 4 P2 #2: trailing control packets (0001 delim, 0000 flush, 0002 response-end) AFTER
+    // terminal flush (`0000`) or response-end (`0002`) MUST fail closed with 502!
+    const delimPkt = Buffer.from("0001", "ascii");
+    const responseEndPkt = Buffer.from("0002", "ascii");
+    const validPrePackDelim = Buffer.concat([nakPkt, delimPkt, dataPkt, responseEndPkt]);
+    expect(extractPackBytes(validPrePackDelim, 100_000, { strict: true })).toEqual(chainedPack);
+
+    for (const trailing of [
+      Buffer.concat([nakPkt, dataPkt, responseEndPkt, delimPkt]),
+      Buffer.concat([nakPkt, dataPkt, flushPkt, delimPkt]),
+      Buffer.concat([nakPkt, dataPkt, flushPkt, flushPkt]),
+      Buffer.concat([nakPkt, dataPkt, flushPkt, responseEndPkt]),
+      Buffer.concat([nakPkt, responseEndPkt, delimPkt]),
+    ]) {
+      expect(() => extractPackBytes(trailing, 100_000, { strict: true })).toThrow(/trailing packets/);
+    }
   });
 });

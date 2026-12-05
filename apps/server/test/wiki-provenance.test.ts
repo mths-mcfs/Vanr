@@ -11,6 +11,7 @@ import {
   savePage,
   trashPage,
   wikiProvDraftKey,
+  wikiProvenanceHooks,
   wikiProvIndexKey,
   wikiProvRevKey,
   writeProvenanceSidecar,
@@ -643,6 +644,148 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
         k.startsWith(`wiki-prov/${workspaceId}/${missingRow.id}/`),
       );
       expect(remainingMissing).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Round 4 P2 #3: delayed two-author publish sidecar write cannot recreate rev or index blobs after purgePage",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const member = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+
+      // Case A: Pause two-author publish right before `writeProvenanceSidecar` (after `savePage` committed v2),
+      // trash & purge the page, then resume publish -> ZERO blobs (no rev-2.json, draft.json, or index.json)!
+      const pageA = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Purge Race Before Lock",
+        body: "# Intro\n\nLine A.\n\nLine B.\n",
+      });
+      const rowA = await pageBySlug(server.deps.db, { workspaceId, system: true }, pageA.slug);
+      const docKeyA = `wiki/${workspaceId}/${pageA.slug}`;
+      const liveAnaA = connect(server, ana.browser, workspaceId, docKeyA);
+      const liveBetoA = connect(server, beto.browser, workspaceId, docKeyA);
+      let hitBeforeWrite = () => {};
+      const beforeWriteReached = new Promise<void>((resolve) => {
+        hitBeforeWrite = resolve;
+      });
+      let resumeSidecarWrite = () => {};
+      const sidecarGate = new Promise<void>((resolve) => {
+        resumeSidecarWrite = resolve;
+      });
+      const origHook = wikiProvenanceHooks.beforeSidecarWrite;
+      const revKeyA = wikiProvRevKey(workspaceId, rowA.id, 2);
+      try {
+        await Promise.all([liveAnaA.synced, liveBetoA.synced]);
+        await liveAnaA.edit((md) => md.replace("Line A.", "Line A edited by Ana."));
+        await until(async () => {
+          const r = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${pageA.slug}/provenance`);
+          return (r.body as WikiPageProvenance).hasLiveEdits === true;
+        });
+        await liveBetoA.edit((md) => md.replace("Line B.", "Line B edited by Beto."));
+        await until(async () => {
+          const r = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${pageA.slug}/provenance`);
+          return (r.body as WikiPageProvenance).blocks.some(
+            (b) => b.source === "live" && b.author.id === beto.user.id,
+          );
+        });
+
+        wikiProvenanceHooks.beforeSidecarWrite = async (key: string) => {
+          if (key === revKeyA) {
+            hitBeforeWrite();
+            await sidecarGate;
+          }
+        };
+
+        const publishPromise = ana.api.wiki.publishWikiPageDraft(workspaceId, pageA.slug).catch(() => null);
+        await beforeWriteReached;
+
+        // Page is now at v2 in DB while publish is paused right before writing rev-2.json.
+        // Trash and permanently purge the page!
+        const latestA = await pageBySlug(server.deps.db, { workspaceId, system: true }, pageA.slug);
+        const trashedA = await trashPage(server.deps, latestA, member);
+        expect(await purgePage(server.deps, trashedA, member)).toBe(true);
+
+        // Resume the delayed publish -> DB existence check inside `withPageSidecarLock` aborts!
+        resumeSidecarWrite();
+        await publishPromise;
+
+        const leftoversA = (await server.deps.blobs.keys()).filter((k) =>
+          k.startsWith(`wiki-prov/${workspaceId}/${rowA.id}/`),
+        );
+        expect(leftoversA).toEqual([]);
+      } finally {
+        wikiProvenanceHooks.beforeSidecarWrite = origHook;
+        resumeSidecarWrite();
+        liveAnaA.close();
+        liveBetoA.close();
+      }
+
+      // Case B: Purge starts while two-author publish is ALREADY mid-write inside `blobs.put` (holding
+      // `withPageSidecarLock`) -> purge waits for the lock and deletes both rev-2.json and index.json!
+      const pageB = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Purge Race During Lock",
+        body: "# Intro\n\nLine 1.\n\nLine 2.\n",
+      });
+      const rowB = await pageBySlug(server.deps.db, { workspaceId, system: true }, pageB.slug);
+      const docKeyB = `wiki/${workspaceId}/${pageB.slug}`;
+      const liveAnaB = connect(server, ana.browser, workspaceId, docKeyB);
+      const liveBetoB = connect(server, beto.browser, workspaceId, docKeyB);
+      const revKeyB = wikiProvRevKey(workspaceId, rowB.id, 2);
+      const origPut = server.deps.blobs.put;
+      let hitMidPut = () => {};
+      const midPutReached = new Promise<void>((resolve) => {
+        hitMidPut = resolve;
+      });
+      let resumePut = () => {};
+      const putGate = new Promise<void>((resolve) => {
+        resumePut = resolve;
+      });
+      try {
+        await Promise.all([liveAnaB.synced, liveBetoB.synced]);
+        await liveAnaB.edit((md) => md.replace("Line 1.", "Line 1 edited by Ana."));
+        await until(async () => {
+          const r = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${pageB.slug}/provenance`);
+          return (r.body as WikiPageProvenance).hasLiveEdits === true;
+        });
+        await liveBetoB.edit((md) => md.replace("Line 2.", "Line 2 edited by Beto."));
+        await until(async () => {
+          const r = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${pageB.slug}/provenance`);
+          return (r.body as WikiPageProvenance).blocks.some(
+            (b) => b.source === "live" && b.author.id === beto.user.id,
+          );
+        });
+
+        server.deps.blobs.put = async (key, data, contentType) => {
+          if (key === revKeyB) {
+            hitMidPut();
+            await putGate;
+          }
+          return origPut.call(server.deps.blobs, key, data, contentType);
+        };
+
+        const publishPromise = ana.api.wiki.publishWikiPageDraft(workspaceId, pageB.slug).catch(() => null);
+        await midPutReached;
+
+        const latestB = await pageBySlug(server.deps.db, { workspaceId, system: true }, pageB.slug);
+        const trashedB = await trashPage(server.deps, latestB, member);
+        // Start purgePage concurrently while publish holds the per-page sidecar lock.
+        const purgePromise = purgePage(server.deps, trashedB, member);
+        await Bun.sleep(25);
+        resumePut();
+
+        expect(await purgePromise).toBe(true);
+        await publishPromise;
+
+        const leftoversB = (await server.deps.blobs.keys()).filter((k) =>
+          k.startsWith(`wiki-prov/${workspaceId}/${rowB.id}/`),
+        );
+        expect(leftoversB).toEqual([]);
+      } finally {
+        server.deps.blobs.put = origPut;
+        resumePut();
+        liveAnaB.close();
+        liveBetoB.close();
+      }
     },
     SERVER_TEST_MS,
   );

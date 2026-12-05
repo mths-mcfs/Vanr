@@ -253,7 +253,32 @@ const provenanceIndexSchema = z.object({
 });
 
 const SIDECAR_IO_CONCURRENCY = 8;
-const provenanceIndexLocks = new Map<string, Promise<void>>();
+const pageSidecarLocks = new Map<string, Promise<void>>();
+
+/** Test seam for deterministic publish-vs-purge provenance sidecar race tests; no-op in production. */
+export const wikiProvenanceHooks = {
+  beforeSidecarWrite: async (_key: string): Promise<void> => {},
+};
+
+async function withPageSidecarLock<T>(workspaceId: string, pageId: string, fn: () => Promise<T>): Promise<T> {
+  const lockKey = `${workspaceId}:${pageId}`;
+  const prev = pageSidecarLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const next = prev.catch(() => {}).then(() => gate);
+  pageSidecarLocks.set(lockKey, next);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (pageSidecarLocks.get(lockKey) === next) {
+      pageSidecarLocks.delete(lockKey);
+    }
+  }
+}
 
 export const wikiProvIndexKey = (workspaceId: string, pageId: string) =>
   `wiki-prov/${workspaceId}/${pageId}/index.json`;
@@ -317,51 +342,39 @@ async function readProvenanceIndex(
   }
 }
 
-async function updateProvenanceIndex(
+async function updateProvenanceIndexUnlocked(
   blobs: BlobStore,
   meta: NonNullable<ReturnType<typeof parseSidecarKeyMeta>>,
   present: boolean,
 ): Promise<void> {
-  const lockKey = `${meta.workspaceId}:${meta.pageId}`;
-  const prev = provenanceIndexLocks.get(lockKey) ?? Promise.resolve();
-  const next = prev
-    .catch(() => {})
-    .then(async () => {
-      const key = wikiProvIndexKey(meta.workspaceId, meta.pageId);
-      const current = (await readProvenanceIndex(blobs, meta.workspaceId, meta.pageId)) ?? {
-        versions: [],
-        hasDraft: false,
-      };
-      const versions = new Set(current.versions);
-      let hasDraft = current.hasDraft;
-      if (meta.kind === "draft") {
-        hasDraft = present;
-      } else if (present) {
-        versions.add(meta.version);
-      } else {
-        versions.delete(meta.version);
-      }
-      const sortedVersions = [...versions].sort((a, b) => a - b);
-      if (sortedVersions.length === 0 && !hasDraft) {
-        await blobs.delete(key);
-        return;
-      }
-      const bytes = new TextEncoder().encode(JSON.stringify({ versions: sortedVersions, hasDraft }));
-      await blobs.put(key, bytes, "application/json");
-    });
-  provenanceIndexLocks.set(lockKey, next);
-  try {
-    await next;
-  } finally {
-    if (provenanceIndexLocks.get(lockKey) === next) {
-      provenanceIndexLocks.delete(lockKey);
-    }
+  const key = wikiProvIndexKey(meta.workspaceId, meta.pageId);
+  const current = (await readProvenanceIndex(blobs, meta.workspaceId, meta.pageId)) ?? {
+    versions: [],
+    hasDraft: false,
+  };
+  const versions = new Set(current.versions);
+  let hasDraft = current.hasDraft;
+  if (meta.kind === "draft") {
+    hasDraft = present;
+  } else if (present) {
+    versions.add(meta.version);
+  } else {
+    versions.delete(meta.version);
   }
+  const sortedVersions = [...versions].sort((a, b) => a - b);
+  if (sortedVersions.length === 0 && !hasDraft) {
+    await blobs.delete(key);
+    return;
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify({ versions: sortedVersions, hasDraft }));
+  await blobs.put(key, bytes, "application/json");
 }
 
 /**
  * Deletes all provenance sidecar blobs (draft, index manifest, known revision versions, indexed
  * versions, and any matching keys under the page prefix) for a purged page.
+ * Serialized with `writeProvenanceSidecar` via `withPageSidecarLock` so delayed publishes cannot
+ * recreate sidecar or index blobs after purge.
  */
 export async function deletePageProvenanceSidecars(
   blobs: BlobStore | undefined,
@@ -371,33 +384,35 @@ export async function deletePageProvenanceSidecars(
 ): Promise<void> {
   if (!blobs) return;
   try {
-    const prefix = `wiki-prov/${workspaceId}/${pageId}/`;
-    const [index, allKeys] = await Promise.all([
-      readProvenanceIndex(blobs, workspaceId, pageId),
-      blobs.keys().catch(() => [] as string[]),
-    ]);
-    const keys = new Set<string>([
-      wikiProvDraftKey(workspaceId, pageId),
-      wikiProvIndexKey(workspaceId, pageId),
-    ]);
-    for (const version of knownVersions) {
-      if (Number.isInteger(version) && version >= 1) {
-        keys.add(wikiProvRevKey(workspaceId, pageId, version));
+    await withPageSidecarLock(workspaceId, pageId, async () => {
+      const prefix = `wiki-prov/${workspaceId}/${pageId}/`;
+      const [index, allKeys] = await Promise.all([
+        readProvenanceIndex(blobs, workspaceId, pageId),
+        blobs.keys().catch(() => [] as string[]),
+      ]);
+      const keys = new Set<string>([
+        wikiProvDraftKey(workspaceId, pageId),
+        wikiProvIndexKey(workspaceId, pageId),
+      ]);
+      for (const version of knownVersions) {
+        if (Number.isInteger(version) && version >= 1) {
+          keys.add(wikiProvRevKey(workspaceId, pageId, version));
+        }
       }
-    }
-    if (index) {
-      for (const version of index.versions) {
-        keys.add(wikiProvRevKey(workspaceId, pageId, version));
+      if (index) {
+        for (const version of index.versions) {
+          keys.add(wikiProvRevKey(workspaceId, pageId, version));
+        }
       }
-    }
-    for (const rawKey of allKeys) {
-      const normalized = rawKey.replaceAll("\\", "/");
-      if (normalized.startsWith(prefix)) {
-        keys.add(normalized);
+      for (const rawKey of allKeys) {
+        const normalized = rawKey.replaceAll("\\", "/");
+        if (normalized.startsWith(prefix)) {
+          keys.add(normalized);
+        }
       }
-    }
-    await runBounded([...keys], SIDECAR_IO_CONCURRENCY, async (key) => {
-      await blobs.delete(key).catch(() => {});
+      await runBounded([...keys], SIDECAR_IO_CONCURRENCY, async (key) => {
+        await blobs.delete(key).catch(() => {});
+      });
     });
   } catch {
     // Non-fatal: blob cleanup never fails an already-committed purge.
@@ -433,23 +448,45 @@ export async function writeProvenanceSidecar(
   blobs: BlobStore | undefined,
   key: string,
   payload: { parentVersion?: number; steps: readonly LiveProvenanceStep[] },
+  db?: Db,
 ): Promise<void> {
   if (!blobs) return;
   const meta = parseSidecarKeyMeta(key);
   try {
-    if (payload.steps.length === 0) {
-      await blobs.delete(key);
-      if (meta) await updateProvenanceIndex(blobs, meta, false);
-      return;
+    await wikiProvenanceHooks.beforeSidecarWrite(key);
+    const run = async () => {
+      if (meta && db) {
+        const [exists] = await db
+          .select({ id: knowledgePages.id })
+          .from(knowledgePages)
+          .where(and(eq(knowledgePages.id, meta.pageId), eq(knowledgePages.workspaceId, meta.workspaceId)))
+          .limit(1);
+        if (!exists) {
+          if (payload.steps.length === 0) {
+            await blobs.delete(key).catch(() => {});
+          }
+          return;
+        }
+      }
+      if (payload.steps.length === 0) {
+        await blobs.delete(key);
+        if (meta) await updateProvenanceIndexUnlocked(blobs, meta, false);
+        return;
+      }
+      const bytes = new TextEncoder().encode(
+        JSON.stringify({
+          ...(payload.parentVersion !== undefined ? { parentVersion: payload.parentVersion } : {}),
+          steps: payload.steps.slice(-64),
+        }),
+      );
+      await blobs.put(key, bytes, "application/json");
+      if (meta) await updateProvenanceIndexUnlocked(blobs, meta, true);
+    };
+    if (meta) {
+      await withPageSidecarLock(meta.workspaceId, meta.pageId, run);
+    } else {
+      await run();
     }
-    const bytes = new TextEncoder().encode(
-      JSON.stringify({
-        ...(payload.parentVersion !== undefined ? { parentVersion: payload.parentVersion } : {}),
-        steps: payload.steps.slice(-64),
-      }),
-    );
-    await blobs.put(key, bytes, "application/json");
-    if (meta) await updateProvenanceIndex(blobs, meta, true);
   } catch {
     // Non-fatal: provenance sidecars never block wiki edits or publishes.
   }

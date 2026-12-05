@@ -113,14 +113,18 @@ export default function WhiteboardView({
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const [dirty, setDirty] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [prevRaw, setPrevRaw] = useState(raw);
-  const baselineSig = useRef<string>("");
-  const lastSentSig = useRef<string>("");
+  const initialSig = parsed.ok ? sceneSignature(parsed.document.elements, parsed.document.files) : "";
+  const baselineSig = useRef<string>(initialSig);
+  const baselineVersionRef = useRef<number | undefined>(fileVersion);
+  const lastSentSig = useRef<string>(initialSig);
   const applyingRemoteRef = useRef(false);
   // Tracks the exact Drive file version whose scene has actually been loaded or reconciled locally.
   // Normal Save uses this version so a client never stamps a newer version onto an older unmerged scene.
   const syncedVersionRef = useRef<number | undefined>(fileVersion);
   const currentDocRef = useRef<SafeExcalidrawDocument | null>(parsed.ok ? parsed.document : null);
+  const prevRawRef = useRef<string>(raw);
+  const prevFileIdRef = useRef<string | undefined>(fileId);
+  const prevEditableRef = useRef<boolean>(editable);
   const pendingRemoteRef = useRef<{
     sceneJson: string;
     mode: "merge" | "saved";
@@ -154,39 +158,9 @@ export default function WhiteboardView({
     }
   }, []);
 
-  // Reset dirty flag and apply fresh persisted snapshot when `raw` changes outside a 409 conflict
-  // (or when a reload requested a fresh snapshot from the parent).
-  if (prevRaw !== raw) {
-    setPrevRaw(raw);
-    if (conflictVersion === null) {
-      setDirty(false);
-      setLocalError(null);
-      if (fileVersion !== undefined) syncedVersionRef.current = fileVersion;
-      if (parsed.ok) currentDocRef.current = parsed.document;
-    }
-  }
-
-  useEffect(() => {
-    if (!reloadPendingRef.current || !parsed.ok) return;
-    reloadPendingRef.current = false;
-    const sig = sceneSignature(parsed.document.elements, parsed.document.files);
-    applyDocumentToCanvas(parsed.document);
-    baselineSig.current = sig;
-    lastSentSig.current = sig;
-    if (fileVersion !== undefined) syncedVersionRef.current = fileVersion;
-    setDirty(false);
-  }, [applyDocumentToCanvas, fileVersion, parsed]);
-
   const initialData = useMemo<ExcalidrawInitialDataState | null>(() => {
     if (!parsed.ok) return null;
     const { elements, appState, files } = parsed.document;
-    const sig = sceneSignature(elements, files);
-    baselineSig.current = sig;
-    lastSentSig.current = sig;
-    currentDocRef.current = parsed.document;
-    if (conflictVersion === null && fileVersion !== undefined) {
-      syncedVersionRef.current = fileVersion;
-    }
     return {
       elements: elements as unknown as ExcalidrawInitialDataState["elements"],
       appState: {
@@ -200,7 +174,7 @@ export default function WhiteboardView({
       },
       files: files as unknown as ExcalidrawInitialDataState["files"],
     };
-  }, [conflictVersion, fileVersion, parsed, theme]);
+  }, [parsed, theme]);
 
   const readLocalDocument = useCallback((): SafeExcalidrawDocument | null => {
     const api = apiRef.current;
@@ -217,6 +191,65 @@ export default function WhiteboardView({
     }
     return currentDocRef.current;
   }, []);
+
+  // Reconcile fresh persisted Drive snapshots when `raw`, `fileId`, or `editable` changes.
+  // Never clear `dirty` or overwrite unpersisted live canvas edits during a post-save `raw` refetch:
+  // always compare the live canvas signature against the latest committed persisted baseline.
+  useEffect(() => {
+    const switchedFile = prevFileIdRef.current !== fileId;
+    const switchedEditable = prevEditableRef.current !== editable;
+    const rawChanged = prevRawRef.current !== raw;
+    prevFileIdRef.current = fileId;
+    prevEditableRef.current = editable;
+    prevRawRef.current = raw;
+
+    if (!parsed.ok) return;
+    const persistedSig = sceneSignature(parsed.document.elements, parsed.document.files);
+
+    if (switchedFile || switchedEditable || !editable || reloadPendingRef.current) {
+      reloadPendingRef.current = false;
+      baselineSig.current = persistedSig;
+      baselineVersionRef.current = fileVersion;
+      lastSentSig.current = persistedSig;
+      if (fileVersion !== undefined) syncedVersionRef.current = fileVersion;
+      currentDocRef.current = parsed.document;
+      applyDocumentToCanvas(parsed.document);
+      setLocalError(null);
+      setDirty(false);
+      return;
+    }
+
+    if (!rawChanged || conflictVersion !== null) return;
+
+    setLocalError(null);
+    if (
+      fileVersion === undefined ||
+      baselineVersionRef.current === undefined ||
+      fileVersion >= baselineVersionRef.current
+    ) {
+      baselineSig.current = persistedSig;
+      if (fileVersion !== undefined) {
+        baselineVersionRef.current = fileVersion;
+        syncedVersionRef.current = Math.max(syncedVersionRef.current ?? 0, fileVersion);
+      }
+    }
+
+    const localDoc = readLocalDocument();
+    const mergedResult = localDoc
+      ? reconcileExcalidrawDocuments(localDoc, parsed.document)
+      : { ok: true as const, document: parsed.document, json: raw };
+    if (!mergedResult.ok) return;
+
+    const mergedDoc = mergedResult.document;
+    const mergedSig = sceneSignature(mergedDoc.elements, mergedDoc.files);
+    const localSig = localDoc ? sceneSignature(localDoc.elements, localDoc.files) : "";
+    if (mergedSig !== localSig) {
+      applyDocumentToCanvas(mergedDoc);
+    } else {
+      currentDocRef.current = mergedDoc;
+    }
+    setDirty(mergedSig !== baselineSig.current);
+  }, [applyDocumentToCanvas, conflictVersion, editable, fileId, fileVersion, parsed, raw, readLocalDocument]);
 
   const applyRemoteScene = useCallback(
     (
@@ -261,8 +294,17 @@ export default function WhiteboardView({
       }
 
       if (mode === "saved") {
-        baselineSig.current = persistedSig;
-        setDirty(mergedSig !== persistedSig);
+        if (
+          remoteVersion === undefined ||
+          baselineVersionRef.current === undefined ||
+          remoteVersion >= baselineVersionRef.current
+        ) {
+          baselineSig.current = persistedSig;
+          if (remoteVersion !== undefined) {
+            baselineVersionRef.current = remoteVersion;
+          }
+        }
+        setDirty(mergedSig !== baselineSig.current);
       } else {
         setDirty(mergedSig !== baselineSig.current);
       }
@@ -327,6 +369,10 @@ export default function WhiteboardView({
         );
         return;
       }
+      const savedSig = sceneSignature(
+        elements as readonly { id: string; version?: number; versionNonce?: number; isDeleted?: boolean }[],
+        files,
+      );
       // Only explicit conflict-overwrite passes `explicitParentVersion`; normal Save uses the exact
       // version whose scene this client actually loaded/reconciled, preventing silent clobbering!
       const parentVersion = explicitParentVersion ?? syncedVersionRef.current ?? fileVersion;
@@ -336,18 +382,28 @@ export default function WhiteboardView({
         // Conflict or save error is surfaced by the caller; keep pending edits intact on screen.
         return;
       }
-      const sig = sceneSignature(
-        elements as readonly { id: string; version?: number; versionNonce?: number; isDeleted?: boolean }[],
-        files,
-      );
-      baselineSig.current = sig;
-      lastSentSig.current = sig;
-      if (parentVersion !== undefined) {
-        syncedVersionRef.current = parentVersion + 1;
+      const committedVersion = parentVersion !== undefined ? parentVersion + 1 : undefined;
+      if (
+        committedVersion === undefined ||
+        baselineVersionRef.current === undefined ||
+        committedVersion >= baselineVersionRef.current
+      ) {
+        baselineSig.current = savedSig;
+        if (committedVersion !== undefined) {
+          baselineVersionRef.current = committedVersion;
+        }
       }
-      setDirty(false);
+      if (committedVersion !== undefined) {
+        syncedVersionRef.current = Math.max(syncedVersionRef.current ?? 0, committedVersion);
+      }
+      const liveDoc = readLocalDocument();
+      const currentLiveSig = liveDoc ? sceneSignature(liveDoc.elements, liveDoc.files) : savedSig;
+      if (currentLiveSig === savedSig) {
+        lastSentSig.current = savedSig;
+      }
+      setDirty(currentLiveSig !== baselineSig.current);
     },
-    [fileVersion, onSave, t],
+    [fileVersion, onSave, readLocalDocument, t],
   );
 
   const handleReload = useCallback(async () => {
@@ -369,8 +425,11 @@ export default function WhiteboardView({
         const sig = sceneSignature(fresh.document.elements, fresh.document.files);
         applyDocumentToCanvas(fresh.document);
         baselineSig.current = sig;
+        if (freshVersion !== undefined) {
+          baselineVersionRef.current = freshVersion;
+          syncedVersionRef.current = freshVersion;
+        }
         lastSentSig.current = sig;
-        if (freshVersion !== undefined) syncedVersionRef.current = freshVersion;
         setDirty(false);
         return;
       }

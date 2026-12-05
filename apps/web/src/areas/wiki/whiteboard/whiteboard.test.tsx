@@ -998,4 +998,184 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("server_v2_shape"));
     app.unmount();
   });
+
+  test("Round 4 P1 #1: keeps both drawings and Unsaved changes + enabled Save when merged saved WS event arrives before HTTP save resolves and Drive refetches", async () => {
+    const server = newServer();
+    const v1Json = createEmptyExcalidraw("light");
+    const fileRecord = {
+      id: "fil_round4_save_race",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "save-race.excalidraw",
+      kind: "file" as const,
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" as const },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" as const },
+          note: null as string | null,
+          content: {
+            kind: "file" as const,
+            name: "save-race.excalidraw",
+            size: v1Json.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: v1Json,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none" as const,
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    };
+    server.files.files.push(fileRecord);
+
+    let clientSock: SocketLike | null = null;
+    const makeSocket = (): SocketLike => {
+      let state = 1;
+      const sock: SocketLike = {
+        get readyState() {
+          return state;
+        },
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send() {},
+        close() {
+          state = 3;
+        },
+      };
+      clientSock = sock;
+      queueMicrotask(() => {
+        sock.onopen?.({});
+        sock.onmessage?.({
+          data: JSON.stringify({ type: "welcome", baseVersion: 1, scene: null, peers: [] }),
+        });
+      });
+      return sock;
+    };
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_round4_save_race",
+      signedInAs: "usr_ana",
+      server,
+      whiteboardSocket: makeSocket,
+    });
+    const board = await screen.findByTestId("mock-excalidraw");
+
+    // 1. Peer A draws `rect_1`.
+    await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
+    await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("rect_1"));
+    expect(screen.getByText("Unsaved changes")).toBeDefined();
+
+    // 2. Hold HTTP `uploadFileVersion` open so the room's merged WS `saved` event arrives BEFORE
+    //    HTTP save resolves and Drive refetches `raw` (v2 containing ONLY `rect_1`)!
+    const heldSave = server.hold("uploadFileVersion");
+    const saveBtn = screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+    await app.user.click(saveBtn);
+
+    const persistedOnlyA = JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      source: "vanr",
+      elements: [
+        {
+          id: "rect_1",
+          type: "rectangle",
+          x: 10,
+          y: 20,
+          width: 120,
+          height: 60,
+          version: 1,
+          versionNonce: 42,
+        },
+      ],
+      appState: { gridSize: 20, theme: "light" },
+      files: {},
+    });
+    const mergedLiveAB = JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      source: "vanr",
+      elements: [
+        {
+          id: "rect_1",
+          type: "rectangle",
+          x: 10,
+          y: 20,
+          width: 120,
+          height: 60,
+          version: 1,
+          versionNonce: 42,
+        },
+        {
+          id: "peer_b_ellipse",
+          type: "ellipse",
+          x: 200,
+          y: 50,
+          width: 80,
+          height: 80,
+          version: 1,
+          versionNonce: 99,
+        },
+      ],
+      appState: { gridSize: 20, theme: "light" },
+      files: {},
+    });
+
+    await act(async () => {
+      clientSock?.onmessage?.({
+        data: JSON.stringify({
+          type: "saved",
+          version: 2,
+          scene: mergedLiveAB,
+          persistedScene: persistedOnlyA,
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      const ids = (board.getAttribute("data-element-ids") ?? "").split(",").filter(Boolean).sort();
+      expect(ids).toEqual(["peer_b_ellipse", "rect_1"]);
+    });
+
+    // 3. Now release HTTP save AND wait for Drive's `getFile` refetch (`version: 2`, ONLY `rect_1`) to finish!
+    heldSave.release();
+    await waitFor(() => expect(fileRecord.versions).toHaveLength(2));
+    // Give React Query refetch + effects a full flush.
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // BOTH drawings MUST stay on canvas, "Unsaved changes" MUST remain visible, and Save MUST stay enabled!
+    const idsAfterRefetch = (board.getAttribute("data-element-ids") ?? "").split(",").filter(Boolean).sort();
+    expect(idsAfterRefetch).toEqual(["peer_b_ellipse", "rect_1"]);
+    expect(screen.getByText("Unsaved changes")).toBeDefined();
+    expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    // 4. Saving again persists BOTH `rect_1` AND `peer_b_ellipse` as v3 -> now cleanly clears "Unsaved changes".
+    await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
+    await waitFor(() => expect(fileRecord.versions).toHaveLength(3));
+    const v2 = fileRecord.versions.find((v) => v.version === 2);
+    const v3 = fileRecord.versions.find((v) => v.version === 3);
+    expect(v2?.content.text).toContain("rect_1");
+    expect(v2?.content.text).not.toContain("peer_b_ellipse");
+    expect(v3?.content.text).toContain("rect_1");
+    expect(v3?.content.text).toContain("peer_b_ellipse");
+    await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+    expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    app.unmount();
+  });
 });

@@ -1149,7 +1149,7 @@ export class FakeServer {
     const own = this.operations[route.name];
     if (own !== undefined) return this.send(own(params, jar.session), jar);
     const drive = this.fileOperations[route.name];
-    if (drive !== undefined) return this.send(drive(params, jar.session, init.body), jar);
+    if (drive !== undefined) return this.send(await drive(params, jar.session, init.body), jar);
 
     // Everything else is the client fake's, acting as whoever this browser is signed in as.
     this.inner.signIn(this.userOf(jar.session)?.id ?? null);

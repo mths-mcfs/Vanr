@@ -657,10 +657,15 @@ export function createWikiCollab(
         .values({ pageId: s.pageId, ...values })
         .onConflictDoUpdate({ target: wikiPageDocs.pageId, set: values });
     });
-    await writeProvenanceSidecar(deps.blobs, wikiProvDraftKey(s.workspaceId, s.pageId), {
-      parentVersion: s.parentVersion,
-      steps: s.dirty ? stripStepSeq(s.liveSteps) : [],
-    });
+    await writeProvenanceSidecar(
+      deps.blobs,
+      wikiProvDraftKey(s.workspaceId, s.pageId),
+      {
+        parentVersion: s.parentVersion,
+        steps: s.dirty ? stripStepSeq(s.liveSteps) : [],
+      },
+      deps.db,
+    );
   }
 
   /**
@@ -858,9 +863,14 @@ export function createWikiCollab(
       publishedSteps.length > 0 &&
       publishedSteps.some((st) => st.author.type !== by.type || st.author.id !== by.id)
     ) {
-      await writeProvenanceSidecar(deps.blobs, wikiProvRevKey(s.workspaceId, s.pageId, saved.version), {
-        steps: stripStepSeq(publishedSteps),
-      });
+      await writeProvenanceSidecar(
+        deps.blobs,
+        wikiProvRevKey(s.workspaceId, s.pageId, saved.version),
+        {
+          steps: stripStepSeq(publishedSteps),
+        },
+        deps.db,
+      );
     }
     s.parentVersion = saved.version;
     s.baseBody = saved.body;

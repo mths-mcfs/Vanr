@@ -97,9 +97,20 @@ export function extractPackBytes(
   let offset = 0;
   let sawSideBand = false;
   let sawSideBandPack = false;
-  let sawTerminalFlush = false;
+  let sawTerminalEnd = false;
 
   while (offset < response.byteLength) {
+    if (sawTerminalEnd) {
+      if (strict) {
+        throw new HttpError(
+          502,
+          "wiki.git.invalid_pack",
+          "Remote repository sent unexpected trailing packets after terminal flush",
+        );
+      }
+      break;
+    }
+
     // Raw non-sideband PACK directly following control pkt-lines (e.g., NAK\nPACK...).
     if (!sawSideBand && isPackHeaderAt(response, offset)) {
       const pack = response.subarray(offset);
@@ -136,17 +147,10 @@ export function extractPackBytes(
     if (pktLen === 0 || pktLen === 1 || pktLen === 2) {
       // flush-pkt (0000) / delim-pkt (0001) / response-end-pkt (0002)
       offset += 4;
-      if (sawSideBandPack && (pktLen === 0 || pktLen === 2)) {
-        sawTerminalFlush = true;
+      if (pktLen === 2 || (sawSideBandPack && pktLen === 0)) {
+        sawTerminalEnd = true;
       }
       continue;
-    }
-    if (sawTerminalFlush && strict) {
-      throw new HttpError(
-        502,
-        "wiki.git.invalid_pack",
-        "Remote repository sent unexpected trailing packets after terminal flush",
-      );
     }
     if (pktLen < 4 || offset + pktLen > response.byteLength) {
       if (strict) {
@@ -200,7 +204,7 @@ export function extractPackBytes(
     }
   }
 
-  if (sawSideBandPack && !sawTerminalFlush && strict) {
+  if (sawSideBandPack && !sawTerminalEnd && strict) {
     throw new HttpError(
       502,
       "wiki.git.invalid_pack",

@@ -287,10 +287,20 @@ export class FakeFiles {
   /** The operations, by the client's method names; `raw` is the request body as sent. */
   operations(): Record<
     string,
-    (params: Record<string, unknown>, session: string | undefined, raw: unknown) => FilesReply
+    (
+      params: Record<string, unknown>,
+      session: string | undefined,
+      raw: unknown,
+    ) => FilesReply | Promise<FilesReply>
   > {
     const within =
-      (handler: (scope: Scope, params: Record<string, unknown>, raw: unknown) => FilesReply) =>
+      (
+        handler: (
+          scope: Scope,
+          params: Record<string, unknown>,
+          raw: unknown,
+        ) => FilesReply | Promise<FilesReply>,
+      ) =>
       (params: Record<string, unknown>, session: string | undefined, raw: unknown) => {
         const scope = this.host.scope(params, session);
         return "status" in scope ? scope : handler(scope, params, raw);
@@ -594,7 +604,7 @@ export class FakeFiles {
         this.host.emit(scope.workspaceId, { type: "file.created", fileId: file.id, channelId: null });
         return reply(201, this.detail(file, scope));
       }),
-      uploadFileVersion: within((scope, params, raw) => {
+      uploadFileVersion: within(async (scope, params, raw) => {
         const file = this.find(scope.workspaceId, params.fileId);
         if (file === undefined) return notFound();
         if (!(raw instanceof FormData))
@@ -621,12 +631,18 @@ export class FakeFiles {
               ? latest.content.name
               : file.title;
         const prevText = latest?.content.kind === "file" ? latest.content.text : null;
+        const mime = entry.type || "application/octet-stream";
+        const isTextual =
+          mime.startsWith("text/") ||
+          mime === "application/json" ||
+          /\.(excalidraw|canvas|json|md|txt)$/i.test(fileName);
+        const uploadedText = isTextual ? await entry.text() : prevText;
         const noteField = raw.get("note");
         const now = this.host.now().toISOString();
         file.versions.push({
           version: (latest?.version ?? 0) + 1,
-          content: uploaded(fileName, entry.size, entry.type || "application/octet-stream", {
-            text: prevText,
+          content: uploaded(fileName, entry.size, mime, {
+            text: uploadedText,
           }),
           author: person(scope.user.id),
           createdAt: now,
