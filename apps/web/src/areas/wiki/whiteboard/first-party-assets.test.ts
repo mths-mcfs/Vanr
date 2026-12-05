@@ -113,12 +113,30 @@ describe("First-party-only Excalidraw font assets (Finding 10)", () => {
 
   test("runtime FontFace guard strips third-party URLs while preserving same-origin and data: URLs", () => {
     const filtered = filterFirstPartyFontSource(
-      "url(https://vanr.test/assets/excalidraw/fonts/a.woff2) format('woff2'), url(https://esm.sh/@excalidraw/excalidraw/dist/prod/fonts/a.woff2) format('woff2'), url(data:font/woff2;base64,AAAA)",
+      [
+        "url(https://vanr.test/assets/excalidraw/fonts/a.woff2) format('woff2')",
+        "url(/assets/excalidraw/fonts/rel.woff2) format('woff2')",
+        "url(https://esm.sh/@excalidraw/excalidraw/dist/prod/fonts/a.woff2) format('woff2')",
+        "url(//esm.sh/proto-rel.woff2) format('woff2')",
+        "url(http://evil.test/x.woff2) format('woff2')",
+        "url(data:font/woff2;base64,AAAA)",
+      ].join(", "),
       "https://vanr.test",
     );
     expect(filtered).toContain("https://vanr.test/assets/excalidraw/fonts/a.woff2");
+    expect(filtered).toContain("/assets/excalidraw/fonts/rel.woff2");
     expect(filtered).toContain("data:font/woff2;base64,AAAA");
     expect(filtered).not.toContain("esm.sh");
+    expect(filtered).not.toContain("evil.test");
+
+    // Opaque / empty origin still permits relative and data: URLs while blocking protocol-relative and third-party URLs.
+    const opaqueFiltered = filterFirstPartyFontSource(
+      "url(/assets/excalidraw/fonts/rel.woff2), url(//esm.sh/a.woff2), url(https://esm.sh/a.woff2), url(data:font/woff2;base64,BBBB)",
+      "null",
+    );
+    expect(opaqueFiltered).toContain("/assets/excalidraw/fonts/rel.woff2");
+    expect(opaqueFiltered).toContain("data:font/woff2;base64,BBBB");
+    expect(opaqueFiltered).not.toContain("esm.sh");
 
     const prev = globalThis.FontFace;
     const seen: string[] = [];
@@ -129,13 +147,31 @@ describe("First-party-only Excalidraw font assets (Finding 10)", () => {
         }
       } as unknown as typeof FontFace;
       installFirstPartyFontFaceGuard();
+
+      const activeOrigin =
+        typeof globalThis.location?.origin === "string" && globalThis.location.origin !== "null"
+          ? globalThis.location.origin
+          : "";
+      const sameOriginFont = activeOrigin
+        ? `${activeOrigin}/assets/excalidraw/fonts/v.woff2`
+        : "/assets/excalidraw/fonts/v.woff2";
       new globalThis.FontFace(
         "Virgil",
-        "url(http://vanr.test/assets/excalidraw/fonts/v.woff2) format('woff2'), url(https://esm.sh/v.woff2) format('woff2')",
+        [
+          `url(${sameOriginFont}) format('woff2')`,
+          "url(/assets/excalidraw/fonts/rel.woff2) format('woff2')",
+          "url(data:font/woff2;base64,CCCC)",
+          "url(https://esm.sh/v.woff2) format('woff2')",
+          "url(http://evil.test/v.woff2) format('woff2')",
+          "url(//esm.sh/v.woff2) format('woff2')",
+        ].join(", "),
       );
       expect(seen).toHaveLength(1);
-      expect(seen[0]).toContain("http://vanr.test/assets/excalidraw/fonts/v.woff2");
+      expect(seen[0]).toContain(sameOriginFont);
+      expect(seen[0]).toContain("/assets/excalidraw/fonts/rel.woff2");
+      expect(seen[0]).toContain("data:font/woff2;base64,CCCC");
       expect(seen[0]).not.toContain("esm.sh");
+      expect(seen[0]).not.toContain("evil.test");
     } finally {
       globalThis.FontFace = prev;
     }

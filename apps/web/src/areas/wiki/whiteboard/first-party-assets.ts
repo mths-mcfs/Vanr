@@ -122,6 +122,7 @@ const FONT_URL_TOKEN_RE = /url\(\s*(['"]?)([^)'"]+)\1\s*\)(?:\s*format\([^)]*\))
  */
 export function filterFirstPartyFontSource(source: string, origin: string): string {
   if (!source.includes("url(")) return source;
+  const cleanOrigin = origin && origin !== "null" ? origin : "";
   const kept: string[] = [];
   for (const match of source.matchAll(FONT_URL_TOKEN_RE)) {
     const rawUrl = (match[2] ?? "").trim();
@@ -130,10 +131,12 @@ export function filterFirstPartyFontSource(source: string, origin: string): stri
       continue;
     }
     try {
-      const resolved = new URL(rawUrl, origin || "http://localhost");
-      if (origin && resolved.origin === origin) {
-        kept.push(match[0]);
-      } else if (!origin && !/^https?:/i.test(rawUrl)) {
+      if (cleanOrigin) {
+        const resolved = new URL(rawUrl, cleanOrigin);
+        if (resolved.origin === cleanOrigin) {
+          kept.push(match[0]);
+        }
+      } else if (!rawUrl.startsWith("//") && !/^[a-z][a-z0-9+.-]*:/i.test(rawUrl)) {
         kept.push(match[0]);
       }
     } catch {
@@ -144,6 +147,16 @@ export function filterFirstPartyFontSource(source: string, origin: string): stri
 }
 
 const GUARDED_FONT_FACE = Symbol.for("vanr.firstPartyFontFaceGuard");
+
+function currentOrigin(): string {
+  const fromGlobal = typeof globalThis.location?.origin === "string" ? globalThis.location.origin : "";
+  if (fromGlobal && fromGlobal !== "null") return fromGlobal;
+  const fromWindow =
+    typeof window !== "undefined" && typeof window.location?.origin === "string"
+      ? window.location.origin
+      : "";
+  return fromWindow && fromWindow !== "null" ? fromWindow : "";
+}
 
 /** Installs an idempotent same-origin guard on `globalThis.FontFace` as runtime defense-in-depth. */
 export function installFirstPartyFontFaceGuard(): void {
@@ -158,8 +171,8 @@ export function installFirstPartyFontFaceGuard(): void {
     source: string | BufferSource,
     descriptors?: FontFaceDescriptors,
   ) {
-    const origin = typeof window !== "undefined" ? window.location.origin : "";
-    const safeSource = typeof source === "string" ? filterFirstPartyFontSource(source, origin) : source;
+    const safeSource =
+      typeof source === "string" ? filterFirstPartyFontSource(source, currentOrigin()) : source;
     return new OriginalFontFace(family, safeSource, descriptors);
   } as unknown as typeof FontFace;
 
