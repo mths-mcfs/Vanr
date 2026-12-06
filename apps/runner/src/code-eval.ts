@@ -125,16 +125,64 @@ async function runInWorker(
     vm.evalCode(`((apply, stringify, slice, string) => (value) =>
       stringify(apply(slice, string(value), [0, ${TEXT_MAX + 1}])))(Reflect.apply, JSON.stringify, String.prototype.slice, String)`),
   );
+  // `vm.dump` of an object JSON can't hold (a cycle, a BigInt) falls back to its `toString` as C text, cut at a
+  // NUL. This is the same dump done inside QuickJS, sent as JSON text whose value is what `vm.dump` returns. A
+  // fallback that isn't JSON is cut before it is quoted, or a long one would run QuickJS out of memory.
+  const dumpJson = vm.unwrapResult(
+    vm.evalCode(`((apply, stringify, parse, slice, string) => (value) => {
+      let props;
+      try {
+        props = parse(stringify(value));
+      } catch {
+        let text = "";
+        try { text = string(value); } catch {}
+        // Valid JSON has no NUL and goes as written: stringified again, it would run toJSON hooks.
+        try {
+          parse(text);
+          return text;
+        } catch {}
+        return stringify(apply(slice, text, [0, ${TEXT_MAX + 1}]));
+      }
+      const names = ["name", "message", "stack", "fileName", "lineNumber"];
+      if (props !== null && typeof props === "object")
+        for (let i = 0; i < names.length; i++) {
+          try {
+            if (props[names[i]] !== undefined) continue;
+            const prop = value[names[i]];
+            if (prop !== undefined) props[names[i]] = prop;
+          } catch {}
+        }
+      // QuickJS reads a failed second pass as empty text, and an undefined one as the word "undefined".
+      try {
+        const json = stringify(props);
+        return json === undefined ? '"undefined"' : json;
+      } catch {
+        return '""';
+      }
+    })(Reflect.apply, JSON.stringify, JSON.parse, String.prototype.slice, String)`),
+  );
+  const fromVm = (fn: Handle, handle: Handle): string =>
+    vm.unwrapResult(vm.callFunction(fn, vm.undefined, handle)).consume((text) => vm.getString(text));
+  // What `vm.dump` gives, NUL included: a promise shows its state and its value or reason.
+  const dumped = (handle: Handle): unknown => {
+    const type = vm.typeof(handle);
+    if (type === "string") return JSON.parse(fromVm(quote, handle));
+    if (type !== "object" && type !== "function") return vm.dump(handle);
+    const state = vm.getPromiseState(handle);
+    if (state.type === "pending") return { type: state.type };
+    if (state.type === "rejected") return { type: state.type, error: state.error.consume(dumped) };
+    if (!state.notAPromise) return { type: state.type, value: state.value.consume(dumped) };
+    return JSON.parse(fromVm(dumpJson, handle));
+  };
   const textOf = (handle: Handle): string => {
-    if (vm.typeof(handle) !== "object") {
-      const quoted = vm.unwrapResult(vm.callFunction(quote, vm.undefined, handle));
-      return JSON.parse(quoted.consume((json) => vm.getString(json)));
-    }
-    const value: unknown = vm.dump(handle);
+    if (vm.typeof(handle) !== "object") return JSON.parse(fromVm(quote, handle));
+    const value = dumped(handle);
     return typeof value === "object" && value !== null ? JSON.stringify(value, null, 2) : String(value);
   };
   const errorOf = (handle: Handle): string => {
-    const value: unknown = vm.dump(handle);
+    const type = vm.typeof(handle);
+    if (type !== "object" && type !== "function") return textOf(handle);
+    const value = dumped(handle);
     return value !== null && typeof value === "object" && "name" in value && "message" in value
       ? `${value.name}: ${value.message}${"stack" in value ? `\n${value.stack}` : ""}`.trimEnd()
       : textOf(handle);
