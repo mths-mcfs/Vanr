@@ -136,7 +136,11 @@ async function runInWorker(
       } catch {
         let text = "";
         try { text = string(value); } catch {}
-        try { return stringify(parse(text)); } catch {}
+        // Valid JSON has no NUL and goes as written: stringified again, it would run toJSON hooks.
+        try {
+          parse(text);
+          return text;
+        } catch {}
         return stringify(apply(slice, text, [0, ${TEXT_MAX + 1}]));
       }
       const names = ["name", "message", "stack", "fileName", "lineNumber"];

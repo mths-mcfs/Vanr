@@ -90,6 +90,12 @@ test("an object JSON can't hold is cut before it leaves QuickJS, not run out of 
     `const o = { toString: () => JSON.stringify("y".repeat(300_000)) }; o.self = o; o`,
   );
   expect(quoted).toMatchObject({ result: "y".repeat(200_000), truncated: true });
+  // A JSON fallback is shown as written: no toJSON hook runs on it, and a number too big stays Infinity.
+  const hooked =
+    await run(`Array.prototype.toJSON = function () { console.log("hook"); return ["rewritten"]; };
+    const o = { toString: () => "[1,2]" }; o.self = o; o`);
+  expect(hooked).toMatchObject({ result: "[\n  1,\n  2\n]", output: "", error: null });
+  expect((await run(`const o = { toString: () => "1e309" }; o.self = o; o`)).result).toBe("Infinity");
 });
 
 test("objects are dumped like QuickJS does, also when the prototype is hooked", async () => {
