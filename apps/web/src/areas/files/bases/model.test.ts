@@ -183,6 +183,14 @@ describe("filters and groups", () => {
     expect(shape(def("date"), [rounded], [{ key: "2026-11-01", count: 1 }])).toEqual(["2026-11-01: 1 of 1"]);
     const kept = row({ p: { start: "2026-11-01T01:59:59.9999994+02:00" } });
     expect(groupKeyOf(def("date"), kept)).toBe("2026-10-31");
+    // It reads the fraction as a double first, and a second's last instant can be another year's first.
+    const close = row({ p: { start: "2026-11-01T01:59:59.99999949999999999+02:00" } });
+    expect(groupKeyOf(def("date"), close)).toBe("2026-11-01");
+    const short = row({ p: { start: "2026-11-01T01:59:59.9999994999+02:00" } });
+    expect(groupKeyOf(def("date"), short)).toBe("2026-10-31");
+    expect(groupKeyOf(def("date"), row({ p: { start: "9999-12-31T23:59:59.9999995Z" } }))).toBe(
+      "10000-01-01",
+    );
     // A formula that gives one person groups by that person.
     const formula = def("formula", { formula: { expression: 'prop("Creator")', resultType: "person" } });
     const own = row({}, { p: { type: "person", id: "usr_ana" } });

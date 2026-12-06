@@ -371,13 +371,17 @@ export function previewOf(
 export const typeKey = (type: string) => (type.startsWith("list") ? "list" : type);
 
 /**
- * The day the database puts a date's text on. It keeps microseconds, rounded: a second's .9999995 is the next
- * second, which can be the next day.
+ * The day the database puts a date's text on. It reads a second's fraction as a double and rounds it to
+ * microseconds (half to even): .9999995 is the next second, which can be the next day, or year 10000.
  */
 function serverDay(text: string): string | null {
-  if (!/:\d{2}\.9{6}[5-9]/.test(text)) return dayOfText(text);
+  const fraction = /:\d{2}\.(\d+)/.exec(text)?.[1];
+  if (fraction === undefined || Number(`0.${fraction}`) * 1e6 < 999_999.5) return dayOfText(text);
   const at = parseIso(text.replace(/\.\d+/, ""));
-  return at === null ? null : new Date(at.ms + 1000).toISOString().slice(0, 10);
+  if (at === null) return null;
+  const next = new Date(at.ms + 1000);
+  const [month, day] = [next.getUTCMonth() + 1, next.getUTCDate()].map((n) => String(n).padStart(2, "0"));
+  return `${String(next.getUTCFullYear()).padStart(4, "0")}-${month}-${day}`;
 }
 
 /** The group a row falls in, as the server keys it. No value is null. */
