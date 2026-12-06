@@ -147,6 +147,40 @@ describe("filters and groups", () => {
     const counts = Object.entries({ gone: 4, b: 1 }).map(([key, count]) => ({ key, count }));
     expect(shape(status, rows, counts)).toEqual(["a: 0 of 0", "b: 2 of 2", "null: 1 of 4"]);
     expect(shape(def("number"), [row({ p: 1.5 })], [{ key: "1.50", count: 9 }])).toEqual(["1.5: 1 of 9"]);
+    // A free value with no row among the first ones the server sent is still a group, after the others.
+    const free = { key: "late", count: 3 };
+    expect(shape(def("text"), [row({ p: "early" })], [{ key: "early", count: 5 }, free])).toEqual([
+      "early: 1 of 5",
+      "late: 0 of 3",
+    ]);
+    expect(
+      shape(
+        def("number"),
+        [row({ p: 1 })],
+        [
+          { key: "1", count: 2 },
+          { key: "2.50", count: 4 },
+        ],
+      ),
+    ).toEqual(["1: 1 of 2", "2.5: 0 of 4"]);
+    const people = [{ key: "person:usr_ana", count: 2 }];
+    expect(shape(def("person"), [], people)).toEqual(["person:usr_ana: 0 of 2"]);
+    const days = [
+      { key: "2026-11-01", count: 1 },
+      { key: "2026-12-01", count: 7 },
+      { key: null, count: 2 },
+    ];
+    expect(shape(def("date"), [row({ p: { start: "2026-11-01T10:00:00Z" } })], days)).toEqual([
+      "2026-11-01: 1 of 1",
+      "2026-12-01: 0 of 7",
+      "null: 0 of 2",
+    ]);
+    // A group the server counted none of is not made up, and a checkbox keeps its two.
+    expect(shape(def("text"), [], [{ key: "gone", count: 0 }])).toEqual([]);
+    expect(shape(def("checkbox"), [], [{ key: "true", count: 3 }])).toEqual([
+      "true: 0 of 3",
+      "false: 0 of 0",
+    ]);
     let reads = 0;
     const read = { get: (_: object, key: string) => (key === "p" ? ++reads : undefined) };
     const many = Array.from({ length: 1800 }, () => row(new Proxy({}, read)));

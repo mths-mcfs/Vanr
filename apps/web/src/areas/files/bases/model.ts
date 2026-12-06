@@ -484,7 +484,8 @@ export type RowGroup = { key: string | null; rows: BaseRow[]; total: number };
 
 /**
  * The groups of a view: each key in order (a choice's options first, then "none"), with its rows. `counts` is
- * what the server counted in each, when it sent only the first rows of some.
+ * what the server counted in each, when it sent only the first rows of some; a free value counted there but
+ * with no row among those comes after the others, empty of rows.
  */
 export function groupRows(
   def: BasePropDef,
@@ -508,8 +509,11 @@ export function groupRows(
   }
   for (const { key, count } of counts) {
     // The database keeps the zeros a number was written with: 1.50 is the group 1.5.
-    const group = groupOf(key !== null && isNumeric(def) ? String(Number(key)) : key);
+    const own = key !== null && isNumeric(def) ? String(Number(key)) : key;
+    const group = groupOf(own);
     if (group !== undefined) group.total += count;
+    // A free value past the first rows the server sent still has its group, with none of its rows here.
+    else if (count > 0) groups.set(own, { key: own, rows: [], total: count });
   }
   for (const group of groups.values()) group.total = Math.max(group.total, group.rows.length);
   return [...groups.values()];

@@ -173,6 +173,16 @@ describe("a long grid", () => {
     expect(within(grid).queryByRole("heading", { name: /^Stage 21/ })).toBeNull();
   });
 
+  test("a free value with none of its rows among the first 2,000 still heads its group, with its count", async () => {
+    // Each row has its own number of hours: the server sends the first 2,000 groups' rows and counts all.
+    const { grid, scroll } = await openGrid(2005, { groupBy: { prop: "hours" } });
+    expect(grid.getAttribute("aria-rowcount")).toBe(String(1 + 2005 * 2));
+    await scroll(4010 * (ROW + 2));
+    const last = await within(grid).findByRole("heading", { name: "2004 1" });
+    // The header, then a heading and a line for each group: the last heading is the line before the end.
+    expect(last.closest("tr")?.getAttribute("aria-rowindex")).toBe(String(2005 * 2));
+  });
+
   test("options that were removed are one group, with one line of its own", async () => {
     const { grid } = await openGrid(120, { groupBy: { prop: "status" } }, (n) =>
       n < 110 ? "gone" : `gone${n}`,
