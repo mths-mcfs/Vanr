@@ -550,7 +550,15 @@ const RFC5322_MONTHS = [
 ] as const;
 const RFC5322_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 const RFC5322_DATE_RE =
-  /^(?:(sun|mon|tue|wed|thu|fri|sat)\s*,\s*)?(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s+([+-]\d{4}|ut|gmt|utc|[ecmp][sd]t)$/i;
+  /^(?:(sun|mon|tue|wed|thu|fri|sat)\s*,\s*)?(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{2,})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s+([+-]\d{4}|ut|gmt|utc|[ecmp][sd]t)$/i;
+
+function decodeRfc5322Year(rawYear: string): number {
+  const num = Number(rawYear);
+  if (!Number.isSafeInteger(num)) return -1;
+  if (rawYear.length === 2) return num < 50 ? 2000 + num : 1900 + num;
+  if (rawYear.length === 3) return 1900 + num;
+  return num >= 1900 ? num : -1;
+}
 
 function isValidReceivedDate(raw: string): boolean {
   const clean = stripRfcComments(raw);
@@ -559,17 +567,17 @@ function isValidReceivedDate(raw: string): boolean {
   if (!m) return false;
   const day = Number(m[2]);
   const monthIdx = RFC5322_MONTHS.indexOf((m[3] as string).toLowerCase() as (typeof RFC5322_MONTHS)[number]);
-  const year = Number(m[4]);
+  const year = decodeRfc5322Year(m[4] as string);
   const hour = Number(m[5]);
   const min = Number(m[6]);
   const sec = m[7] !== undefined ? Number(m[7]) : 0;
-  if (monthIdx < 0 || year < 1970 || year > 2999 || hour > 23 || min > 59 || sec > 60) return false;
+  if (monthIdx < 0 || year < 1900 || hour > 23 || min > 59 || sec > 60) return false;
   const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   const maxDay = monthIdx === 1 && isLeap ? 29 : (RFC5322_MONTH_DAYS[monthIdx] as number);
   if (day < 1 || day > maxDay) return false;
   if (m[1] !== undefined) {
     const expectedDow = RFC5322_WEEKDAYS.indexOf(m[1].toLowerCase() as (typeof RFC5322_WEEKDAYS)[number]);
-    if (new Date(Date.UTC(year, monthIdx, day)).getUTCDay() !== expectedDow) return false;
+    if (new Date(Date.UTC(2000 + (year % 400), monthIdx, day)).getUTCDay() !== expectedDow) return false;
   }
   const tz = m[8] as string;
   if (tz.startsWith("+") || tz.startsWith("-")) {

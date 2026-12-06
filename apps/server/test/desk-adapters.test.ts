@@ -870,6 +870,13 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           ].join("\r\n"),
         },
         {
+          label: "valid-obs-two-digit-year-received",
+          auth: [
+            "Received: by 127.0.0.1 with LMTP; Thu, 28 May 26 05:02:38 +0000",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
           label: "explicit-v1-method",
           auth: "Authentication-Results: mx.test; dmarc/1=pass header.from=client.test",
         },
@@ -1429,10 +1436,17 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       ),
     ).toBe(true);
 
-    // RFC 5322 §3.3 real calendar date & weekday validation in Received trace dates.
+    // RFC 5322 §3.3 & §4.3 real calendar date, year-form & weekday validation in Received trace dates.
     for (const validDate of [
       "Thu, 28 May 2026 05:02:38 +0000",
       "28 May 2026 05:02:38 +0000",
+      "Thu, 28 May 26 05:02:38 +0000",
+      "Fri, 31 Dec 99 23:59:59 +0000",
+      "Tue, 29 Feb 00 12:00:00 +0000",
+      "Sat, 01 Jan 100 00:00:00 +0000",
+      "Sat, 28 Jun 1969 12:00:00 +0000",
+      "1 Jan 3000 12:00:00 +0000",
+      "Sat, 1 Jan 10000 12:00:00 +0000",
       "Thu, 29 Feb 2024 12:00:00 +0000",
       "Tue, 29 Feb 2000 12:00:00 +0000",
     ]) {
@@ -1451,9 +1465,15 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       "31 Apr 2026 12:00:00 +0000",
       "31 Nov 2026 12:00:00 +0000",
       "29 Feb 2025 12:00:00 +0000",
+      "29 Feb 25 12:00:00 +0000",
+      "29 Feb 1900 12:00:00 +0000",
+      "29 Feb 3000 12:00:00 +0000",
       "30 Feb 2026 12:00:00 +0000",
       "29 Feb 2100 12:00:00 +0000",
+      "1 Jan 1899 12:00:00 +0000",
+      "1 Jan 0026 12:00:00 +0000",
       "Mon, 28 May 2026 05:02:38 +0000",
+      "Mon, 28 May 26 05:02:38 +0000",
       "Fri, 29 Feb 2024 12:00:00 +0000",
     ]) {
       expect(
