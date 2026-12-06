@@ -93,13 +93,32 @@ export function createProviderLookup(
 
 export const platformKeyAvailable = (deps: AppDeps) => deps.config.model.provider === "anthropic";
 
-/** Whose models the agent can run on its credential. Null when none answers, or the test model does (it runs any). */
-export async function modelProviderOf(deps: AppDeps, payer: Payer): Promise<CredentialProvider | null> {
-  const testModel = await deps.testModelFor(payer.workspaceId);
+export type TestModelCheck = Awaited<ReturnType<AppDeps["testModelFor"]>>;
+
+/**
+ * Whose models the agent can run on its credential. Null when none answers, or the test model does (it runs any).
+ * Inside a transaction, `held` gives it and the test model's check, read before it opened.
+ */
+export async function modelProviderOf(
+  deps: AppDeps,
+  payer: Payer,
+  held?: { tx: Db; testModel: TestModelCheck },
+): Promise<CredentialProvider | null> {
+  const testModel = held?.testModel ?? (await deps.testModelFor(payer.workspaceId));
   if (testModel({ credentialId: payer.credentialId, harnessKind: "model" })) return null;
-  const cred = await credentialOf(deps.db, payer);
+  const cred = await credentialOf(held?.tx ?? deps.db, payer);
   if (cred) return cred.revokedAt ? null : cred.provider;
   return platformKeyAvailable(deps) ? "anthropic" : null;
+}
+
+/**
+ * Holds the workspace's keys still: the first statement of a transaction that checks an agent's key and model and
+ * then writes the agent (`share`), or that revokes a key (`no key update`). The two modes conflict, so a revocation
+ * lands wholly before the checks or wholly after the write: no agent is saved on a key that was just revoked, nor on
+ * a model whose provider just lost its last key. Saves don't wait for one another.
+ */
+export async function holdWorkspaceKeys(tx: Db, workspaceId: string, mode: "share" | "no key update") {
+  await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for(mode);
 }
 
 /** The person's memberships that let them set up agents or keys: a plain member doesn't learn which keys exist. */

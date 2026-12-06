@@ -63,7 +63,14 @@ import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, 
 import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
-import { credentialProvidersOf, defaultModelOf, modelProviderOf, platformKeyAvailable } from "../models";
+import {
+  credentialProvidersOf,
+  defaultModelOf,
+  holdWorkspaceKeys,
+  modelProviderOf,
+  platformKeyAvailable,
+  type TestModelCheck,
+} from "../models";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
 import { recheckLiveViews } from "../runners/browser-live";
 import { type Executor, executorModelOk, harnessView, withPlanOwner, withPlanOwners } from "../runners/plans";
@@ -139,13 +146,33 @@ function advisorColumns(
   return { advisorModel: asked.model, advisorMaxUses: asked.maxUses };
 }
 
+type KeysHeld = { tx: Db; testModel: TestModelCheck };
+
+/**
+ * The transaction that writes an agent's key or model, with the workspace's keys held (`holdWorkspaceKeys`) before
+ * `work` checks them: a revocation that landed first is seen by the checks, and one that comes later waits for the
+ * write, then takes the agent off the key. The test model's check reads outside the transaction, so it comes first.
+ */
+async function withKeysHeld<T>(
+  deps: AppDeps,
+  workspaceId: string,
+  work: (held: KeysHeld) => Promise<T>,
+): Promise<T> {
+  const testModel = await deps.testModelFor(workspaceId);
+  return deps.db.transaction(async (tx) => {
+    await holdWorkspaceKeys(tx, workspaceId, "share");
+    return work({ tx, testModel });
+  });
+}
+
 /** A credential only runs its own provider's models: the pair is refused here, before a run fails on it. */
 async function requireModelRuns(
   deps: AppDeps,
   payer: Pick<AgentRow, "workspaceId" | "credentialId">,
   model: string,
+  held: KeysHeld,
 ) {
-  const provider = await modelProviderOf(deps, payer);
+  const provider = await modelProviderOf(deps, payer, held);
   if (provider && findModel(model)?.provider !== provider)
     throw badRequest("The agent's credential does not run this model", { field: "model", provider });
 }
@@ -386,18 +413,19 @@ export function registerAgents(app: Hono<AppEnv>) {
     }
     const ownerUserId = input.ownerUserId ?? me.userId;
     await requireMemberIds(db, me.workspaceId, [ownerUserId, ...(input.audience?.userIds ?? [])]);
-    await requireCredential(db, me.workspaceId, input.credentialId);
     const channelIds = await workspaceChannelIds(db, me.workspaceId, [...new Set(input.channelIds ?? [])]);
     const payer = { workspaceId: me.workspaceId, credentialId: input.credentialId ?? null };
-    const model =
-      input.model ??
-      utilityModel((await modelProviderOf(c.get("deps"), payer)) ?? "anthropic", DEFAULT_MODEL);
-    await requireModelRuns(c.get("deps"), payer, model);
-    const advised = advisorColumns(model, input.advisor, null);
     const id = newId("agt");
     let row: AgentRow | undefined;
     try {
-      row = await db.transaction(async (tx) => {
+      row = await withKeysHeld(c.get("deps"), me.workspaceId, async (held) => {
+        const { tx } = held;
+        await requireCredential(tx, me.workspaceId, input.credentialId);
+        const model =
+          input.model ??
+          utilityModel((await modelProviderOf(c.get("deps"), payer, held)) ?? "anthropic", DEFAULT_MODEL);
+        await requireModelRuns(c.get("deps"), payer, model, held);
+        const advised = advisorColumns(model, input.advisor, null);
         const [created] = await tx
           .insert(agents)
           .values({
@@ -493,16 +521,17 @@ export function registerAgents(app: Hono<AppEnv>) {
       ...(input.ownerUserId ? [input.ownerUserId] : []),
       ...(input.audience?.userIds ?? []),
     ]);
-    await requireCredential(db, me.workspaceId, input.credentialId);
     const model = input.model ?? row.model;
     const credentialId = input.credentialId === undefined ? row.credentialId : input.credentialId;
-    if (model !== row.model || credentialId !== row.credentialId)
-      await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model);
     const advised = advisorColumns(model, input.advisor, row);
     const binds =
       input.model !== undefined || input.credentialId !== undefined || input.advisor !== undefined;
     // All or nothing: no run starts on the new model with the old budget, and a refused edit leaves nothing behind.
-    const updated = await db.transaction(async (tx) => {
+    const updated = await withKeysHeld(deps, me.workspaceId, async (held) => {
+      const { tx } = held;
+      await requireCredential(tx, me.workspaceId, input.credentialId);
+      if (model !== row.model || credentialId !== row.credentialId)
+        await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model, held);
       // Instructions only change through the versioned writer (author, reason, undo).
       if (input.instructions !== undefined)
         await writeInstructions(tx, now(), {
@@ -697,35 +726,46 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (input.model !== undefined) {
       const ok = remote ? executorModelOk(input.harness as Executor, input.model) : !!findModel(input.model);
       if (!ok) throw badRequest("Unknown model", { field: "model" });
-      if (!remote && input.model !== row.model) await requireModelRuns(deps, row, input.model);
     }
+    const newModel = !remote && input.model !== undefined && input.model !== row.model ? input.model : null;
     const fallback = input.fallback !== undefined ? { harnessFallback: input.fallback } : {};
-    const [updated] = await db
-      .update(agents)
-      .set(
-        // The owner without the role writes only the fallback: the harness, the model and the advisor were checked
-        // against an earlier read, and writing them back would undo an admin's change made in between.
-        can(me.role, "manage_agents")
-          ? {
-              harnessKind: input.harness,
-              ...(input.model !== undefined
-                ? remote
-                  ? { harnessModel: input.model || null }
-                  : { model: input.model }
-                : // Another harness without a model: the previous executor's model doesn't carry over.
-                  input.harness !== row.harnessKind
-                  ? { harnessModel: null }
-                  : {}),
-              ...fallback,
-              // As in PATCH: a new model turns off an advisor that no longer holds for it.
-              ...(remote ? {} : advisorColumns(input.model ?? row.model, undefined, row)),
-              updatedAt: now(),
-            }
-          : { ...fallback, updatedAt: now() },
-      )
-      .where(remote || input.model === undefined ? eq(agents.id, row.id) : samePair(row))
-      .returning();
-    if (!updated) throw pairChanged();
+    const write = async (tx: Db) => {
+      const [saved] = await tx
+        .update(agents)
+        .set(
+          // The owner without the role writes only the fallback: the harness, the model and the advisor were checked
+          // against an earlier read, and writing them back would undo an admin's change made in between.
+          can(me.role, "manage_agents")
+            ? {
+                harnessKind: input.harness,
+                ...(input.model !== undefined
+                  ? remote
+                    ? { harnessModel: input.model || null }
+                    : { model: input.model }
+                  : // Another harness without a model: the previous executor's model doesn't carry over.
+                    input.harness !== row.harnessKind
+                    ? { harnessModel: null }
+                    : {}),
+                ...fallback,
+                // As in PATCH: a new model turns off an advisor that no longer holds for it.
+                ...(remote ? {} : advisorColumns(input.model ?? row.model, undefined, row)),
+                updatedAt: now(),
+              }
+            : { ...fallback, updatedAt: now() },
+        )
+        .where(remote || input.model === undefined ? eq(agents.id, row.id) : samePair(row))
+        .returning();
+      if (!saved) throw pairChanged();
+      return saved;
+    };
+    // A new model for the API is checked against the agent's key with the keys held; nothing else here depends on them.
+    const updated =
+      newModel === null
+        ? await write(db)
+        : await withKeysHeld(deps, me.workspaceId, async (held) => {
+            await requireModelRuns(deps, row, newModel, held);
+            return write(held.tx);
+          });
     return c.json(await harnessView(deps, updated, me.userId));
   });
 
@@ -810,6 +850,8 @@ export function registerAgents(app: Hono<AppEnv>) {
       .where(and(eq(credentials.id, id), eq(credentials.workspaceId, me.workspaceId)));
     if (!row) throw notFound("Credential not found");
     await db.transaction(async (tx) => {
+      // After an agent save that holds the keys, before any that comes later (`withKeysHeld`).
+      await holdWorkspaceKeys(tx, me.workspaceId, "no key update");
       await tx
         .update(agents)
         .set({ credentialId: null })

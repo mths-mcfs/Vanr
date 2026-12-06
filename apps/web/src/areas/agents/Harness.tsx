@@ -15,8 +15,18 @@ const DEFAULT_MODEL = "harness-default";
 
 export function Harness({ agent, workspaceId, rights }: Props) {
   const t = useMessages("agents");
+  const outcome = useOutcome();
   const args = { workspaceId, agentId: agent.id };
   const runtime = useApiQuery("getAgentRuntime", args);
+  // Here, not in the choices: a saved harness remounts them, and the toast and the pending state outlive that.
+  const save = useApiMutation("setAgentRuntime", {
+    invalidates: () => [
+      { method: "getAgentRuntime" as const, args },
+      { method: "getAgent" as const, args },
+    ],
+    onSuccess: () => outcome.done(t("harness.saved")),
+    onError: outcome.failed,
+  });
   let body: ReactNode;
   if (runtime.isPending) body = <PartLoading />;
   else if (runtime.isError)
@@ -26,8 +36,9 @@ export function Harness({ agent, workspaceId, rights }: Props) {
   else
     body = (
       <Choices
-        key={`${runtime.data.harness}:${runtime.data.resolvedModel}`}
+        key={runtime.data.harness}
         runtime={runtime.data}
+        save={save}
         agent={agent}
         workspaceId={workspaceId}
         rights={rights}
@@ -40,20 +51,25 @@ export function Harness({ agent, workspaceId, rights }: Props) {
   );
 }
 
-function Choices({ runtime, agent, workspaceId, rights }: Props & { runtime: AgentHarness }) {
+type Save = ReturnType<typeof useApiMutation<"setAgentRuntime">>;
+
+function Choices({
+  runtime,
+  agent,
+  workspaceId,
+  rights,
+  save,
+}: Props & { runtime: AgentHarness; save: Save }) {
   const t = useMessages("agents");
-  const outcome = useOutcome();
   const args = { workspaceId, agentId: agent.id };
-  const save = useApiMutation("setAgentRuntime", {
-    invalidates: () => [
-      { method: "getAgentRuntime" as const, args },
-      { method: "getAgent" as const, args },
-    ],
-  });
   const [asking, setAsking] = useState<HarnessKind | null>(null);
   const option = (kind: HarnessKind) => runtime.options.find((candidate) => candidate.kind === kind);
   const current = option(runtime.harness);
   const remote = runtime.harness !== "model";
+  // The harness's default is offered once, under its own name: the runner's list has it too, as an empty model.
+  const executorModels = (current?.models ?? []).filter(
+    (model) => model.value !== "" && model.value !== current?.defaultModel,
+  );
   // What the agent's key runs, nothing without one. A saved model left behind by a key change still shows.
   const runs = option("model")?.models ?? [];
   const stale = !runs.some((model) => model.value === agent.model);
@@ -62,11 +78,7 @@ function Choices({ runtime, agent, workspaceId, rights }: Props & { runtime: Age
     model?: string;
     fallback?: boolean;
     agreeToPlanTerms?: boolean;
-  }) =>
-    save.mutate(
-      { ...args, body },
-      { onSuccess: () => outcome.done(t("harness.saved")), onError: outcome.failed },
-    );
+  }) => save.mutate({ ...args, body });
   const pick = (kind: HarnessKind) => {
     if (kind === runtime.harness) return;
     if (kind === "model") send({ harness: "model" });
@@ -104,14 +116,18 @@ function Choices({ runtime, agent, workspaceId, rights }: Props & { runtime: Age
         <>
           <Field label={t("harness.model")} hint={t("harness.modelHint")}>
             <Select
-              value={runtime.resolvedModel === current?.defaultModel ? DEFAULT_MODEL : runtime.resolvedModel}
+              value={
+                runtime.resolvedModel === "" || runtime.resolvedModel === current?.defaultModel
+                  ? DEFAULT_MODEL
+                  : runtime.resolvedModel
+              }
               disabled={!rights.editAll || save.isPending}
               onValueChange={(model) =>
                 send({ harness: runtime.harness, model: model === DEFAULT_MODEL ? "" : model })
               }
             >
               <SelectItem value={DEFAULT_MODEL}>{t("harness.defaultModel")}</SelectItem>
-              {(current?.models ?? []).map((model) => (
+              {executorModels.map((model) => (
                 <SelectItem key={model.value} value={model.value}>
                   {model.label}
                 </SelectItem>
@@ -162,16 +178,7 @@ function Choices({ runtime, agent, workspaceId, rights }: Props & { runtime: Age
           if (asking === null) return;
           save.mutate(
             { ...args, body: { harness: asking, agreeToPlanTerms: true } },
-            {
-              onSuccess: () => {
-                outcome.done(t("harness.saved"));
-                setAsking(null);
-              },
-              onError: (error) => {
-                outcome.failed(error);
-                setAsking(null);
-              },
-            },
+            { onSettled: () => setAsking(null) },
           );
         }}
       />
