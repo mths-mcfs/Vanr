@@ -195,6 +195,69 @@ describe("a key revoked right before the agent's write", () => {
   );
 });
 
+describe("back to the model, and an installation with no key of its own", () => {
+  /** The agent on Claude Code, its model for the API left saved, as a switch to a runner leaves it. */
+  const onRunner = (agentId: string) =>
+    server.deps.db.update(agents).set({ harnessKind: "claude_code" }).where(eq(agents.id, agentId));
+  const toModel = (client: Api, workspaceId: string, agentId: string) =>
+    client.setAgentRuntime({ workspaceId, agentId, body: { harness: "model" } });
+
+  test(
+    "coming back from a runner, the saved model stays if the key still runs it, else its provider's default takes over",
+    async () => {
+      const { client, workspaceId, primary, revoke, create } = await team();
+      const id = await primary("openai");
+      const { id: agentId } = await create("lia", { model: "gpt-6-luna" });
+      await onRunner(agentId);
+      expect((await toModel(client, workspaceId, agentId)).resolvedModel).toBe("gpt-6-luna");
+
+      // The OpenAI key goes right before the switch writes: the installation's Anthropic key answers now.
+      await onRunner(agentId);
+      const ran = revokedFirst(() => revoke(id));
+      const back = await toModel(client, workspaceId, agentId);
+      expect(ran.yes).toBe(true);
+      expect([back.harness, back.resolvedModel]).toEqual(["model", "claude-haiku-5-5"]);
+      expect((await agentRow(agentId))?.model).toBe("claude-haiku-5-5");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "with no key answering, a model of the provider that just lost its key is refused; a new agent still starts",
+    async () => {
+      const { config } = server.deps;
+      const installed = config.model;
+      config.model = { provider: "workspace_only" };
+      try {
+        const { client, workspaceId, primary, revoke, create } = await team();
+        // Nothing answers yet: a new agent starts on the model it always starts on.
+        expect((await create("bea")).model).toBe("claude-haiku-5-5");
+        const id = await primary("openai");
+        const { id: agentId } = await create("lia", { model: "gpt-6-luna" });
+
+        let ran = revokedFirst(() => revoke(id));
+        const pick = client.setAgentRuntime({
+          workspaceId,
+          agentId,
+          body: { harness: "model", model: "gpt-6.2-sol" },
+        });
+        expect(await refusal(pick)).toEqual([400, "model"]);
+        expect(ran.yes).toBe(true);
+
+        const again = await primary("openai");
+        ran = revokedFirst(() => revoke(again));
+        const edit = client.updateAgent({ workspaceId, agentId, body: { model: "gpt-6.2-sol" } });
+        expect(await refusal(edit)).toEqual([400, "model"]);
+        expect(ran.yes).toBe(true);
+        expect((await agentRow(agentId))?.model).toBe("gpt-6-luna");
+      } finally {
+        config.model = installed;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+});
+
 describe("a key revoked while the agent's write is open", () => {
   test(
     "the agent is saved, then the revocation takes it off the key",

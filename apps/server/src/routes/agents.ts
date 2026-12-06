@@ -64,10 +64,10 @@ import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
 import {
+  answeringProvider,
   credentialProvidersOf,
   defaultModelOf,
   holdWorkspaceKeys,
-  modelProviderOf,
   platformKeyAvailable,
   type TestModelCheck,
 } from "../models";
@@ -165,6 +165,23 @@ async function withKeysHeld<T>(
   });
 }
 
+/**
+ * Whose models the agent may take, read with the keys held: the provider that answers it, or, when none does, the one a
+ * new agent starts on (Anthropic's), so a key that just went away doesn't let its provider's models in. Null when the
+ * test model answers: it runs any.
+ */
+async function allowedProvider(
+  deps: AppDeps,
+  payer: Pick<AgentRow, "workspaceId" | "credentialId">,
+  held: KeysHeld,
+) {
+  const provider = await answeringProvider(deps, payer, held);
+  return provider === "any" ? null : (provider ?? "anthropic");
+}
+
+const modelRunsOn = (provider: string | null, model: string) =>
+  provider === null || findModel(model)?.provider === provider;
+
 /** A credential only runs its own provider's models: the pair is refused here, before a run fails on it. */
 async function requireModelRuns(
   deps: AppDeps,
@@ -172,8 +189,8 @@ async function requireModelRuns(
   model: string,
   held: KeysHeld,
 ) {
-  const provider = await modelProviderOf(deps, payer, held);
-  if (provider && findModel(model)?.provider !== provider)
+  const provider = await allowedProvider(deps, payer, held);
+  if (!modelRunsOn(provider, model))
     throw badRequest("The agent's credential does not run this model", { field: "model", provider });
 }
 
@@ -423,7 +440,7 @@ export function registerAgents(app: Hono<AppEnv>) {
         await requireCredential(tx, me.workspaceId, input.credentialId);
         const model =
           input.model ??
-          utilityModel((await modelProviderOf(c.get("deps"), payer, held)) ?? "anthropic", DEFAULT_MODEL);
+          utilityModel((await allowedProvider(c.get("deps"), payer, held)) ?? "anthropic", DEFAULT_MODEL);
         await requireModelRuns(c.get("deps"), payer, model, held);
         const advised = advisorColumns(model, input.advisor, null);
         const [created] = await tx
@@ -727,9 +744,12 @@ export function registerAgents(app: Hono<AppEnv>) {
       const ok = remote ? executorModelOk(input.harness as Executor, input.model) : !!findModel(input.model);
       if (!ok) throw badRequest("Unknown model", { field: "model" });
     }
-    const newModel = !remote && input.model !== undefined && input.model !== row.model ? input.model : null;
+    // The model the API will run, when it changes: a new one, or the saved one coming back with the harness.
+    const toApi =
+      !remote &&
+      (input.harness !== row.harnessKind || (input.model !== undefined && input.model !== row.model));
     const fallback = input.fallback !== undefined ? { harnessFallback: input.fallback } : {};
-    const write = async (tx: Db) => {
+    const write = async (tx: Db, apiModel?: string) => {
       const [saved] = await tx
         .update(agents)
         .set(
@@ -738,34 +758,41 @@ export function registerAgents(app: Hono<AppEnv>) {
           can(me.role, "manage_agents")
             ? {
                 harnessKind: input.harness,
-                ...(input.model !== undefined
-                  ? remote
-                    ? { harnessModel: input.model || null }
-                    : { model: input.model }
+                ...(remote && input.model !== undefined
+                  ? { harnessModel: input.model || null }
                   : // Another harness without a model: the previous executor's model doesn't carry over.
-                    input.harness !== row.harnessKind
+                    input.model === undefined && input.harness !== row.harnessKind
                     ? { harnessModel: null }
                     : {}),
+                ...(apiModel !== undefined ? { model: apiModel } : {}),
                 ...fallback,
                 // As in PATCH: a new model turns off an advisor that no longer holds for it.
-                ...(remote ? {} : advisorColumns(input.model ?? row.model, undefined, row)),
+                ...(remote ? {} : advisorColumns(apiModel ?? row.model, undefined, row)),
                 updatedAt: now(),
               }
             : { ...fallback, updatedAt: now() },
         )
-        .where(remote || input.model === undefined ? eq(agents.id, row.id) : samePair(row))
+        .where(apiModel === undefined ? eq(agents.id, row.id) : samePair(row))
         .returning();
       if (!saved) throw pairChanged();
       return saved;
     };
-    // A new model for the API is checked against the agent's key with the keys held; nothing else here depends on them.
-    const updated =
-      newModel === null
-        ? await write(db)
-        : await withKeysHeld(deps, me.workspaceId, async (held) => {
-            await requireModelRuns(deps, row, newModel, held);
-            return write(held.tx);
-          });
+    // The API's model is checked against the agent's key with the keys held; nothing else here depends on them. Back
+    // from a runner without a model, a saved one the key no longer runs gives way to its provider's default, as on a
+    // new agent: refusing would leave no way back, the model's list only shows on this harness.
+    const updated = !toApi
+      ? await write(db)
+      : await withKeysHeld(deps, me.workspaceId, async (held) => {
+          if (input.model !== undefined) {
+            await requireModelRuns(deps, row, input.model, held);
+            return write(held.tx, input.model);
+          }
+          const provider = await allowedProvider(deps, row, held);
+          const kept = modelRunsOn(provider, row.model)
+            ? row.model
+            : utilityModel(provider ?? "anthropic", DEFAULT_MODEL);
+          return write(held.tx, kept);
+        });
     return c.json(await harnessView(deps, updated, me.userId));
   });
 

@@ -96,19 +96,25 @@ export const platformKeyAvailable = (deps: AppDeps) => deps.config.model.provide
 export type TestModelCheck = Awaited<ReturnType<AppDeps["testModelFor"]>>;
 
 /**
- * Whose models the agent can run on its credential. Null when none answers, or the test model does (it runs any).
- * Inside a transaction, `held` gives it and the test model's check, read before it opened.
+ * Who answers the agent's model: a provider, `any` when the test model does (it runs any model), null when nothing
+ * does. Inside a transaction, `held` gives it and the test model's check, read before it opened.
  */
-export async function modelProviderOf(
+export async function answeringProvider(
   deps: AppDeps,
   payer: Payer,
   held?: { tx: Db; testModel: TestModelCheck },
-): Promise<CredentialProvider | null> {
+): Promise<CredentialProvider | "any" | null> {
   const testModel = held?.testModel ?? (await deps.testModelFor(payer.workspaceId));
-  if (testModel({ credentialId: payer.credentialId, harnessKind: "model" })) return null;
+  if (testModel({ credentialId: payer.credentialId, harnessKind: "model" })) return "any";
   const cred = await credentialOf(held?.tx ?? deps.db, payer);
   if (cred) return cred.revokedAt ? null : cred.provider;
   return platformKeyAvailable(deps) ? "anthropic" : null;
+}
+
+/** Whose models the agent can run on its credential. Null when none answers, or the test model does (it runs any). */
+export async function modelProviderOf(deps: AppDeps, payer: Payer): Promise<CredentialProvider | null> {
+  const provider = await answeringProvider(deps, payer);
+  return provider === "any" ? null : provider;
 }
 
 /**
