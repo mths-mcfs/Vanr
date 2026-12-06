@@ -303,6 +303,61 @@ describe("two moves on their way at once", () => {
     expect(board.column("Done")).toContain("Iron");
     expect(stored(board, "Fold")).toBe("todo");
   });
+
+  test("of one card, to another column refused, then on within it: the second takes the column with it", async () => {
+    const { board, reads, answer, answerLast } = await twoMoves(
+      ["Fold", " {ArrowRight}{ArrowRight} "],
+      ["Fold", " {ArrowDown} "],
+    );
+    expect(board.column("Done")).toEqual(["Dry", "Fold"]);
+    board.server.force("updateBaseRow", failed, 1);
+    await answer();
+    expect(await screen.findByText("The change was not saved")).toBeDefined();
+    // Moved below Dry, it only names its neighbor: the column the first one was taking goes with it.
+    expect(board.updates()[1]).toEqual({
+      rowId: board.id("Fold"),
+      props: { status: "done" },
+      afterId: board.id("Dry"),
+      beforeId: undefined,
+    });
+    answerLast();
+    await waitFor(() => expect(stored(board, "Fold")).toBe("done"));
+    expect(board.column("Done")).toEqual(["Dry", "Fold"]);
+    expect(board.column("To do")).toEqual(["Wash", "Iron"]);
+    reads.release();
+  });
+
+  test("of one card that someone else moved meanwhile, both refused: it is back where they put it", async () => {
+    const board = await openBoard();
+    const sending = board.server.hold("updateBaseRow");
+    await board.keys("Fold", " {ArrowRight} ");
+    await waitFor(() => expect(board.updates()).toHaveLength(1));
+    // Someone else puts Fold in Done before the first move gets there, and the board hears of it.
+    const fold = board.tasks.rows.find((row) => row.id === board.id("Fold"));
+    if (fold === undefined) throw new Error("no Fold");
+    fold.props.status = "done";
+    fold.version += 1;
+    act(() =>
+      board.server.emit("workspace_birchwood", {
+        type: "base.rows",
+        baseId: board.tasks.id,
+        tableId: board.tasks.table.id,
+      }),
+    );
+    await waitFor(() => expect(board.column("Done")).toContain("Fold"));
+    // From there the person moves it back to Doing; then the rows are not asked again in time.
+    await board.keys("Fold", " {ArrowLeft} ");
+    expect(board.column("Doing")).toEqual(["Fold"]);
+    const reads = board.server.hold("createBaseTableQuery");
+    board.server.force("updateBaseRow", failed, 2);
+    sending.release();
+    await waitFor(() => expect(board.updates()).toHaveLength(2));
+    await waitFor(() => expect(board.column("Done")).toContain("Fold"));
+    expect(board.column("Doing")).toEqual([]);
+    expect(board.column("To do")).toEqual(["Wash", "Iron"]);
+    expect(stored(board, "Fold")).toBe("done");
+    reads.release();
+  });
 });
 
 describe("a board that can't keep both", () => {
