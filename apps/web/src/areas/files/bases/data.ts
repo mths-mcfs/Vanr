@@ -124,21 +124,46 @@ type Saves = {
   /** The last move in each table: a move names a neighbor, which has to be where the person saw it. */
   moves: Map<string, Promise<unknown>>;
   newest: Map<string, BaseRow>;
+  /** How many saves of each row, and of each table, have not been answered yet. */
+  open: { rows: Map<string, number>; tables: Map<string, number> };
+  /**
+   * The row as the server has it, while saves of it are on their way: as it was before the first of
+   * them, then as each answer gave it back. The last answer shows this one, so a failure never puts the
+   * row back where another save only showed it.
+   */
+  confirmed: Map<string, BaseRow>;
 };
 const savesByClient = new WeakMap<object, Saves>();
 /** Kept per client, so another sign-in (a new client) starts with nothing. */
 function savesOf(client: object): Saves {
   let saves = savesByClient.get(client);
   if (saves === undefined) {
-    saves = { pending: new Map(), moves: new Map(), newest: new Map() };
+    saves = {
+      pending: new Map(),
+      moves: new Map(),
+      newest: new Map(),
+      open: { rows: new Map(), tables: new Map() },
+      confirmed: new Map(),
+    };
     savesByClient.set(client, saves);
   }
   return saves;
 }
 
+/** Counts a save in or out; says how many are still open. */
+function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
+  const left = (open.get(key) ?? 0) + by;
+  if (left === 0) open.delete(key);
+  else open.set(key, left);
+  return left;
+}
+
 /**
  * Saves a row: shown at once, replaced by the server's answer; a conflict or failure undoes it and says why.
- * A row that moves shows at `position` until the server says where it is.
+ * A row that moves shows at `position` until the server says where it is. While newer saves of the row
+ * are on their way, an answer (even a failure) leaves what they show alone: the last one to answer
+ * shows the row as the server has it. The rows are asked again once no save of the table is on its
+ * way, so the answer never takes back what another save is still showing.
  */
 export function useSaveRow(workspaceId: string, baseId: string) {
   const client = useVanrClient();
@@ -149,29 +174,37 @@ export function useSaveRow(workspaceId: string, baseId: string) {
   const describe = useErrorMessage("files");
   return useCallback(
     (row: BaseRow, patch: BaseRowBody, position?: string): Promise<BaseRow | null> => {
-      const { pending, moves, newest } = savesOf(client);
-      const refetch = () => {
-        void queries.invalidateQueries({
-          queryKey: prefixKey(client, {
-            method: "createBaseTableQuery",
-            args: { workspaceId, tableId: row.tableId },
-          }),
-        });
-        void queries.invalidateQueries({
-          queryKey: prefixKey(client, { method: "getBaseRow", args: { workspaceId, rowId: row.id } }),
-        });
-      };
+      const { pending, moves, newest, open, confirmed } = savesOf(client);
       const latest = () => {
         const known = newest.get(row.id);
         return known !== undefined && known.version >= row.version ? known : row;
       };
       const before = latest();
+      if (tally(open.rows, row.id, 1) === 1) confirmed.set(row.id, before);
+      tally(open.tables, row.tableId, 1);
       if (patch.props !== undefined || position !== undefined)
         replace(row.tableId, {
           ...before,
           props: { ...before.props, ...patch.props },
           position: position ?? before.position,
         });
+      const settle = () => {
+        if (tally(open.rows, row.id, -1) === 0) {
+          const server = confirmed.get(row.id);
+          confirmed.delete(row.id);
+          if (server !== undefined) replace(row.tableId, server);
+          void queries.invalidateQueries({
+            queryKey: prefixKey(client, { method: "getBaseRow", args: { workspaceId, rowId: row.id } }),
+          });
+        }
+        if (tally(open.tables, row.tableId, -1) === 0)
+          void queries.invalidateQueries({
+            queryKey: prefixKey(client, {
+              method: "createBaseTableQuery",
+              args: { workspaceId, tableId: row.tableId },
+            }),
+          });
+      };
       const send = async (): Promise<BaseRow | null> => {
         const current = latest();
         try {
@@ -182,15 +215,14 @@ export function useSaveRow(workspaceId: string, baseId: string) {
             body: { ...patch, parentVersion: current.version },
           });
           newest.set(row.id, saved);
-          replace(row.tableId, saved);
-          refetch();
+          confirmed.set(row.id, saved);
           return saved;
         } catch (error) {
           newest.delete(row.id);
-          replace(row.tableId, current);
-          refetch();
           toast.push({ tone: "danger", title: t("base.saveFailed"), description: describe(error) });
           return null;
+        } finally {
+          settle();
         }
       };
       const moved = patch.afterId != null || patch.beforeId != null;

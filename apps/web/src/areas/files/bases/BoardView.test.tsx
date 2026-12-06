@@ -1,5 +1,6 @@
 // A board whose cards are moved from the keyboard: within a column, to the one beside it (also an empty
-// one), put back, refused by the server, and on boards where only one of the two can change.
+// one), put back, refused by the server, two at once of which one is refused, and on boards where only
+// one of the two can change.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { BasePropDef, BaseViewConfig } from "@vanr/contract";
@@ -192,6 +193,115 @@ describe("a card moved from the keyboard", () => {
           .map((row) => row.props[board.tasks.table.titlePropId]),
       ).toEqual(["Iron", "Wash", "Fold"]),
     );
+  });
+});
+
+describe("two moves on their way at once", () => {
+  const failed = { kind: "error", status: 500, code: "internal" } as const;
+  /** Fold to Doing, then on to Done before the first move is answered. */
+  const foldTwice: [[string, string], [string, string]] = [
+    ["Fold", " {ArrowRight} "],
+    ["Fold", " {ArrowRight} "],
+  ];
+  /** The column the server has a card in. */
+  const stored = (board: Awaited<ReturnType<typeof openBoard>>, name: string) => {
+    const title = board.tasks.table.titlePropId;
+    const row = board.tasks.rows.find((each) => each.props[title] === name);
+    return row?.props.status;
+  };
+  /** Moves of one card, or two, go out held: each answer comes when the test lets it. */
+  async function twoMoves(first: [string, string], second: [string, string]) {
+    const board = await openBoard();
+    // The rows are not asked again in time: what shows comes from the saves alone.
+    const reads = board.server.hold("createBaseTableQuery");
+    let sending = board.server.hold("updateBaseRow");
+    await board.keys(...first);
+    await waitFor(() => expect(board.updates()).toHaveLength(1));
+    await board.keys(...second);
+    // The second waits for the first, so it finds its neighbors in place.
+    expect(board.updates()).toHaveLength(1);
+    const asked = () => board.server.calls.filter((call) => call.method === "createBaseTableQuery").length;
+    const answer = async () => {
+      const sent = board.updates().length;
+      sending.release();
+      sending = board.server.hold("updateBaseRow");
+      await waitFor(() => expect(board.updates().length).toBeGreaterThan(sent));
+    };
+    const answerLast = () => sending.release();
+    return { board, reads, asked, answer, answerLast };
+  }
+
+  test("of one card, the first refused and the second saved: the card stays where the second put it", async () => {
+    const { board, reads, answer, answerLast } = await twoMoves(...foldTwice);
+    board.server.force("updateBaseRow", failed, 1);
+    expect(board.column("Done")).toContain("Fold");
+    await answer();
+    expect(await screen.findByText("The change was not saved")).toBeDefined();
+    // Not back in To do while the second is on its way.
+    expect(board.column("Done")).toContain("Fold");
+    expect(board.column("To do")).toEqual(["Wash", "Iron"]);
+    answerLast();
+    await waitFor(() => expect(stored(board, "Fold")).toBe("done"));
+    expect(board.column("Done")).toContain("Fold");
+    expect(board.column("Doing")).toEqual([]);
+    reads.release();
+    await waitFor(() => expect(board.column("To do")).toEqual(["Wash", "Iron"]));
+    expect(board.column("Done")).toContain("Fold");
+  });
+
+  test("of one card, both refused: it is back where the server has it, not where the first put it", async () => {
+    const { board, reads, answer, answerLast } = await twoMoves(...foldTwice);
+    board.server.force("updateBaseRow", failed, 2);
+    await answer();
+    expect(board.column("Done")).toContain("Fold");
+    answerLast();
+    await waitFor(() => expect(board.column("To do")).toEqual(["Wash", "Fold", "Iron"]));
+    expect(board.column("Doing")).toEqual([]);
+    expect(board.column("Done")).toEqual(["Dry"]);
+    expect(stored(board, "Fold")).toBe("todo");
+    reads.release();
+  });
+
+  test("of one card, the first saved and the second refused: it is where the first put it", async () => {
+    const { board, reads, answer, answerLast } = await twoMoves(...foldTwice);
+    // Only the second, the one to Done, is refused.
+    board.server.force(
+      "updateBaseRow",
+      failed,
+      1,
+      (params) => (params.props as { status?: string } | undefined)?.status === "done",
+    );
+    await answer();
+    expect(board.column("Done")).toContain("Fold");
+    answerLast();
+    expect(await screen.findByText("The change was not saved")).toBeDefined();
+    await waitFor(() => expect(board.column("Doing")).toEqual(["Fold"]));
+    expect(board.column("Done")).toEqual(["Dry"]);
+    expect(stored(board, "Fold")).toBe("doing");
+    reads.release();
+  });
+
+  test("of two cards, the first refused and the second saved: only the first goes back", async () => {
+    const { board, reads, asked, answer, answerLast } = await twoMoves(
+      ["Fold", " {ArrowRight}{ArrowRight} "],
+      ["Iron", " {ArrowRight}{ArrowRight} "],
+    );
+    reads.release();
+    board.server.force("updateBaseRow", failed, 1);
+    expect(board.column("Done")).toContain("Iron");
+    const before = asked();
+    await answer();
+    expect(await screen.findByText("The change was not saved")).toBeDefined();
+    expect(board.column("To do")).toEqual(["Wash", "Fold"]);
+    expect(board.column("Done")).toEqual(["Iron", "Dry"]);
+    // The rows are not asked again while Iron's move is on its way: their answer would take it back.
+    expect(asked()).toBe(before);
+    answerLast();
+    await waitFor(() => expect(stored(board, "Iron")).toBe("done"));
+    await waitFor(() => expect(asked()).toBeGreaterThan(before));
+    await waitFor(() => expect(board.column("To do")).toEqual(["Wash", "Fold"]));
+    expect(board.column("Done")).toContain("Iron");
+    expect(stored(board, "Fold")).toBe("todo");
   });
 });
 
