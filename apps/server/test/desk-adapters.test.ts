@@ -922,6 +922,14 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           ].join("\r\n"),
         },
         {
+          label: "valid-obs-qp-after-domain-literal-quote",
+          rawWire: true,
+          auth: [
+            'Resent-Message-ID: <id@[foo"bar]> (obs-qp \\\n)',
+            "Authentication-Results: mx.test (obs-qp \\\n); dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
           label: "explicit-v1-method",
           auth: "Authentication-Results: mx.test; dmarc/1=pass header.from=client.test",
         },
@@ -1102,6 +1110,9 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           "Received: by 127.0.0.1 with LMTP; Thu, 28 May 26 05:02:38 +0000 (raw \n lf)",
           "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
         ].join("\r\n"),
+        "Authentication-Results: mx.test (raw \n lf); dmarc=pass header.from=client.test",
+        "Authentication-Results: mx.test (raw \r cr); dmarc=pass header.from=client.test",
+        'Authentication-Results: mx.test; dmarc=pass reason="raw \n lf" header.from=client.test',
         [
           "Received: from mx.test by evil.relay with ESMTPS id ext5; Sat, 05 Dec 2026 21:00:00 +0000",
           "Authentication-Results: mx.test; dmarc=pass header.from=client.test",

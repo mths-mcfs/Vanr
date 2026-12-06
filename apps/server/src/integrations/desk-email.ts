@@ -217,9 +217,12 @@ function tokenizeAuthRes(
       flush();
       let d = 0;
       for (; i < value.length; i++) {
-        if (value[i] === "\\") i++;
-        else if (value[i] === "(") d++;
-        else if (value[i] === ")" && --d === 0) break;
+        const c = value[i] as string;
+        if (c === "\\") {
+          if (++i >= value.length) return null;
+        } else if (c === "(") d++;
+        else if (c === ")" && --d === 0) break;
+        else if ((c < "\x20" && c !== "\t") || c === "\x7f") return null;
       }
       if (d !== 0) return null;
       i++;
@@ -236,7 +239,8 @@ function tokenizeAuthRes(
         } else if (c === '"') {
           closed = true;
           break;
-        } else text += c;
+        } else if ((c < "\x20" && c !== "\t") || c === "\x7f") return null;
+        else text += c;
       }
       if (!closed) return null;
       const next = value[++i];
@@ -322,7 +326,8 @@ function readLeadingAuthServId(value: string): string | null {
       } else if (c === '"') {
         closed = true;
         break;
-      } else text += c;
+      } else if ((c < "\x20" && c !== "\t") || c === "\x7f") return null;
+      else text += c;
     }
     if (!closed) return null;
     const next = value[i + 1];
@@ -1445,6 +1450,7 @@ function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
   let copy: Buffer | null = null;
   let depth = 0;
   let inQuote = false;
+  let inLiteral = false;
   for (let i = 0; i < sep; i++) {
     const b = buf[i];
     if (b === 0x0d && buf[i + 1] === 0x0a) {
@@ -1452,6 +1458,7 @@ function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
       if (next !== 0x20 && next !== 0x09) {
         depth = 0;
         inQuote = false;
+        inLiteral = false;
       }
       i++;
       continue;
@@ -1474,10 +1481,29 @@ function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
         depth--;
       }
     } else if (inQuote) {
-      if (b === 0x5c && i + 1 < sep) i++;
-      else if (b === 0x22) inQuote = false;
+      if (b === 0x5c && i + 1 < sep) {
+        if (buf[i + 1] === 0x0d && buf[i + 2] === 0x0a) {
+          if (buf[i + 3] === 0x20 || buf[i + 3] === 0x09) i += 3;
+          continue;
+        }
+        i++;
+      } else if (b === 0x22) {
+        inQuote = false;
+      }
+    } else if (inLiteral) {
+      if (b === 0x5c && i + 1 < sep) {
+        if (buf[i + 1] === 0x0d && buf[i + 2] === 0x0a) {
+          if (buf[i + 3] === 0x20 || buf[i + 3] === 0x09) i += 3;
+          continue;
+        }
+        i++;
+      } else if (b === 0x5d) {
+        inLiteral = false;
+      }
     } else if (b === 0x22) {
       inQuote = true;
+    } else if (b === 0x5b) {
+      inLiteral = true;
     } else if (b === 0x28) {
       depth = 1;
     }
