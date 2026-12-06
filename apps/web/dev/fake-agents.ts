@@ -6,6 +6,7 @@
 // Never part of the production build.
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { findModel } from "@vanr/engine/models/catalog";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 export type FakeAgentRow = T.Agent & { workspaceId: string };
@@ -75,9 +76,10 @@ export const FAKE_MODELS: T.Model[] = [
   },
 ];
 
+// The label as the server finds it: its catalog has models the fake's list doesn't offer.
 const named = (id: string) => ({
   model: id,
-  modelLabel: FAKE_MODELS.find((model) => model.id === id)?.label ?? null,
+  modelLabel: findModel(id)?.label ?? FAKE_MODELS.find((model) => model.id === id)?.label ?? null,
 });
 
 export class FakeAgents {
@@ -515,7 +517,11 @@ export class FakeAgents {
         if (text(params.role) !== undefined) agent.role = text(params.role) as T.AgentRole;
         if (text(params.ownerUserId) !== undefined)
           agent.ownerUserId = text(params.ownerUserId) ?? agent.ownerUserId;
-        if (text(params.model) !== undefined) agent.model = text(params.model) ?? agent.model;
+        if (text(params.model) !== undefined) {
+          agent.model = text(params.model) ?? agent.model;
+          // As on the server: on the model harness, the answering model and its label follow the agent's model.
+          if (agent.harness.kind === "model") agent.harness = { ...agent.harness, ...named(agent.model) };
+        }
         if (params.audience !== undefined) agent.audience = params.audience as T.AgentAudience;
         if (params.appearance !== undefined) agent.appearance = params.appearance as T.AgentAppearance;
         return reply(200, this.plain(agent, scope.user.id));

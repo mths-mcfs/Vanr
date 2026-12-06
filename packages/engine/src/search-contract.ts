@@ -162,7 +162,8 @@ export function searchContract(
       const hits = await index.search(viewer, "delta", { limit: 500 });
       const got = new Set(hits.map((h) => h.source.id));
       expect(expected.filter((c) => !got.has(c.source.id)).map((c) => c.source.id)).toEqual([]);
-    });
+      // A cold Postgres on a CI runner can take longer than Bun's 5 s default.
+    }, 15_000);
 
     test("removing, deleting and going private drop the chunk at once", async () => {
       const world: AccessWorld = {
