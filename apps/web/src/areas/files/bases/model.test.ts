@@ -191,6 +191,16 @@ describe("filters and groups", () => {
     expect(groupKeyOf(def("date"), row({ p: { start: "9999-12-31T23:59:59.9999995Z" } }))).toBe(
       "10000-01-01",
     );
+    // Its year has no zero: the UTC day before 0001-01-01 is in 1 BC, written 0001.
+    expect(groupKeyOf(def("date"), row({ p: { start: "0001-01-01T00:30:00+01:00" } }))).toBe("0001-12-31");
+    const bc = row({ p: { start: "0001-01-01T00:30:59.9999995+01:00" } });
+    expect(shape(def("date"), [bc], [{ key: "0001-12-31", count: 1 }])).toEqual(["0001-12-31: 1 of 1"]);
+    // A yes-or-no formula that failed is no, as the server groups it.
+    const boolean = def("formula", {
+      formula: { expression: '1 / prop("Divisor") > 0', resultType: "boolean" },
+    });
+    const failed = row({}, { p: { err: "division_by_zero" } });
+    expect(shape(boolean, [failed], [{ key: "false", count: 1 }])).toEqual(["false: 1 of 1"]);
     // A formula that gives one person groups by that person.
     const formula = def("formula", { formula: { expression: 'prop("Creator")', resultType: "person" } });
     const own = row({}, { p: { type: "person", id: "usr_ana" } });

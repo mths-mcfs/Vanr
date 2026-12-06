@@ -13,7 +13,7 @@ import type {
   BaseViewConfig,
 } from "@vanr/contract";
 import { keyBetween } from "@vanr/engine/bases/position";
-import { dayOfText, filterKind, OPS_BY_KIND } from "@vanr/engine/bases/view";
+import { filterKind, OPS_BY_KIND } from "@vanr/engine/bases/view";
 import { previewFormula } from "@vanr/engine/formula";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
 import { parseIso, typeName } from "@vanr/engine/formula/values";
@@ -371,25 +371,28 @@ export function previewOf(
 export const typeKey = (type: string) => (type.startsWith("list") ? "list" : type);
 
 /**
- * The day the database puts a date's text on. It reads a second's fraction as a double and rounds it to
- * microseconds (half to even): .9999995 is the next second, which can be the next day, or year 10000.
+ * The day the database puts a date's text on: a day as written, or the UTC day of a time's instant. It reads
+ * a second's fraction as a double and rounds it to microseconds (half to even), so .9999995 is the next
+ * second, which can be the next day. Its year has no zero: 1 BC is 0001, and past 9999 it takes more digits.
  */
 function serverDay(text: string): string | null {
+  if (!text.includes("T")) return text.slice(0, 10);
   const fraction = /:\d{2}\.(\d+)/.exec(text)?.[1];
-  if (fraction === undefined || Number(`0.${fraction}`) * 1e6 < 999_999.5) return dayOfText(text);
+  const carry = fraction !== undefined && Number(`0.${fraction}`) * 1e6 >= 999_999.5;
   const at = parseIso(text.replace(/\.\d+/, ""));
   if (at === null) return null;
-  const next = new Date(at.ms + 1000);
-  const [month, day] = [next.getUTCMonth() + 1, next.getUTCDate()].map((n) => String(n).padStart(2, "0"));
-  return `${String(next.getUTCFullYear()).padStart(4, "0")}-${month}-${day}`;
+  const utc = new Date(at.ms + (carry ? 1000 : 0));
+  const year = utc.getUTCFullYear();
+  const [month, day] = [utc.getUTCMonth() + 1, utc.getUTCDate()].map((n) => String(n).padStart(2, "0"));
+  return `${String(year <= 0 ? 1 - year : year).padStart(4, "0")}-${month}-${day}`;
 }
 
 /** The group a row falls in, as the server keys it. No value is null. */
 export function groupKeyOf(def: BasePropDef, row: BaseRow): string | null {
-  const value = rawCell(def, row);
-  if (def.type === "creator" || def.type === "editor")
-    return isActor(value) ? `${value.type}:${value.id}` : null;
-  if (computedError(value) !== null) return null;
+  const raw = rawCell(def, row);
+  if (def.type === "creator" || def.type === "editor") return isActor(raw) ? `${raw.type}:${raw.id}` : null;
+  // A formula that failed has no value, and goes where no value goes: a checkbox's under false.
+  const value = computedError(raw) === null ? raw : null;
   switch (filterKind(def as PropDef)) {
     case "checkbox":
       return value === true ? "true" : "false";
