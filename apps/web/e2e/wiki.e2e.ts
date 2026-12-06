@@ -700,6 +700,20 @@ for (const colorScheme of ["light", "dark"] as const)
       for (const shape of await shapes.all())
         expect(await shape.evaluate(standsOut, by), drawn).toBeGreaterThanOrEqual(3);
     }
+    // A figure hidden, or one that can be seen through, hides what it draws: none of it stands out.
+    const legend = page.locator("figure svg .legend rect").first();
+    const figureOpacity = (opacity: string) =>
+      legend.evaluate((shape, value) => {
+        const figure = shape.closest("figure");
+        if (figure === null) throw new Error("the shape is in no figure");
+        figure.style.opacity = value;
+      }, opacity);
+    for (const opacity of ["0", "0.5"]) {
+      await figureOpacity(opacity);
+      expect(await legend.evaluate(standsOut, "stroke" as const), `figure at opacity ${opacity}`).toBe(1);
+    }
+    await figureOpacity("");
+    expect(await legend.evaluate(standsOut, "stroke" as const)).toBeGreaterThanOrEqual(3);
     // Eight tones in turns, the same on the list of people and on the task.
     const people = await page.locator("figure circle[class^=actor]").evaluateAll((dots) => {
       const probe = document.body.appendChild(document.createElement("i"));

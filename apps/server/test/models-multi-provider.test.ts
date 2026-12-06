@@ -66,6 +66,13 @@ const routed = (finish: string) => [
     usage: { prompt_tokens: 1000, completion_tokens: 100, is_byok: false, cost: 0.0013 },
   },
 ];
+/** A Gemini answer: 1000 tokens in, 100 out. */
+const gemini = [
+  {
+    candidates: [{ content: { role: "model", parts: [{ text: "Ok." }] }, finishReason: "STOP" }],
+    usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 100, totalTokenCount: 1100 },
+  },
+];
 const calls = (name: string, args: object) => {
   const item = { type: "function_call", id: "fc", call_id: "call_0", name, arguments: JSON.stringify(args) };
   return [
@@ -83,7 +90,9 @@ beforeAll(async () => {
   api = Bun.serve({
     port: 0,
     async fetch(req) {
-      sent.push({ key: req.headers.get("authorization"), body: await req.json() });
+      // Google sends its key in its own header.
+      const key = req.headers.get("authorization") ?? req.headers.get("x-goog-api-key");
+      sent.push({ key, body: await req.json() });
       const events = script.shift() ?? says("NONE");
       return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
         headers: { "content-type": "text/event-stream" },
@@ -93,7 +102,7 @@ beforeAll(async () => {
   server = await startTestServer({
     realModels: true,
     env: { ANTHROPIC_API_KEY: "sk-ant-installation" },
-    modelBaseUrls: { openai: api.url.origin, openrouter: api.url.origin },
+    modelBaseUrls: { openai: api.url.origin, google: api.url.origin, openrouter: api.url.origin },
   });
 }, SERVER_TEST_MS);
 afterAll(async () => {
@@ -164,15 +173,17 @@ describe("credentials and models", () => {
   test(
     "each provider's key is registered and read back, and its models show up and run on it only",
     async () => {
-      const { client, workspaceId, key } = await team();
+      const { client, workspaceId, key, post, support } = await team();
       const models = async () => (await client.listModels()).models;
       expect(new Set((await models()).map((m) => m.provider))).toEqual(new Set(["anthropic"]));
+      const keys = new Map<CredentialProvider, string>();
       for (const [provider, fallback, model] of [
         ["openai", "gpt-6-luna", "gpt-6.2-sol"],
         ["google", "gemini-3.8-flash", "gemini-4-neon"],
         ["openrouter", "openai/gpt-6-luna", "x-ai/grok-4.7"],
       ] as const) {
         const credential = await key(provider);
+        keys.set(provider, credential.id);
         expect(credential).toMatchObject({ provider, revokedAt: null });
         expect((await models()).filter((m) => m.provider === provider).map((m) => m.id)).toContain(model);
         const create = (handle: string, model?: string) =>
@@ -192,6 +203,15 @@ describe("credentials and models", () => {
         expect(await refusal(update({ credentialId: null }))).toEqual([400, "model"]);
         expect((await update({ credentialId: null, model: claude })).model).toBe(claude);
       }
+      // A Google turn runs on the workspace's Google key, against the local Gemini API.
+      await support("gem", { model: "gemini-4-neon", credentialId: keys.get("google") });
+      sent.length = 0;
+      script = [gemini];
+      const run = await post("@gem hi");
+      expect([run?.status, run?.outputTokens]).toEqual(["done", 100]);
+      expect(sent.map((s) => [s.key, Array.isArray(s.body.contents)])).toEqual([
+        ["sk-workspace-google", true],
+      ]);
       expect((await client.listCredentials({ workspaceId })).map((c) => c.provider)).toEqual([
         "openai",
         "google",
@@ -475,7 +495,7 @@ test(
       .select()
       .from(usageReservations)
       .where(eq(usageReservations.workspaceId, workspaceId));
-    expect(new Set(held.map((h) => h.status))).toEqual(new Set(["settled"]));
+    expect(held.map((h) => h.status)).toEqual(["settled"]);
   },
   SERVER_TEST_MS,
 );
@@ -511,7 +531,13 @@ test(
     const { id: agentId } = await support("lia", {});
     const saved = async () => {
       const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
-      return [row?.model, row?.budgetPerMonthUsd, row?.visibilityMode, row?.instructions];
+      return [
+        row?.model,
+        row?.budgetPerMonthUsd,
+        row?.visibilityMode,
+        row?.audienceUserIds,
+        row?.instructions,
+      ];
     };
     const before = await saved();
     const edit = () =>
@@ -537,7 +563,7 @@ test(
     const look = async () => seen.push(await saved());
     beforeWrite(look, look);
     await edit();
-    expect(seen).toEqual([before, ["claude-opus-5-5", 9, "people", "New."]]);
+    expect(seen).toEqual([before, ["claude-opus-5-5", 9, "people", [ana.user.id], "New."]]);
   },
   SERVER_TEST_MS,
 );

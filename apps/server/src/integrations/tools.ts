@@ -151,22 +151,45 @@ export function normalizeSchema(node: unknown, map = false): unknown {
   return out;
 }
 
-/** Every text of a published schema (names, descriptions, defaults, enum values): the model reads them with the tool. */
-function schemaTexts(schema: unknown): string[] {
+/** How deep the check walks into a published schema, and how many of its values it reads: past either, the rest
+ * goes unchecked and the tool says so. A chain of 50,000 nested lists is still read whole. */
+export const SCHEMA_MAX_DEPTH = 100_000;
+export const SCHEMA_MAX_NODES = 250_000;
+
+/** Every text of a published schema (names, descriptions, defaults, enum values): the model reads them with the tool.
+ * `partial` when a cap cut the walk short. */
+export function schemaTexts(schema: unknown): { texts: string[]; partial: boolean } {
   const texts: string[] = [];
   // A list instead of recursion: the server decides how deep its schema goes.
-  const nodes = [schema];
-  for (const node of nodes) {
+  const nodes: [unknown, number][] = [[schema, 0]];
+  // A value met twice is read once: a schema built with shared parts would otherwise be read once per path.
+  const seen = new Set<object>();
+  let partial = false;
+  // A wide value is cut where the list is full, so one list or object can't make the walk unbounded either.
+  const add = (child: unknown, depth: number) => {
+    if (nodes.length >= SCHEMA_MAX_NODES) {
+      partial = true;
+      return false;
+    }
+    nodes.push([child, depth]);
+    return true;
+  };
+  for (const [node, depth] of nodes) {
     if (typeof node === "string") texts.push(node);
-    else if (Array.isArray(node)) for (const child of node) nodes.push(child);
-    else if (node && typeof node === "object")
-      for (const [name, child] of Object.entries(node)) {
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (depth >= SCHEMA_MAX_DEPTH) partial = true;
+    else if (Array.isArray(node)) {
+      for (const child of node) if (!add(child, depth + 1)) break;
+    } else
+      for (const name in node) {
+        if (!Object.hasOwn(node, name)) continue;
         // A name has its words stuck together: `ignore_previous_instructions`.
         texts.push(name.replace(/[_-]+/g, " "));
-        nodes.push(child);
+        if (!add((node as Record<string, unknown>)[name], depth + 1)) break;
       }
   }
-  return texts;
+  return { texts, partial };
 }
 
 const PARTLY_CHECKED =
@@ -308,8 +331,12 @@ export function redactToolOutput(
 function toolDescription(conn: Pick<ConnectionRow, "label">, tool: ConnectionRow["tools"][number]) {
   const text = `[${conn.label}] ${tool.description || tool.label || tool.name}`;
   // A stop between them: two names in a row aren't a sentence.
-  const read = [text, ...schemaTexts(tool.inputSchema)].join(" .\n");
-  const notices = [injectionNotice("tool description", read), read.length > SCAN_MAX && PARTLY_CHECKED];
+  const { texts, partial } = schemaTexts(tool.inputSchema);
+  const read = [text, ...texts].join(" .\n");
+  const notices = [
+    injectionNotice("tool description", read),
+    (partial || read.length > SCAN_MAX) && PARTLY_CHECKED,
+  ];
   return [...notices, text].filter(Boolean).join(" ").slice(0, 1024);
 }
 
