@@ -499,19 +499,25 @@ export class FakeDesk {
         }
         b.version += 1;
         b.updatedAt = this.host.now().toISOString();
-        const nextWh = b.provider === "email_imap" ? "" : (rawWh ?? `whsec_${b.id}_v${b.version}`);
-        const nextVer = meta ? (rawVer ?? `vtok_${b.id}_v${b.version}`) : null;
         const curSec = this.secretsByBridge.get(b.id);
+        const storedWh =
+          b.provider === "email_imap"
+            ? ""
+            : meta
+              ? (rawWh ?? curSec?.webhookSecret ?? `whsec_${b.id}_seed`)
+              : (rawWh ?? `whsec_${b.id}_v${b.version}`);
+        const returnedWh = b.provider === "email_imap" ? "" : meta ? (rawWh ?? "") : storedWh;
+        const nextVer = meta ? (rawVer ?? `vtok_${b.id}_v${b.version}`) : null;
         if (b.provider !== "email_imap") {
           this.secretsByBridge.set(b.id, {
             apiToken: curSec?.apiToken ?? `api_${b.id}_seed_token`,
             ...(curSec?.clientToken ? { clientToken: curSec.clientToken } : {}),
-            webhookSecret: nextWh,
+            webhookSecret: storedWh,
             ...(nextVer ? { verifyToken: nextVer } : {}),
           });
         }
         this.host.emit(s.workspaceId, { type: "desk.bridge_updated", bridgeId: b.id });
-        return ok(200, secretsReply(b, nextWh, nextVer));
+        return ok(200, secretsReply(b, returnedWh, nextVer));
       }, true),
       listDeskConversations: within((s, p) => {
         const q = str(p.q)?.trim().toLowerCase();

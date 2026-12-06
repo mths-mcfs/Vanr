@@ -373,7 +373,7 @@ function RotateMetaDialog({
   bridge: T.DeskBridge;
   busy: boolean;
   onClose: () => void;
-  onSubmit: (body: { webhookSecret: string; verifyToken?: string }) => void;
+  onSubmit: (body: { webhookSecret?: string; verifyToken?: string }) => void;
 }) {
   const t = useMessages("desk");
   const common = useMessages("common");
@@ -383,11 +383,11 @@ function RotateMetaDialog({
   const verifyTrim = verifyToken.trim();
   const secretTooShort = secretTrim.length > 0 && secretTrim.length < MIN_SECRET_LEN;
   const verifyTooShort = verifyTrim.length > 0 && verifyTrim.length < MIN_SECRET_LEN;
-  const canRotate = secretTrim.length >= MIN_SECRET_LEN && !verifyTooShort;
+  const canRotate = !secretTooShort && !verifyTooShort;
   const submit = () => {
     if (!canRotate || busy) return;
     onSubmit({
-      webhookSecret: secretTrim,
+      ...(secretTrim ? { webhookSecret: secretTrim } : {}),
       ...(verifyTrim ? { verifyToken: verifyTrim } : {}),
     });
   };
@@ -424,10 +424,10 @@ function RotateMetaDialog({
           <TextField
             type="password"
             label={t("bridges.rotateMeta.secret")}
-            hint={t("bridges.dialog.webhookSecretHint")}
+            placeholder={t("bridges.dialog.webhookSecretKeep")}
+            hint={t("bridges.rotateMeta.secretHint")}
             error={secretTooShort ? t("bridges.dialog.secretMinLength") : undefined}
             value={webhookSecret}
-            required
             onChange={setWebhookSecret}
           />
           <TextField

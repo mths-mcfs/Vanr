@@ -63,9 +63,10 @@ describe("Atendimento (pt-BR)", () => {
     const igRow = within(list).getByText("Instagram @birchwoodprint").closest("li") as HTMLElement;
     await app.user.click(within(igRow).getByRole("button", { name: "Girar segredo" }));
     const rotateDialog = await screen.findByRole("dialog", { name: /Girar o segredo de Instagram/ });
-    expect(within(rotateDialog).getByLabelText("Novo App Secret da Meta")).toBeDefined();
-    expect(within(rotateDialog).getByRole("button", { name: "Girar segredo" }).hasAttribute("disabled")).toBe(
-      true,
-    );
+    const secretField = within(rotateDialog).getByLabelText("Novo App Secret da Meta (opcional)");
+    const rotateBtn = within(rotateDialog).getByRole("button", { name: "Girar segredo" });
+    expect(rotateBtn.hasAttribute("disabled")).toBe(false);
+    await app.user.type(secretField, "curto");
+    expect(rotateBtn.hasAttribute("disabled")).toBe(true);
   });
 });

@@ -113,8 +113,10 @@ export default {
   "bridges.rotateConfirm.title": "Rotate secret for {label}?",
   "bridges.rotateConfirm.body": "Update your provider webhook immediately with the new secret.",
   "bridges.rotateMeta.body":
-    "Enter the new Meta App Secret from your Meta App settings so incoming webhook signatures keep verifying.",
-  "bridges.rotateMeta.secret": "New Meta App Secret",
+    "Leave the Meta App Secret blank to rotate only the verify token and keep the saved App Secret, or enter a new App Secret from your Meta App settings.",
+  "bridges.rotateMeta.secret": "New Meta App Secret (optional)",
+  "bridges.rotateMeta.secretHint":
+    "Leave blank to keep the saved App Secret (at least 16 characters if provided).",
   "bridges.revokeConfirm.title": "Revoke {label}?",
   "bridges.revokeConfirm.body": "Incoming and outgoing delivery on this bridge will stop permanently.",
   "bridges.dialog.editTitle": "Edit {label}",

@@ -113,8 +113,10 @@ export default {
   "bridges.rotateConfirm.title": "Girar o segredo de {label}?",
   "bridges.rotateConfirm.body": "Atualize o webhook no provedor logo em seguida com o novo segredo.",
   "bridges.rotateMeta.body":
-    "Informe o novo App Secret das configurações do app na Meta para manter a validação das assinaturas do webhook.",
-  "bridges.rotateMeta.secret": "Novo App Secret da Meta",
+    "Deixe o App Secret da Meta em branco para girar apenas o token de verificação e manter o App Secret salvo, ou informe o novo App Secret das configurações do app na Meta.",
+  "bridges.rotateMeta.secret": "Novo App Secret da Meta (opcional)",
+  "bridges.rotateMeta.secretHint":
+    "Deixe em branco para manter o App Secret salvo (mínimo de 16 caracteres se informado).",
   "bridges.revokeConfirm.title": "Revogar {label}?",
   "bridges.revokeConfirm.body":
     "O recebimento e o envio por esta ponte serão encerrados de forma permanente.",

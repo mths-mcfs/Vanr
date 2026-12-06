@@ -91,6 +91,9 @@ export function StreamPane({
   const historyEpochRef = useRef(0);
   const reconcilingRef = useRef(false);
   const reconcileQueuedRef = useRef(false);
+  const reconcileAfterLatestRef = useRef(false);
+  const prevLatestIdsRef = useRef<Set<string>>(new Set());
+  const reconcileRef = useRef<(targetIds?: readonly string[]) => Promise<void>>(async () => {});
   const initialScrolledConvRef = useRef<string | null>(null);
   const nearBottomRef = useRef(true);
   const forceBottomRef = useRef(false);
@@ -124,6 +127,8 @@ export function StreamPane({
     historyEpochRef.current += 1;
     reconcilingRef.current = false;
     reconcileQueuedRef.current = false;
+    reconcileAfterLatestRef.current = false;
+    prevLatestIdsRef.current = new Set();
     initialScrolledConvRef.current = null;
     nearBottomRef.current = true;
     forceBottomRef.current = false;
@@ -142,6 +147,19 @@ export function StreamPane({
   useEffect(() => {
     const page = msgQuery.data;
     if (!page) return;
+    const nextLatestIds = new Set(page.messages.map((m) => m.id));
+    const prevLatestIds = prevLatestIdsRef.current;
+    const evictedUnsettled = messagesRef.current
+      .filter(
+        (m) =>
+          m.direction === "outbound" &&
+          prevLatestIds.has(m.id) &&
+          !nextLatestIds.has(m.id) &&
+          (m.deliveryStatus === "pending" || m.deliveryStatus === "sending" || m.deliveryStatus === "failed"),
+      )
+      .map((m) => m.id);
+    prevLatestIdsRef.current = nextLatestIds;
+    latestIdsRef.current = nextLatestIds;
     setHistory((prev) => {
       const base = prev.conversationId === conversationId ? prev : emptyHistory(conversationId);
       const nextById = new Map(base.byId);
@@ -153,6 +171,13 @@ export function StreamPane({
         syncedData: page,
       };
     });
+    const hadRealtime = reconcileAfterLatestRef.current;
+    reconcileAfterLatestRef.current = false;
+    if (evictedUnsettled.length > 0) {
+      void reconcileRef.current(evictedUnsettled);
+    } else if (hadRealtime) {
+      void reconcileRef.current();
+    }
   }, [conversationId, msgQuery.data]);
 
   const setDraftFor = (cid: string, targetMode: Mode, value: string) =>
@@ -297,8 +322,11 @@ export function StreamPane({
     }
   };
 
+  reconcileRef.current = reconcileOlderMessages;
+
   useRealtimeEvent("desk.conversation_updated", (event) => {
     if (event.payload.conversationId !== conversationId) return;
+    reconcileAfterLatestRef.current = true;
     void reconcileOlderMessages();
   });
 

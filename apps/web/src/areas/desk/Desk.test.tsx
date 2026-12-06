@@ -292,6 +292,71 @@ describe("Desk 3-pane workspace", () => {
       });
     });
     await waitFor(() => expect(within(msg3Article).getByText("Sent")).toBeDefined());
+
+    // Round 2 P2: failed row at the start of the latest page (msg_hist_06) evicted by an inbound message
+    // while a separate retry emits desk.conversation_updated during the in-flight latest-page refresh.
+    const m6 = server.desk.messages.find((m) => m.id === "msg_hist_06");
+    if (!m6) throw new Error("missing msg_hist_06");
+    m6.direction = "outbound";
+    m6.senderType = "person";
+    m6.deliveryStatus = "failed";
+    m6.deliveryError = "Boundary timeout";
+    await act(async () => {
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+    const msg6Article = within(timeline).getByText("Mensagem histórica 06").closest("article") as HTMLElement;
+    await within(msg6Article).findByRole("button", { name: "Retry" });
+
+    // Hold the next latest-page refetch while inbound msg 36 pushes msg_hist_06 off the latest 30 rows
+    // and a separate server-side retry settles msg_hist_06 to sent.
+    const heldRefresh = server.hold("listDeskMessages");
+    await act(async () => {
+      const ts = new Date(baseMs + 38 * 60_000).toISOString();
+      server.desk.messages.push({
+        id: "msg_hist_36",
+        workspaceId: WS,
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+        destinationEpoch: 1,
+        direction: "inbound",
+        senderType: "contact",
+        senderId: null,
+        senderName: "Camila Ferreira",
+        body: "Mensagem inbound 36",
+        attachments: [],
+        externalMessageId: "ext_msg_hist_36",
+        untrustedMeta: null,
+        deliveryStatus: "received",
+        deliveryAttempts: 0,
+        deliveryError: null,
+        runId: null,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      server.emit(WS, {
+        type: "desk.message_created",
+        conversationId: "conv_wa_1",
+        messageId: "msg_hist_36",
+      });
+      m6.deliveryStatus = "sent";
+      m6.deliveryError = null;
+      m6.updatedAt = new Date(baseMs + 39 * 60_000).toISOString();
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+    await act(async () => {
+      heldRefresh.release();
+    });
+    await within(timeline).findByText("Mensagem inbound 36");
+    await waitFor(() => expect(within(msg6Article).queryByRole("button", { name: "Retry" })).toBeNull());
+    await waitFor(() => expect(within(msg6Article).getByText("Sent")).toBeDefined());
   });
 
   test("opens timeline scrolled to latest message and preserves scroll anchor on Load earlier", async () => {
@@ -490,23 +555,49 @@ describe("Settings -> Bridges", () => {
     expect(createCall?.params.webhookSecret).toBe("meta-app-secret-0123456789abcdef");
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
-    // Rotate secret on Meta bridge prompts for New Meta App Secret instead of empty body.
+    // Rotate verify token only (leaving Meta App Secret blank) preserves saved signing secret.
     const row = screen.getByText("WhatsApp Cloud Oficial").closest("li") as HTMLElement;
+    await app.user.click(within(row).getByRole("button", { name: "Rotate secret" }));
+    const verifyOnlyDialog = await screen.findByRole("dialog", {
+      name: /Rotate secret for WhatsApp Cloud Oficial/,
+    });
+    const verifyOnlySubmit = within(verifyOnlyDialog).getByRole("button", { name: "Rotate secret" });
+    expect(verifyOnlySubmit.hasAttribute("disabled")).toBe(false);
+    await app.user.type(
+      within(verifyOnlyDialog).getByLabelText("Verify token (optional)"),
+      "meta-verify-only-0123456789abcdef",
+    );
+    await app.user.click(verifyOnlySubmit);
+
+    expect(await screen.findByText("meta-verify-only-0123456789abcdef")).toBeDefined();
+    expect(screen.queryByText(/Webhook secret:/)).toBeNull();
+    const verifyOnlyCall = app.server.calls.findLast((c) => c.method === "rotateDeskBridgeSecret");
+    expect(verifyOnlyCall?.params.webhookSecret).toBeUndefined();
+    expect(verifyOnlyCall?.params.verifyToken).toBe("meta-verify-only-0123456789abcdef");
+    const createdBridge = app.server.desk.bridges.find((b) => b.label === "WhatsApp Cloud Oficial");
+    expect(app.server.desk.secretsByBridge.get(createdBridge?.id ?? "")?.webhookSecret).toBe(
+      "meta-app-secret-0123456789abcdef",
+    );
+    await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
+
+    // Rotate secret on Meta bridge with explicit New Meta App Secret updates signing secret.
     await app.user.click(within(row).getByRole("button", { name: "Rotate secret" }));
     const rotateDialog = await screen.findByRole("dialog", {
       name: /Rotate secret for WhatsApp Cloud Oficial/,
     });
     const rotateSubmit = within(rotateDialog).getByRole("button", { name: "Rotate secret" });
+    await app.user.type(within(rotateDialog).getByLabelText("New Meta App Secret (optional)"), "short");
     expect(rotateSubmit.hasAttribute("disabled")).toBe(true);
+    await app.user.clear(within(rotateDialog).getByLabelText("New Meta App Secret (optional)"));
     await app.user.type(
-      within(rotateDialog).getByLabelText("New Meta App Secret"),
+      within(rotateDialog).getByLabelText("New Meta App Secret (optional)"),
       "meta-rotated-secret-abcdef0123456",
     );
     expect(rotateSubmit.hasAttribute("disabled")).toBe(false);
     await app.user.click(rotateSubmit);
 
     expect(await screen.findByText("meta-rotated-secret-abcdef0123456")).toBeDefined();
-    const rotCall = app.server.calls.find((c) => c.method === "rotateDeskBridgeSecret");
+    const rotCall = app.server.calls.findLast((c) => c.method === "rotateDeskBridgeSecret");
     expect(rotCall?.params.webhookSecret).toBe("meta-rotated-secret-abcdef0123456");
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
