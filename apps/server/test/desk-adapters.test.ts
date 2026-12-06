@@ -750,11 +750,23 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       const mail = await startMail();
       const acct = await connectMail(t.me, mail);
 
-      // Invalid accountRef hostnames rejected with 400; valid hostnames trimmed + lowercased.
-      for (const bad of ["not a host", "localhost", "127.0.0.1", "mx.test/path", "mx.test;evil"]) {
+      // Invalid accountRef hostnames (including RFC 1035 >63-octet labels) rejected with 400; 63-octet label succeeds.
+      const label63 = `${"a".repeat(63)}.test`;
+      const label64 = `${"a".repeat(64)}.test`;
+      for (const bad of [
+        "not a host",
+        "localhost",
+        "127.0.0.1",
+        "mx.test/path",
+        "mx.test;evil",
+        label64,
+        `mx.${"b".repeat(64)}`,
+      ]) {
         const r = await t.mkMail(acct.id, { accountRef: bad });
         expect([r.status, r.body.error?.params?.field]).toEqual([400, "accountRef"]);
       }
+      const ok63 = await t.mkMail(acct.id, { accountRef: label63, enabled: false });
+      expect([ok63.status, ok63.body.bridge.accountRef]).toEqual([201, label63]);
 
       // 1. Custom IMAP (preset: "other") WITHOUT accountRef MUST fail closed:
       // even with a top-level Authentication-Results, it neither joins an existing conversation nor auto-replies.
@@ -783,10 +795,19 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(unconfConvs.every((c) => c.externalKey.startsWith("email-unauth:"))).toBe(true);
       expect(mail.sent).toHaveLength(0);
 
-      // 2. PATCH accountRef binds trusted authserv-id (trimmed + lowercased) WITHOUT bumping destinationEpoch or resetting cursor!
-      const badPatch = await t.patchBr(bid, { accountRef: "bad host" });
-      expect([badPatch.status, badPatch.body.error?.params?.field]).toEqual([400, "accountRef"]);
+      // 2. PATCH accountRef rejects invalid & 64-octet labels, accepts 63-octet label, and binds trusted authserv-id
+      // (trimmed + lowercased) WITHOUT bumping destinationEpoch or resetting cursor!
+      for (const bad of ["bad host", label64]) {
+        const badPatch = await t.patchBr(bid, { accountRef: bad });
+        expect([badPatch.status, badPatch.body.error?.params?.field]).toEqual([400, "accountRef"]);
+      }
       const cursorBefore = (await brRow(bid))?.mailCursorJson;
+      const patch63 = await t.patchBr(bid, { accountRef: label63 });
+      expect([patch63.status, patch63.body.bridge.accountRef, patch63.body.bridge.destinationEpoch]).toEqual([
+        200,
+        label63,
+        1,
+      ]);
       const bound = await t.patchBr(bid, { accountRef: "  MX.Test  " });
       expect([bound.status, bound.body.bridge.accountRef, bound.body.bridge.destinationEpoch]).toEqual([
         200,
@@ -808,9 +829,29 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(mail.sent).toHaveLength(1);
       const rootAutoId = (await parseMail(mail.sent[0]?.raw ?? "")).messageId;
 
-      // 3. RFC 8601 quoted & unquoted `reason` AND trusted internal delivery Received hops above Authentication-Results
-      // MUST all authenticate, thread into the SAME conversation, and trigger opt-in auto-replies!
+      // 3. RFC 8601 quoted authserv-id, empty/quoted/unquoted reason, malformed foreign header ignored,
+      // explicit v1 method, and verified loopback / no-from local Received hops MUST all authenticate,
+      // thread into the SAME conversation, and trigger opt-in auto-replies!
       const validCases = [
+        {
+          label: "quoted-authserv-id",
+          auth: 'Authentication-Results: "mx.test"; dmarc=pass header.from=client.test',
+        },
+        {
+          label: "empty-quoted-reason",
+          auth: 'Authentication-Results: mx.test; dmarc=pass reason="" header.from=client.test',
+        },
+        {
+          label: "malformed-foreign-ignored",
+          auth: [
+            'Authentication-Results: foreign.relay; dkim=pass "unclosed',
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
+          label: "explicit-v1-method",
+          auth: "Authentication-Results: mx.test; dmarc/1=pass header.from=client.test",
+        },
         {
           label: "quoted-dmarc-reason",
           auth: 'Authentication-Results: mx.test; dmarc=pass reason="accepted by policy" header.from=client.test',
@@ -832,6 +873,27 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           auth: [
             "Received: by 127.0.0.1 (Dovecot, from userid 1000) with LMTP id mda1; Sat, 05 Dec 2026 21:00:00 +0000",
             'Authentication-Results: mx.test; dmarc=pass reason="accepted by policy" header.from=client.test',
+          ].join("\r\n"),
+        },
+        {
+          label: "no-from-local-lmtp",
+          auth: [
+            "Received: by 127.0.0.1 with LMTP; Sat, 05 Dec 2026 21:00:00 +0000",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
+          label: "verified-loopback-lmtp",
+          auth: [
+            "Received: from mx.test ([127.0.0.1]) by 127.0.0.1 with LMTP; Sat, 05 Dec 2026 21:00:00 +0000",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
+          label: "verified-ipv6-loopback-lmtp",
+          auth: [
+            "Received: from mx.test ([IPv6:::1]) by mx.test with LMTP; Sat, 05 Dec 2026 21:00:00 +0000",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
           ].join("\r\n"),
         },
         {
@@ -857,20 +919,27 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           auth: c.auth,
         });
       }
-      expect(await pollMail()).toBe(validCases.length);
+      let validIngested = 0;
+      for (let n = await pollMail(); n > 0; n = await pollMail()) validIngested += n;
+      expect(validIngested).toBe(validCases.length);
       await settle(server);
       expect((await convRows(bid)).length).toBe(convsBeforeValid);
       expect(mail.sent.length).toBe(sentBeforeValid + validCases.length);
       const rootBodies = (await t.msgsOf(rootConv.id)).map((m) => m.body);
       for (const c of validCases) expect(rootBodies).toContain(`[[reply:OK ${c.label}]]`);
 
-      // 4. Untrusted authserv-id, malformed authserv-id/reason, trusted dmarc=fail with reason,
-      // external ingress Received hop & spoofed EHLO MUST all fail closed (separate email-unauth:*, 0 auto-replies)!
+      // 4. Untrusted authserv-id, unknown RFC 8601 versions, malformed trusted header/reason, trusted dmarc=fail,
+      // unverified/malformed Received hops & spoofed EHLO MUST all fail closed (separate email-unauth:*, 0 auto-replies)!
       const rejectedCases = [
         "Authentication-Results: untrusted.relay; dmarc=pass header.from=client.test",
-        'Authentication-Results: "mx.test"; dmarc=pass header.from=client.test',
+        "Authentication-Results: mx.test 2; dmarc=pass header.from=client.test",
+        "Authentication-Results: mx.test; dmarc/2=pass header.from=client.test",
+        "Authentication-Results: mx.test; dkim/2=pass header.d=client.test",
         "Authentication-Results: mx.test v1; dmarc=pass header.from=client.test",
         "Authentication-Results: mx.test 1 extra; dmarc=pass header.from=client.test",
+        'Authentication-Results: " mx.test "; dmarc=pass header.from=client.test',
+        'Authentication-Results: mx.test; dmarc=pass "unclosed',
+        "Authentication-Results: mx.test; dmarc=pass action=none header.from=client.test",
         "Authentication-Results: sub.mx.test; dmarc=pass header.from=client.test",
         'Authentication-Results: mx.test; dkim=pass header.d=client.test; dmarc=fail reason="policy reject" header.from=client.test',
         'Authentication-Results: mx.test; dmarc=pass reason="a" reason="b" header.from=client.test',
@@ -888,7 +957,35 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
         ].join("\r\n"),
         [
+          "Received: from mx.test (mx.test [203.0.113.5]) by mx.test with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
           "Received: from mx.test ([203.0.113.9]) by mx.test with ESMTPS id ext4; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: from mx.test by mx.test with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: from [127.0.0.1] by mx.test with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: from mx.test ([10.0.0.1]) by mx.test with LMTP; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 with LMTP",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 with LMTP from attacker.evil; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 (unclosed with LMTP; Sat, 05 Dec 2026 21:00:00 +0000",
           "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
         ].join("\r\n"),
         [
@@ -919,67 +1016,205 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
     SERVER_TEST_MS,
   );
 
-  test("well-known hosted IMAP presets bind receiving-service trust and reject foreign relays", () => {
-    const check = (preset: string, rawHdrs: string, accountRef: string | null = null, imapHost?: string) => {
+  test("verified hosted IMAP presets match real-world Gmail, Fastmail, and Outlook layouts and fail closed on unverified presets", () => {
+    const check = (
+      preset: string,
+      rawHdrs: string,
+      accountRef: string | null = null,
+      imapHost?: string,
+      from = "joao@customer.example",
+    ) => {
       const trust = resolveMailAuthTrust({ accountRef }, { preset }, imapHost);
-      return isSenderAuthenticated(parseRawHeaders(`${rawHdrs}\r\n\r\n`), "joao@client.test", trust);
+      return isSenderAuthenticated(parseRawHeaders(`${rawHdrs}\r\n\r\n`), from, trust);
     };
 
-    // Unconfigured "other" fails closed.
-    expect(resolveMailAuthTrust({ accountRef: null }, { preset: "other" }, "127.0.0.1")).toBeNull();
-    expect(check("other", "Authentication-Results: mx.google.com; dmarc=pass header.from=client.test")).toBe(
-      false,
-    );
+    // Unconfigured "other" and unverified presets (icloud, yahoo, zoho) fail closed without explicit accountRef.
+    for (const preset of ["other", "icloud", "yahoo", "zoho"]) {
+      expect(resolveMailAuthTrust({ accountRef: null }, { preset })).toBeNull();
+      expect(
+        check(preset, "Authentication-Results: mx.provider.example; dmarc=pass header.from=customer.example"),
+      ).toBe(false);
+    }
+    // Explicit accountRef still works on any preset.
+    expect(
+      check(
+        "icloud",
+        "Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=customer.example",
+        "dmarc.icloud.com",
+      ),
+    ).toBe(true);
 
-    // Gmail trusts exact mx.google.com + internal google.com/gmail.com hops, rejects evil.example & sub.mx.google.com.
+    // Gmail: real-world Delivered-To + address-only IPv6 hop + single mx.google.com border ingress hop -> authenticates!
     expect(
       check(
         "gmail",
         [
-          "Received: from mail-internal.google.com by imap.gmail.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
-          'Authentication-Results: mx.google.com; dmarc=pass reason="policy ok" header.from=client.test',
+          "Delivered-To: support@gmail.com",
+          "Received: by 2002:a05:6000:1234:b0:123:4567:89ab with SMTP id x12csp123456; Sat, 05 Dec 2026 21:00:00 -0800 (PST)",
+          "X-Received: by 2002:a05:6000:5678:: with SMTP id y98mr12345; Sat, 05 Dec 2026 21:00:00 -0800 (PST)",
+          "Return-Path: <joao@customer.example>",
+          "Received: from mail.customer.example (mail.customer.example. [198.51.100.91]) by mx.google.com with ESMTPS id a1; Sat, 05 Dec 2026 21:00:00 -0800 (PST)",
+          "Authentication-Results: mx.google.com; dkim=pass header.i=@customer.example header.s=s1 header.b=abc; spf=pass smtp.mailfrom=joao@customer.example; dmarc=pass (p=REJECT) header.from=customer.example",
+          "Received: from origin.customer.example ([10.0.0.2]) by mail.customer.example with ESMTPS; Sat, 05 Dec 2026 20:59:59 +0000",
         ].join("\r\n"),
         null,
         "imap.gmail.com",
       ),
     ).toBe(true);
-    expect(check("gmail", "Authentication-Results: evil.example; dmarc=pass header.from=client.test")).toBe(
-      false,
-    );
     expect(
-      check("gmail", "Authentication-Results: sub.mx.google.com; dmarc=pass header.from=client.test"),
+      check(
+        "gmail",
+        [
+          "Delivered-To: support@gmail.com",
+          "Received: by 2002:a05:6000:1234:b0:123:4567:89ab with SMTP id x12csp123456; Sat, 05 Dec 2026 21:00:00 -0800 (PST)",
+          "Received: from mail.customer.example by mx.google.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 -0800 (PST)",
+          "Authentication-Results: mx.google.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
+    // Gmail rejects forged Authentication-Results below a SECOND external Received hop, unverified non-border hops, and foreign/sub authserv-id.
+    expect(
+      check(
+        "gmail",
+        [
+          "Delivered-To: support@gmail.com",
+          "Received: by 2002:a05:6000:1234:b0:123:4567:89ab with SMTP id x12csp123456; Sat, 05 Dec 2026 21:00:00 -0800 (PST)",
+          "Received: from relay.attacker.example ([198.51.100.2]) by mx.google.com with ESMTPS id g1; Sat, 05 Dec 2026 21:00:00 -0800 (PST)",
+          "Received: from origin.attacker.example ([198.51.100.3]) by relay.attacker.example with ESMTPS id r1; Sat, 05 Dec 2026 20:59:58 +0000",
+          "Authentication-Results: mx.google.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
     ).toBe(false);
     expect(
       check(
         "gmail",
         [
-          "Received: from spoof.evil by mx.google.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
-          "Authentication-Results: mx.google.com; dmarc=pass header.from=client.test",
+          "Received: from mail-internal.google.com by imap.gmail.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.google.com; dmarc=pass header.from=customer.example",
         ].join("\r\n"),
       ),
     ).toBe(false);
+    expect(
+      check("gmail", "Authentication-Results: evil.example; dmarc=pass header.from=customer.example"),
+    ).toBe(false);
+    expect(
+      check("gmail", "Authentication-Results: sub.mx.google.com; dmarc=pass header.from=customer.example"),
+    ).toBe(false);
 
-    // Other hosted presets: outlook, fastmail, icloud, yahoo, zoho.
-    const presetSamples: readonly [string, string, string][] = [
-      ["outlook", "mx1.mail.protection.outlook.com", "mbx1.prod.exchangelabs.com"],
-      ["fastmail", "in1-smtp.messagingengine.com", "imap1.fastmail.com"],
-      ["icloud", "dmarc.icloud.com", "imap.mail.me.com"],
-      ["yahoo", "mta101.mail.yahoo.com", "imap.mail.yahoo.com"],
-      ["zoho", "mx.zohomail.com", "imap.zoho.com"],
-    ];
-    for (const [preset, authServ, hopBy] of presetSamples) {
-      expect(
-        check(
-          preset,
-          [
-            `Received: by ${hopBy} with LMTP id 1; Sat, 05 Dec 2026 21:00:00 +0000`,
-            `Authentication-Results: ${authServ}; dmarc=pass header.from=client.test`,
-          ].join("\r\n"),
-        ),
-      ).toBe(true);
-      expect(check(preset, "Authentication-Results: evil.example; dmarc=pass header.from=client.test")).toBe(
-        false,
-      );
-    }
+    // Fastmail: documented Cyrus LMTPA local delivery trace with RFC 1918 10.x peer -> authenticates!
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from compute4.internal (compute4.nyi.internal [10.202.2.44])",
+          "  by sloti2d1t19 (Cyrus 3.1.6-731-g19d3b16-fmstable-20190627v1) with LMTPA;",
+          "  Tue, 16 Jul 2019 00:43:28 -0400",
+          "Authentication-Results: mail.messagingengine.com; dmarc=pass header.from=customer.example",
+          "Received: from mail.customer.example ([198.51.100.1]) by mx.fastmail.com with ESMTPS; Tue, 16 Jul 2019 00:43:27 -0400",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
+    // Fastmail rejects public IP in from comment, non-LMTP hops, and foreign authserv-id.
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from compute4.internal (compute4.nyi.internal [198.51.100.2])",
+          "  by sloti2d1t19 (Cyrus 3.1.6) with LMTPA; Tue, 16 Jul 2019 00:43:28 -0400",
+          "Authentication-Results: mail.messagingengine.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from compute4.internal (compute4.nyi.internal [10.202.2.44])",
+          "  by sloti2d1t19 with ESMTPS; Tue, 16 Jul 2019 00:43:28 -0400",
+          "Authentication-Results: mail.messagingengine.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from mail.customer.example ([198.51.100.1]) by mx.fastmail.com with ESMTPS; Tue, 16 Jul 2019 00:43:27 -0400",
+          "Authentication-Results: mail.messagingengine.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check("fastmail", "Authentication-Results: evil.example; dmarc=pass header.from=customer.example"),
+    ).toBe(false);
+
+    // Outlook / EOP: omitted authserv-id + dmarc action=none + compauth -> authenticates!
+    expect(
+      check(
+        "outlook",
+        [
+          "Authentication-Results: spf=pass (sender IP is 198.51.100.1) smtp.mailfrom=customer.example;",
+          "  dkim=pass (signature was verified) header.d=customer.example;",
+          "  dmarc=pass action=none header.from=customer.example;",
+          "  compauth=pass reason=100",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
+    // Outlook: explicit *.protection.outlook.com below verified internal Exchange Online hop -> authenticates!
+    expect(
+      check(
+        "outlook",
+        [
+          "Received: from fe1.prod.exchangelabs.com (10.167.241.36) by mbx1.prod.exchangelabs.com with Microsoft SMTP Server (version=TLS1_2) id 15.20.1; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx1.mail.protection.outlook.com; dmarc=pass action=none header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
+    // Outlook: rejects dmarc=fail, unverified/external Received hops, and foreign authserv-id; ignores malformed foreign above EOP result.
+    expect(
+      check(
+        "outlook",
+        "Authentication-Results: dkim=pass header.d=customer.example; dmarc=fail action=oreject header.from=customer.example",
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "outlook",
+        [
+          "Received: from fe1.prod.exchangelabs.com (203.0.113.5) by mbx1.prod.exchangelabs.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: spf=pass smtp.mailfrom=customer.example; dmarc=pass action=none header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "outlook",
+        [
+          "Received: from fe1.prod.exchangelabs.com by mbx1.prod.exchangelabs.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: spf=pass smtp.mailfrom=customer.example; dmarc=pass action=none header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "outlook",
+        [
+          "Received: from mail.customer.example ([198.51.100.1]) by mx1.mail.protection.outlook.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: spf=pass smtp.mailfrom=customer.example; dmarc=pass action=none header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check("outlook", "Authentication-Results: evil.example; dmarc=pass header.from=customer.example"),
+    ).toBe(false);
+    expect(
+      check(
+        "outlook",
+        [
+          'Authentication-Results: foreign.relay; dkim=pass "unclosed',
+          "Authentication-Results: spf=pass smtp.mailfrom=customer.example; dmarc=pass action=none header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
   });
 });

@@ -78,37 +78,24 @@ function replySubject(subject?: string | null): string {
   return !c ? "Re: (no subject)" : /^re(?:\[\d+\])?:/i.test(c) ? c : `Re: ${c}`;
 }
 
-const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+const SINGLE_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const isValidHostname = (v: string) => v.length <= 253 && DOMAIN_RE.test(v) && !isIPv4(v);
 
+export type MailAuthProfile = "custom" | "gmail" | "fastmail" | "outlook";
+
 export interface MailAuthTrust {
+  profile: MailAuthProfile;
   exactAuthServIds: readonly string[];
   authServSuffixes: readonly string[];
   internalHosts: readonly string[];
-  internalDomains: readonly string[];
-  allowLoopback: boolean;
 }
 
-type PresetTrust = Omit<MailAuthTrust, "internalHosts" | "allowLoopback">;
-const presetTrust = (
-  authServSuffixes: readonly string[],
-  internalDomains: readonly string[],
-  exactAuthServIds: readonly string[] = [],
-): PresetTrust => ({ exactAuthServIds, authServSuffixes, internalDomains });
-
+type PresetTrust = Omit<MailAuthTrust, "internalHosts">;
 const PRESET_AUTH_TRUST: Readonly<Record<string, PresetTrust>> = {
-  gmail: presetTrust([], ["google.com", "gmail.com"], ["mx.google.com"]),
-  outlook: presetTrust(
-    ["protection.outlook.com", "mail.protection.outlook.com", "outlook.com"],
-    ["outlook.com", "prod.exchangelabs.com", "protection.outlook.com", "outlook.office365.com"],
-  ),
-  fastmail: presetTrust(["messagingengine.com", "fastmail.com"], ["messagingengine.com", "fastmail.com"]),
-  icloud: presetTrust(["icloud.com", "me.com", "apple.com"], ["icloud.com", "me.com", "apple.com"]),
-  yahoo: presetTrust(
-    ["mail.yahoo.com", "yahoodns.net", "yahoo.com"],
-    ["mail.yahoo.com", "yahoodns.net", "yahoo.com"],
-  ),
-  zoho: presetTrust(["zohomail.com", "zoho.com"], ["zohomail.com", "zoho.com"]),
+  gmail: { profile: "gmail", exactAuthServIds: ["mx.google.com"], authServSuffixes: [] },
+  fastmail: { profile: "fastmail", exactAuthServIds: [], authServSuffixes: ["messagingengine.com"] },
+  outlook: { profile: "outlook", exactAuthServIds: [], authServSuffixes: ["protection.outlook.com"] },
 };
 
 export function normalizeEmailAuthServId(raw?: string | null): string | null {
@@ -120,14 +107,20 @@ export function normalizeEmailAuthServId(raw?: string | null): string | null {
 }
 
 function normalizeHopHost(raw: string): string | null {
-  let h = raw.trim().toLowerCase();
-  if (!h) return null;
-  if (h.startsWith("[") && h.endsWith("]")) {
-    h = h.slice(1, -1).trim();
-    if (h.startsWith("ipv6:")) h = h.slice(5);
+  const t = raw.trim().toLowerCase();
+  if (!t) return null;
+  if (t.startsWith("[") || t.endsWith("]")) {
+    if (!t.startsWith("[") || !t.endsWith("]")) return null;
+    let inner = t.slice(1, -1).trim();
+    if (inner.startsWith("ipv6:")) inner = inner.slice(5);
+    return isIPv4(inner) || isIPv6(inner) ? inner : null;
   }
-  if (h.endsWith(".")) h = h.slice(0, -1);
-  return h || null;
+  if (t.includes("[") || t.includes("]")) return null;
+  if (t.endsWith(".")) {
+    const stripped = t.slice(0, -1);
+    return stripped && !isIPv4(stripped) && !isIPv6(stripped) ? stripped : null;
+  }
+  return t;
 }
 
 export function resolveMailAuthTrust(
@@ -141,11 +134,10 @@ export function resolveMailAuthTrust(
     if (!isValidHostname(rawRef)) return null;
     const internalHosts = normImap && normImap !== rawRef ? [rawRef, normImap] : [rawRef];
     return {
+      profile: "custom",
       exactAuthServIds: [rawRef],
       authServSuffixes: [],
       internalHosts,
-      internalDomains: [],
-      allowLoopback: true,
     };
   }
   const preset = PRESET_AUTH_TRUST[account.preset?.trim().toLowerCase() ?? ""];
@@ -153,7 +145,6 @@ export function resolveMailAuthTrust(
   return {
     ...preset,
     internalHosts: normImap ? [normImap] : [],
-    allowLoopback: true,
   };
 }
 
@@ -187,18 +178,29 @@ export function parseRawHeaders(raw: string): RawHeader[] {
 }
 
 type AuthTok = { k: "a" | "q"; t: string } | { k: ";" };
-function tokenizeAuthRes(value: string): AuthTok[] | null {
+function tokenizeAuthRes(
+  value: string,
+  start = 0,
+  stopAtSemi = false,
+): { toks: AuthTok[]; semiIdx: number } | null {
   const toks: AuthTok[] = [];
-  let [i, atom] = [0, ""];
+  let [i, atom, semiIdx] = [start, "", -1];
   const flush = () => {
     if (atom) toks.push({ k: "a", t: atom });
     atom = "";
   };
   while (i < value.length) {
     const ch = value[i] as string;
-    if (ch === " " || ch === "\t" || ch === ";") {
+    if (ch === ";") {
       flush();
-      if (ch === ";") toks.push({ k: ";" });
+      if (stopAtSemi) {
+        semiIdx = i;
+        break;
+      }
+      toks.push({ k: ";" });
+      i++;
+    } else if (ch === " " || ch === "\t") {
+      flush();
       i++;
     } else if (ch === "(") {
       flush();
@@ -235,7 +237,7 @@ function tokenizeAuthRes(value: string): AuthTok[] | null {
     } else return null;
   }
   flush();
-  return toks;
+  return { toks, semiIdx };
 }
 
 function readAuthPair(seg: readonly AuthTok[], i: number) {
@@ -255,7 +257,7 @@ function readAuthPair(seg: readonly AuthTok[], i: number) {
 
 const domainAligned = (raw: string, dom: string, sub: boolean) => {
   const d = raw.trim().toLowerCase();
-  return DOMAIN_RE.test(d) && (d === dom || (sub && d.endsWith(`.${dom}`)));
+  return isValidHostname(d) && (d === dom || (sub && d.endsWith(`.${dom}`)));
 };
 const identityAligned = (raw: string, from: string, dom: string, sub: boolean, needAt: boolean) => {
   const v = raw.trim().toLowerCase();
@@ -264,50 +266,137 @@ const identityAligned = (raw: string, from: string, dom: string, sub: boolean, n
   return v.startsWith("@") ? domainAligned(v.slice(1), dom, sub) : v === from;
 };
 
-function parseAuthServId(seg0: readonly AuthTok[]): string | null {
-  if (seg0.length < 1 || seg0.length > 2) return null;
-  const [idTok, verTok] = seg0;
-  if (idTok?.k !== "a") return null;
-  if (verTok && (verTok.k !== "a" || !/^\d+$/.test(verTok.t))) return null;
-  const id = idTok.t.trim().toLowerCase();
-  return isValidHostname(id) ? id : null;
-}
-
 function authServMatches(authServId: string, trust: MailAuthTrust): boolean {
   if (trust.exactAuthServIds.includes(authServId)) return true;
   return trust.authServSuffixes.some((suf) => domainAligned(authServId, suf, true));
 }
 
-function isLoopbackHost(host: string): boolean {
-  if (host === "localhost" || host === "::1") return true;
-  if (isIPv4(host)) return host.startsWith("127.");
-  if (host.startsWith("::ffff:")) {
-    const v4 = host.slice(7);
-    return isIPv4(v4) && v4.startsWith("127.");
+function extractTrustedAuthSegs(value: string, trust: MailAuthTrust): "ignore" | "malformed" | AuthTok[][] {
+  const headRes = tokenizeAuthRes(value, 0, true);
+  if (!headRes || !headRes.toks.length) return "malformed";
+  const { toks: seg0, semiIdx } = headRes;
+
+  // Microsoft EOP omits `authserv-id;` on its own header and starts directly with `method=result`.
+  const firstPair = readAuthPair(seg0, 0);
+  if (
+    trust.profile === "outlook" &&
+    firstPair &&
+    !firstPair.quoted &&
+    /^[a-z0-9-]+(?:\/\d+)?$/i.test(firstPair.key) &&
+    /^[a-z0-9-]+$/i.test(firstPair.value)
+  ) {
+    if (semiIdx === -1) return [seg0];
+    const rest = tokenizeAuthRes(value, semiIdx + 1, false);
+    if (!rest) return "malformed";
+    const segs: AuthTok[][] = [seg0, []];
+    for (const tok of rest.toks) tok.k === ";" ? segs.push([]) : segs.at(-1)?.push(tok);
+    return segs;
   }
-  return isIPv6(host) && /^(?:0{1,4}:){7}0{0,3}1$/.test(host);
+
+  // Identify authserv-id before tokenizing the rest so malformed foreign headers never veto local results.
+  const idTok = seg0[0];
+  if (!idTok || (idTok.k !== "a" && idTok.k !== "q")) return "malformed";
+  const authServId = idTok.t.toLowerCase();
+  if (!isValidHostname(authServId) || !authServMatches(authServId, trust)) return "ignore";
+
+  // Trusted service matched: enforce RFC 8601 v1 syntax strictly and fail closed on any error.
+  if (seg0.length > 2) return "malformed";
+  const verTok = seg0[1];
+  if (verTok && (verTok.k !== "a" || verTok.t !== "1")) return "malformed";
+  if (semiIdx === -1) return "malformed";
+  const rest = tokenizeAuthRes(value, semiIdx + 1, false);
+  if (!rest) return "malformed";
+  const segs: AuthTok[][] = [[]];
+  for (const tok of rest.toks) tok.k === ";" ? segs.push([]) : segs.at(-1)?.push(tok);
+  return segs;
 }
 
-function isTrustedInternalHost(raw: string, trust: MailAuthTrust): boolean {
-  const host = normalizeHopHost(raw);
-  if (!host) return false;
-  if (trust.allowLoopback && isLoopbackHost(host)) return true;
-  if (trust.internalHosts.includes(host)) return true;
-  return trust.internalDomains.some((dom) => domainAligned(host, dom, true));
+function expandIPv6(ip: string): number[] | null {
+  if (!isIPv6(ip)) return null;
+  let s = ip.toLowerCase();
+  const lastColon = s.lastIndexOf(":");
+  const tail = s.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    if (!isIPv4(tail)) return null;
+    const [a, b, c, d] = tail.split(".").map(Number) as [number, number, number, number];
+    s = `${s.slice(0, lastColon + 1)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...left, ...Array<string>(missing).fill("0"), ...right].map((g) => Number.parseInt(g, 16));
+  return groups.length === 8 && groups.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff)
+    ? groups
+    : null;
 }
+
+function ipv4OctetsOf(ip: string): [number, number, number, number] | null {
+  if (isIPv4(ip)) {
+    const o = ip.split(".").map(Number);
+    return [o[0] as number, o[1] as number, o[2] as number, o[3] as number];
+  }
+  const g = expandIPv6(ip);
+  if (g && g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    return [(g[6] as number) >> 8, (g[6] as number) & 0xff, (g[7] as number) >> 8, (g[7] as number) & 0xff];
+  }
+  return null;
+}
+
+function isLoopbackIp(ip: string): boolean {
+  const v4 = ipv4OctetsOf(ip);
+  if (v4) return v4[0] === 127;
+  const g = expandIPv6(ip);
+  return Boolean(
+    g &&
+      g[0] === 0 &&
+      g[1] === 0 &&
+      g[2] === 0 &&
+      g[3] === 0 &&
+      g[4] === 0 &&
+      g[5] === 0 &&
+      g[6] === 0 &&
+      g[7] === 1,
+  );
+}
+
+function isPrivate10Ip(ip: string): boolean {
+  const v4 = ipv4OctetsOf(ip);
+  return Boolean(v4 && v4[0] === 10);
+}
+
+function isPrivateInternalIp(ip: string): boolean {
+  const v4 = ipv4OctetsOf(ip);
+  if (v4) {
+    return v4[0] === 10 || (v4[0] === 172 && v4[1] >= 16 && v4[1] <= 31) || (v4[0] === 192 && v4[1] === 168);
+  }
+  const g = expandIPv6(ip);
+  if (!g) return false;
+  const first = g[0] as number;
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+}
+
+const isLoopbackName = (host: string) =>
+  host === "localhost" || host === "localhost.localdomain" || host === "ip6-localhost";
 
 type ReceivedTok = { k: "w" | "c"; t: string };
-function tokenizeReceived(value: string): ReceivedTok[] | null {
+function splitReceived(value: string): { toks: ReceivedTok[]; datePart: string } | null {
   const toks: ReceivedTok[] = [];
-  let [i, word] = [0, ""];
+  let [i, word, semiIdx] = [0, "", -1];
   const flush = () => {
     if (word) toks.push({ k: "w", t: word });
     word = "";
   };
   while (i < value.length) {
     const ch = value[i] as string;
-    if (ch === ";") break;
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+    if (ch === ";") {
+      flush();
+      semiIdx = i;
+      break;
+    }
+    if (ch === " " || ch === "\t") {
       flush();
       i++;
     } else if (ch === "(") {
@@ -323,24 +412,82 @@ function tokenizeReceived(value: string): ReceivedTok[] | null {
         } else if (c === ")") {
           if (--depth === 0) break;
           text += c;
-        } else text += c;
+        } else if ((c < "\x20" && c !== "\t") || c === "\x7f") return null;
+        else text += c;
       }
       if (depth !== 0) return null;
       toks.push({ k: "c", t: text });
       i++;
     } else if (ch === ")") return null;
-    else {
+    else if (ch >= "\x21" && ch <= "\x7e") {
       word += ch;
       i++;
-    }
+    } else return null;
   }
-  flush();
-  return toks;
+  if (semiIdx === -1) return null;
+  return { toks, datePart: value.slice(semiIdx + 1) };
 }
 
-function parseReceivedHop(value: string): { from: string | null; fromComments: string[]; by: string } | null {
-  const toks = tokenizeReceived(value);
-  if (!toks?.length) return null;
+function stripRfcComments(raw: string): string | null {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i] as string;
+    if (ch === "(") {
+      let depth = 0;
+      for (; i < raw.length; i++) {
+        const c = raw[i] as string;
+        if (c === "\\") {
+          if (++i >= raw.length) return null;
+        } else if (c === "(") depth++;
+        else if (c === ")" && --depth === 0) break;
+        else if ((c < "\x20" && c !== "\t") || c === "\x7f") return null;
+      }
+      if (depth !== 0) return null;
+      out += " ";
+    } else if (ch === ")") return null;
+    else if ((ch < "\x20" && ch !== "\t") || ch === "\x7f") return null;
+    else out += ch;
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
+
+const RFC5322_DATE_RE =
+  /^(?:(?:mon|tue|wed|thu|fri|sat|sun)\s*,\s*)?(\d{1,2})\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{2}|\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s+([+-]\d{4}|ut|gmt|utc|[ecmp][sd]t)$/i;
+
+function isValidReceivedDate(raw: string): boolean {
+  const clean = stripRfcComments(raw);
+  if (!clean) return false;
+  const m = RFC5322_DATE_RE.exec(clean);
+  if (!m) return false;
+  const [day, hour, min, sec] = [
+    Number(m[1]),
+    Number(m[3]),
+    Number(m[4]),
+    m[5] !== undefined ? Number(m[5]) : 0,
+  ];
+  if (day < 1 || day > 31 || hour > 23 || min > 59 || sec > 60) return false;
+  const tz = m[6] as string;
+  if (tz.startsWith("+") || tz.startsWith("-")) {
+    const [tzH, tzM] = [Number(tz.slice(1, 3)), Number(tz.slice(3, 5))];
+    if (tzH > 23 || tzM > 59) return false;
+  }
+  return true;
+}
+
+const OPT_RECEIVED_KWS = new Set(["via", "with", "id", "for", "convert"]);
+const ALL_RECEIVED_KWS = new Set(["from", "by", "via", "with", "id", "for", "convert"]);
+
+interface ParsedReceivedHop {
+  from: string | null;
+  fromComments: string[];
+  by: string;
+  withProto: string | null;
+}
+
+function parseReceivedHop(value: string): ParsedReceivedHop | null {
+  const split = splitReceived(value);
+  if (!split?.toks.length || !isValidReceivedDate(split.datePart)) return null;
+  const { toks } = split;
   let i = 0;
   const skipC = (out?: string[]) => {
     while (i < toks.length && toks[i]?.k === "c") {
@@ -356,6 +503,8 @@ function parseReceivedHop(value: string): { from: string | null; fromComments: s
     skipC();
     if (toks[i]?.k !== "w") return null;
     from = (toks[i++] as ReceivedTok).t;
+    const lowFrom = from.toLowerCase();
+    if (lowFrom === "from" || lowFrom === "by") return null;
     skipC(fromComments);
   }
   if (toks[i]?.k !== "w" || toks[i]?.t.toLowerCase() !== "by") return null;
@@ -363,43 +512,172 @@ function parseReceivedHop(value: string): { from: string | null; fromComments: s
   skipC();
   if (toks[i]?.k !== "w") return null;
   const by = (toks[i++] as ReceivedTok).t;
+  const lowBy = by.toLowerCase();
+  if (lowBy === "from" || lowBy === "by") return null;
   skipC();
-  const nextKw = toks[i]?.k === "w" ? toks[i]?.t.toLowerCase() : "";
-  return nextKw === "from" || nextKw === "by" ? null : { from, fromComments, by };
-}
 
-function fromCommentsTrusted(comments: readonly string[], trust: MailAuthTrust): boolean {
-  for (const raw of comments) {
-    const parts = raw.trim().split(/\s+/).filter(Boolean);
-    if (!parts.length) continue;
-    const ipIdx = parts.findIndex((p) => {
-      if (p.startsWith("[") && p.endsWith("]")) return true;
-      const n = normalizeHopHost(p);
-      return Boolean(n && (isIPv4(n) || isIPv6(n)));
-    });
-    if (ipIdx === -1) continue;
-    const ipTok = parts[ipIdx] as string;
-    const prev = ipIdx > 0 ? parts[ipIdx - 1] : undefined;
-    if (prev && !prev.includes("=")) {
-      const prevLow = normalizeHopHost(prev) ?? "";
-      const loopbackAlias =
-        trust.allowLoopback &&
-        isTrustedInternalHost(ipTok, trust) &&
-        (prevLow === "localhost.localdomain" || prevLow === "ip6-localhost");
-      if (!loopbackAlias && !isTrustedInternalHost(prev, trust)) return false;
-      continue;
+  const seen = new Set<string>();
+  let withProto: string | null = null;
+  while (i < toks.length) {
+    skipC();
+    if (i >= toks.length) break;
+    if (toks[i]?.k !== "w") return null;
+    const kw = (toks[i++] as ReceivedTok).t.toLowerCase();
+    if (!OPT_RECEIVED_KWS.has(kw) || seen.has(kw)) return null;
+    seen.add(kw);
+    skipC();
+    const vals: string[] = [];
+    while (i < toks.length) {
+      if (toks[i]?.k === "c") {
+        i++;
+        continue;
+      }
+      const w = (toks[i] as ReceivedTok).t;
+      if (ALL_RECEIVED_KWS.has(w.toLowerCase())) break;
+      vals.push(w);
+      i++;
     }
-    const bracketed = ipTok.startsWith("[") && ipTok.endsWith("]");
-    if ((bracketed || !trust.internalDomains.length) && !isTrustedInternalHost(ipTok, trust)) return false;
+    if (!vals.length) return null;
+    const joined = vals.join(" ").toLowerCase();
+    if (kw === "with") {
+      if (vals.length === 1) {
+        if (!/^[a-z0-9-]+$/i.test(vals[0] as string)) return null;
+        withProto = joined;
+      } else if (joined === "microsoft smtp server") {
+        withProto = joined;
+      } else return null;
+    } else if (kw === "via") {
+      if (vals.length === 1) {
+        if (!/^[a-z0-9-]+$/i.test(vals[0] as string)) return null;
+      } else if (joined !== "frontend transport" && joined !== "mailbox transport") return null;
+    } else if (vals.length !== 1) return null;
   }
-  return true;
+  return { from, fromComments, by, withProto };
 }
 
-function isTrustedInternalReceived(value: string, trust: MailAuthTrust): boolean {
+function parseIpToken(raw: string): { kind: "ip"; ip: string } | { kind: "bad_bracket" } | null {
+  const t = raw.trim();
+  if (!t) return null;
+  if (t.startsWith("[")) {
+    const close = t.indexOf("]");
+    if (close <= 1) return { kind: "bad_bracket" };
+    const tail = t.slice(close + 1);
+    if (tail && !/^:\d{1,5}$/.test(tail)) return { kind: "bad_bracket" };
+    let inner = t.slice(1, close).trim().toLowerCase();
+    if (inner.startsWith("ipv6:")) inner = inner.slice(5);
+    return isIPv4(inner) || isIPv6(inner) ? { kind: "ip", ip: inner } : { kind: "bad_bracket" };
+  }
+  if (t.includes("[") || t.includes("]")) return { kind: "bad_bracket" };
+  const low = t.toLowerCase();
+  if (isIPv4(low)) return { kind: "ip", ip: low };
+  const v4Port = /^(\d+\.\d+\.\d+\.\d+):\d{1,5}$/.exec(low);
+  if (v4Port && isIPv4(v4Port[1] as string)) return { kind: "ip", ip: v4Port[1] as string };
+  const v6 = low.startsWith("ipv6:") ? low.slice(5) : low;
+  if (isIPv6(v6)) return { kind: "ip", ip: v6 };
+  return null;
+}
+
+function inspectFromComments(
+  comments: readonly string[],
+  allowIp: (ip: string) => boolean,
+  allowHost: (host: string) => boolean,
+): boolean {
+  let ipCount = 0;
+  for (const raw of comments) {
+    const parts = raw
+      .trim()
+      .split(/[\s,;()]+/)
+      .filter(Boolean);
+    for (const part of parts) {
+      let tok = part;
+      const eq = part.indexOf("=");
+      if (eq >= 0) {
+        const k = part.slice(0, eq).toLowerCase();
+        const v = part.slice(eq + 1);
+        if (k === "port" && /^\d{1,5}$/.test(v)) continue;
+        if (!v) return false;
+        tok = v;
+      }
+      const ipRes = parseIpToken(tok);
+      if (ipRes?.kind === "bad_bracket") return false;
+      if (ipRes?.kind === "ip") {
+        if (!allowIp(ipRes.ip)) return false;
+        ipCount++;
+        continue;
+      }
+      let hostTok = tok;
+      if (tok.includes("@")) {
+        const at = tok.indexOf("@");
+        if (at === 0 || at !== tok.lastIndexOf("@") || at === tok.length - 1) return false;
+        hostTok = tok.slice(at + 1);
+      }
+      const host = hostTok.toLowerCase().replace(/\.$/, "");
+      if (!host || !allowHost(host)) return false;
+    }
+  }
+  return ipCount > 0;
+}
+
+function canCrossReceivedHop(
+  value: string,
+  trust: MailAuthTrust,
+  state: { gmailIngressCrossed: boolean },
+): boolean {
   const hop = parseReceivedHop(value);
-  if (!hop || !isTrustedInternalHost(hop.by, trust)) return false;
+  if (!hop) return false;
+  const by = normalizeHopHost(hop.by);
+  if (!by) return false;
+
+  if (trust.profile === "gmail") {
+    if (state.gmailIngressCrossed) return false;
+    if (hop.from === null) return isIPv4(by) || isIPv6(by) || domainAligned(by, "google.com", true);
+    if (by === "mx.google.com" && normalizeHopHost(hop.from) !== null) {
+      state.gmailIngressCrossed = true;
+      return true;
+    }
+    return false;
+  }
+
+  if (trust.profile === "fastmail") {
+    if (hop.withProto !== "lmtp" && hop.withProto !== "lmtpa") return false;
+    const isFmHost = (h: string) =>
+      isLoopbackName(h) ||
+      isLoopbackIp(h) ||
+      isPrivate10Ip(h) ||
+      domainAligned(h, "internal", true) ||
+      domainAligned(h, "messagingengine.com", true) ||
+      domainAligned(h, "fastmail.com", true);
+    if (!((SINGLE_LABEL_RE.test(by) && !/^\d+$/.test(by)) || isFmHost(by))) return false;
+    if (hop.from === null) return true;
+    const from = normalizeHopHost(hop.from);
+    if (!from || !isFmHost(from)) return false;
+    return inspectFromComments(hop.fromComments, (ip) => isLoopbackIp(ip) || isPrivate10Ip(ip), isFmHost);
+  }
+
+  if (trust.profile === "outlook") {
+    const isMsHost = (h: string) =>
+      domainAligned(h, "prod.exchangelabs.com", true) || domainAligned(h, "outlook.com", true);
+    if (!isMsHost(by)) return false;
+    if (hop.from === null) return true;
+    const from = normalizeHopHost(hop.from);
+    if (!from || !(isMsHost(from) || isLoopbackName(from) || isLoopbackIp(from) || isPrivateInternalIp(from)))
+      return false;
+    return inspectFromComments(
+      hop.fromComments,
+      (ip) => isLoopbackIp(ip) || isPrivateInternalIp(ip),
+      (h) => isMsHost(h) || isLoopbackName(h),
+    );
+  }
+
+  // Explicit accountRef: strictly local no-from delivery or verified loopback-only handoff.
+  const isCustomBy = (h: string) => isLoopbackName(h) || isLoopbackIp(h) || trust.internalHosts.includes(h);
+  const isCustomFrom = (h: string) =>
+    isIPv4(h) || isIPv6(h) ? isLoopbackIp(h) : isLoopbackName(h) || trust.internalHosts.includes(h);
+  if (!isCustomBy(by)) return false;
   if (hop.from === null) return true;
-  return isTrustedInternalHost(hop.from, trust) && fromCommentsTrusted(hop.fromComments, trust);
+  const from = normalizeHopHost(hop.from);
+  if (!from || !isCustomFrom(from)) return false;
+  return inspectFromComments(hop.fromComments, isLoopbackIp, isCustomFrom);
 }
 
 /** Verifies aligned DMARC/DKIM pass from trusted Authentication-Results within the receiving service boundary. */
@@ -411,25 +689,24 @@ export function isSenderAuthenticated(
   if (!trust) return false;
   const normFrom = from.trim().toLowerCase();
   const fromDom = normFrom.slice(normFrom.lastIndexOf("@") + 1);
-  if (!DOMAIN_RE.test(fromDom)) return false;
+  if (!isValidHostname(fromDom)) return false;
+  const walkState = { gmailIngressCrossed: false };
   let [hasPass, dmarcFailed] = [false, false];
   for (const h of headers) {
     if (h.name === "received") {
-      if (!isTrustedInternalReceived(h.value, trust)) break;
+      if (!canCrossReceivedHop(h.value, trust, walkState)) break;
       continue;
     }
     if (h.name !== "authentication-results") continue;
-    const toks = tokenizeAuthRes(h.value);
-    if (!toks) return false;
-    const segs: AuthTok[][] = [[]];
-    for (const tok of toks) tok.k === ";" ? segs.push([]) : segs.at(-1)?.push(tok);
-    if (segs.length < 2) continue;
-    const authServId = parseAuthServId(segs[0] ?? []);
-    if (!authServId || !authServMatches(authServId, trust)) continue;
-    for (const seg of segs.slice(1)) {
+    const parsed = extractTrustedAuthSegs(h.value, trust);
+    if (parsed === "ignore") continue;
+    if (parsed === "malformed") return false;
+    for (const seg of parsed) {
       const head = seg.length ? readAuthPair(seg, 0) : null;
-      if (!head || head.quoted || !/^[a-z0-9-]+(?:\/\d+)?$/i.test(head.key)) continue;
-      const [method, res] = [(head.key.split("/")[0] ?? "").toLowerCase(), head.value.toLowerCase()];
+      if (!head || head.quoted) continue;
+      const methodMatch = /^([a-z0-9-]+)(?:\/(\d+))?$/i.exec(head.key);
+      if (!methodMatch || (methodMatch[2] !== undefined && methodMatch[2] !== "1")) continue;
+      const [method, res] = [(methodMatch[1] as string).toLowerCase(), head.value.toLowerCase()];
       if ((method !== "dmarc" && method !== "dkim") || !/^[a-z0-9-]+$/.test(res)) continue;
       if (method === "dmarc" && ["fail", "permerror", "temperror"].includes(res)) {
         dmarcFailed = true;
@@ -437,21 +714,42 @@ export function isSenderAuthenticated(
       }
       if (res !== "pass") continue;
       const props = new Map<string, string[]>();
-      let [idx, ok] = [head.next, true];
-      if (idx < seg.length) {
-        const maybeReason = readAuthPair(seg, idx);
-        if (maybeReason && maybeReason.key.toLowerCase() === "reason") {
-          if (!maybeReason.value || (!maybeReason.quoted && maybeReason.value.includes("="))) continue;
-          idx = maybeReason.next;
-        }
-      }
+      let [idx, ok, sawReason, sawAction] = [head.next, true, false, false];
       while (idx < seg.length) {
         const p = readAuthPair(seg, idx);
-        if (!p || !/^[a-z0-9-]+\.[a-z0-9-]+$/i.test(p.key)) {
+        if (!p) {
           ok = false;
           break;
         }
         const k = p.key.toLowerCase();
+        if (k === "reason" && !sawReason && props.size === 0) {
+          if (!p.quoted && (!p.value || /[<>@,:;\\/[\]?=]/.test(p.value))) {
+            ok = false;
+            break;
+          }
+          sawReason = true;
+          idx = p.next;
+          continue;
+        }
+        if (
+          trust.profile === "outlook" &&
+          method === "dmarc" &&
+          k === "action" &&
+          !sawAction &&
+          props.size === 0
+        ) {
+          if (p.quoted || !/^[a-z0-9-]+$/i.test(p.value)) {
+            ok = false;
+            break;
+          }
+          sawAction = true;
+          idx = p.next;
+          continue;
+        }
+        if (!/^[a-z0-9-]+\.[a-z0-9-]+$/i.test(k)) {
+          ok = false;
+          break;
+        }
         props.set(k, [...(props.get(k) ?? []), p.value]);
         idx = p.next;
       }
