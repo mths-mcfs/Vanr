@@ -125,16 +125,56 @@ async function runInWorker(
     vm.evalCode(`((apply, stringify, slice, string) => (value) =>
       stringify(apply(slice, string(value), [0, ${TEXT_MAX + 1}])))(Reflect.apply, JSON.stringify, String.prototype.slice, String)`),
   );
-  const textOf = (handle: Handle): string => {
-    if (vm.typeof(handle) !== "object") {
-      const quoted = vm.unwrapResult(vm.callFunction(quote, vm.undefined, handle));
-      return JSON.parse(quoted.consume((json) => vm.getString(json)));
+  // `vm.dump` of an object JSON can't hold (a cycle, a BigInt) falls back to its `toString` as C text, cut at a
+  // NUL. This is the same dump done inside QuickJS, its text sent as JSON.
+  const dumpText = vm.unwrapResult(
+    vm.evalCode(`((stringify, parse, string) => (value) => {
+      let text;
+      try {
+        const props = parse(stringify(value));
+        const names = ["name", "message", "stack"];
+        if (props !== null && typeof props === "object")
+          for (let i = 0; i < names.length; i++) {
+            if (props[names[i]] !== undefined) continue;
+            try {
+              const prop = value[names[i]];
+              if (prop !== undefined) props[names[i]] = prop;
+            } catch {}
+          }
+        text = stringify(props);
+      } catch {
+        try { text = string(value); } catch { text = ""; }
+      }
+      return stringify(text);
+    })(JSON.stringify, JSON.parse, String)`),
+  );
+  const fromVm = (fn: Handle, handle: Handle): string => {
+    const quoted = vm.unwrapResult(vm.callFunction(fn, vm.undefined, handle));
+    return JSON.parse(quoted.consume((json) => vm.getString(json)));
+  };
+  // A promise keeps `vm.dump`, which shows its state.
+  const dumped = (handle: Handle): unknown => {
+    const state = vm.getPromiseState(handle);
+    if (state.type !== "fulfilled" || !state.notAPromise) {
+      if (state.type === "fulfilled") state.value.dispose();
+      if (state.type === "rejected") state.error.dispose();
+      return vm.dump(handle);
     }
-    const value: unknown = vm.dump(handle);
+    const text = fromVm(dumpText, handle);
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
+  };
+  const textOf = (handle: Handle): string => {
+    if (vm.typeof(handle) !== "object") return fromVm(quote, handle);
+    const value = dumped(handle);
     return typeof value === "object" && value !== null ? JSON.stringify(value, null, 2) : String(value);
   };
   const errorOf = (handle: Handle): string => {
-    const value: unknown = vm.dump(handle);
+    if (vm.typeof(handle) !== "object") return textOf(handle);
+    const value = dumped(handle);
     return value !== null && typeof value === "object" && "name" in value && "message" in value
       ? `${value.name}: ${value.message}${"stack" in value ? `\n${value.stack}` : ""}`.trimEnd()
       : textOf(handle);

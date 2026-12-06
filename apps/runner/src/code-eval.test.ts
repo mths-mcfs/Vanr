@@ -60,6 +60,12 @@ test("text keeps what follows a NUL, and is never cut in half a character", asyn
   const shown = "A\\u0000B";
   expect(await run(`console.log(${nul}); ${nul}`)).toMatchObject({ result: shown, output: `${shown}\n` });
   expect((await run(`throw new Error(${nul})`)).error).toContain(`Error: ${shown}`);
+  // JSON can't hold a cycle: the object is shown by its `toString`, NUL included.
+  const circular = `const o = { toString: () => ${nul} }; o.self = o;`;
+  expect(await run(`${circular} console.log(o); o`)).toMatchObject({ result: shown, output: `${shown}\n` });
+  expect((await run(`const e = new Error(${nul}); e.self = e; throw e`)).error).toBe(`Error: ${shown}`);
+  const secret = `const o = { toString: () => ${nul} + ["abcd", "EFGH"].join("") }; o.self = o; o`;
+  expect((await run(secret)).result).toBe(`${shown}[secret:S]`);
   const long = await run("const s = 'X' + '😀'.repeat(150_000); console.log(s); s");
   expect([long.result, long.output]).toEqual(Array(2).fill(`X${"😀".repeat(99_999)}`));
 });
