@@ -27,7 +27,22 @@ import { canonicalJson } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { occurrences, validateRule } from "@vanr/engine/recurrence";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, notInArray, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import type { AgentRow } from "./agents";
 import { canReadChannel, channelInWorkspace, existingDm, openDm, readableChannelsSql } from "./channels";
@@ -966,6 +981,74 @@ async function loadRunningContext(deps: AppDeps, executionId: string) {
   return { run, routine, policy: policyOf(routine) };
 }
 
+async function markRoutineHandoff(deps: AppDeps, executionId: string): Promise<boolean> {
+  const [updated] = await deps.db
+    .update(routineExecutions)
+    .set({ durableHandoffAt: deps.now() })
+    .where(
+      and(
+        eq(routineExecutions.id, executionId),
+        inArray(routineExecutions.status, ["pending", "queued", "running"]),
+      ),
+    )
+    .returning({ id: routineExecutions.id });
+  return !!updated;
+}
+
+async function clearRoutineHandoff(db: Db, executionId: string): Promise<void> {
+  await db
+    .update(routineExecutions)
+    .set({ durableHandoffAt: null })
+    .where(and(eq(routineExecutions.id, executionId), isNotNull(routineExecutions.durableHandoffAt)));
+}
+
+const HANDOFF_PAGE_SIZE = 50;
+
+/**
+ * Resumes routine executions whose old-version DBOS workflow was cancelled during a version upgrade
+ * right before the replacement workflow started. Called on boot after DBOS launches; `drainQueues`
+ * also sweeps these markers on every tick. Keyset-paginates all marked rows so large upgrades never
+ * leave overflow executions stranded.
+ */
+export async function resumeRoutineHandoffs(deps: AppDeps): Promise<number> {
+  if (!canUseDurable(deps) || isDurableStopping()) return 0;
+  const activeVersion = durableVersion();
+  if (!activeVersion) return 0;
+  const { active } = await partitionPendingWorkflows("rtn:", activeVersion);
+  let resumed = 0;
+  let cursor: string | null = null;
+  for (;;) {
+    if (isDurableStopping()) break;
+    const page = await deps.db
+      .select()
+      .from(routineExecutions)
+      .where(
+        cursor
+          ? and(isNotNull(routineExecutions.durableHandoffAt), gt(routineExecutions.id, cursor))
+          : isNotNull(routineExecutions.durableHandoffAt),
+      )
+      .orderBy(asc(routineExecutions.id))
+      .limit(HANDOFF_PAGE_SIZE);
+    if (page.length === 0) break;
+    for (const row of page) {
+      cursor = row.id;
+      if (isDurableStopping()) break;
+      if (row.status !== "pending" && row.status !== "queued" && row.status !== "running") {
+        await clearRoutineHandoff(deps.db, row.id);
+        continue;
+      }
+      if (active.has(row.id)) {
+        await clearRoutineHandoff(deps.db, row.id);
+        continue;
+      }
+      deps.runtime.track(startRoutineRun(deps, row), "routine.version_handoff");
+      resumed++;
+    }
+    if (page.length < HANDOFF_PAGE_SIZE) break;
+  }
+  return resumed;
+}
+
 async function stepClaimRoutine(
   deps: AppDeps,
   executionId: string,
@@ -975,6 +1058,9 @@ async function stepClaimRoutine(
     .from(routineExecutions)
     .where(eq(routineExecutions.id, executionId));
   if (!current) return { run: false, status: "missing" };
+  if (current.durableHandoffAt !== null) {
+    await clearRoutineHandoff(deps.db, executionId);
+  }
   // Recovery re-entry path: a persisted `running` execution already claimed by this workflow continues into execute.
   if (current.status === "running") return { run: true, status: "running" };
   if (current.status !== "pending" && current.status !== "queued") {
@@ -1028,8 +1114,9 @@ async function stepCompleteRoutine(
       if (latest.applicationVersion === durableVersion()) {
         nextWorkflowId = null;
       } else {
+        const handoffActive = await markRoutineHandoff(deps, next.id);
         await DBOS.cancelWorkflow(latest.workflowID);
-        nextWorkflowId = routineWorkflowId(next.id, latest.fork + 1);
+        nextWorkflowId = handoffActive ? routineWorkflowId(next.id, latest.fork + 1) : null;
       }
     } else {
       nextWorkflowId = routineWorkflowId(next.id, latest.fork + 1);
@@ -1152,18 +1239,28 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
     const activeVersion = durableVersion();
     if (latest && (latest.status === "PENDING" || latest.status === "ENQUEUED")) {
       if (latest.applicationVersion === activeVersion) {
+        await clearRoutineHandoff(deps.db, registered.id);
         await DBOS.retrieveWorkflow<string>(latest.workflowID).getResult();
       } else {
+        // Persist durable handoff intent BEFORE cancelling the old-version workflow so a crash right
+        // after `cancelWorkflow` is always resumed on restart (`resumeRoutineHandoffs`) or `drainQueues`.
+        const handoffActive = await markRoutineHandoff(deps, registered.id);
         await DBOS.cancelWorkflow(latest.workflowID);
-        const handle = await DBOS.startWorkflow(registerRoutineWorkflow(), {
-          workflowID: routineWorkflowId(registered.id, latest.fork + 1),
-        })(registered.id);
-        await handle.getResult();
+        if (handoffActive) {
+          const handle = await DBOS.startWorkflow(registerRoutineWorkflow(), {
+            workflowID: routineWorkflowId(registered.id, latest.fork + 1),
+          })(registered.id);
+          await clearRoutineHandoff(deps.db, registered.id);
+          await handle.getResult();
+        }
       }
     } else if (!latest) {
       const handle = await DBOS.startWorkflow(registerRoutineWorkflow(), {
         workflowID: baseId,
       })(registered.id);
+      if (registered.durableHandoffAt !== null) {
+        await clearRoutineHandoff(deps.db, registered.id);
+      }
       await handle.getResult();
     } else {
       const [current] = await deps.db
@@ -1177,7 +1274,12 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
         const handle = await DBOS.startWorkflow(registerRoutineWorkflow(), {
           workflowID: routineWorkflowId(registered.id, latest.fork + 1),
         })(registered.id);
+        if (current.durableHandoffAt !== null) {
+          await clearRoutineHandoff(deps.db, registered.id);
+        }
         await handle.getResult();
+      } else if (current?.durableHandoffAt !== null) {
+        await clearRoutineHandoff(deps.db, registered.id);
       }
     }
     const [fresh] = await deps.db
@@ -1505,6 +1607,7 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
   const partitioned = activeVersion
     ? await partitionPendingWorkflows("rtn:", activeVersion)
     : { active: new Set<string>(), staleVersion: new Set<string>() };
+  const dispatched = new Set<string>();
   if (partitioned.staleVersion.size > 0) {
     const staleIds = [...partitioned.staleVersion];
     const staleRows = await deps.db
@@ -1515,6 +1618,7 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
     for (const id of staleIds) {
       const row = byId.get(id);
       if (row && (row.status === "pending" || row.status === "queued" || row.status === "running")) {
+        dispatched.add(id);
         deps.runtime.track(startRoutineRun(deps, row), "routine.version_fork");
       } else {
         const latest = await findLatestWorkflow(routineWorkflowId(id));
@@ -1528,8 +1632,45 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
       }
     }
   }
-  const protectedIds = [...new Set([...partitioned.active, ...partitioned.staleVersion])];
-  await recoverInterrupted(deps, protectedIds);
+  // Resume every execution whose old-version workflow was cancelled right before a crash/error prevented
+  // starting the replacement fork. Keyset-paginate all marked handoffs so bursts past 50 never stall, and
+  // exclude ALL `durable_handoff_at IS NOT NULL` rows in SQL before legacy recovery / orphan sweeps run.
+  if (activeVersion) {
+    let handoffCursor: string | null = null;
+    for (;;) {
+      if (isDurableStopping()) break;
+      const handoffPage = await deps.db
+        .select()
+        .from(routineExecutions)
+        .where(
+          handoffCursor
+            ? and(isNotNull(routineExecutions.durableHandoffAt), gt(routineExecutions.id, handoffCursor))
+            : isNotNull(routineExecutions.durableHandoffAt),
+        )
+        .orderBy(asc(routineExecutions.id))
+        .limit(HANDOFF_PAGE_SIZE);
+      if (handoffPage.length === 0) break;
+      for (const row of handoffPage) {
+        handoffCursor = row.id;
+        if (isDurableStopping()) break;
+        if (row.status !== "pending" && row.status !== "queued" && row.status !== "running") {
+          await clearRoutineHandoff(deps.db, row.id);
+          continue;
+        }
+        if (partitioned.active.has(row.id)) {
+          await clearRoutineHandoff(deps.db, row.id);
+          continue;
+        }
+        if (!dispatched.has(row.id)) {
+          dispatched.add(row.id);
+          deps.runtime.track(startRoutineRun(deps, row), "routine.version_handoff");
+        }
+      }
+      if (handoffPage.length < HANDOFF_PAGE_SIZE) break;
+    }
+  }
+  const protectedIds = [...new Set([...partitioned.active, ...partitioned.staleVersion, ...dispatched])];
+  await recoverInterrupted(deps, protectedIds, activeVersion !== null);
   // Recorded and never begun: the process fell between recording and running. The row holds the key (the
   // redelivery comes back `duplicate`), so it is the one that runs; `own` decides who takes it.
   const stale = new Date(deps.now().getTime() - PENDING_STALE_MS);
@@ -1541,6 +1682,7 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
         eq(routineExecutions.status, "pending"),
         lt(routineExecutions.at, stale),
         or(isNull(routineExecutions.notBefore), lt(routineExecutions.notBefore, stale)),
+        activeVersion ? isNull(routineExecutions.durableHandoffAt) : undefined,
         protectedIds.length > 0 ? notInArray(routineExecutions.id, protectedIds) : undefined,
       ),
     )
@@ -1564,7 +1706,7 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
  * DBOS-owned (`PENDING`/`ENQUEUED` on active version) executions are excluded before `LIMIT` so one
  * recovery owner holds each execution and legacy rows are never starved.
  */
-async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[]) {
+async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[], excludeHandoffs = false) {
   const { db } = deps;
   const now = deps.now().getTime();
   const expired = new Date(now - STALE_GRACE_MS);
@@ -1575,6 +1717,7 @@ async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[]
     .where(
       and(
         eq(routineExecutions.status, "running"),
+        excludeHandoffs ? isNull(routineExecutions.durableHandoffAt) : undefined,
         protectedIds.length > 0 ? notInArray(routineExecutions.id, [...protectedIds]) : undefined,
         // The deadline saved when it began (changing the cap later doesn't shorten a live execution).
         or(
@@ -1649,10 +1792,12 @@ async function execute(
     const remaining = run.deadlineAt.getTime() - deps.now().getTime();
     return Math.min(fullTimeoutMs, remaining);
   };
+  const runDeadlineAt = run.deadlineAt ?? new Date(deps.now().getTime() + fullTimeoutMs);
   const limits: RunLimits = {
     scopes: [{ kind: "routine_run", id: root, limitUsd: policy.maxCostUsd, period: "total" }],
     maxTurns: policy.maxSteps,
     timeoutMs: fullTimeoutMs,
+    deadlineAt: runDeadlineAt,
     effectKey: `rrun:${root}`,
   };
   // A test run: a write becomes "would do"; review mode: every write asks a person.
@@ -1955,35 +2100,34 @@ async function execute(
   ) {
     const code = priorRun.errorCode ?? "";
     const reason = LIMIT_REASONS[code] ?? (priorRun.status === "canceled" ? "canceled" : "model");
+    const restoredWouldDo: RoutineWouldDo[] = [...((priorRun.wouldDo as RoutineWouldDo[] | null) ?? [])];
     return {
       ...fail(`routines.run.${reason}`, priorRun.error ?? "The agent failed", reason),
       ...session,
       runId: priorRun.id,
-      ...(test ? { wouldDo } : {}),
+      ...(test ? { wouldDo: restoredWouldDo } : {}),
     };
   }
   if (priorRun?.status === "done") {
-    const [priorReply] = await db
-      .select({ id: messages.id, body: messages.body, meta: messages.meta })
-      .from(messages)
-      .where(eq(messages.runId, priorRun.id))
-      .orderBy(asc(messages.createdAt))
-      .limit(1);
-    const completedReply =
-      priorReply && !(priorReply.meta as { canceled?: boolean } | null)?.canceled ? priorReply : null;
+    const completedReply = await loadFinalReply(db, priorRun);
     const withRun = { ...session, runId: priorRun.id };
-    const simulated = test ? { wouldDo } : {};
+    const restoredWouldDo: RoutineWouldDo[] = [...((priorRun.wouldDo as RoutineWouldDo[] | null) ?? [])];
     if (!completedReply) {
       return {
         status: "silent",
         summary: null,
         summaryKey: "routines.run.silent",
         ...withRun,
-        ...simulated,
+        ...(test ? { wouldDo: restoredWouldDo } : {}),
       };
     }
     if (test && room.id !== channel.id) {
-      wouldDo.push({ tool: "reply", title: `Reply in #${channel.name}`, effect: "K1", decision: "allow" });
+      restoredWouldDo.push({
+        tool: "reply",
+        title: `Reply in #${channel.name}`,
+        effect: "K1",
+        decision: "allow",
+      });
     }
     return {
       status: "ok",
@@ -1991,7 +2135,7 @@ async function execute(
       summaryKey: null,
       ...withRun,
       messageId: completedReply.id,
-      ...simulated,
+      ...(test ? { wouldDo: restoredWouldDo } : {}),
     };
   }
   const runTimeoutMs = remainingTimeoutMs();
@@ -2001,7 +2145,8 @@ async function execute(
       ...session,
     };
   }
-  limits.timeoutMs = runTimeoutMs;
+  limits.timeoutMs = fullTimeoutMs;
+  limits.deadlineAt = runDeadlineAt;
   const started = await deps.runtime.runFor({
     agent,
     channel: room,
@@ -2032,12 +2177,7 @@ async function execute(
   await started.done;
   const withRun = { ...session, runId: started.runId };
   const [agentRun] = await db.select().from(runs).where(eq(runs.id, started.runId));
-  const [reply] = await db
-    .select({ id: messages.id, body: messages.body })
-    .from(messages)
-    .where(eq(messages.runId, started.runId))
-    .orderBy(asc(messages.createdAt))
-    .limit(1);
+  const recordedWouldDo: RoutineWouldDo[] = [...((agentRun?.wouldDo as RoutineWouldDo[] | null) ?? wouldDo)];
   if (agentRun?.status === "failed" || agentRun?.status === "canceled") {
     const code = agentRun.errorCode ?? "";
     const reason =
@@ -2047,22 +2187,64 @@ async function execute(
     return {
       ...fail(`routines.run.${reason}`, agentRun.error ?? "The agent failed", reason),
       ...withRun,
+      ...(test ? { wouldDo: recordedWouldDo } : {}),
     };
   }
-  const simulated = test ? { wouldDo } : {};
+  const reply = agentRun ? await loadFinalReply(db, agentRun) : null;
   if (!reply)
-    return { status: "silent", summary: null, summaryKey: "routines.run.silent", ...withRun, ...simulated };
+    return {
+      status: "silent",
+      summary: null,
+      summaryKey: "routines.run.silent",
+      ...withRun,
+      ...(test ? { wouldDo: recordedWouldDo } : {}),
+    };
   // In a test run the reply stayed in the DM; in a channel it would go out there.
   if (test && room.id !== channel.id)
-    wouldDo.push({ tool: "reply", title: `Reply in #${channel.name}`, effect: "K1", decision: "allow" });
+    recordedWouldDo.push({
+      tool: "reply",
+      title: `Reply in #${channel.name}`,
+      effect: "K1",
+      decision: "allow",
+    });
   return {
     status: "ok",
     summary: reply.body.slice(0, 200),
     summaryKey: null,
     ...withRun,
     messageId: reply.id,
-    ...simulated,
+    ...(test ? { wouldDo: recordedWouldDo } : {}),
   };
+}
+
+function isErrorOrCanceledReply(meta: Record<string, unknown> | null | undefined): boolean {
+  if (!meta) return false;
+  if (meta.canceled === true || meta.harnessUnavailable !== undefined) return true;
+  const template = meta.bodyTemplate;
+  return typeof template === "string" && (template.startsWith("run.") || template.startsWith("harness."));
+}
+
+async function loadFinalReply(
+  db: Db,
+  run: Pick<typeof runs.$inferSelect, "id" | "status" | "finalMessageId">,
+): Promise<{ id: string; body: string } | null> {
+  if (run.status !== "done") return null;
+  if (run.finalMessageId) {
+    const [row] = await db
+      .select({ id: messages.id, body: messages.body })
+      .from(messages)
+      .where(eq(messages.id, run.finalMessageId))
+      .limit(1);
+    return row ?? null;
+  }
+  // Fallback for pre-0018 `done` runs where `final_message_id` did not exist.
+  const rows = await db
+    .select({ id: messages.id, body: messages.body, meta: messages.meta })
+    .from(messages)
+    .where(eq(messages.runId, run.id))
+    .orderBy(desc(messages.createdAt), desc(messages.id));
+  const reply = rows.find((r) => !isErrorOrCanceledReply(r.meta));
+  return reply ? { id: reply.id, body: reply.body } : null;
 }
 
 /** A run's error code → why the execution failed (the caps get no retry). */

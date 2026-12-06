@@ -100,21 +100,24 @@ describe("the agent's runner, for whoever may use it", () => {
       };
       const { deps } = server;
       const real = deps.db;
-      // Ana's answer (the agent's message of her run) is posted only once Beto's check was reached.
+      // Ana's run holds on its text step (right before the atomic reply + `runs.status = 'done'`
+      // transaction) until Beto's runner check is reached.
+      let armed = true;
       deps.db = new Proxy(real, {
         get(target, prop) {
           const value = Reflect.get(target, prop, target);
           if (prop !== "insert") return typeof value === "function" ? value.bind(target) : value;
-          return (table: typeof schema.messages) => {
+          return (table: typeof runEvents) => {
             const builder = target.insert(table);
-            if (table !== schema.messages) return builder;
+            if (table !== runEvents) return builder;
             return new Proxy(builder, {
               get(b, p) {
                 const v = Reflect.get(b, p, b);
                 if (p !== "values") return typeof v === "function" ? v.bind(b) : v;
-                return (row: { authorKind?: string; authorId?: string }) => {
+                return (row: { kind?: string }) => {
                   const q = v.call(b, row);
-                  if (row.authorKind !== "agent" || row.authorId !== lia.id) return q;
+                  if (!armed || row.kind !== "text") return q;
+                  armed = false;
                   return wrapQuery(q, async () => {
                     await checking.opened;
                   });

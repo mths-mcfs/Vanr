@@ -473,10 +473,17 @@ export const debates = pgTable(
     checkedRound: integer("checked_round"),
     peopleVotes: jsonb("people_votes").$type<DebatePersonVote[]>().notNull().default([]),
     destinations: jsonb("destinations").$type<DebateDestination[]>().notNull().default([]),
+    /** Set atomically when opened under DBOS so recovery/sweep dispatches `deb:<id>` if initial workflow creation fails. */
+    durableStartIntentAt: ts("durable_start_intent_at"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [index("debates_workspace_idx").on(t.workspaceId, t.updatedAt)],
+  (t) => [
+    index("debates_workspace_idx").on(t.workspaceId, t.updatedAt),
+    index("debates_durable_start_intent_idx")
+      .on(t.durableStartIntentAt)
+      .where(sql`status = 'open' and durable_start_intent_at is not null`),
+  ],
 );
 
 export const debatePosts = pgTable(

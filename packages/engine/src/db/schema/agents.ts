@@ -126,6 +126,10 @@ export const runs = pgTable(
     error: text("error"),
     errorCode: text("error_code"),
     errorVars: jsonb("error_vars").$type<Record<string, string | number>>(),
+    /** Final reply message committed atomically with `status = 'done'` (null for silent, failed, canceled, or draft runs). */
+    finalMessageId: text("final_message_id"),
+    /** Dry-run simulated writes (`RoutineMode.simulate`) persisted atomically with terminal run status for crash recovery. */
+    wouldDo: jsonb("would_do").$type<{ tool: string; title: string; effect: string; decision: string }[]>(),
     inputTokens: integer("input_tokens").notNull().default(0),
     cachedTokens: integer("cached_tokens").notNull().default(0),
     outputTokens: integer("output_tokens").notNull().default(0),

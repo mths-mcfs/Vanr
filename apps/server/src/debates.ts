@@ -57,7 +57,7 @@ import { payloadHash } from "@vanr/engine/effects";
 import { newId, randomId } from "@vanr/engine/ids";
 import type { BudgetScope } from "@vanr/engine/usage";
 import { PRODUCT } from "@vanr/product";
-import { and, asc, eq, gt, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type AgentRow, agentBudgetScope, seesSpend } from "./agents";
 import { canReadChannel, channelInWorkspace, isChannelMember, readableChannelsSql } from "./channels";
@@ -809,9 +809,12 @@ export const debateWorkflowId = (debateId: string, fork = 0) =>
 async function debateWorkflowFn(debateId: string): Promise<string> {
   return trackDurableWorkflow(async () => {
     for (let guard = 0; guard < 500; guard++) {
-      const res = await DBOS.runStep(() => step(getDurableDeps(), debateId, { deferRoutineStart: true }), {
-        name: "debate_step",
-      });
+      const res = await DBOS.runStep(
+        () => step(getDurableDeps(), debateId, { deferRoutineStart: true, clearStartIntent: true }),
+        {
+          name: "debate_step",
+        },
+      );
       // Start any `debate.concluded` routine workflows from the workflow body (never inside a step).
       if (!isDurableStopping()) {
         for (const execId of res.triggeredRoutineExecutions) {
@@ -836,11 +839,14 @@ const SWEEP_PAGE_SIZE = 50;
 const MAX_INSPECT_PER_TICK = 100;
 const MAX_RECOVER_PER_TICK = 20;
 
-const loops = new WeakMap<object, { running: Set<string>; again: Set<string>; sweepCursor: string | null }>();
+const loops = new WeakMap<
+  object,
+  { running: Set<string>; again: Set<string>; sweepCursor: string | null; startIntentCursor: string | null }
+>();
 function loopState(deps: AppDeps) {
   let state = loops.get(deps.hub);
   if (!state) {
-    state = { running: new Set(), again: new Set(), sweepCursor: null };
+    state = { running: new Set(), again: new Set(), sweepCursor: null, startIntentCursor: null };
     loops.set(deps.hub, state);
   }
   return state;
@@ -1311,11 +1317,17 @@ export async function releaseSeats(
 async function step(
   deps: AppDeps,
   debateId: string,
-  opts?: { deferRoutineStart?: boolean },
+  opts?: { deferRoutineStart?: boolean; clearStartIntent?: boolean },
 ): Promise<{ more: boolean; triggeredRoutineExecutions: string[] }> {
   const { db } = deps;
   const [row] = await db.select().from(debates).where(eq(debates.id, debateId));
   if (!row) return { more: false, triggeredRoutineExecutions: [] };
+  if (opts?.clearStartIntent && row.durableStartIntentAt !== null) {
+    await db
+      .update(debates)
+      .set({ durableStartIntentAt: null })
+      .where(and(eq(debates.id, debateId), isNotNull(debates.durableStartIntentAt)));
+  }
   // Recovery after a crash between committing `status: "done"` and draining `debate.concluded`:
   // drain the transactional outbox without re-running synthesis.
   if (row.status === "done") {
@@ -2076,6 +2088,15 @@ export async function resumeDebates(deps: AppDeps): Promise<number> {
   for (const row of open) {
     const latest = await findLatestWorkflow(debateWorkflowId(row.id));
     if (!latest) {
+      if (row.durableStartIntentAt !== null) {
+        // Newly opened durable debate whose initial DBOS workflow creation failed or crashed before
+        // DBOS recorded `deb:<id>`: dispatch it onto DBOS instead of downgrading to legacy local recovery.
+        if (await debateNeedsAction(deps, row.id)) {
+          scheduleAdvance(deps, row.id);
+          resumed++;
+        }
+        continue;
+      }
       // Legacy pre-upgrade open debate: keep legacy local recovery owner (zero forced cutover).
       const state = loopState(deps);
       if (!state.running.has(row.id)) {
@@ -2083,6 +2104,12 @@ export async function resumeDebates(deps: AppDeps): Promise<number> {
       }
       resumed++;
       continue;
+    }
+    if (row.durableStartIntentAt !== null) {
+      await deps.db
+        .update(debates)
+        .set({ durableStartIntentAt: null })
+        .where(and(eq(debates.id, row.id), isNotNull(debates.durableStartIntentAt)));
     }
     if (
       (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
@@ -2175,11 +2202,97 @@ export async function debateDeadlines(deps: AppDeps) {
   if (canUseDurable(deps) && !isDurableStopping()) {
     const activeVersion = durableVersion();
     const state = loopState(deps);
+    const seenInTick = new Set<string>();
+    // Recover newly opened durable debates whose initial DBOS workflow creation failed or crashed
+    // before DBOS recorded `deb:<id>`. Uses its own rotating keyset cursor and independent recovery
+    // quota so failing start-intents neither starve later intents nor stall already-recorded workflows,
+    // while leaving legacy debates (`durable_start_intent_at is null`) untouched.
+    const intentStartCursor = state.startIntentCursor;
+    let intentCursor = intentStartCursor;
+    let intentWrapped = false;
+    let intentInspected = 0;
+    let intentRecovered = 0;
+    while (
+      intentInspected < MAX_INSPECT_PER_TICK &&
+      intentRecovered < MAX_RECOVER_PER_TICK &&
+      !isDurableStopping()
+    ) {
+      const pageLimit = Math.min(SWEEP_PAGE_SIZE, MAX_INSPECT_PER_TICK - intentInspected);
+      const intentFilter = intentWrapped
+        ? intentCursor !== null && intentStartCursor !== null
+          ? and(gt(debates.id, intentCursor), lte(debates.id, intentStartCursor))
+          : intentStartCursor !== null
+            ? lte(debates.id, intentStartCursor)
+            : undefined
+        : intentCursor !== null
+          ? gt(debates.id, intentCursor)
+          : undefined;
+      const intentWhere = intentFilter
+        ? and(eq(debates.status, "open"), isNotNull(debates.durableStartIntentAt), intentFilter)
+        : and(eq(debates.status, "open"), isNotNull(debates.durableStartIntentAt));
+      const pendingStarts = await deps.db
+        .select({ id: debates.id })
+        .from(debates)
+        .where(intentWhere)
+        .orderBy(asc(debates.id))
+        .limit(pageLimit);
+      for (const { id } of pendingStarts) {
+        if (
+          isDurableStopping() ||
+          intentInspected >= MAX_INSPECT_PER_TICK ||
+          intentRecovered >= MAX_RECOVER_PER_TICK
+        ) {
+          break;
+        }
+        intentCursor = id;
+        state.startIntentCursor = id;
+        seenInTick.add(id);
+        intentInspected++;
+        if (state.running.has(id)) continue;
+        const latest = await findLatestWorkflow(debateWorkflowId(id));
+        if (latest) {
+          await deps.db
+            .update(debates)
+            .set({ durableStartIntentAt: null })
+            .where(and(eq(debates.id, id), isNotNull(debates.durableStartIntentAt)));
+          if (
+            (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+            latest.applicationVersion === activeVersion
+          ) {
+            continue;
+          }
+        }
+        if (!(await debateNeedsAction(deps, id))) continue;
+        scheduleAdvance(deps, id);
+        intentRecovered++;
+      }
+      if (
+        isDurableStopping() ||
+        intentInspected >= MAX_INSPECT_PER_TICK ||
+        intentRecovered >= MAX_RECOVER_PER_TICK
+      ) {
+        break;
+      }
+      if (intentWrapped && intentCursor === intentStartCursor) {
+        break;
+      }
+      if (pendingStarts.length < pageLimit) {
+        if (!intentWrapped) {
+          state.startIntentCursor = null;
+          intentCursor = null;
+          if (intentStartCursor !== null) {
+            intentWrapped = true;
+            continue;
+          }
+        }
+        break;
+      }
+    }
+    let recovered = 0;
     const startCursor = state.sweepCursor;
     let cursor = startCursor;
     let wrapped = false;
     let inspected = 0;
-    let recovered = 0;
     while (inspected < MAX_INSPECT_PER_TICK && recovered < MAX_RECOVER_PER_TICK && !isDurableStopping()) {
       const pageLimit = Math.min(SWEEP_PAGE_SIZE, MAX_INSPECT_PER_TICK - inspected);
       const cursorFilter = wrapped
@@ -2202,9 +2315,10 @@ export async function debateDeadlines(deps: AppDeps) {
         if (isDurableStopping() || inspected >= MAX_INSPECT_PER_TICK || recovered >= MAX_RECOVER_PER_TICK) {
           break;
         }
-        inspected++;
         cursor = id;
         state.sweepCursor = id;
+        if (seenInTick.has(id)) continue;
+        inspected++;
         if (state.running.has(id)) continue;
         const latest = await findLatestWorkflow(debateWorkflowId(id));
         if (!latest) continue;
@@ -2420,6 +2534,7 @@ export async function openDebate(deps: AppDeps, input: NewDebate): Promise<Debat
       pseudonyms: assignPseudonyms(tableAgents, seededRng(randomId())),
       spendCapPercent,
       spendCapUsd: await debateCap(deps, input.workspaceId, tableAgents, spendCapPercent),
+      durableStartIntentAt: canUseDurable(deps) ? at : null,
       createdAt: at,
       updatedAt: at,
     })
