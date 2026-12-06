@@ -390,4 +390,70 @@ describe("realtime hub", () => {
     expect(answeredDel[0]?.type).toBe(EventType.SUBAGENT_FINISHED);
     expect(validateAgUiEvent(answeredDel[0]).success).toBe(true);
   });
+
+  test("idle replay ledger expiry survives backward wall-clock steps without stranding disconnected sessions", async () => {
+    const waitUntil = async (cond: () => boolean, timeoutMs = 400) => {
+      const end = Date.now() + timeoutMs;
+      while (!cond()) {
+        if (Date.now() >= end) return false;
+        await Bun.sleep(10);
+      }
+      return true;
+    };
+
+    // 1. Injected wall clock that steps backward 100ms after disconnect (with a 25ms replay window):
+    //    without monotonic elapsed tracking, the timer fires, sees currentNow <= armedAt, and disarms forever.
+    let offsetMs = 0;
+    const injectedHub = new Hub({
+      streamEpoch: "gen_back_injected",
+      now: () => Date.now() + offsetMs,
+      replayBudget: { windowMs: 25, maxRequests: 5, maxEvents: 10, maxBytes: 4_096 },
+    });
+    const c1 = await connect("w_back", "ana");
+    hub.remove(c1.socket);
+    injectedHub.add(c1.socket);
+    injectedHub.toChannel("ch_back", { type: "run.text_delta", runId: "r1", text: "x", seq: 0 });
+    expect(injectedHub.subscribeWithReplay(c1.socket, "ch_back", 0, "gen_back_injected")).toMatchObject({
+      replayed: 1,
+      resync: false,
+    });
+    injectedHub.remove(c1.socket);
+    c1.ws.close();
+    offsetMs = -100;
+    const injectedLedgers = (injectedHub as unknown as { sessionBudgets: Map<string, unknown> })
+      .sessionBudgets;
+    expect(await waitUntil(() => injectedLedgers.size === 0, 350)).toBe(true);
+    expect(injectedLedgers.size).toBe(0);
+
+    // 2. Production default clock (`opts.now` omitted) must stay monotonic even if Date.now() steps backward.
+    const origDateNow = Date.now;
+    let dateOffset = 0;
+    const defaultHub = new Hub({
+      streamEpoch: "gen_back_default",
+      replayBudget: { windowMs: 25, maxRequests: 5, maxEvents: 10, maxBytes: 4_096 },
+    });
+    try {
+      const c2 = await connect("w_back2", "bia");
+      hub.remove(c2.socket);
+      defaultHub.add(c2.socket);
+      defaultHub.toChannel("ch_back2", { type: "run.text_delta", runId: "r2", text: "y", seq: 0 });
+      expect(defaultHub.subscribeWithReplay(c2.socket, "ch_back2", 0, "gen_back_default")).toMatchObject({
+        replayed: 1,
+        resync: false,
+      });
+      defaultHub.remove(c2.socket);
+      c2.ws.close();
+      dateOffset = -100;
+      Date.now = () => origDateNow() + dateOffset;
+      const defaultLedgers = (defaultHub as unknown as { sessionBudgets: Map<string, unknown> })
+        .sessionBudgets;
+      const end = origDateNow() + 350;
+      while (defaultLedgers.size > 0 && origDateNow() < end) {
+        await Bun.sleep(10);
+      }
+      expect(defaultLedgers.size).toBe(0);
+    } finally {
+      Date.now = origDateNow;
+    }
+  });
 });

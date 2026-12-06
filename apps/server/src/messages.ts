@@ -452,15 +452,10 @@ export async function forgetMessageText(
   msg: { id: string; workspaceId: string; channelId?: string | null; body?: string | null },
 ) {
   return q.transaction(async (tx) => {
-    await tx
-      .update(schema.routineExecutions)
-      .set({ summary: null })
-      .where(eq(schema.routineExecutions.messageId, msg.id));
-    // A run started from it summed it up in its title.
-    await tx.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
-    // Lock the message row (no-op when already held FOR UPDATE by deleteMessage / message_posted.undo),
-    // then serialize on the channel advisory lock, then lock matching rows in thread_compaction_archives in
-    // deterministic id order — exact same lock order as `archiveCompactedSpan` (CWE-362, deadlock-free).
+    // Lock the message row first (no-op when already held FOR NO KEY UPDATE by deleteMessage /
+    // message_posted.undo), BEFORE updating `runs` or acquiring the channel advisory lock. This keeps
+    // the global lock order `messages -> runs` consistent with `postMessage` and `messages -> channel
+    // advisory -> thread_compaction_archives` consistent with `archiveCompactedSpan` (deadlock-free).
     let channelId = msg.channelId ?? null;
     let body = msg.body ?? null;
     const [existing] = await tx
@@ -470,6 +465,12 @@ export async function forgetMessageText(
       .for("share");
     if (channelId === null) channelId = existing?.channelId ?? null;
     if (body === null) body = existing?.body ?? null;
+    await tx
+      .update(schema.routineExecutions)
+      .set({ summary: null })
+      .where(eq(schema.routineExecutions.messageId, msg.id));
+    // A run started from it summed it up in its title.
+    await tx.update(schema.runs).set({ what: "" }).where(eq(schema.runs.sourceMessageId, msg.id));
     await lockCompactionChannels(tx, [channelId]);
     const needle = body?.trim() ?? "";
     const archives = await tx
@@ -783,13 +784,16 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
     const thread = root;
     const { guard, linked } = input;
     // A reply's count on the root goes in with the reply: the one effect that isn't safe to run twice.
+    // Lock the thread starter row BEFORE `guard` / `linked` (which may lock `runs`) so the lock order
+    // `messages(starter) -> runs(run)` matches `deleteMessage` -> `forgetMessageText` (deadlock-free).
+    // Any throw in `guard` / `insert` / `linked` rolls back `countReply` atomically.
     row =
       thread || guard || linked
         ? await db.transaction(async (tx) => {
+            if (thread) await countReply(tx, thread, deps.now());
             await guard?.(tx);
             const inserted = await insert(tx);
             await linked?.(tx, inserted);
-            if (thread) await countReply(tx, thread, deps.now());
             return inserted;
           })
         : await insert(db);

@@ -1444,6 +1444,213 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "lost commit ack followed by 1 or 2 transient receipt-read failures completes public replies and private drafts as done/answered with zero failure notices or duplicate drafts",
+    async () => {
+      const srv = await startTestServer({ modelProvider: fakeProvider() });
+      try {
+        const ana = await signedIn(srv, "Ana", "ana@lost-ack-reads.test");
+        const { workspaceId, general } = await seedWorkspace(srv, ana, "Lost Ack Reads");
+        const [pubBot] = await srv.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "PubAck",
+            handle: "puback",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        const [draftBot] = await srv.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "DraftAck",
+            handle: "draftack",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "green", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!pubBot || !draftBot) throw new Error("agent insert failed");
+        await srv.deps.db.insert(channelMemberships).values([
+          { channelId: general, memberType: "agent", memberId: pubBot.id, draftFirst: false },
+          { channelId: general, memberType: "agent", memberId: draftBot.id, draftFirst: true },
+        ]);
+
+        const runScenario = async (opts: {
+          agent: typeof pubBot;
+          clientId: string;
+          failReceiptReads: number;
+          isDraft: boolean;
+        }) => {
+          const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
+          const off = srv.deps.hub.onPublish((_target, ev) => {
+            if (ev.type === "run.completed") {
+              completedEvents.push(ev as { runId?: string; status?: string; messageId?: string | null });
+            }
+          });
+          const origDb = srv.deps.db;
+          let lostAckFired = false;
+          let failedReadsLeft = opts.failReceiptReads;
+          let targetRunId: string | null = null;
+          srv.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              const value = Reflect.get(target, prop, target);
+              if (prop === "transaction") {
+                return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                  const res = await (value as (...a: unknown[]) => Promise<unknown>).call(
+                    target,
+                    fn,
+                    ...rest,
+                  );
+                  const row = res as {
+                    authorKind?: string;
+                    authorId?: string;
+                    agentId?: string;
+                    runId?: string | null;
+                  };
+                  const isPublicReply =
+                    !opts.isDraft &&
+                    row?.authorKind === "agent" &&
+                    row?.authorId === opts.agent.id &&
+                    Boolean(row?.runId);
+                  const isPrivateDraft =
+                    opts.isDraft && row?.agentId === opts.agent.id && Boolean(row?.runId);
+                  if (!lostAckFired && (isPublicReply || isPrivateDraft)) {
+                    lostAckFired = true;
+                    targetRunId = row.runId ?? null;
+                    throw new Error("SIMULATED_LOST_COMMIT_ACK");
+                  }
+                  return res;
+                };
+              }
+              if (prop === "select") {
+                return (...selectArgs: unknown[]) => {
+                  const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+                  return new Proxy(builder as object, {
+                    get(b, p) {
+                      const v = Reflect.get(b, p, b);
+                      if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                      return (tbl: unknown) => {
+                        const q = (v as (t: unknown) => unknown).call(b, tbl);
+                        if (tbl === runs && lostAckFired && failedReadsLeft > 0) {
+                          failedReadsLeft--;
+                          const rejectProxy = (obj: object): object =>
+                            new Proxy(obj, {
+                              get(qb, qp) {
+                                if (qp === "then") {
+                                  return (ok: unknown, reject: (e: unknown) => unknown) =>
+                                    Promise.reject(new Error("SIMULATED_RECEIPT_READ_FAIL")).then(
+                                      ok as never,
+                                      reject,
+                                    );
+                                }
+                                if (qp === "catch") {
+                                  return (reject: (e: unknown) => unknown) =>
+                                    Promise.reject(new Error("SIMULATED_RECEIPT_READ_FAIL")).catch(reject);
+                                }
+                                const qv = Reflect.get(qb, qp, qb);
+                                if (typeof qv !== "function") return qv;
+                                return (...args: unknown[]) => {
+                                  const next = qv.apply(qb, args);
+                                  return next && typeof next === "object"
+                                    ? rejectProxy(next as object)
+                                    : next;
+                                };
+                              },
+                            });
+                          return rejectProxy(q as object);
+                        }
+                        return q;
+                      };
+                    },
+                  });
+                };
+              }
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+          try {
+            const res = await ana.browser.json(
+              `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+              "POST",
+              { body: `@${opts.agent.handle} please answer`, clientId: opts.clientId },
+            );
+            expect(res.status).toBe(201);
+            const triggerMsg = (await res.json()) as { id: string };
+            await srv.deps.runtime.settle();
+            expect(lostAckFired).toBe(true);
+            expect(failedReadsLeft).toBe(0);
+            expect(targetRunId).toBeTruthy();
+
+            const [runRow] = await origDb
+              .select()
+              .from(runs)
+              .where(eq(runs.id, targetRunId ?? ""));
+            expect(runRow?.status).toBe("done");
+
+            const [dispatch] = await origDb
+              .select()
+              .from(schema.messageDispatches)
+              .where(
+                and(
+                  eq(schema.messageDispatches.messageId, triggerMsg.id),
+                  eq(schema.messageDispatches.agentId, opts.agent.id),
+                ),
+              );
+            expect(dispatch?.state).toBe("handled");
+            expect(dispatch?.status).toBe("answered");
+
+            expect(completedEvents.filter((e) => e.runId === targetRunId)).toEqual([
+              expect.objectContaining({
+                runId: targetRunId,
+                status: "done",
+                messageId: opts.isDraft ? null : runRow?.finalMessageId,
+              }),
+            ]);
+
+            if (opts.isDraft) {
+              const drafts = await origDb
+                .select()
+                .from(schema.agentDrafts)
+                .where(eq(schema.agentDrafts.runId, targetRunId ?? ""));
+              expect(drafts).toHaveLength(1);
+            } else {
+              expect(runRow?.finalMessageId).toBeTruthy();
+              const runMsgs = await origDb
+                .select()
+                .from(messages)
+                .where(eq(messages.runId, targetRunId ?? ""));
+              expect(runMsgs).toHaveLength(1);
+              expect(runMsgs[0]?.id).toBe(runRow?.finalMessageId ?? undefined);
+            }
+          } finally {
+            srv.deps.db = origDb;
+            off();
+          }
+        };
+
+        // 1. Public reply + lost ACK + 1 failed receipt read (must still finish dispatch & emit run.completed: done)
+        await runScenario({ agent: pubBot, clientId: "pub-fail-1", failReceiptReads: 1, isDraft: false });
+        // 2. Public reply + lost ACK + 2 failed receipt reads (must not emit failed or mark dispatch failed)
+        await runScenario({ agent: pubBot, clientId: "pub-fail-2", failReceiptReads: 2, isDraft: false });
+        // 3. Private draft + lost ACK + 2 failed receipt reads (must not create a 2nd failure draft or mark failed)
+        await runScenario({ agent: draftBot, clientId: "drf-fail-2", failReceiptReads: 2, isDraft: true });
+      } finally {
+        await srv.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 const lastText = (req: ModelRequest) =>

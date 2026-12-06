@@ -12,7 +12,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelRequest } from "@vanr/engine/models/types";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
 import { textProvider } from "../src/debate-benchmark";
 import { debateDeadlines, debateWorkflowId, openDebate } from "../src/debates";
@@ -1197,5 +1197,317 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
       }
     },
     3 * SERVER_TEST_MS,
+  );
+
+  test(
+    "round-2 regressions on Postgres 18: threaded failure notice + concurrent starter DELETE avoids 40P01 deadlock, and lost ACK + 2 failed receipt reads finishes done/answered",
+    async () => {
+      const url = await testDatabaseUrl("hard_r2_deadlock_ack");
+      const admin = postgres(url, { max: 4, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: fakeProvider(),
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-r2.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "Hard R2");
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "LockBot",
+            handle: "lockbot",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+        const [chanRow] = await s1.deps.db
+          .select()
+          .from(schema.channels)
+          .where(eq(schema.channels.id, general));
+        if (!chanRow) throw new Error("missing channel");
+
+        // 1. P2 deadlock regression: threaded failure notice (`guard(tx)` locking `runs` + `countReply` locking starter)
+        //    vs concurrent HTTP `DELETE /messages/:starterId` (locking starter -> `forgetMessageText` updating `runs`).
+        //    Hold the failure notice transaction right after its `runs` lock so DELETE genuinely blocks on it (`pg_blocking_pids`),
+        //    then release: consistent lock order (`messages(starter) -> runs(run)`) avoids SQLSTATE 40P01 / HTTP 500!
+        const [starter] = await s1.deps.db
+          .insert(messages)
+          .values({
+            id: newId("msg"),
+            workspaceId,
+            channelId: general,
+            authorKind: "person",
+            authorId: ana.user.id,
+            body: "Starter that spawns thread",
+            meta: { spawnsThread: true },
+          })
+          .returning();
+        if (!starter) throw new Error("starter insert failed");
+
+        let noticePaused!: () => void;
+        const noticeAtBarrier = new Promise<void>((r) => {
+          noticePaused = r;
+        });
+        let releaseNotice!: () => void;
+        const noticeReleased = new Promise<void>((r) => {
+          releaseNotice = r;
+        });
+        let noticePid: number | null = null;
+        let armedBarrier = true;
+        const origDb = s1.deps.db;
+        s1.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+            return (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) =>
+              (value as (...a: unknown[]) => Promise<unknown>).call(
+                target,
+                async (tx: Record<string, unknown>) => {
+                  const proxiedTx = new Proxy(tx, {
+                    get(t, p) {
+                      const tv = Reflect.get(t, p, t);
+                      if (p !== "select") return typeof tv === "function" ? tv.bind(t) : tv;
+                      return (...selectArgs: unknown[]) => {
+                        const builder = (tv as (...a: unknown[]) => unknown).apply(t, selectArgs);
+                        return new Proxy(builder as object, {
+                          get(b, bp) {
+                            const bv = Reflect.get(b, bp, b);
+                            if (bp !== "from") return typeof bv === "function" ? bv.bind(b) : bv;
+                            return (tbl: unknown) => {
+                              const q = (bv as (x: unknown) => unknown).call(b, tbl);
+                              if (tbl !== runs || !armedBarrier) return q;
+                              const wrap = (obj: object): object =>
+                                new Proxy(obj, {
+                                  get(o, op) {
+                                    if (op === "then") {
+                                      return (ok: (v: unknown) => unknown, fail: (e: unknown) => unknown) =>
+                                        (o as PromiseLike<unknown>)
+                                          .then(async (rows) => {
+                                            if (armedBarrier) {
+                                              armedBarrier = false;
+                                              const pidRows = (await (
+                                                t.execute as (q: unknown) => Promise<{ pid: number }[]>
+                                              )(sql`select pg_backend_pid() as pid`)) as { pid: number }[];
+                                              noticePid = pidRows[0]?.pid ?? null;
+                                              noticePaused();
+                                              await noticeReleased;
+                                            }
+                                            return rows;
+                                          }, fail)
+                                          .then(ok, fail);
+                                    }
+                                    const ov = Reflect.get(o, op, o);
+                                    if (typeof ov !== "function") return ov;
+                                    return (...args: unknown[]) => {
+                                      const next = ov.apply(o, args);
+                                      return next && typeof next === "object" ? wrap(next as object) : next;
+                                    };
+                                  },
+                                });
+                              return wrap(q as object);
+                            };
+                          },
+                        });
+                      };
+                    },
+                  });
+                  return fn(proxiedTx);
+                },
+                ...rest,
+              );
+          },
+        });
+
+        let deleteStatus = 0;
+        let runDone: Promise<void> | null = null;
+        try {
+          const started = await s1.runtime.runFor({
+            agent: agt,
+            channel: chanRow,
+            trigger: starter,
+            deadlineAt: Date.now() - 1_000, // Immediately aborts and posts a threaded `time_limit` failure notice!
+          });
+          expect(started.ok).toBe(true);
+          if (!started.ok) throw new Error("expected runFor ok");
+          runDone = started.done;
+
+          // Wait until the failure-notice tx has acquired its `runs` lock (and starter lock after fix).
+          await noticeAtBarrier;
+          expect(noticePid).not.toBeNull();
+
+          // Issue real HTTP DELETE on the thread starter while the failure-notice tx holds its locks.
+          const deleteReq = ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/messages/${starter.id}`,
+            "DELETE",
+          );
+          // Deterministically confirm via `pg_blocking_pids` that DELETE is blocked by the notice tx!
+          await waitFor(async () => {
+            const blocked = await admin<{ pid: number }[]>`
+              select pid from pg_stat_activity
+              where ${noticePid} = any(pg_blocking_pids(pid))
+            `;
+            return blocked.length > 0;
+          });
+
+          releaseNotice();
+          const deleteRes = await deleteReq;
+          deleteStatus = deleteRes.status;
+          await runDone;
+        } finally {
+          releaseNotice();
+          s1.deps.db = origDb;
+        }
+        // Must succeed with 204 (ZERO 40P01 deadlock / HTTP 500)!
+        expect(deleteStatus).toBe(204);
+        const [starterAfter] = await s1.deps.db
+          .select({ deletedAt: messages.deletedAt, replyCount: messages.replyCount })
+          .from(messages)
+          .where(eq(messages.id, starter.id));
+        expect(starterAfter?.deletedAt).not.toBeNull();
+        expect(starterAfter?.replyCount).toBe(1);
+
+        // 2. P2 lost-ACK + 2 failed receipt reads regression on real PostgreSQL 18:
+        const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
+        const off = s1.deps.hub.onPublish((_target, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(ev as { runId?: string; status?: string; messageId?: string | null });
+          }
+        });
+        let lostAckFired = false;
+        let failedReadsLeft = 2;
+        let targetRunId: string | null = null;
+        s1.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop === "transaction") {
+              return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                const res = await (value as (...a: unknown[]) => Promise<unknown>).call(target, fn, ...rest);
+                const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
+                if (
+                  !lostAckFired &&
+                  row?.authorKind === "agent" &&
+                  row?.authorId === agt.id &&
+                  Boolean(row?.runId)
+                ) {
+                  lostAckFired = true;
+                  targetRunId = row.runId ?? null;
+                  throw new Error("SIMULATED_PG_LOST_ACK");
+                }
+                return res;
+              };
+            }
+            if (prop === "select") {
+              return (...selectArgs: unknown[]) => {
+                const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                    return (tbl: unknown) => {
+                      const q = (v as (x: unknown) => unknown).call(b, tbl);
+                      if (tbl === runs && lostAckFired && failedReadsLeft > 0) {
+                        failedReadsLeft--;
+                        const rejectProxy = (obj: object): object =>
+                          new Proxy(obj, {
+                            get(o, op) {
+                              if (op === "then") {
+                                return (ok: unknown, fail: (e: unknown) => unknown) =>
+                                  Promise.reject(new Error("SIMULATED_PG_RECEIPT_READ_FAIL")).then(
+                                    ok as never,
+                                    fail,
+                                  );
+                              }
+                              if (op === "catch") {
+                                return (fail: (e: unknown) => unknown) =>
+                                  Promise.reject(new Error("SIMULATED_PG_RECEIPT_READ_FAIL")).catch(fail);
+                              }
+                              const ov = Reflect.get(o, op, o);
+                              if (typeof ov !== "function") return ov;
+                              return (...args: unknown[]) => {
+                                const next = ov.apply(o, args);
+                                return next && typeof next === "object" ? rejectProxy(next as object) : next;
+                              };
+                            },
+                          });
+                        return rejectProxy(q as object);
+                      }
+                      return q;
+                    };
+                  },
+                });
+              };
+            }
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        try {
+          const postRes = await ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+            "POST",
+            { body: `@${agt.handle} confirm pg receipt`, clientId: "pg-r2-ack-2" },
+          );
+          expect(postRes.status).toBe(201);
+          const triggerMsg = (await postRes.json()) as { id: string };
+          await s1.deps.runtime.settle();
+          expect(lostAckFired).toBe(true);
+          expect(failedReadsLeft).toBe(0);
+          expect(targetRunId).toBeTruthy();
+
+          const [runRow] = await origDb
+            .select()
+            .from(runs)
+            .where(eq(runs.id, targetRunId ?? ""));
+          expect(runRow?.status).toBe("done");
+          expect(runRow?.finalMessageId).toBeTruthy();
+
+          const [dispatch] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, triggerMsg.id),
+                eq(schema.messageDispatches.agentId, agt.id),
+              ),
+            );
+          expect(dispatch?.state).toBe("handled");
+          expect(dispatch?.status).toBe("answered");
+          expect(completedEvents.filter((e) => e.runId === targetRunId)).toEqual([
+            expect.objectContaining({
+              runId: targetRunId,
+              status: "done",
+              messageId: runRow?.finalMessageId,
+            }),
+          ]);
+          const runMsgs = await origDb
+            .select()
+            .from(messages)
+            .where(eq(messages.runId, targetRunId ?? ""));
+          expect(runMsgs).toHaveLength(1);
+          expect(runMsgs[0]?.id).toBe(runRow?.finalMessageId ?? undefined);
+        } finally {
+          s1.deps.db = origDb;
+          off();
+        }
+      } finally {
+        await server1?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
   );
 });

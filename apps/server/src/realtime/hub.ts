@@ -154,7 +154,7 @@ export class Hub implements Publisher {
   constructor(opts: HubOptions = {}) {
     this.bufferSize = Math.max(0, opts.bufferSize ?? DEFAULT_CHANNEL_BUFFER_SIZE);
     this.streamEpoch = opts.streamEpoch ?? newId("gen");
-    this.now = opts.now ?? Date.now;
+    this.now = makeMonotonicClock(opts.now);
     const rb = opts.replayBudget;
     const maxRequests = Math.max(0, rb?.maxRequests ?? DEFAULT_REPLAY_MAX_REQUESTS);
     const maxEvents = Math.max(0, rb?.maxEvents ?? DEFAULT_REPLAY_MAX_EVENTS);
@@ -521,7 +521,7 @@ export class Hub implements Publisher {
   private connLedgerFor(ws: BrowserSocket, cutoff: number): ReplayLedger {
     let ledger = this.connBudgets.get(ws);
     if (!ledger) {
-      ledger = { entries: [], events: 0, bytes: 0, lastAt: 0 };
+      ledger = { entries: [], events: 0, bytes: 0, lastAt: Number.NEGATIVE_INFINITY };
       this.connBudgets.set(ws, ledger);
     } else {
       this.pruneLedger(ledger, cutoff);
@@ -575,8 +575,8 @@ export class Hub implements Publisher {
       this.sessionSweepTimer = null;
       this.sessionSweepAt = null;
       const currentNow = this.now();
-      // If a fake/frozen clock did not advance, skip re-arming to avoid spinning; next hub activity prunes.
-      if (currentNow <= armedAt) return;
+      // If a frozen manual test clock did not move at all, skip re-arming to avoid spinning; next hub activity prunes.
+      if (currentNow === armedAt) return;
       this.pruneExpiredReplayBudgets(currentNow);
     }, delayMs);
     timer.unref?.();
@@ -607,6 +607,31 @@ export class Hub implements Publisher {
     recordEmitted(event.type);
     for (const l of this.listeners) l(target, event);
   }
+}
+
+/**
+ * Monotonic elapsed clock for replay budget windows. Defaults to `performance.now()` so OS wall-clock
+ * NTP steps never rewind or stall idle expiry. When a custom clock is injected (tests), forward jumps
+ * are preserved while backward steps fall back to monotonic `performance.now()` elapsed time.
+ */
+function makeMonotonicClock(customNow?: () => number): () => number {
+  if (!customNow) return () => performance.now();
+  let lastRaw = customNow();
+  let lastMono = performance.now();
+  let logical = lastRaw;
+  return () => {
+    const raw = customNow();
+    const mono = performance.now();
+    const monoDelta = Math.max(0, mono - lastMono);
+    lastMono = mono;
+    if (raw >= lastRaw) {
+      logical += raw - lastRaw;
+    } else {
+      logical += monoDelta;
+    }
+    lastRaw = raw;
+    return logical;
+  };
 }
 
 function add<K, V>(map: Map<K, Set<V>>, key: K, value: V) {
