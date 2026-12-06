@@ -18,7 +18,7 @@ import { refreshDueOutsideCalendars, refreshOutsideCalendar } from "../src/calen
 import { openDm } from "../src/channels";
 import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";
-import { body, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
+import { body, SERVER_TEST_MS, settle, signedIn, startTestServer, TestSocket } from "./harness";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 import { channelRow, seedAgent, toolRun, undo } from "./tool-run";
 
@@ -212,6 +212,9 @@ describe("calendar with agents", () => {
         assignee: { type: "person", id: ana.user.id },
         delegate: { type: "agent", id: lia.id },
       });
+      // The delegation opens a session of its own and hands Lia a run in the background; the run's end closes that
+      // session. Read before that end (a slow host), the calendar would list the issue twice: the run ends first.
+      await settle(server);
       await openSession(t, open.id);
       const hidden = await issue(t, ana, {
         title: "Private report",
