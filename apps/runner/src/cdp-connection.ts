@@ -11,6 +11,20 @@ export function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * The longest a command waits for Chrome's answer: past it, the command is dropped from `pending` and fails.
+ * A frame whose process hangs never answers, and its entries would stay until the socket closed. Longer than
+ * any op (the op's own deadline cuts it first), so it only reaps what nobody waits for any more.
+ */
+export const COMMAND_TIMEOUT_MS = 60_000;
+
+/** Chrome did not answer the command in time; its late answer, if one comes, is ignored. */
+export class CdpTimeout extends Error {
+  constructor(method: string) {
+    super(`The browser did not answer ${method} in time`);
+  }
+}
+
 /** A message from Chrome: the answer to a command (`id`) or an event (`method`). */
 const cdpMessage = z.object({
   id: z.number().optional(),
@@ -29,7 +43,10 @@ export type Listener = (
 
 export class Cdp {
   private seq = 0;
-  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private readonly pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   private readonly listeners = new Set<Listener>();
   closed = false;
   /** Called before each command: it throws to keep the command from going (an aborted action's next step). */
@@ -50,13 +67,17 @@ export class Cdp {
         const p = this.pending.get(msg.id);
         if (!p) return;
         this.pending.delete(msg.id);
+        clearTimeout(p.timer);
         if (msg.error) p.reject(new Error(msg.error.message));
         else p.resolve(msg.result);
       } else if (msg.method) for (const l of this.listeners) l(msg.method, msg.params ?? {}, msg.sessionId);
     };
     ws.onclose = () => {
       this.closed = true;
-      for (const p of this.pending.values()) p.reject(new Error("browser closed"));
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error("browser closed"));
+      }
       this.pending.clear();
     };
   }
@@ -69,10 +90,17 @@ export class Cdp {
     });
   }
 
+  /** Commands waiting for Chrome's answer (tests check that none is left behind). */
+  get waiting(): number {
+    return this.pending.size;
+  }
+
+  /** `timeoutMs`: how long this command may wait; past it, it fails and leaves `pending`. */
   send<T = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown> = {},
     sessionId?: string,
+    timeoutMs = COMMAND_TIMEOUT_MS,
   ): Promise<T> {
     if (this.closed) return Promise.reject(new Error("browser closed"));
     try {
@@ -82,7 +110,11 @@ export class Cdp {
     }
     const id = ++this.seq;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: (v) => resolve(v as T), reject });
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new CdpTimeout(method));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve: (v) => resolve(v as T), reject, timer });
       this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
   }

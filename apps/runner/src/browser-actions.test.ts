@@ -152,26 +152,36 @@ test.skipIf(!chrome)(
         `<body style="margin:0;background:#fff"><input id="u" style="caret-color:transparent;font:28px monospace;width:600px;margin:40px;outline:none"></body>`,
       ),
     );
-    const shots = async (how: "secret" | "fill", value: string) => {
+    // The live view's last frame once it stops changing, and is none of `unlike` (frames of an earlier
+    // state): a frame only comes when Chrome paints, and under load it comes late, so the wait is for a
+    // condition, not a time.
+    const settledFrame = async (unlike: string[]) => {
+      let frame = "";
+      for (let i = 0, same = 0; i < 1000 && same < 10; i++) {
+        const last = frames.get(a.id)?.at(-1) ?? "";
+        same = last && last === frame && !unlike.includes(last) ? same + 1 : 0;
+        frame = last;
+        await Bun.sleep(20);
+      }
+      expect(unlike).not.toContain(frame);
+      return frame;
+    };
+    let blank = "";
+    const shots = async (how: "secret" | "fill", value: string, unlike: string[] = []) => {
       secrets = [{ name: "CODE", target: "env", browser: binding(["site.test"]), value }];
       await open(a, sites.https("site.test", "/mask"));
+      // The empty field, before anything is typed: the frame after typing must be a later one.
+      blank ||= await settledFrame([]);
       if (how === "secret") await act(a, { action: "type_secret", selector: "#u", name: "CODE" });
       else await act(a, { action: "fill", selector: "#u", text: value });
       await act(a, { action: "scroll", dy: 0 });
-      // The page has settled when two screenshots in a row are the same, and the live view when its last
-      // frame stays the same across a few reads (conditions, not a time: under load the page paints late).
+      // The page has settled when two screenshots in a row are the same.
       let shot = "";
       for (let i = 0, prev = ""; i < 100; i++, prev = shot) {
         shot = (await act(a, { action: "screenshot" })).screenshot as string;
         if (shot === prev) break;
       }
-      let frame = "";
-      for (let i = 0, same = 0; i < 400 && same < 5; i++) {
-        const last = frames.get(a.id)?.at(-1) ?? "";
-        same = last && last === frame ? same + 1 : 0;
-        frame = last;
-        await Bun.sleep(20);
-      }
+      const frame = await settledFrame([blank, ...unlike]);
       expect(shot.length).toBeGreaterThan(500);
       expect(frame.length).toBeGreaterThan(500);
       return { shot, frame };
@@ -183,9 +193,10 @@ test.skipIf(!chrome)(
       // Same screen with different values: the value is not in the image.
       expect(s1.shot).toBe(s2.shot);
       expect(s1.frame).toBe(s2.frame);
-      // Control: the same text typed as plain text shows up, and the images change.
+      // Control: the same text typed as plain text shows up, and the images change. The second waits for a
+      // frame painted after its own typing: the first one's frame may still be the last one for a moment.
       const f1 = await shots("fill", "AAAA1111");
-      const f2 = await shots("fill", "WWWW9999");
+      const f2 = await shots("fill", "WWWW9999", [f1.frame]);
       expect(f1.shot).not.toBe(f2.shot);
       expect(f1.frame).not.toBe(f2.frame);
     } finally {

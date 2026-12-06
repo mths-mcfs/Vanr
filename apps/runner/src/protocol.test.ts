@@ -13,6 +13,7 @@ import {
 } from "@vanr/engine/runner-protocol";
 import type { Access } from "./access";
 import { CdpBrowser } from "./cdp";
+import { Cdp, CdpTimeout } from "./cdp-connection";
 import { CliWatch } from "./cli";
 import { RunnerClient } from "./client";
 import { writeConfig } from "./config";
@@ -351,5 +352,36 @@ test("each renamed error code goes out as a valid result frame by the client's r
     });
     (Reflect.get(c, "send") as (f: RunnerFrame, m: [string, string][]) => boolean).call(c, frame, []);
     expect(sent.map((s) => JSON.parse(s))).toEqual([frame]);
+  }
+});
+
+test("a CDP command Chrome never answers leaves the pending table at its deadline; a late answer is ignored", async () => {
+  const late: ((answer: string) => void)[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no")),
+    websocket: {
+      message(ws, raw) {
+        const m = JSON.parse(String(raw));
+        if (m.method === "Runtime.evaluate")
+          late.push((v) => ws.send(JSON.stringify({ id: m.id, result: v })));
+        else ws.send(JSON.stringify({ id: m.id, result: { ok: m.method } }));
+      },
+    },
+  });
+  const cdp = await Cdp.connect(`ws://127.0.0.1:${server.port}/`);
+  try {
+    expect(await cdp.send("Page.enable")).toEqual({ ok: "Page.enable" });
+    const hung = cdp.send("Runtime.evaluate", { expression: "1" }, undefined, 50).catch((e) => e);
+    expect(cdp.waiting).toBe(1);
+    expect(await hung).toBeInstanceOf(CdpTimeout);
+    expect(cdp.waiting).toBe(0);
+    // Its answer comes after all: nobody waits for it and the next command gets its own.
+    late[0]?.("late");
+    expect(await cdp.send("Page.disable")).toEqual({ ok: "Page.disable" });
+    expect(cdp.waiting).toBe(0);
+  } finally {
+    cdp.close();
+    server.stop(true);
   }
 });

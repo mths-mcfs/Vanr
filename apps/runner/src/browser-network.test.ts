@@ -9,6 +9,7 @@ import {
   blockNoted,
   browser,
   chrome,
+  delivered,
   failure,
   inspect,
   open,
@@ -16,6 +17,7 @@ import {
   send,
   sites,
   tap,
+  until,
   useGuardBrowser,
 } from "./testing/browser-guard";
 
@@ -228,6 +230,7 @@ test.skipIf(!chrome)(
     });
     expect(sites.victimHits).toEqual([]);
   },
+  30_000,
 );
 
 test.skipIf(!chrome)(
@@ -337,6 +340,8 @@ test.skipIf(!chrome)(
     await act(a, { action: "click", selector: number('button "In-site.test"', 0) }, strict);
     await act(a, { action: "click", selector: number('button "In-site.test"', 1) }, strict);
     await act(a, { action: "click", selector: number('button "In-srcdoc"') }, strict);
+    // Each click's `fetch` reaches the test site on the page's own time, after the action answered.
+    await until(() => clicks.length >= 4);
     expect(clicks).toEqual([
       "frame.test In-frame.test",
       "site.test In-site.test",
@@ -430,6 +435,7 @@ test.skipIf(!chrome)(
     expect(clicks).toEqual([]);
     // The same frame, in the open: the click goes to the button of that number.
     await act(a, { action: "click", selector: await first("") });
+    await until(() => clicks.length >= 1);
     expect(clicks).toEqual(["frame.test"]);
   },
   60_000,
@@ -553,10 +559,33 @@ test.skipIf(!chrome)(
       });
       await u.run("document.body.insertAdjacentHTML('afterbegin', '<button>New</button>')");
       const read = browser.handle("browser.act", a, { action: "read", policy: policy() }, send, c.signal);
-      expect([await failure(read), c.signal.aborted]).toEqual([why, how === "canceled"]);
+      const outcome = await failure(read);
+      if (how === "fails") {
+        // The error the test put in Chrome's way, not a cancel.
+        expect(c.signal.aborted).toBe(false);
+        expect(outcome).toBe(why);
+      } else {
+        expect(c.signal.aborted).toBe(true);
+        expect(outcome).toBe(why);
+      }
       u.off();
       expect([how, await label()]).toEqual([how, "B-Two"]);
     }
+    // A read that worked but whose result never went out (the socket closed before it was written): the agent
+    // never saw its numbers, so [1] stays what the agent knows. The same read delivered moves [1].
+    const dropped = await browser.handle("browser.act", a, { action: "read", policy: policy() }, send);
+    expect((dropped as { text?: string }).text).toContain('[1] button "New"');
+    expect(await label()).toBe("B-Two");
+    delivered(dropped);
+    expect(await label()).toBe("New");
+    // An older read that goes out after a newer one was delivered does not bring its numbers back.
+    const older = await browser.handle("browser.act", a, { action: "read", policy: policy() }, send);
+    const w = tap(a, (_method, _code, pass) => pass());
+    await w.run("document.body.insertAdjacentHTML('afterbegin', '<button>Newest</button>')");
+    w.off();
+    delivered(await act(a, { action: "read" }));
+    delivered(older);
+    expect(await label()).toBe("Newest");
   },
   60_000,
 );
@@ -923,6 +952,113 @@ test.skipIf(!chrome)(
     expect((await act(a, { action: "read" })).text).toContain('button "Main"');
     expect(Date.now() - started).toBeLessThan(8000);
     u.off();
+  },
+  60_000,
+);
+
+test.skipIf(!chrome)(
+  "the remote objects an action resolves are released in every session it used, also when it fails or is canceled",
+  async () => {
+    const a = agent();
+    sites.page("frame.test", "/inner", () => html(`<button onclick="fetch('/clicked')">Inner</button>`));
+    sites.page("frame.test", "/clicked", () => new Response("ok"));
+    sites.page("site.test", "/objects", () =>
+      html(
+        `<input id="f"><button>Outer</button><iframe src="${sites.https("frame.test", "/inner")}"></iframe>`,
+      ),
+    );
+    const page = await open(a, sites.https("site.test", "/objects"));
+    const number = (name: string) => {
+      const n = new RegExp(`\\[(\\d+)\\] button "${name}"`).exec(page.text ?? "")?.[1];
+      if (!n) throw new Error(`${name} not in ${page.text}`);
+      return n;
+    };
+    const s = Reflect.get(browser, "sessions").get(a.id);
+    const original = s.cdp.send.bind(s.cdp);
+    // Every object an op's group got, by session, and the groups released in each session.
+    const objects: { sessionId: string; objectId: string; group: string }[] = [];
+    const released = new Set<string>();
+    let fillGate: Promise<void> | null = null;
+    s.cdp.send = async (
+      method: string,
+      params: Record<string, unknown> = {},
+      sessionId?: string,
+      ms?: number,
+    ) => {
+      if (
+        fillGate &&
+        method === "Runtime.callFunctionOn" &&
+        String(params.functionDeclaration).includes("execCommand")
+      )
+        await fillGate;
+      const out = await original(method, params, sessionId, ms);
+      const group = typeof params.objectGroup === "string" ? params.objectGroup : "";
+      const objectId = out?.object?.objectId ?? out?.result?.objectId;
+      if (group.startsWith("vanr-op-") && objectId && sessionId) objects.push({ sessionId, objectId, group });
+      if (method === "Runtime.releaseObjectGroup") released.add(`${sessionId} ${params.objectGroup}`);
+      return out;
+    };
+    // An object still held answers a call on it; a released one is gone.
+    const gone = async () => {
+      await until(() => s.unwinding.size === 0 && !s.group);
+      const left: string[] = [];
+      for (const o of objects) {
+        const r = await original(
+          "Runtime.callFunctionOn",
+          { objectId: o.objectId, functionDeclaration: "function () { return 1; }", returnByValue: true },
+          o.sessionId,
+        ).then(
+          () => "held",
+          (e: Error) => (/Could not find object|Cannot find context/.test(e.message) ? "gone" : e.message),
+        );
+        if (r !== "gone") left.push(`${o.group} ${r}`);
+      }
+      return left;
+    };
+    try {
+      // Worked: a click in the page, one in the frame of another process, a check and a key.
+      await act(a, { action: "click", selector: number("Outer") });
+      await act(a, { action: "press", key: "Escape" });
+      await act(a, { action: "click", selector: number("Inner") });
+      await inspect(a, { action: "click", selector: number("Inner") });
+      const sessions = new Set(objects.map((o) => o.sessionId));
+      expect(sessions.size).toBe(2);
+      for (const o of objects) expect(released.has(`${o.sessionId} ${o.group}`)).toBe(true);
+      expect(await gone()).toEqual([]);
+      // Failed: the page changed since the check.
+      objects.length = 0;
+      const checked = await inspect(a, { action: "click", selector: number("Outer") });
+      const t = tap(a, (_method, _code, pass) => pass());
+      await t.run("document.querySelector('button').textContent = 'Changed'");
+      t.off();
+      expect(
+        await failure(act(a, { action: "click", selector: number("Outer"), expect: checked.fingerprint })),
+      ).toStartWith("page_changed:");
+      expect(objects.length).toBeGreaterThan(0);
+      expect(await gone()).toEqual([]);
+      // Canceled while it types: its objects go once its work settles.
+      objects.length = 0;
+      const hold = Promise.withResolvers<void>();
+      fillGate = hold.promise;
+      const c = new AbortController();
+      const filling = failure(
+        browser.handle(
+          "browser.act",
+          a,
+          { action: "fill", selector: "#f", text: "x", policy: policy() },
+          send,
+          c.signal,
+        ),
+      );
+      await until(() => objects.length > 0);
+      c.abort();
+      expect(await filling).toBe("canceled: Canceled");
+      hold.resolve();
+      expect(objects.length).toBeGreaterThan(0);
+      expect(await gone()).toEqual([]);
+    } finally {
+      s.cdp.send = original;
+    }
   },
   60_000,
 );
