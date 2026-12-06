@@ -190,11 +190,14 @@ export function StreamPane({
     cid: string,
     rows: readonly T.DeskMessage[],
     olderUpdate?: { nextBefore: string | null },
+    onlyExisting = false,
   ) => {
     setHistory((prev) => {
       const base = prev.conversationId === cid ? prev : emptyHistory(cid);
       const nextById = new Map(base.byId);
-      for (const m of rows) nextById.set(m.id, m);
+      for (const m of rows) {
+        if (!onlyExisting || nextById.has(m.id)) nextById.set(m.id, m);
+      }
       return {
         conversationId: cid,
         byId: nextById,
@@ -302,7 +305,7 @@ export function StreamPane({
           query: { before: after.id, limit: PAGE_LIMIT },
         });
         if (mountedConvRef.current !== reqConvId || historyEpochRef.current !== reqEpoch) return;
-        if (page.messages.length > 0) upsertMessages(reqConvId, page.messages);
+        if (page.messages.length > 0) upsertMessages(reqConvId, page.messages, undefined, true);
         for (const m of page.messages) wanted.delete(m.id);
         wanted.delete(candidate.id);
         idx -= 1;

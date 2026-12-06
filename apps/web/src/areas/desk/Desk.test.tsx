@@ -359,6 +359,105 @@ describe("Desk 3-pane workspace", () => {
     await waitFor(() => expect(within(msg6Article).getByText("Sent")).toBeDefined());
   });
 
+  test("reconciling an evicted row does not inject unseen older history ahead of the pagination cursor", async () => {
+    const server = newServer();
+    server.desk.pageLimit = 30;
+    server.desk.messages = server.desk.messages.filter((m) => m.conversationId !== "conv_wa_1");
+    const baseMs = Date.now() - 120 * 60_000;
+    for (let i = 1; i <= 33; i += 1) {
+      const ts = new Date(baseMs + i * 60_000).toISOString();
+      const boundaryFailed = i === 4;
+      server.desk.messages.push({
+        id: `msg_r3_${String(i).padStart(2, "0")}`,
+        workspaceId: WS,
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+        destinationEpoch: 1,
+        direction: boundaryFailed || i % 2 === 0 ? "outbound" : "inbound",
+        senderType: boundaryFailed || i % 2 === 0 ? "person" : "contact",
+        senderId: null,
+        senderName: boundaryFailed || i % 2 === 0 ? "Ana Beatriz Souza" : "Camila Ferreira",
+        body: `Mensagem cursor ${String(i).padStart(2, "0")}`,
+        attachments: [],
+        externalMessageId: `ext_r3_${i}`,
+        untrustedMeta: null,
+        deliveryStatus: boundaryFailed ? "failed" : i % 2 === 0 ? "sent" : "received",
+        deliveryAttempts: boundaryFailed ? 1 : 0,
+        deliveryError: boundaryFailed ? "Gateway timeout" : null,
+        runId: null,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    }
+
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server });
+    const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
+    await within(timeline).findByText("Mensagem cursor 33");
+    expect(within(timeline).getAllByRole("article")).toHaveLength(30);
+    expect(within(timeline).queryByText("Mensagem cursor 01")).toBeNull();
+    const msg4Article = within(timeline).getByText("Mensagem cursor 04").closest("article") as HTMLElement;
+    expect(within(msg4Article).getByRole("button", { name: "Retry" })).toBeDefined();
+
+    // Evict msg_r3_04 from the latest 30 rows while settling it to sent, WITHOUT having clicked Load earlier.
+    const heldRefresh = server.hold("listDeskMessages");
+    await act(async () => {
+      const ts = new Date(baseMs + 34 * 60_000).toISOString();
+      server.desk.messages.push({
+        id: "msg_r3_34",
+        workspaceId: WS,
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+        destinationEpoch: 1,
+        direction: "inbound",
+        senderType: "contact",
+        senderId: null,
+        senderName: "Camila Ferreira",
+        body: "Mensagem cursor 34",
+        attachments: [],
+        externalMessageId: "ext_r3_34",
+        untrustedMeta: null,
+        deliveryStatus: "received",
+        deliveryAttempts: 0,
+        deliveryError: null,
+        runId: null,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      server.emit(WS, {
+        type: "desk.message_created",
+        conversationId: "conv_wa_1",
+        messageId: "msg_r3_34",
+      });
+      const m4 = server.desk.messages.find((m) => m.id === "msg_r3_04");
+      if (!m4) throw new Error("missing msg_r3_04");
+      m4.deliveryStatus = "sent";
+      m4.deliveryError = null;
+      m4.updatedAt = new Date(baseMs + 35 * 60_000).toISOString();
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+    await act(async () => {
+      heldRefresh.release();
+    });
+    await within(timeline).findByText("Mensagem cursor 34");
+    await waitFor(() => expect(within(msg4Article).queryByRole("button", { name: "Retry" })).toBeNull());
+    await waitFor(() => expect(within(msg4Article).getByText("Sent")).toBeDefined());
+
+    // Unseen history (01..03) must NOT have been injected ahead of the cursor (31 visible, not 34).
+    expect(within(timeline).getAllByRole("article")).toHaveLength(31);
+    expect(within(timeline).queryByText("Mensagem cursor 01")).toBeNull();
+    expect(within(timeline).queryByText("Mensagem cursor 03")).toBeNull();
+
+    // Clicking Load earlier now fetches 01..03 cleanly (31 -> 34) and exhausts the cursor.
+    await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
+    await within(timeline).findByText("Mensagem cursor 01");
+    expect(within(timeline).getAllByRole("article")).toHaveLength(34);
+    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+  });
+
   test("opens timeline scrolled to latest message and preserves scroll anchor on Load earlier", async () => {
     const server = newServer();
     server.desk.pageLimit = 3;
