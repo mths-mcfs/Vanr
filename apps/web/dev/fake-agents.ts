@@ -6,6 +6,7 @@
 // Never part of the production build.
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { findModel } from "@vanr/engine/models/catalog";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 export type FakeAgentRow = T.Agent & { workspaceId: string };
@@ -75,9 +76,10 @@ export const FAKE_MODELS: T.Model[] = [
   },
 ];
 
+// The label as the server finds it: its catalog has models the fake's list doesn't offer.
 const named = (id: string) => ({
   model: id,
-  modelLabel: FAKE_MODELS.find((model) => model.id === id)?.label ?? null,
+  modelLabel: findModel(id)?.label ?? FAKE_MODELS.find((model) => model.id === id)?.label ?? null,
 });
 
 export class FakeAgents {

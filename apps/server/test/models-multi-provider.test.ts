@@ -19,6 +19,8 @@ const { agents, credentials, members, messages, runners, runs, usageLines, usage
 
 interface Sent {
   key: string | null;
+  /** Google's own key header: a Google call must send its key here, not as `authorization`. */
+  googleKey: string | null;
   // biome-ignore lint/suspicious/noExplicitAny: the API's request body, checked by the assertions
   body: any;
 }
@@ -90,9 +92,8 @@ beforeAll(async () => {
   api = Bun.serve({
     port: 0,
     async fetch(req) {
-      // Google sends its key in its own header.
-      const key = req.headers.get("authorization") ?? req.headers.get("x-goog-api-key");
-      sent.push({ key, body: await req.json() });
+      const key = req.headers.get("authorization");
+      sent.push({ key, googleKey: req.headers.get("x-goog-api-key"), body: await req.json() });
       const events = script.shift() ?? says("NONE");
       return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
         headers: { "content-type": "text/event-stream" },
@@ -209,8 +210,8 @@ describe("credentials and models", () => {
       script = [gemini];
       const run = await post("@gem hi");
       expect([run?.status, run?.outputTokens]).toEqual(["done", 100]);
-      expect(sent.map((s) => [s.key, Array.isArray(s.body.contents)])).toEqual([
-        ["sk-workspace-google", true],
+      expect(sent.map((s) => [s.key, s.googleKey, Array.isArray(s.body.contents)])).toEqual([
+        [null, "sk-workspace-google", true],
       ]);
       expect((await client.listCredentials({ workspaceId })).map((c) => c.provider)).toEqual([
         "openai",

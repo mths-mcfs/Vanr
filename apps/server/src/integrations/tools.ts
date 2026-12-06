@@ -156,8 +156,15 @@ export function normalizeSchema(node: unknown, map = false): unknown {
 export const SCHEMA_MAX_DEPTH = 100_000;
 export const SCHEMA_MAX_NODES = 250_000;
 
+/** Whether a list or an object has anything in it: an object stops at its first own key. */
+function hasEntries(node: object): boolean {
+  if (Array.isArray(node)) return node.length > 0;
+  for (const name in node) if (Object.hasOwn(node, name)) return true;
+  return false;
+}
+
 /** Every text of a published schema (names, descriptions, defaults, enum values): the model reads them with the tool.
- * `partial` when a cap cut the walk short. */
+ * `partial` when a cap left something with content unread. */
 export function schemaTexts(schema: unknown): { texts: string[]; partial: boolean } {
   const texts: string[] = [];
   // A list instead of recursion: the server decides how deep its schema goes.
@@ -178,7 +185,14 @@ export function schemaTexts(schema: unknown): { texts: string[]; partial: boolea
     if (typeof node === "string") texts.push(node);
     if (!node || typeof node !== "object" || seen.has(node)) continue;
     seen.add(node);
-    if (depth >= SCHEMA_MAX_DEPTH) partial = true;
+    if (nodes.length >= SCHEMA_MAX_NODES) {
+      // The list is full: nothing more can be read, so an object isn't even enumerated (the engine lists all of an
+      // object's keys before the first one comes out). Only an empty list is known to lose nothing.
+      partial ||= !Array.isArray(node) || node.length > 0;
+      continue;
+    }
+    // At the depth cap, only a value with something in it is cut short.
+    if (depth >= SCHEMA_MAX_DEPTH) partial ||= hasEntries(node);
     else if (Array.isArray(node)) {
       for (const child of node) if (!add(child, depth + 1)) break;
     } else

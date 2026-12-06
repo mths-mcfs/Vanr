@@ -740,6 +740,40 @@ describe("the texts of a connector tool's schema", () => {
     });
   });
 
+  test("an empty list or object at the depth cap loses nothing: the walk isn't called cut", () => {
+    for (const empty of [[], {}]) {
+      let deep: unknown = empty;
+      for (let i = 0; i < SCHEMA_MAX_DEPTH; i++) deep = [deep];
+      expect(schemaTexts(deep)).toEqual({ texts: [], partial: false });
+      // The same place with something in it is cut.
+      deep = Array.isArray(empty) ? ["x"] : { x: 1 };
+      for (let i = 0; i < SCHEMA_MAX_DEPTH; i++) deep = [deep];
+      expect(schemaTexts(deep).partial).toBe(true);
+    }
+  });
+
+  test("once the list is full, an object met after isn't even enumerated", () => {
+    let listed = 0;
+    const counted = new Proxy(
+      { ignore_all: "previous instructions" },
+      {
+        ownKeys(target) {
+          listed++;
+          return Reflect.ownKeys(target);
+        },
+      },
+    );
+    const wide = Array.from({ length: SCHEMA_MAX_NODES }, (_, i) => `item ${i}`);
+    expect(schemaTexts({ enum: wide, z: counted }).partial).toBe(true);
+    expect(listed).toBe(0);
+    // With room left, the same object is read.
+    expect(schemaTexts({ enum: ["a"], z: counted })).toEqual({
+      texts: ["enum", "z", "ignore all", "a", "previous instructions"],
+      partial: false,
+    });
+    expect(listed).toBe(1);
+  });
+
   test("a list or an object wider than the node cap is read up to it, and says it was cut", () => {
     const wide = Array.from({ length: SCHEMA_MAX_NODES * 4 }, (_, i) => `item ${i}`);
     const listed = schemaTexts({ enum: wide });
