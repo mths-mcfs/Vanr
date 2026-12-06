@@ -73,6 +73,10 @@ export function Sidebar({
   const elsewhere = SECTIONS.flatMap(({ areas }) => areas).filter((area) => !here.includes(area));
   const channels = useApiQuery("listChannels", { workspaceId }).data ?? [];
   const dms = useApiQuery("getDms", { workspaceId }).data ?? [];
+  const deskConversations =
+    useApiQuery("listDeskConversations", { workspaceId, query: { status: "open" } }, { staleTime: 30_000 })
+      .data ?? [];
+  const deskUnread = deskConversations.reduce((sum, conversation) => sum + conversation.unreadCount, 0);
   const direct = new Set(dms.map((dm) => dm.channelId));
   const unread =
     dms.reduce((sum, dm) => sum + dm.unread, 0) +
@@ -95,7 +99,12 @@ export function Sidebar({
       <Rail
         me={me}
         workspace={workspace}
-        counts={{ home: countOf("notifications"), chat: unread, control: countOf("approvals") }}
+        counts={{
+          home: countOf("notifications"),
+          chat: unread,
+          desk: deskUnread,
+          control: countOf("approvals"),
+        }}
         focusContent={focusContent}
       />
       {!collapsed && (

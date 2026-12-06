@@ -24,6 +24,7 @@ const SECTION_PERMISSION: { readonly [S in SettingsSection]: Parameters<typeof c
   runners: "read",
   connectors: "configure",
   "data-sources": "configure",
+  bridges: "configure",
   access: "manage_agents",
   usage: "view_usage",
   mcp: "read",

@@ -20,6 +20,7 @@ const MODULES: { readonly [A in Area]: () => Promise<AreaModule<A>> } = {
   account: () => import("../areas/account/module.ts"),
   shell: () => import("../areas/shell/module.ts"),
   chat: () => import("../areas/chat/module.ts"),
+  desk: () => import("../areas/desk/module.ts"),
   agents: () => import("../areas/agents/module.ts"),
   wiki: () => import("../areas/wiki/module.ts"),
   files: () => import("../areas/files/module.ts"),

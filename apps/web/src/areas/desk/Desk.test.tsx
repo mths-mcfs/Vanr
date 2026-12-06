@@ -1,0 +1,873 @@
+import { describe, expect, test } from "bun:test";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { chooseOption, newServer, renderApp, setViewportWidth } from "../../../test/app.tsx";
+
+const WS = "workspace_birchwood";
+const DESK = `/workspace/${WS}/desk`;
+const BRIDGES = `/workspace/${WS}/settings/bridges`;
+
+describe("Desk 3-pane workspace", () => {
+  test("filters queue by platform, status and search", async () => {
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana" });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+
+    expect(await within(queue).findByText("Camila Ferreira")).toBeDefined();
+    expect(within(queue).getByText("Studio Maré")).toBeDefined();
+
+    await app.user.click(within(queue).getByRole("tab", { name: "Instagram" }));
+    await waitFor(() => expect(within(queue).queryByText("Camila Ferreira")).toBeNull());
+    expect(within(queue).getByText("Studio Maré")).toBeDefined();
+
+    await app.user.click(within(queue).getByRole("tab", { name: "All" }));
+    await app.user.click(within(queue).getByRole("tab", { name: "Pending" }));
+    expect(await within(queue).findByText("Rafael Nogueira")).toBeDefined();
+    expect(within(queue).getByText(/Orçamento papel couché 170g/)).toBeDefined();
+
+    await app.user.click(within(queue).getByRole("tab", { name: "Resolved" }));
+    expect(await within(queue).findByText("Lucas Andrade")).toBeDefined();
+
+    await app.user.click(within(queue).getByRole("tab", { name: "Open" }));
+    const search = within(queue).getByRole("searchbox", { name: "Search contact or subject" });
+    await app.user.type(search, "Camila");
+    await waitFor(() => expect(within(queue).queryByText("Studio Maré")).toBeNull());
+    expect(within(queue).getByText("Camila Ferreira")).toBeDefined();
+  });
+
+  test("opens conversation, marks read, loads earlier pages and keeps live updates", async () => {
+    const server = newServer();
+    server.desk.pageLimit = 3;
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana", server });
+
+    await app.user.click(await screen.findByRole("link", { name: /Camila Ferreira/ }));
+    await waitFor(() => expect(app.address()).toBe(`${DESK}/conv_wa_1`));
+    const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
+    await within(timeline).findByText(/Perfeito, muito obrigada/);
+
+    await waitFor(() =>
+      expect(server.desk.conversations.find((c) => c.id === "conv_wa_1")?.unreadCount).toBe(0),
+    );
+    expect(within(timeline).queryByText(/pedido #4812 de 500 catálogos/)).toBeNull();
+
+    await app.user.click(await within(timeline).findByRole("button", { name: "Load earlier messages" }));
+    expect(await within(timeline).findByText(/Conferi o cronograma da gráfica/)).toBeDefined();
+    expect(within(timeline).getByText("Internal note · visible only to team and agents")).toBeDefined();
+
+    await app.user.click(await within(timeline).findByRole("button", { name: "Load earlier messages" }));
+    expect(await within(timeline).findByText(/pedido #4812 de 500 catálogos/)).toBeDefined();
+    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+
+    // Live inbound message arrives via realtime without wiping already-loaded earlier messages.
+    await act(async () => {
+      const sample = server.desk.messages[0];
+      if (!sample) throw new Error("missing seeded desk message");
+      server.desk.messages.push({
+        ...sample,
+        id: "msg_wa_live",
+        direction: "inbound",
+        body: "Recebi o link, obrigada!",
+        createdAt: new Date(Date.UTC(2026, 10, 14, 12, 1)).toISOString(),
+        updatedAt: new Date(Date.UTC(2026, 10, 14, 12, 1)).toISOString(),
+      });
+      server.emit(WS, {
+        type: "desk.message_created",
+        conversationId: "conv_wa_1",
+        messageId: "msg_wa_live",
+      });
+    });
+    expect(await within(timeline).findByText("Recebi o link, obrigada!")).toBeDefined();
+    expect(within(timeline).getByText(/pedido #4812 de 500 catálogos/)).toBeDefined();
+  });
+
+  test("switches composer between customer reply and internal note, and inserts draft without auto-sending", async () => {
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana" });
+    const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
+    await within(timeline).findByText(/Perfeito, muito obrigada/);
+
+    await app.user.click(screen.getByRole("button", { name: "Suggest draft" }));
+    const box = await screen.findByRole("textbox", { name: "Reply to customer" });
+    await waitFor(() => expect((box as HTMLTextAreaElement).value).toContain("Camila Ferreira"));
+    expect(app.server.calls.filter((c) => c.method === "createDeskMessage")).toHaveLength(0);
+
+    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    expect(screen.getByRole("button", { name: "Save internal note" })).toBeDefined();
+    const noteBox = screen.getByRole("textbox", { name: "Internal note" });
+    await app.user.clear(noteBox);
+    await app.user.type(noteBox, "Checar boleto com financeiro antes de reenviar.");
+    await app.user.click(screen.getByRole("button", { name: "Save internal note" }));
+    expect(await screen.findByText("Checar boleto com financeiro antes de reenviar.")).toBeDefined();
+
+    const sentCall = app.server.calls.find((c) => c.method === "createDeskMessage");
+    expect(sentCall?.params.direction).toBe("internal_note");
+  });
+
+  test("shows Retry only on failed outbound messages and never on ambiguous ones", async () => {
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana" });
+    await screen.findByText("Gateway timeout", { exact: false });
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry" })).toBeNull());
+    expect(app.server.calls.some((c) => c.method === "retryDeskMessage")).toBe(true);
+
+    await app.user.click(screen.getByRole("link", { name: /Studio Maré/ }));
+    expect(await screen.findByText("Delivery uncertain")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  test("shows paused bridge notice and disables customer replies while allowing internal notes", async () => {
+    const app = await renderApp({ path: `${DESK}/conv_fb_1`, signedInAs: "usr_ana" });
+    expect(await screen.findByText(/This bridge is paused/)).toBeDefined();
+    const box = screen.getByRole("textbox", { name: "Reply to customer" });
+    await app.user.type(box, "Oi Marina");
+    expect(screen.getByRole("button", { name: "Send to customer" }).hasAttribute("disabled")).toBe(true);
+
+    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    const noteBox = screen.getByRole("textbox", { name: "Internal note" }) as HTMLTextAreaElement;
+    expect(noteBox.value).toBe("");
+    expect(screen.getByRole("button", { name: "Save internal note" }).hasAttribute("disabled")).toBe(true);
+    await app.user.type(noteBox, "Checar disponibilidade com a expedição.");
+    expect(screen.getByRole("button", { name: "Save internal note" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  test("keeps internal note and reply drafts separate and guards delayed Suggest draft", async () => {
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana" });
+    const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
+    await within(timeline).findByText(/Perfeito, muito obrigada/);
+
+    // Private note text never leaks into customer reply when switching tabs.
+    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    const noteBox = screen.getByRole("textbox", { name: "Internal note" }) as HTMLTextAreaElement;
+    await app.user.type(noteBox, "Cliente pediu desconto interno de 10%.");
+    await app.user.click(screen.getByRole("tab", { name: "Reply to customer" }));
+    const replyBox = screen.getByRole("textbox", { name: "Reply to customer" }) as HTMLTextAreaElement;
+    expect(replyBox.value).toBe("");
+    expect(screen.getByRole("button", { name: "Send to customer" }).hasAttribute("disabled")).toBe(true);
+    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    expect((screen.getByRole("textbox", { name: "Internal note" }) as HTMLTextAreaElement).value).toBe(
+      "Cliente pediu desconto interno de 10%.",
+    );
+
+    // Delayed Suggest draft while switching to Internal note never overwrites noteBody.
+    await app.user.click(screen.getByRole("tab", { name: "Reply to customer" }));
+    const held1 = app.server.hold("createDeskDraft");
+    await app.user.click(screen.getByRole("button", { name: "Suggest draft" }));
+    await waitFor(() =>
+      expect(app.server.calls.filter((c) => c.method === "createDeskDraft")).toHaveLength(1),
+    );
+    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    await app.user.type(screen.getByRole("textbox", { name: "Internal note" }), " Conferir margem.");
+    await act(async () => {
+      held1.release();
+    });
+    await screen.findByText("Draft inserted for your review.");
+    expect((screen.getByRole("textbox", { name: "Internal note" }) as HTMLTextAreaElement).value).toBe(
+      "Cliente pediu desconto interno de 10%. Conferir margem.",
+    );
+    await app.user.click(screen.getByRole("tab", { name: "Reply to customer" }));
+    expect(
+      (screen.getByRole("textbox", { name: "Reply to customer" }) as HTMLTextAreaElement).value,
+    ).toContain("Camila Ferreira");
+
+    // Delayed Suggest draft ignored after switching to another conversation.
+    const held2 = app.server.hold("createDeskDraft");
+    await app.user.click(screen.getByRole("button", { name: "Suggest draft" }));
+    await waitFor(() =>
+      expect(app.server.calls.filter((c) => c.method === "createDeskDraft")).toHaveLength(2),
+    );
+    await app.user.click(screen.getByRole("link", { name: /Studio Maré/ }));
+    await screen.findByText("Studio Maré", { selector: "h2" });
+    const igBox = screen.getByRole("textbox", { name: "Reply to customer" }) as HTMLTextAreaElement;
+    await app.user.type(igBox, "Resposta manual para Studio Maré");
+    await act(async () => {
+      held2.release();
+    });
+    await waitFor(() => expect(igBox.value).toBe("Resposta manual para Studio Maré"));
+  });
+
+  test("preserves 33+ loaded messages across send and realtime and reconciles older retried messages", async () => {
+    const server = newServer();
+    server.desk.pageLimit = 30;
+    const baseMs = Date.UTC(2026, 10, 14, 10, 0);
+    server.desk.messages = server.desk.messages.filter((m) => m.conversationId !== "conv_wa_1");
+    for (let i = 1; i <= 33; i += 1) {
+      const id = `msg_hist_${String(i).padStart(2, "0")}`;
+      const ts = new Date(baseMs + i * 60_000).toISOString();
+      const failedOlder = i === 2;
+      const pendingOlder = i === 3;
+      server.desk.messages.push({
+        id,
+        workspaceId: WS,
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+        destinationEpoch: 1,
+        direction: failedOlder || pendingOlder ? "outbound" : i % 2 === 0 ? "outbound" : "inbound",
+        senderType: failedOlder || pendingOlder || i % 2 === 0 ? "person" : "contact",
+        senderId: null,
+        senderName: failedOlder || pendingOlder || i % 2 === 0 ? "Ana Beatriz Souza" : "Camila Ferreira",
+        body: `Mensagem histórica ${String(i).padStart(2, "0")}`,
+        attachments: [],
+        externalMessageId: `ext_${id}`,
+        untrustedMeta: null,
+        deliveryStatus: failedOlder ? "failed" : pendingOlder ? "pending" : i % 2 === 0 ? "sent" : "received",
+        deliveryAttempts: failedOlder || pendingOlder ? 1 : 0,
+        deliveryError: failedOlder ? "Older gateway timeout" : null,
+        runId: null,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    }
+
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server });
+    const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
+    await within(timeline).findByText("Mensagem histórica 33");
+    expect(within(timeline).getAllByRole("article")).toHaveLength(30);
+
+    // Load earlier brings full 33-message history into view.
+    await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
+    await within(timeline).findByText("Mensagem histórica 01");
+    expect(within(timeline).getAllByRole("article")).toHaveLength(33);
+    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+
+    // Send a new reply: count grows cleanly 33 -> 34 with zero dropped rows (including boundary msg 04).
+    const box = screen.getByRole("textbox", { name: "Reply to customer" });
+    await app.user.type(box, "Mensagem nova 34");
+    await app.user.click(screen.getByRole("button", { name: "Send to customer" }));
+    await within(timeline).findByText("Mensagem nova 34");
+    await waitFor(() => expect(within(timeline).getAllByRole("article")).toHaveLength(34));
+    expect(within(timeline).getByText("Mensagem histórica 01")).toBeDefined();
+    expect(within(timeline).getByText("Mensagem histórica 04")).toBeDefined();
+
+    // Realtime inbound message: count grows cleanly 34 -> 35 with zero dropped rows.
+    await act(async () => {
+      const ts = new Date(baseMs + 36 * 60_000).toISOString();
+      server.desk.messages.push({
+        id: "msg_hist_35",
+        workspaceId: WS,
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+        destinationEpoch: 1,
+        direction: "inbound",
+        senderType: "contact",
+        senderId: null,
+        senderName: "Camila Ferreira",
+        body: "Mensagem realtime 35",
+        attachments: [],
+        externalMessageId: "ext_msg_hist_35",
+        untrustedMeta: null,
+        deliveryStatus: "received",
+        deliveryAttempts: 0,
+        deliveryError: null,
+        runId: null,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      server.emit(WS, {
+        type: "desk.message_created",
+        conversationId: "conv_wa_1",
+        messageId: "msg_hist_35",
+      });
+    });
+    await within(timeline).findByText("Mensagem realtime 35");
+    await waitFor(() => expect(within(timeline).getAllByRole("article")).toHaveLength(35));
+    expect(within(timeline).getByText("Mensagem histórica 01")).toBeDefined();
+    expect(within(timeline).getByText("Mensagem histórica 04")).toBeDefined();
+    expect(within(timeline).getByText("Mensagem histórica 05")).toBeDefined();
+
+    // Retry failed message on older page (msg_hist_02) immediately removes Retry and marks Sent.
+    await within(timeline).findByText("Older gateway timeout", { exact: false });
+    await app.user.click(within(timeline).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(within(timeline).queryByRole("button", { name: "Retry" })).toBeNull());
+    expect(within(timeline).queryByText("Older gateway timeout", { exact: false })).toBeNull();
+
+    // Realtime conversation_updated reconciles older pending row (msg_hist_03) to Sent.
+    const msg3Article = within(timeline).getByText("Mensagem histórica 03").closest("article") as HTMLElement;
+    expect(within(msg3Article).getByText("Sending")).toBeDefined();
+    await act(async () => {
+      const m3 = server.desk.messages.find((m) => m.id === "msg_hist_03");
+      if (!m3) throw new Error("missing msg_hist_03");
+      m3.deliveryStatus = "sent";
+      m3.updatedAt = new Date(baseMs + 37 * 60_000).toISOString();
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+    await waitFor(() => expect(within(msg3Article).getByText("Sent")).toBeDefined());
+
+    // Round 2 P2: failed row at the start of the latest page (msg_hist_06) evicted by an inbound message
+    // while a separate retry emits desk.conversation_updated during the in-flight latest-page refresh.
+    const m6 = server.desk.messages.find((m) => m.id === "msg_hist_06");
+    if (!m6) throw new Error("missing msg_hist_06");
+    m6.direction = "outbound";
+    m6.senderType = "person";
+    m6.deliveryStatus = "failed";
+    m6.deliveryError = "Boundary timeout";
+    await act(async () => {
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+    const msg6Article = within(timeline).getByText("Mensagem histórica 06").closest("article") as HTMLElement;
+    await within(msg6Article).findByRole("button", { name: "Retry" });
+
+    // Hold the next latest-page refetch while inbound msg 36 pushes msg_hist_06 off the latest 30 rows
+    // and a separate server-side retry settles msg_hist_06 to sent.
+    const heldRefresh = server.hold("listDeskMessages");
+    await act(async () => {
+      const ts = new Date(baseMs + 38 * 60_000).toISOString();
+      server.desk.messages.push({
+        id: "msg_hist_36",
+        workspaceId: WS,
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+        destinationEpoch: 1,
+        direction: "inbound",
+        senderType: "contact",
+        senderId: null,
+        senderName: "Camila Ferreira",
+        body: "Mensagem inbound 36",
+        attachments: [],
+        externalMessageId: "ext_msg_hist_36",
+        untrustedMeta: null,
+        deliveryStatus: "received",
+        deliveryAttempts: 0,
+        deliveryError: null,
+        runId: null,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      server.emit(WS, {
+        type: "desk.message_created",
+        conversationId: "conv_wa_1",
+        messageId: "msg_hist_36",
+      });
+      m6.deliveryStatus = "sent";
+      m6.deliveryError = null;
+      m6.updatedAt = new Date(baseMs + 39 * 60_000).toISOString();
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+    await act(async () => {
+      heldRefresh.release();
+    });
+    await within(timeline).findByText("Mensagem inbound 36");
+    await waitFor(() => expect(within(msg6Article).queryByRole("button", { name: "Retry" })).toBeNull());
+    await waitFor(() => expect(within(msg6Article).getByText("Sent")).toBeDefined());
+  });
+
+  test("reconciling an evicted row does not inject unseen older history ahead of the pagination cursor", async () => {
+    const server = newServer();
+    server.desk.pageLimit = 30;
+    server.desk.messages = server.desk.messages.filter((m) => m.conversationId !== "conv_wa_1");
+    const baseMs = Date.now() - 120 * 60_000;
+    for (let i = 1; i <= 33; i += 1) {
+      const ts = new Date(baseMs + i * 60_000).toISOString();
+      const boundaryFailed = i === 4;
+      server.desk.messages.push({
+        id: `msg_r3_${String(i).padStart(2, "0")}`,
+        workspaceId: WS,
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+        destinationEpoch: 1,
+        direction: boundaryFailed || i % 2 === 0 ? "outbound" : "inbound",
+        senderType: boundaryFailed || i % 2 === 0 ? "person" : "contact",
+        senderId: null,
+        senderName: boundaryFailed || i % 2 === 0 ? "Ana Beatriz Souza" : "Camila Ferreira",
+        body: `Mensagem cursor ${String(i).padStart(2, "0")}`,
+        attachments: [],
+        externalMessageId: `ext_r3_${i}`,
+        untrustedMeta: null,
+        deliveryStatus: boundaryFailed ? "failed" : i % 2 === 0 ? "sent" : "received",
+        deliveryAttempts: boundaryFailed ? 1 : 0,
+        deliveryError: boundaryFailed ? "Gateway timeout" : null,
+        runId: null,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    }
+
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server });
+    const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
+    await within(timeline).findByText("Mensagem cursor 33");
+    expect(within(timeline).getAllByRole("article")).toHaveLength(30);
+    expect(within(timeline).queryByText("Mensagem cursor 01")).toBeNull();
+    const msg4Article = within(timeline).getByText("Mensagem cursor 04").closest("article") as HTMLElement;
+    expect(within(msg4Article).getByRole("button", { name: "Retry" })).toBeDefined();
+
+    // Evict msg_r3_04 from the latest 30 rows while settling it to sent, WITHOUT having clicked Load earlier.
+    const heldRefresh = server.hold("listDeskMessages");
+    await act(async () => {
+      const ts = new Date(baseMs + 34 * 60_000).toISOString();
+      server.desk.messages.push({
+        id: "msg_r3_34",
+        workspaceId: WS,
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+        destinationEpoch: 1,
+        direction: "inbound",
+        senderType: "contact",
+        senderId: null,
+        senderName: "Camila Ferreira",
+        body: "Mensagem cursor 34",
+        attachments: [],
+        externalMessageId: "ext_r3_34",
+        untrustedMeta: null,
+        deliveryStatus: "received",
+        deliveryAttempts: 0,
+        deliveryError: null,
+        runId: null,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      server.emit(WS, {
+        type: "desk.message_created",
+        conversationId: "conv_wa_1",
+        messageId: "msg_r3_34",
+      });
+      const m4 = server.desk.messages.find((m) => m.id === "msg_r3_04");
+      if (!m4) throw new Error("missing msg_r3_04");
+      m4.deliveryStatus = "sent";
+      m4.deliveryError = null;
+      m4.updatedAt = new Date(baseMs + 35 * 60_000).toISOString();
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_1",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+    await act(async () => {
+      heldRefresh.release();
+    });
+    await within(timeline).findByText("Mensagem cursor 34");
+    await waitFor(() => expect(within(msg4Article).queryByRole("button", { name: "Retry" })).toBeNull());
+    await waitFor(() => expect(within(msg4Article).getByText("Sent")).toBeDefined());
+
+    // Unseen history (01..03) must NOT have been injected ahead of the cursor (31 visible, not 34).
+    expect(within(timeline).getAllByRole("article")).toHaveLength(31);
+    expect(within(timeline).queryByText("Mensagem cursor 01")).toBeNull();
+    expect(within(timeline).queryByText("Mensagem cursor 03")).toBeNull();
+
+    // Clicking Load earlier now fetches 01..03 cleanly (31 -> 34) and exhausts the cursor.
+    await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
+    await within(timeline).findByText("Mensagem cursor 01");
+    expect(within(timeline).getAllByRole("article")).toHaveLength(34);
+    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+  });
+
+  test("opens timeline scrolled to latest message and preserves scroll anchor on Load earlier", async () => {
+    const server = newServer();
+    server.desk.pageLimit = 3;
+    const heldInitial = server.hold("listDeskMessages");
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server });
+    await waitFor(() => expect(server.calls.some((c) => c.method === "listDeskMessages")).toBe(true));
+    const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
+
+    // Derive scrollHeight from rendered message count, matching real browser DOM layout growth.
+    let scrollTop = 0;
+    Object.defineProperty(timeline, "scrollHeight", {
+      get: () => timeline.querySelectorAll("article").length * 250,
+      configurable: true,
+    });
+    Object.defineProperty(timeline, "clientHeight", { get: () => 400, configurable: true });
+    Object.defineProperty(timeline, "scrollTop", {
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v;
+      },
+      configurable: true,
+    });
+
+    await act(async () => {
+      heldInitial.release();
+    });
+    await within(timeline).findByText(/Perfeito, muito obrigada/);
+    // Initial load jumps straight to the latest message at the bottom (3 * 250 = 750).
+    expect(scrollTop).toBe(750);
+
+    // Operator scrolls to top and loads 3 earlier messages (+750px); scrollTop shifts by +750 to keep anchor.
+    scrollTop = 20;
+    await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
+    await within(timeline).findByText(/Conferi o cronograma da gráfica/);
+    expect(scrollTop).toBe(770);
+  });
+
+  test("opens mobile contact drawer with visible contact fields at 390px viewport", async () => {
+    await setViewportWidth(390);
+    try {
+      const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana" });
+      await screen.findByText("Camila Ferreira", { selector: "h2" });
+
+      await app.user.click(screen.getByRole("button", { name: "Toggle contact details" }));
+      const drawer = await screen.findByRole("dialog", { name: "Contact details" });
+      expect(within(drawer).getByText("+55 11 98412-3310")).toBeDefined();
+      expect(within(drawer).getByText("WhatsApp")).toBeDefined();
+      expect(drawer.querySelector(".desk-context--drawer")).not.toBeNull();
+    } finally {
+      await setViewportWidth(1280);
+    }
+  });
+
+  test("surfaces localized missing-agent draft instruction while preserving bridge default fallback", async () => {
+    const server = newServer();
+    // conv_fb_1 has neither assignedAgentId nor bridge.agentId.
+    const app = await renderApp({ path: `${DESK}/conv_fb_1`, signedInAs: "usr_ana", server });
+    await screen.findByText("Marina Costa", { selector: "h2" });
+
+    await app.user.click(screen.getByRole("button", { name: "Suggest draft" }));
+    expect(
+      await screen.findByText("Assign an agent to this conversation or bridge to suggest a draft."),
+    ).toBeDefined();
+    expect(screen.queryByText("The server did not accept that request.")).toBeNull();
+
+    // Non-admin member on a conversation without assignedAgentId still falls back to bridge.agentId.
+    const convWa = server.desk.conversations.find((c) => c.id === "conv_wa_1");
+    if (!convWa) throw new Error("missing conv_wa_1");
+    convWa.assignedAgentId = null;
+    app.unmount();
+
+    const memberApp = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_iris", server });
+    await screen.findByText("Camila Ferreira", { selector: "h2" });
+    await memberApp.user.click(screen.getByRole("button", { name: "Suggest draft" }));
+    const box = screen.getByRole("textbox", { name: "Reply to customer" }) as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toContain("Camila Ferreira"));
+  });
+
+  test("non-admin member never calls admin-only listDeskBridges", async () => {
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_iris" });
+    expect(await screen.findByText("Camila Ferreira", { selector: "h2" })).toBeDefined();
+    expect(app.server.calls.some((c) => c.method === "listDeskBridges")).toBe(false);
+    expect(screen.queryByRole("link", { name: "Manage bridges in Settings" })).toBeNull();
+  });
+});
+
+describe("Settings -> Bridges", () => {
+  test("admin lists, creates, tests, rotates secret, pauses/resumes and revokes bridges with zero Chatwoot copy", async () => {
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas" });
+    const list = await screen.findByRole("list", { name: "Desk bridges" });
+    expect(within(list).getByText("WhatsApp Comercial")).toBeDefined();
+    expect(document.body.textContent?.toLowerCase()).not.toContain("chatwoot");
+
+    // Create a WhatsApp Z-API bridge and inspect one-time secret banner.
+    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add bridge" });
+    await chooseOption(app, within(dialog).getByRole("combobox", { name: "Provider" }), "Z-API");
+    await app.user.type(within(dialog).getByLabelText("Bridge name"), "WhatsApp Vendas Sul");
+    await app.user.type(within(dialog).getByLabelText("Server URL"), "https://api.z-api.example");
+    await app.user.type(within(dialog).getByLabelText("Instance ID"), "INST-901");
+    await app.user.type(within(dialog).getByLabelText("API token"), "tok-secret-901");
+    await app.user.click(within(dialog).getByRole("button", { name: "Create bridge" }));
+
+    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(screen.getByText(/^whsec_brg_/)).toBeDefined();
+    expect(screen.getByText(/\?token=whsec_brg_/)).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
+    expect(screen.queryByText(/Save these webhook credentials now/)).toBeNull();
+
+    // Test, rotate, pause/resume and revoke on the newly created bridge row.
+    const row = screen.getByText("WhatsApp Vendas Sul").closest("li") as HTMLElement;
+    await app.user.click(within(row).getByRole("button", { name: "Test connection" }));
+    expect(await within(row).findByText(/Connected to WhatsApp Vendas Sul/)).toBeDefined();
+
+    await app.user.click(within(row).getByRole("button", { name: "Rotate secret" }));
+    const rotateDialog = await screen.findByRole("alertdialog");
+    await app.user.click(within(rotateDialog).getByRole("button", { name: "Rotate secret" }));
+    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
+
+    await app.user.click(within(row).getByRole("button", { name: "Pause" }));
+    expect(await within(row).findByText("Paused")).toBeDefined();
+    await app.user.click(within(row).getByRole("button", { name: "Resume" }));
+    expect(await within(row).findByText("Active")).toBeDefined();
+
+    await app.user.click(within(row).getByRole("button", { name: "Revoke bridge" }));
+    const revokeDialog = await screen.findByRole("alertdialog");
+    await app.user.click(within(revokeDialog).getByRole("button", { name: "Revoke bridge" }));
+    await waitFor(() => expect(screen.queryByText("WhatsApp Vendas Sul")).toBeNull());
+  });
+
+  test("email bridge shows Data sources link when no IMAP mailbox exists, and selects one when connected", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
+    await screen.findByRole("list", { name: "Desk bridges" });
+
+    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add bridge" });
+    await app.user.click(within(dialog).getByRole("tab", { name: "Email" }));
+    expect(await within(dialog).findByRole("link", { name: "Connect one in Data sources" })).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    server.connections.mail.push({
+      id: "mail_desk_1",
+      workspaceId: WS,
+      address: "suporte@birchwood.example",
+      label: "Suporte Birchwood",
+      provider: "imap",
+      preset: null,
+      via: "imap",
+      status: "active",
+      agents: [],
+      confirmActions: [],
+      disabledActions: [],
+    });
+
+    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
+    const dialog2 = await screen.findByRole("dialog", { name: "Add bridge" });
+    await app.user.click(within(dialog2).getByRole("tab", { name: "Email" }));
+    const combo = await within(dialog2).findByRole("combobox", { name: "IMAP mailbox" });
+    await chooseOption(app, combo, "Suporte Birchwood · suporte@birchwood.example");
+    await app.user.type(within(dialog2).getByLabelText("Bridge name"), "E-mail Suporte");
+    await app.user.click(within(dialog2).getByRole("button", { name: "Create bridge" }));
+    expect(await screen.findByText("E-mail Suporte")).toBeDefined();
+  });
+
+  test("requires Meta App Secret on create, destination switch, and secret rotation", async () => {
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas" });
+    await screen.findByRole("list", { name: "Desk bridges" });
+
+    // Create WhatsApp Cloud API bridge: disabled until 16+ char Meta App Secret is entered.
+    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add bridge" });
+    await chooseOption(app, within(dialog).getByRole("combobox", { name: "Provider" }), "WhatsApp Cloud API");
+    await app.user.type(within(dialog).getByLabelText("Bridge name"), "WhatsApp Cloud Oficial");
+    await app.user.type(within(dialog).getByLabelText("Phone number ID"), "555123456789");
+    await app.user.type(within(dialog).getByLabelText("API token"), "meta-access-token-1");
+    const createBtn = within(dialog).getByRole("button", { name: "Create bridge" });
+    expect(createBtn.hasAttribute("disabled")).toBe(true);
+
+    const secretInput = within(dialog).getByLabelText("Meta App Secret");
+    await app.user.type(secretInput, "too-short");
+    expect(within(dialog).getByText("Use at least 16 characters.")).toBeDefined();
+    expect(createBtn.hasAttribute("disabled")).toBe(true);
+
+    await app.user.clear(secretInput);
+    await app.user.type(secretInput, "meta-app-secret-0123456789abcdef");
+    expect(createBtn.hasAttribute("disabled")).toBe(false);
+    await app.user.click(createBtn);
+
+    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(screen.getByText("meta-app-secret-0123456789abcdef")).toBeDefined();
+    const createCall = app.server.calls.find((c) => c.method === "createDeskBridge");
+    expect(createCall?.params.webhookSecret).toBe("meta-app-secret-0123456789abcdef");
+    await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
+
+    // Rotate verify token only (leaving Meta App Secret blank) preserves saved signing secret.
+    const row = screen.getByText("WhatsApp Cloud Oficial").closest("li") as HTMLElement;
+    await app.user.click(within(row).getByRole("button", { name: "Rotate secret" }));
+    const verifyOnlyDialog = await screen.findByRole("dialog", {
+      name: /Rotate secret for WhatsApp Cloud Oficial/,
+    });
+    const verifyOnlySubmit = within(verifyOnlyDialog).getByRole("button", { name: "Rotate secret" });
+    expect(verifyOnlySubmit.hasAttribute("disabled")).toBe(false);
+    await app.user.type(
+      within(verifyOnlyDialog).getByLabelText("Verify token (optional)"),
+      "meta-verify-only-0123456789abcdef",
+    );
+    await app.user.click(verifyOnlySubmit);
+
+    expect(await screen.findByText("meta-verify-only-0123456789abcdef")).toBeDefined();
+    expect(screen.queryByText(/Webhook secret:/)).toBeNull();
+    const verifyOnlyCall = app.server.calls.findLast((c) => c.method === "rotateDeskBridgeSecret");
+    expect(verifyOnlyCall?.params.webhookSecret).toBeUndefined();
+    expect(verifyOnlyCall?.params.verifyToken).toBe("meta-verify-only-0123456789abcdef");
+    const createdBridge = app.server.desk.bridges.find((b) => b.label === "WhatsApp Cloud Oficial");
+    expect(app.server.desk.secretsByBridge.get(createdBridge?.id ?? "")?.webhookSecret).toBe(
+      "meta-app-secret-0123456789abcdef",
+    );
+    await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
+
+    // Rotate secret on Meta bridge with explicit New Meta App Secret updates signing secret.
+    await app.user.click(within(row).getByRole("button", { name: "Rotate secret" }));
+    const rotateDialog = await screen.findByRole("dialog", {
+      name: /Rotate secret for WhatsApp Cloud Oficial/,
+    });
+    const rotateSubmit = within(rotateDialog).getByRole("button", { name: "Rotate secret" });
+    await app.user.type(within(rotateDialog).getByLabelText("New Meta App Secret (optional)"), "short");
+    expect(rotateSubmit.hasAttribute("disabled")).toBe(true);
+    await app.user.clear(within(rotateDialog).getByLabelText("New Meta App Secret (optional)"));
+    await app.user.type(
+      within(rotateDialog).getByLabelText("New Meta App Secret (optional)"),
+      "meta-rotated-secret-abcdef0123456",
+    );
+    expect(rotateSubmit.hasAttribute("disabled")).toBe(false);
+    await app.user.click(rotateSubmit);
+
+    expect(await screen.findByText("meta-rotated-secret-abcdef0123456")).toBeDefined();
+    const rotCall = app.server.calls.findLast((c) => c.method === "rotateDeskBridgeSecret");
+    expect(rotCall?.params.webhookSecret).toBe("meta-rotated-secret-abcdef0123456");
+    await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
+
+    // Destination switch on Meta bridge requires BOTH new API token and new Meta App Secret.
+    await app.user.click(within(row).getByRole("button", { name: "Edit" }));
+    const editDialog = await screen.findByRole("dialog", { name: "Edit WhatsApp Cloud Oficial" });
+    const saveBtn = within(editDialog).getByRole("button", { name: "Save bridge" });
+    expect(saveBtn.hasAttribute("disabled")).toBe(false);
+    const refInput = within(editDialog).getByLabelText("Phone number ID");
+    await app.user.clear(refInput);
+    await app.user.type(refInput, "555987654321");
+    expect(
+      within(editDialog).getByText(/Changing the bridge destination requires new credentials/),
+    ).toBeDefined();
+    expect(saveBtn.hasAttribute("disabled")).toBe(true);
+
+    await app.user.type(within(editDialog).getByLabelText("API token"), "meta-access-token-2");
+    expect(saveBtn.hasAttribute("disabled")).toBe(true);
+    await app.user.type(
+      within(editDialog).getByLabelText("Meta App Secret"),
+      "meta-destination-secret-9876543210",
+    );
+    expect(saveBtn.hasAttribute("disabled")).toBe(false);
+    await app.user.click(saveBtn);
+
+    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(screen.getByText("meta-destination-secret-9876543210")).toBeDefined();
+  });
+
+  test("destination edits require new API token, support clearing Z-API clientToken, and show rotated secret banner", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
+    await screen.findByRole("list", { name: "Desk bridges" });
+
+    // Edit UAZAPI bridge server URL -> requires new API token and shows returned rotated secret banner.
+    const uazRow = screen.getByText("WhatsApp Comercial").closest("li") as HTMLElement;
+    await app.user.click(within(uazRow).getByRole("button", { name: "Edit" }));
+    const editUaz = await screen.findByRole("dialog", { name: "Edit WhatsApp Comercial" });
+    const saveUaz = within(editUaz).getByRole("button", { name: "Save bridge" });
+    expect(within(editUaz).getByPlaceholderText("Leave blank to keep the saved token")).toBeDefined();
+    expect(saveUaz.hasAttribute("disabled")).toBe(false);
+
+    const urlInput = within(editUaz).getByLabelText("Server URL");
+    await app.user.clear(urlInput);
+    await app.user.type(urlInput, "https://next.uazapi.example");
+    expect(saveUaz.hasAttribute("disabled")).toBe(true);
+    expect(
+      within(editUaz).getByPlaceholderText("Enter a new API token for the new destination"),
+    ).toBeDefined();
+
+    await app.user.type(within(editUaz).getByLabelText("API token"), "uaz-token-next-destination");
+    expect(saveUaz.hasAttribute("disabled")).toBe(false);
+    await app.user.click(saveUaz);
+
+    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(screen.getByText(/^whsec_brg_wa_uazapi_v/)).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
+
+    // Create Z-API bridge with clientToken, clear it, and test destination switch requirement.
+    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
+    const createZ = await screen.findByRole("dialog", { name: "Add bridge" });
+    await chooseOption(app, within(createZ).getByRole("combobox", { name: "Provider" }), "Z-API");
+    await app.user.type(within(createZ).getByLabelText("Bridge name"), "Z-API Norte");
+    await app.user.type(within(createZ).getByLabelText("Server URL"), "https://api.z-api.example");
+    await app.user.type(within(createZ).getByLabelText("Instance ID"), "INST-A");
+    await app.user.type(within(createZ).getByLabelText("API token"), "zapi-tok-1");
+    await app.user.type(within(createZ).getByLabelText("Client token (optional)"), "zapi-ctok-1");
+    await app.user.click(within(createZ).getByRole("button", { name: "Create bridge" }));
+    await app.user.click(await screen.findByRole("button", { name: "Done, hide secrets" }));
+
+    const zRow = screen.getByText("Z-API Norte").closest("li") as HTMLElement;
+    await app.user.click(within(zRow).getByRole("button", { name: "Edit" }));
+    const editZ = await screen.findByRole("dialog", { name: "Edit Z-API Norte" });
+    const instInput = within(editZ).getByLabelText("Instance ID");
+    await app.user.clear(instInput);
+    await app.user.type(instInput, "INST-B");
+    await app.user.type(within(editZ).getByLabelText("API token"), "zapi-tok-2");
+    const saveZ = within(editZ).getByRole("button", { name: "Save bridge" });
+    // Still disabled until Z-API clientToken is replaced or explicitly cleared.
+    expect(saveZ.hasAttribute("disabled")).toBe(true);
+    await app.user.click(within(editZ).getByRole("checkbox", { name: "Remove saved client token" }));
+    expect(saveZ.hasAttribute("disabled")).toBe(false);
+    await app.user.click(saveZ);
+
+    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    const updateCalls = app.server.calls.filter((c) => c.method === "updateDeskBridge");
+    expect(updateCalls.at(-1)?.params.clientToken).toBe("");
+    const zBridge = server.desk.bridges.find((b) => b.label === "Z-API Norte");
+    expect(zBridge && server.desk.secretsByBridge.get(zBridge.id)?.clientToken).toBeUndefined();
+  });
+
+  test("awaits clipboard write and shows localized error toast on failure", async () => {
+    const origClipboard = navigator.clipboard;
+    try {
+      const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas" });
+      await screen.findByRole("list", { name: "Desk bridges" });
+
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText: () => Promise.reject(new Error("denied")) },
+        configurable: true,
+      });
+      await app.user.click(screen.getByRole("button", { name: "Copy WhatsApp Comercial" }));
+      expect(await screen.findByText("Could not copy to clipboard.")).toBeDefined();
+      expect(screen.queryByText("Copied to clipboard.")).toBeNull();
+
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText: () => Promise.resolve() },
+        configurable: true,
+      });
+      await app.user.click(screen.getByRole("button", { name: "Copy WhatsApp Comercial" }));
+      expect(await screen.findByText("Copied to clipboard.")).toBeDefined();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { value: origClipboard, configurable: true });
+    }
+  });
+
+  test("blocks saving an email bridge whose linked IMAP mailbox is absent or inactive", async () => {
+    const server = newServer();
+    // Seeded brg_email_imap points at mail_support, which is not an active IMAP account.
+    server.connections.mail.push({
+      id: "mail_support",
+      workspaceId: WS,
+      address: "suporte@birchwood.example",
+      label: "Suporte Expirado",
+      provider: "imap",
+      preset: null,
+      via: "imap",
+      status: "reauth_required",
+      agents: [],
+      confirmActions: [],
+      disabledActions: [],
+    });
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
+    await screen.findByRole("list", { name: "Desk bridges" });
+
+    const emailRow = screen.getByText("Atendimento por e-mail").closest("li") as HTMLElement;
+    await app.user.click(within(emailRow).getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Atendimento por e-mail" });
+    expect(await within(dialog).findByText("No active IMAP mailbox is connected yet.")).toBeDefined();
+    expect(within(dialog).getByRole("button", { name: "Save bridge" }).hasAttribute("disabled")).toBe(true);
+    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    // Add a different active IMAP account -> stale selection still blocks Save until operator selects active one.
+    server.connections.mail.push({
+      id: "mail_active_2",
+      workspaceId: WS,
+      address: "novo@birchwood.example",
+      label: "Suporte Ativo",
+      provider: "imap",
+      preset: null,
+      via: "imap",
+      status: "active",
+      agents: [],
+      confirmActions: [],
+      disabledActions: [],
+    });
+    await app.user.click(within(emailRow).getByRole("button", { name: "Edit" }));
+    const dialog2 = await screen.findByRole("dialog", { name: "Edit Atendimento por e-mail" });
+    expect(
+      await within(dialog2).findByText(
+        "The previously linked IMAP mailbox is no longer active. Choose an active mailbox to save.",
+      ),
+    ).toBeDefined();
+    const saveBtn = within(dialog2).getByRole("button", { name: "Save bridge" });
+    expect(saveBtn.hasAttribute("disabled")).toBe(true);
+
+    await chooseOption(
+      app,
+      within(dialog2).getByRole("combobox", { name: "IMAP mailbox" }),
+      "Suporte Ativo · novo@birchwood.example",
+    );
+    expect(saveBtn.hasAttribute("disabled")).toBe(false);
+  });
+});

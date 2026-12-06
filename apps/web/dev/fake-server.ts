@@ -21,6 +21,7 @@ import { FakeChat } from "./fake-chat.ts";
 import { FakeConnections } from "./fake-connections.ts";
 import { FakeControl } from "./fake-control.ts";
 import { FakeDebates } from "./fake-debates.ts";
+import { FakeDesk } from "./fake-desk.ts";
 import { FakeFiles } from "./fake-files.ts";
 import { FakeRunners } from "./fake-runners.ts";
 import { FakeWiki } from "./fake-wiki.ts";
@@ -325,6 +326,7 @@ export class FakeServer {
   readonly work: FakeWork;
   readonly assignments: FakeAssignments;
   readonly debates: FakeDebates;
+  readonly desk: FakeDesk;
   private readonly fileOperations: ReturnType<FakeFiles["operations"]>;
   private readonly accounts = new Map<string, Account>();
   private readonly now: () => Date;
@@ -528,9 +530,14 @@ export class FakeServer {
         };
       },
     });
+    this.desk = new FakeDesk({
+      ...host,
+      agents: (workspaceId) => this.agents.filter((candidate) => candidate.workspaceId === workspaceId),
+    });
     this.fileOperations = {
       ...this.chat.operations(),
       ...this.debates.operations(),
+      ...this.desk.operations(),
       ...this.files.operations(),
       ...this.work.operations(),
       ...this.assignments.operations(),
@@ -583,6 +590,7 @@ export class FakeServer {
     this.work.clear();
     this.assignments.clear();
     this.debates.clear();
+    this.desk.clear();
     if (name === "empty") return;
     const inDays = (days: number) => new Date(this.now().getTime() + days * DAY_MS);
     const people: [string, string, string][] = [
@@ -667,6 +675,7 @@ export class FakeServer {
     this.work.seed();
     this.assignments.seed();
     this.debates.seed();
+    this.desk.seed();
     const invitation = (
       token: string,
       address: string | null,
