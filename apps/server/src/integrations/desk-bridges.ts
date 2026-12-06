@@ -18,6 +18,7 @@ import { talkBlock } from "../runtime/route";
 import {
   activeImapConn,
   type EmailFencedResult,
+  normalizeEmailAuthServId,
   pollDeskEmailBridgesInternal,
   requireActiveImapConn,
   resetDeskEmailPollState,
@@ -562,12 +563,13 @@ export async function createDeskBridge(
   const isEmail = input.provider === "email_imap";
   let mailConnectionId: string | null = null;
   let baseUrl: string | null = null;
-  const accountRef = input.accountRef?.trim() || null;
+  let accountRef = input.accountRef?.trim() || null;
   let webhookSecret = "";
   let verifyToken: string | null = null;
   let secrets: Secrets;
   if (isEmail) {
     mailConnectionId = (await requireActiveImapConn(deps.db, me.workspaceId, input.mailConnectionId)).id;
+    accountRef = normalizeEmailAuthServId(input.accountRef);
     secrets = { apiToken: "", webhookSecret: "" };
   } else {
     if (input.mailConnectionId)
@@ -665,7 +667,12 @@ export async function updateDeskBridge(
       await checkAgent(tx as unknown as Db, me.workspaceId, me.userId, nextAgent, true);
     const cur = openSec(deps, curRow.sealedSecrets);
     const nextUrl = isEmail ? null : urlCand !== undefined ? urlCand : curRow.baseUrl;
-    const nextRef = input.accountRef !== undefined ? input.accountRef?.trim() || null : curRow.accountRef;
+    const nextRef =
+      input.accountRef !== undefined
+        ? isEmail
+          ? normalizeEmailAuthServId(input.accountRef)
+          : input.accountRef?.trim() || null
+        : curRow.accountRef;
     const nextMail =
       input.mailConnectionId !== undefined ? input.mailConnectionId?.trim() || null : curRow.mailConnectionId;
     const nextTok = input.apiToken !== undefined ? input.apiToken.trim() : cur.apiToken;

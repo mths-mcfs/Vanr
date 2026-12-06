@@ -10,6 +10,7 @@ import {
   pollDeskEmailBridges,
   recoverPendingDeskDeliveries,
 } from "../src/integrations/desk-bridges";
+import { isSenderAuthenticated, parseRawHeaders, resolveMailAuthTrust } from "../src/integrations/desk-email";
 import { connectImap } from "../src/integrations/mail";
 import { buildMail, parseMail } from "../src/integrations/mime";
 import type { RunningServer } from "../src/server";
@@ -540,6 +541,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       const acct1 = await connectMail(t.me, mail1, mail1.user, imapPort, smtpPort);
       const { body: cr } = await t.mkMail(acct1.id, {
         agentId: t.agent.id,
+        accountRef: "mx.test",
         autoReplyEnabled: true,
         allowlist: ["joao@client.test"],
       });
@@ -740,4 +742,244 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "email auth trust binding: fail-closed unconfigured IMAP, accountRef validation, RFC 8601 reason & internal/external Received boundary",
+    async () => {
+      const t = await team();
+      const mail = await startMail();
+      const acct = await connectMail(t.me, mail);
+
+      // Invalid accountRef hostnames rejected with 400; valid hostnames trimmed + lowercased.
+      for (const bad of ["not a host", "localhost", "127.0.0.1", "mx.test/path", "mx.test;evil"]) {
+        const r = await t.mkMail(acct.id, { accountRef: bad });
+        expect([r.status, r.body.error?.params?.field]).toEqual([400, "accountRef"]);
+      }
+
+      // 1. Custom IMAP (preset: "other") WITHOUT accountRef MUST fail closed:
+      // even with a top-level Authentication-Results, it neither joins an existing conversation nor auto-replies.
+      const crUnconf = await t.mkMail(acct.id, {
+        agentId: t.agent.id,
+        autoReplyEnabled: true,
+        allowlist: ["joao@client.test"],
+      });
+      expect(crUnconf.status).toBe(201);
+      const bid: string = crUnconf.body.bridge.id;
+      await pollMail(); // baseline at UID 0
+
+      deliver(mail, "joao@client.test", "Order 77", "[[reply:First unconf]]", {
+        id: "<o77-1@c.test>",
+        auth: "Authentication-Results: mx.example; dmarc=pass header.from=client.test",
+      });
+      deliver(mail, "joao@client.test", "Re: Order 77", "[[reply:Reply unconf]]", {
+        id: "<o77-2@c.test>",
+        inReplyTo: "<o77-1@c.test>",
+        auth: "Authentication-Results: mx.example; dmarc=pass header.from=client.test",
+      });
+      expect(await pollMail()).toBe(2);
+      await settle(server);
+      const unconfConvs = await convRows(bid);
+      expect(unconfConvs).toHaveLength(2);
+      expect(unconfConvs.every((c) => c.externalKey.startsWith("email-unauth:"))).toBe(true);
+      expect(mail.sent).toHaveLength(0);
+
+      // 2. PATCH accountRef binds trusted authserv-id (trimmed + lowercased) WITHOUT bumping destinationEpoch or resetting cursor!
+      const badPatch = await t.patchBr(bid, { accountRef: "bad host" });
+      expect([badPatch.status, badPatch.body.error?.params?.field]).toEqual([400, "accountRef"]);
+      const cursorBefore = (await brRow(bid))?.mailCursorJson;
+      const bound = await t.patchBr(bid, { accountRef: "  MX.Test  " });
+      expect([bound.status, bound.body.bridge.accountRef, bound.body.bridge.destinationEpoch]).toEqual([
+        200,
+        "mx.test",
+        1,
+      ]);
+      expect((await brRow(bid))?.mailCursorJson).toEqual(cursorBefore);
+
+      // Seed an authenticated root conversation from allowlisted sender using trusted authserv-id (with version).
+      deliver(mail, "joao@client.test", "Order 88", "[[reply:Root ok!]]", {
+        id: "<o88-root@c.test>",
+        auth: "Authentication-Results: MX.TEST 1; dmarc=pass header.from=client.test",
+      });
+      expect(await pollMail()).toBe(1);
+      await settle(server);
+      const rootConv = (await convRows(bid)).find((c) => c.subject === "Order 88");
+      if (!rootConv) throw new Error("expected Order 88 conversation");
+      expect(rootConv.externalKey.startsWith("email-unauth:")).toBe(false);
+      expect(mail.sent).toHaveLength(1);
+      const rootAutoId = (await parseMail(mail.sent[0]?.raw ?? "")).messageId;
+
+      // 3. RFC 8601 quoted & unquoted `reason` AND trusted internal delivery Received hops above Authentication-Results
+      // MUST all authenticate, thread into the SAME conversation, and trigger opt-in auto-replies!
+      const validCases = [
+        {
+          label: "quoted-dmarc-reason",
+          auth: 'Authentication-Results: mx.test; dmarc=pass reason="accepted by policy" header.from=client.test',
+        },
+        {
+          label: "unquoted-dmarc-reason",
+          auth: "Authentication-Results: mx.test; dmarc=pass reason=ok header.from=client.test",
+        },
+        {
+          label: "quoted-dkim-reason",
+          auth: 'Authentication-Results: mx.test; dkim=pass reason="good signature" header.d=client.test',
+        },
+        {
+          label: "unquoted-dkim-reason",
+          auth: "Authentication-Results: mx.test; dkim=pass reason=ok header.d=mail.client.test",
+        },
+        {
+          label: "internal-lmtp-hop",
+          auth: [
+            "Received: by 127.0.0.1 (Dovecot, from userid 1000) with LMTP id mda1; Sat, 05 Dec 2026 21:00:00 +0000",
+            'Authentication-Results: mx.test; dmarc=pass reason="accepted by policy" header.from=client.test',
+          ].join("\r\n"),
+        },
+        {
+          label: "internal-relay-hop",
+          auth: [
+            "Received: from mx.test (localhost [127.0.0.1]) by 127.0.0.1 with ESMTPS id r1; Sat, 05 Dec 2026 21:00:00 +0000",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
+          label: "untrusted-fail-ignored-when-trusted-passes",
+          auth: [
+            "Authentication-Results: untrusted.relay; dmarc=fail header.from=client.test",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+      ];
+      const convsBeforeValid = (await convRows(bid)).length;
+      const sentBeforeValid = mail.sent.length;
+      for (const c of validCases) {
+        deliver(mail, "joao@client.test", "Re: Order 88", `[[reply:OK ${c.label}]]`, {
+          inReplyTo: rootAutoId,
+          auth: c.auth,
+        });
+      }
+      expect(await pollMail()).toBe(validCases.length);
+      await settle(server);
+      expect((await convRows(bid)).length).toBe(convsBeforeValid);
+      expect(mail.sent.length).toBe(sentBeforeValid + validCases.length);
+      const rootBodies = (await t.msgsOf(rootConv.id)).map((m) => m.body);
+      for (const c of validCases) expect(rootBodies).toContain(`[[reply:OK ${c.label}]]`);
+
+      // 4. Untrusted authserv-id, malformed authserv-id/reason, trusted dmarc=fail with reason,
+      // external ingress Received hop & spoofed EHLO MUST all fail closed (separate email-unauth:*, 0 auto-replies)!
+      const rejectedCases = [
+        "Authentication-Results: untrusted.relay; dmarc=pass header.from=client.test",
+        'Authentication-Results: "mx.test"; dmarc=pass header.from=client.test',
+        "Authentication-Results: mx.test v1; dmarc=pass header.from=client.test",
+        "Authentication-Results: mx.test 1 extra; dmarc=pass header.from=client.test",
+        "Authentication-Results: sub.mx.test; dmarc=pass header.from=client.test",
+        'Authentication-Results: mx.test; dkim=pass header.d=client.test; dmarc=fail reason="policy reject" header.from=client.test',
+        'Authentication-Results: mx.test; dmarc=pass reason="a" reason="b" header.from=client.test',
+        [
+          "Received: from spoof.evil by mx.test with ESMTPS id ext1; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 with LMTP id mda2; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Received: from spoof.evil by mx.test with ESMTPS id ext2; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: from mx.test (attacker.evil [203.0.113.9]) by mx.test with ESMTPS id ext3; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: from mx.test ([203.0.113.9]) by mx.test with ESMTPS id ext4; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: from mx.test by evil.relay with ESMTPS id ext5; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+      ];
+      const sentBeforeRej = mail.sent.length;
+      const unauthBefore = (await convRows(bid)).filter((c) =>
+        c.externalKey.startsWith("email-unauth:"),
+      ).length;
+      for (const [i, auth] of rejectedCases.entries()) {
+        deliver(mail, "joao@client.test", "Re: Order 88", `[[reply:Reject ${i}]]`, {
+          inReplyTo: rootAutoId,
+          auth,
+        });
+      }
+      let rejIngested = 0;
+      for (let n = await pollMail(); n > 0; n = await pollMail()) rejIngested += n;
+      expect(rejIngested).toBe(rejectedCases.length);
+      await settle(server);
+      const unauthAfter = (await convRows(bid)).filter((c) =>
+        c.externalKey.startsWith("email-unauth:"),
+      ).length;
+      expect([mail.sent.length, unauthAfter - unauthBefore]).toEqual([sentBeforeRej, rejectedCases.length]);
+      expect((await t.msgsOf(rootConv.id)).some((m) => m.body.includes("Reject"))).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("well-known hosted IMAP presets bind receiving-service trust and reject foreign relays", () => {
+    const check = (preset: string, rawHdrs: string, accountRef: string | null = null, imapHost?: string) => {
+      const trust = resolveMailAuthTrust({ accountRef }, { preset }, imapHost);
+      return isSenderAuthenticated(parseRawHeaders(`${rawHdrs}\r\n\r\n`), "joao@client.test", trust);
+    };
+
+    // Unconfigured "other" fails closed.
+    expect(resolveMailAuthTrust({ accountRef: null }, { preset: "other" }, "127.0.0.1")).toBeNull();
+    expect(check("other", "Authentication-Results: mx.google.com; dmarc=pass header.from=client.test")).toBe(
+      false,
+    );
+
+    // Gmail trusts exact mx.google.com + internal google.com/gmail.com hops, rejects evil.example & sub.mx.google.com.
+    expect(
+      check(
+        "gmail",
+        [
+          "Received: from mail-internal.google.com by imap.gmail.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          'Authentication-Results: mx.google.com; dmarc=pass reason="policy ok" header.from=client.test',
+        ].join("\r\n"),
+        null,
+        "imap.gmail.com",
+      ),
+    ).toBe(true);
+    expect(check("gmail", "Authentication-Results: evil.example; dmarc=pass header.from=client.test")).toBe(
+      false,
+    );
+    expect(
+      check("gmail", "Authentication-Results: sub.mx.google.com; dmarc=pass header.from=client.test"),
+    ).toBe(false);
+    expect(
+      check(
+        "gmail",
+        [
+          "Received: from spoof.evil by mx.google.com with ESMTPS; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.google.com; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+
+    // Other hosted presets: outlook, fastmail, icloud, yahoo, zoho.
+    const presetSamples: readonly [string, string, string][] = [
+      ["outlook", "mx1.mail.protection.outlook.com", "mbx1.prod.exchangelabs.com"],
+      ["fastmail", "in1-smtp.messagingengine.com", "imap1.fastmail.com"],
+      ["icloud", "dmarc.icloud.com", "imap.mail.me.com"],
+      ["yahoo", "mta101.mail.yahoo.com", "imap.mail.yahoo.com"],
+      ["zoho", "mx.zohomail.com", "imap.zoho.com"],
+    ];
+    for (const [preset, authServ, hopBy] of presetSamples) {
+      expect(
+        check(
+          preset,
+          [
+            `Received: by ${hopBy} with LMTP id 1; Sat, 05 Dec 2026 21:00:00 +0000`,
+            `Authentication-Results: ${authServ}; dmarc=pass header.from=client.test`,
+          ].join("\r\n"),
+        ),
+      ).toBe(true);
+      expect(check(preset, "Authentication-Results: evil.example; dmarc=pass header.from=client.test")).toBe(
+        false,
+      );
+    }
+  });
 });
