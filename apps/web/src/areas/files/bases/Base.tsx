@@ -379,7 +379,7 @@ function Loaded({
     relationTargets: base.relationTargets,
     onOpen: (row) => open({ view: view.id, row: row.id }),
     onSave: (row, propId, value) => void saveRow(row, { props: { [propId]: value } }),
-    onMove: (row, { position, ...patch }) => void saveRow(row, patch, position),
+    onMove: (row, { position, ...patch }) => void saveRow(row, patch, { position }),
     onNewRow: addRow,
     onEditProperty: edit,
     name: viewName(view, (type) => t(`view.type.${type}`)),

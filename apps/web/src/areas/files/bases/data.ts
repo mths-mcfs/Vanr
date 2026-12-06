@@ -134,10 +134,10 @@ type Saves = {
    */
   confirmed: Map<string, BaseRow>;
   /**
-   * What refused saves of a row changed, while later saves of it wait. Those were made on what the
-   * refused ones showed: a move among the cards of a column has to take that column with it.
+   * What refused moves of a row changed (the column they were taking the card to), while later saves of
+   * it wait. A later move among the cards of that column was made on it, and takes it along.
    */
-  refused: Map<string, BaseRowBody["props"]>;
+  refused: Map<string, Record<string, unknown>>;
 };
 const savesByClient = new WeakMap<object, Saves>();
 /** Kept per client, so another sign-in (a new client) starts with nothing. */
@@ -161,6 +161,9 @@ function savesOf(client: object): Saves {
 const fresher = (known: BaseRow, other: BaseRow | undefined) =>
   other !== undefined && other.version > known.version ? other : known;
 
+/** Two values of a cell, compared as the server keeps them. */
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
 /** Counts a save in or out; says how many are still open. */
 function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
   const left = (open.get(key) ?? 0) + by;
@@ -171,11 +174,11 @@ function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
 
 /**
  * Saves a row: shown at once, replaced by the server's answer; a conflict or failure undoes it and says why.
- * A row that moves shows at `position` until the server says where it is. While newer saves of the row
- * are on their way, an answer (even a failure) leaves what they show alone: the last one to answer
- * shows the row as the server has it. A move waiting behind a refused save of its row also sends what
- * that save changed (the column it was taking the card to). The rows are asked again once no save of
- * the table is on its way, so the answer never takes back what another save is still showing.
+ * A card moved on a board (`move`) shows at its `position` until the server says where it is. While
+ * newer saves of the row are on their way, an answer (even a failure) leaves what they show alone: the
+ * last one to answer shows the row as the server has it. A move made on a card that a refused move was
+ * still showing in another column sends that column too. The rows are asked again once no save of the
+ * table is on its way, so the answer never takes back what another save is still showing.
  */
 export function useSaveRow(workspaceId: string, baseId: string) {
   const client = useVanrClient();
@@ -185,7 +188,7 @@ export function useSaveRow(workspaceId: string, baseId: string) {
   const t = useMessages("files");
   const describe = useErrorMessage("files");
   return useCallback(
-    (row: BaseRow, patch: BaseRowBody, position?: string): Promise<BaseRow | null> => {
+    (row: BaseRow, patch: BaseRowBody, move?: { position: string | undefined }): Promise<BaseRow | null> => {
       const { pending, moves, newest, open, confirmed, refused } = savesOf(client);
       const rowsKey = prefixKey(client, {
         method: "createBaseTableQuery",
@@ -204,12 +207,14 @@ export function useSaveRow(workspaceId: string, baseId: string) {
         const known = newest.get(row.id);
         return known !== undefined && known.version >= row.version ? known : row;
       };
-      const before = latest();
-      // A copy newer than the one kept came from the server (the rows asked again, or a live change),
-      // before any save showed something over it: that is where the row is now.
+      // The change shows over the newest copy of the row. A copy newer than the one kept came from the
+      // server (the rows asked again, or a live change) before any save showed something over it: that
+      // is where the row is now, even when the copy this save was made from (a row panel's) is older.
+      const before = fresher(latest(), shown());
       tally(open.rows, row.id, 1);
       confirmed.set(row.id, fresher(confirmed.get(row.id) ?? before, before));
       tally(open.tables, row.tableId, 1);
+      const position = move?.position;
       if (patch.props !== undefined || position !== undefined)
         replace(row.tableId, {
           ...before,
@@ -231,9 +236,16 @@ export function useSaveRow(workspaceId: string, baseId: string) {
       const moved = patch.afterId != null || patch.beforeId != null;
       const send = async (): Promise<BaseRow | null> => {
         const current = latest();
-        const carried = moved ? refused.get(row.id) : undefined;
-        if (carried !== undefined) refused.delete(row.id);
-        const body = carried === undefined ? patch : { ...patch, props: { ...carried, ...patch.props } };
+        // Only what the card showed when it was moved: a column the server has since changed, or an
+        // edit that isn't a move, stays out.
+        const carried = Object.entries((moved && refused.get(row.id)) || {}).filter(
+          ([key, value]) => patch.props?.[key] === undefined && same(before.props[key], value),
+        );
+        if (moved) refused.delete(row.id);
+        const body =
+          carried.length === 0
+            ? patch
+            : { ...patch, props: { ...Object.fromEntries(carried), ...patch.props } };
         try {
           const saved = await client.api.updateBaseRow({
             workspaceId,
@@ -246,7 +258,7 @@ export function useSaveRow(workspaceId: string, baseId: string) {
           return saved;
         } catch (error) {
           newest.delete(row.id);
-          if (body.props !== undefined && (open.rows.get(row.id) ?? 0) > 1)
+          if (move !== undefined && body.props !== undefined && (open.rows.get(row.id) ?? 0) > 1)
             refused.set(row.id, { ...refused.get(row.id), ...body.props });
           toast.push({ tone: "danger", title: t("base.saveFailed"), description: describe(error) });
           return null;

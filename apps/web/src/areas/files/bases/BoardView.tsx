@@ -294,7 +294,8 @@ function Board({
             onChange={(event) => {
               const key = event.target.value === "" ? null : event.target.value;
               const value = valueForGroup(def, key, rawCell(def, row));
-              if (value !== undefined && groupKeyOf(def, row) !== key) props.onSave(row, def.id, value);
+              if (value !== undefined && groupKeyOf(def, row) !== key)
+                props.onMove(row, { props: { [def.id]: value } });
             }}
           >
             {every.map((each) => (

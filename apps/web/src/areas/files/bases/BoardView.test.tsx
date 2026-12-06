@@ -33,14 +33,16 @@ async function openBoard(
     renderApp({ path, signedInAs: "usr_ana", server, ...(languages !== undefined && { languages }) });
   const app = await open();
   await screen.findByRole("region", { name: "Mine" });
-  const cards = (region: HTMLElement) =>
+  const cards = (region: HTMLElement, hidden = false) =>
     within(region)
-      .queryAllByRole("listitem")
+      .queryAllByRole("listitem", { hidden })
       .map((item) => item.querySelector(".bases__card-title")?.textContent);
   const column = (name: string) => cards(screen.getByRole("region", { name }));
+  /** A column behind a row opened beside the board. */
+  const behind = (name: string) => cards(screen.getByRole("region", { name, hidden: true }), true);
   const columns = () =>
     [...screen.getByRole("region", { name: "Mine" }).querySelectorAll<HTMLElement>(".bases__column")].map(
-      cards,
+      (each) => cards(each),
     );
   const updates = () =>
     server.calls
@@ -53,7 +55,7 @@ async function openBoard(
     act(() => grip(name).focus());
     await app.user.keyboard(pressed);
   };
-  return { app, open, server, tasks, column, columns, updates, id, grip, keys };
+  return { app, open, server, tasks, column, behind, columns, updates, id, grip, keys };
 }
 
 describe("a card moved from the keyboard", () => {
@@ -357,6 +359,105 @@ describe("two moves on their way at once", () => {
     expect(board.column("To do")).toEqual(["Wash", "Iron"]);
     expect(stored(board, "Fold")).toBe("done");
     reads.release();
+  });
+
+  /** Someone else changes cards on the server, and the board hears of it. */
+  const elsewhere = (board: Awaited<ReturnType<typeof openBoard>>, changes: Record<string, string>) => {
+    for (const [name, status] of Object.entries(changes)) {
+      const row = board.tasks.rows.find((each) => each.id === board.id(name));
+      if (row === undefined) throw new Error(`no ${name}`);
+      row.props.status = status;
+      row.version += 1;
+    }
+    act(() =>
+      board.server.emit("workspace_birchwood", {
+        type: "base.rows",
+        baseId: board.tasks.id,
+        tableId: board.tasks.table.id,
+      }),
+    );
+  };
+  /** Opens a card's row beside the board and gives it a number of hours, held on its way. */
+  async function editHours(board: Awaited<ReturnType<typeof openBoard>>, name: string, hours: string) {
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const field = await within(panel).findByRole("textbox", { name: `Hours of ${name}` });
+    await board.app.user.clear(field);
+    await board.app.user.type(field, `${hours}{Enter}`);
+  }
+
+  test("of one card, an edit refused and then a move within its column: the move sends no edit", async () => {
+    const board = await openBoard();
+    await board.app.user.click(screen.getByRole("button", { name: "Fold" }));
+    const sending = board.server.hold("updateBaseRow");
+    await editHours(board, "Fold", "9");
+    await waitFor(() => expect(board.updates()).toHaveLength(1));
+    await board.app.user.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Row" })).toBeNull());
+    await board.keys("Fold", " {ArrowDown} ");
+    expect(board.column("To do")).toEqual(["Wash", "Iron", "Fold"]);
+    board.server.force("updateBaseRow", failed, 1);
+    sending.release();
+    await waitFor(() => expect(board.updates()).toHaveLength(2));
+    expect(board.updates()[1]).toEqual({
+      rowId: board.id("Fold"),
+      props: undefined,
+      afterId: board.id("Iron"),
+      beforeId: undefined,
+    });
+    await waitFor(() => expect(board.column("To do")).toEqual(["Wash", "Iron", "Fold"]));
+    const fold = board.tasks.rows.find((row) => row.id === board.id("Fold"));
+    expect(fold?.props.hours).toBe(1);
+  });
+
+  test("of one card that someone else moved meanwhile, then moved on there: the refused column stays out", async () => {
+    const board = await openBoard();
+    const sending = board.server.hold("updateBaseRow");
+    await board.keys("Fold", " {ArrowRight}{ArrowRight} ");
+    await waitFor(() => expect(board.updates()).toHaveLength(1));
+    elsewhere(board, { Fold: "doing", Iron: "doing" });
+    await waitFor(() => expect(board.column("Doing")).toEqual(["Fold", "Iron"]));
+    await board.keys("Fold", " {ArrowDown} ");
+    expect(board.column("Doing")).toEqual(["Iron", "Fold"]);
+    // The first one finds Fold changed (version 2) and is refused; the second goes from what showed.
+    sending.release();
+    await waitFor(() => expect(board.updates()).toHaveLength(2));
+    expect(board.updates()[1]).toEqual({
+      rowId: board.id("Fold"),
+      props: undefined,
+      afterId: board.id("Iron"),
+      beforeId: undefined,
+    });
+    await waitFor(() => expect(stored(board, "Fold")).toBe("doing"));
+    await waitFor(() => expect(board.column("Doing")).toEqual(["Iron", "Fold"]));
+    expect(board.column("Done")).toEqual(["Dry"]);
+  });
+
+  test("of one card that someone else moved meanwhile, and an edit from its older row: both refused, it is where they put it", async () => {
+    const board = await openBoard();
+    const sending = board.server.hold("updateBaseRow");
+    await board.keys("Fold", " {ArrowRight} ");
+    await waitFor(() => expect(board.updates()).toHaveLength(1));
+    await board.app.user.click(screen.getByRole("button", { name: "Fold" }));
+    await within(await screen.findByRole("dialog", { name: "Row" })).findByRole("textbox", {
+      name: "Hours of Fold",
+    });
+    // The row beside the board keeps the version it had; the board hears that Fold is in Done.
+    const panelRow = board.server.hold("getBaseRow");
+    elsewhere(board, { Fold: "done" });
+    await waitFor(() => expect(board.behind("Done")).toContain("Fold"));
+    await editHours(board, "Fold", "9");
+    await waitFor(() => expect(board.behind("Done")).toContain("Fold"));
+    const reads = board.server.hold("createBaseTableQuery");
+    // Both were made on version 1, which the server no longer has.
+    sending.release();
+    await waitFor(() => expect(board.updates()).toHaveLength(2));
+    expect(await screen.findAllByText("The change was not saved")).toHaveLength(2);
+    await waitFor(() => expect(board.behind("Done")).toContain("Fold"));
+    expect(board.behind("To do")).toEqual(["Wash", "Iron"]);
+    expect(board.behind("Doing")).toEqual([]);
+    expect(stored(board, "Fold")).toBe("done");
+    reads.release();
+    panelRow.release();
   });
 });
 
