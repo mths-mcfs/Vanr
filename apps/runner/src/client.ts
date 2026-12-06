@@ -33,7 +33,7 @@ import { compareVersions } from "@vanr/engine/runner-update";
 import { z } from "zod";
 import { Access, RunnerError } from "./access";
 import type { BrowserDriver } from "./browser";
-import { CdpBrowser, type CdpBrowserOptions } from "./cdp";
+import { CdpBrowser, type CdpBrowserOptions, sentHook } from "./cdp";
 import { BROWSER_NO_SANDBOX_ENV, findChrome } from "./chrome";
 import { CliWatch } from "./cli";
 import {
@@ -72,6 +72,19 @@ import { maskSecrets, SecretStore } from "./secrets";
 import { runningBundle, UpdateError, update } from "./update";
 
 export type ExitReason = "stopped" | "updated" | RejectReason;
+
+/** A frame's hook for when it is written, bound to the connection it was meant for. */
+type Sent = { ws: WebSocket; run: () => void };
+
+/**
+ * What was written is still the frame the hook belongs to: a result over the size limit goes out as a
+ * `too_large` error instead, and the success it replaced never reached the server.
+ */
+function carried(frame: RunnerFrame, json: string): boolean {
+  if (frame.type !== "result") return true;
+  const out = JSON.parse(json) as { ok?: unknown };
+  return out.ok === frame.ok;
+}
 
 export interface RunnerClientOptions {
   home: string;
@@ -171,8 +184,11 @@ export class RunnerClient {
   private reading: Promise<void> | null = null;
   private readRetry: ReturnType<typeof setTimeout> | null = null;
   private readFailures = 0;
-  /** Frames that carry text from outside, held while the runner does not know its secrets, in order. */
-  private heldFrames: { frame: RunnerFrame; masks: Masks }[] = [];
+  /**
+   * Frames that carry text from outside, held while the runner does not know its secrets, in order. `sent` is
+   * the frame's hook for when it is written, kept only for the connection it was meant for (`ws`).
+   */
+  private heldFrames: { frame: RunnerFrame; masks: Masks; sent?: Sent }[] = [];
   /** This connection's hello went neutral: the real one goes on a new connection once the secrets are read. */
   private helloNeutral = false;
   private welcomeWaiters: (() => void)[] = [];
@@ -338,10 +354,12 @@ export class RunnerClient {
   /**
    * The one way out to the server: the frame is assembled in outbound.ts (every string masked with `masks`
    * and the secrets of every agent, cut to the schema, validated); a frame that cannot be made valid goes in
-   * its minimal form, or not at all.
+   * its minimal form, or not at all. `onSent` runs once the frame was written to this connection's socket: never
+   * for a frame that did not go out, nor for a held one that goes out on another connection.
    */
-  private send(frame: RunnerFrame, masks: Masks = []): boolean {
+  private send(frame: RunnerFrame, masks: Masks = [], onSent?: (() => void) | Sent): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    const sent = typeof onSent === "function" ? { ws: this.ws, run: onSent } : onSent;
     const all = this.allMasks();
     if (all === null) {
       // Not knowing the secrets, no text from outside goes: a hello goes neutral, a pong as it is, the rest
@@ -353,11 +371,14 @@ export class RunnerClient {
         return this.write(serialize(neutralHello(hello, featuresOf(true, this.codeModeEnabled)), []), frame);
       }
       if (frame.type !== "pong") {
-        this.hold(frame, masks);
+        this.hold(frame, masks, sent);
         return true;
       }
     }
-    return this.write(serialize(frame, [...masks, ...(all ?? [])]), frame);
+    const json = serialize(frame, [...masks, ...(all ?? [])]);
+    const written = this.write(json, frame);
+    if (written && sent?.ws === this.ws && json !== null && carried(frame, json)) sent.run();
+    return written;
   }
 
   /**
@@ -365,11 +386,11 @@ export class RunnerClient {
    * CLI state (a cli.changed), however many times the runner reconnects and redelivers; a newer copy takes
    * the place of the older one, so the order of first arrival is kept.
    */
-  private hold(frame: RunnerFrame, masks: Masks) {
+  private hold(frame: RunnerFrame, masks: Masks, sent?: Sent) {
     const key = heldKey(frame);
     const at = key === null ? -1 : this.heldFrames.findIndex((h) => heldKey(h.frame) === key);
-    if (at >= 0) this.heldFrames[at] = { frame, masks };
-    else this.heldFrames.push({ frame, masks });
+    if (at >= 0) this.heldFrames[at] = { frame, masks, sent };
+    else this.heldFrames.push({ frame, masks, sent });
   }
 
   private write(json: string | null, frame: RunnerFrame): boolean {
@@ -707,7 +728,8 @@ export class RunnerClient {
           : await this.run(op as RunnerOp, parsed.data, ctx, masks);
       if (controller.signal.aborted) return;
       flush();
-      this.send({ type: "result", id, ok: true, data }, masks);
+      // The op's effects that only count once the server has the result (the browser's new numbers).
+      this.send({ type: "result", id, ok: true, data }, masks, sentHook(data));
       if (op === "secret.store" || op === "secret.remove") await this.refreshMasks();
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -897,7 +919,7 @@ export class RunnerClient {
 
   /** The secrets are known for the first time: the held frames go, then the real hello on a new connection. */
   private firstRead() {
-    for (const { frame, masks } of this.heldFrames.splice(0)) this.send(frame, masks);
+    for (const { frame, masks, sent } of this.heldFrames.splice(0)) this.send(frame, masks, sent);
     if (this.cliSent === "") {
       this.cliCheckedAt = 0;
       this.recheckCli();

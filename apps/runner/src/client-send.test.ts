@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
+import { ON_SENT } from "./cdp";
 import { RunnerClient } from "./client";
 import { readConfig, writeConfig } from "./config";
 import { Jobs } from "./jobs";
@@ -859,4 +860,86 @@ test.each(["rotation", "repair"])("%s preserves explicit local restrictions", as
     globalThis.fetch = original;
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("a browser result's numbers count only once its frame is written to the socket that asked for it", async () => {
+  const result = (committed: string[], name: string) => ({
+    ok: true,
+    url: "https://site.test/",
+    title: "t",
+    [ON_SENT]: () => committed.push(name),
+  });
+  const request = (id: string) => ({
+    type: "request",
+    id,
+    op: "browser.act",
+    agent,
+    args: { action: "read", policy: { driver: "agent", level: "free", sites: [], privateRanges: [] } },
+  });
+  // Written: the hook runs once, after the frame went out.
+  const committed: string[] = [];
+  const open = fakeClient({});
+  Reflect.set(open.c, "run", async () => result(committed, "open"));
+  await open.call("onRequest", request("req_1"));
+  expect(open.sent.at(-1)).toMatchObject({ type: "result", id: "req_1", ok: true });
+  expect(open.sent.at(-1)?.type === "result" && Object.getOwnPropertySymbols(open.sent.at(-1))).toEqual([]);
+  expect(committed).toEqual(["open"]);
+  // The socket is closing (the close event has not come yet, so the request is not aborted): the frame does
+  // not go and the read's numbers never replace the ones the agent has.
+  const closing = fakeClient({});
+  Reflect.set(closing.c, "ws", {
+    readyState: WebSocket.CLOSING,
+    send: () => closing.sent.push(null as never),
+  });
+  Reflect.set(closing.c, "run", async () => result(committed, "closing"));
+  await closing.call("onRequest", request("req_2"));
+  expect(closing.sent).toEqual([]);
+  expect(committed).toEqual(["open"]);
+  // Held while the secrets are unknown: the hook waits for the frame to be written, on the same connection.
+  const held = fakeClient({ maskState: { kind: "unknown" } });
+  const frame: RunnerFrame = { type: "result", id: "req_3", ok: true, data: {} };
+  const moved4: RunnerFrame = { type: "result", id: "req_4", ok: true, data: {} };
+  held.call("send", frame, [], () => committed.push("held"));
+  expect([held.sent, committed]).toEqual([[], ["open"]]);
+  Reflect.set(held.c, "maskState", { kind: "empty" });
+  held.call("firstRead");
+  expect(held.sent).toEqual([frame]);
+  expect(committed).toEqual(["open", "held"]);
+  // Held on one connection and written on the next: that server never asked for it, so nothing commits.
+  const moved = fakeClient({ maskState: { kind: "unknown" } });
+  moved.call("send", moved4, [], () => committed.push("moved"));
+  Reflect.set(moved.c, "ws", {
+    readyState: WebSocket.OPEN,
+    send: (x: string) => moved.sent.push(JSON.parse(x)),
+  });
+  Reflect.set(moved.c, "maskState", { kind: "empty" });
+  moved.call("firstRead");
+  expect(moved.sent).toEqual([moved4]);
+  expect(committed).toEqual(["open", "held"]);
+});
+
+test("a successful read sent as a too_large error never commits its numbers", async () => {
+  const committed: string[] = [];
+  const { c, sent, call } = fakeClient({});
+  // Over the frame's size limit: what goes on the socket is the error that replaces it.
+  Reflect.set(c, "run", async () => ({
+    ok: true,
+    url: "https://site.test/",
+    title: "x".repeat(4_500_000),
+    [ON_SENT]: () => committed.push("read"),
+  }));
+  await call("onRequest", {
+    type: "request",
+    id: "req_big",
+    op: "browser.act",
+    agent,
+    args: { action: "read", policy: { driver: "agent", level: "free", sites: [], privateRanges: [] } },
+  });
+  expect(sent.at(-1)).toMatchObject({
+    type: "result",
+    id: "req_big",
+    ok: false,
+    error: { code: "too_large" },
+  });
+  expect(committed).toEqual([]);
 });

@@ -152,26 +152,36 @@ test.skipIf(!chrome)(
         `<body style="margin:0;background:#fff"><input id="u" style="caret-color:transparent;font:28px monospace;width:600px;margin:40px;outline:none"></body>`,
       ),
     );
-    const shots = async (how: "secret" | "fill", value: string) => {
+    // The live view's last frame once it stops changing, and is none of `unlike` (frames of an earlier
+    // state): a frame only comes when Chrome paints, and under load it comes late, so the wait is for a
+    // condition, not a time.
+    const settledFrame = async (unlike: string[]) => {
+      let frame = "";
+      for (let i = 0, same = 0; i < 1000 && same < 10; i++) {
+        const last = frames.get(a.id)?.at(-1) ?? "";
+        same = last && last === frame && !unlike.includes(last) ? same + 1 : 0;
+        frame = last;
+        await Bun.sleep(20);
+      }
+      expect(unlike).not.toContain(frame);
+      return frame;
+    };
+    let blank = "";
+    const shots = async (how: "secret" | "fill", value: string, unlike: string[] = []) => {
       secrets = [{ name: "CODE", target: "env", browser: binding(["site.test"]), value }];
       await open(a, sites.https("site.test", "/mask"));
+      // The empty field, before anything is typed: the frame after typing must be a later one.
+      blank ||= await settledFrame([]);
       if (how === "secret") await act(a, { action: "type_secret", selector: "#u", name: "CODE" });
       else await act(a, { action: "fill", selector: "#u", text: value });
       await act(a, { action: "scroll", dy: 0 });
-      // The page has settled when two screenshots in a row are the same, and the live view when its last
-      // frame stays the same across a few reads (conditions, not a time: under load the page paints late).
+      // The page has settled when two screenshots in a row are the same.
       let shot = "";
       for (let i = 0, prev = ""; i < 100; i++, prev = shot) {
         shot = (await act(a, { action: "screenshot" })).screenshot as string;
         if (shot === prev) break;
       }
-      let frame = "";
-      for (let i = 0, same = 0; i < 400 && same < 5; i++) {
-        const last = frames.get(a.id)?.at(-1) ?? "";
-        same = last && last === frame ? same + 1 : 0;
-        frame = last;
-        await Bun.sleep(20);
-      }
+      const frame = await settledFrame([blank, ...unlike]);
       expect(shot.length).toBeGreaterThan(500);
       expect(frame.length).toBeGreaterThan(500);
       return { shot, frame };
@@ -183,9 +193,10 @@ test.skipIf(!chrome)(
       // Same screen with different values: the value is not in the image.
       expect(s1.shot).toBe(s2.shot);
       expect(s1.frame).toBe(s2.frame);
-      // Control: the same text typed as plain text shows up, and the images change.
+      // Control: the same text typed as plain text shows up, and the images change. The second waits for a
+      // frame painted after its own typing: the first one's frame may still be the last one for a moment.
       const f1 = await shots("fill", "AAAA1111");
-      const f2 = await shots("fill", "WWWW9999");
+      const f2 = await shots("fill", "WWWW9999", [f1.frame]);
       expect(f1.shot).not.toBe(f2.shot);
       expect(f1.frame).not.toBe(f2.frame);
     } finally {
@@ -944,3 +955,137 @@ test.skipIf(!chrome)("keyboard rejects frame focus inside open and closed shadow
     expect(value.result.value).toBe("");
   }
 });
+
+// The op's answer after an abort: only once Chrome confirmed `Page.stopLoading`, and with the abort's own
+// reason, even when the work settles while the stop is still on its way. A fake session, no Chrome.
+test.each(["canceled", "timeout"] as const)(
+  "an aborted op answers %s only after Chrome confirms the load stopped, even if its work ends first",
+  async (how) => {
+    const b = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
+    const a = { id: "agt_0000000087654321", handle: "stop" };
+    const stopReply = Promise.withResolvers<object>();
+    const workDone = Promise.withResolvers<void>();
+    const inWork = Promise.withResolvers<void>();
+    const session = {
+      lock: Promise.resolve(),
+      policy: { driver: "agent" },
+      pages: [{ sessionId: "s" }],
+      active: 0,
+      signal: null as AbortSignal | null,
+      unwinding: new Set(),
+      group: null,
+      cdp: {
+        send: (method: string) => (method === "Page.stopLoading" ? stopReply.promise : Promise.resolve({})),
+      },
+    };
+    Object.assign(b, {
+      sessions: new Map([[a.id, session]]),
+      opts: { opTimeoutMs: how === "timeout" ? 30 : 60_000 },
+    });
+    Reflect.set(b, "inspect", async () => {
+      inWork.resolve();
+      await workDone.promise;
+      return { url: "u", allowed: true, element: null, fingerprint: "f" };
+    });
+    const c = new AbortController();
+    let answer = "";
+    const going = (Reflect.get(b, "handle") as (...x: unknown[]) => Promise<unknown>)
+      .call(b, "browser.inspect", a, {}, () => true, c.signal)
+      .then(
+        () => "result",
+        (e: { code?: string }) => e.code ?? String(e),
+      )
+      .then((r) => {
+        answer = r;
+        return r;
+      });
+    await inWork.promise;
+    if (how === "canceled") c.abort();
+    else while (!session.signal?.aborted) await Bun.sleep(5);
+    // The work ends while the stop is still on its way: no answer yet.
+    workDone.resolve();
+    await Bun.sleep(50);
+    expect(answer).toBe("");
+    stopReply.resolve({});
+    expect(await going).toBe(how);
+  },
+);
+
+test.skipIf(!chrome)(
+  "fill sends beforeinput first: a field that cancels it keeps its value, and the others get the text",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/digits", () =>
+      html(`<input id="letters"><input id="any">
+        <script>
+          window.seen = [];
+          document.querySelector('#letters').addEventListener('beforeinput', (e) => {
+            window.seen.push(e.inputType + ':' + e.data);
+            if (/\\d/.test(e.data ?? '')) e.preventDefault();
+          });
+        </script>`),
+    );
+    await open(a, sites.https("site.test", "/digits"));
+    await act(a, { action: "fill", selector: "#letters", text: "a1" });
+    await act(a, { action: "fill", selector: "#any", text: "b2" });
+    const t = tap(a, (_method, _code, pass) => pass());
+    const state = await t.run(
+      "JSON.stringify([document.querySelector('#letters').value, document.querySelector('#any').value, window.seen])",
+    );
+    t.off();
+    expect(JSON.parse(String(state))).toEqual(["", "b2", ["insertText:a1"]]);
+  },
+  30_000,
+);
+
+test.skipIf(!chrome)(
+  "fill types nothing when the page's beforeinput moves the focus to another field",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/hop", () =>
+      html(`<input id="asked"><input id="other">
+        <script>
+          document.querySelector('#asked').addEventListener('beforeinput', () => document.querySelector('#other').focus());
+        </script>`),
+    );
+    await open(a, sites.https("site.test", "/hop"));
+    expect(await failure(act(a, { action: "fill", selector: "#asked", text: "zz" }))).toStartWith(
+      "page_changed:",
+    );
+    const t = tap(a, (_method, _code, pass) => pass());
+    const values = await t.run(
+      "JSON.stringify([document.querySelector('#asked').value, document.querySelector('#other').value])",
+    );
+    t.off();
+    expect(JSON.parse(String(values))).toEqual(["", ""]);
+  },
+  30_000,
+);
+
+test.skipIf(!chrome)(
+  "fill's beforeinput in an editor carries the range the text replaces, as Chrome's typing does",
+  async () => {
+    const a = agent();
+    // An editor that inserts the text itself where the event's range says, and cancels the native insertion:
+    // without a range it does nothing, and the browser's own insertion goes in lowercase.
+    sites.page("site.test", "/ranged", () =>
+      html(`<div id="ed" contenteditable="true" style="min-height:20px">old</div>
+        <script>
+          const ed = document.querySelector('#ed');
+          ed.addEventListener('beforeinput', (e) => {
+            const [range] = e.getTargetRanges();
+            if (!range || !ed.contains(range.startContainer)) return;
+            e.preventDefault();
+            ed.textContent = e.data.toUpperCase();
+          });
+        </script>`),
+    );
+    await open(a, sites.https("site.test", "/ranged"));
+    await act(a, { action: "fill", selector: "#ed", text: "hello" });
+    const t = tap(a, (_method, _code, pass) => pass());
+    const text = await t.run("document.querySelector('#ed').textContent");
+    t.off();
+    expect(text).toBe("HELLO");
+  },
+  30_000,
+);

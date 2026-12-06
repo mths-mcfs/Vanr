@@ -16,7 +16,7 @@ import type {
   RunnerFrame,
 } from "@vanr/engine/runner-protocol";
 import type { Access } from "../access";
-import { CdpBrowser } from "../cdp";
+import { CdpBrowser, sentHook } from "../cdp";
 import { findChrome } from "../chrome";
 import type { SecretStore, SecretValue } from "../secrets";
 import { type AttackSites, SITE_IP, SITE_RANGE, startAttackSites } from "./attack-sites";
@@ -29,7 +29,7 @@ let n = 0;
 /** Starts the sites and the browser for the test file; `secrets` is what the browser may type. */
 export function useGuardBrowser(secrets: () => SecretValue[]): void {
   const home = mkdtempSync(join(tmpdir(), "guard-test-"));
-  beforeAll(() => {
+  beforeAll(async () => {
     sites = startAttackSites();
     for (const h of ["site.test", "other.test", "frame.test", "www.itau.com.br"]) sites.dns.set(h, [SITE_IP]);
     browser = new CdpBrowser({
@@ -47,7 +47,13 @@ export function useGuardBrowser(secrets: () => SecretValue[]): void {
         }
       },
     });
-  });
+    // Chrome's first start on a cold machine (a CI runner) is the slow one: it happens here, outside the time
+    // of whichever test comes first.
+    if (!chrome) return;
+    const warm = agent();
+    await browser.handle("live_view.start", warm, { fps: 1, policy: policy() }, () => true);
+    await browser.handle("browser.close", warm, {}, () => true);
+  }, 120_000);
   afterAll(async () => {
     await browser?.close();
     sites?.stop();
@@ -84,10 +90,15 @@ export const send = (f: RunnerFrame) => {
   if (f.type === "live_view.frame") frames.set(f.agentId, [...(frames.get(f.agentId) ?? []), f.data]);
   return true;
 };
+/** What the client does once a result went out to the server: the read's numbers start to count. */
+export const delivered = <T>(result: T): T => {
+  sentHook(result)?.();
+  return result;
+};
 export const open = (a: AgentRef, url: string, p = policy()) =>
-  browser.handle("browser.open", a, { url, policy: p }, send) as Promise<BrowserActResult>;
+  browser.handle("browser.open", a, { url, policy: p }, send).then(delivered) as Promise<BrowserActResult>;
 export const act = (a: AgentRef, args: Omit<OpArgs<"browser.act">, "policy">, p = policy()) =>
-  browser.handle("browser.act", a, { ...args, policy: p }, send) as Promise<BrowserActResult>;
+  browser.handle("browser.act", a, { ...args, policy: p }, send).then(delivered) as Promise<BrowserActResult>;
 export const inspect = (a: AgentRef, args: Omit<OpArgs<"browser.inspect">, "policy">, p = policy()) =>
   browser.handle("browser.inspect", a, { ...args, policy: p }, send) as Promise<BrowserInspectResult>;
 /** Stands between the runner and the agent's Chrome: `step` sees each command, with `pass` to send it. */
@@ -112,6 +123,15 @@ export const tap = (
     },
   };
 };
+/**
+ * Waits for a condition the page brings about on its own time (a `fetch` the click started reaching the test
+ * site), instead of a fixed sleep; past `ms` it gives up and the test's assertion says what was missing.
+ */
+export async function until(ok: () => boolean, ms = 10_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!ok() && Date.now() < end) await Bun.sleep(20);
+}
+
 export const failure = (p: Promise<unknown>) =>
   p.then(
     () => "passed",

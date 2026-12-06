@@ -27,7 +27,7 @@ import type {
 import { z } from "zod";
 import { type Access, RunnerError } from "./access";
 import type { BrowserDriver } from "./browser";
-import { Cdp, sleep, within } from "./cdp-connection";
+import { Cdp, CdpTimeout, sleep, within } from "./cdp-connection";
 import { ensureDir } from "./config";
 import { FrameGate } from "./frame-gate";
 import { type NetBlock, type NetGuard, startNetGuard } from "./net-guard";
@@ -73,7 +73,10 @@ const virtualKey = (key: string): number | undefined =>
   /^[a-z0-9]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : undefined;
 /** An action that does not come back (a page in a loop, a dialog nobody answered) releases the browser after this. */
 const OP_TIMEOUT_MS = 55_000;
-const LAUNCH_TIMEOUT_MS = 20_000;
+/** A cold Chrome on a busy machine (a CI runner, a small VPS) takes well over 20 s to open its DevTools. */
+const LAUNCH_TIMEOUT_MS = 45_000;
+/** How long a canceled op waits for Chrome to confirm it stopped the load before it answers. */
+const STOP_WAIT_MS = 2000;
 const SETTLE_TRY_MS = 1000;
 const ELEMENTS_MAX = 300;
 /** A frame of another process that does not answer is left out, instead of holding the page's read or click. */
@@ -141,6 +144,20 @@ interface Ref extends At {
 /** A result with the numbers it gives; they only count once the agent gets the result. */
 type Read = BrowserActResult & { refs?: Ref[] };
 
+/**
+ * On an op's result: what the runner does once the result frame was written to the server's socket, and only
+ * then (the client calls it). A result that never goes out (the socket closed, the frame did not validate)
+ * leaves it uncalled.
+ */
+export const ON_SENT = Symbol("vanr.onSent");
+
+/** The hook a result carries for when it goes out, if any. */
+export function sentHook(data: unknown): (() => void) | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const hook = (data as { [ON_SENT]?: unknown })[ON_SENT];
+  return typeof hook === "function" ? (hook as () => void) : undefined;
+}
+
 /** The element of an action, in the runner's isolated world of its document. */
 interface Target {
   doc: Doc;
@@ -207,6 +224,7 @@ interface PendingDialog {
 
 let dialogSeq = 0;
 let readSeq = 0;
+let groupSeq = 0;
 
 interface Session {
   agent: AgentRef;
@@ -229,8 +247,12 @@ interface Session {
   op: BrowserPolicy | null;
   guard: NetGuard;
   frames: Map<string, Frame>;
-  /** What the last `read` numbered, in order: element 1 is the first. */
+  /** What the last `read` that reached the agent numbered, in order: element 1 is the first. */
   refs: Ref[];
+  /** The read whose numbers `refs` holds; an older one that goes out late does not replace newer numbers. */
+  refsSeq: number;
+  /** The remote objects of the op in progress: one group, released in each session that got some when it ends. */
+  group: { name: string; sessions: Set<string> } | null;
   /** What was blocked since the last answer to the agent (including between one action and the next). */
   blocked: BlockedLoad[];
   /** Dialogs the page opened since the last answer to the agent. */
@@ -313,17 +335,25 @@ async function underSignal<T>(
   void unwind.then(() => {
     if (s.signal === signal) s.signal = null;
   });
-  let stop: () => void = () => {};
+  // Once the abort starts, the op answers only after Chrome confirmed it stopped the load (a response that
+  // comes after it no longer commits), and with the abort's own reason, even if the work settles first.
+  const abort: { stopped: Promise<never> | null } = { stopped: null };
+  let fail: (err: unknown) => void = () => {};
   const aborted = new Promise<never>((_, reject) => {
-    stop = () => {
-      s.unwinding.add(unwind);
-      void unwind.then(() => s.unwinding.delete(unwind));
-      void s.cdp.send("Page.stopLoading", {}, page).catch(() => {});
-      reject(timedOut ? new RunnerError("timeout", "The page did not answer in time") : canceled());
-    };
-    signal.addEventListener("abort", stop, { once: true });
+    fail = reject;
   });
   aborted.catch(() => {});
+  const stop = () => {
+    s.unwinding.add(unwind);
+    void unwind.then(() => s.unwinding.delete(unwind));
+    const why = timedOut ? new RunnerError("timeout", "The page did not answer in time") : canceled();
+    abort.stopped = s.cdp
+      .send("Page.stopLoading", {}, page, STOP_WAIT_MS)
+      .catch(() => {})
+      .then(() => Promise.reject(why));
+    abort.stopped.catch(fail);
+  };
+  signal.addEventListener("abort", stop, { once: true });
   const timer =
     timeoutMs === undefined
       ? undefined
@@ -332,9 +362,13 @@ async function underSignal<T>(
           deadline.abort();
         }, timeoutMs);
   try {
-    const out = await Promise.race([inner, aborted]);
-    if (signal.aborted) throw canceled();
-    return out;
+    const out = await Promise.race([inner, aborted]).then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    );
+    if (signal.aborted) await (abort.stopped ?? Promise.reject(canceled()));
+    if ("error" in out) throw out.error;
+    return out.value;
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
@@ -561,7 +595,7 @@ export class CdpBrowser implements BrowserDriver {
             s,
             signal,
             this.page(s).sessionId,
-            () => this.inspect(s, a),
+            () => this.holding(s, () => this.inspect(s, a)),
             this.opts.opTimeoutMs ?? OP_TIMEOUT_MS,
           );
           return r;
@@ -581,17 +615,18 @@ export class CdpBrowser implements BrowserDriver {
           if (s.policy.driver === "person") throw personDriving();
           this.setPolicy(s, policy);
 
-          const work = async () => {
-            s.op = policy;
-            s.blocked = s.blocked.map((b) => ({ ...b, before: true }));
-            try {
-              return await (op === "browser.open"
-                ? this.open(s, (a as OpArgs<"browser.open">).url)
-                : this.act(s, a as OpArgs<"browser.act">));
-            } finally {
-              s.op = null;
-            }
-          };
+          const work = () =>
+            this.holding(s, async () => {
+              s.op = policy;
+              s.blocked = s.blocked.map((b) => ({ ...b, before: true }));
+              try {
+                return await (op === "browser.open"
+                  ? this.open(s, (a as OpArgs<"browser.open">).url)
+                  : this.act(s, a as OpArgs<"browser.act">));
+              } finally {
+                s.op = null;
+              }
+            });
           const { refs, ...r } = await underSignal<Read>(
             s,
             signal,
@@ -600,8 +635,16 @@ export class CdpBrowser implements BrowserDriver {
             this.opts.opTimeoutMs ?? OP_TIMEOUT_MS,
           );
           const out = await this.forAgent(s, await this.withEvidence(s, r));
-          if (refs && !signal?.aborted) s.refs = refs;
-          return out;
+          if (!refs) return out;
+          // The numbers count from when the agent can have them: the client calls this once the result went
+          // out. Until then (and for good, if it never goes), a number resolves against the read the agent has.
+          const seq = ++readSeq;
+          const commit = () => {
+            if (signal?.aborted || this.sessions.get(agent.id) !== s || seq < s.refsSeq) return;
+            s.refs = refs;
+            s.refsSeq = seq;
+          };
+          return Object.assign(out, { [ON_SENT]: commit });
         });
         s.lock = run.catch(() => {});
         return run;
@@ -615,6 +658,35 @@ export class CdpBrowser implements BrowserDriver {
     this.closing = true;
     for (const id of new Set([...this.sessions.keys(), ...this.starting.keys()]))
       await this.closeSession(id, "closed");
+  }
+
+  /**
+   * Runs an op's work with its own object group: the elements, hits and focus it resolves are remote objects
+   * that hold their nodes alive in the page (removed ones too). They are released in every session that got
+   * some when the work ends, however it ends (an error, a cancel, a timeout that the work outlives).
+   */
+  private async holding<T>(s: Session, work: () => Promise<T>): Promise<T> {
+    const group = { name: `vanr-op-${++groupSeq}`, sessions: new Set<string>() };
+    s.group = group;
+    try {
+      return await work();
+    } finally {
+      if (s.group === group) s.group = null;
+      await Promise.all(
+        [...group.sessions].map((sessionId) =>
+          s.cdp
+            .send("Runtime.releaseObjectGroup", { objectGroup: group.name }, sessionId, FRAME_TIMEOUT_MS)
+            .catch(() => {}),
+        ),
+      );
+    }
+  }
+
+  /** The op's object group for what is resolved in that session (none outside an op). */
+  private held(s: Session, sessionId: string): { objectGroup?: string } {
+    if (!s.group) return {};
+    s.group.sessions.add(sessionId);
+    return { objectGroup: s.group.name };
   }
 
   /**
@@ -658,14 +730,14 @@ export class CdpBrowser implements BrowserDriver {
   private async thumbnail(s: Session): Promise<string | undefined> {
     const p = this.page(s);
     if (siteAccess({ ...policyOf(s), driver: "agent" }, p.url).kind === "blocked") return undefined;
-    const shot = await within(
-      s.cdp.send<{ data: string }>(
+    const shot = await s.cdp
+      .send<{ data: string }>(
         "Page.captureScreenshot",
         { format: "jpeg", quality: 40, clip: { x: 0, y: 0, ...VIEWPORT, scale: 0.5 } },
         p.sessionId,
-      ),
-      SHOT_TIMEOUT_MS,
-    ).catch(() => undefined);
+        SHOT_TIMEOUT_MS,
+      )
+      .catch(() => undefined);
     return shot?.data;
   }
 
@@ -777,6 +849,8 @@ export class CdpBrowser implements BrowserDriver {
         guard,
         frames: new Map(),
         refs: [],
+        refsSeq: 0,
+        group: null,
         blocked: [],
         dialogs: [],
         asking: [],
@@ -1139,21 +1213,33 @@ export class CdpBrowser implements BrowserDriver {
    * Context of the isolated world in the frame's current document. The runner's scripts run there: the page does not
    * swap `querySelector` or `getBoundingClientRect` to divert a click, nor read what goes through there.
    */
-  private async world(s: Session, at: At = this.top(s)): Promise<number> {
+  private async world(s: Session, at: At = this.top(s), timeoutMs?: number): Promise<number> {
     const { executionContextId } = await s.cdp.send<{ executionContextId: number }>(
       "Page.createIsolatedWorld",
       { frameId: at.frameId, worldName: WORLD },
       at.sessionId,
+      timeoutMs,
     );
     return executionContextId;
   }
 
-  private async eval<T>(s: Session, expression: string, at: At = this.top(s)): Promise<T> {
-    const contextId = await this.world(s, at);
+  /** `timeoutMs` bounds each command: one that runs out leaves nothing waiting on Chrome's answer. */
+  private async eval<T>(
+    s: Session,
+    expression: string,
+    at: At = this.top(s),
+    timeoutMs?: number,
+  ): Promise<T> {
+    const contextId = await this.world(s, at, timeoutMs);
     const r = await s.cdp.send<{
       result: { value?: unknown };
       exceptionDetails?: { text: string; exception?: { description?: string } };
-    }>("Runtime.evaluate", { expression, contextId, returnByValue: true, awaitPromise: true }, at.sessionId);
+    }>(
+      "Runtime.evaluate",
+      { expression, contextId, returnByValue: true, awaitPromise: true },
+      at.sessionId,
+      timeoutMs,
+    );
     if (r.exceptionDetails)
       throw new RunnerError(
         "bad_request",
@@ -1191,9 +1277,11 @@ export class CdpBrowser implements BrowserDriver {
     const end = Date.now() + ms;
     while (Date.now() < end) {
       // Chrome loses the answer now and then while the page's iframes change process: ask again.
-      const state = await within(this.eval<string>(s, "document.readyState"), SETTLE_TRY_MS).catch(
-        () => null,
-      );
+      // Bounded as a whole (the try ends on time) and per command (a lost answer leaves nothing waiting).
+      const state = await within(
+        this.eval<string>(s, "document.readyState", undefined, SETTLE_TRY_MS),
+        SETTLE_TRY_MS,
+      ).catch(() => null);
       if (state === "complete") return;
       await sleep(100);
     }
@@ -1272,10 +1360,9 @@ export class CdpBrowser implements BrowserDriver {
         [...s.frames]
           .filter(([, f]) => f.kind === "iframe")
           .map(([sessionId]) =>
-            within(
-              this.tree(s, sessionId).then((t) => ({ sessionId, tree: t })),
-              left(),
-            ).catch(() => undefined),
+            this.tree(s, sessionId, left())
+              .then((t) => ({ sessionId, tree: t }))
+              .catch(() => undefined),
           ),
       )
     ).filter((r) => r !== undefined);
@@ -1289,7 +1376,9 @@ export class CdpBrowser implements BrowserDriver {
         const { id: frameId, loaderId } = kid.tree.frame;
         const at = { sessionId: kid.sessionId, frameId };
         const address = urlOf(kid.tree.frame);
-        const url = await within(this.originUrl(s, at, address, parent), left()).catch(() => undefined);
+        // The whole check within the frame's time, and each of its commands too (none is left waiting).
+        const ms = left();
+        const url = await within(this.originUrl(s, at, address, parent, ms), ms).catch(() => undefined);
         const site = url ? siteAccess(policy, url) : null;
         if (!url || !site || site.kind === "blocked") continue;
         const doc: Doc = { ...at, loaderId, address, url, site, parent };
@@ -1310,8 +1399,9 @@ export class CdpBrowser implements BrowserDriver {
     };
   }
 
-  private async tree(s: Session, sessionId: string): Promise<FrameTree> {
-    return (await s.cdp.send<{ frameTree: FrameTree }>("Page.getFrameTree", {}, sessionId)).frameTree;
+  private async tree(s: Session, sessionId: string, timeoutMs?: number): Promise<FrameTree> {
+    return (await s.cdp.send<{ frameTree: FrameTree }>("Page.getFrameTree", {}, sessionId, timeoutMs))
+      .frameTree;
   }
 
   /** The frame still shows the document the rule was checked on: what was taken from it since is that document's. */
@@ -1340,12 +1430,18 @@ export class CdpBrowser implements BrowserDriver {
    * The URL whose rule applies to an iframe: its own or, for a srcdoc or blank one of the same origin, the parent's
    * with the iframe's fragment after it.
    */
-  private async originUrl(s: Session, at: At, url: string, parent: Doc): Promise<string | undefined> {
+  private async originUrl(
+    s: Session,
+    at: At,
+    url: string,
+    parent: Doc,
+    timeoutMs?: number,
+  ): Promise<string | undefined> {
     const http = /^https?:/i.test(url);
     if (!http && !/^about:(srcdoc|blank)/i.test(url)) return undefined;
-    const origin = await this.eval<string>(s, "self.origin", at);
+    const origin = await this.eval<string>(s, "self.origin", at, timeoutMs);
     if (http) return origin === new URL(url).origin ? url : undefined;
-    return origin !== "null" && origin === (await this.eval<string>(s, "self.origin", parent))
+    return origin !== "null" && origin === (await this.eval<string>(s, "self.origin", parent, timeoutMs))
       ? parent.url + url.replace(/^[^#]*/, "")
       : undefined;
   }
@@ -1445,7 +1541,12 @@ export class CdpBrowser implements BrowserDriver {
     how: { executionContextId: number; objectGroup?: string },
   ): Promise<string | undefined> {
     const r = await s.cdp
-      .send<{ object: { objectId?: string } }>("DOM.resolveNode", { backendNodeId, ...how }, at.sessionId)
+      .send<{ object: { objectId?: string } }>(
+        "DOM.resolveNode",
+        // A caller with its own group (a read's list) releases it; the rest go in the op's.
+        { backendNodeId, ...(how.objectGroup ? {} : this.held(s, at.sessionId)), ...how },
+        at.sessionId,
+      )
       .catch(() => null);
     return r?.object.objectId;
   }
@@ -1477,6 +1578,7 @@ export class CdpBrowser implements BrowserDriver {
       {
         expression: `document.querySelector(${JSON.stringify(selector)})`,
         contextId: await this.world(s, root.doc),
+        ...this.held(s, root.doc.sessionId),
       },
       root.doc.sessionId,
     );
@@ -1623,6 +1725,9 @@ export class CdpBrowser implements BrowserDriver {
     const { fingerprint } = await this.facts(s, t, t.doc, kind === "check" ? t.objectId : last.hit);
     if (fingerprint !== expect)
       throw new RunnerError("page_changed", "The control changed since it was checked; nothing was clicked");
+    // The point is checked last, right before the press: the facts took their time, and a page that moves the
+    // control (or puts something over it) in that time gets no click. `was` holds it to the same control node.
+    await this.aimed(s, t, spot, kind, control);
     this.page(s, sid);
     await s.cdp.send(
       "Input.dispatchMouseEvent",
@@ -1674,6 +1779,7 @@ export class CdpBrowser implements BrowserDriver {
       {
         expression: "document.activeElement",
         contextId: await this.world(s, at),
+        ...this.held(s, sid),
       },
       sid,
     );
@@ -1696,6 +1802,7 @@ export class CdpBrowser implements BrowserDriver {
         {
           backendNodeId: root.backendNodeId,
           executionContextId: await this.world(s, at),
+          ...this.held(s, sid),
         },
         sid,
       );
@@ -1752,30 +1859,34 @@ export class CdpBrowser implements BrowserDriver {
     // Another editor around that one ends where something not editable, or a shadow root, stands between them; a field
     // inside an editor is its own. Chrome may give an editor the focus that was on something in it when the tab comes to
     // the front: an inert part still takes no text. `run` goes in the same call, if the focus is still on that node.
-    const focused = async (run = "") => {
+    const focused = async (run = "", text = "") => {
       const focus = await this.focusInPage(s, t.doc);
       if (!focus) return false;
       for (const objectId of [t.objectId, focus])
         if (await this.slottedInEditor(s, { doc: t.doc, objectId })) return false;
       this.page(s, sid);
-      return this.call<boolean>(
+      return this.call<boolean | "unsupported">(
         s,
         t.doc,
         t.objectId,
-        `function (focus) {
-          if (this.closest('[inert]')) return false;
-          for (let e = focus; e; e = e.getRootNode().host) if (e.getRootNode().activeElement !== e) return false;
+        `function (focus, text) {
           const editor = (e) => {
             while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable)
               e = e.parentElement;
             return e; };
           const own = editor(this);
-          let a = focus;
-          if (!this.isContentEditable) while (a && a !== this) a = a.parentElement || a.getRootNode().host;
-          if (!a || (this.isContentEditable && !(a.isContentEditable && editor(a) === own))) return false;
+          // The field is still in this document, the focus still on that node, and that node in the field or its
+          // editor. \`run\` checks it again after anything of the page's that runs in between (an event it sends).
+          const holds = () => {
+            if (!this.isConnected || this.ownerDocument !== document || this.closest('[inert]')) return false;
+            for (let e = focus; e; e = e.getRootNode().host) if (e.getRootNode().activeElement !== e) return false;
+            let a = focus;
+            if (!this.isContentEditable) while (a && a !== this) a = a.parentElement || a.getRootNode().host;
+            return !(!a || (this.isContentEditable && !(a.isContentEditable && editor(a) === own))); };
+          if (!holds()) return false;
           ${run}
           return true; }`,
-        [{ objectId: focus }],
+        [{ objectId: focus }, { value: text }],
       );
     };
     // `selectAll` would go up to the outermost editor, even with the focus on one inside it.
@@ -1791,33 +1902,59 @@ export class CdpBrowser implements BrowserDriver {
         "The field did not take the focus, or is in a component inside another editor; nothing was cleared or typed",
       );
     if (!text) return;
+    // The text goes in the same call that finds the focus still in the field: no script of the page runs
+    // between the check and the typing to move the focus elsewhere (another field, an iframe of another site).
+    // Chrome's editing command does not send `beforeinput`: it goes first, as typing would send it, with the
+    // range the text will replace in an editor (a field's is empty, as Chrome's own), and a page that cancels it
+    // (a field that refuses digits, an editor that inserts the text itself) keeps its say. Its listeners may
+    // move the focus: the check runs again right before the text goes.
+    const typed = await focused(
+      `const root = this.getRootNode();
+          const selection = root.getSelection ? root.getSelection() : getSelection();
+          const targetRanges = this.isContentEditable && selection && selection.rangeCount
+            ? [new StaticRange(selection.getRangeAt(0))] : [];
+          const before = new InputEvent('beforeinput', { inputType: 'insertText', data: text, targetRanges, bubbles: true, cancelable: true, composed: true });
+          if (!focus.dispatchEvent(before)) return true;
+          if (!holds()) return false;
+          if (!document.execCommand('insertText', false, text)) return 'unsupported';`,
+      text,
+    );
+    if (typed === true) return;
+    if (!typed) throw new RunnerError("page_changed", "The field lost the focus; nothing was typed");
+    // A field that takes no editing command: typed by Chrome, right after the same check.
     if (!(await focused()))
       throw new RunnerError("page_changed", "The field lost the focus; nothing was typed");
     this.page(s, sid);
     await s.cdp.send("Input.insertText", { text }, sid);
   }
 
+  /**
+   * A key goes to the tab whose focus was checked, while it is still the one in front and shows the same
+   * document: the check, the tab and the document are taken once, and confirmed again right before the key.
+   */
   private async press(s: Session, key: string) {
-    await this.focusInPage(s);
-    const sid = this.page(s).sessionId;
     const k = KEYS[key];
-    if (!k) {
-      if ([...key].length !== 1) throw new RunnerError("bad_request", `Unknown key ${key}`);
-      await s.cdp.send("Input.insertText", { text: key }, sid);
-      return;
-    }
-    const base = { key: key === "Space" ? " " : key, code: k.code, windowsVirtualKeyCode: k.vk };
+    if (!k && [...key].length !== 1) throw new RunnerError("bad_request", `Unknown key ${key}`);
+    const page = this.page(s);
+    const sid = page.sessionId;
     const before = await s.cdp.send<{ frameTree: { frame: { loaderId: string } } }>(
       "Page.getFrameTree",
       {},
       sid,
     );
+    await this.focusInPage(s, this.top(s, page));
+    await this.sameDocument(s, sid, before.frameTree.frame.loaderId);
+    if (!k) {
+      await s.cdp.send("Input.insertText", { text: key }, sid);
+      return;
+    }
+    const base = { key: key === "Space" ? " " : key, code: k.code, windowsVirtualKeyCode: k.vk };
     await s.cdp.send(
       "Input.dispatchKeyEvent",
       { type: k.text ? "keyDown" : "rawKeyDown", ...base, ...(k.text ? { text: k.text } : {}) },
       sid,
     );
-    const focusFailure = await this.focusInPage(s).then(
+    const focusFailure = await this.focusInPage(s, this.top(s, page)).then(
       () => null,
       (error: unknown) => ({ error }),
     );
@@ -1825,7 +1962,21 @@ export class CdpBrowser implements BrowserDriver {
     // A keyDown can replace the document and destroy its focus context. Its keyUp must not act on the new page.
     if (after.frameTree.frame.loaderId !== before.frameTree.frame.loaderId) return;
     if (focusFailure) throw focusFailure.error;
+    this.page(s, sid);
     await s.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base }, sid);
+  }
+
+  /** The tab is still the one in front and shows the document `loaderId`: what was checked on it still holds. */
+  private async sameDocument(s: Session, sid: string, loaderId: string) {
+    this.page(s, sid);
+    const now = await s.cdp.send<{ frameTree: { frame: { loaderId: string } } }>(
+      "Page.getFrameTree",
+      {},
+      sid,
+    );
+    if (now.frameTree.frame.loaderId !== loaderId)
+      throw new RunnerError("page_changed", "The page changed before the key went; nothing was pressed");
+    this.page(s, sid);
   }
 
   /** The link to follow without clicking on a read-only origin, when no check came with the action. */
@@ -2154,10 +2305,17 @@ export class CdpBrowser implements BrowserDriver {
         return { ...(await this.info(s)), ok: false, text: `"${a.text}" did not show up` };
       }
       case "screenshot": {
-        const shot = await within(
-          s.cdp.send<{ data: string }>("Page.captureScreenshot", { format: "jpeg", quality: 70 }, sid),
-          SHOT_TIMEOUT_MS,
-        );
+        const shot = await s.cdp
+          .send<{ data: string }>(
+            "Page.captureScreenshot",
+            { format: "jpeg", quality: 70 },
+            sid,
+            SHOT_TIMEOUT_MS,
+          )
+          .catch((err) => {
+            if (err instanceof CdpTimeout) return undefined;
+            throw err;
+          });
         if (!shot) throw new RunnerError("browser_not_running", "The page did not draw; try again");
         return { ...(await this.info(s)), screenshot: shot.data };
       }
@@ -2228,7 +2386,12 @@ export class CdpBrowser implements BrowserDriver {
     // the active tab), and the stream request would be stuck until the server gave up.
     const stream = s.stream;
     void s.cdp
-      .send<{ data: string }>("Page.captureScreenshot", { format: "jpeg", quality: 50 }, sessionId)
+      .send<{ data: string }>(
+        "Page.captureScreenshot",
+        { format: "jpeg", quality: 50 },
+        sessionId,
+        SHOT_TIMEOUT_MS,
+      )
       .then(({ data }) => {
         if (data && s.stream === stream) gate.first({ data, width: VIEWPORT.width, height: VIEWPORT.height });
       })
