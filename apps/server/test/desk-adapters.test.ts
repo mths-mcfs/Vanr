@@ -891,6 +891,13 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           ].join("\r\n"),
         },
         {
+          label: "valid-obs-qp-comment-received",
+          auth: [
+            "Received: by 127.0.0.1 with LMTP; Thu, 28 May 26 05:02:38 +0000 (obs-qp \\\x07)",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
           label: "explicit-v1-method",
           auth: "Authentication-Results: mx.test; dmarc/1=pass header.from=client.test",
         },
@@ -1472,6 +1479,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       "Thu, 28 May 202605:02:38 +0000",
       "Thu,28May2605:02:38Z",
       "Thu, 28 May 26 05:02:38 +0000 (UTC)",
+      "Thu, 28 May 26 05:02:38 +0000 (obs-qp \\\x07 \\) \\\\)",
       "Thu (dow), 28 (d) May (m) 26 (y) 05 (h) : (c) 02 (m) : (s) 38 (s) Z (utc)",
       "Thu, 28 May 26 05 (h) : (m) 02 Z",
       "Fri, 31 Dec 99 23:59:59 +0000",
@@ -1516,6 +1524,8 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       "Thu, 28 May 26 05:02:38 +2400",
       "Thu, 28 May 265:02:38 +0000",
       "Thu, 28 May 2026 5:02:38 +0000",
+      "Thu, 28 May 26 05:02:38 +0000 (raw \x07 control)",
+      "Thu, 28 May 26 05:02:38 +0000 (unclosed \\)",
       "Fri, 29 Feb 2024 12:00:00 +0000",
     ]) {
       expect(

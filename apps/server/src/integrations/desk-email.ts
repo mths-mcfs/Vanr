@@ -557,8 +557,6 @@ function isValidReceivedDate(raw: string): boolean {
           const c = raw[pos] as string;
           if (c === "\\") {
             if (++pos >= len) return { ok: false, endedWithWsp: false };
-            const esc = raw[pos] as string;
-            if ((esc < "\x20" && esc !== "\t") || esc === "\x7f") return { ok: false, endedWithWsp: false };
           } else if (c === "(") {
             depth++;
           } else if (c === ")") {
