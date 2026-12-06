@@ -93,13 +93,45 @@ export function createProviderLookup(
 
 export const platformKeyAvailable = (deps: AppDeps) => deps.config.model.provider === "anthropic";
 
-/** Whose models the agent can run on its credential. Null when none answers, or the test model does (it runs any). */
-export async function modelProviderOf(deps: AppDeps, payer: Payer): Promise<CredentialProvider | null> {
-  const testModel = await deps.testModelFor(payer.workspaceId);
-  if (testModel({ credentialId: payer.credentialId, harnessKind: "model" })) return null;
-  const cred = await credentialOf(deps.db, payer);
+export type TestModelCheck = Awaited<ReturnType<AppDeps["testModelFor"]>>;
+
+/** The test model's checks that read the keys (dev's unforced test model): a later read of the keys decides again. */
+const readsKeys = new WeakSet<TestModelCheck>();
+
+/**
+ * Who answers the agent's model: a provider, `any` when the test model does (it runs any model), null when nothing
+ * does. Inside a transaction, `held` gives it and the test model's check, read before it opened.
+ */
+export async function answeringProvider(
+  deps: AppDeps,
+  payer: Payer,
+  held?: { tx: Db; testModel: TestModelCheck },
+): Promise<CredentialProvider | "any" | null> {
+  const testModel = held?.testModel ?? (await deps.testModelFor(payer.workspaceId));
+  const cred = await credentialOf(held?.tx ?? deps.db, payer);
+  // The check came before the keys were held: where it read them, the key read here decides (the same rule).
+  const answers = readsKeys.has(testModel)
+    ? !cred || cred.revokedAt !== null
+    : testModel({ credentialId: payer.credentialId, harnessKind: "model" });
+  if (answers) return "any";
   if (cred) return cred.revokedAt ? null : cred.provider;
   return platformKeyAvailable(deps) ? "anthropic" : null;
+}
+
+/** Whose models the agent can run on its credential. Null when none answers, or the test model does (it runs any). */
+export async function modelProviderOf(deps: AppDeps, payer: Payer): Promise<CredentialProvider | null> {
+  const provider = await answeringProvider(deps, payer);
+  return provider === "any" ? null : provider;
+}
+
+/**
+ * Holds the workspace's keys still: the first statement of a transaction that checks an agent's key and model and
+ * then writes the agent (`share`), or that revokes a key (`no key update`). The two modes conflict, so a revocation
+ * lands wholly before the checks or wholly after the write: no agent is saved on a key that was just revoked, nor on
+ * a model whose provider just lost its last key. Saves don't wait for one another.
+ */
+export async function holdWorkspaceKeys(tx: Db, workspaceId: string, mode: "share" | "no key update") {
+  await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for(mode);
 }
 
 /** The person's memberships that let them set up agents or keys: a plain member doesn't learn which keys exist. */
@@ -157,8 +189,10 @@ export async function testModelCheck(
         .where(and(eq(credentials.workspaceId, workspaceId), isNull(credentials.revokedAt)))
     ).map((r) => r.id),
   );
-  return (agent) => {
+  const check = (agent: Pick<AgentRow, "credentialId" | "harnessKind">) => {
     const id = agent.credentialId ?? workspace?.id ?? null;
     return viaApi(agent) && !(id && live.has(id));
   };
+  readsKeys.add(check);
+  return check;
 }

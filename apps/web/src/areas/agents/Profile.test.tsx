@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
-import type { Agent, AgentAppearance } from "@vanr/contract";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
+import type { Agent, AgentAppearance, AgentHarness } from "@vanr/contract";
 import { type App, chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
 const SERVER_AGENTS = join(import.meta.dirname, "../../../../server/src/agents.ts");
@@ -210,7 +210,101 @@ describe("the instructions and their history", () => {
   });
 });
 
+/**
+ * Scout on Claude Code, on a runner its viewer paired. The fake server only runs the model harness, so the runtime's
+ * two calls are answered here, with Claude Code's real list (its default comes as an empty model). `hold` keeps the
+ * next save's answer back until its release, the state already saved.
+ */
+function onClaudeCode(server: ReturnType<typeof newServer>) {
+  const saved = { model: "" };
+  const bodies: unknown[] = [];
+  let gate: Promise<void> | undefined;
+  const defaults = { value: "", label: "Default", recommended: true };
+  const view = (): AgentHarness => ({
+    harness: "claude_code",
+    environment: "rnr_laptop",
+    fallback: false,
+    resolvedModel: saved.model,
+    options: [
+      { kind: "model", available: true, reason: null, defaultModel: "claude-haiku-5-5", models: [] },
+      {
+        kind: "claude_code",
+        available: true,
+        reason: null,
+        defaultModel: "",
+        models: [
+          defaults,
+          { value: "opus", label: "Opus" },
+          { value: "sonnet", label: "Sonnet" },
+          { value: "haiku", label: "Haiku" },
+        ],
+      },
+      { kind: "codex", available: false, reason: "not_installed", defaultModel: "", models: [defaults] },
+    ],
+    runners: [],
+  });
+  const fetch = server.fetch.bind(server);
+  server.fetch = (jar) => {
+    const inner = fetch(jar);
+    return async (url, init) => {
+      if (!new URL(url, "https://vanr.test").pathname.endsWith("/agents/agt_scout/runtime"))
+        return inner(url, init);
+      if (init.method !== "PUT") return Response.json(view());
+      const body = JSON.parse(String(init.body)) as { model?: string };
+      bodies.push(body);
+      saved.model = body.model ?? saved.model;
+      const answer = view();
+      await gate;
+      return Response.json(answer);
+    };
+  };
+  return {
+    bodies,
+    hold: () => {
+      let release = () => {};
+      gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return () => {
+        gate = undefined;
+        release();
+      };
+    },
+  };
+}
+
 describe("the harness and the model", () => {
+  test("a runner's harness offers its default model once, under the harness's name", async () => {
+    const server = newServer();
+    onClaudeCode(server);
+    const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas", server });
+    const model = await screen.findByRole("combobox", { name: "Model" });
+    expect(model.textContent).toBe("The harness's default");
+    await app.user.click(model);
+    const options = await screen.findAllByRole("option");
+    expect(options.map((each) => each.textContent)).toEqual([
+      "The harness's default",
+      "Opus",
+      "Sonnet",
+      "Haiku",
+    ]);
+  });
+
+  test("saving Opus says so, though the new model reaches the screen before the save's answer", async () => {
+    const server = newServer();
+    const { bodies, hold } = onClaudeCode(server);
+    const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas", server });
+    const release = hold();
+    await chooseOption(app, await screen.findByRole("combobox", { name: "Model" }), "Opus");
+    await waitFor(() => expect(bodies).toEqual([{ harness: "claude_code", model: "opus" }]));
+    // Another screen's refresh reads the saved model while this save still waits for its answer.
+    await act(() => app.runtime.queryClient.invalidateQueries());
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Model" }).textContent).toBe("Opus"));
+    await act(async () => release());
+    expect(await screen.findByText("Harness saved")).toBeDefined();
+    expect(screen.getByRole("combobox", { name: "Model" }).textContent).toBe("Opus");
+  });
+
   test("an admin changes the model; a harness that cannot run here says why", async () => {
     const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas" });
     const claude = await screen.findByRole("radio", { name: /Claude Code/ });
