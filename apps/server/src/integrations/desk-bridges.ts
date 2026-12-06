@@ -62,7 +62,10 @@ const MAX_TEXT = 16_000;
 const OUT_TIMEOUT = 15_000;
 const WIN_MS = 60_000;
 const MAX_BUCKETS = 2048;
-const META_URL = "https://graph.facebook.com/v21.0";
+const META_FB_URL = "https://graph.facebook.com/v21.0";
+const META_IG_URL = "https://graph.instagram.com/v21.0";
+const defaultMetaUrl = (p: T.DeskProvider) =>
+  p === "instagram_meta" ? META_IG_URL : META.has(p) ? META_FB_URL : "";
 const PLAT_PROVS: Record<T.DeskPlatform, readonly T.DeskProvider[]> = {
   whatsapp: ["uazapi", "zapi", "whatsapp_cloud"],
   instagram: ["instagram_meta"],
@@ -463,9 +466,17 @@ function nextSecret(
   curHash: string | null,
   diff: boolean,
   field: string,
-  pfx: string,
+  pfx: string | null,
 ) {
-  const val = sup?.trim() || genSec(pfx);
+  const trimmed = sup?.trim() ?? "";
+  if (!trimmed && !pfx)
+    throw badRequest(
+      diff
+        ? `Changing destination requires a new provider-issued ${field}`
+        : `Provider-issued ${field} is required`,
+      { field },
+    );
+  const val = trimmed || genSec(pfx as string);
   if (val.length < 16) throw badRequest(`${field} must be at least 16 characters`, { field });
   if (diff && curHash && hashEq(val, curHash))
     throw badRequest(`Changing destination requires a different ${field}`, { field });
@@ -561,14 +572,20 @@ export async function createDeskBridge(
   } else {
     if (input.mailConnectionId)
       throw badRequest("mailConnectionId is only supported for email_imap", { field: "mailConnectionId" });
-    const rawUrl = input.baseUrl?.trim() || (META.has(input.provider) ? META_URL : "");
+    const rawUrl = input.baseUrl?.trim() || defaultMetaUrl(input.provider);
     if (!rawUrl) throw badRequest("Base URL is required", { field: "baseUrl" });
     baseUrl = await validateUrl(deps, input.provider, rawUrl, opts);
     if ((input.provider === "zapi" || META.has(input.provider)) && !accountRef)
       throw badRequest("accountRef is required", { field: "accountRef" });
     const apiToken = input.apiToken?.trim() ?? "";
     if (!apiToken) throw badRequest("API token is required", { field: "apiToken" });
-    webhookSecret = nextSecret(input.webhookSecret, null, false, "webhookSecret", "whsec");
+    webhookSecret = nextSecret(
+      input.webhookSecret,
+      null,
+      false,
+      "webhookSecret",
+      META.has(input.provider) ? null : "whsec",
+    );
     verifyToken = META.has(input.provider)
       ? nextSecret(input.verifyToken, null, false, "verifyToken", "whver")
       : null;
@@ -715,7 +732,7 @@ export async function updateDeskBridge(
         curRow.webhookSecretHash,
         destChanged,
         "webhookSecret",
-        "whsec",
+        META.has(curRow.provider) ? null : "whsec",
       );
       nextSec.webhookSecret = val;
       patch.webhookSecretHash = sha256Hex(val);
@@ -765,18 +782,24 @@ export async function rotateDeskBridgeSecret(
 ): Promise<T.DeskBridgeSecretRotated> {
   const pre = await deskBridgeById(deps.db, me.workspaceId, bridgeId);
   if (pre.provider === "email_imap") throw badRequest("Email bridges do not use webhook secrets");
+  if (META.has(pre.provider)) {
+    const webhookSecret =
+      input?.webhookSecret !== undefined
+        ? nextSecret(input.webhookSecret, null, false, "webhookSecret", null)
+        : "";
+    const verifyToken = nextSecret(input?.verifyToken, null, false, "verifyToken", "whver");
+    const { bridge } = await updateDeskBridge(deps, me, bridgeId, {
+      ...(webhookSecret ? { webhookSecret } : {}),
+      verifyToken,
+    });
+    return { bridge, webhookSecret, verifyToken, tokenizedWebhookUrl: null };
+  }
   const webhookSecret = nextSecret(input?.webhookSecret, null, false, "webhookSecret", "whsec");
-  const verifyToken = META.has(pre.provider)
-    ? nextSecret(input?.verifyToken, null, false, "verifyToken", "whver")
-    : null;
-  const { bridge } = await updateDeskBridge(deps, me, bridgeId, {
-    webhookSecret,
-    ...(verifyToken ? { verifyToken } : {}),
-  });
+  const { bridge } = await updateDeskBridge(deps, me, bridgeId, { webhookSecret });
   return {
     bridge,
     webhookSecret,
-    verifyToken,
+    verifyToken: null,
     tokenizedWebhookUrl: tokenHookUrl(deps, bridge.provider, bridge.id, webhookSecret),
   };
 }
@@ -887,6 +910,7 @@ type InboundEv = {
   senderName: string | null;
   chatId: string | null;
   accountRef: string | null;
+  recipientId?: string | null;
   isGroup: boolean;
   text: string;
   attachments?: T.DeskAttachment[];
@@ -928,6 +952,9 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
   if (!p) return { kind: "invalid", message: "Webhook body must be a JSON object" };
 
   if (provider === "instagram_meta" || provider === "messenger_meta") {
+    const expectedObj = provider === "instagram_meta" ? "instagram" : "page";
+    if (str(p.object) !== expectedObj)
+      return { kind: "invalid", message: `Unexpected Meta webhook object (expected "${expectedObj}")` };
     if (!Array.isArray(p.entry)) return { kind: "invalid", message: "Missing Meta entry array" };
     const events: InboundEv[] = [];
     let ignoredReason: string | null = null;
@@ -967,6 +994,8 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
         const sender = rec(item.sender);
         const senderId = str(sender?.id);
         const recipientId = str(rec(item.recipient)?.id) || null;
+        if (item.recipient !== undefined && !recipientId)
+          return { kind: "invalid", message: "Invalid Meta recipient id" };
         const mid = str(msg.mid);
         if (!mid || !senderId) return { kind: "invalid", message: "Missing Meta message id or sender" };
         if (entryId && senderId === entryId) {
@@ -985,7 +1014,8 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
           senderId,
           senderName: str(sender?.name) || null,
           chatId: senderId,
-          accountRef: entryId || recipientId,
+          accountRef: entryId,
+          recipientId,
           isGroup: false,
           text,
           ...(attachments.length ? { attachments } : {}),
@@ -998,6 +1028,11 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
   }
 
   if (provider === "whatsapp_cloud") {
+    if (str(p.object) !== "whatsapp_business_account")
+      return {
+        kind: "invalid",
+        message: 'Unexpected Meta webhook object (expected "whatsapp_business_account")',
+      };
     if (!Array.isArray(p.entry)) return { kind: "invalid", message: "Missing Meta entry array" };
     const events: InboundEv[] = [];
     let sawStatus = false;
@@ -1395,7 +1430,7 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
                     },
                     extra,
                   ),
-                sig,
+                { signal: sig, isAutoReply: p.isAutoReply === true },
               );
             } else {
               let sec: Secrets;
@@ -1766,7 +1801,16 @@ export async function receiveDeskWebhook(
     if (parsed.kind === "invalid") return rej(400 as const, "invalid_request", parsed.message);
     if (parsed.kind === "ignore")
       return { status: 200 as const, body: { ok: true as const, ignored: true, reason: parsed.reason } };
-    if (parsed.events.some((ev) => ev.accountRef && bridge.accountRef && ev.accountRef !== bridge.accountRef))
+    const acctMismatch = META.has(bridge.provider)
+      ? !bridge.accountRef ||
+        parsed.events.some(
+          (ev) =>
+            !ev.accountRef ||
+            ev.accountRef !== bridge.accountRef ||
+            (ev.recipientId !== null && ev.recipientId !== undefined && ev.recipientId !== bridge.accountRef),
+        )
+      : parsed.events.some((ev) => ev.accountRef && bridge.accountRef && ev.accountRef !== bridge.accountRef);
+    if (acctMismatch)
       return rej(
         403 as const,
         bridge.provider === "zapi" ? "desk.instance_mismatch" : "desk.account_mismatch",
@@ -2052,7 +2096,7 @@ export function pollDeskEmailBridges(
       pollMs: lim.mailPollMs,
       maxPerPoll: lim.mailMaxPerPoll,
       enqueue,
-      onCreated: (bridge, conv, msg, senderId) => {
+      onCreated: (bridge, conv, msg, senderId, senderAuthenticated) => {
         emit(deps, bridge.workspaceId, "desk.message_created", {
           conversationId: conv.id,
           messageId: msg.id,
@@ -2063,6 +2107,7 @@ export function pollDeskEmailBridges(
           bridgeId: bridge.id,
         });
         if (
+          senderAuthenticated &&
           autoReplyOn(bridge, conv) &&
           allowed(bridge.allowlistJson, targetOf(conv).target) &&
           (conv.assignedAgentId ?? bridge.agentId)

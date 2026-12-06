@@ -23,7 +23,7 @@ import { ImapClient, ImapError, type ImapFolder } from "./imap";
 import { defaultPolicy, isAddress, MAIL_ACTIONS, normalizePolicy, policyInput } from "./mail-rules";
 import { assertReachableHost, type NetPolicy, netPolicy } from "./net";
 import { outsideText } from "./outside-text";
-import { SmtpError, type SmtpOptions, smtpSend } from "./smtp";
+import { markSmtpAmbiguous, SmtpError, type SmtpOptions, smtpAmbiguousOf, smtpSend } from "./smtp";
 import { checkVersion, expectedVersion, versionOf } from "./versions";
 
 const { mailConnections, agentMailboxes, agents } = schema;
@@ -249,8 +249,11 @@ export async function withImap<T>(
         .where(eq(mailConnections.id, row.id));
       throw new HttpError(400, "mail.auth", "The mail server rejected the password");
     }
-    if (err instanceof ImapError || err instanceof SmtpError || netRefusal(err))
-      throw mailUnreachable(err, secret);
+    if (err instanceof ImapError || err instanceof SmtpError || netRefusal(err)) {
+      const wrapped = mailUnreachable(err, secret);
+      if (smtpAmbiguousOf(err)) markSmtpAmbiguous(wrapped);
+      throw wrapped;
+    }
     throw err;
   } finally {
     await imap?.close();
@@ -292,9 +295,15 @@ export async function transmitMail(
   raw: string,
 ): Promise<void> {
   let sentOut = false;
+  let ambiguous = false;
   try {
     await withImap(deps, account, async (imap, secret) => {
-      await smtpSend(smtpOf(deps, secret), envelope, raw);
+      try {
+        await smtpSend(smtpOf(deps, secret), envelope, raw);
+      } catch (err) {
+        if (smtpAmbiguousOf(err)) ambiguous = true;
+        throw err;
+      }
       sentOut = true;
       if (account.provider !== "gmail") {
         const sent = await folderByRole(imap, "sent", "Sent");
@@ -304,6 +313,7 @@ export async function transmitMail(
   } catch (err) {
     const failure = err instanceof Error ? err : new Error(String(err));
     if (sentOut) sentOutErrors.add(failure);
+    else if (ambiguous) markSmtpAmbiguous(failure);
     throw failure;
   }
 }

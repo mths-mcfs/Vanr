@@ -13,7 +13,7 @@ import { type MailAccountRow, sentOutOf, transmitMail, withImap } from "./mail";
 import { isAddress } from "./mail-rules";
 import { buildMail, type ParsedMail, parseMail } from "./mime";
 import { outsideText } from "./outside-text";
-import { SmtpError } from "./smtp";
+import { SmtpError, smtpAmbiguousOf } from "./smtp";
 
 const {
   externalBridges: bridges,
@@ -25,7 +25,6 @@ type BridgeRow = typeof bridges.$inferSelect;
 type ConvRow = typeof convs.$inferSelect;
 type MsgRow = typeof msgs.$inferSelect;
 type EmailMeta = T.DeskUntrustedMeta & { emailMessageId?: string; emailReferences?: string[] };
-
 export type EmailFencedResult<R> =
   | { kind: "response"; res: R }
   | { kind: "revoked"; reason: string; deleted: boolean };
@@ -43,7 +42,7 @@ export interface EmailPollHooks {
   pollMs: number;
   maxPerPoll: number;
   enqueue: <R>(key: string, fn: () => Promise<R>) => Promise<R>;
-  onCreated: (bridge: BridgeRow, conv: ConvRow, msg: MsgRow, senderId: string) => void;
+  onCreated: (b: BridgeRow, c: ConvRow, m: MsgRow, senderId: string, senderAuth: boolean) => void;
 }
 
 const MAX_TEXT = 16_000;
@@ -78,36 +77,174 @@ function replySubject(subject?: string | null): string {
   return !c ? "Re: (no subject)" : /^re(?:\[\d+\])?:/i.test(c) ? c : `Re: ${c}`;
 }
 
-function msgIds(header?: string | null): string[] {
+const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+function msgIds(header?: string | null, cap = 500): string[] {
   if (!header) return [];
-  const out: string[] = [];
   const seen = new Set<string>();
   for (const m of header.matchAll(/<[^<>\s\r\n\0]{1,254}>/g)) {
-    if (!seen.has(m[0])) {
-      seen.add(m[0]);
-      out.push(m[0]);
-      if (out.length >= 30) break;
+    seen.add(m[0]);
+    if (seen.size >= cap) break;
+  }
+  return [...seen];
+}
+
+type RawHeader = { name: string; value: string };
+function parseRawHeaders(raw: string): RawHeader[] {
+  const norm = raw.replace(/\r\n/g, "\n");
+  const at = norm.indexOf("\n\n");
+  const out: RawHeader[] = [];
+  let last: RawHeader | null = null;
+  for (const line of (at === -1 ? norm : norm.slice(0, at)).split("\n")) {
+    if (/^[ \t]/.test(line)) {
+      if (last) last.value = `${last.value} ${line.trim()}`.trim();
+    } else {
+      const col = line.indexOf(":");
+      const name = col > 0 ? line.slice(0, col).trim().toLowerCase() : "";
+      last = name ? { name, value: line.slice(col + 1).trim() } : null;
+      if (last) out.push(last);
     }
   }
   return out;
 }
 
-function isAutoMail(raw: string, from: string): boolean {
-  const local = from.slice(0, from.indexOf("@")).toLowerCase();
-  if (BOUNCE_LOCALS.has(local) || /^(?:mailer-daemon|bounces?)\+/.test(local)) return true;
-  const norm = raw.replace(/\r\n/g, "\n");
-  const at = norm.indexOf("\n\n");
-  const h = new Map<string, string>();
-  let last = "";
-  for (const line of (at === -1 ? norm : norm.slice(0, at)).split("\n")) {
-    if (/^[ \t]/.test(line) && last) h.set(last, `${h.get(last) ?? ""} ${line.trim()}`);
-    else {
-      const col = line.indexOf(":");
-      const k = col > 0 ? line.slice(0, col).trim().toLowerCase() : "";
-      last = k && !h.has(k) ? k : "";
-      if (last) h.set(last, line.slice(col + 1).trim());
+type AuthTok = { k: "a" | "q"; t: string } | { k: ";" };
+function tokenizeAuthRes(value: string): AuthTok[] | null {
+  const toks: AuthTok[] = [];
+  let [i, atom] = [0, ""];
+  const flush = () => {
+    if (atom) toks.push({ k: "a", t: atom });
+    atom = "";
+  };
+  while (i < value.length) {
+    const ch = value[i] as string;
+    if (ch === " " || ch === "\t" || ch === ";") {
+      flush();
+      if (ch === ";") toks.push({ k: ";" });
+      i++;
+    } else if (ch === "(") {
+      flush();
+      let d = 0;
+      for (; i < value.length; i++) {
+        if (value[i] === "\\") i++;
+        else if (value[i] === "(") d++;
+        else if (value[i] === ")" && --d === 0) break;
+      }
+      if (d !== 0) return null;
+      i++;
+    } else if (ch === ")") return null;
+    else if (ch === '"') {
+      if (atom && !atom.endsWith("=")) return null;
+      flush();
+      let [text, closed] = ["", false];
+      for (i++; i < value.length; i++) {
+        const c = value[i] as string;
+        if (c === "\\") {
+          if (++i >= value.length) return null;
+          text += value[i] as string;
+        } else if (c === '"') {
+          closed = true;
+          break;
+        } else text += c;
+      }
+      if (!closed) return null;
+      const next = value[++i];
+      if (next !== undefined && !/[ \t;(]/.test(next)) return null;
+      toks.push({ k: "q", t: text });
+    } else if (ch >= "\x21" && ch <= "\x7e") {
+      atom += ch;
+      i++;
+    } else return null;
+  }
+  flush();
+  return toks;
+}
+
+function readAuthPair(seg: readonly AuthTok[], i: number) {
+  const [t0, t1, t2] = [seg[i], seg[i + 1], seg[i + 2]];
+  if (t0?.k !== "a") return null;
+  const eq = t0.t.indexOf("=");
+  if (eq === 0) return null;
+  if (eq > 0) {
+    const [key, rest] = [t0.t.slice(0, eq), t0.t.slice(eq + 1)];
+    if (rest) return { key, value: rest, quoted: false, next: i + 1 };
+    return t1 && t1.k !== ";" ? { key, value: t1.t, quoted: t1.k === "q", next: i + 2 } : null;
+  }
+  if (t1?.k !== "a" || !t1.t.startsWith("=")) return null;
+  if (t1.t.length > 1) return { key: t0.t, value: t1.t.slice(1), quoted: false, next: i + 2 };
+  return t2 && t2.k !== ";" ? { key: t0.t, value: t2.t, quoted: t2.k === "q", next: i + 3 } : null;
+}
+
+const domainAligned = (raw: string, dom: string, sub: boolean) => {
+  const d = raw.trim().toLowerCase();
+  return DOMAIN_RE.test(d) && (d === dom || (sub && d.endsWith(`.${dom}`)));
+};
+const identityAligned = (raw: string, from: string, dom: string, sub: boolean, needAt: boolean) => {
+  const v = raw.trim().toLowerCase();
+  if (!v) return false;
+  if (!v.includes("@")) return !needAt && domainAligned(v, dom, sub);
+  return v.startsWith("@") ? domainAligned(v.slice(1), dom, sub) : v === from;
+};
+
+/** Verifies aligned DMARC/DKIM pass from ONLY topmost Authentication-Results above the first Received header. */
+function isSenderAuthenticated(headers: readonly RawHeader[], from: string): boolean {
+  const fromDom = from.slice(from.lastIndexOf("@") + 1).toLowerCase();
+  if (!DOMAIN_RE.test(fromDom)) return false;
+  const authHdrs: string[] = [];
+  for (const h of headers) {
+    if (h.name === "received") break;
+    if (h.name === "authentication-results") authHdrs.push(h.value);
+  }
+  if (!authHdrs.length) return false;
+  let [hasPass, dmarcFailed] = [false, false];
+  for (const val of authHdrs) {
+    const toks = tokenizeAuthRes(val);
+    if (!toks) return false;
+    const segs: AuthTok[][] = [[]];
+    for (const tok of toks) tok.k === ";" ? segs.push([]) : segs.at(-1)?.push(tok);
+    if (segs.length < 2 || !segs[0]?.length) continue;
+    for (const seg of segs.slice(1)) {
+      const head = seg.length ? readAuthPair(seg, 0) : null;
+      if (!head || head.quoted || !/^[a-z0-9-]+(?:\/\d+)?$/i.test(head.key)) continue;
+      const [method, res] = [(head.key.split("/")[0] ?? "").toLowerCase(), head.value.toLowerCase()];
+      if ((method !== "dmarc" && method !== "dkim") || !/^[a-z0-9-]+$/.test(res)) continue;
+      if (method === "dmarc" && ["fail", "permerror", "temperror"].includes(res)) {
+        dmarcFailed = true;
+        continue;
+      }
+      if (res !== "pass") continue;
+      const props = new Map<string, string[]>();
+      let [idx, ok] = [head.next, true];
+      while (idx < seg.length) {
+        const p = readAuthPair(seg, idx);
+        if (!p || !/^[a-z0-9-]+\.[a-z0-9-]+$/i.test(p.key)) {
+          ok = false;
+          break;
+        }
+        const k = p.key.toLowerCase();
+        props.set(k, [...(props.get(k) ?? []), p.value]);
+        idx = p.next;
+      }
+      if (!ok) continue;
+      if (method === "dmarc") {
+        const hf = props.get("header.from") ?? [];
+        if (hf.length === 1 && identityAligned(hf[0] ?? "", from, fromDom, false, false)) hasPass = true;
+      } else {
+        const [hd, hi] = [props.get("header.d") ?? [], props.get("header.i") ?? []];
+        if (hd.length > 1 || hi.length > 1) continue;
+        const iOk = !hi.length || identityAligned(hi[0] ?? "", from, fromDom, true, true);
+        if ((hd.length ? domainAligned(hd[0] ?? "", fromDom, true) : hi.length === 1) && iOk) hasPass = true;
+      }
     }
   }
+  return hasPass && !dmarcFailed;
+}
+
+function isAutoMail(headers: readonly RawHeader[], from: string): boolean {
+  const local = from.slice(0, from.indexOf("@")).toLowerCase();
+  if (BOUNCE_LOCALS.has(local) || /^(?:mailer-daemon|bounces?)\+/.test(local)) return true;
+  const h = new Map<string, string>();
+  for (const row of headers) if (!h.has(row.name)) h.set(row.name, row.value);
   const low = (k: string) => h.get(k)?.trim().toLowerCase() ?? "";
   const auto = low("auto-submitted");
   const rep = low("x-autoreply");
@@ -188,7 +325,9 @@ function classifyEmailError(err: unknown): { retryable: boolean; message: string
   if (err instanceof HttpError && PERM_CODES.has(err.code)) return { retryable: false, message };
   if (err instanceof SmtpError)
     return {
-      retryable: err.kind === "unreachable" || (err.kind === "protocol" && /\b4\d\d\b/.test(message)),
+      retryable:
+        err.kind === "unreachable" ||
+        ((err.kind === "protocol" || err.kind === "rejected") && /\b4\d\d\b/.test(message)),
       message,
     };
   const lo = message.toLowerCase();
@@ -205,41 +344,36 @@ async function resolveReplyHeaders(db: Db, msg: MsgRow) {
     .select({ subject: convs.subject })
     .from(convs)
     .where(and(eq(convs.id, msg.conversationId), eq(convs.workspaceId, msg.workspaceId)));
-  const where = and(
-    eq(msgs.workspaceId, msg.workspaceId),
-    eq(msgs.conversationId, msg.conversationId),
-    eq(msgs.bridgeId, msg.bridgeId),
-    eq(msgs.destinationEpoch, msg.destinationEpoch),
-    ne(msgs.id, msg.id),
-    ne(msgs.direction, "internal_note"),
-  );
   const recent = (
     await db
       .select({ dir: msgs.direction, extId: msgs.externalMessageId, meta: msgs.untrustedMetaJson })
       .from(msgs)
-      .where(where)
+      .where(
+        and(
+          eq(msgs.workspaceId, msg.workspaceId),
+          eq(msgs.conversationId, msg.conversationId),
+          eq(msgs.bridgeId, msg.bridgeId),
+          eq(msgs.destinationEpoch, msg.destinationEpoch),
+          ne(msgs.id, msg.id),
+          ne(msgs.direction, "internal_note"),
+        ),
+      )
       .orderBy(desc(msgs.createdAt), desc(msgs.id))
       .limit(20)
   ).reverse();
-  const chain: string[] = [];
-  const seen = new Set<string>();
-  const add = (id: string) => {
-    if (!seen.has(id)) {
-      seen.add(id);
-      chain.push(id);
-    }
-  };
+  const chain = new Set<string>();
   let latest: string | null = null;
   for (const r of recent) {
     const m = r.meta as EmailMeta | null;
-    if (r.dir === "inbound") for (const ref of m?.emailReferences ?? []) for (const t of msgIds(ref)) add(t);
+    if (r.dir === "inbound")
+      for (const ref of m?.emailReferences ?? []) for (const t of msgIds(ref)) chain.add(t);
     const id = msgIds(r.dir === "inbound" ? m?.emailMessageId : r.extId)[0];
     if (id) {
-      add(id);
+      chain.add(id);
       latest = id;
     }
   }
-  const refs = chain.slice(-15);
+  const refs = [...chain].slice(-15);
   return {
     subject: replySubject(conv?.subject),
     inReplyTo: latest,
@@ -257,16 +391,16 @@ export async function sendDeskEmailMessage(
     launch: () => Promise<void>,
     extra?: Partial<typeof msgs.$inferInsert>,
   ) => Promise<EmailFencedResult<void>>,
-  signal?: AbortSignal,
+  opts?: { signal?: AbortSignal; isAutoReply?: boolean },
 ): Promise<EmailSendResult> {
+  const signal = opts?.signal;
   const recipient = target.trim().toLowerCase();
   const from = account.address.trim().toLowerCase();
   const text = bodyText.trim();
-  if (!isAddress(recipient)) return { ok: false, status: null, error: "Invalid recipient email address" };
-  if (!isAddress(from)) return { ok: false, status: null, error: "Invalid mailbox sender address" };
-  if (recipient === from)
-    return { ok: false, status: null, error: "Refusing to send email to own mailbox address" };
-  if (!text) return { ok: false, status: null, error: "Empty message" };
+  if (!isAddress(recipient)) return failEmail("Invalid recipient email address");
+  if (!isAddress(from)) return failEmail("Invalid mailbox sender address");
+  if (recipient === from) return failEmail("Refusing to send email to own mailbox address");
+  if (!text) return failEmail("Empty message");
 
   const hdr = await resolveReplyHeaders(deps.db, msg);
   const at = from.lastIndexOf("@");
@@ -282,9 +416,10 @@ export async function sendDeskEmailMessage(
       messageId: rfcId,
       inReplyTo: hdr.inReplyTo,
       references: hdr.references,
+      autoSubmitted: opts?.isAutoReply ? "auto-replied" : null,
     });
   } catch (err) {
-    return { ok: false, status: null, error: outsideText(err, []) || "Invalid email headers" };
+    return failEmail(outsideText(err, []) || "Invalid email headers");
   }
 
   let launched = false;
@@ -298,14 +433,14 @@ export async function sendDeskEmailMessage(
       { externalMessageId: rfcId },
     );
     return out.kind === "revoked"
-      ? { ok: false, status: null, revoked: true, deleted: out.deleted, error: out.reason }
+      ? failEmail(out.reason, { revoked: true, deleted: out.deleted })
       : { ok: true, status: 250 };
   } catch (err) {
     if (sentOutOf(err)) {
       log.warn("desk.email_sent_post_error", {
         bridgeId: msg.bridgeId,
         messageId: msg.id,
-        error: outsideText(err, []),
+        err: outsideText(err, []),
       });
       return { ok: true, status: 250 };
     }
@@ -314,11 +449,16 @@ export async function sendDeskEmailMessage(
         typeof signal?.reason === "string" ? signal.reason : typeof err === "string" ? err : "bridge_revoked";
       const deleted = reason === "bridge_deleted";
       return launched
-        ? { ok: false, status: null, ambiguous: true, deleted, error: reason }
-        : { ok: false, status: null, revoked: true, deleted, aborted: true, error: reason };
+        ? failEmail(reason, { ambiguous: true, deleted })
+        : failEmail(reason, { revoked: true, deleted, aborted: true });
     }
+    if (smtpAmbiguousOf(err))
+      return failEmail(outsideText(err, []) || "SMTP delivery outcome unknown", {
+        retryable: false,
+        ambiguous: true,
+      });
     const { retryable, message } = classifyEmailError(err);
-    return { ok: false, status: null, retryable, error: message };
+    return failEmail(message, { retryable });
   }
 }
 
@@ -327,6 +467,13 @@ function fallbackKey(from: string, normSubj: string, rootRef: string | null): st
   const base = `email:${from}:${normSubj || "(no-subject)"}`;
   return base.length <= 240 ? base : `${base.slice(0, 223)}:${sha(base, 16)}`;
 }
+
+const failEmail = (error: string, extra?: Partial<EmailSendResult>): EmailSendResult => ({
+  ok: false,
+  status: null,
+  error,
+  ...extra,
+});
 
 async function ingestEmail(
   deps: AppDeps,
@@ -338,7 +485,13 @@ async function ingestEmail(
 ): Promise<"created" | "duplicate" | "skipped" | "stopped"> {
   const { uid, raw, mail } = item;
   const from = mail.fromAddress?.trim().toLowerCase() ?? "";
-  if (!from || !isAddress(from) || from === account.address.trim().toLowerCase() || isAutoMail(raw, from))
+  const rawHeaders = parseRawHeaders(raw);
+  if (
+    !from ||
+    !isAddress(from) ||
+    from === account.address.trim().toLowerCase() ||
+    isAutoMail(rawHeaders, from)
+  )
     return "skipped";
   const subj = oneLine(mail.subject).slice(0, 240);
   const atts: T.DeskAttachment[] = mail.attachments
@@ -351,9 +504,16 @@ async function ingestEmail(
   ).slice(0, MAX_TEXT);
   if (!body) return "skipped";
 
+  const senderAuthenticated = isSenderAuthenticated(rawHeaders, from);
   const name = displayNameOf(mail.from, from);
-  const rfcId = msgIds(mail.messageId)[0] ?? null;
-  const refs = [...new Set([...msgIds(mail.references), ...msgIds(mail.inReplyTo)])].slice(0, 30);
+  const rfcId = msgIds(mail.messageId, 1)[0] ?? null;
+  const inReplyToIds = msgIds(mail.inReplyTo, 10);
+  const rawRefIds = msgIds(mail.references);
+  const rootRef = rawRefIds[0] ?? inReplyToIds[0] ?? null;
+  const matchRefs = [...new Set([...inReplyToIds, ...rawRefIds.slice(-30).reverse()])].slice(0, 30);
+  const storedRefs = [
+    ...new Set([...(rootRef ? [rootRef] : []), ...rawRefIds.slice(-28), ...inReplyToIds]),
+  ].slice(-30);
   const uidExtId = `email:${account.id}:${uidValidity ?? "-"}:${uid}`;
   const sigs = injectionSignals(name, from, subj, body);
   const notice = injectionNotice("email", name, from, subj, body);
@@ -362,7 +522,7 @@ async function ingestEmail(
     ...(sigs.length ? { injectionSignals: sigs } : {}),
     ...(notice ? { notice } : {}),
     ...(rfcId ? { emailMessageId: rfcId } : {}),
-    ...(refs.length ? { emailReferences: refs } : {}),
+    ...(storedRefs.length ? { emailReferences: storedRefs } : {}),
   };
 
   const out = await hooks.enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}`, () =>
@@ -371,6 +531,7 @@ async function ingestEmail(
       if (!b?.enabled || b.mailConnectionId !== account.id || b.destinationEpoch !== bridge.destinationEpoch)
         return { kind: "stopped" as const };
       const scope = and(eq(msgs.bridgeId, b.id), eq(msgs.destinationEpoch, b.destinationEpoch));
+      const scopeCols = { workspaceId: b.workspaceId, bridgeId: b.id, destinationEpoch: b.destinationEpoch };
       const [dup] = await tx
         .select({ id: msgs.id })
         .from(msgs)
@@ -378,10 +539,10 @@ async function ingestEmail(
       if (dup) return { kind: "duplicate" as const };
 
       let matchedCid: string | null = null;
-      if (refs.length) {
+      if (senderAuthenticated && matchRefs.length) {
         const refMatch = or(
-          inArray(msgs.externalMessageId, refs),
-          inArray(sql`${msgs.untrustedMetaJson}->>'emailMessageId'`, refs),
+          inArray(msgs.externalMessageId, matchRefs),
+          inArray(sql`${msgs.untrustedMetaJson}->>'emailMessageId'`, matchRefs),
         );
         const [hit] = await tx
           .select({ cid: msgs.conversationId })
@@ -414,15 +575,16 @@ async function ingestEmail(
         : null;
       let conv = convWhere ? (await tx.update(convs).set(patch).where(convWhere).returning())[0] : undefined;
       if (!conv) {
+        const externalKey = senderAuthenticated
+          ? fallbackKey(from, normSubject(subj), rootRef)
+          : `email-unauth:${account.id}:${uidValidity ?? "-"}:${uid}`;
         [conv] = await tx
           .insert(convs)
           .values({
             id: newId("ecv"),
-            workspaceId: b.workspaceId,
-            bridgeId: b.id,
+            ...scopeCols,
             platform: b.platform,
-            destinationEpoch: b.destinationEpoch,
-            externalKey: fallbackKey(from, normSubject(subj), refs[0] ?? null),
+            externalKey,
             contactName: name,
             contactHandle: from,
             subject: subj || null,
@@ -444,10 +606,8 @@ async function ingestEmail(
         .insert(msgs)
         .values({
           id: newId("ems"),
-          workspaceId: b.workspaceId,
+          ...scopeCols,
           conversationId: conv.id,
-          bridgeId: b.id,
-          destinationEpoch: b.destinationEpoch,
           direction: "inbound",
           senderType: "contact",
           senderId: from,
@@ -466,9 +626,13 @@ async function ingestEmail(
     }),
   );
   if (out.kind !== "created") return out.kind;
-  hooks.onCreated(out.bridge, out.conv, out.msg, from);
+  hooks.onCreated(out.bridge, out.conv, out.msg, from, senderAuthenticated);
   return "created";
 }
+
+type PollStep =
+  | { kind: "msg"; uid: number; raw: string; mail: ParsedMail }
+  | { kind: "expunged"; uid: number };
 
 async function pollOne(deps: AppDeps, bridge: BridgeRow, account: MailAccountRow, hooks: EmailPollHooks) {
   const found = await withImap(deps, account, async (imap) => {
@@ -478,45 +642,53 @@ async function pollOne(deps: AppDeps, bridge: BridgeRow, account: MailAccountRow
       p?.accountId === account.id && p.folder === "INBOX" && p.uidValidity === uidValidity ? p : null;
     const all = (await imap.search({ all: true })).sort((a, b) => a - b);
     const top = all.at(-1) ?? 0;
-    if (!cur)
-      return { uidValidity, end: top, messages: [] as { uid: number; raw: string; mail: ParsedMail }[] };
+    if (!cur) return { uidValidity, baseline: top as number | null, steps: [] as PollStep[] };
     const fresh = all.filter((u) => u > cur.lastUid);
-    if (!fresh.length) return { uidValidity, end: cur.lastUid, messages: [] };
+    if (!fresh.length) return { uidValidity, baseline: null as number | null, steps: [] as PollStep[] };
     const batch = fresh.slice(0, Math.max(1, hooks.maxPerPoll));
-    const end = fresh.length > batch.length ? (batch.at(-1) ?? cur.lastUid) : top;
     const fetched = await imap.fetch(batch, 65_536);
-    const messages = await Promise.all(
-      fetched.map(async (m) => ({ uid: m.uid, raw: m.raw.toString("latin1"), mail: await parseMail(m.raw) })),
-    );
-    return { uidValidity, end, messages };
+    const byUid = new Map(fetched.map((m) => [m.uid, m]));
+    const steps: PollStep[] = [];
+    for (const uid of batch) {
+      const m = byUid.get(uid);
+      if (m) {
+        steps.push({ kind: "msg", uid, raw: m.raw.toString("latin1"), mail: await parseMail(m.raw) });
+        continue;
+      }
+      // Missing from FETCH: advance past this UID only if IMAP confirms it was genuinely expunged.
+      const stillPresent = await imap.search({ uid: `${uid}:${uid}` });
+      if (stillPresent.includes(uid)) break;
+      steps.push({ kind: "expunged", uid });
+    }
+    return { uidValidity, baseline: null as number | null, steps };
   });
 
   const cursorWhere = and(
     eq(bridges.id, bridge.id),
+    eq(bridges.enabled, true),
     eq(bridges.mailConnectionId, account.id),
     eq(bridges.destinationEpoch, bridge.destinationEpoch),
   );
-  const save = (lastUid: number) => {
-    const mailCursorJson = {
-      accountId: account.id,
-      folder: "INBOX",
-      uidValidity: found.uidValidity,
-      lastUid,
-    };
-    return deps.db.update(bridges).set({ mailCursorJson }).where(cursorWhere);
-  };
-  if (!found.messages.length) {
-    await save(found.end);
+  const save = (lastUid: number) =>
+    deps.db
+      .update(bridges)
+      .set({
+        mailCursorJson: { accountId: account.id, folder: "INBOX", uidValidity: found.uidValidity, lastUid },
+      })
+      .where(cursorWhere);
+  if (found.baseline !== null) {
+    await save(found.baseline);
     return 0;
   }
   let ingested = 0;
-  for (const item of found.messages) {
-    const res = await ingestEmail(deps, bridge, account, found.uidValidity, item, hooks);
-    if (res === "stopped") return ingested;
-    if (res === "created") ingested++;
-    await save(item.uid);
+  for (const step of found.steps) {
+    if (step.kind === "msg") {
+      const res = await ingestEmail(deps, bridge, account, found.uidValidity, step, hooks);
+      if (res === "stopped") return ingested;
+      if (res === "created") ingested++;
+    }
+    await save(step.uid);
   }
-  await save(found.end);
   return ingested;
 }
 
