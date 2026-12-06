@@ -178,6 +178,15 @@ describe("filters and groups", () => {
     // A time with an offset is on the server's UTC day: its rows join that count, with no heading of their own.
     const late = row({ p: { start: "2026-11-01T00:30:00+02:00" } });
     expect(shape(def("date"), [late], [{ key: "2026-10-31", count: 100 }])).toEqual(["2026-10-31: 1 of 100"]);
+    // The database rounds to microseconds: this instant is November 1st's first, in UTC.
+    const rounded = row({ p: { start: "2026-11-01T01:59:59.9999999+02:00" } });
+    expect(shape(def("date"), [rounded], [{ key: "2026-11-01", count: 1 }])).toEqual(["2026-11-01: 1 of 1"]);
+    const kept = row({ p: { start: "2026-11-01T01:59:59.9999994+02:00" } });
+    expect(groupKeyOf(def("date"), kept)).toBe("2026-10-31");
+    // A formula that gives one person groups by that person.
+    const formula = def("formula", { formula: { expression: 'prop("Creator")', resultType: "person" } });
+    const own = row({}, { p: { type: "person", id: "usr_ana" } });
+    expect(shape(formula, [own], [{ key: "person:usr_ana", count: 1 }])).toEqual(["person:usr_ana: 1 of 1"]);
     // A group the server counted none of is not made up, and a checkbox keeps its two.
     expect(shape(def("text"), [], [{ key: "gone", count: 0 }])).toEqual([]);
     expect(shape(def("checkbox"), [], [{ key: "true", count: 3 }])).toEqual([

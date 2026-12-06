@@ -16,7 +16,7 @@ import { keyBetween } from "@vanr/engine/bases/position";
 import { dayOfText, filterKind, OPS_BY_KIND } from "@vanr/engine/bases/view";
 import { previewFormula } from "@vanr/engine/formula";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
-import { typeName } from "@vanr/engine/formula/values";
+import { parseIso, typeName } from "@vanr/engine/formula/values";
 import type { PropDef } from "@vanr/engine/props";
 
 export type Names = (actor: ActorRef) => string;
@@ -370,6 +370,16 @@ export function previewOf(
 /** The type's key for "Result: …" (list<number> is a list). */
 export const typeKey = (type: string) => (type.startsWith("list") ? "list" : type);
 
+/**
+ * The day the database puts a date's text on. It keeps microseconds, rounded: a second's .9999995 is the next
+ * second, which can be the next day.
+ */
+function serverDay(text: string): string | null {
+  if (!/:\d{2}\.9{6}[5-9]/.test(text)) return dayOfText(text);
+  const at = parseIso(text.replace(/\.\d+/, ""));
+  return at === null ? null : new Date(at.ms + 1000).toISOString().slice(0, 10);
+}
+
 /** The group a row falls in, as the server keys it. No value is null. */
 export function groupKeyOf(def: BasePropDef, row: BaseRow): string | null {
   const value = rawCell(def, row);
@@ -380,14 +390,15 @@ export function groupKeyOf(def: BasePropDef, row: BaseRow): string | null {
     case "checkbox":
       return value === true ? "true" : "false";
     case "person": {
-      const first = Array.isArray(value) ? value[0] : undefined;
+      // A formula can give one actor, not a list of them.
+      const first = Array.isArray(value) ? value[0] : value;
       return isActor(first) ? `${first.type}:${first.id}` : null;
     }
     case "date": {
       if (def.type === "created_time" || def.type === "edited_time") return String(value).slice(0, 10);
       const start = typeof value === "object" && value !== null && "start" in value ? value.start : null;
       // The day the server groups by: a time with an offset falls on the UTC day of its instant.
-      return typeof start === "string" ? dayOfText(start) : null;
+      return typeof start === "string" ? serverDay(start) : null;
     }
     case "number":
       return typeof value === "number" ? String(value) : null;
