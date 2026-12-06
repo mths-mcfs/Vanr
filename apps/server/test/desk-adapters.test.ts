@@ -126,6 +126,7 @@ type DeliverOpts = {
   references?: string | null;
   extra?: string[];
   auth?: boolean | string;
+  rawWire?: boolean;
 };
 function deliver(m: FakeMailServer, from: string, subject: string, text: string, o?: DeliverOpts) {
   const built = buildMail({
@@ -148,7 +149,14 @@ function deliver(m: FakeMailServer, from: string, subject: string, text: string,
         ? [a]
         : [];
   const pre = [...authHdr, ...(o?.extra ?? [])];
-  m.deliver("INBOX", pre.length ? `${pre.join("\r\n")}\r\n${built}` : built);
+  const raw = pre.length ? `${pre.join("\r\n")}\r\n${built}` : built;
+  if (o?.rawWire) {
+    const box = m.folders.get("INBOX");
+    if (!box) throw new Error("missing INBOX");
+    box.messages.push({ uid: box.nextUid++, flags: [], raw, encoding: "latin1", date: new Date() });
+    return;
+  }
+  m.deliver("INBOX", raw);
 }
 
 const onLines = (sock: import("node:net").Socket, fn: (line: string) => void) => {
@@ -898,6 +906,22 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           ].join("\r\n"),
         },
         {
+          label: "valid-obs-qp-bare-lf-comment-received",
+          rawWire: true,
+          auth: [
+            "Received: by 127.0.0.1 with LMTP; Thu, 28 May 26 05:02:38 +0000 (obs-qp \\\n)",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
+          label: "valid-obs-qp-bare-cr-comment-received",
+          rawWire: true,
+          auth: [
+            "Received: by 127.0.0.1 with LMTP; Thu, 28 May 26 05:02:38 +0000 (obs-qp \\\r)",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
           label: "explicit-v1-method",
           auth: "Authentication-Results: mx.test; dmarc/1=pass header.from=client.test",
         },
@@ -966,6 +990,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         deliver(mail, "joao@client.test", "Re: Order 88", `[[reply:OK ${c.label}]]`, {
           inReplyTo: rootAutoId,
           auth: c.auth,
+          rawWire: "rawWire" in c ? c.rawWire : false,
         });
       }
       let validIngested = 0;
@@ -1074,6 +1099,10 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
         ].join("\r\n"),
         [
+          "Received: by 127.0.0.1 with LMTP; Thu, 28 May 26 05:02:38 +0000 (raw \n lf)",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
           "Received: from mx.test by evil.relay with ESMTPS id ext5; Sat, 05 Dec 2026 21:00:00 +0000",
           "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
         ].join("\r\n"),
@@ -1086,6 +1115,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         deliver(mail, "joao@client.test", "Re: Order 88", `[[reply:Reject ${i}]]`, {
           inReplyTo: rootAutoId,
           auth,
+          rawWire: true,
         });
       }
       let rejIngested = 0;
@@ -1480,6 +1510,9 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       "Thu,28May2605:02:38Z",
       "Thu, 28 May 26 05:02:38 +0000 (UTC)",
       "Thu, 28 May 26 05:02:38 +0000 (obs-qp \\\x07 \\) \\\\)",
+      "Thu, 28 May 26 05:02:38 +0000 (obs-qp \\\n)",
+      "Thu, 28 May 26 05:02:38 +0000 (obs-qp \\\r)",
+      "Thu, 28 May 26 05:02:38 +0000 (obs-qp \\\n\r\n )",
       "Thu (dow), 28 (d) May (m) 26 (y) 05 (h) : (c) 02 (m) : (s) 38 (s) Z (utc)",
       "Thu, 28 May 26 05 (h) : (m) 02 Z",
       "Fri, 31 Dec 99 23:59:59 +0000",
@@ -1525,6 +1558,8 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       "Thu, 28 May 265:02:38 +0000",
       "Thu, 28 May 2026 5:02:38 +0000",
       "Thu, 28 May 26 05:02:38 +0000 (raw \x07 control)",
+      "Thu, 28 May 26 05:02:38 +0000 (raw \n lf)",
+      "Thu, 28 May 26 05:02:38 +0000 (raw \r cr)",
       "Thu, 28 May 26 05:02:38 +0000 (unclosed \\)",
       "Fri, 29 Feb 2024 12:00:00 +0000",
     ]) {

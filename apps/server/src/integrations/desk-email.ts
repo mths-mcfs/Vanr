@@ -160,20 +160,31 @@ function msgIds(header?: string | null, cap = 500): string[] {
 
 export type RawHeader = { name: string; value: string };
 export function parseRawHeaders(raw: string): RawHeader[] {
-  const norm = raw.replace(/\r\n/g, "\n");
-  const at = norm.indexOf("\n\n");
+  if (raw.startsWith("\r\n") || raw.startsWith("\n")) return [];
+  const crlfEnd = raw.indexOf("\r\n\r\n");
+  const lfEnd = raw.indexOf("\n\n");
+  const useCrlf =
+    crlfEnd !== -1 && (lfEnd === -1 || crlfEnd < lfEnd)
+      ? true
+      : lfEnd !== -1
+        ? raw.slice(0, lfEnd).includes("\r\n")
+        : raw.includes("\r\n");
+  const eol = useCrlf ? "\r\n" : "\n";
+  const at = useCrlf ? crlfEnd : lfEnd;
+  const head = at === -1 ? raw : raw.slice(0, at);
   const out: RawHeader[] = [];
   let last: RawHeader | null = null;
-  for (const line of (at === -1 ? norm : norm.slice(0, at)).split("\n")) {
-    if (/^[ \t]/.test(line)) {
-      if (last) last.value = `${last.value} ${line.trim()}`.trim();
+  for (const line of head.split(eol)) {
+    if (line.startsWith(" ") || line.startsWith("\t")) {
+      if (last) last.value += line;
     } else {
       const col = line.indexOf(":");
       const name = col > 0 ? line.slice(0, col).trim().toLowerCase() : "";
-      last = name ? { name, value: line.slice(col + 1).trim() } : null;
+      last = name ? { name, value: line.slice(col + 1) } : null;
       if (last) out.push(last);
     }
   }
+  for (const h of out) h.value = h.value.replace(/^[ \t]+|[ \t]+$/g, "");
   return out;
 }
 
@@ -1416,6 +1427,64 @@ type PollStep =
   | { kind: "msg"; uid: number; raw: string; mail: ParsedMail }
   | { kind: "expunged"; uid: number };
 
+// RFC 5322 §4.1 allows backslash-quoted bare LF/CR inside CRLF-delimited header comments;
+// postal-mime splits headers on bare LF, so replace only quoted bare EOLs inside comments in
+// the CRLF header slice when handing bytes to parseMail while keeping raw wire bytes for auth.
+function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
+  if (buf.length < 2 || buf[0] === 0x0a || (buf[0] === 0x0d && buf[1] === 0x0a)) return buf;
+  const crlfEnd = buf.indexOf("\r\n\r\n");
+  const lfEnd = buf.indexOf("\n\n");
+  const useCrlf =
+    crlfEnd !== -1 && (lfEnd === -1 || crlfEnd < lfEnd)
+      ? true
+      : lfEnd !== -1
+        ? buf.subarray(0, lfEnd).includes("\r\n")
+        : buf.includes("\r\n");
+  if (!useCrlf) return buf;
+  const sep = crlfEnd !== -1 ? crlfEnd : buf.length;
+  let copy: Buffer | null = null;
+  let depth = 0;
+  let inQuote = false;
+  for (let i = 0; i < sep; i++) {
+    const b = buf[i];
+    if (b === 0x0d && buf[i + 1] === 0x0a) {
+      const next = buf[i + 2];
+      if (next !== 0x20 && next !== 0x09) {
+        depth = 0;
+        inQuote = false;
+      }
+      i++;
+      continue;
+    }
+    if (depth > 0) {
+      if (b === 0x5c && i + 1 < sep) {
+        const next = buf[i + 1];
+        if (next === 0x0d && buf[i + 2] === 0x0a) {
+          if (buf[i + 3] === 0x20 || buf[i + 3] === 0x09) i += 3;
+          continue;
+        }
+        if (next === 0x0a || next === 0x0d) {
+          if (!copy) copy = Buffer.from(buf);
+          copy[i + 1] = 0x20;
+        }
+        i++;
+      } else if (b === 0x28) {
+        depth++;
+      } else if (b === 0x29) {
+        depth--;
+      }
+    } else if (inQuote) {
+      if (b === 0x5c && i + 1 < sep) i++;
+      else if (b === 0x22) inQuote = false;
+    } else if (b === 0x22) {
+      inQuote = true;
+    } else if (b === 0x28) {
+      depth = 1;
+    }
+  }
+  return copy ?? buf;
+}
+
 async function pollOne(deps: AppDeps, bridge: BridgeRow, account: MailAccountRow, hooks: EmailPollHooks) {
   const found = await withImap(deps, account, async (imap, secret) => {
     const { uidValidity } = await imap.open("INBOX", true);
@@ -1436,7 +1505,12 @@ async function pollOne(deps: AppDeps, bridge: BridgeRow, account: MailAccountRow
     for (const uid of batch) {
       const m = byUid.get(uid);
       if (m) {
-        steps.push({ kind: "msg", uid, raw: m.raw.toString("latin1"), mail: await parseMail(m.raw) });
+        steps.push({
+          kind: "msg",
+          uid,
+          raw: m.raw.toString("latin1"),
+          mail: await parseMail(sanitizeQuotedBareEolForMime(m.raw)),
+        });
         continue;
       }
       // Missing from FETCH: advance past this UID only if IMAP confirms it was genuinely expunged.
