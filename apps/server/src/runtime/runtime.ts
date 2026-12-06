@@ -390,7 +390,14 @@ interface FinishEnd {
 interface FinishProgress {
   replySettled?: boolean;
   recoveredMessageId?: string;
-  draftEmitted?: boolean;
+  /** `clientId`s of attempted terminal public posts (final reply, partial cancel, or failure notice). */
+  terminalPostClientIds: Set<string>;
+  /** `clientId` of an attempted terminal `harness.*` notice (only this post may populate `run.completed.messageId`). */
+  terminalHarnessNoticeClientId?: string;
+  /** IDs of drafts already emitted via `draft.created` in this run (turn-level and terminal). */
+  publishedDraftIds: Set<string>;
+  /** Pre-generated `agent_drafts.id` values of attempted terminal `saveDraft()` calls (for lost-ACK recovery). */
+  terminalDraftIds: Set<string>;
   waitsClosed?: boolean;
   reactionsCleared: Set<string>;
   dispatchesHandled: Set<string>;
@@ -402,7 +409,13 @@ interface FinishProgress {
 
 function progressOf(live: Live): FinishProgress {
   if (!live.finishProgress) {
-    live.finishProgress = { reactionsCleared: new Set(), dispatchesHandled: new Set() };
+    live.finishProgress = {
+      terminalPostClientIds: new Set(),
+      publishedDraftIds: new Set(),
+      terminalDraftIds: new Set(),
+      reactionsCleared: new Set(),
+      dispatchesHandled: new Set(),
+    };
   }
   return live.finishProgress;
 }
@@ -1567,6 +1580,8 @@ export class AgentRuntime implements RuntimePort {
     terminalRun?: TerminalRunWrite,
     onCommitted?: () => void,
   ) {
+    const draftId = newId("drf");
+    if (terminalRun) progressOf(live).terminalDraftIds.add(draftId);
     const row = terminalRun
       ? await this.deps.db.transaction(async (tx) => {
           if (terminalRun.status !== "done") {
@@ -1592,7 +1607,7 @@ export class AgentRuntime implements RuntimePort {
           const [inserted] = await tx
             .insert(agentDrafts)
             .values({
-              id: newId("drf"),
+              id: draftId,
               workspaceId: live.workspaceId,
               channelId: live.channel.id,
               threadId: live.threadId,
@@ -1642,7 +1657,7 @@ export class AgentRuntime implements RuntimePort {
           await this.deps.db
             .insert(agentDrafts)
             .values({
-              id: newId("drf"),
+              id: draftId,
               workspaceId: live.workspaceId,
               channelId: live.channel.id,
               threadId: live.threadId,
@@ -1657,7 +1672,7 @@ export class AgentRuntime implements RuntimePort {
         )[0] ?? null);
     if (terminalRun) onCommitted?.();
     if (row) {
-      if (terminalRun) progressOf(live).draftEmitted = true;
+      progressOf(live).publishedDraftIds.add(row.id);
       this.deps.hub.toUser(
         live.workspaceId,
         forUserId,
@@ -2261,7 +2276,18 @@ export class AgentRuntime implements RuntimePort {
     return this.admit(live.key, async () => {
       this.live.delete(runId);
       if (this.byKey.get(live.key) === runId) this.byKey.delete(live.key);
-      if (!live.outcomeUnresolved) this.notifyRunEnd(live);
+      if (live.finishCompleted && !live.outcomeUnresolved) {
+        this.notifyRunEnd(live);
+      } else if (!live.finishCompleted && !live.outcomeUnresolved) {
+        live.outcomeUnresolved = true;
+        this.enqueueUnresolvedFinish(live, false, {
+          status: "failed",
+          handled: "failed",
+          messageId: null,
+          error: "Run ended before finalization",
+          errorCode: "internal",
+        });
+      }
       // Null until the queue's read below came back: a failed read fails every message that waited.
       let queued: MessageRow[] | null = null;
       let taken = 0;
@@ -2523,6 +2549,13 @@ export class AgentRuntime implements RuntimePort {
         }
       }
       const clientId = `${live.runId}:${postSeq++}`;
+      if (persistedTerminal) {
+        const progress = progressOf(live);
+        progress.terminalPostClientIds.add(clientId);
+        if (persistedTerminal.status === "failed" && persistedTerminal.errorCode?.startsWith("harness.")) {
+          progress.terminalHarnessNoticeClientId = clientId;
+        }
+      }
       let committedRow: MessageRow | null = null;
       let linkedActionsCount = 0;
       try {
@@ -3823,46 +3856,63 @@ export class AgentRuntime implements RuntimePort {
 
     let effectiveMessageId = resolved.messageId ?? progress.recoveredMessageId ?? null;
     if (!live.draftFor && !progress.replySettled) {
-      const [replyRow] =
-        resolved.status === "done" && effectiveMessageId
-          ? await db.select().from(messages).where(eq(messages.id, effectiveMessageId))
-          : await db
-              .select()
-              .from(messages)
-              .where(eq(messages.runId, live.runId))
-              .orderBy(desc(messages.createdAt), desc(messages.id))
-              .limit(1);
-      if (replyRow?.effectsPending && !replyRow.deletedAt) {
-        await resumePost(this.deps, replyRow, live.channel);
-      }
-      if (
-        replyRow &&
-        !replyRow.deletedAt &&
-        !effectiveMessageId &&
-        resolved.status === "failed" &&
-        resolved.errorCode?.startsWith("harness.")
-      ) {
-        effectiveMessageId = replyRow.id;
-        progress.recoveredMessageId = replyRow.id;
+      if (resolved.status === "done") {
+        if (effectiveMessageId) {
+          const [replyRow] = await db.select().from(messages).where(eq(messages.id, effectiveMessageId));
+          if (replyRow?.effectsPending && !replyRow.deletedAt) {
+            await resumePost(this.deps, replyRow, live.channel);
+          }
+        }
+      } else if (progress.terminalPostClientIds.size > 0) {
+        const rows = await db
+          .select()
+          .from(messages)
+          .where(
+            and(
+              eq(messages.channelId, live.channel.id),
+              eq(messages.authorId, live.agent.id),
+              inArray(messages.clientId, [...progress.terminalPostClientIds]),
+            ),
+          )
+          .orderBy(asc(messages.createdAt), asc(messages.id));
+        for (const row of rows) {
+          if (row.effectsPending && !row.deletedAt) {
+            await resumePost(this.deps, row, live.channel);
+          }
+          if (
+            !row.deletedAt &&
+            !effectiveMessageId &&
+            resolved.status === "failed" &&
+            resolved.errorCode?.startsWith("harness.") &&
+            progress.terminalHarnessNoticeClientId &&
+            row.clientId === progress.terminalHarnessNoticeClientId
+          ) {
+            effectiveMessageId = row.id;
+            progress.recoveredMessageId = row.id;
+          }
+        }
       }
       progress.replySettled = true;
     }
-    if (live.draftFor && !progress.draftEmitted) {
-      const [draftRow] = await db
-        .select()
-        .from(agentDrafts)
-        .where(eq(agentDrafts.runId, live.runId))
-        .orderBy(desc(agentDrafts.createdAt), desc(agentDrafts.id))
-        .limit(1);
-      if (draftRow) {
-        this.deps.hub.toUser(
-          live.workspaceId,
-          live.draftFor,
-          { type: "draft.created", draft: toDraft(draftRow) },
-          { channelId: live.channel.id },
-        );
+    if (live.draftFor && progress.terminalDraftIds.size > 0) {
+      const pendingIds = [...progress.terminalDraftIds].filter((id) => !progress.publishedDraftIds.has(id));
+      if (pendingIds.length > 0) {
+        const rows = await db
+          .select()
+          .from(agentDrafts)
+          .where(inArray(agentDrafts.id, pendingIds))
+          .orderBy(asc(agentDrafts.createdAt), asc(agentDrafts.id));
+        for (const draftRow of rows) {
+          progress.publishedDraftIds.add(draftRow.id);
+          this.deps.hub.toUser(
+            live.workspaceId,
+            live.draftFor,
+            { type: "draft.created", draft: toDraft(draftRow) },
+            { channelId: live.channel.id },
+          );
+        }
+        for (const id of pendingIds) progress.publishedDraftIds.add(id);
       }
-      progress.draftEmitted = true;
     }
     if (!progress.waitsClosed) {
       await this.closeWaits(live.runId);
@@ -3976,18 +4026,28 @@ export class AgentRuntime implements RuntimePort {
     // When `post()` already committed the terminal run row atomically with the reply message,
     // `runs.status` is no longer in `ACTIVE_STATUSES`, so this guarded update affects zero rows
     // while silent or non-reply runs commit their terminal state here.
-    const updated = await db
-      .update(runs)
-      .set({
-        status: end.status,
-        finishedAt: this.deps.now(),
-        error: end.error ?? null,
-        errorCode,
-        finalMessageId: end.status === "done" ? (end.finalMessageId ?? null) : null,
-        ...(end.wouldDo !== undefined ? { wouldDo: end.wouldDo } : {}),
-      })
-      .where(and(eq(runs.id, live.runId), inArray(runs.status, [...ACTIVE_STATUSES])))
-      .returning({ id: runs.id });
+    let updated: { id: string }[];
+    try {
+      updated = await db
+        .update(runs)
+        .set({
+          status: end.status,
+          finishedAt: this.deps.now(),
+          error: end.error ?? null,
+          errorCode,
+          finalMessageId: end.status === "done" ? (end.finalMessageId ?? null) : null,
+          ...(end.wouldDo !== undefined ? { wouldDo: end.wouldDo } : {}),
+        })
+        .where(and(eq(runs.id, live.runId), inArray(runs.status, [...ACTIVE_STATUSES])))
+        .returning({ id: runs.id });
+    } catch (err) {
+      live.outcomeUnresolved = true;
+      this.enqueueUnresolvedFinish(live, interrupted, end);
+      log.error("runtime.finish_update_failed", { runId: live.runId, err });
+      await this.closeWaits(live.runId).catch(() => {});
+      this.emit(live, { type: "run.idle" });
+      return;
+    }
     if (updated.length === 0 && !end.committed) {
       // The run was already finalized in DB before this finish call (e.g. a prior lost-ACK commit).
       // Resolve the stored outcome before publishing any completion event or changing dispatch status;

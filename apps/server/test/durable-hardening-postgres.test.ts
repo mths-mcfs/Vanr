@@ -25,6 +25,7 @@ import {
   STALE_GRACE_MS,
   startRoutineRun,
 } from "../src/routines";
+import { HarnessError } from "../src/runtime/remote-harness";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
@@ -2428,6 +2429,514 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             ]);
           }
         } finally {
+          s1.deps.db = origDb;
+          off();
+        }
+      } finally {
+        await server1?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    3 * SERVER_TEST_MS,
+  );
+
+  test(
+    "round-6 regressions on Postgres 18: error/cancel failed finish UPDATE runs, multi-turn private draft cancel without duplicate draft.created, and rolled-back harness notice keeps messageId null",
+    async () => {
+      const url = await testDatabaseUrl("hard_r6_finish_identity");
+      const admin = postgres(url, { max: 4, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+      let streamHandler: ((req: ModelRequest) => AsyncIterable<unknown>) | null = null;
+
+      try {
+        const fake = fakeProvider();
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: {
+            kind: "fake",
+            stream: (req) =>
+              (streamHandler ? streamHandler(req) : fake.stream(req)) as ReturnType<typeof fake.stream>,
+          },
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-r6.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "Hard R6");
+        const [pubBot] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "R6PgPub",
+            handle: "r6pgpub",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        const [draftBot] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "R6PgDraft",
+            handle: "r6pgdraft",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "green", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        const [codexPubBot] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "R6PgCodexPub",
+            handle: "r6pgcodexpub",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            harnessKind: "codex",
+            harnessFallback: false,
+            environmentId: null,
+            ownerUserId: ana.user.id,
+            appearance: { color: "purple", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!pubBot || !draftBot || !codexPubBot) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values([
+          { channelId: general, memberType: "agent", memberId: pubBot.id, draftFirst: false },
+          { channelId: general, memberType: "agent", memberId: draftBot.id, draftFirst: true },
+          { channelId: general, memberType: "agent", memberId: codexPubBot.id, draftFirst: false },
+        ]);
+
+        const origDb = s1.deps.db;
+        const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
+        const completedEvents: Array<{
+          runId?: string;
+          status?: string;
+          messageId?: string | null;
+          errorCode?: string;
+        }> = [];
+        const stoppedEvents: Array<{ runId?: string }> = [];
+        const draftEvents: Array<{ draft?: { id?: string; runId?: string } }> = [];
+        s1.runtime.onRunEnd((end) => {
+          runEnds.push({ runId: end.runId, status: end.status, errorCode: end.errorCode });
+        });
+        const off = s1.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(
+              ev as { runId?: string; status?: string; messageId?: string | null; errorCode?: string },
+            );
+          } else if (ev.type === "run.stopped") {
+            stoppedEvents.push(ev as { runId?: string });
+          } else if (ev.type === "draft.created") {
+            draftEvents.push(ev as { draft?: { id?: string; runId?: string } });
+          }
+        });
+
+        const rejectChain = (obj: object, message: string): object =>
+          new Proxy(obj, {
+            get(qb, qp) {
+              if (qp === "then") {
+                return (ok: unknown, reject: (e: unknown) => unknown) =>
+                  Promise.reject(new Error(message)).then(ok as never, reject);
+              }
+              if (qp === "catch") {
+                return (reject: (e: unknown) => unknown) => Promise.reject(new Error(message)).catch(reject);
+              }
+              const qv = Reflect.get(qb, qp, qb);
+              if (typeof qv !== "function") return qv;
+              return (...args: unknown[]) => {
+                const next = qv.apply(qb, args);
+                return next && typeof next === "object" ? rejectChain(next as object, message) : next;
+              };
+            },
+          });
+
+        try {
+          // 1a. Error-handler failed `finish()` UPDATE runs after public harness notice lost ACK + failed reads.
+          {
+            const createA = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+              title: "PG R6 Error Finish Update Fail",
+            });
+            expect(createA.status).toBe(201);
+            const issueA = (await createA.json()) as { id: string };
+            let lostAck = false;
+            let failedUpdate = false;
+            let runIdA: string | null = null;
+            const wrapSelectRunsDown = (target: object, prop: string | symbol) => {
+              const value = Reflect.get(target, prop, target);
+              if (prop === "select") {
+                return (...selectArgs: unknown[]) => {
+                  const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+                  return new Proxy(builder as object, {
+                    get(b, p) {
+                      const v = Reflect.get(b, p, b);
+                      if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                      return (tbl: unknown) => {
+                        const q = (v as (x: unknown) => unknown).call(b, tbl);
+                        if (tbl === runs && lostAck && !failedUpdate)
+                          return rejectChain(q as object, "SIMULATED_PG_R6_READ");
+                        return q;
+                      };
+                    },
+                  });
+                };
+              }
+              return typeof value === "function" ? value.bind(target) : value;
+            };
+            s1.deps.db = new Proxy(origDb, {
+              get(target, prop) {
+                if (prop === "transaction") {
+                  const txFn = Reflect.get(target, prop, target) as (
+                    fn: (tx: unknown) => Promise<unknown>,
+                    ...r: unknown[]
+                  ) => Promise<unknown>;
+                  return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                    const res = await txFn.call(
+                      target,
+                      async (tx: unknown) =>
+                        fn(
+                          new Proxy(tx as object, {
+                            get(t, p) {
+                              return wrapSelectRunsDown(t, p);
+                            },
+                          }),
+                        ),
+                      ...rest,
+                    );
+                    const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
+                    if (
+                      !lostAck &&
+                      row?.authorKind === "agent" &&
+                      row?.authorId === codexPubBot.id &&
+                      row?.runId
+                    ) {
+                      lostAck = true;
+                      runIdA = row.runId;
+                      throw new Error("SIMULATED_PG_R6_HARNESS_LOST_ACK");
+                    }
+                    return res;
+                  };
+                }
+                if (prop === "update") {
+                  const upd = Reflect.get(target, prop, target) as (t: unknown) => unknown;
+                  return (tbl: unknown) => {
+                    const builder = upd.call(target, tbl);
+                    if (tbl !== runs || !lostAck) return builder;
+                    return new Proxy(builder as object, {
+                      get(b, p) {
+                        const v = Reflect.get(b, p, b);
+                        if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                        return (vals: { status?: string }) => {
+                          const q = (v as (x: unknown) => unknown).call(b, vals);
+                          if (vals?.status === "failed" && !failedUpdate) {
+                            failedUpdate = true;
+                            return rejectChain(q as object, "SIMULATED_PG_R6_ERR_FINISH_UPDATE");
+                          }
+                          return q;
+                        };
+                      },
+                    });
+                  };
+                }
+                return wrapSelectRunsDown(target, prop);
+              },
+            });
+            try {
+              const delRes = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/issues/${issueA.id}`,
+                "PATCH",
+                { delegate: { type: "agent", id: codexPubBot.id } },
+              );
+              expect(delRes.status).toBe(200);
+              await s1.deps.runtime.settle();
+              expect(lostAck).toBe(true);
+              expect(failedUpdate).toBe(true);
+            } finally {
+              s1.deps.db = origDb;
+            }
+            const targetRunIdA = runIdA ?? "";
+            const [noticeA] = await origDb.select().from(messages).where(eq(messages.runId, targetRunIdA));
+            expect(runEnds.filter((e) => e.runId === targetRunIdA)).toEqual([]);
+            expect(completedEvents.filter((e) => e.runId === targetRunIdA)).toEqual([]);
+
+            await s1.runtime.tick();
+            await s1.deps.runtime.settle();
+            expect(runEnds.filter((e) => e.runId === targetRunIdA)).toEqual([
+              { runId: targetRunIdA, status: "failed", errorCode: "harness.no_environment" },
+            ]);
+            expect(completedEvents.filter((e) => e.runId === targetRunIdA)).toEqual([
+              expect.objectContaining({
+                runId: targetRunIdA,
+                status: "failed",
+                errorCode: "harness.no_environment",
+                messageId: noticeA?.id,
+              }),
+            ]);
+            const [sessAAfter] = await origDb
+              .select()
+              .from(schema.issueSessions)
+              .where(eq(schema.issueSessions.issueId, issueA.id));
+            expect(sessAAfter?.state).toBe("error");
+          }
+
+          // 1b. Cancel-handler failed `finish()` UPDATE runs before any output.
+          {
+            const createB = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+              title: "PG R6 Cancel Finish Update Fail",
+            });
+            expect(createB.status).toBe(201);
+            const issueB = (await createB.json()) as { id: string };
+            let enteredB!: () => void;
+            const streamB = new Promise<void>((r) => {
+              enteredB = r;
+            });
+            streamHandler = (req) =>
+              (async function* () {
+                enteredB();
+                await new Promise<void>((_res, rej) => {
+                  const onAbort = () => rej(req.signal.reason ?? new DOMException("Aborted", "AbortError"));
+                  if (req.signal.aborted) onAbort();
+                  else req.signal.addEventListener("abort", onAbort, { once: true });
+                });
+              })();
+            let failedCancel = false;
+            s1.deps.db = new Proxy(origDb, {
+              get(target, prop) {
+                const value = Reflect.get(target, prop, target);
+                if (prop !== "update") return typeof value === "function" ? value.bind(target) : value;
+                return (tbl: unknown) => {
+                  const builder = (value as (t: unknown) => unknown).call(target, tbl);
+                  if (tbl !== runs) return builder;
+                  return new Proxy(builder as object, {
+                    get(b, p) {
+                      const v = Reflect.get(b, p, b);
+                      if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                      return (vals: { status?: string }) => {
+                        const q = (v as (x: unknown) => unknown).call(b, vals);
+                        if (vals?.status === "canceled" && !failedCancel) {
+                          failedCancel = true;
+                          return rejectChain(q as object, "SIMULATED_PG_R6_CANCEL_UPDATE");
+                        }
+                        return q;
+                      };
+                    },
+                  });
+                };
+              },
+            });
+            let runIdB = "";
+            try {
+              const delRes = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/issues/${issueB.id}`,
+                "PATCH",
+                { delegate: { type: "agent", id: pubBot.id } },
+              );
+              expect(delRes.status).toBe(200);
+              await streamB;
+              const [sessB] = await origDb
+                .select()
+                .from(schema.issueSessions)
+                .where(eq(schema.issueSessions.issueId, issueB.id));
+              runIdB = sessB?.runId ?? "";
+              await s1.runtime.cancel(runIdB, ana.user.id);
+              await s1.deps.runtime.settle();
+              expect(failedCancel).toBe(true);
+            } finally {
+              streamHandler = null;
+              s1.deps.db = origDb;
+            }
+            const [runBBefore] = await origDb.select().from(runs).where(eq(runs.id, runIdB));
+            expect(runBBefore?.status).toBe("running");
+            expect(stoppedEvents.filter((e) => e.runId === runIdB)).toEqual([]);
+            expect(runEnds.filter((e) => e.runId === runIdB)).toEqual([]);
+
+            await s1.runtime.tick();
+            await s1.deps.runtime.settle();
+            const [runBAfter] = await origDb.select().from(runs).where(eq(runs.id, runIdB));
+            expect(runBAfter?.status).toBe("canceled");
+            expect(stoppedEvents.filter((e) => e.runId === runIdB)).toHaveLength(1);
+            expect(runEnds.filter((e) => e.runId === runIdB)).toEqual([
+              { runId: runIdB, status: "canceled", errorCode: null },
+            ]);
+          }
+
+          // 2. Multi-turn private draft cancel with ZERO DB faults emits `draft.created` only once.
+          {
+            let turnCount = 0;
+            let t1Enter!: () => void;
+            const t1Entered = new Promise<void>((r) => {
+              t1Enter = r;
+            });
+            let t1Release!: () => void;
+            const t1Released = new Promise<void>((r) => {
+              t1Release = r;
+            });
+            let t2Enter!: () => void;
+            const t2Entered = new Promise<void>((r) => {
+              t2Enter = r;
+            });
+            streamHandler = (req) => {
+              const turn = ++turnCount;
+              if (turn === 1) {
+                return (async function* () {
+                  t1Enter();
+                  await t1Released;
+                  yield { type: "text" as const, text: "PG Turn 1 private draft" };
+                  yield {
+                    type: "turn" as const,
+                    content: [{ type: "text" as const, text: "PG Turn 1 private draft" }],
+                    usage: { inputTokens: 10, outputTokens: 5, cacheWriteTokens: 0, cachedTokens: 0 },
+                    stop: "end_turn" as const,
+                  };
+                })();
+              }
+              return (async function* () {
+                t2Enter();
+                await new Promise<void>((_res, rej) => {
+                  const onAbort = () => rej(req.signal.reason ?? new DOMException("Aborted", "AbortError"));
+                  if (req.signal.aborted) onAbort();
+                  else req.signal.addEventListener("abort", onAbort, { once: true });
+                });
+              })();
+            };
+            try {
+              const res1 = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+                "POST",
+                { body: `@${draftBot.handle} pg draft t1`, clientId: "pg-r6-draft-t1" },
+              );
+              expect(res1.status).toBe(201);
+              const trig1 = (await res1.json()) as { id: string };
+              await t1Entered;
+              const res2 = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+                "POST",
+                { body: `@${draftBot.handle} pg draft t2`, clientId: "pg-r6-draft-t2" },
+              );
+              expect(res2.status).toBe(201);
+              const [runRow] = await origDb.select().from(runs).where(eq(runs.sourceMessageId, trig1.id));
+              if (!runRow) throw new Error("missing pg draft run");
+              t1Release();
+              await t2Entered;
+              await s1.runtime.cancel(runRow.id, ana.user.id);
+              await s1.deps.runtime.settle();
+              const savedDrafts = await origDb
+                .select()
+                .from(schema.agentDrafts)
+                .where(eq(schema.agentDrafts.runId, runRow.id));
+              expect(savedDrafts).toHaveLength(1);
+              expect(draftEvents.filter((e) => e.draft?.runId === runRow.id)).toHaveLength(1);
+            } finally {
+              t1Release();
+              streamHandler = null;
+            }
+          }
+
+          // 3. Turn-1 ordinary reply + Turn-2 HarnessError("offline") with rolled-back notice keeps `messageId: null`.
+          {
+            let turnCount = 0;
+            let t1Enter!: () => void;
+            const t1Entered = new Promise<void>((r) => {
+              t1Enter = r;
+            });
+            let t1Release!: () => void;
+            const t1Released = new Promise<void>((r) => {
+              t1Release = r;
+            });
+            let failNotice = false;
+            let rolledBack = false;
+            streamHandler = () => {
+              const turn = ++turnCount;
+              if (turn === 1) {
+                return (async function* () {
+                  t1Enter();
+                  await t1Released;
+                  yield { type: "text" as const, text: "PG Turn 1 ordinary reply" };
+                  yield {
+                    type: "turn" as const,
+                    content: [{ type: "text" as const, text: "PG Turn 1 ordinary reply" }],
+                    usage: { inputTokens: 10, outputTokens: 5, cacheWriteTokens: 0, cachedTokens: 0 },
+                    stop: "end_turn" as const,
+                  };
+                })();
+              }
+              return {
+                [Symbol.asyncIterator]() {
+                  return {
+                    async next(): Promise<IteratorResult<unknown>> {
+                      failNotice = true;
+                      throw new HarnessError("offline", "PG Runner offline", "codex", null);
+                    },
+                  };
+                },
+              };
+            };
+            s1.deps.db = new Proxy(origDb, {
+              get(target, prop) {
+                const value = Reflect.get(target, prop, target);
+                if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+                return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) =>
+                  (value as (...a: unknown[]) => Promise<unknown>).call(
+                    target,
+                    async (tx: unknown) => {
+                      const res = await fn(tx);
+                      const row = res as { authorKind?: string; runId?: string | null };
+                      if (failNotice && !rolledBack && row?.authorKind === "agent" && row?.runId) {
+                        rolledBack = true;
+                        throw new Error("SIMULATED_PG_R6_NOTICE_ROLLBACK");
+                      }
+                      return res;
+                    },
+                    ...rest,
+                  );
+              },
+            });
+            try {
+              const res1 = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+                "POST",
+                { body: `@${pubBot.handle} pg harness t1`, clientId: "pg-r6-h-t1" },
+              );
+              expect(res1.status).toBe(201);
+              const trig1 = (await res1.json()) as { id: string };
+              await t1Entered;
+              const res2 = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+                "POST",
+                { body: `@${pubBot.handle} pg harness t2`, clientId: "pg-r6-h-t2" },
+              );
+              expect(res2.status).toBe(201);
+              const [runRow] = await origDb.select().from(runs).where(eq(runs.sourceMessageId, trig1.id));
+              if (!runRow) throw new Error("missing pg harness run");
+              t1Release();
+              await s1.deps.runtime.settle();
+              expect(rolledBack).toBe(true);
+              expect(await origDb.select().from(messages).where(eq(messages.runId, runRow.id))).toHaveLength(
+                1,
+              );
+              expect(completedEvents.filter((e) => e.runId === runRow.id)).toEqual([
+                expect.objectContaining({
+                  runId: runRow.id,
+                  status: "failed",
+                  errorCode: "harness.offline",
+                  messageId: null,
+                }),
+              ]);
+            } finally {
+              t1Release();
+              streamHandler = null;
+              s1.deps.db = origDb;
+            }
+          }
+        } finally {
+          streamHandler = null;
           s1.deps.db = origDb;
           off();
         }
