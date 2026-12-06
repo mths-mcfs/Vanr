@@ -510,29 +510,6 @@ function splitReceived(value: string): { toks: ReceivedTok[]; datePart: string }
   return { toks, datePart: value.slice(semiIdx + 1) };
 }
 
-function stripRfcComments(raw: string): string | null {
-  let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i] as string;
-    if (ch === "(") {
-      let depth = 0;
-      for (; i < raw.length; i++) {
-        const c = raw[i] as string;
-        if (c === "\\") {
-          if (++i >= raw.length) return null;
-        } else if (c === "(") depth++;
-        else if (c === ")" && --depth === 0) break;
-        else if ((c < "\x20" && c !== "\t") || c === "\x7f") return null;
-      }
-      if (depth !== 0) return null;
-      out += " ";
-    } else if (ch === ")") return null;
-    else if ((ch < "\x20" && ch !== "\t") || ch === "\x7f") return null;
-    else out += ch;
-  }
-  return out.replace(/\s+/g, " ").trim();
-}
-
 const RFC5322_WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
 const RFC5322_MONTHS = [
   "jan",
@@ -549,8 +526,7 @@ const RFC5322_MONTHS = [
   "dec",
 ] as const;
 const RFC5322_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
-const RFC5322_DATE_RE =
-  /^(?:(sun|mon|tue|wed|thu|fri|sat)\s*,\s*)?(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s*(\d{2,})\s+(\d{2})\s*:\s*(\d{2})(?:\s*:\s*(\d{2}))?(?:\s+([+-]\d{4})|\s*(ut|gmt|utc|[ecmp][sd]t|[a-ik-z]))$/i;
+const RFC5322_OBS_ZONE_RE = /^(?:ut|gmt|[ecmp][sd]t|[a-ik-z])$/i;
 
 function decodeRfc5322Year(rawYear: string): number {
   const num = Number(rawYear);
@@ -560,28 +536,144 @@ function decodeRfc5322Year(rawYear: string): number {
   return num >= 1900 ? num : -1;
 }
 
+// Strict RFC 5322 §3.3 + §4.3 date-time parser preserving actual FWS vs CFWS boundaries.
 function isValidReceivedDate(raw: string): boolean {
-  const clean = stripRfcComments(raw);
-  if (!clean) return false;
-  const m = RFC5322_DATE_RE.exec(clean);
-  if (!m) return false;
-  const day = Number(m[2]);
-  const monthIdx = RFC5322_MONTHS.indexOf((m[3] as string).toLowerCase() as (typeof RFC5322_MONTHS)[number]);
-  const year = decodeRfc5322Year(m[4] as string);
-  const hour = Number(m[5]);
-  const min = Number(m[6]);
-  const sec = m[7] !== undefined ? Number(m[7]) : 0;
-  if (monthIdx < 0 || year < 1900 || hour > 23 || min > 59 || sec > 60) return false;
+  let pos = 0;
+  const len = raw.length;
+  const isWsp = (ch: string) => ch === " " || ch === "\t";
+  const isDigit = (ch: string) => ch >= "0" && ch <= "9";
+  const isAlpha = (ch: string) => (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z");
+
+  const skipCfws = (): { ok: boolean; endedWithWsp: boolean } => {
+    let endedWithWsp = false;
+    while (pos < len) {
+      const ch = raw[pos] as string;
+      if (isWsp(ch)) {
+        pos++;
+        endedWithWsp = true;
+      } else if (ch === "(") {
+        let depth = 0;
+        for (; pos < len; pos++) {
+          const c = raw[pos] as string;
+          if (c === "\\") {
+            if (++pos >= len) return { ok: false, endedWithWsp: false };
+            const esc = raw[pos] as string;
+            if ((esc < "\x20" && esc !== "\t") || esc === "\x7f") return { ok: false, endedWithWsp: false };
+          } else if (c === "(") {
+            depth++;
+          } else if (c === ")") {
+            if (--depth === 0) {
+              pos++;
+              break;
+            }
+          } else if ((c < "\x20" && c !== "\t") || c === "\x7f") {
+            return { ok: false, endedWithWsp: false };
+          }
+        }
+        if (depth !== 0) return { ok: false, endedWithWsp: false };
+        endedWithWsp = false;
+      } else {
+        break;
+      }
+    }
+    return { ok: true, endedWithWsp };
+  };
+
+  const readDigits = (): string => {
+    const start = pos;
+    while (pos < len && isDigit(raw[pos] as string)) pos++;
+    return raw.slice(start, pos);
+  };
+
+  const readAlpha = (): string => {
+    const start = pos;
+    while (pos < len && isAlpha(raw[pos] as string)) pos++;
+    return raw.slice(start, pos);
+  };
+
+  if (!skipCfws().ok) return false;
+  let expectedDow = -1;
+  if (pos < len && isAlpha(raw[pos] as string)) {
+    const dowTok = readAlpha().toLowerCase();
+    expectedDow = RFC5322_WEEKDAYS.indexOf(dowTok as (typeof RFC5322_WEEKDAYS)[number]);
+    if (expectedDow < 0) return false;
+    if (!skipCfws().ok || raw[pos] !== ",") return false;
+    pos++;
+    if (!skipCfws().ok) return false;
+  }
+
+  const dayStr = readDigits();
+  if (dayStr.length < 1 || dayStr.length > 2) return false;
+  const day = Number(dayStr);
+  if (!skipCfws().ok) return false;
+
+  const monthTok = readAlpha().toLowerCase();
+  const monthIdx = RFC5322_MONTHS.indexOf(monthTok as (typeof RFC5322_MONTHS)[number]);
+  if (monthIdx < 0) return false;
+  if (!skipCfws().ok) return false;
+
+  const yearDigits = readDigits();
+  if (yearDigits.length < 2) return false;
+  if (!skipCfws().ok) return false;
+
+  let rawYear: string;
+  let hourStr: string;
+  if (raw[pos] === ":") {
+    if (yearDigits.length < 4) return false;
+    rawYear = yearDigits.slice(0, -2);
+    hourStr = yearDigits.slice(-2);
+  } else {
+    rawYear = yearDigits;
+    hourStr = readDigits();
+    if (hourStr.length !== 2) return false;
+    if (!skipCfws().ok || raw[pos] !== ":") return false;
+  }
+
+  pos++;
+  if (!skipCfws().ok) return false;
+  const minStr = readDigits();
+  if (minStr.length !== 2) return false;
+  const afterMin = skipCfws();
+  if (!afterMin.ok) return false;
+
+  let sec = 0;
+  let beforeZone = afterMin;
+  if (raw[pos] === ":") {
+    pos++;
+    if (!skipCfws().ok) return false;
+    const secStr = readDigits();
+    if (secStr.length !== 2) return false;
+    sec = Number(secStr);
+    beforeZone = skipCfws();
+    if (!beforeZone.ok) return false;
+  }
+
+  if (raw[pos] === "+" || raw[pos] === "-") {
+    if (!beforeZone.endedWithWsp) return false;
+    pos++;
+    const tzDigits = readDigits();
+    if (tzDigits.length !== 4) return false;
+    const [tzH, tzM] = [Number(tzDigits.slice(0, 2)), Number(tzDigits.slice(2, 4))];
+    if (tzH > 23 || tzM > 59) return false;
+  } else {
+    const obsZone = readAlpha();
+    if (!RFC5322_OBS_ZONE_RE.test(obsZone)) return false;
+  }
+
+  if (!skipCfws().ok || pos !== len) return false;
+
+  const year = decodeRfc5322Year(rawYear);
+  const hour = Number(hourStr);
+  const min = Number(minStr);
+  if (year < 1900 || hour > 23 || min > 59 || sec > 60) return false;
   const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   const maxDay = monthIdx === 1 && isLeap ? 29 : (RFC5322_MONTH_DAYS[monthIdx] as number);
   if (day < 1 || day > maxDay) return false;
-  if (m[1] !== undefined) {
-    const expectedDow = RFC5322_WEEKDAYS.indexOf(m[1].toLowerCase() as (typeof RFC5322_WEEKDAYS)[number]);
-    if (new Date(Date.UTC(2000 + (year % 400), monthIdx, day)).getUTCDay() !== expectedDow) return false;
-  }
-  if (m[8] !== undefined) {
-    const [tzH, tzM] = [Number(m[8].slice(1, 3)), Number(m[8].slice(3, 5))];
-    if (tzH > 23 || tzM > 59) return false;
+  if (
+    expectedDow >= 0 &&
+    new Date(Date.UTC(2000 + (year % 400), monthIdx, day)).getUTCDay() !== expectedDow
+  ) {
+    return false;
   }
   return true;
 }
