@@ -95,6 +95,9 @@ export const platformKeyAvailable = (deps: AppDeps) => deps.config.model.provide
 
 export type TestModelCheck = Awaited<ReturnType<AppDeps["testModelFor"]>>;
 
+/** The test model's checks that read the keys (dev's unforced test model): a later read of the keys decides again. */
+const readsKeys = new WeakSet<TestModelCheck>();
+
 /**
  * Who answers the agent's model: a provider, `any` when the test model does (it runs any model), null when nothing
  * does. Inside a transaction, `held` gives it and the test model's check, read before it opened.
@@ -105,8 +108,12 @@ export async function answeringProvider(
   held?: { tx: Db; testModel: TestModelCheck },
 ): Promise<CredentialProvider | "any" | null> {
   const testModel = held?.testModel ?? (await deps.testModelFor(payer.workspaceId));
-  if (testModel({ credentialId: payer.credentialId, harnessKind: "model" })) return "any";
   const cred = await credentialOf(held?.tx ?? deps.db, payer);
+  // The check came before the keys were held: where it read them, the key read here decides (the same rule).
+  const answers = readsKeys.has(testModel)
+    ? !cred || cred.revokedAt !== null
+    : testModel({ credentialId: payer.credentialId, harnessKind: "model" });
+  if (answers) return "any";
   if (cred) return cred.revokedAt ? null : cred.provider;
   return platformKeyAvailable(deps) ? "anthropic" : null;
 }
@@ -182,8 +189,10 @@ export async function testModelCheck(
         .where(and(eq(credentials.workspaceId, workspaceId), isNull(credentials.revokedAt)))
     ).map((r) => r.id),
   );
-  return (agent) => {
+  const check = (agent: Pick<AgentRow, "credentialId" | "harnessKind">) => {
     const id = agent.credentialId ?? workspace?.id ?? null;
     return viaApi(agent) && !(id && live.has(id));
   };
+  readsKeys.add(check);
+  return check;
 }

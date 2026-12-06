@@ -258,6 +258,50 @@ describe("back to the model, and an installation with no key of its own", () => 
   );
 });
 
+describe("the test model of a development installation", () => {
+  /**
+   * Development: the test model answers whoever no live key pays for. Lia, on Codex with `gpt-6-luna` saved for the
+   * API, pays with the primary OpenAI key, revoked after the test model was checked and before the keys are held.
+   */
+  async function lia(body: { harness: "model"; model?: string }) {
+    const { config } = server.deps;
+    const installed = config.model;
+    config.model = { provider: "fake", delayMs: 0, forced: false };
+    try {
+      const { client, workspaceId, primary, revoke, create } = await team();
+      const id = await primary("openai");
+      const { id: agentId } = await create("lia", { model: "gpt-6-luna" });
+      await server.deps.db.update(agents).set({ harnessKind: "codex" }).where(eq(agents.id, agentId));
+      const ran = revokedFirst(() => revoke(id));
+      const saved = await client.setAgentRuntime({ workspaceId, agentId, body });
+      expect(ran.yes).toBe(true);
+      return [saved.harness, saved.resolvedModel, (await agentRow(agentId))?.model];
+    } finally {
+      config.model = installed;
+    }
+  }
+
+  test(
+    "back to the model, the saved one stays: the test model runs it, as it does once the key is gone",
+    async () => {
+      expect(await lia({ harness: "model" })).toEqual(["model", "gpt-6-luna", "gpt-6-luna"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "another model of the provider that lost its key is taken: the test model runs it too",
+    async () => {
+      expect(await lia({ harness: "model", model: "gpt-6.2-sol" })).toEqual([
+        "model",
+        "gpt-6.2-sol",
+        "gpt-6.2-sol",
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
 describe("a key revoked while the agent's write is open", () => {
   test(
     "the agent is saved, then the revocation takes it off the key",
