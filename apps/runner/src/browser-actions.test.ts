@@ -1037,3 +1037,55 @@ test.skipIf(!chrome)(
   },
   30_000,
 );
+
+test.skipIf(!chrome)(
+  "fill types nothing when the page's beforeinput moves the focus to another field",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/hop", () =>
+      html(`<input id="asked"><input id="other">
+        <script>
+          document.querySelector('#asked').addEventListener('beforeinput', () => document.querySelector('#other').focus());
+        </script>`),
+    );
+    await open(a, sites.https("site.test", "/hop"));
+    expect(await failure(act(a, { action: "fill", selector: "#asked", text: "zz" }))).toStartWith(
+      "page_changed:",
+    );
+    const t = tap(a, (_method, _code, pass) => pass());
+    const values = await t.run(
+      "JSON.stringify([document.querySelector('#asked').value, document.querySelector('#other').value])",
+    );
+    t.off();
+    expect(JSON.parse(String(values))).toEqual(["", ""]);
+  },
+  30_000,
+);
+
+test.skipIf(!chrome)(
+  "fill's beforeinput in an editor carries the range the text replaces, as Chrome's typing does",
+  async () => {
+    const a = agent();
+    // An editor that inserts the text itself where the event's range says, and cancels the native insertion:
+    // without a range it does nothing, and the browser's own insertion goes in lowercase.
+    sites.page("site.test", "/ranged", () =>
+      html(`<div id="ed" contenteditable="true" style="min-height:20px">old</div>
+        <script>
+          const ed = document.querySelector('#ed');
+          ed.addEventListener('beforeinput', (e) => {
+            const [range] = e.getTargetRanges();
+            if (!range || !ed.contains(range.startContainer)) return;
+            e.preventDefault();
+            ed.textContent = e.data.toUpperCase();
+          });
+        </script>`),
+    );
+    await open(a, sites.https("site.test", "/ranged"));
+    await act(a, { action: "fill", selector: "#ed", text: "hello" });
+    const t = tap(a, (_method, _code, pass) => pass());
+    const text = await t.run("document.querySelector('#ed').textContent");
+    t.off();
+    expect(text).toBe("HELLO");
+  },
+  30_000,
+);

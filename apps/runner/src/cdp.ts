@@ -1870,16 +1870,20 @@ export class CdpBrowser implements BrowserDriver {
         t.doc,
         t.objectId,
         `function (focus, text) {
-          if (this.closest('[inert]')) return false;
-          for (let e = focus; e; e = e.getRootNode().host) if (e.getRootNode().activeElement !== e) return false;
           const editor = (e) => {
             while (!e.matches('input, textarea, select') && e.parentElement && e.parentElement.isContentEditable)
               e = e.parentElement;
             return e; };
           const own = editor(this);
-          let a = focus;
-          if (!this.isContentEditable) while (a && a !== this) a = a.parentElement || a.getRootNode().host;
-          if (!a || (this.isContentEditable && !(a.isContentEditable && editor(a) === own))) return false;
+          // The field is still in this document, the focus still on that node, and that node in the field or its
+          // editor. \`run\` checks it again after anything of the page's that runs in between (an event it sends).
+          const holds = () => {
+            if (!this.isConnected || this.ownerDocument !== document || this.closest('[inert]')) return false;
+            for (let e = focus; e; e = e.getRootNode().host) if (e.getRootNode().activeElement !== e) return false;
+            let a = focus;
+            if (!this.isContentEditable) while (a && a !== this) a = a.parentElement || a.getRootNode().host;
+            return !(!a || (this.isContentEditable && !(a.isContentEditable && editor(a) === own))); };
+          if (!holds()) return false;
           ${run}
           return true; }`,
         [{ objectId: focus }, { value: text }],
@@ -1900,11 +1904,18 @@ export class CdpBrowser implements BrowserDriver {
     if (!text) return;
     // The text goes in the same call that finds the focus still in the field: no script of the page runs
     // between the check and the typing to move the focus elsewhere (another field, an iframe of another site).
-    // Chrome's editing command does not send `beforeinput`: it goes first, as typing would send it, and a page
-    // that cancels it (a field that refuses digits, an editor that inserts the text itself) keeps its say.
+    // Chrome's editing command does not send `beforeinput`: it goes first, as typing would send it, with the
+    // range the text will replace in an editor (a field's is empty, as Chrome's own), and a page that cancels it
+    // (a field that refuses digits, an editor that inserts the text itself) keeps its say. Its listeners may
+    // move the focus: the check runs again right before the text goes.
     const typed = await focused(
-      `const before = new InputEvent('beforeinput', { inputType: 'insertText', data: text, bubbles: true, cancelable: true, composed: true });
+      `const root = this.getRootNode();
+          const selection = root.getSelection ? root.getSelection() : getSelection();
+          const targetRanges = this.isContentEditable && selection && selection.rangeCount
+            ? [new StaticRange(selection.getRangeAt(0))] : [];
+          const before = new InputEvent('beforeinput', { inputType: 'insertText', data: text, targetRanges, bubbles: true, cancelable: true, composed: true });
           if (!focus.dispatchEvent(before)) return true;
+          if (!holds()) return false;
           if (!document.execCommand('insertText', false, text)) return 'unsupported';`,
       text,
     );
