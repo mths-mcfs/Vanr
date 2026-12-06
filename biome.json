@@ -12,7 +12,8 @@
       "scripts/**",
       "*.json",
       "!**/dist",
-      "!packages/client/src/contract-schemas.ts"
+      "!packages/client/src/contract-schemas.ts",
+      "!packages/engine/drizzle/meta/*_snapshot.json"
     ]
   },
   "formatter": {

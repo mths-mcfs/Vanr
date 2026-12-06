@@ -49,7 +49,8 @@
     "./work-state": "./src/work-state.ts"
   },
   "scripts": {
-    "db:generate": "drizzle-kit generate"
+    "db:generate": "bun run scripts/db-generate.ts",
+    "db:compact-snapshots": "bun run scripts/compact-snapshots.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "0.135.0",
