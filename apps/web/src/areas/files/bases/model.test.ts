@@ -175,6 +175,9 @@ describe("filters and groups", () => {
       "2026-12-01: 0 of 7",
       "null: 0 of 2",
     ]);
+    // A time with an offset is on the server's UTC day: its rows join that count, with no heading of their own.
+    const late = row({ p: { start: "2026-11-01T00:30:00+02:00" } });
+    expect(shape(def("date"), [late], [{ key: "2026-10-31", count: 100 }])).toEqual(["2026-10-31: 1 of 100"]);
     // A group the server counted none of is not made up, and a checkbox keeps its two.
     expect(shape(def("text"), [], [{ key: "gone", count: 0 }])).toEqual([]);
     expect(shape(def("checkbox"), [], [{ key: "true", count: 3 }])).toEqual([

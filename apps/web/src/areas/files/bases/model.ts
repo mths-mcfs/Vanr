@@ -13,7 +13,7 @@ import type {
   BaseViewConfig,
 } from "@vanr/contract";
 import { keyBetween } from "@vanr/engine/bases/position";
-import { filterKind, OPS_BY_KIND } from "@vanr/engine/bases/view";
+import { dayOfText, filterKind, OPS_BY_KIND } from "@vanr/engine/bases/view";
 import { previewFormula } from "@vanr/engine/formula";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
 import { typeName } from "@vanr/engine/formula/values";
@@ -386,7 +386,8 @@ export function groupKeyOf(def: BasePropDef, row: BaseRow): string | null {
     case "date": {
       if (def.type === "created_time" || def.type === "edited_time") return String(value).slice(0, 10);
       const start = typeof value === "object" && value !== null && "start" in value ? value.start : null;
-      return typeof start === "string" ? start.slice(0, 10) : null;
+      // The day the server groups by: a time with an offset falls on the UTC day of its instant.
+      return typeof start === "string" ? dayOfText(start) : null;
     }
     case "number":
       return typeof value === "number" ? String(value) : null;
