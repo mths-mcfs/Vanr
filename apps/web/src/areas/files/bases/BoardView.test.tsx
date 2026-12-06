@@ -459,6 +459,31 @@ describe("two moves on their way at once", () => {
     reads.release();
     panelRow.release();
   });
+
+  test("of one card saved once, then moved to another column (refused) and on within it: the column goes along", async () => {
+    const board = await openBoard();
+    await board.keys("Fold", " {ArrowRight} ");
+    await waitFor(() => expect(stored(board, "Fold")).toBe("doing"));
+    await waitFor(() => expect(board.column("Doing")).toEqual(["Fold"]));
+    const sending = board.server.hold("updateBaseRow");
+    await board.keys("Fold", " {ArrowRight} ");
+    await waitFor(() => expect(board.updates()).toHaveLength(2));
+    await board.keys("Fold", " {ArrowDown} ");
+    // Made on the Done the board showed, not on the Doing the server last gave back.
+    expect(board.column("Done")).toEqual(["Dry", "Fold"]);
+    board.server.force("updateBaseRow", failed, 1);
+    sending.release();
+    await waitFor(() => expect(board.updates()).toHaveLength(3));
+    expect(board.updates()[2]).toEqual({
+      rowId: board.id("Fold"),
+      props: { status: "done" },
+      afterId: board.id("Dry"),
+      beforeId: undefined,
+    });
+    await waitFor(() => expect(stored(board, "Fold")).toBe("done"));
+    await waitFor(() => expect(board.column("Done")).toEqual(["Dry", "Fold"]));
+    expect(board.column("Doing")).toEqual([]);
+  });
 });
 
 describe("a board that can't keep both", () => {

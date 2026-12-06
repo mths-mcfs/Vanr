@@ -203,10 +203,8 @@ export function useSaveRow(workspaceId: string, baseId: string) {
               if (each.id === row.id) found = found === undefined ? each : fresher(found, each);
         return found;
       };
-      const latest = () => {
-        const known = newest.get(row.id);
-        return known !== undefined && known.version >= row.version ? known : row;
-      };
+      // On a tie the row given wins: it is the server's copy, or what a save showed over it.
+      const latest = () => fresher(row, newest.get(row.id));
       // The change shows over the newest copy of the row. A copy newer than the one kept came from the
       // server (the rows asked again, or a live change) before any save showed something over it: that
       // is where the row is now, even when the copy this save was made from (a row panel's) is older.
@@ -236,10 +234,10 @@ export function useSaveRow(workspaceId: string, baseId: string) {
       const moved = patch.afterId != null || patch.beforeId != null;
       const send = async (): Promise<BaseRow | null> => {
         const current = latest();
-        // Only what the card showed when it was moved: a column the server has since changed, or an
-        // edit that isn't a move, stays out.
+        // Only what the card showed when it was moved (the row the board gave): a column the server has
+        // since changed, or an edit that isn't a move, stays out.
         const carried = Object.entries((moved && refused.get(row.id)) || {}).filter(
-          ([key, value]) => patch.props?.[key] === undefined && same(before.props[key], value),
+          ([key, value]) => patch.props?.[key] === undefined && same(row.props[key], value),
         );
         if (moved) refused.delete(row.id);
         const body =
