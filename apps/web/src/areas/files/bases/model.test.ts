@@ -147,6 +147,70 @@ describe("filters and groups", () => {
     const counts = Object.entries({ gone: 4, b: 1 }).map(([key, count]) => ({ key, count }));
     expect(shape(status, rows, counts)).toEqual(["a: 0 of 0", "b: 2 of 2", "null: 1 of 4"]);
     expect(shape(def("number"), [row({ p: 1.5 })], [{ key: "1.50", count: 9 }])).toEqual(["1.5: 1 of 9"]);
+    // A free value with no row among the first ones the server sent is still a group, after the others.
+    const free = { key: "late", count: 3 };
+    expect(shape(def("text"), [row({ p: "early" })], [{ key: "early", count: 5 }, free])).toEqual([
+      "early: 1 of 5",
+      "late: 0 of 3",
+    ]);
+    expect(
+      shape(
+        def("number"),
+        [row({ p: 1 })],
+        [
+          { key: "1", count: 2 },
+          { key: "2.50", count: 4 },
+        ],
+      ),
+    ).toEqual(["1: 1 of 2", "2.5: 0 of 4"]);
+    const people = [{ key: "person:usr_ana", count: 2 }];
+    expect(shape(def("person"), [], people)).toEqual(["person:usr_ana: 0 of 2"]);
+    const days = [
+      { key: "2026-11-01", count: 1 },
+      { key: "2026-12-01", count: 7 },
+      { key: null, count: 2 },
+    ];
+    expect(shape(def("date"), [row({ p: { start: "2026-11-01T10:00:00Z" } })], days)).toEqual([
+      "2026-11-01: 1 of 1",
+      "2026-12-01: 0 of 7",
+      "null: 0 of 2",
+    ]);
+    // A time with an offset is on the server's UTC day: its rows join that count, with no heading of their own.
+    const late = row({ p: { start: "2026-11-01T00:30:00+02:00" } });
+    expect(shape(def("date"), [late], [{ key: "2026-10-31", count: 100 }])).toEqual(["2026-10-31: 1 of 100"]);
+    // The database rounds to microseconds: this instant is November 1st's first, in UTC.
+    const rounded = row({ p: { start: "2026-11-01T01:59:59.9999999+02:00" } });
+    expect(shape(def("date"), [rounded], [{ key: "2026-11-01", count: 1 }])).toEqual(["2026-11-01: 1 of 1"]);
+    const kept = row({ p: { start: "2026-11-01T01:59:59.9999994+02:00" } });
+    expect(groupKeyOf(def("date"), kept)).toBe("2026-10-31");
+    // It reads the fraction as a double first, and a second's last instant can be another year's first.
+    const close = row({ p: { start: "2026-11-01T01:59:59.99999949999999999+02:00" } });
+    expect(groupKeyOf(def("date"), close)).toBe("2026-11-01");
+    const short = row({ p: { start: "2026-11-01T01:59:59.9999994999+02:00" } });
+    expect(groupKeyOf(def("date"), short)).toBe("2026-10-31");
+    expect(groupKeyOf(def("date"), row({ p: { start: "9999-12-31T23:59:59.9999995Z" } }))).toBe(
+      "10000-01-01",
+    );
+    // Its year has no zero: the UTC day before 0001-01-01 is in 1 BC, written 0001.
+    expect(groupKeyOf(def("date"), row({ p: { start: "0001-01-01T00:30:00+01:00" } }))).toBe("0001-12-31");
+    const bc = row({ p: { start: "0001-01-01T00:30:59.9999995+01:00" } });
+    expect(shape(def("date"), [bc], [{ key: "0001-12-31", count: 1 }])).toEqual(["0001-12-31: 1 of 1"]);
+    // A yes-or-no formula that failed is no, as the server groups it.
+    const boolean = def("formula", {
+      formula: { expression: '1 / prop("Divisor") > 0', resultType: "boolean" },
+    });
+    const failed = row({}, { p: { err: "division_by_zero" } });
+    expect(shape(boolean, [failed], [{ key: "false", count: 1 }])).toEqual(["false: 1 of 1"]);
+    // A formula that gives one person groups by that person.
+    const formula = def("formula", { formula: { expression: 'prop("Creator")', resultType: "person" } });
+    const own = row({}, { p: { type: "person", id: "usr_ana" } });
+    expect(shape(formula, [own], [{ key: "person:usr_ana", count: 1 }])).toEqual(["person:usr_ana: 1 of 1"]);
+    // A group the server counted none of is not made up, and a checkbox keeps its two.
+    expect(shape(def("text"), [], [{ key: "gone", count: 0 }])).toEqual([]);
+    expect(shape(def("checkbox"), [], [{ key: "true", count: 3 }])).toEqual([
+      "true: 0 of 3",
+      "false: 0 of 0",
+    ]);
     let reads = 0;
     const read = { get: (_: object, key: string) => (key === "p" ? ++reads : undefined) };
     const many = Array.from({ length: 1800 }, () => row(new Proxy({}, read)));

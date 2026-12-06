@@ -16,7 +16,7 @@ import { keyBetween } from "@vanr/engine/bases/position";
 import { filterKind, OPS_BY_KIND } from "@vanr/engine/bases/view";
 import { previewFormula } from "@vanr/engine/formula";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
-import { typeName } from "@vanr/engine/formula/values";
+import { parseIso, typeName } from "@vanr/engine/formula/values";
 import type { PropDef } from "@vanr/engine/props";
 
 export type Names = (actor: ActorRef) => string;
@@ -370,23 +370,42 @@ export function previewOf(
 /** The type's key for "Result: …" (list<number> is a list). */
 export const typeKey = (type: string) => (type.startsWith("list") ? "list" : type);
 
+/**
+ * The day the database puts a date's text on: a day as written, or the UTC day of a time's instant. It reads
+ * a second's fraction as a double and rounds it to microseconds (half to even), so .9999995 is the next
+ * second, which can be the next day. Its year has no zero: 1 BC is 0001, and past 9999 it takes more digits.
+ */
+function serverDay(text: string): string | null {
+  if (!text.includes("T")) return text.slice(0, 10);
+  const fraction = /:\d{2}\.(\d+)/.exec(text)?.[1];
+  const carry = fraction !== undefined && Number(`0.${fraction}`) * 1e6 >= 999_999.5;
+  const at = parseIso(text.replace(/\.\d+/, ""));
+  if (at === null) return null;
+  const utc = new Date(at.ms + (carry ? 1000 : 0));
+  const year = utc.getUTCFullYear();
+  const [month, day] = [utc.getUTCMonth() + 1, utc.getUTCDate()].map((n) => String(n).padStart(2, "0"));
+  return `${String(year <= 0 ? 1 - year : year).padStart(4, "0")}-${month}-${day}`;
+}
+
 /** The group a row falls in, as the server keys it. No value is null. */
 export function groupKeyOf(def: BasePropDef, row: BaseRow): string | null {
-  const value = rawCell(def, row);
-  if (def.type === "creator" || def.type === "editor")
-    return isActor(value) ? `${value.type}:${value.id}` : null;
-  if (computedError(value) !== null) return null;
+  const raw = rawCell(def, row);
+  if (def.type === "creator" || def.type === "editor") return isActor(raw) ? `${raw.type}:${raw.id}` : null;
+  // A formula that failed has no value, and goes where no value goes: a checkbox's under false.
+  const value = computedError(raw) === null ? raw : null;
   switch (filterKind(def as PropDef)) {
     case "checkbox":
       return value === true ? "true" : "false";
     case "person": {
-      const first = Array.isArray(value) ? value[0] : undefined;
+      // A formula can give one actor, not a list of them.
+      const first = Array.isArray(value) ? value[0] : value;
       return isActor(first) ? `${first.type}:${first.id}` : null;
     }
     case "date": {
       if (def.type === "created_time" || def.type === "edited_time") return String(value).slice(0, 10);
       const start = typeof value === "object" && value !== null && "start" in value ? value.start : null;
-      return typeof start === "string" ? start.slice(0, 10) : null;
+      // The day the server groups by: a time with an offset falls on the UTC day of its instant.
+      return typeof start === "string" ? serverDay(start) : null;
     }
     case "number":
       return typeof value === "number" ? String(value) : null;
@@ -484,7 +503,8 @@ export type RowGroup = { key: string | null; rows: BaseRow[]; total: number };
 
 /**
  * The groups of a view: each key in order (a choice's options first, then "none"), with its rows. `counts` is
- * what the server counted in each, when it sent only the first rows of some.
+ * what the server counted in each, when it sent only the first rows of some; a free value counted there but
+ * with no row among those comes after the others, empty of rows.
  */
 export function groupRows(
   def: BasePropDef,
@@ -508,8 +528,11 @@ export function groupRows(
   }
   for (const { key, count } of counts) {
     // The database keeps the zeros a number was written with: 1.50 is the group 1.5.
-    const group = groupOf(key !== null && isNumeric(def) ? String(Number(key)) : key);
+    const own = key !== null && isNumeric(def) ? String(Number(key)) : key;
+    const group = groupOf(own);
     if (group !== undefined) group.total += count;
+    // A free value past the first rows the server sent still has its group, with none of its rows here.
+    else if (count > 0) groups.set(own, { key: own, rows: [], total: count });
   }
   for (const group of groups.values()) group.total = Math.max(group.total, group.rows.length);
   return [...groups.values()];
