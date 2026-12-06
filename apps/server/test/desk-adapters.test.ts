@@ -849,6 +849,27 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           ].join("\r\n"),
         },
         {
+          label: "malformed-foreign-preamble-ignored",
+          auth: [
+            "Authentication-Results: foreign.relay (unclosed comment; dmarc=pass",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
+          label: "malformed-quoted-foreign-preamble-ignored",
+          auth: [
+            'Authentication-Results: "foreign.relay" (unclosed comment',
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
+          label: "valid-leap-date-and-weekday-received",
+          auth: [
+            "Received: by 127.0.0.1 with LMTP; Thu, 29 Feb 2024 12:00:00 +0000",
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
           label: "explicit-v1-method",
           auth: "Authentication-Results: mx.test; dmarc/1=pass header.from=client.test",
         },
@@ -939,6 +960,18 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         "Authentication-Results: mx.test 1 extra; dmarc=pass header.from=client.test",
         'Authentication-Results: " mx.test "; dmarc=pass header.from=client.test',
         'Authentication-Results: mx.test; dmarc=pass "unclosed',
+        [
+          "Authentication-Results: mx.test (unclosed comment; dmarc=pass header.from=client.test",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Authentication-Results: (unclosed comment",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Authentication-Results: garbage (unclosed comment",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
         "Authentication-Results: mx.test; dmarc=pass action=none header.from=client.test",
         "Authentication-Results: sub.mx.test; dmarc=pass header.from=client.test",
         'Authentication-Results: mx.test; dkim=pass header.d=client.test; dmarc=fail reason="policy reject" header.from=client.test',
@@ -986,6 +1019,26 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
         [
           "Received: by 127.0.0.1 (unclosed with LMTP; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 with LMTP; 31 Apr 2026 12:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 with LMTP; 29 Feb 2025 12:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 with LMTP; 30 Feb 2026 12:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 with LMTP; 31 Nov 2026 12:00:00 +0000",
+          "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+        ].join("\r\n"),
+        [
+          "Received: by 127.0.0.1 with LMTP; Mon, 28 May 2026 05:02:38 +0000",
           "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
         ].join("\r\n"),
         [
@@ -1114,7 +1167,99 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
-    // Fastmail rejects public IP in from comment, non-LMTP hops, and foreign authserv-id.
+    // Fastmail: full 4-hop Cyrus -> LMTPProxy -> Postfix -> Authentication Milter chain with split A-R headers -> authenticates!
+    const fastmailFull4Hop = [
+      "Received: from compute4.internal (compute4.nyi.internal [10.202.2.44])",
+      "  by sloti2d1t19 (Cyrus 3.1.6-731-g19d3b16-fmstable-20190627v1) with LMTPA;",
+      "  Thu, 28 May 2026 05:02:38 +0000",
+      "Received: from phl-mx-04.messagingengine.com ([10.202.2.201])",
+      "  by lmtpproxy1.nyi.internal (LMTPProxy) with LMTP;",
+      "  Thu, 28 May 2026 05:02:37 +0000",
+      "Received: from phl-mx-04.messagingengine.com (localhost [127.0.0.1])",
+      "  by mailmx.nyi.internal (Postfix) with ESMTP id 1A2B3C4D5E;",
+      "  Thu, 28 May 2026 05:02:36 +0000",
+      "Received: from mailmx.nyi.internal (localhost [127.0.0.1])",
+      "  by phl-mx-04.messagingengine.com (Authentication Milter) with ESMTP id 1A2B3C4D5E;",
+      "  Thu, 28 May 2026 05:02:35 +0000",
+      "Authentication-Results: phl-mx-04.messagingengine.com; x-ptr=pass x-ptr-helo=mail.customer.example",
+      "Authentication-Results: phl-mx-04.messagingengine.com; bimi=skipped (DMARC Policy is not at enforcement)",
+      "Authentication-Results: phl-mx-04.messagingengine.com; arc=none (no signatures found)",
+      "Authentication-Results: phl-mx-04.messagingengine.com;",
+      "  dkim=pass (2048-bit rsa key sha256) header.d=customer.example header.i=@customer.example header.b=AbCdEfGh header.a=rsa-sha256 header.s=s1 x-bits=2048;",
+      "  dmarc=pass (p=reject, sp=reject, d=none) header.from=customer.example;",
+      "  spf=pass smtp.mailfrom=joao@customer.example",
+      "Received: from mail.customer.example (mail.customer.example [198.51.100.1])",
+      "  by mailmx.nyi.internal (Postfix) with ESMTPS id 1A2B3C4D5E;",
+      "  Thu, 28 May 2026 05:02:34 +0000",
+    ].join("\r\n");
+    expect(check("fastmail", fastmailFull4Hop)).toBe(true);
+    // Fastmail: observed variant with slotsi*, short MX `from phl-mx-04`, and omitted `with` on LMTPProxy & Authentication Milter.
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from stl-compute-02.internal (stl-compute-02.internal [10.204.2.62])",
+          "  by slotsi01m71 (Cyrus 3.10.0) with LMTPA; Thu, 28 May 2026 05:02:38 +0000",
+          "Received: from phl-mx-04 ([10.202.2.203]) by stl-compute-02.internal (LMTPProxy); Thu, 28 May 2026 05:02:37 +0000",
+          "Received: from phl-mx-04.messagingengine.com (localhost [127.0.0.1]) by mailmx.phl.internal (Postfix) with ESMTP id 9988; Thu, 28 May 2026 05:02:36 +0000",
+          "Received: from mailmx.phl.internal (localhost [127.0.0.1]) by phl-mx-04.messagingengine.com (Authentication Milter) id 9988; Thu, 28 May 2026 05:02:35 +0000",
+          "Authentication-Results: phl-mx-04.messagingengine.com; x-ptr=pass",
+          "Authentication-Results: phl-mx-04.messagingengine.com; dkim=pass header.d=customer.example x-bits=2048",
+          "Received: from mailfhigh.phl.internal (phl-outbound-01.internal [10.202.2.181]) by mailmx.phl.internal (Postfix) with ESMTP id 9987; Thu, 28 May 2026 05:02:34 +0000",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
+    // Fastmail rejects public IP anywhere in the 4-hop chain, forged results after the next hop post-milter (including internal-only mail),
+    // mismatched milter authserv-id, non-loopback milter hops, non-LMTP Cyrus slots, and foreign authserv-id.
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from compute4.internal (compute4.nyi.internal [10.202.2.44])",
+          "  by sloti2d1t19 (Cyrus 3.1.6) with LMTPA; Thu, 28 May 2026 05:02:38 +0000",
+          "Received: from phl-mx-04.messagingengine.com ([198.51.100.2])",
+          "  by lmtpproxy1.nyi.internal (LMTPProxy) with LMTP; Thu, 28 May 2026 05:02:37 +0000",
+          "Received: from phl-mx-04.messagingengine.com (localhost [127.0.0.1])",
+          "  by mailmx.nyi.internal (Postfix) with ESMTP id 1A2B; Thu, 28 May 2026 05:02:36 +0000",
+          "Received: from mailmx.nyi.internal (localhost [127.0.0.1])",
+          "  by phl-mx-04.messagingengine.com (Authentication Milter) with ESMTP id 1A2B; Thu, 28 May 2026 05:02:35 +0000",
+          "Authentication-Results: phl-mx-04.messagingengine.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from compute4.internal (compute4.nyi.internal [10.202.2.44]) by sloti2d1t19 (Cyrus 3.1.6) with LMTPA; Thu, 28 May 2026 05:02:38 +0000",
+          "Received: from phl-mx-04.messagingengine.com ([10.202.2.201]) by lmtpproxy1.nyi.internal (LMTPProxy) with LMTP; Thu, 28 May 2026 05:02:37 +0000",
+          "Received: from phl-mx-04.messagingengine.com (localhost [127.0.0.1]) by mailmx.nyi.internal (Postfix) with ESMTP id 1A2B; Thu, 28 May 2026 05:02:36 +0000",
+          "Received: from mailmx.nyi.internal (localhost [127.0.0.1]) by phl-mx-04.messagingengine.com (Authentication Milter) with ESMTP id 1A2B; Thu, 28 May 2026 05:02:35 +0000",
+          "Authentication-Results: phl-mx-04.messagingengine.com; x-ptr=pass",
+          "Received: from mailfhigh.phl.internal (phl-outbound-01.internal [10.202.2.181]) by mailmx.phl.internal (Postfix) with ESMTP id 1A2A; Thu, 28 May 2026 05:02:34 +0000",
+          "Authentication-Results: phl-mx-04.messagingengine.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from compute4.internal (compute4.nyi.internal [10.202.2.44]) by sloti2d1t19 (Cyrus 3.1.6) with LMTPA; Thu, 28 May 2026 05:02:38 +0000",
+          "Received: from mailmx.nyi.internal (localhost [127.0.0.1]) by phl-mx-04.messagingengine.com (Authentication Milter) with ESMTP id 1A2B; Thu, 28 May 2026 05:02:35 +0000",
+          "Authentication-Results: other-mx.messagingengine.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "fastmail",
+        [
+          "Received: from mailmx.nyi.internal ([10.202.2.201]) by phl-mx-04.messagingengine.com (Authentication Milter) with ESMTP id 1A2B; Thu, 28 May 2026 05:02:35 +0000",
+          "Authentication-Results: phl-mx-04.messagingengine.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
     expect(
       check(
         "fastmail",
@@ -1160,6 +1305,54 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
+    // Outlook: exact published Exchange Online 3-hop IPv6 + outlook.office365.com delivery trace -> authenticates!
+    const outlookPublishedTrace = [
+      "Received: from AM7PR03MB6165.eurprd03.prod.outlook.com (::1) by AS4PR03MB8554.eurprd03.prod.outlook.com with HTTPS; Thu, 28 May 2026 05:02:38 +0000",
+      "Received: from BN1PR14CA0025.namprd14.prod.outlook.com (2603:10b6:408:e3::30) by AM7PR03MB6165.eurprd03.prod.outlook.com (2603:10a6:20b:141::24) with Microsoft SMTP Server (version=TLS1_2, cipher=TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) id 15.21.71.12; Thu, 28 May 2026 05:02:37 +0000",
+      "Received: from BN3PEPF0000B06D.namprd21.prod.outlook.com (2603:10b6:408:e3:cafe::8d) by BN1PR14CA0025.outlook.office365.com (2603:10b6:408:e3::30) with Microsoft SMTP Server (version=TLS1_3, cipher=TLS_AES_256_GCM_SHA384) id 15.21.71.13 via Frontend Transport; Thu, 28 May 2026 05:02:31 +0000",
+      "Authentication-Results: spf=pass (sender IP is 194.63.252.55) smtp.mailfrom=dj-leo.no; dkim=pass (signature was verified) header.d=dj-leo.no;dmarc=pass action=none header.from=dj-leo.no;compauth=pass reason=100",
+      "Received-SPF: Pass (protection.outlook.com: domain of dj-leo.no designates 194.63.252.55 as permitted sender)",
+      "Received: from smtp.domeneshop.no (194.63.252.55) by BN3PEPF0000B06D.mail.protection.outlook.com (10.167.243.72) with Microsoft SMTP Server (version=TLS1_3, cipher=TLS_AES_256_GCM_SHA384) id 15.21.71.13 via Frontend Transport; Thu, 28 May 2026 05:02:31 +0000",
+    ].join("\r\n");
+    expect(check("outlook", outlookPublishedTrace, null, "outlook.office365.com", "leo@dj-leo.no")).toBe(
+      true,
+    );
+    // Outlook: EU Exchange Online IPv6 prefix (2a01:111:f400::/38) and bare outlook.office365.com pass; out-of-range prefixes fail!
+    expect(
+      check(
+        "outlook",
+        [
+          "Received: from DB8PR03CA0001.eurprd03.prod.outlook.com (2a01:111:f400:7c00::1) by outlook.office365.com (2a01:111:f7ff::1) with Microsoft SMTP Server id 15.21.71.12; Thu, 28 May 2026 05:02:37 +0000",
+          "Authentication-Results: spf=pass smtp.mailfrom=customer.example; dmarc=pass action=none header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
+    for (const badV6 of ["2001:db8::1", "2603:1100::1", "2a01:111:f800::1", "2a01:111:f3ff::1"]) {
+      expect(
+        check(
+          "outlook",
+          [
+            `Received: from BN1PR14CA0025.namprd14.prod.outlook.com (${badV6}) by AM7PR03MB6165.eurprd03.prod.outlook.com (2603:10a6:20b:141::24) with Microsoft SMTP Server id 15.21.71.12; Thu, 28 May 2026 05:02:37 +0000`,
+            "Authentication-Results: spf=pass smtp.mailfrom=customer.example; dmarc=pass action=none header.from=customer.example",
+          ].join("\r\n"),
+        ),
+      ).toBe(false);
+    }
+    // Outlook: stops at external ingress Received hop so forged EOP header below it is NEVER trusted!
+    expect(
+      check(
+        "outlook",
+        [
+          "Received: from AM7PR03MB6165.eurprd03.prod.outlook.com (::1) by AS4PR03MB8554.eurprd03.prod.outlook.com with HTTPS; Thu, 28 May 2026 05:02:38 +0000",
+          "Received: from BN1PR14CA0025.namprd14.prod.outlook.com (2603:10b6:408:e3::30) by AM7PR03MB6165.eurprd03.prod.outlook.com (2603:10a6:20b:141::24) with Microsoft SMTP Server id 15.21.71.12; Thu, 28 May 2026 05:02:37 +0000",
+          "Received: from smtp.domeneshop.no (194.63.252.55) by BN3PEPF0000B06D.mail.protection.outlook.com (10.167.243.72) with Microsoft SMTP Server id 15.21.71.13 via Frontend Transport; Thu, 28 May 2026 05:02:31 +0000",
+          "Authentication-Results: spf=pass smtp.mailfrom=dj-leo.no; dmarc=pass action=none header.from=dj-leo.no",
+        ].join("\r\n"),
+        null,
+        "outlook.office365.com",
+        "leo@dj-leo.no",
+      ),
+    ).toBe(false);
     // Outlook: explicit *.protection.outlook.com below verified internal Exchange Online hop -> authenticates!
     expect(
       check(
@@ -1170,7 +1363,8 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
-    // Outlook: rejects dmarc=fail, unverified/external Received hops, and foreign authserv-id; ignores malformed foreign above EOP result.
+    // Outlook: rejects dmarc=fail, unverified/external Received hops, non-Exchange outlook.com hosts, and foreign authserv-id;
+    // ignores malformed foreign headers (including malformed foreign preamble!) above EOP result.
     expect(
       check(
         "outlook",
@@ -1205,6 +1399,15 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       ),
     ).toBe(false);
     expect(
+      check(
+        "outlook",
+        [
+          "Received: from evil.outlook.com (10.167.241.36) by mbx1.prod.exchangelabs.com with Microsoft SMTP Server id 15.20.1; Sat, 05 Dec 2026 21:00:00 +0000",
+          "Authentication-Results: spf=pass smtp.mailfrom=customer.example; dmarc=pass action=none header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
+    expect(
       check("outlook", "Authentication-Results: evil.example; dmarc=pass header.from=customer.example"),
     ).toBe(false);
     expect(
@@ -1216,5 +1419,165 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
+    expect(
+      check(
+        "outlook",
+        [
+          "Authentication-Results: foreign.relay (unclosed comment; dmarc=pass",
+          "Authentication-Results: spf=pass smtp.mailfrom=customer.example; dmarc=pass action=none header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
+
+    // RFC 5322 §3.3 real calendar date & weekday validation in Received trace dates.
+    for (const validDate of [
+      "Thu, 28 May 2026 05:02:38 +0000",
+      "28 May 2026 05:02:38 +0000",
+      "Thu, 29 Feb 2024 12:00:00 +0000",
+      "Tue, 29 Feb 2000 12:00:00 +0000",
+    ]) {
+      expect(
+        check(
+          "other",
+          [
+            `Received: by mx.test with LMTP; ${validDate}`,
+            "Authentication-Results: mx.test; dmarc=pass header.from=customer.example",
+          ].join("\r\n"),
+          "mx.test",
+        ),
+      ).toBe(true);
+    }
+    for (const badDate of [
+      "31 Apr 2026 12:00:00 +0000",
+      "31 Nov 2026 12:00:00 +0000",
+      "29 Feb 2025 12:00:00 +0000",
+      "30 Feb 2026 12:00:00 +0000",
+      "29 Feb 2100 12:00:00 +0000",
+      "Mon, 28 May 2026 05:02:38 +0000",
+      "Fri, 29 Feb 2024 12:00:00 +0000",
+    ]) {
+      expect(
+        check(
+          "other",
+          [
+            `Received: by mx.test with LMTP; ${badDate}`,
+            "Authentication-Results: mx.test; dmarc=pass header.from=customer.example",
+          ].join("\r\n"),
+          "mx.test",
+        ),
+      ).toBe(false);
+    }
   });
+
+  test(
+    "Fastmail 4-hop chain & Outlook published IPv6 delivery trace authenticate end-to-end (threading + allowlisted auto-reply)",
+    async () => {
+      const cases = [
+        {
+          preset: "fastmail" as const,
+          sender: "joao@customer.example",
+          validAuth: [
+            "Received: from compute4.internal (compute4.nyi.internal [10.202.2.44])",
+            "  by sloti2d1t19 (Cyrus 3.1.6-731-g19d3b16-fmstable-20190627v1) with LMTPA;",
+            "  Thu, 28 May 2026 05:02:38 +0000",
+            "Received: from phl-mx-04.messagingengine.com ([10.202.2.201])",
+            "  by lmtpproxy1.nyi.internal (LMTPProxy) with LMTP;",
+            "  Thu, 28 May 2026 05:02:37 +0000",
+            "Received: from phl-mx-04.messagingengine.com (localhost [127.0.0.1])",
+            "  by mailmx.nyi.internal (Postfix) with ESMTP id 1A2B3C4D5E;",
+            "  Thu, 28 May 2026 05:02:36 +0000",
+            "Received: from mailmx.nyi.internal (localhost [127.0.0.1])",
+            "  by phl-mx-04.messagingengine.com (Authentication Milter) with ESMTP id 1A2B3C4D5E;",
+            "  Thu, 28 May 2026 05:02:35 +0000",
+            "Authentication-Results: phl-mx-04.messagingengine.com; x-ptr=pass x-ptr-helo=mail.customer.example",
+            "Authentication-Results: phl-mx-04.messagingengine.com; bimi=skipped",
+            "Authentication-Results: phl-mx-04.messagingengine.com; arc=none",
+            "Authentication-Results: phl-mx-04.messagingengine.com; dkim=pass header.d=customer.example x-bits=2048; dmarc=pass header.from=customer.example; spf=pass smtp.mailfrom=joao@customer.example",
+            "Received: from mail.customer.example (mail.customer.example [198.51.100.1])",
+            "  by mailmx.nyi.internal (Postfix) with ESMTPS id 1A2B3C4D5E;",
+            "  Thu, 28 May 2026 05:02:34 +0000",
+          ].join("\r\n"),
+          spoofAuth: [
+            "Received: from compute4.internal (compute4.nyi.internal [198.51.100.2])",
+            "  by sloti2d1t19 (Cyrus 3.1.6) with LMTPA; Thu, 28 May 2026 05:02:38 +0000",
+            "Authentication-Results: phl-mx-04.messagingengine.com; dmarc=pass header.from=customer.example",
+          ].join("\r\n"),
+        },
+        {
+          preset: "outlook" as const,
+          sender: "leo@dj-leo.no",
+          validAuth: [
+            "Received: from AM7PR03MB6165.eurprd03.prod.outlook.com (::1) by AS4PR03MB8554.eurprd03.prod.outlook.com with HTTPS; Thu, 28 May 2026 05:02:38 +0000",
+            "Received: from BN1PR14CA0025.namprd14.prod.outlook.com (2603:10b6:408:e3::30) by AM7PR03MB6165.eurprd03.prod.outlook.com (2603:10a6:20b:141::24) with Microsoft SMTP Server (version=TLS1_2, cipher=TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) id 15.21.71.12; Thu, 28 May 2026 05:02:37 +0000",
+            "Received: from BN3PEPF0000B06D.namprd21.prod.outlook.com (2603:10b6:408:e3:cafe::8d) by BN1PR14CA0025.outlook.office365.com (2603:10b6:408:e3::30) with Microsoft SMTP Server (version=TLS1_3, cipher=TLS_AES_256_GCM_SHA384) id 15.21.71.13 via Frontend Transport; Thu, 28 May 2026 05:02:31 +0000",
+            "Authentication-Results: spf=pass (sender IP is 194.63.252.55) smtp.mailfrom=dj-leo.no; dkim=pass (signature was verified) header.d=dj-leo.no;dmarc=pass action=none header.from=dj-leo.no;compauth=pass reason=100",
+            "Received-SPF: Pass (protection.outlook.com: domain of dj-leo.no designates 194.63.252.55 as permitted sender)",
+            "Received: from smtp.domeneshop.no (194.63.252.55) by BN3PEPF0000B06D.mail.protection.outlook.com (10.167.243.72) with Microsoft SMTP Server (version=TLS1_3, cipher=TLS_AES_256_GCM_SHA384) id 15.21.71.13 via Frontend Transport; Thu, 28 May 2026 05:02:31 +0000",
+          ].join("\r\n"),
+          spoofAuth: [
+            "Received: from BN1PR14CA0025.namprd14.prod.outlook.com (2001:db8::1) by AM7PR03MB6165.eurprd03.prod.outlook.com (2603:10a6:20b:141::24) with Microsoft SMTP Server id 15.21.71.12; Thu, 28 May 2026 05:02:37 +0000",
+            "Authentication-Results: spf=pass smtp.mailfrom=dj-leo.no; dmarc=pass action=none header.from=dj-leo.no",
+          ].join("\r\n"),
+        },
+      ];
+
+      for (const tc of cases) {
+        const t = await team();
+        const mail = await startMail();
+        const acct = await connectMail(t.me, mail);
+        await server.deps.db
+          .update(schema.mailConnections)
+          .set({ preset: tc.preset })
+          .where(eq(schema.mailConnections.id, acct.id));
+        const cr = await t.mkMail(acct.id, {
+          agentId: t.agent.id,
+          autoReplyEnabled: true,
+          allowlist: [tc.sender],
+        });
+        expect(cr.status).toBe(201);
+        const bid: string = cr.body.bridge.id;
+        await pollMail();
+
+        // First authenticated message + follow-up reply MUST thread into one conversation and trigger 2 auto-replies.
+        deliver(mail, tc.sender, `Order ${tc.preset}`, `[[reply:Hello ${tc.preset}!]]`, {
+          id: `<root-${tc.preset}@c.test>`,
+          auth: tc.validAuth,
+        });
+        expect(await pollMail()).toBe(1);
+        await settle(server);
+        expect(mail.sent).toHaveLength(1);
+        const autoReplyId = (await parseMail(mail.sent[0]?.raw ?? "")).messageId;
+
+        deliver(mail, tc.sender, `Re: Order ${tc.preset}`, `[[reply:Followup ${tc.preset}!]]`, {
+          id: `<reply-${tc.preset}@c.test>`,
+          inReplyTo: autoReplyId,
+          auth: tc.validAuth,
+        });
+        expect(await pollMail()).toBe(1);
+        await settle(server);
+        const convsAfterValid = await convRows(bid);
+        expect(convsAfterValid).toHaveLength(1);
+        expect(convsAfterValid[0]?.externalKey.startsWith("email-unauth:")).toBe(false);
+        expect(mail.sent).toHaveLength(2);
+        const bodies = (await t.msgsOf(convsAfterValid[0]?.id ?? "")).map((m) => m.body);
+        expect(bodies).toEqual(
+          expect.arrayContaining([`[[reply:Hello ${tc.preset}!]]`, `[[reply:Followup ${tc.preset}!]]`]),
+        );
+
+        // Spoofed/external peer MUST land in a separate email-unauth:* conversation with zero auto-reply.
+        deliver(mail, tc.sender, `Re: Order ${tc.preset}`, `[[reply:Spoof ${tc.preset}!]]`, {
+          id: `<spoof-${tc.preset}@c.test>`,
+          inReplyTo: autoReplyId,
+          auth: tc.spoofAuth,
+        });
+        expect(await pollMail()).toBe(1);
+        await settle(server);
+        const convsAfterSpoof = await convRows(bid);
+        expect(convsAfterSpoof).toHaveLength(2);
+        expect(convsAfterSpoof.filter((c) => c.externalKey.startsWith("email-unauth:"))).toHaveLength(1);
+        expect(mail.sent).toHaveLength(2);
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });

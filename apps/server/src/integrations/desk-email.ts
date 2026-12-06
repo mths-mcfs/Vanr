@@ -266,12 +266,80 @@ const identityAligned = (raw: string, from: string, dom: string, sub: boolean, n
   return v.startsWith("@") ? domainAligned(v.slice(1), dom, sub) : v === from;
 };
 
-function authServMatches(authServId: string, trust: MailAuthTrust): boolean {
+function authServMatches(
+  authServId: string,
+  trust: MailAuthTrust,
+  requiredAuthServId?: string | null,
+): boolean {
+  if (requiredAuthServId) return authServId === requiredAuthServId;
   if (trust.exactAuthServIds.includes(authServId)) return true;
   return trust.authServSuffixes.some((suf) => domainAligned(authServId, suf, true));
 }
 
-function extractTrustedAuthSegs(value: string, trust: MailAuthTrust): "ignore" | "malformed" | AuthTok[][] {
+function readLeadingAuthServId(value: string): string | null {
+  let i = 0;
+  while (i < value.length) {
+    const ch = value[i] as string;
+    if (ch === " " || ch === "\t") {
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      let depth = 0;
+      for (; i < value.length; i++) {
+        const c = value[i] as string;
+        if (c === "\\") {
+          if (++i >= value.length) return null;
+        } else if (c === "(") depth++;
+        else if (c === ")" && --depth === 0) break;
+        else if ((c < "\x20" && c !== "\t") || c === "\x7f") return null;
+      }
+      if (depth !== 0) return null;
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (i >= value.length) return null;
+  if (value[i] === '"') {
+    let [text, closed] = ["", false];
+    for (i++; i < value.length; i++) {
+      const c = value[i] as string;
+      if (c === "\\") {
+        if (++i >= value.length) return null;
+        text += value[i] as string;
+      } else if (c === '"') {
+        closed = true;
+        break;
+      } else text += c;
+    }
+    if (!closed) return null;
+    const next = value[i + 1];
+    if (next !== undefined && !/[ \t;()]/.test(next)) return null;
+    return text.toLowerCase();
+  }
+  let atom = "";
+  for (; i < value.length; i++) {
+    const c = value[i] as string;
+    if (c === " " || c === "\t" || c === ";" || c === "(" || c === ")") break;
+    if (c === '"' || c < "\x21" || c > "\x7e") return null;
+    atom += c;
+  }
+  return atom ? atom.toLowerCase() : null;
+}
+
+function extractTrustedAuthSegs(
+  value: string,
+  trust: MailAuthTrust,
+  requiredAuthServId?: string | null,
+): "ignore" | "malformed" | AuthTok[][] {
+  // Classify an identifiable foreign authserv-id from only the leading token before parsing preamble comments
+  // or `;`, so syntax errors in a foreign header's preamble never veto a valid local result below.
+  const leadId = readLeadingAuthServId(value);
+  if (leadId !== null && isValidHostname(leadId) && !authServMatches(leadId, trust, requiredAuthServId)) {
+    return "ignore";
+  }
+
   const headRes = tokenizeAuthRes(value, 0, true);
   if (!headRes || !headRes.toks.length) return "malformed";
   const { toks: seg0, semiIdx } = headRes;
@@ -280,6 +348,7 @@ function extractTrustedAuthSegs(value: string, trust: MailAuthTrust): "ignore" |
   const firstPair = readAuthPair(seg0, 0);
   if (
     trust.profile === "outlook" &&
+    !requiredAuthServId &&
     firstPair &&
     !firstPair.quoted &&
     /^[a-z0-9-]+(?:\/\d+)?$/i.test(firstPair.key) &&
@@ -297,7 +366,8 @@ function extractTrustedAuthSegs(value: string, trust: MailAuthTrust): "ignore" |
   const idTok = seg0[0];
   if (!idTok || (idTok.k !== "a" && idTok.k !== "q")) return "malformed";
   const authServId = idTok.t.toLowerCase();
-  if (!isValidHostname(authServId) || !authServMatches(authServId, trust)) return "ignore";
+  if (!isValidHostname(authServId) || !authServMatches(authServId, trust, requiredAuthServId))
+    return "ignore";
 
   // Trusted service matched: enforce RFC 8601 v1 syntax strictly and fail closed on any error.
   if (seg0.length > 2) return "malformed";
@@ -378,6 +448,18 @@ function isPrivateInternalIp(ip: string): boolean {
   return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
 }
 
+function isMicrosoftExchangeIp(ip: string): boolean {
+  if (isLoopbackIp(ip) || isPrivateInternalIp(ip)) return true;
+  const g = expandIPv6(ip);
+  if (!g) return false;
+  const [g0, g1, g2] = g as [number, number, number];
+  // Official Microsoft Exchange Online / M365 internal IPv6 relay prefixes: 2603:1000::/24 and 2a01:111:f400::/38.
+  return (
+    (g0 === 0x2603 && (g1 & 0xff00) === 0x1000) ||
+    (g0 === 0x2a01 && g1 === 0x0111 && (g2 & 0xfc00) === 0xf400)
+  );
+}
+
 const isLoopbackName = (host: string) =>
   host === "localhost" || host === "localhost.localdomain" || host === "ip6-localhost";
 
@@ -451,22 +533,45 @@ function stripRfcComments(raw: string): string | null {
   return out.replace(/\s+/g, " ").trim();
 }
 
+const RFC5322_WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
+const RFC5322_MONTHS = [
+  "jan",
+  "feb",
+  "mar",
+  "apr",
+  "may",
+  "jun",
+  "jul",
+  "aug",
+  "sep",
+  "oct",
+  "nov",
+  "dec",
+] as const;
+const RFC5322_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 const RFC5322_DATE_RE =
-  /^(?:(?:mon|tue|wed|thu|fri|sat|sun)\s*,\s*)?(\d{1,2})\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{2}|\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s+([+-]\d{4}|ut|gmt|utc|[ecmp][sd]t)$/i;
+  /^(?:(sun|mon|tue|wed|thu|fri|sat)\s*,\s*)?(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s+([+-]\d{4}|ut|gmt|utc|[ecmp][sd]t)$/i;
 
 function isValidReceivedDate(raw: string): boolean {
   const clean = stripRfcComments(raw);
   if (!clean) return false;
   const m = RFC5322_DATE_RE.exec(clean);
   if (!m) return false;
-  const [day, hour, min, sec] = [
-    Number(m[1]),
-    Number(m[3]),
-    Number(m[4]),
-    m[5] !== undefined ? Number(m[5]) : 0,
-  ];
-  if (day < 1 || day > 31 || hour > 23 || min > 59 || sec > 60) return false;
-  const tz = m[6] as string;
+  const day = Number(m[2]);
+  const monthIdx = RFC5322_MONTHS.indexOf((m[3] as string).toLowerCase() as (typeof RFC5322_MONTHS)[number]);
+  const year = Number(m[4]);
+  const hour = Number(m[5]);
+  const min = Number(m[6]);
+  const sec = m[7] !== undefined ? Number(m[7]) : 0;
+  if (monthIdx < 0 || year < 1970 || year > 2999 || hour > 23 || min > 59 || sec > 60) return false;
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay = monthIdx === 1 && isLeap ? 29 : (RFC5322_MONTH_DAYS[monthIdx] as number);
+  if (day < 1 || day > maxDay) return false;
+  if (m[1] !== undefined) {
+    const expectedDow = RFC5322_WEEKDAYS.indexOf(m[1].toLowerCase() as (typeof RFC5322_WEEKDAYS)[number]);
+    if (new Date(Date.UTC(year, monthIdx, day)).getUTCDay() !== expectedDow) return false;
+  }
+  const tz = m[8] as string;
   if (tz.startsWith("+") || tz.startsWith("-")) {
     const [tzH, tzM] = [Number(tz.slice(1, 3)), Number(tz.slice(3, 5))];
     if (tzH > 23 || tzM > 59) return false;
@@ -481,6 +586,7 @@ interface ParsedReceivedHop {
   from: string | null;
   fromComments: string[];
   by: string;
+  byComments: string[];
   withProto: string | null;
 }
 
@@ -514,7 +620,8 @@ function parseReceivedHop(value: string): ParsedReceivedHop | null {
   const by = (toks[i++] as ReceivedTok).t;
   const lowBy = by.toLowerCase();
   if (lowBy === "from" || lowBy === "by") return null;
-  skipC();
+  const byComments: string[] = [];
+  skipC(byComments);
 
   const seen = new Set<string>();
   let withProto: string | null = null;
@@ -552,7 +659,7 @@ function parseReceivedHop(value: string): ParsedReceivedHop | null {
       } else if (joined !== "frontend transport" && joined !== "mailbox transport") return null;
     } else if (vals.length !== 1) return null;
   }
-  return { from, fromComments, by, withProto };
+  return { from, fromComments, by, byComments, withProto };
 }
 
 function parseIpToken(raw: string): { kind: "ip"; ip: string } | { kind: "bad_bracket" } | null {
@@ -618,11 +725,12 @@ function inspectFromComments(
   return ipCount > 0;
 }
 
-function canCrossReceivedHop(
-  value: string,
-  trust: MailAuthTrust,
-  state: { gmailIngressCrossed: boolean },
-): boolean {
+interface ReceivedWalkState {
+  gmailIngressCrossed: boolean;
+  fastmailMilterHost: string | null;
+}
+
+function canCrossReceivedHop(value: string, trust: MailAuthTrust, state: ReceivedWalkState): boolean {
   const hop = parseReceivedHop(value);
   if (!hop) return false;
   const by = normalizeHopHost(hop.by);
@@ -639,15 +747,45 @@ function canCrossReceivedHop(
   }
 
   if (trust.profile === "fastmail") {
-    if (hop.withProto !== "lmtp" && hop.withProto !== "lmtpa") return false;
-    const isFmHost = (h: string) =>
-      isLoopbackName(h) ||
-      isLoopbackIp(h) ||
-      isPrivate10Ip(h) ||
+    // Once we crossed the verified Authentication Milter hop, evaluate only its immediate Authentication-Results
+    // and stop at the next Received hop (protecting both external ingress and internal-only Fastmail mail).
+    if (state.fastmailMilterHost !== null) return false;
+    const isFmSlot = (h: string) => SINGLE_LABEL_RE.test(h) && /^slot[a-z0-9-]+$/.test(h);
+    const isFmShortHost = (h: string) =>
+      SINGLE_LABEL_RE.test(h) &&
+      /^(?:slot[a-z0-9-]+|(?:[a-z0-9]{2,6}-)?(?:mx|compute|lmtpproxy|mailmx)[a-z0-9-]*)$/.test(h);
+    const isFmBy = (h: string) =>
+      isFmShortHost(h) ||
       domainAligned(h, "internal", true) ||
       domainAligned(h, "messagingengine.com", true) ||
       domainAligned(h, "fastmail.com", true);
-    if (!((SINGLE_LABEL_RE.test(by) && !/^\d+$/.test(by)) || isFmHost(by))) return false;
+    const isFmHost = (h: string) => isLoopbackName(h) || isLoopbackIp(h) || isPrivate10Ip(h) || isFmBy(h);
+
+    const isAuthMilter = hop.byComments.some((c) => c.trim().toLowerCase() === "authentication milter");
+    if (isAuthMilter) {
+      if (!domainAligned(by, "messagingengine.com", true)) return false;
+      if (hop.withProto !== null && !["esmtp", "esmtps", "smtp"].includes(hop.withProto)) return false;
+      if (hop.from === null) return false;
+      const from = normalizeHopHost(hop.from);
+      if (
+        !from ||
+        !(from === "mailmx" || (/^mailmx\d*\./.test(from) && domainAligned(from, "internal", true)))
+      )
+        return false;
+      if (!inspectFromComments(hop.fromComments, isLoopbackIp, isFmHost)) return false;
+      state.fastmailMilterHost = by;
+      return true;
+    }
+
+    if (!isFmBy(by)) return false;
+    if (isFmSlot(by)) {
+      if (hop.withProto !== "lmtp" && hop.withProto !== "lmtpa") return false;
+    } else if (
+      hop.withProto !== null &&
+      !["lmtp", "lmtpa", "esmtp", "esmtps", "esmtpa", "esmtpsa", "smtp"].includes(hop.withProto)
+    ) {
+      return false;
+    }
     if (hop.from === null) return true;
     const from = normalizeHopHost(hop.from);
     if (!from || !isFmHost(from)) return false;
@@ -656,15 +794,18 @@ function canCrossReceivedHop(
 
   if (trust.profile === "outlook") {
     const isMsHost = (h: string) =>
-      domainAligned(h, "prod.exchangelabs.com", true) || domainAligned(h, "outlook.com", true);
+      isValidHostname(h) &&
+      (h.endsWith(".prod.outlook.com") ||
+        h.endsWith(".prod.exchangelabs.com") ||
+        domainAligned(h, "outlook.office365.com", true) ||
+        h.endsWith(".protection.outlook.com"));
     if (!isMsHost(by)) return false;
     if (hop.from === null) return true;
     const from = normalizeHopHost(hop.from);
-    if (!from || !(isMsHost(from) || isLoopbackName(from) || isLoopbackIp(from) || isPrivateInternalIp(from)))
-      return false;
+    if (!from || !isMsHost(from)) return false;
     return inspectFromComments(
       hop.fromComments,
-      (ip) => isLoopbackIp(ip) || isPrivateInternalIp(ip),
+      isMicrosoftExchangeIp,
       (h) => isMsHost(h) || isLoopbackName(h),
     );
   }
@@ -690,7 +831,7 @@ export function isSenderAuthenticated(
   const normFrom = from.trim().toLowerCase();
   const fromDom = normFrom.slice(normFrom.lastIndexOf("@") + 1);
   if (!isValidHostname(fromDom)) return false;
-  const walkState = { gmailIngressCrossed: false };
+  const walkState: ReceivedWalkState = { gmailIngressCrossed: false, fastmailMilterHost: null };
   let [hasPass, dmarcFailed] = [false, false];
   for (const h of headers) {
     if (h.name === "received") {
@@ -698,7 +839,7 @@ export function isSenderAuthenticated(
       continue;
     }
     if (h.name !== "authentication-results") continue;
-    const parsed = extractTrustedAuthSegs(h.value, trust);
+    const parsed = extractTrustedAuthSegs(h.value, trust, walkState.fastmailMilterHost);
     if (parsed === "ignore") continue;
     if (parsed === "malformed") return false;
     for (const seg of parsed) {
@@ -743,6 +884,14 @@ export function isSenderAuthenticated(
             break;
           }
           sawAction = true;
+          idx = p.next;
+          continue;
+        }
+        if (trust.profile === "fastmail" && method === "dkim" && k === "x-bits") {
+          if (p.quoted || !/^\d+$/.test(p.value)) {
+            ok = false;
+            break;
+          }
           idx = p.next;
           continue;
         }
