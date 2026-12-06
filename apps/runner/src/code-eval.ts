@@ -126,41 +126,42 @@ async function runInWorker(
       stringify(apply(slice, string(value), [0, ${TEXT_MAX + 1}])))(Reflect.apply, JSON.stringify, String.prototype.slice, String)`),
   );
   // `vm.dump` of an object JSON can't hold (a cycle, a BigInt) falls back to its `toString` as C text, cut at a
-  // NUL. This is the same dump done inside QuickJS, its text sent as JSON.
+  // NUL. This is the same dump done inside QuickJS. JSON text has no NUL and goes as is ("j"). The fallback is cut
+  // before it is quoted ("s"), or a long one would run QuickJS out of memory.
   const dumpText = vm.unwrapResult(
-    vm.evalCode(`((stringify, parse, string) => (value) => {
-      let text;
+    vm.evalCode(`((apply, stringify, parse, slice, string) => (value) => {
       try {
         const props = parse(stringify(value));
-        const names = ["name", "message", "stack"];
+        const names = ["name", "message", "stack", "fileName", "lineNumber"];
         if (props !== null && typeof props === "object")
           for (let i = 0; i < names.length; i++) {
-            if (props[names[i]] !== undefined) continue;
             try {
+              if (props[names[i]] !== undefined) continue;
               const prop = value[names[i]];
               if (prop !== undefined) props[names[i]] = prop;
             } catch {}
           }
-        text = stringify(props);
-      } catch {
-        try { text = string(value); } catch { text = ""; }
-      }
-      return stringify(text);
-    })(JSON.stringify, JSON.parse, String)`),
+        const json = stringify(props);
+        return "j" + (json === undefined ? "undefined" : json);
+      } catch {}
+      let text = "";
+      try { text = apply(slice, string(value), [0, ${TEXT_MAX + 1}]); } catch {}
+      return "s" + stringify(text);
+    })(Reflect.apply, JSON.stringify, JSON.parse, String.prototype.slice, String)`),
   );
-  const fromVm = (fn: Handle, handle: Handle): string => {
-    const quoted = vm.unwrapResult(vm.callFunction(fn, vm.undefined, handle));
-    return JSON.parse(quoted.consume((json) => vm.getString(json)));
-  };
-  // A promise keeps `vm.dump`, which shows its state.
+  const fromVm = (fn: Handle, handle: Handle): string =>
+    vm.unwrapResult(vm.callFunction(fn, vm.undefined, handle)).consume((text) => vm.getString(text));
+  // What `vm.dump` gives, NUL included: a promise shows its state and its value or reason.
   const dumped = (handle: Handle): unknown => {
+    const type = vm.typeof(handle);
+    if (type === "string") return JSON.parse(fromVm(quote, handle));
+    if (type !== "object" && type !== "function") return vm.dump(handle);
     const state = vm.getPromiseState(handle);
-    if (state.type !== "fulfilled" || !state.notAPromise) {
-      if (state.type === "fulfilled") state.value.dispose();
-      if (state.type === "rejected") state.error.dispose();
-      return vm.dump(handle);
-    }
-    const text = fromVm(dumpText, handle);
+    if (state.type === "pending") return { type: state.type };
+    if (state.type === "rejected") return { type: state.type, error: state.error.consume(dumped) };
+    if (!state.notAPromise) return { type: state.type, value: state.value.consume(dumped) };
+    const sent = fromVm(dumpText, handle);
+    const text: string = sent.startsWith("j") ? sent.slice(1) : JSON.parse(sent.slice(1));
     try {
       return JSON.parse(text);
     } catch {
@@ -168,12 +169,13 @@ async function runInWorker(
     }
   };
   const textOf = (handle: Handle): string => {
-    if (vm.typeof(handle) !== "object") return fromVm(quote, handle);
+    if (vm.typeof(handle) !== "object") return JSON.parse(fromVm(quote, handle));
     const value = dumped(handle);
     return typeof value === "object" && value !== null ? JSON.stringify(value, null, 2) : String(value);
   };
   const errorOf = (handle: Handle): string => {
-    if (vm.typeof(handle) !== "object") return textOf(handle);
+    const type = vm.typeof(handle);
+    if (type !== "object" && type !== "function") return textOf(handle);
     const value = dumped(handle);
     return value !== null && typeof value === "object" && "name" in value && "message" in value
       ? `${value.name}: ${value.message}${"stack" in value ? `\n${value.stack}` : ""}`.trimEnd()

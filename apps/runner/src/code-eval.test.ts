@@ -66,8 +66,37 @@ test("text keeps what follows a NUL, and is never cut in half a character", asyn
   expect((await run(`const e = new Error(${nul}); e.self = e; throw e`)).error).toBe(`Error: ${shown}`);
   const secret = `const o = { toString: () => ${nul} + ["abcd", "EFGH"].join("") }; o.self = o; o`;
   expect((await run(secret)).result).toBe(`${shown}[secret:S]`);
+  const promises = await run(`${circular} console.log(Promise.resolve(o), Promise.reject(o)); 1`);
+  expect(promises.output).toContain(`"value": "${shown}"`);
+  expect(promises.output).toContain(`"error": "${shown}"`);
   const long = await run("const s = 'X' + '😀'.repeat(150_000); console.log(s); s");
   expect([long.result, long.output]).toEqual(Array(2).fill(`X${"😀".repeat(99_999)}`));
+});
+
+test("an object JSON can't hold is cut before it leaves QuickJS, not run out of memory", async () => {
+  const huge = `const o = { toString: () => "A" + "\\x01".repeat(12_000_000) }; o.self = o;`;
+  for (const [field, code] of [
+    ["result", `${huge} o`],
+    ["error", `${huge} throw o`],
+  ] as const) {
+    const evaluated = await run(code);
+    expect(evaluated.truncated).toBe(true);
+    expect(evaluated[field]?.startsWith("A\u0001")).toBe(true);
+  }
+});
+
+test("objects are dumped like QuickJS does, also when the prototype is hooked", async () => {
+  const throwing = `Object.defineProperty(Object.prototype, "name", { get() { throw Error("getter"); } }); ({ x: 1 })`;
+  expect((await run(throwing)).result).toBe('{\n  "x": 1\n}');
+  const toJSON =
+    "Object.prototype.toJSON = function () { if (this.source) return { x: 1 }; }; ({ source: true })";
+  expect(await run(toJSON)).toMatchObject({ result: "undefined", error: null });
+  const located = await run(`const e = Object.defineProperties(new Error("example"), {
+    fileName: { value: "example.js" }, lineNumber: { value: 42 } }); console.log(e); e`);
+  expect(located.result).toContain('"fileName": "example.js",\n  "lineNumber": 42');
+  expect(located.output).toContain('"fileName": "example.js"');
+  const fn = `throw Object.assign(function failed() {}, { toJSON() { return { name: "CustomError", message: "example" }; } })`;
+  expect((await run(fn)).error).toBe("CustomError: example");
 });
 
 test("a failure of the code is its error, with the console before it", async () => {
