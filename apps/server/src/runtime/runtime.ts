@@ -385,6 +385,8 @@ interface FinishEnd {
   committed?: boolean;
   error?: string;
   errorCode?: string;
+  /** True only for the generic catch-all fallback queued by `ended()` when `execute()` exited before `finish()`. */
+  generic?: boolean;
 }
 
 interface UnresolvedFinish {
@@ -393,8 +395,6 @@ interface UnresolvedFinish {
   fallback: FinishEnd;
   /** True while a `tick()` retry is currently in flight for this run. */
   retrying?: boolean;
-  /** True only for the generic catch-all fallback queued by `ended()` when `execute()` exited before `finish()`. */
-  generic?: boolean;
 }
 
 interface FinishProgress {
@@ -2294,18 +2294,14 @@ export class AgentRuntime implements RuntimePort {
         !this.unresolvedFinishes.some((item) => item.live.runId === runId)
       ) {
         live.outcomeUnresolved = true;
-        this.enqueueUnresolvedFinish(
-          live,
-          false,
-          {
-            status: "failed",
-            handled: "failed",
-            messageId: null,
-            error: "Run ended before finalization",
-            errorCode: "internal",
-          },
-          { generic: true },
-        );
+        this.enqueueUnresolvedFinish(live, false, {
+          status: "failed",
+          handled: "failed",
+          messageId: null,
+          error: "Run ended before finalization",
+          errorCode: "internal",
+          generic: true,
+        });
       }
       // Null until the queue's read below came back: a failed read fails every message that waited.
       let queued: MessageRow[] | null = null;
@@ -3852,21 +3848,15 @@ export class AgentRuntime implements RuntimePort {
     };
   }
 
-  private enqueueUnresolvedFinish(
-    live: Live,
-    interrupted: boolean,
-    fallback: FinishEnd,
-    opts?: { generic?: boolean },
-  ): void {
+  private enqueueUnresolvedFinish(live: Live, interrupted: boolean, fallback: FinishEnd): void {
     const existing = this.unresolvedFinishes.find((item) => item.live.runId === live.runId);
     if (!existing) {
-      this.unresolvedFinishes.push({ live, interrupted, fallback, generic: opts?.generic });
+      this.unresolvedFinishes.push({ live, interrupted, fallback });
       return;
     }
-    if (!opts?.generic && existing.generic) {
+    if (!fallback.generic && existing.fallback.generic) {
       existing.interrupted = interrupted;
       existing.fallback = fallback;
-      existing.generic = false;
     }
   }
 
@@ -4160,6 +4150,7 @@ export class AgentRuntime implements RuntimePort {
         messageId: effectiveMessageId,
         errorCode: effectiveErrorCode ?? undefined,
         committed: true,
+        generic: false,
       });
       log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err });
       this.emit(live, { type: "run.idle" });

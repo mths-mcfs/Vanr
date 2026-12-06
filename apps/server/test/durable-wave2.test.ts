@@ -4087,6 +4087,258 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       },
       SERVER_TEST_MS,
     );
+
+    test(
+      "Round 8 P3: rejected retry on a generic fallback preserves generic marker so a subsequent resolved canceled outcome upgrades it cleanly",
+      async () => {
+        const origDb = srv.deps.db;
+        const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
+        const stoppedEvents: Array<{ runId?: string }> = [];
+        srv.runtime.onRunEnd((end) => {
+          runEnds.push({ runId: end.runId, status: end.status, errorCode: end.errorCode });
+        });
+        const off = srv.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.stopped") stoppedEvents.push(ev as { runId?: string });
+        });
+
+        const createRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+          title: "R8 Generic Fallback Upgrade After Rejected Retry",
+        });
+        expect(createRes.status).toBe(201);
+        const issue = (await createRes.json()) as { id: string };
+
+        let streamEntered!: () => void;
+        const entered = new Promise<void>((r) => {
+          streamEntered = r;
+        });
+        let releaseStream!: () => void;
+        const released = new Promise<void>((r) => {
+          releaseStream = r;
+        });
+        streamHandler = () => ({
+          [Symbol.asyncIterator]() {
+            return {
+              async next(): Promise<IteratorResult<unknown>> {
+                streamEntered();
+                await released;
+                throw new Error("SIMULATED_R8_PRE_FINISH_CRASH");
+              },
+            };
+          },
+        });
+
+        // Step 1: Cause `execute()` to exit before `finish()` by failing `releaseSessions()` on steered message,
+        // so `ended()` enqueues the generic `failed/internal` fallback (`generic: true`).
+        let failedRelease = false;
+        let armedReleaseFail = false;
+        srv.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop !== "update") return typeof value === "function" ? value.bind(target) : value;
+            return (tbl: unknown) => {
+              const builder = (value as (t: unknown) => unknown).call(target, tbl);
+              if (tbl !== schema.issueSessions || !armedReleaseFail || failedRelease) return builder;
+              return new Proxy(builder as object, {
+                get(b, p) {
+                  const v = Reflect.get(b, p, b);
+                  if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                  return (vals: { state?: string; runId?: string | null }) => {
+                    const q = (v as (x: unknown) => unknown).call(b, vals);
+                    if (vals?.state === "pending" && vals?.runId === null && !failedRelease) {
+                      failedRelease = true;
+                      return rejectChain(q as object, "SIMULATED_R8_RELEASE_SESSIONS_FAIL");
+                    }
+                    return q;
+                  };
+                },
+              });
+            };
+          },
+        });
+
+        let runId = "";
+        let triggerMessageId = "";
+        try {
+          const delRes = await ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/issues/${issue.id}`,
+            "PATCH",
+            { delegate: { type: "agent", id: pubBot.id } },
+          );
+          expect(delRes.status).toBe(200);
+          await entered;
+          const [sess] = await origDb
+            .select()
+            .from(schema.issueSessions)
+            .where(eq(schema.issueSessions.issueId, issue.id));
+          if (!sess?.runId || !sess.messageId || !sess.channelId) throw new Error("missing R8 session");
+          runId = sess.runId;
+          triggerMessageId = sess.messageId;
+
+          // Steer a message into the DM so `deferUnheard(live)` is non-empty and `releaseSessions()` runs an update.
+          const steerRes = await ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/channels/${sess.channelId}/messages`,
+            "POST",
+            { body: "steered while running", clientId: "r8-steer-1" },
+          );
+          expect(steerRes.status).toBe(201);
+
+          armedReleaseFail = true;
+          releaseStream();
+          await srv.deps.runtime.settle();
+          expect(failedRelease).toBe(true);
+        } finally {
+          releaseStream();
+          streamHandler = null;
+          srv.deps.db = origDb;
+        }
+
+        try {
+          // Step 2 (Tick 1): Reject `UPDATE runs` for the generic fallback -> MUST preserve `generic: true`.
+          let rejectedGenericWrite = false;
+          srv.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              const value = Reflect.get(target, prop, target);
+              if (prop !== "update") return typeof value === "function" ? value.bind(target) : value;
+              return (tbl: unknown) => {
+                const builder = (value as (t: unknown) => unknown).call(target, tbl);
+                if (tbl !== runs || rejectedGenericWrite) return builder;
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                    return (vals: { status?: string; errorCode?: string | null }) => {
+                      const q = (v as (x: unknown) => unknown).call(b, vals);
+                      if (
+                        vals?.status === "failed" &&
+                        vals?.errorCode === "internal" &&
+                        !rejectedGenericWrite
+                      ) {
+                        rejectedGenericWrite = true;
+                        return rejectChain(q as object, "SIMULATED_R8_GENERIC_RETRY_FAIL");
+                      }
+                      return q;
+                    };
+                  },
+                });
+              };
+            },
+          });
+          try {
+            await srv.runtime.tick();
+          } finally {
+            srv.deps.db = origDb;
+          }
+          expect(rejectedGenericWrite).toBe(true);
+
+          // Step 3 (Tick 2): `retryUnresolvedFinishes()` reads `running`, then `runs` becomes `canceled` right
+          // before `finish()`'s guarded UPDATE runs (0 rows), `finish()` resolves `canceled`, and reaction delete
+          // fails so `finish()` requeues the resolved `canceled` fallback — which MUST upgrade the generic entry!
+          let injectedConcurrentCancel = false;
+          let failedReactionDelete = false;
+          srv.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              const value = Reflect.get(target, prop, target);
+              if (prop === "update") {
+                return (tbl: unknown) => {
+                  const builder = (value as (t: unknown) => unknown).call(target, tbl);
+                  if (tbl !== runs || injectedConcurrentCancel) return builder;
+                  return new Proxy(builder as object, {
+                    get(b, p) {
+                      const v = Reflect.get(b, p, b);
+                      if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                      return (vals: { status?: string }) => {
+                        const q = (v as (x: unknown) => unknown).call(b, vals);
+                        if (vals?.status === "failed" && !injectedConcurrentCancel) {
+                          injectedConcurrentCancel = true;
+                          const wrap = (obj: object): object =>
+                            new Proxy(obj, {
+                              get(o, op) {
+                                if (op === "then") {
+                                  return (ok: (x: unknown) => unknown, fail: (e: unknown) => unknown) =>
+                                    (async () => {
+                                      await origDb
+                                        .update(runs)
+                                        .set({ status: "canceled", finishedAt: new Date() })
+                                        .where(eq(runs.id, runId));
+                                      return await (o as PromiseLike<unknown>);
+                                    })().then(ok, fail);
+                                }
+                                const ov = Reflect.get(o, op, o);
+                                if (typeof ov !== "function") return ov;
+                                return (...args: unknown[]) => {
+                                  const next = ov.apply(o, args);
+                                  return next && typeof next === "object" ? wrap(next as object) : next;
+                                };
+                              },
+                            });
+                          return wrap(q as object);
+                        }
+                        return q;
+                      };
+                    },
+                  });
+                };
+              }
+              if (prop === "delete") {
+                return (tbl: unknown) => {
+                  const q = (value as (t: unknown) => unknown).call(target, tbl);
+                  if (tbl === schema.emojiReactions && injectedConcurrentCancel && !failedReactionDelete) {
+                    failedReactionDelete = true;
+                    return rejectChain(q as object, "SIMULATED_R8_REACTION_FAIL");
+                  }
+                  return q;
+                };
+              }
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+          try {
+            await srv.runtime.tick();
+          } finally {
+            srv.deps.db = origDb;
+          }
+          expect(injectedConcurrentCancel).toBe(true);
+          expect(failedReactionDelete).toBe(true);
+
+          // Verify the queued fallback upgraded from generic `failed/internal` to `canceled`!
+          const queue = (
+            srv.runtime as unknown as {
+              unresolvedFinishes: Array<{
+                live: { runId: string };
+                fallback: { status: string; committed?: boolean; generic?: boolean };
+              }>;
+            }
+          ).unresolvedFinishes;
+          const entry = queue.find((item) => item.live.runId === runId);
+          expect(entry?.fallback.status).toBe("canceled");
+          expect(entry?.fallback.committed).toBe(true);
+          expect(entry?.fallback.generic).toBe(false);
+
+          // Step 4 (Tick 3): Healthy tick finishes cleanly as `canceled`.
+          await srv.runtime.tick();
+          await srv.deps.runtime.settle();
+          expect(stoppedEvents.filter((e) => e.runId === runId)).toHaveLength(1);
+          expect(runEnds.filter((e) => e.runId === runId)).toEqual([
+            { runId, status: "canceled", errorCode: null },
+          ]);
+          const [disp] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, triggerMessageId),
+                eq(schema.messageDispatches.agentId, pubBot.id),
+              ),
+            );
+          expect(disp?.state).toBe("handled");
+          expect(disp?.status).toBe("canceled");
+        } finally {
+          srv.deps.db = origDb;
+          off();
+        }
+      },
+      SERVER_TEST_MS,
+    );
   });
 });
 
