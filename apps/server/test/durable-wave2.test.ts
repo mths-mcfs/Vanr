@@ -1651,6 +1651,355 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     },
     SERVER_TEST_MS,
   );
+
+  describe("Round 3 regressions", () => {
+    let srv: RunningServer;
+    let ana: Person;
+    let workspaceId: string;
+    let general: string;
+    let bot: typeof agents.$inferSelect;
+    let codexBot: typeof agents.$inferSelect;
+
+    beforeAll(async () => {
+      srv = await startTestServer({ modelProvider: fakeProvider() });
+      ana = await signedIn(srv, "Ana", "ana@r3-regressions.test");
+      ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 3 Regressions"));
+      const [b] = await srv.deps.db
+        .insert(agents)
+        .values({
+          id: newId("agt"),
+          workspaceId,
+          name: "R3Bot",
+          handle: "r3bot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        })
+        .returning();
+      const [cb] = await srv.deps.db
+        .insert(agents)
+        .values({
+          id: newId("agt"),
+          workspaceId,
+          name: "CodexNoEnv",
+          handle: "codexnoenv",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          harnessKind: "codex",
+          harnessFallback: false,
+          environmentId: null,
+          ownerUserId: ana.user.id,
+          appearance: { color: "purple", eyes: "dot", adornment: "none" },
+        })
+        .returning();
+      if (!b || !cb) throw new Error("agent insert failed");
+      bot = b;
+      codexBot = cb;
+      await srv.deps.db.insert(channelMemberships).values([
+        { channelId: general, memberType: "agent", memberId: bot.id },
+        { channelId: general, memberType: "agent", memberId: codexBot.id },
+      ]);
+    }, SERVER_TEST_MS);
+
+    afterAll(async () => {
+      await srv?.stop();
+    }, SERVER_TEST_MS);
+
+    const rejectChain = (obj: object, message: string): object =>
+      new Proxy(obj, {
+        get(qb, qp) {
+          if (qp === "then") {
+            return (ok: unknown, reject: (e: unknown) => unknown) =>
+              Promise.reject(new Error(message)).then(ok as never, reject);
+          }
+          if (qp === "catch") {
+            return (reject: (e: unknown) => unknown) => Promise.reject(new Error(message)).catch(reject);
+          }
+          const qv = Reflect.get(qb, qp, qb);
+          if (typeof qv !== "function") return qv;
+          return (...args: unknown[]) => {
+            const next = qv.apply(qb, args);
+            return next && typeof next === "object" ? rejectChain(next as object, message) : next;
+          };
+        },
+      });
+
+    test(
+      "zero-row finish with unavailable receipt reads never emits failed completion or marks dispatch failed",
+      async () => {
+        const origDb = srv.deps.db;
+        const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
+        const off = srv.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(ev as { runId?: string; status?: string; messageId?: string | null });
+          }
+        });
+        let lostAckFired = false;
+        let targetRunId: string | null = null;
+        let failedRunReads = 0;
+        const wrapSelectFailRuns = (target: object, prop: string | symbol) => {
+          const value = Reflect.get(target, prop, target);
+          if (prop === "select") {
+            return (...selectArgs: unknown[]) => {
+              const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+              return new Proxy(builder as object, {
+                get(b, p) {
+                  const v = Reflect.get(b, p, b);
+                  if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                  return (tbl: unknown) => {
+                    const q = (v as (x: unknown) => unknown).call(b, tbl);
+                    if (tbl === runs && lostAckFired) {
+                      failedRunReads++;
+                      return rejectChain(q as object, "SIMULATED_RUN_READ_UNAVAILABLE");
+                    }
+                    return q;
+                  };
+                },
+              });
+            };
+          }
+          return typeof value === "function" ? value.bind(target) : value;
+        };
+        srv.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            if (prop === "transaction") {
+              const txFn = Reflect.get(target, prop, target) as (
+                fn: (tx: unknown) => Promise<unknown>,
+                ...r: unknown[]
+              ) => Promise<unknown>;
+              return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                const res = await txFn.call(
+                  target,
+                  async (tx: unknown) => {
+                    const proxiedTx = new Proxy(tx as object, {
+                      get(t, p) {
+                        return wrapSelectFailRuns(t, p);
+                      },
+                    });
+                    return fn(proxiedTx);
+                  },
+                  ...rest,
+                );
+                const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
+                if (
+                  !lostAckFired &&
+                  row?.authorKind === "agent" &&
+                  row?.authorId === bot.id &&
+                  Boolean(row?.runId)
+                ) {
+                  lostAckFired = true;
+                  targetRunId = row.runId ?? null;
+                  throw new Error("SIMULATED_LOST_ACK_ALL_READS_DOWN");
+                }
+                return res;
+              };
+            }
+            return wrapSelectFailRuns(target, prop);
+          },
+        });
+        try {
+          const res = await ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+            "POST",
+            { body: `@${bot.handle} answer with reads down`, clientId: "r3-case1" },
+          );
+          expect(res.status).toBe(201);
+          const triggerMsg = (await res.json()) as { id: string };
+          await srv.deps.runtime.settle();
+          expect(lostAckFired).toBe(true);
+          expect(failedRunReads).toBeGreaterThanOrEqual(4);
+          expect(targetRunId).toBeTruthy();
+
+          const [runRow] = await origDb
+            .select()
+            .from(runs)
+            .where(eq(runs.id, targetRunId ?? ""));
+          expect(runRow?.status).toBe("done");
+          expect(runRow?.finalMessageId).toBeTruthy();
+
+          const runMsgs = await origDb
+            .select()
+            .from(messages)
+            .where(eq(messages.runId, targetRunId ?? ""));
+          expect(runMsgs).toHaveLength(1);
+          expect(runMsgs[0]?.id).toBe(runRow?.finalMessageId ?? undefined);
+
+          // Must NEVER emit a false `failed` completion event or mark the dispatch `failed`!
+          expect(completedEvents.filter((e) => e.runId === targetRunId)).toEqual([]);
+          const [dispatch] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, triggerMsg.id),
+                eq(schema.messageDispatches.agentId, bot.id),
+              ),
+            );
+          expect(dispatch?.status).not.toBe("failed");
+        } finally {
+          srv.deps.db = origDb;
+          off();
+        }
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "readable runs receipt with failed message lookup preserves finalMessageId on run.completed",
+      async () => {
+        const origDb = srv.deps.db;
+        const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
+        const off = srv.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(ev as { runId?: string; status?: string; messageId?: string | null });
+          }
+        });
+        let lostAckFired = false;
+        let failedMsgLookup = false;
+        let targetRunId: string | null = null;
+        srv.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop === "transaction") {
+              return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                const res = await (value as (...a: unknown[]) => Promise<unknown>).call(target, fn, ...rest);
+                const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
+                if (
+                  !lostAckFired &&
+                  row?.authorKind === "agent" &&
+                  row?.authorId === bot.id &&
+                  Boolean(row?.runId)
+                ) {
+                  lostAckFired = true;
+                  targetRunId = row.runId ?? null;
+                  throw new Error("SIMULATED_LOST_ACK_MSG_LOOKUP_FAIL");
+                }
+                return res;
+              };
+            }
+            if (prop === "select") {
+              return (...selectArgs: unknown[]) => {
+                const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                    return (tbl: unknown) => {
+                      const q = (v as (x: unknown) => unknown).call(b, tbl);
+                      if (tbl === messages && lostAckFired && !failedMsgLookup) {
+                        failedMsgLookup = true;
+                        return rejectChain(q as object, "SIMULATED_MESSAGE_LOOKUP_FAIL");
+                      }
+                      return q;
+                    };
+                  },
+                });
+              };
+            }
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        try {
+          const res = await ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+            "POST",
+            { body: `@${bot.handle} answer with msg lookup fail`, clientId: "r3-case2" },
+          );
+          expect(res.status).toBe(201);
+          const triggerMsg = (await res.json()) as { id: string };
+          await srv.deps.runtime.settle();
+          expect(lostAckFired).toBe(true);
+          expect(failedMsgLookup).toBe(true);
+          expect(targetRunId).toBeTruthy();
+
+          const [runRow] = await origDb
+            .select()
+            .from(runs)
+            .where(eq(runs.id, targetRunId ?? ""));
+          expect(runRow?.status).toBe("done");
+          expect(runRow?.finalMessageId).toBeTruthy();
+          const [dispatch] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, triggerMsg.id),
+                eq(schema.messageDispatches.agentId, bot.id),
+              ),
+            );
+          expect(dispatch?.state).toBe("handled");
+          expect(dispatch?.status).toBe("answered");
+          expect(completedEvents.filter((e) => e.runId === targetRunId)).toEqual([
+            expect.objectContaining({
+              runId: targetRunId,
+              status: "done",
+              messageId: runRow?.finalMessageId,
+            }),
+          ]);
+        } finally {
+          srv.deps.db = origDb;
+          off();
+        }
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "normal public harness failure emits saved notice messageId on run.completed",
+      async () => {
+        const origDb = srv.deps.db;
+        const completedEvents: Array<{
+          runId?: string;
+          status?: string;
+          messageId?: string | null;
+          errorCode?: string;
+        }> = [];
+        const off = srv.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(
+              ev as { runId?: string; status?: string; messageId?: string | null; errorCode?: string },
+            );
+          }
+        });
+        try {
+          const res = await ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+            "POST",
+            { body: `@${codexBot.handle} run on missing runner`, clientId: "r3-case3" },
+          );
+          expect(res.status).toBe(201);
+          const triggerMsg = (await res.json()) as { id: string };
+          await srv.deps.runtime.settle();
+
+          const [runRow] = await origDb.select().from(runs).where(eq(runs.sourceMessageId, triggerMsg.id));
+          expect(runRow?.status).toBe("failed");
+          expect(runRow?.errorCode).toBe("harness.no_environment");
+          expect(runRow?.finalMessageId).toBeNull();
+          const noticeMsgs = await origDb
+            .select()
+            .from(messages)
+            .where(eq(messages.runId, runRow?.id ?? ""));
+          expect(noticeMsgs).toHaveLength(1);
+          const noticeId = noticeMsgs[0]?.id;
+          expect(noticeId).toBeTruthy();
+          expect(completedEvents.filter((e) => e.runId === runRow?.id)).toEqual([
+            expect.objectContaining({
+              runId: runRow?.id,
+              status: "failed",
+              errorCode: "harness.no_environment",
+              messageId: noticeId,
+            }),
+          ]);
+        } finally {
+          off();
+        }
+      },
+      SERVER_TEST_MS,
+    );
+  });
 });
 
 const lastText = (req: ModelRequest) =>

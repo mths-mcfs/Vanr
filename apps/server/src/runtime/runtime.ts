@@ -3381,19 +3381,25 @@ export class AgentRuntime implements RuntimePort {
       // The time cap (or a stop) that landed after the model's last answer still counts: not posted as done.
       live.controller.signal.throwIfAborted();
       const message = finalText ? await post(finalText, {}, { status: "done" }) : null;
-      const status = message || posted > 0 ? "answered" : "silent";
-      const finalMessageId = message?.id ?? lastReplyMessageId;
+      const committedMsgId =
+        committedOutcome !== null && (committedOutcome as StoredTerminalOutcome).status === "done"
+          ? (committedOutcome as StoredTerminalOutcome).finalMessageId
+          : null;
+      const replyMessageId = message?.id ?? committedMsgId;
+      const status = replyMessageId || posted > 0 ? "answered" : "silent";
+      const finalMessageId = replyMessageId ?? lastReplyMessageId;
       finishAttempted = true;
       await this.finish(live, {
         status: "done",
         handled: status,
-        messageId: message?.id ?? null,
+        messageId: replyMessageId,
         finalMessageId,
         wouldDo: simulateCallback ? simulatedWouldDo : undefined,
+        committed: committedOutcome !== null,
       });
       await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger));
     } catch (caught) {
-      const finishCommittedIfNeeded = async () => {
+      const finishCommittedIfNeeded = async (noticeMessageId: string | null = null) => {
         if (committedOutcome === null) return false;
         clearInterval(beat);
         if (deadline) clearTimeout(deadline);
@@ -3417,11 +3423,12 @@ export class AgentRuntime implements RuntimePort {
           await this.finish(live, {
             status: outcome.status,
             handled,
-            messageId: outcome.status === "done" ? outcome.finalMessageId : null,
+            messageId: outcome.status === "done" ? outcome.finalMessageId : noticeMessageId,
             finalMessageId: msgId,
             error: outcome.error ?? undefined,
             errorCode: outcome.errorCode ?? undefined,
             wouldDo: simulateCallback ? simulatedWouldDo : undefined,
+            committed: true,
           });
           if (outcome.status === "done") {
             await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger));
@@ -3492,7 +3499,7 @@ export class AgentRuntime implements RuntimePort {
           error: err.message,
           errorCode,
         }).catch(() => null);
-        if (await finishCommittedIfNeeded()) return;
+        if (await finishCommittedIfNeeded(message?.id ?? null)) return;
         finishAttempted = true;
         await this.finish(live, {
           status: "failed",
@@ -3573,6 +3580,7 @@ export class AgentRuntime implements RuntimePort {
       messageId: string | null;
       finalMessageId?: string | null;
       wouldDo?: PersistedWouldDo[];
+      committed?: boolean;
       error?: string;
       errorCode?: string;
     },
@@ -3583,8 +3591,6 @@ export class AgentRuntime implements RuntimePort {
     // graceful shutdown interruption from an explicit user cancellation (`errorCode = null`).
     const interrupted = end.status === "canceled" && this.stopped && !live.canceledBy;
     const errorCode = end.errorCode ?? (interrupted ? "interrupted" : null);
-    live.status = end.status;
-    live.errorCode = errorCode;
     let effectiveStatus = end.status;
     let effectiveHandled = end.handled;
     let effectiveMessageId = end.messageId;
@@ -3604,22 +3610,49 @@ export class AgentRuntime implements RuntimePort {
       })
       .where(and(eq(runs.id, live.runId), inArray(runs.status, [...ACTIVE_STATUSES])))
       .returning({ id: runs.id });
-    if (updated.length === 0 && end.status !== "done") {
-      // A prior lost-ACK commit may have already finalized `runs` as `done` even if earlier reads failed.
-      const [stored] = await db
-        .select({ status: runs.status, finalMessageId: runs.finalMessageId, errorCode: runs.errorCode })
-        .from(runs)
-        .where(eq(runs.id, live.runId))
-        .catch(() => []);
-      if (stored?.status === "done") {
+    if (updated.length === 0 && !end.committed) {
+      // The run was already finalized in DB before this finish call (e.g. a prior lost-ACK commit).
+      // Resolve the stored outcome before publishing any completion event or changing dispatch status;
+      // if the receipt cannot be read, do NOT publish a contradicting failure or mark dispatches failed.
+      let stored: { status: string; finalMessageId: string | null; errorCode: string | null } | null;
+      try {
+        const rows = await db
+          .select({ status: runs.status, finalMessageId: runs.finalMessageId, errorCode: runs.errorCode })
+          .from(runs)
+          .where(eq(runs.id, live.runId));
+        stored = rows[0] ?? null;
+      } catch (err) {
+        log.warn("runtime.finish_outcome_unresolved", { runId: live.runId, err });
+        await this.closeWaits(live.runId).catch(() => {});
+        this.emit(live, { type: "run.idle" });
+        return;
+      }
+      if (!stored || !isTerminalStatus(stored.status)) {
+        log.warn("runtime.finish_outcome_unresolved", {
+          runId: live.runId,
+          status: stored?.status ?? "missing",
+        });
+        await this.closeWaits(live.runId).catch(() => {});
+        this.emit(live, { type: "run.idle" });
+        return;
+      }
+      if (stored.status === "done") {
         effectiveStatus = "done";
         effectiveMessageId = stored.finalMessageId ?? null;
         effectiveHandled = stored.finalMessageId || live.draftFor ? "answered" : "silent";
         effectiveErrorCode = null;
-        live.status = "done";
-        live.errorCode = null;
+      } else if (stored.status === "canceled") {
+        effectiveStatus = "canceled";
+        effectiveMessageId = null;
+        effectiveHandled = "canceled";
+        effectiveErrorCode = stored.errorCode ?? null;
+      } else {
+        effectiveStatus = "failed";
+        effectiveErrorCode = stored.errorCode ?? effectiveErrorCode;
       }
     }
+    live.status = effectiveStatus;
+    live.errorCode = effectiveErrorCode;
     if (effectiveStatus === "canceled") {
       this.emit(live, { type: "run.stopped", actorUserId: live.canceledBy });
     } else {

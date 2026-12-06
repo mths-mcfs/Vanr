@@ -1503,6 +1503,134 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           s1.deps.db = origDb;
           off();
         }
+
+        // 3. Round-3 P2 regression on real PostgreSQL 18: committed public reply + lost ACK + ALL
+        //    subsequent `runs` reads fail (including guard tx + finish()'s zero-row fallback) MUST NOT
+        //    emit `run.completed: failed` or mark `messageDispatches` as `failed`!
+        {
+          const completedEvents3: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
+          const off3 = s1.deps.hub.onPublish((_t, ev) => {
+            if (ev.type === "run.completed") {
+              completedEvents3.push(ev as { runId?: string; status?: string; messageId?: string | null });
+            }
+          });
+          let lostAck3 = false;
+          let targetRunId3: string | null = null;
+          let failedReads3 = 0;
+          const rejectChain = (obj: object): object =>
+            new Proxy(obj, {
+              get(o, op) {
+                if (op === "then") {
+                  return (ok: unknown, fail: (e: unknown) => unknown) =>
+                    Promise.reject(new Error("SIMULATED_PG_ALL_RUN_READS_DOWN")).then(ok as never, fail);
+                }
+                if (op === "catch") {
+                  return (fail: (e: unknown) => unknown) =>
+                    Promise.reject(new Error("SIMULATED_PG_ALL_RUN_READS_DOWN")).catch(fail);
+                }
+                const ov = Reflect.get(o, op, o);
+                if (typeof ov !== "function") return ov;
+                return (...args: unknown[]) => {
+                  const next = ov.apply(o, args);
+                  return next && typeof next === "object" ? rejectChain(next as object) : next;
+                };
+              },
+            });
+          const wrapSelectRunsDown = (target: object, prop: string | symbol) => {
+            const value = Reflect.get(target, prop, target);
+            if (prop === "select") {
+              return (...selectArgs: unknown[]) => {
+                const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                    return (tbl: unknown) => {
+                      const q = (v as (x: unknown) => unknown).call(b, tbl);
+                      if (tbl === runs && lostAck3) {
+                        failedReads3++;
+                        return rejectChain(q as object);
+                      }
+                      return q;
+                    };
+                  },
+                });
+              };
+            }
+            return typeof value === "function" ? value.bind(target) : value;
+          };
+          s1.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              if (prop === "transaction") {
+                const txFn = Reflect.get(target, prop, target) as (
+                  fn: (tx: unknown) => Promise<unknown>,
+                  ...r: unknown[]
+                ) => Promise<unknown>;
+                return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                  const res = await txFn.call(
+                    target,
+                    async (tx: unknown) => {
+                      const proxiedTx = new Proxy(tx as object, {
+                        get(t, p) {
+                          return wrapSelectRunsDown(t, p);
+                        },
+                      });
+                      return fn(proxiedTx);
+                    },
+                    ...rest,
+                  );
+                  const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
+                  if (
+                    !lostAck3 &&
+                    row?.authorKind === "agent" &&
+                    row?.authorId === agt.id &&
+                    Boolean(row?.runId)
+                  ) {
+                    lostAck3 = true;
+                    targetRunId3 = row.runId ?? null;
+                    throw new Error("SIMULATED_PG_LOST_ACK_ALL_DOWN");
+                  }
+                  return res;
+                };
+              }
+              return wrapSelectRunsDown(target, prop);
+            },
+          });
+          try {
+            const postRes3 = await ana.browser.json(
+              `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+              "POST",
+              { body: `@${agt.handle} confirm pg zero-row finish`, clientId: "pg-r3-zero-row" },
+            );
+            expect(postRes3.status).toBe(201);
+            const triggerMsg3 = (await postRes3.json()) as { id: string };
+            await s1.deps.runtime.settle();
+            expect(lostAck3).toBe(true);
+            expect(failedReads3).toBeGreaterThanOrEqual(4);
+            expect(targetRunId3).toBeTruthy();
+
+            const [runRow3] = await origDb
+              .select()
+              .from(runs)
+              .where(eq(runs.id, targetRunId3 ?? ""));
+            expect(runRow3?.status).toBe("done");
+            expect(runRow3?.finalMessageId).toBeTruthy();
+            expect(completedEvents3.filter((e) => e.runId === targetRunId3)).toEqual([]);
+            const [dispatch3] = await origDb
+              .select()
+              .from(schema.messageDispatches)
+              .where(
+                and(
+                  eq(schema.messageDispatches.messageId, triggerMsg3.id),
+                  eq(schema.messageDispatches.agentId, agt.id),
+                ),
+              );
+            expect(dispatch3?.status).not.toBe("failed");
+          } finally {
+            s1.deps.db = origDb;
+            off3();
+          }
+        }
       } finally {
         await server1?.stop();
         await admin.end({ timeout: 5 });
