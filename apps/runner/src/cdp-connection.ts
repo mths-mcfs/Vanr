@@ -115,7 +115,14 @@ export class Cdp {
       }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve: (v) => resolve(v as T), reject, timer });
-      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      } catch (err) {
+        // Not serializable, or the socket refused it: nothing will answer, so nothing waits.
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 

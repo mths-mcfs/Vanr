@@ -917,3 +917,29 @@ test("a browser result's numbers count only once its frame is written to the soc
   expect(moved.sent).toEqual([moved4]);
   expect(committed).toEqual(["open", "held"]);
 });
+
+test("a successful read sent as a too_large error never commits its numbers", async () => {
+  const committed: string[] = [];
+  const { c, sent, call } = fakeClient({});
+  // Over the frame's size limit: what goes on the socket is the error that replaces it.
+  Reflect.set(c, "run", async () => ({
+    ok: true,
+    url: "https://site.test/",
+    title: "x".repeat(4_500_000),
+    [ON_SENT]: () => committed.push("read"),
+  }));
+  await call("onRequest", {
+    type: "request",
+    id: "req_big",
+    op: "browser.act",
+    agent,
+    args: { action: "read", policy: { driver: "agent", level: "free", sites: [], privateRanges: [] } },
+  });
+  expect(sent.at(-1)).toMatchObject({
+    type: "result",
+    id: "req_big",
+    ok: false,
+    error: { code: "too_large" },
+  });
+  expect(committed).toEqual([]);
+});

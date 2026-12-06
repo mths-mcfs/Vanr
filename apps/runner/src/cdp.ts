@@ -335,21 +335,25 @@ async function underSignal<T>(
   void unwind.then(() => {
     if (s.signal === signal) s.signal = null;
   });
-  let stop: () => void = () => {};
+  // Once the abort starts, the op answers only after Chrome confirmed it stopped the load (a response that
+  // comes after it no longer commits), and with the abort's own reason, even if the work settles first.
+  const abort: { stopped: Promise<never> | null } = { stopped: null };
+  let fail: (err: unknown) => void = () => {};
   const aborted = new Promise<never>((_, reject) => {
-    stop = () => {
-      s.unwinding.add(unwind);
-      void unwind.then(() => s.unwinding.delete(unwind));
-      // The answer goes once Chrome stopped the load: a response that comes after it no longer commits.
-      const why = timedOut ? new RunnerError("timeout", "The page did not answer in time") : canceled();
-      void s.cdp
-        .send("Page.stopLoading", {}, page, STOP_WAIT_MS)
-        .catch(() => {})
-        .then(() => reject(why));
-    };
-    signal.addEventListener("abort", stop, { once: true });
+    fail = reject;
   });
   aborted.catch(() => {});
+  const stop = () => {
+    s.unwinding.add(unwind);
+    void unwind.then(() => s.unwinding.delete(unwind));
+    const why = timedOut ? new RunnerError("timeout", "The page did not answer in time") : canceled();
+    abort.stopped = s.cdp
+      .send("Page.stopLoading", {}, page, STOP_WAIT_MS)
+      .catch(() => {})
+      .then(() => Promise.reject(why));
+    abort.stopped.catch(fail);
+  };
+  signal.addEventListener("abort", stop, { once: true });
   const timer =
     timeoutMs === undefined
       ? undefined
@@ -358,9 +362,13 @@ async function underSignal<T>(
           deadline.abort();
         }, timeoutMs);
   try {
-    const out = await Promise.race([inner, aborted]);
-    if (signal.aborted) throw canceled();
-    return out;
+    const out = await Promise.race([inner, aborted]).then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    );
+    if (signal.aborted) await (abort.stopped ?? Promise.reject(canceled()));
+    if ("error" in out) throw out.error;
+    return out.value;
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
@@ -1269,9 +1277,11 @@ export class CdpBrowser implements BrowserDriver {
     const end = Date.now() + ms;
     while (Date.now() < end) {
       // Chrome loses the answer now and then while the page's iframes change process: ask again.
-      const state = await this.eval<string>(s, "document.readyState", undefined, SETTLE_TRY_MS).catch(
-        () => null,
-      );
+      // Bounded as a whole (the try ends on time) and per command (a lost answer leaves nothing waiting).
+      const state = await within(
+        this.eval<string>(s, "document.readyState", undefined, SETTLE_TRY_MS),
+        SETTLE_TRY_MS,
+      ).catch(() => null);
       if (state === "complete") return;
       await sleep(100);
     }
@@ -1890,8 +1900,12 @@ export class CdpBrowser implements BrowserDriver {
     if (!text) return;
     // The text goes in the same call that finds the focus still in the field: no script of the page runs
     // between the check and the typing to move the focus elsewhere (another field, an iframe of another site).
+    // Chrome's editing command does not send `beforeinput`: it goes first, as typing would send it, and a page
+    // that cancels it (a field that refuses digits, an editor that inserts the text itself) keeps its say.
     const typed = await focused(
-      "if (!document.execCommand('insertText', false, text)) return 'unsupported';",
+      `const before = new InputEvent('beforeinput', { inputType: 'insertText', data: text, bubbles: true, cancelable: true, composed: true });
+          if (!focus.dispatchEvent(before)) return true;
+          if (!document.execCommand('insertText', false, text)) return 'unsupported';`,
       text,
     );
     if (typed === true) return;

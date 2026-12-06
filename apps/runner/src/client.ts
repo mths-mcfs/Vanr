@@ -76,6 +76,16 @@ export type ExitReason = "stopped" | "updated" | RejectReason;
 /** A frame's hook for when it is written, bound to the connection it was meant for. */
 type Sent = { ws: WebSocket; run: () => void };
 
+/**
+ * What was written is still the frame the hook belongs to: a result over the size limit goes out as a
+ * `too_large` error instead, and the success it replaced never reached the server.
+ */
+function carried(frame: RunnerFrame, json: string): boolean {
+  if (frame.type !== "result") return true;
+  const out = JSON.parse(json) as { ok?: unknown };
+  return out.ok === frame.ok;
+}
+
 export interface RunnerClientOptions {
   home: string;
   /** Installed executors; without it, looks for `claude` and `codex` in PATH. */
@@ -365,8 +375,9 @@ export class RunnerClient {
         return true;
       }
     }
-    const written = this.write(serialize(frame, [...masks, ...(all ?? [])]), frame);
-    if (written && sent?.ws === this.ws) sent.run();
+    const json = serialize(frame, [...masks, ...(all ?? [])]);
+    const written = this.write(json, frame);
+    if (written && sent?.ws === this.ws && json !== null && carried(frame, json)) sent.run();
     return written;
   }
 

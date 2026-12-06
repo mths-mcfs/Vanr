@@ -955,3 +955,85 @@ test.skipIf(!chrome)("keyboard rejects frame focus inside open and closed shadow
     expect(value.result.value).toBe("");
   }
 });
+
+// The op's answer after an abort: only once Chrome confirmed `Page.stopLoading`, and with the abort's own
+// reason, even when the work settles while the stop is still on its way. A fake session, no Chrome.
+test.each(["canceled", "timeout"] as const)(
+  "an aborted op answers %s only after Chrome confirms the load stopped, even if its work ends first",
+  async (how) => {
+    const b = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
+    const a = { id: "agt_0000000087654321", handle: "stop" };
+    const stopReply = Promise.withResolvers<object>();
+    const workDone = Promise.withResolvers<void>();
+    const inWork = Promise.withResolvers<void>();
+    const session = {
+      lock: Promise.resolve(),
+      policy: { driver: "agent" },
+      pages: [{ sessionId: "s" }],
+      active: 0,
+      signal: null as AbortSignal | null,
+      unwinding: new Set(),
+      group: null,
+      cdp: {
+        send: (method: string) => (method === "Page.stopLoading" ? stopReply.promise : Promise.resolve({})),
+      },
+    };
+    Object.assign(b, {
+      sessions: new Map([[a.id, session]]),
+      opts: { opTimeoutMs: how === "timeout" ? 30 : 60_000 },
+    });
+    Reflect.set(b, "inspect", async () => {
+      inWork.resolve();
+      await workDone.promise;
+      return { url: "u", allowed: true, element: null, fingerprint: "f" };
+    });
+    const c = new AbortController();
+    let answer = "";
+    const going = (Reflect.get(b, "handle") as (...x: unknown[]) => Promise<unknown>)
+      .call(b, "browser.inspect", a, {}, () => true, c.signal)
+      .then(
+        () => "result",
+        (e: { code?: string }) => e.code ?? String(e),
+      )
+      .then((r) => {
+        answer = r;
+        return r;
+      });
+    await inWork.promise;
+    if (how === "canceled") c.abort();
+    else while (!session.signal?.aborted) await Bun.sleep(5);
+    // The work ends while the stop is still on its way: no answer yet.
+    workDone.resolve();
+    await Bun.sleep(50);
+    expect(answer).toBe("");
+    stopReply.resolve({});
+    expect(await going).toBe(how);
+  },
+);
+
+test.skipIf(!chrome)(
+  "fill sends beforeinput first: a field that cancels it keeps its value, and the others get the text",
+  async () => {
+    const a = agent();
+    sites.page("site.test", "/digits", () =>
+      html(`<input id="letters"><input id="any">
+        <script>
+          window.seen = [];
+          document.querySelector('#letters').addEventListener('beforeinput', (e) => {
+            window.seen.push(e.inputType + ':' + e.data);
+            if (/\\d/.test(e.data ?? '')) e.preventDefault();
+          });
+        </script>`),
+    );
+    await open(a, sites.https("site.test", "/digits"));
+    await act(a, { action: "fill", selector: "#letters", text: "a1" });
+    await act(a, { action: "fill", selector: "#any", text: "b2" });
+    const t = tap(a, (_method, _code, pass) => pass());
+    const state = await t.run(
+      "JSON.stringify([document.querySelector('#letters').value, document.querySelector('#any').value, window.seen])",
+    );
+    t.off();
+    expect(JSON.parse(String(state))).toEqual(["", "b2", ["insertText:a1"]]);
+  },
+  30_000,
+);

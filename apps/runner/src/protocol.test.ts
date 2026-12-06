@@ -385,3 +385,21 @@ test("a CDP command Chrome never answers leaves the pending table at its deadlin
     server.stop(true);
   }
 });
+
+test("a CDP command that cannot be serialized fails at once and leaves nothing pending", async () => {
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no")),
+    websocket: { message: () => {} },
+  });
+  const cdp = await Cdp.connect(`ws://127.0.0.1:${server.port}/`);
+  try {
+    const failed = cdp.send("Runtime.evaluate", { expression: 1n }).catch((e: Error) => e);
+    expect(cdp.waiting).toBe(0);
+    expect(await failed).toBeInstanceOf(TypeError);
+    expect(cdp.waiting).toBe(0);
+  } finally {
+    cdp.close();
+    server.stop(true);
+  }
+});
