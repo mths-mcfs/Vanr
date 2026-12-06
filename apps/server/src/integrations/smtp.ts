@@ -58,6 +58,15 @@ const KINDS: Record<string, SmtpError["kind"]> = {
   ETIMEDOUT: "unreachable",
 };
 
+const ambiguousSmtpErrors = new WeakSet<Error>();
+/** True when SMTP failed after DATA began without a definitive 4xx/5xx refusal (delivery outcome unknown). */
+export const smtpAmbiguousOf = (err: unknown): boolean =>
+  err instanceof Error && ambiguousSmtpErrors.has(err);
+export const markSmtpAmbiguous = (err: Error): Error => {
+  ambiguousSmtpErrors.add(err);
+  return err;
+};
+
 const smtpError = (err: unknown): SmtpError => {
   if (err instanceof SmtpError) return err;
   const { code = "", message } = err as NodeJS.ErrnoException;
@@ -92,6 +101,7 @@ export async function smtpSend(
     socketTimeout: timeoutMs,
     logger: false,
   });
+  let inData = false;
   try {
     await new Promise<void>((resolve, reject) => {
       const then = (next: () => void) => (err?: Error | null) => (err ? reject(err) : next());
@@ -104,7 +114,15 @@ export async function smtpSend(
     smtp.quit();
   } catch (err) {
     smtp.close();
-    throw smtpError(err);
+    const out = smtpError(err);
+    const e = err as { code?: string; responseCode?: number } | null;
+    const definitiveReject =
+      e?.code === "EMESSAGE" &&
+      typeof e.responseCode === "number" &&
+      e.responseCode >= 400 &&
+      e.responseCode < 600;
+    if (inData && !definitiveReject) ambiguousSmtpErrors.add(out);
+    throw out;
   }
 
   /**
@@ -114,6 +132,7 @@ export async function smtpSend(
   async function* message(sending: { rejected?: string[] }) {
     if (sending.rejected?.length)
       throw new SmtpError(`The mail server refused ${sending.rejected.join(", ")}`, "rejected");
+    inData = true;
     yield raw;
   }
 }

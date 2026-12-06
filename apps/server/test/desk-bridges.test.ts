@@ -38,7 +38,8 @@ const fakeFetch: typeof fetch = Object.assign(
 );
 
 const waCloud = (o: {
-  phone?: string;
+  object?: string;
+  phone?: string | null;
   id?: string;
   from?: string;
   name?: string;
@@ -46,7 +47,7 @@ const waCloud = (o: {
   statusOnly?: boolean;
 }) => {
   const from = o.from ?? "5511999990001";
-  const meta = { phone_number_id: o.phone ?? "pn-100" };
+  const meta = o.phone === null ? {} : { phone_number_id: o.phone ?? "pn-100" };
   const value = o.statusOnly
     ? { messaging_product: "whatsapp", metadata: meta, statuses: [{ id: "st1", status: "delivered" }] }
     : {
@@ -56,7 +57,7 @@ const waCloud = (o: {
         messages: [{ id: o.id ?? "wamid.1", from, type: "text", text: { body: o.text ?? "Hello" } }],
       };
   return JSON.stringify({
-    object: "whatsapp_business_account",
+    object: o.object ?? "whatsapp_business_account",
     entry: [{ id: "e1", changes: [{ field: "messages", value }] }],
   });
 };
@@ -98,7 +99,7 @@ beforeEach(() => {
 
 describe("Atendimento bridges, RBAC, secrets & SSRF", () => {
   test(
-    "admin CRUD, 501 deferred providers, archived agent refusal, zero secret leaks, and SSRF guard",
+    "admin CRUD, strict platform/provider pairing, archived agent refusal, zero secret leaks, and SSRF guard",
     async () => {
       const t = await team();
       const apiTok = synth("wa", "api", "tok", "001");
@@ -109,14 +110,27 @@ describe("Atendimento bridges, RBAC, secrets & SSRF", () => {
       expect((await t.mkBridge({ platform: "whatsapp", provider: "email_imap", label: "Bad" })).status).toBe(
         400,
       );
+      expect(
+        (await t.mkBridge({ platform: "email", provider: "whatsapp_cloud", label: "BadMail" })).status,
+      ).toBe(400);
       for (const [platform, provider] of [
         ["instagram", "instagram_meta"],
         ["facebook", "messenger_meta"],
         ["email", "email_imap"],
       ] as const) {
         const r = await t.mkBridge({ platform, provider, label: provider });
-        expect([r.status, r.body.error?.code]).toEqual([501, "bridge.provider_not_enabled"]);
+        expect([r.status, r.body.error?.code]).toEqual([400, "invalid_request"]);
       }
+
+      const noMetaSec = await t.mkBridge({
+        platform: "whatsapp",
+        provider: "whatsapp_cloud",
+        label: "Missing App Secret",
+        baseUrl: "https://graph.example/v21.0",
+        accountRef: "pn-100",
+        apiToken: apiTok,
+      });
+      expect([noMetaSec.status, noMetaSec.body.error?.params?.field]).toEqual([400, "webhookSecret"]);
 
       const created = await t.mkBridge({
         platform: "whatsapp",
@@ -149,11 +163,20 @@ describe("Atendimento bridges, RBAC, secrets & SSRF", () => {
         `${t.w}/desk/bridges/${created.body.bridge.id}/rotate-secret`,
         {},
       );
-      expect([rot.status, rot.body.webhookSecret !== whSec, rot.body.verifyToken !== verTok]).toEqual([
-        200,
-        true,
-        true,
-      ]);
+      expect([
+        rot.status,
+        rot.body.webhookSecret,
+        rot.body.bridge.webhookSecretConfigured,
+        rot.body.verifyToken !== verTok,
+      ]).toEqual([200, "", true, true]);
+      // Empty-body rotation on Meta rotates verifyToken only and leaves the Meta App Secret intact.
+      const keepSigBody = waCloud({ phone: "pn-100", statusOnly: true });
+      const keepSigRes = await postHook(
+        `${server.url}/api/v1/webhooks/bridges/${created.body.bridge.id}`,
+        keepSigBody,
+        { "x-hub-signature-256": signMeta(whSec, keepSigBody) },
+      );
+      expect(keepSigRes.status).toBe(200);
       expect((await call(t.admin, "DELETE", `${t.w}/desk/bridges/${created.body.bridge.id}`)).status).toBe(
         204,
       );
@@ -244,9 +267,17 @@ describe("WhatsApp Cloud webhooks, realtime events, internal notes & drafts", ()
           await (await postHook(hook, stBody, { "x-hub-signature-256": signMeta(whSec, stBody) })).json(),
         ).toEqual({ ok: true, ignored: true, reason: "status_callback" });
         const badPhone = waCloud({ phone: "pn-999", id: "wamid.wrong" });
-        expect(
-          (await postHook(hook, badPhone, { "x-hub-signature-256": signMeta(whSec, badPhone) })).status,
-        ).toBe(403);
+        const wrongObj = waCloud({ object: "page", phone: "pn-200", id: "wamid.obj" });
+        const noPhone = waCloud({ phone: null, id: "wamid.noph" });
+        for (const [body, st] of [
+          [badPhone, 403],
+          [wrongObj, 400],
+          [noPhone, 403],
+        ] as const) {
+          expect((await postHook(hook, body, { "x-hub-signature-256": signMeta(whSec, body) })).status).toBe(
+            st,
+          );
+        }
 
         const inBody = waCloud({
           phone: "pn-200",
@@ -722,7 +753,7 @@ describe("Round 8 regression coverage", () => {
       await settle(server);
       expect(externalCalls).toHaveLength(0);
 
-      // P3 #7: GET Meta verification challenge returns 501 for disabled/reserved Meta providers.
+      // P3 #7: GET Meta verification challenge succeeds for enabled Meta providers (Instagram) and rejects email_imap.
       const verTok = synth("ig", "ver", "tok", "00007");
       const igId = newId("ebr");
       await server.deps.db.insert(schema.externalBridges).values({
@@ -730,7 +761,7 @@ describe("Round 8 regression coverage", () => {
         workspaceId: t.workspaceId,
         platform: "instagram",
         provider: "instagram_meta",
-        label: "IG Deferred",
+        label: "IG Live",
         baseUrl: "https://graph.example/v21.0",
         accountRef: "ig-1",
         sealedSecrets: "unused",
@@ -743,10 +774,23 @@ describe("Round 8 regression coverage", () => {
       const igGet = await fetch(
         `${server.url}/api/v1/webhooks/bridges/${igId}?hub.mode=subscribe&hub.verify_token=${verTok}&hub.challenge=chal_7`,
       );
-      expect([igGet.status, ((await igGet.json()) as { error?: { code?: string } }).error?.code]).toEqual([
-        501,
-        "bridge.provider_not_enabled",
-      ]);
+      expect([igGet.status, await igGet.text()]).toEqual([200, "chal_7"]);
+
+      const mailBridgeId = newId("ebr");
+      await server.deps.db.insert(schema.externalBridges).values({
+        id: mailBridgeId,
+        workspaceId: t.workspaceId,
+        platform: "email",
+        provider: "email_imap",
+        label: "Mail No Webhook",
+        sealedSecrets: "unused",
+        webhookSecretHash: "",
+        enabled: true,
+      });
+      const mailGet = await fetch(
+        `${server.url}/api/v1/webhooks/bridges/${mailBridgeId}?hub.mode=subscribe&hub.verify_token=${verTok}&hub.challenge=chal_8`,
+      );
+      expect(mailGet.status).toBe(404);
     },
     SERVER_TEST_MS,
   );

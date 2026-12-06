@@ -375,6 +375,7 @@ export function buildMail(input: {
   messageId: string;
   inReplyTo?: string | null;
   references?: string | null;
+  autoSubmitted?: string | null;
 }): string {
   assertHeaderValue("from", input.from);
   for (const a of input.to) assertHeaderValue("to", a);
@@ -383,6 +384,7 @@ export function buildMail(input: {
   assertHeaderValue("message-id", input.messageId);
   if (input.inReplyTo) assertHeaderValue("in-reply-to", input.inReplyTo);
   if (input.references) assertHeaderValue("references", input.references);
+  if (input.autoSubmitted) assertHeaderValue("auto-submitted", input.autoSubmitted);
   const body = Buffer.from(input.text, "utf8").toString("base64").replace(/.{76}/g, "$&\r\n");
   const lines = [
     `From: ${input.from}`,
@@ -393,6 +395,7 @@ export function buildMail(input: {
     `Message-ID: ${input.messageId}`,
     ...(input.inReplyTo ? [`In-Reply-To: ${input.inReplyTo}`] : []),
     ...(input.references ? [`References: ${input.references}`] : []),
+    ...(input.autoSubmitted ? [`Auto-Submitted: ${input.autoSubmitted}`] : []),
     "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=utf-8",
     "Content-Transfer-Encoding: base64",
