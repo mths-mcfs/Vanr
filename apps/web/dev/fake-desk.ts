@@ -16,16 +16,31 @@ export type StoredConversation = T.DeskConversation & { workspaceId: string };
 export type StoredMessage = T.DeskMessage & { workspaceId: string };
 
 const ok = (status: number, body: unknown): FilesReply => ({ status, body });
-const fail = (status: number, code: string, message: string) => ok(status, { error: { code, message } });
+const fail = (status: number, code: string, message: string, params?: Record<string, unknown>) =>
+  ok(status, { error: params ? { code, message, params } : { code, message } });
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
 const optStr = (v: unknown) => (v === null ? null : typeof v === "string" ? v : undefined);
 const WS = "workspace_birchwood";
+const META_PROVIDERS: ReadonlySet<T.DeskProvider> = new Set([
+  "whatsapp_cloud",
+  "instagram_meta",
+  "messenger_meta",
+]);
+const MIN_SECRET_LEN = 16;
+
+type StoredSecrets = {
+  apiToken: string;
+  clientToken?: string;
+  webhookSecret: string;
+  verifyToken?: string;
+};
 
 export class FakeDesk {
   bridges: StoredBridge[] = [];
   conversations: StoredConversation[] = [];
   messages: StoredMessage[] = [];
   pageLimit = 50;
+  secretsByBridge = new Map<string, StoredSecrets>();
 
   constructor(private readonly host: Host) {}
 
@@ -34,6 +49,7 @@ export class FakeDesk {
     this.conversations = [];
     this.messages = [];
     this.pageLimit = 50;
+    this.secretsByBridge.clear();
   }
 
   seed(): void {
@@ -47,7 +63,7 @@ export class FakeDesk {
       extra?: Partial<StoredBridge>,
     ) => {
       const em = provider === "email_imap";
-      const meta = !em && provider !== "uazapi" && provider !== "zapi";
+      const meta = META_PROVIDERS.has(provider);
       this.bridges.push({
         id,
         workspaceId: WS,
@@ -71,6 +87,13 @@ export class FakeDesk {
         updatedAt: ago(120),
         ...extra,
       });
+      if (!em) {
+        this.secretsByBridge.set(id, {
+          apiToken: `api_${id}_seed_token`,
+          webhookSecret: `whsec_${id}_seed_secret`,
+          ...(meta ? { verifyToken: `vtok_${id}_seed_verify` } : {}),
+        });
+      }
     };
     addB("brg_wa_uazapi", "whatsapp", "uazapi", "WhatsApp Comercial", {
       baseUrl: "https://birchwood.uazapi.example",
@@ -267,16 +290,14 @@ export class FakeDesk {
       if (typeof p.enabled === "boolean") b.enabled = p.enabled;
       if (typeof p.apiToken === "string" && p.apiToken) b.apiTokenConfigured = true;
     };
-    const secrets = (b: StoredBridge, tag: string) => {
-      const s = b.provider === "email_imap" ? "" : `whsec_${b.id}_${tag}`;
-      const tokUrl = b.provider === "uazapi" || b.provider === "zapi" ? `${b.webhookUrl}?token=${s}` : null;
-      return {
-        bridge: strip(b),
-        webhookSecret: s,
-        verifyToken: b.verifyTokenConfigured ? `vtok_${b.id}_${tag}` : null,
-        tokenizedWebhookUrl: tokUrl,
-      };
-    };
+    const tokUrl = (b: StoredBridge, secret: string) =>
+      b.provider === "uazapi" || b.provider === "zapi" ? `${b.webhookUrl}?token=${secret}` : null;
+    const secretsReply = (b: StoredBridge, webhookSecret: string, verifyToken: string | null) => ({
+      bridge: strip(b),
+      webhookSecret,
+      verifyToken,
+      tokenizedWebhookUrl: tokUrl(b, webhookSecret),
+    });
 
     return {
       listDeskBridges: within(
@@ -297,9 +318,28 @@ export class FakeDesk {
           !label
         )
           return fail(400, "invalid_request", "Invalid bridge");
+        const em = provider === "email_imap";
+        const meta = META_PROVIDERS.has(provider);
+        const apiToken = str(p.apiToken)?.trim() ?? "";
+        if (!em && !apiToken)
+          return fail(400, "invalid_request", "API token is required", { field: "apiToken" });
+        const rawWh = str(p.webhookSecret)?.trim();
+        if (p.webhookSecret !== undefined && (!rawWh || rawWh.length < MIN_SECRET_LEN)) {
+          return fail(400, "invalid_request", "webhookSecret must be at least 16 characters", {
+            field: "webhookSecret",
+          });
+        }
+        const rawVer = str(p.verifyToken)?.trim();
+        if (p.verifyToken !== undefined && (!rawVer || rawVer.length < MIN_SECRET_LEN)) {
+          return fail(400, "invalid_request", "verifyToken must be at least 16 characters", {
+            field: "verifyToken",
+          });
+        }
         const id = this.host.id("brg");
         const now = this.host.now().toISOString();
-        const em = provider === "email_imap";
+        const webhookSecret = em ? "" : (rawWh ?? `whsec_${id}_once`);
+        const verifyToken = meta ? (rawVer ?? `vtok_${id}_once`) : null;
+        const clientToken = str(p.clientToken)?.trim();
         const b: StoredBridge = {
           id,
           workspaceId: s.workspaceId,
@@ -317,30 +357,122 @@ export class FakeDesk {
           version: 1,
           webhookUrl: em ? "" : `https://vanr.test/api/v1/desk/webhooks/${id}`,
           webhookSecretConfigured: !em,
-          verifyTokenConfigured: !em && provider !== "uazapi" && provider !== "zapi",
-          apiTokenConfigured: false,
+          verifyTokenConfigured: meta,
+          apiTokenConfigured: !em,
           createdAt: now,
           updatedAt: now,
         };
         patchB(b, p);
         this.bridges.push(b);
+        if (!em) {
+          this.secretsByBridge.set(id, {
+            apiToken,
+            ...(clientToken ? { clientToken } : {}),
+            webhookSecret,
+            ...(verifyToken ? { verifyToken } : {}),
+          });
+        }
         this.host.emit(s.workspaceId, { type: "desk.bridge_updated", bridgeId: id });
-        return ok(201, secrets(b, "once"));
+        return ok(201, secretsReply(b, webhookSecret, verifyToken));
       }, true),
       updateDeskBridge: within((s, p) => {
         const b = byB(s, p.bridgeId);
         if (!b) return fail(404, "not_found", "Bridge not found");
+        const em = b.provider === "email_imap";
+        const meta = META_PROVIDERS.has(b.provider);
+        const curSec: StoredSecrets = this.secretsByBridge.get(b.id) ?? {
+          apiToken: `api_${b.id}_seed_token`,
+          webhookSecret: `whsec_${b.id}_seed_secret`,
+          ...(meta ? { verifyToken: `vtok_${b.id}_seed_verify` } : {}),
+        };
+        const nextUrl = p.baseUrl !== undefined ? optStr(p.baseUrl)?.trim() || null : b.baseUrl;
+        const nextRef = p.accountRef !== undefined ? optStr(p.accountRef)?.trim() || null : b.accountRef;
+        const nextMail =
+          p.mailConnectionId !== undefined ? (optStr(p.mailConnectionId) ?? null) : b.mailConnectionId;
+        const nextTok = p.apiToken !== undefined ? (str(p.apiToken)?.trim() ?? "") : curSec.apiToken;
+        if (p.apiToken !== undefined && !nextTok)
+          return fail(400, "invalid_request", "API token cannot be empty", { field: "apiToken" });
+        const rawWh = str(p.webhookSecret)?.trim();
+        if (p.webhookSecret !== undefined && (!rawWh || rawWh.length < MIN_SECRET_LEN)) {
+          return fail(400, "invalid_request", "webhookSecret must be at least 16 characters", {
+            field: "webhookSecret",
+          });
+        }
+        const rawVer = str(p.verifyToken)?.trim();
+        if (p.verifyToken !== undefined && (!rawVer || rawVer.length < MIN_SECRET_LEN)) {
+          return fail(400, "invalid_request", "verifyToken must be at least 16 characters", {
+            field: "verifyToken",
+          });
+        }
+        const destChanged =
+          nextUrl !== b.baseUrl ||
+          nextRef !== b.accountRef ||
+          nextMail !== b.mailConnectionId ||
+          (b.provider === "uazapi" && p.apiToken !== undefined && nextTok !== curSec.apiToken);
+        if (destChanged && !em) {
+          if (p.apiToken === undefined || !nextTok || nextTok === curSec.apiToken) {
+            return fail(400, "invalid_request", "Changing destination requires a new, different API token", {
+              field: "apiToken",
+            });
+          }
+          if (curSec.clientToken && p.clientToken === undefined) {
+            return fail(400, "invalid_request", "Update or clear clientToken on destination switch", {
+              field: "clientToken",
+            });
+          }
+        }
+        const nextSec: StoredSecrets = { ...curSec };
+        let rotWh: string | undefined;
+        let rotVer: string | null | undefined;
+        if (p.apiToken !== undefined) nextSec.apiToken = nextTok;
+        if (p.clientToken !== undefined) {
+          const nextClient = optStr(p.clientToken)?.trim();
+          if (nextClient) nextSec.clientToken = nextClient;
+          else delete nextSec.clientToken;
+        }
+        if (!em && (p.webhookSecret !== undefined || destChanged)) {
+          const val = rawWh ?? `whsec_${b.id}_v${b.version + 1}`;
+          if (destChanged && val === curSec.webhookSecret) {
+            return fail(400, "invalid_request", "Changing destination requires a different webhookSecret", {
+              field: "webhookSecret",
+            });
+          }
+          nextSec.webhookSecret = val;
+          if (destChanged) rotWh = val;
+        }
+        if (meta && (p.verifyToken !== undefined || destChanged)) {
+          const val = rawVer ?? `vtok_${b.id}_v${b.version + 1}`;
+          if (destChanged && val === curSec.verifyToken) {
+            return fail(400, "invalid_request", "Changing destination requires a different verifyToken", {
+              field: "verifyToken",
+            });
+          }
+          nextSec.verifyToken = val;
+          if (destChanged) rotVer = val;
+        }
         patchB(b, p);
+        if (destChanged) b.destinationEpoch += 1;
         b.version += 1;
         b.updatedAt = this.host.now().toISOString();
+        if (!em) this.secretsByBridge.set(b.id, nextSec);
         this.host.emit(s.workspaceId, { type: "desk.bridge_updated", bridgeId: b.id });
-        return ok(200, { bridge: strip(b) });
+        const extra = rotWh
+          ? {
+              webhookSecret: rotWh,
+              verifyToken: rotVer ?? null,
+              tokenizedWebhookUrl: tokUrl(b, rotWh),
+            }
+          : {};
+        return ok(200, { bridge: strip(b), ...extra });
       }, true),
       deleteDeskBridge: within((s, p) => {
         const i = this.bridges.findIndex((b) => b.workspaceId === s.workspaceId && b.id === str(p.bridgeId));
         if (i === -1) return fail(404, "not_found", "Bridge not found");
         const [gone] = this.bridges.splice(i, 1);
-        if (gone) this.host.emit(s.workspaceId, { type: "desk.bridge_updated", bridgeId: gone.id });
+        if (gone) {
+          this.secretsByBridge.delete(gone.id);
+          this.host.emit(s.workspaceId, { type: "desk.bridge_updated", bridgeId: gone.id });
+        }
         return ok(204, null);
       }, true),
       testDeskBridge: within((s, p) => {
@@ -352,10 +484,34 @@ export class FakeDesk {
       rotateDeskBridgeSecret: within((s, p) => {
         const b = byB(s, p.bridgeId);
         if (!b) return fail(404, "not_found", "Bridge not found");
+        const meta = META_PROVIDERS.has(b.provider);
+        const rawWh = str(p.webhookSecret)?.trim();
+        if (p.webhookSecret !== undefined && (!rawWh || rawWh.length < MIN_SECRET_LEN)) {
+          return fail(400, "invalid_request", "webhookSecret must be at least 16 characters", {
+            field: "webhookSecret",
+          });
+        }
+        const rawVer = str(p.verifyToken)?.trim();
+        if (p.verifyToken !== undefined && (!rawVer || rawVer.length < MIN_SECRET_LEN)) {
+          return fail(400, "invalid_request", "verifyToken must be at least 16 characters", {
+            field: "verifyToken",
+          });
+        }
         b.version += 1;
         b.updatedAt = this.host.now().toISOString();
+        const nextWh = b.provider === "email_imap" ? "" : (rawWh ?? `whsec_${b.id}_v${b.version}`);
+        const nextVer = meta ? (rawVer ?? `vtok_${b.id}_v${b.version}`) : null;
+        const curSec = this.secretsByBridge.get(b.id);
+        if (b.provider !== "email_imap") {
+          this.secretsByBridge.set(b.id, {
+            apiToken: curSec?.apiToken ?? `api_${b.id}_seed_token`,
+            ...(curSec?.clientToken ? { clientToken: curSec.clientToken } : {}),
+            webhookSecret: nextWh,
+            ...(nextVer ? { verifyToken: nextVer } : {}),
+          });
+        }
         this.host.emit(s.workspaceId, { type: "desk.bridge_updated", bridgeId: b.id });
-        return ok(200, secrets(b, `v${b.version}`));
+        return ok(200, secretsReply(b, nextWh, nextVer));
       }, true),
       listDeskConversations: within((s, p) => {
         const q = str(p.q)?.trim().toLowerCase();
@@ -487,16 +643,20 @@ export class FakeDesk {
       createDeskDraft: within((s, p) => {
         const c = byC(s, p.conversationId);
         if (!c) return fail(404, "not_found", "Conversation not found");
-        const agentId = str(p.agentId) ?? c.assignedAgentId ?? this.host.agents(s.workspaceId)[0]?.id;
-        return agentId
-          ? ok(200, {
-              draft: {
-                text: `Olá ${c.contactName ?? c.contactHandle}, já conferi seu pedido e sigo à disposição com o boleto atualizado.`,
-                agentId,
-                runId: this.host.id("run"),
-              },
-            })
-          : fail(409, "desk.no_agent", "No agent assigned");
+        const b = this.bridges.find((each) => each.workspaceId === s.workspaceId && each.id === c.bridgeId);
+        const agentId = str(p.agentId) ?? c.assignedAgentId ?? b?.agentId ?? null;
+        if (!agentId) {
+          return fail(400, "invalid_request", "Select an agent or link one to this conversation/bridge", {
+            field: "agentId",
+          });
+        }
+        return ok(200, {
+          draft: {
+            text: `Olá ${c.contactName ?? c.contactHandle}, já conferi seu pedido e sigo à disposição com o boleto atualizado.`,
+            agentId,
+            runId: this.host.id("run"),
+          },
+        });
       }),
     };
   }

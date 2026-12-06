@@ -66,6 +66,7 @@ export default {
   "composer.submit.internal_note": "Save internal note",
   "composer.suggestDraft": "Suggest draft",
   "composer.draftReady": "Draft inserted for your review.",
+  "composer.draftNoAgent": "Assign an agent to this conversation or bridge to suggest a draft.",
   "composer.pausedNotice": "This bridge is paused. Customer replies are disabled; internal notes still work.",
   "composer.epochNotice": "Bridge destination changed. Customer replies are disabled here.",
   "context.title": "Contact details",
@@ -93,6 +94,7 @@ export default {
   "bridges.webhookUrl": "Webhook URL",
   "bridges.copy": "Copy",
   "bridges.copied": "Copied to clipboard.",
+  "bridges.copyFailed": "Could not copy to clipboard.",
   "bridges.test": "Test connection",
   "bridges.testOk": "Connection test passed.",
   "bridges.edit": "Edit",
@@ -110,6 +112,9 @@ export default {
   "bridges.secretBanner.dismiss": "Done, hide secrets",
   "bridges.rotateConfirm.title": "Rotate secret for {label}?",
   "bridges.rotateConfirm.body": "Update your provider webhook immediately with the new secret.",
+  "bridges.rotateMeta.body":
+    "Enter the new Meta App Secret from your Meta App settings so incoming webhook signatures keep verifying.",
+  "bridges.rotateMeta.secret": "New Meta App Secret",
   "bridges.revokeConfirm.title": "Revoke {label}?",
   "bridges.revokeConfirm.body": "Incoming and outgoing delivery on this bridge will stop permanently.",
   "bridges.dialog.editTitle": "Edit {label}",
@@ -123,12 +128,29 @@ export default {
   "bridges.dialog.accountRef.whatsapp_cloud": "Phone number ID",
   "bridges.dialog.accountRef.instagram_meta": "Instagram user ID",
   "bridges.dialog.accountRef.messenger_meta": "Facebook Page ID",
+  "bridges.dialog.destChangeNotice":
+    "Changing the bridge destination requires new credentials and rotates the webhook secret.",
   "bridges.dialog.apiToken": "API token",
   "bridges.dialog.apiTokenKeep": "Leave blank to keep the saved token",
+  "bridges.dialog.apiTokenRequired": "Enter a new API token for the new destination",
+  "bridges.dialog.apiTokenDestHint": "Required when changing the bridge destination.",
+  "bridges.dialog.webhookSecret": "Meta App Secret",
+  "bridges.dialog.webhookSecretHint": "From your Meta App settings (at least 16 characters).",
+  "bridges.dialog.webhookSecretKeep": "Leave blank to keep the saved App Secret",
+  "bridges.dialog.webhookSecretRequired": "Enter the Meta App Secret for the new destination",
+  "bridges.dialog.verifyToken": "Verify token (optional)",
+  "bridges.dialog.verifyTokenHint":
+    "Leave blank to generate automatically (at least 16 characters if provided).",
+  "bridges.dialog.secretMinLength": "Use at least 16 characters.",
   "bridges.dialog.clientToken": "Client token (optional)",
+  "bridges.dialog.clientTokenClear": "Remove saved client token",
+  "bridges.dialog.clientTokenDestHint":
+    "Required when changing destination: enter a new client token or remove the saved one.",
   "bridges.dialog.mailAccount": "IMAP mailbox",
   "bridges.dialog.mailAccountPlaceholder": "Choose an active IMAP mailbox",
   "bridges.dialog.mailNone": "No active IMAP mailbox is connected yet.",
+  "bridges.dialog.mailStale":
+    "The previously linked IMAP mailbox is no longer active. Choose an active mailbox to save.",
   "bridges.dialog.mailLink": "Connect one in Data sources",
   "bridges.dialog.defaultAgent": "Default agent",
   "bridges.dialog.allowlist": "Allowed senders (one per line)",
@@ -139,4 +161,10 @@ export default {
   "bridges.dialog.create": "Create bridge",
   "bridges.created": "Bridge created.",
   "bridges.updated": "Bridge updated.",
+  "bridges.error.apiToken": "Enter a new, different API token for this destination.",
+  "bridges.error.clientToken": "Enter a new client token or remove the saved one when changing destination.",
+  "bridges.error.webhookSecret":
+    "Enter a valid Meta App Secret (at least 16 characters, different on destination change).",
+  "bridges.error.verifyToken":
+    "Enter a valid verify token (at least 16 characters, different on destination change).",
 } as const satisfies Catalog;

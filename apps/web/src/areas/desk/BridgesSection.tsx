@@ -1,3 +1,4 @@
+import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import { DESK_PLATFORMS } from "@vanr/contract";
@@ -11,6 +12,13 @@ import { PlatformIcon, PROVIDERS_BY_PLATFORM } from "./PlatformIcon.tsx";
 
 const NONE = "__none__";
 const SECRET_OPT = { gcTime: 0 } as const;
+const MIN_SECRET_LEN = 16;
+const META_PROVIDERS: ReadonlySet<T.DeskProvider> = new Set([
+  "whatsapp_cloud",
+  "instagram_meta",
+  "messenger_meta",
+]);
+const isMetaProvider = (p: T.DeskProvider) => META_PROVIDERS.has(p);
 const REF_KEY: Partial<
   Record<
     T.DeskProvider,
@@ -53,23 +61,41 @@ function Btn({
   );
 }
 
+function bridgeFieldErrorKey(
+  err: unknown,
+): `bridges.error.${"apiToken" | "clientToken" | "webhookSecret" | "verifyToken"}` | null {
+  if (!isApiError(err) || err.code !== "invalid_request") return null;
+  const field = err.params?.field;
+  if (field === "apiToken") return "bridges.error.apiToken";
+  if (field === "clientToken") return "bridges.error.clientToken";
+  if (field === "webhookSecret") return "bridges.error.webhookSecret";
+  if (field === "verifyToken") return "bridges.error.verifyToken";
+  return null;
+}
+
 function TextField({
   label,
   value,
   onChange,
   type,
   placeholder,
+  hint,
+  error,
   required,
+  disabled,
 }: {
   label: string;
   value: string;
   onChange: (v: string) => void;
   type?: string;
   placeholder?: string;
+  hint?: string;
+  error?: string;
   required?: boolean;
+  disabled?: boolean;
 }) {
   return (
-    <UI.Field label={label} required={required}>
+    <UI.Field label={label} hint={hint} error={error} required={required} disabled={disabled}>
       <UI.Input
         type={type}
         autoComplete={type === "password" ? "off" : undefined}
@@ -103,10 +129,18 @@ export function BridgesSection() {
   const testBridge = useApiMutation("testDeskBridge");
   const rotateSecret = useApiMutation("rotateDeskBridgeSecret", { invalidates: inv, ...SECRET_OPT });
   const deleteBridge = useApiMutation("deleteDeskBridge", { invalidates: inv });
-  const failToast = (err: unknown) => toast.push({ tone: "danger", title: describe(err) });
-  const copy = (val: string) => {
-    void navigator.clipboard?.writeText(val).catch(() => {});
-    toast.push({ tone: "info", title: t("bridges.copied") });
+  const failToast = (err: unknown) => {
+    const key = bridgeFieldErrorKey(err);
+    toast.push({ tone: "danger", title: key ? t(key) : describe(err) });
+  };
+  const copy = async (val: string) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("clipboard_unavailable");
+      await navigator.clipboard.writeText(val);
+      toast.push({ tone: "info", title: t("bridges.copied") });
+    } catch {
+      toast.push({ tone: "danger", title: t("bridges.copyFailed") });
+    }
   };
   const onTest = (b: T.DeskBridge) =>
     void testBridge.mutateAsync({ workspaceId, bridgeId: b.id }).then((r) => {
@@ -148,10 +182,13 @@ export function BridgesSection() {
   const secretRows = secrets
     ? [
         [t("bridges.webhookUrl"), secrets.url],
-        [t("bridges.secretBanner.secret"), secrets.secret],
+        ...(secrets.secret ? [[t("bridges.secretBanner.secret"), secrets.secret]] : []),
         ...(secrets.verifyToken ? [[t("bridges.secretBanner.verifyToken"), secrets.verifyToken]] : []),
       ]
     : [];
+  const metaRotateBridge =
+    confirm?.kind === "rotate" && isMetaProvider(confirm.bridge.provider) ? confirm.bridge : null;
+  const standardConfirm = metaRotateBridge === null ? confirm : null;
 
   return (
     <div className="bridges">
@@ -177,7 +214,7 @@ export function BridgesSection() {
                 <span>
                   {lbl}: <code className="bridges__code">{val}</code>
                 </span>
-                <Btn icon={Copy} label={t("bridges.copy")} onClick={() => copy(val ?? "")} />
+                <Btn icon={Copy} label={t("bridges.copy")} onClick={() => void copy(val ?? "")} />
               </div>
             ))}
           </div>
@@ -233,7 +270,7 @@ export function BridgesSection() {
                       icon={Copy}
                       label={t("bridges.copy")}
                       ariaLabel={`${t("bridges.copy")} ${b.label}`}
-                      onClick={() => copy(b.webhookUrl)}
+                      onClick={() => void copy(b.webhookUrl)}
                     />
                   </div>
                 )}
@@ -285,20 +322,125 @@ export function BridgesSection() {
           onSecrets={setSecrets}
         />
       )}
+      {metaRotateBridge && (
+        <RotateMetaDialog
+          key={metaRotateBridge.id}
+          bridge={metaRotateBridge}
+          busy={rotateSecret.isPending}
+          onClose={() => setConfirm(null)}
+          onSubmit={(body) => {
+            void rotateSecret.mutateAsync({ workspaceId, bridgeId: metaRotateBridge.id, body }).then((r) => {
+              setConfirm(null);
+              setSecrets({
+                label: r.bridge.label,
+                url: r.tokenizedWebhookUrl ?? r.bridge.webhookUrl,
+                secret: r.webhookSecret,
+                verifyToken: r.verifyToken,
+              });
+            }, failToast);
+          }}
+        />
+      )}
       <UI.ConfirmDialog
-        open={confirm !== null}
+        open={standardConfirm !== null}
         onOpenChange={(o) => {
           if (!o && !rotateSecret.isPending && !deleteBridge.isPending) setConfirm(null);
         }}
-        tone={confirm?.kind === "revoke" ? "danger" : "default"}
-        title={confirm ? t(`bridges.${confirm.kind}Confirm.title`, { label: confirm.bridge.label }) : ""}
-        description={confirm ? t(`bridges.${confirm.kind}Confirm.body`) : ""}
-        confirmLabel={confirm ? t(confirm.kind === "rotate" ? "bridges.rotate" : "bridges.revoke") : ""}
+        tone={standardConfirm?.kind === "revoke" ? "danger" : "default"}
+        title={
+          standardConfirm
+            ? t(`bridges.${standardConfirm.kind}Confirm.title`, { label: standardConfirm.bridge.label })
+            : ""
+        }
+        description={standardConfirm ? t(`bridges.${standardConfirm.kind}Confirm.body`) : ""}
+        confirmLabel={
+          standardConfirm ? t(standardConfirm.kind === "rotate" ? "bridges.rotate" : "bridges.revoke") : ""
+        }
         cancelLabel={common("action.cancel")}
         confirming={rotateSecret.isPending || deleteBridge.isPending}
         onConfirm={onConfirm}
       />
     </div>
+  );
+}
+
+function RotateMetaDialog({
+  bridge,
+  busy,
+  onClose,
+  onSubmit,
+}: {
+  bridge: T.DeskBridge;
+  busy: boolean;
+  onClose: () => void;
+  onSubmit: (body: { webhookSecret: string; verifyToken?: string }) => void;
+}) {
+  const t = useMessages("desk");
+  const common = useMessages("common");
+  const [webhookSecret, setWebhookSecret] = useState("");
+  const [verifyToken, setVerifyToken] = useState("");
+  const secretTrim = webhookSecret.trim();
+  const verifyTrim = verifyToken.trim();
+  const secretTooShort = secretTrim.length > 0 && secretTrim.length < MIN_SECRET_LEN;
+  const verifyTooShort = verifyTrim.length > 0 && verifyTrim.length < MIN_SECRET_LEN;
+  const canRotate = secretTrim.length >= MIN_SECRET_LEN && !verifyTooShort;
+  const submit = () => {
+    if (!canRotate || busy) return;
+    onSubmit({
+      webhookSecret: secretTrim,
+      ...(verifyTrim ? { verifyToken: verifyTrim } : {}),
+    });
+  };
+  return (
+    <UI.Dialog
+      open
+      onOpenChange={(o) => {
+        if (!o && !busy) onClose();
+      }}
+    >
+      <UI.DialogContent
+        size="sm"
+        title={t("bridges.rotateConfirm.title", { label: bridge.label })}
+        description={t("bridges.rotateMeta.body")}
+        closeLabel={common("action.close")}
+        footer={
+          <>
+            <UI.Button variant="secondary" disabled={busy} onClick={onClose}>
+              {common("action.cancel")}
+            </UI.Button>
+            <UI.Button variant="primary" loading={busy} disabled={!canRotate} onClick={submit}>
+              {t("bridges.rotate")}
+            </UI.Button>
+          </>
+        }
+      >
+        <form
+          className="desk-grid"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          <TextField
+            type="password"
+            label={t("bridges.rotateMeta.secret")}
+            hint={t("bridges.dialog.webhookSecretHint")}
+            error={secretTooShort ? t("bridges.dialog.secretMinLength") : undefined}
+            value={webhookSecret}
+            required
+            onChange={setWebhookSecret}
+          />
+          <TextField
+            type="password"
+            label={t("bridges.dialog.verifyToken")}
+            hint={t("bridges.dialog.verifyTokenHint")}
+            error={verifyTooShort ? t("bridges.dialog.secretMinLength") : undefined}
+            value={verifyToken}
+            onChange={setVerifyToken}
+          />
+        </form>
+      </UI.DialogContent>
+    </UI.Dialog>
   );
 }
 
@@ -327,27 +469,70 @@ function BridgeDialog({
     accountRef: bridge?.accountRef ?? "",
     apiToken: "",
     clientToken: "",
+    clearClientToken: false,
+    webhookSecret: "",
+    verifyToken: "",
     mailConnectionId: bridge?.mailConnectionId ?? "",
     agentId: bridge?.agentId ?? NONE,
     allowlist: (bridge?.allowlist ?? []).join("\n"),
     autoReplyEnabled: bridge?.autoReplyEnabled ?? false,
   });
   const set = (patch: Partial<typeof f>) => setF((cur) => ({ ...cur, ...patch }));
-  const activeImap = (
-    useApiQuery("listMailAccounts", { workspaceId }, { enabled: f.platform === "email" }).data ?? []
-  ).filter((a) => a.via === "imap" && a.status === "active");
+  const mailQuery = useApiQuery("listMailAccounts", { workspaceId }, { enabled: f.platform === "email" });
+  const activeImap = (mailQuery.data ?? []).filter((a) => a.via === "imap" && a.status === "active");
   const inv = () => [{ method: "listDeskBridges" as const, args: { workspaceId } }];
   const createMut = useApiMutation("createDeskBridge", { invalidates: inv, ...SECRET_OPT });
   const updateMut = useApiMutation("updateDeskBridge", { invalidates: inv, ...SECRET_OPT });
   const busy = createMut.isPending || updateMut.isPending;
+  const isMeta = isMetaProvider(f.provider);
   const refKey = REF_KEY[f.provider];
   const needsBaseUrl = f.provider === "uazapi" || f.provider === "zapi";
+  const norm = (v: string | null | undefined) => v?.trim() || null;
+  const urlChanged =
+    bridge !== null &&
+    f.provider !== "email_imap" &&
+    f.baseUrl.trim() !== "" &&
+    f.baseUrl.trim() !== (bridge.baseUrl ?? "");
+  const refChanged =
+    bridge !== null && f.provider !== "email_imap" && norm(f.accountRef) !== norm(bridge.accountRef);
+  const mailChanged =
+    bridge !== null &&
+    f.provider === "email_imap" &&
+    norm(f.mailConnectionId) !== norm(bridge.mailConnectionId);
+  const destChanged = urlChanged || refChanged || mailChanged;
+
+  const hasValidImap = f.provider !== "email_imap" || activeImap.some((a) => a.id === f.mailConnectionId);
+  const staleImap =
+    f.provider === "email_imap" &&
+    bridge !== null &&
+    !mailQuery.isPending &&
+    activeImap.length > 0 &&
+    !hasValidImap;
+
+  const apiTokenRequired = f.provider !== "email_imap" && (bridge === null || destChanged);
+  const webhookSecretTrim = f.webhookSecret.trim();
+  const verifyTokenTrim = f.verifyToken.trim();
+  const webhookSecretRequired = isMeta && (bridge === null || destChanged);
+  const webhookSecretTooShort = webhookSecretTrim.length > 0 && webhookSecretTrim.length < MIN_SECRET_LEN;
+  const verifyTokenTooShort = verifyTokenTrim.length > 0 && verifyTokenTrim.length < MIN_SECRET_LEN;
+  const zapiClientRequired = f.provider === "zapi" && bridge !== null && destChanged;
+  const zapiClientOk = !zapiClientRequired || f.clientToken.trim() !== "" || f.clearClientToken;
+  const webhookSecretOk =
+    !isMeta ||
+    (webhookSecretRequired
+      ? webhookSecretTrim.length >= MIN_SECRET_LEN
+      : webhookSecretTrim === "" || webhookSecretTrim.length >= MIN_SECRET_LEN);
+  const verifyTokenOk = !isMeta || !verifyTokenTooShort;
+
   const canSubmit =
     f.label.trim() !== "" &&
-    (f.provider !== "email_imap" || f.mailConnectionId !== "") &&
+    hasValidImap &&
     (!needsBaseUrl || f.baseUrl.trim() !== "") &&
     (!refKey || f.accountRef.trim() !== "") &&
-    (bridge !== null || f.provider === "email_imap" || f.apiToken.trim() !== "");
+    (!apiTokenRequired || f.apiToken.trim() !== "") &&
+    zapiClientOk &&
+    webhookSecretOk &&
+    verifyTokenOk;
 
   const submit = () => {
     if (!canSubmit || busy) return;
@@ -359,13 +544,29 @@ function BridgeDialog({
         .map((l) => l.trim())
         .filter(Boolean),
       autoReplyEnabled: f.autoReplyEnabled,
-      ...(f.provider === "email_imap" && { mailConnectionId: f.mailConnectionId || null }),
-      ...(f.baseUrl.trim() && { baseUrl: f.baseUrl.trim() }),
-      ...(f.accountRef.trim() && { accountRef: f.accountRef.trim() }),
-      ...(f.apiToken.trim() && { apiToken: f.apiToken.trim() }),
-      ...(f.provider === "zapi" && f.clientToken.trim() && { clientToken: f.clientToken.trim() }),
+      ...(f.provider === "email_imap" && (bridge === null || mailChanged)
+        ? { mailConnectionId: f.mailConnectionId || null }
+        : {}),
+      ...(f.provider !== "email_imap" && f.baseUrl.trim() && (bridge === null || urlChanged)
+        ? { baseUrl: f.baseUrl.trim() }
+        : {}),
+      ...(f.provider !== "email_imap" && f.accountRef.trim() && (bridge === null || refChanged)
+        ? { accountRef: f.accountRef.trim() }
+        : {}),
+      ...(f.provider !== "email_imap" && f.apiToken.trim() ? { apiToken: f.apiToken.trim() } : {}),
+      ...(isMeta && webhookSecretTrim ? { webhookSecret: webhookSecretTrim } : {}),
+      ...(isMeta && verifyTokenTrim ? { verifyToken: verifyTokenTrim } : {}),
+      ...(f.provider === "zapi" &&
+        (f.clearClientToken
+          ? { clientToken: "" }
+          : f.clientToken.trim()
+            ? { clientToken: f.clientToken.trim() }
+            : {})),
     };
-    const fail = (err: unknown) => toast.push({ tone: "danger", title: describe(err) });
+    const fail = (err: unknown) => {
+      const key = bridgeFieldErrorKey(err);
+      toast.push({ tone: "danger", title: key ? t(key) : describe(err) });
+    };
     if (bridge === null) {
       const body: T.CreateDeskBridgeInput = {
         ...shared,
@@ -376,18 +577,27 @@ function BridgeDialog({
       };
       void createMut.mutateAsync({ workspaceId, body }).then((r) => {
         toast.push({ tone: "success", title: t("bridges.created") });
-        if (r.webhookSecret)
+        if (r.webhookSecret || r.tokenizedWebhookUrl || r.verifyToken) {
           onSecrets({
             label: r.bridge.label,
             url: r.tokenizedWebhookUrl ?? r.bridge.webhookUrl,
             secret: r.webhookSecret,
             verifyToken: r.verifyToken,
           });
+        }
         onClose();
       }, fail);
     } else {
-      void updateMut.mutateAsync({ workspaceId, bridgeId: bridge.id, body: shared }).then(() => {
+      void updateMut.mutateAsync({ workspaceId, bridgeId: bridge.id, body: shared }).then((r) => {
         toast.push({ tone: "success", title: t("bridges.updated") });
+        if (r.webhookSecret || r.tokenizedWebhookUrl || r.verifyToken) {
+          onSecrets({
+            label: r.bridge.label,
+            url: r.tokenizedWebhookUrl ?? r.bridge.webhookUrl,
+            secret: r.webhookSecret ?? "",
+            verifyToken: r.verifyToken ?? null,
+          });
+        }
         onClose();
       }, fail);
     }
@@ -431,7 +641,17 @@ function BridgeDialog({
                     role="tab"
                     className="desk-seg__item"
                     aria-selected={f.platform === p}
-                    onClick={() => set({ platform: p, provider: PROVIDERS_BY_PLATFORM[p][0] ?? "uazapi" })}
+                    onClick={() =>
+                      set({
+                        platform: p,
+                        provider: PROVIDERS_BY_PLATFORM[p][0] ?? "uazapi",
+                        baseUrl: "",
+                        accountRef: "",
+                        clientToken: "",
+                        webhookSecret: "",
+                        verifyToken: "",
+                      })
+                    }
                   >
                     <PlatformIcon platform={p} />
                     <span>{t(`platform.${p}`)}</span>
@@ -442,7 +662,19 @@ function BridgeDialog({
           )}
           {bridge === null && f.platform === "whatsapp" && (
             <UI.Field label={t("bridges.dialog.provider")}>
-              <UI.Select value={f.provider} onValueChange={(v) => set({ provider: v as T.DeskProvider })}>
+              <UI.Select
+                value={f.provider}
+                onValueChange={(v) =>
+                  set({
+                    provider: v as T.DeskProvider,
+                    baseUrl: "",
+                    accountRef: "",
+                    clientToken: "",
+                    webhookSecret: "",
+                    verifyToken: "",
+                  })
+                }
+              >
                 {PROVIDERS_BY_PLATFORM.whatsapp.map((p) => (
                   <UI.SelectItem key={p} value={p}>
                     {t(`provider.${p}`)}
@@ -460,9 +692,13 @@ function BridgeDialog({
           />
           {f.provider === "email_imap" ? (
             activeImap.length > 0 ? (
-              <UI.Field label={t("bridges.dialog.mailAccount")} required>
+              <UI.Field
+                label={t("bridges.dialog.mailAccount")}
+                error={staleImap ? t("bridges.dialog.mailStale") : undefined}
+                required
+              >
                 <UI.Select
-                  value={f.mailConnectionId}
+                  value={hasValidImap ? f.mailConnectionId : ""}
                   placeholder={t("bridges.dialog.mailAccountPlaceholder")}
                   onValueChange={(v) => set({ mailConnectionId: v })}
                 >
@@ -488,6 +724,7 @@ function BridgeDialog({
             )
           ) : (
             <>
+              {destChanged && <UI.Callout tone="warning">{t("bridges.dialog.destChangeNotice")}</UI.Callout>}
               <TextField
                 type="url"
                 label={t(needsBaseUrl ? "bridges.dialog.baseUrl" : "bridges.dialog.baseUrlOptional")}
@@ -508,17 +745,68 @@ function BridgeDialog({
                 type="password"
                 label={t("bridges.dialog.apiToken")}
                 value={f.apiToken}
-                placeholder={bridge ? t("bridges.dialog.apiTokenKeep") : undefined}
-                required={bridge === null}
+                placeholder={
+                  bridge
+                    ? t(destChanged ? "bridges.dialog.apiTokenRequired" : "bridges.dialog.apiTokenKeep")
+                    : undefined
+                }
+                hint={destChanged ? t("bridges.dialog.apiTokenDestHint") : undefined}
+                required={apiTokenRequired}
                 onChange={(v) => set({ apiToken: v })}
               />
+              {isMeta && (
+                <>
+                  <TextField
+                    type="password"
+                    label={t("bridges.dialog.webhookSecret")}
+                    value={f.webhookSecret}
+                    placeholder={
+                      bridge
+                        ? t(
+                            destChanged
+                              ? "bridges.dialog.webhookSecretRequired"
+                              : "bridges.dialog.webhookSecretKeep",
+                          )
+                        : undefined
+                    }
+                    hint={t("bridges.dialog.webhookSecretHint")}
+                    error={webhookSecretTooShort ? t("bridges.dialog.secretMinLength") : undefined}
+                    required={webhookSecretRequired}
+                    onChange={(v) => set({ webhookSecret: v })}
+                  />
+                  <TextField
+                    type="password"
+                    label={t("bridges.dialog.verifyToken")}
+                    value={f.verifyToken}
+                    hint={t("bridges.dialog.verifyTokenHint")}
+                    error={verifyTokenTooShort ? t("bridges.dialog.secretMinLength") : undefined}
+                    onChange={(v) => set({ verifyToken: v })}
+                  />
+                </>
+              )}
               {f.provider === "zapi" && (
-                <TextField
-                  type="password"
-                  label={t("bridges.dialog.clientToken")}
-                  value={f.clientToken}
-                  onChange={(v) => set({ clientToken: v })}
-                />
+                <>
+                  <TextField
+                    type="password"
+                    label={t("bridges.dialog.clientToken")}
+                    value={f.clientToken}
+                    hint={zapiClientRequired ? t("bridges.dialog.clientTokenDestHint") : undefined}
+                    disabled={f.clearClientToken}
+                    onChange={(v) => set({ clientToken: v, clearClientToken: false })}
+                  />
+                  {bridge !== null && (
+                    <UI.Checkbox
+                      label={t("bridges.dialog.clientTokenClear")}
+                      checked={f.clearClientToken}
+                      onCheckedChange={(checked) =>
+                        set({
+                          clearClientToken: checked === true,
+                          ...(checked === true ? { clientToken: "" } : {}),
+                        })
+                      }
+                    />
+                  )}
+                </>
               )}
             </>
           )}

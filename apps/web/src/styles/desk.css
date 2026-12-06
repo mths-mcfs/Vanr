@@ -339,8 +339,12 @@
 
   .desk-context--drawer {
     width: 100%;
-    padding: 0;
+    padding: var(--vr-space-4);
     border: 0;
+  }
+
+  .desk-context__title {
+    margin: 0;
   }
 
   .desk-context__item {
@@ -405,7 +409,7 @@
 
     .desk[data-has-conversation="true"] .desk-queue,
     .desk:not([data-has-conversation="true"]) .desk-stream,
-    .desk-context {
+    .desk > .desk-context--aside {
       display: none;
     }
 

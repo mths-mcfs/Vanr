@@ -1,9 +1,10 @@
-import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
+import { isApiError } from "@vanr/client";
+import { useApiMutation, useApiQuery, useRealtimeEvent, useVanrClient } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import { can, DESK_AUTO_REPLY_OVERRIDES, DESK_CONVERSATION_STATUSES } from "@vanr/contract";
 import * as UI from "@vanr/ui";
-import { ArrowLeft, Lock, PanelRight, RotateCcw, Send, Sparkles } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Lock, PanelRight, RotateCcw, Send, Sparkles, X } from "lucide-react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AppLink, useGo } from "../../app/navigation.tsx";
 import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMediaQuery } from "../../frame/hooks.ts";
@@ -33,13 +34,26 @@ const DELIVERY_TONE: Partial<Record<T.DeskDeliveryStatus, "ok" | "bad" | "warn">
   ambiguous: "warn",
 };
 
-function mergeMessages(a: readonly T.DeskMessage[], b: readonly T.DeskMessage[]): T.DeskMessage[] {
-  const map = new Map<string, T.DeskMessage>();
-  for (const m of a) map.set(m.id, m);
-  for (const m of b) map.set(m.id, m);
-  return [...map.values()].sort(
-    (x, y) => Date.parse(x.createdAt) - Date.parse(y.createdAt) || x.id.localeCompare(y.id),
-  );
+const NEAR_BOTTOM_PX = 64;
+
+type HistoryState = {
+  conversationId: string;
+  byId: Map<string, T.DeskMessage>;
+  oldestCursor: string | null | undefined;
+  syncedData: T.DeskMessagePage | undefined;
+};
+
+function emptyHistory(conversationId: string): HistoryState {
+  return {
+    conversationId,
+    byId: new Map(),
+    oldestCursor: undefined,
+    syncedData: undefined,
+  };
+}
+
+function compareMessages(x: T.DeskMessage, y: T.DeskMessage): number {
+  return Date.parse(x.createdAt) - Date.parse(y.createdAt) || x.id.localeCompare(y.id);
 }
 
 export function StreamPane({
@@ -63,12 +77,29 @@ export function StreamPane({
   const wide = useMediaQuery("(min-width: 1120px)");
   const [contextOpen, setContextOpen] = useState(wide);
   const [mode, setMode] = useState<Mode>("outbound");
-  const [draft, setDraft] = useState("");
-  const [older, setOlder] = useState<T.DeskMessage[]>([]);
-  const [olderCursor, setOlderCursor] = useState<string | null | undefined>(undefined);
+  const [draftsByConv, setDraftsByConv] = useState<Record<string, Record<Mode, string>>>({});
+  const [history, setHistory] = useState<HistoryState>(() => emptyHistory(conversationId));
   const [loadingOlder, setLoadingOlder] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
   const markedRef = useRef<string | null>(null);
+  const mountedConvRef = useRef<string | null>(conversationId);
+  const modeRef = useRef<Mode>(mode);
+  modeRef.current = mode;
+  const draftSeqRef = useRef(0);
+  const draftReqRef = useRef<{ seq: number; conversationId: string; startMode: Mode } | null>(null);
+  const historyEpochRef = useRef(0);
+  const reconcilingRef = useRef(false);
+  const reconcileQueuedRef = useRef(false);
+  const initialScrolledConvRef = useRef<string | null>(null);
+  const nearBottomRef = useRef(true);
+  const forceBottomRef = useRef(false);
+  const prevLastIdRef = useRef<string | null>(null);
+  const pendingPrependRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+    firstId: string | undefined;
+  } | null>(null);
 
   const convQuery = useApiQuery("getDeskConversation", { workspaceId, conversationId });
   const msgQuery = useApiQuery("listDeskMessages", {
@@ -83,14 +114,70 @@ export function StreamPane({
   const contactTitle = conv?.contactName ?? conv?.contactHandle;
   useDocumentTitle(contactTitle ?? t("title"));
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset stream state on conversation change.
   useEffect(() => {
-    setOlder([]);
-    setOlderCursor(undefined);
-    setDraft("");
+    if (!wide) setContextOpen(false);
+  }, [wide]);
+
+  useEffect(() => {
+    mountedConvRef.current = conversationId;
+    draftReqRef.current = null;
+    historyEpochRef.current += 1;
+    reconcilingRef.current = false;
+    reconcileQueuedRef.current = false;
+    initialScrolledConvRef.current = null;
+    nearBottomRef.current = true;
+    forceBottomRef.current = false;
+    prevLastIdRef.current = null;
+    pendingPrependRef.current = null;
+    setHistory(emptyHistory(conversationId));
+    setLoadingOlder(false);
     setMode("outbound");
     markedRef.current = null;
+    return () => {
+      mountedConvRef.current = null;
+      draftReqRef.current = null;
+    };
   }, [conversationId]);
+
+  useEffect(() => {
+    const page = msgQuery.data;
+    if (!page) return;
+    setHistory((prev) => {
+      const base = prev.conversationId === conversationId ? prev : emptyHistory(conversationId);
+      const nextById = new Map(base.byId);
+      for (const m of page.messages) nextById.set(m.id, m);
+      return {
+        conversationId,
+        byId: nextById,
+        oldestCursor: base.oldestCursor === undefined ? page.nextBefore : base.oldestCursor,
+        syncedData: page,
+      };
+    });
+  }, [conversationId, msgQuery.data]);
+
+  const setDraftFor = (cid: string, targetMode: Mode, value: string) =>
+    setDraftsByConv((cur) => {
+      const existing = cur[cid] ?? { outbound: "", internal_note: "" };
+      return { ...cur, [cid]: { ...existing, [targetMode]: value } };
+    });
+
+  const upsertMessages = (
+    cid: string,
+    rows: readonly T.DeskMessage[],
+    olderUpdate?: { nextBefore: string | null },
+  ) => {
+    setHistory((prev) => {
+      const base = prev.conversationId === cid ? prev : emptyHistory(cid);
+      const nextById = new Map(base.byId);
+      for (const m of rows) nextById.set(m.id, m);
+      return {
+        conversationId: cid,
+        byId: nextById,
+        oldestCursor: olderUpdate ? olderUpdate.nextBefore : base.oldestCursor,
+        syncedData: base.syncedData,
+      };
+    });
+  };
 
   const invConv = () => [
     { method: "listDeskConversations" as const, args: { workspaceId } },
@@ -108,6 +195,12 @@ export function StreamPane({
   });
   const draftMut = useApiMutation("createDeskDraft");
   const failToast = (err: unknown) => toast.push({ tone: "danger", title: describe(err) });
+  const describeDraftError = (err: unknown) => {
+    if (isApiError(err) && err.code === "invalid_request" && err.params?.field === "agentId") {
+      return t("composer.draftNoAgent");
+    }
+    return describe(err);
+  };
 
   const markRead = updateConv.mutate;
   useEffect(() => {
@@ -118,57 +211,244 @@ export function StreamPane({
     markRead({ workspaceId, conversationId: conv.id, body: { markRead: true } });
   }, [conv, workspaceId, markRead]);
 
-  const messages = useMemo(
-    () => mergeMessages(older, msgQuery.data?.messages ?? []),
-    [older, msgQuery.data?.messages],
-  );
-  const nextBefore = olderCursor === undefined ? (msgQuery.data?.nextBefore ?? null) : olderCursor;
+  const messages = useMemo(() => {
+    const active = history.conversationId === conversationId ? history : emptyHistory(conversationId);
+    const merged = new Map(active.byId);
+    if (msgQuery.data && active.syncedData !== msgQuery.data) {
+      for (const m of msgQuery.data.messages) merged.set(m.id, m);
+    }
+    return [...merged.values()].sort(compareMessages);
+  }, [history, conversationId, msgQuery.data]);
+  const messagesRef = useRef<T.DeskMessage[]>(messages);
+  messagesRef.current = messages;
+  const latestIdsRef = useRef<Set<string>>(new Set());
+  latestIdsRef.current = new Set((msgQuery.data?.messages ?? []).map((m) => m.id));
+
+  const nextBefore =
+    history.conversationId === conversationId && history.oldestCursor !== undefined
+      ? history.oldestCursor
+      : (msgQuery.data?.nextBefore ?? null);
   const bridge = bridges?.find((b) => b.id === conv?.bridgeId);
   const bridgePaused = bridge !== undefined && !bridge.enabled;
   const outboundBlocked =
     bridgePaused ||
     (bridge !== undefined && conv !== undefined && bridge.destinationEpoch !== conv.destinationEpoch);
+  const activeDraft = draftsByConv[conversationId]?.[mode] ?? "";
+
+  const reconcileOlderMessages = async (targetIds?: readonly string[]) => {
+    if (reconcilingRef.current) {
+      reconcileQueuedRef.current = true;
+      return;
+    }
+    const reqConvId = conversationId;
+    const reqEpoch = historyEpochRef.current;
+    const all = messagesRef.current;
+    const latestIds = latestIdsRef.current;
+    const wanted = new Set<string>(
+      targetIds ??
+        all
+          .filter(
+            (m) =>
+              m.direction === "outbound" &&
+              !latestIds.has(m.id) &&
+              (m.deliveryStatus === "pending" ||
+                m.deliveryStatus === "sending" ||
+                m.deliveryStatus === "failed"),
+          )
+          .map((m) => m.id),
+    );
+    if (wanted.size === 0) return;
+    reconcilingRef.current = true;
+    try {
+      let idx = all.length - 1;
+      let guard = 0;
+      while (wanted.size > 0 && idx >= 0 && guard < 10) {
+        const candidate = all[idx];
+        if (!candidate || !wanted.has(candidate.id)) {
+          idx -= 1;
+          continue;
+        }
+        const after = all[idx + 1];
+        if (!after) break;
+        guard += 1;
+        const page = await client.api.listDeskMessages({
+          workspaceId,
+          conversationId: reqConvId,
+          query: { before: after.id, limit: PAGE_LIMIT },
+        });
+        if (mountedConvRef.current !== reqConvId || historyEpochRef.current !== reqEpoch) return;
+        if (page.messages.length > 0) upsertMessages(reqConvId, page.messages);
+        for (const m of page.messages) wanted.delete(m.id);
+        wanted.delete(candidate.id);
+        idx -= 1;
+      }
+    } catch {
+      // Non-fatal reconciliation; next manual or realtime refresh retries.
+    } finally {
+      reconcilingRef.current = false;
+      if (
+        reconcileQueuedRef.current &&
+        mountedConvRef.current === reqConvId &&
+        historyEpochRef.current === reqEpoch
+      ) {
+        reconcileQueuedRef.current = false;
+        void reconcileOlderMessages();
+      }
+    }
+  };
+
+  useRealtimeEvent("desk.conversation_updated", (event) => {
+    if (event.payload.conversationId !== conversationId) return;
+    void reconcileOlderMessages();
+  });
+
+  useLayoutEffect(() => {
+    const el = timelineRef.current;
+    if (!el || !conv || messages.length === 0) return;
+    const firstId = messages[0]?.id ?? null;
+    const lastId = messages[messages.length - 1]?.id ?? null;
+
+    const prepend = pendingPrependRef.current;
+    if (prepend !== null) {
+      pendingPrependRef.current = null;
+      if (firstId !== prepend.firstId) {
+        const delta = el.scrollHeight - prepend.scrollHeight;
+        el.scrollTop = Math.max(0, prepend.scrollTop + delta);
+      }
+      prevLastIdRef.current = lastId;
+      return;
+    }
+
+    if (initialScrolledConvRef.current !== conversationId) {
+      initialScrolledConvRef.current = conversationId;
+      el.scrollTop = el.scrollHeight;
+      nearBottomRef.current = true;
+      prevLastIdRef.current = lastId;
+      return;
+    }
+
+    if (forceBottomRef.current || (lastId !== prevLastIdRef.current && nearBottomRef.current)) {
+      forceBottomRef.current = false;
+      el.scrollTop = el.scrollHeight;
+      nearBottomRef.current = true;
+    }
+
+    prevLastIdRef.current = lastId;
+  }, [conversationId, conv, messages]);
 
   const loadEarlier = async () => {
     if (nextBefore === null || loadingOlder) return;
+    const reqConvId = conversationId;
+    const reqEpoch = historyEpochRef.current;
+    const cursor = nextBefore;
     setLoadingOlder(true);
     try {
       const page = await client.api.listDeskMessages({
         workspaceId,
-        conversationId,
-        query: { before: nextBefore, limit: PAGE_LIMIT },
+        conversationId: reqConvId,
+        query: { before: cursor, limit: PAGE_LIMIT },
       });
-      setOlder((prev) => mergeMessages(page.messages, prev));
-      setOlderCursor(page.nextBefore);
+      if (mountedConvRef.current !== reqConvId || historyEpochRef.current !== reqEpoch) return;
+      const el = timelineRef.current;
+      if (el && page.messages.length > 0) {
+        pendingPrependRef.current = {
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+          firstId: messagesRef.current[0]?.id,
+        };
+      }
+      upsertMessages(reqConvId, page.messages, { nextBefore: page.nextBefore });
     } catch (err) {
-      failToast(err);
+      if (mountedConvRef.current === reqConvId && historyEpochRef.current === reqEpoch) failToast(err);
     } finally {
-      setLoadingOlder(false);
+      if (mountedConvRef.current === reqConvId && historyEpochRef.current === reqEpoch)
+        setLoadingOlder(false);
     }
   };
   const patch = (body: T.UpdateDeskConversationInput) =>
     void updateConv.mutateAsync({ workspaceId, conversationId, body }).catch(failToast);
   const send = () => {
-    const body = draft.trim();
-    if (!body || sendMsg.isPending || (mode === "outbound" && outboundBlocked)) return;
+    const sendMode = mode;
+    const sendConvId = conversationId;
+    const body = (draftsByConv[sendConvId]?.[sendMode] ?? "").trim();
+    if (!body || sendMsg.isPending || (sendMode === "outbound" && outboundBlocked)) return;
     void sendMsg
-      .mutateAsync({ workspaceId, conversationId, body: { direction: mode, body } })
-      .then(() => setDraft(""), failToast);
+      .mutateAsync({ workspaceId, conversationId: sendConvId, body: { direction: sendMode, body } })
+      .then(
+        (created) => {
+          if (mountedConvRef.current !== sendConvId) return;
+          setDraftFor(sendConvId, sendMode, "");
+          forceBottomRef.current = true;
+          upsertMessages(sendConvId, [created]);
+        },
+        (err) => {
+          if (mountedConvRef.current === sendConvId) failToast(err);
+        },
+      );
   };
-  const onRetry = (messageId: string) =>
-    void retryMsg
-      .mutateAsync({ workspaceId, conversationId, messageId })
-      .then(() => toast.push({ tone: "success", title: t("stream.retrySent") }), failToast);
+  const onRetry = (messageId: string) => {
+    const reqConvId = conversationId;
+    void retryMsg.mutateAsync({ workspaceId, conversationId: reqConvId, messageId }).then(
+      (updated) => {
+        if (mountedConvRef.current !== reqConvId) return;
+        upsertMessages(reqConvId, [updated]);
+        toast.push({ tone: "success", title: t("stream.retrySent") });
+        if (
+          !latestIdsRef.current.has(updated.id) &&
+          (updated.deliveryStatus === "pending" || updated.deliveryStatus === "sending")
+        ) {
+          void reconcileOlderMessages([updated.id]);
+        }
+      },
+      (err) => {
+        if (mountedConvRef.current === reqConvId) failToast(err);
+      },
+    );
+  };
   const suggestDraft = () => {
     if (draftMut.isPending) return;
+    const reqConvId = conversationId;
+    const reqSeq = ++draftSeqRef.current;
+    const startMode = mode;
+    draftReqRef.current = { seq: reqSeq, conversationId: reqConvId, startMode };
     const agentId = conv?.assignedAgentId ?? bridge?.agentId ?? undefined;
     void draftMut
-      .mutateAsync({ workspaceId, conversationId, body: agentId ? { agentId } : {} })
-      .then((res) => {
-        setDraft(res.text);
-        toast.push({ tone: "info", title: t("composer.draftReady") });
-        requestAnimationFrame(() => textareaRef.current?.focus());
-      }, failToast);
+      .mutateAsync({ workspaceId, conversationId: reqConvId, body: agentId ? { agentId } : {} })
+      .then(
+        (res) => {
+          const activeReq = draftReqRef.current;
+          if (
+            !activeReq ||
+            activeReq.seq !== reqSeq ||
+            activeReq.conversationId !== reqConvId ||
+            mountedConvRef.current !== reqConvId
+          ) {
+            return;
+          }
+          draftReqRef.current = null;
+          setDraftFor(reqConvId, "outbound", res.text);
+          toast.push({ tone: "info", title: t("composer.draftReady") });
+          if (modeRef.current === "outbound") {
+            requestAnimationFrame(() => textareaRef.current?.focus());
+          } else if (startMode === "internal_note") {
+            setMode("outbound");
+            requestAnimationFrame(() => textareaRef.current?.focus());
+          }
+        },
+        (err) => {
+          const activeReq = draftReqRef.current;
+          if (
+            !activeReq ||
+            activeReq.seq !== reqSeq ||
+            activeReq.conversationId !== reqConvId ||
+            mountedConvRef.current !== reqConvId
+          ) {
+            return;
+          }
+          draftReqRef.current = null;
+          toast.push({ tone: "danger", title: describeDraftError(err) });
+        },
+      );
   };
 
   if (convQuery.isPending)
@@ -249,7 +529,19 @@ export function StreamPane({
   ];
   const contextBody = (
     <div className={!wide ? "desk-context desk-context--drawer" : undefined}>
-      {wide && <h3 className="desk-strong">{t("context.title")}</h3>}
+      <div className="desk-row desk-between">
+        <h3 className="desk-strong desk-context__title">{t("context.title")}</h3>
+        {!wide && (
+          <UI.DrawerClose asChild>
+            <UI.Button
+              variant="ghost"
+              size="sm"
+              icon={<UI.Icon icon={X} size="sm" />}
+              aria-label={common("action.close")}
+            />
+          </UI.DrawerClose>
+        )}
+      </div>
       <dl className="desk-grid">
         {contextRows.map(([l, v]) => (
           <div key={l} className="desk-context__item desk-grid">
@@ -311,7 +603,16 @@ export function StreamPane({
           </div>
         </header>
 
-        <div className="desk-timeline desk-scroll" role="log" aria-label={t("stream.messages")}>
+        <div
+          ref={timelineRef}
+          className="desk-timeline desk-scroll"
+          role="log"
+          aria-label={t("stream.messages")}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
+          }}
+        >
           {nextBefore !== null && (
             <div className="desk-row desk-earlier">
               <UI.Button
@@ -445,8 +746,8 @@ export function StreamPane({
               rows={3}
               aria-label={t(`composer.mode.${mode}`)}
               placeholder={t(`composer.placeholder.${mode}`)}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              value={activeDraft}
+              onChange={(e) => setDraftFor(conversationId, mode, e.target.value)}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
@@ -470,7 +771,7 @@ export function StreamPane({
                 variant="primary"
                 icon={<UI.Icon icon={mode === "internal_note" ? Lock : Send} size="sm" />}
                 loading={sendMsg.isPending}
-                disabled={!draft.trim() || (mode === "outbound" && outboundBlocked)}
+                disabled={!activeDraft.trim() || (mode === "outbound" && outboundBlocked)}
               >
                 {t(`composer.submit.${mode}`)}
               </UI.Button>
@@ -480,13 +781,15 @@ export function StreamPane({
       </section>
       {wide ? (
         contextOpen && (
-          <aside className="desk-context" aria-label={t("context.title")}>
+          <aside className="desk-context desk-context--aside" aria-label={t("context.title")}>
             {contextBody}
           </aside>
         )
       ) : (
         <UI.Drawer open={contextOpen} onOpenChange={setContextOpen}>
-          <UI.DrawerContent title={t("context.title")}>{contextBody}</UI.DrawerContent>
+          <UI.DrawerContent side="right" title={t("context.title")}>
+            {contextBody}
+          </UI.DrawerContent>
         </UI.Drawer>
       )}
     </>

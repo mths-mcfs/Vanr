@@ -66,6 +66,7 @@ export default {
   "composer.submit.internal_note": "Salvar nota interna",
   "composer.suggestDraft": "Sugerir rascunho",
   "composer.draftReady": "Rascunho inserido para sua revisão.",
+  "composer.draftNoAgent": "Atribua um agente a esta conversa ou ponte para sugerir um rascunho.",
   "composer.pausedNotice": "Ponte pausada. Respostas ao cliente estão desativadas; notas internas funcionam.",
   "composer.epochNotice": "O destino desta ponte mudou. Respostas ao cliente estão desativadas.",
   "context.title": "Detalhes do contato",
@@ -93,6 +94,7 @@ export default {
   "bridges.webhookUrl": "URL do webhook",
   "bridges.copy": "Copiar",
   "bridges.copied": "Copiado para a área de transferência.",
+  "bridges.copyFailed": "Não foi possível copiar para a área de transferência.",
   "bridges.test": "Testar conexão",
   "bridges.testOk": "Teste de conexão aprovado.",
   "bridges.edit": "Editar",
@@ -110,6 +112,9 @@ export default {
   "bridges.secretBanner.dismiss": "Pronto, ocultar segredos",
   "bridges.rotateConfirm.title": "Girar o segredo de {label}?",
   "bridges.rotateConfirm.body": "Atualize o webhook no provedor logo em seguida com o novo segredo.",
+  "bridges.rotateMeta.body":
+    "Informe o novo App Secret das configurações do app na Meta para manter a validação das assinaturas do webhook.",
+  "bridges.rotateMeta.secret": "Novo App Secret da Meta",
   "bridges.revokeConfirm.title": "Revogar {label}?",
   "bridges.revokeConfirm.body":
     "O recebimento e o envio por esta ponte serão encerrados de forma permanente.",
@@ -124,12 +129,29 @@ export default {
   "bridges.dialog.accountRef.whatsapp_cloud": "ID do número de telefone",
   "bridges.dialog.accountRef.instagram_meta": "ID do usuário Instagram",
   "bridges.dialog.accountRef.messenger_meta": "ID da página Facebook",
+  "bridges.dialog.destChangeNotice":
+    "Mudar o destino da ponte exige novas credenciais e gira o segredo do webhook.",
   "bridges.dialog.apiToken": "Token da API",
   "bridges.dialog.apiTokenKeep": "Deixe em branco para manter o token salvo",
+  "bridges.dialog.apiTokenRequired": "Informe um novo token da API para o novo destino",
+  "bridges.dialog.apiTokenDestHint": "Obrigatório ao mudar o destino da ponte.",
+  "bridges.dialog.webhookSecret": "App Secret da Meta",
+  "bridges.dialog.webhookSecretHint": "Das configurações do seu app na Meta (mínimo de 16 caracteres).",
+  "bridges.dialog.webhookSecretKeep": "Deixe em branco para manter o App Secret salvo",
+  "bridges.dialog.webhookSecretRequired": "Informe o App Secret da Meta para o novo destino",
+  "bridges.dialog.verifyToken": "Token de verificação (opcional)",
+  "bridges.dialog.verifyTokenHint":
+    "Deixe em branco para gerar automaticamente (mínimo de 16 caracteres se informado).",
+  "bridges.dialog.secretMinLength": "Use pelo menos 16 caracteres.",
   "bridges.dialog.clientToken": "Client token (opcional)",
+  "bridges.dialog.clientTokenClear": "Remover client token salvo",
+  "bridges.dialog.clientTokenDestHint":
+    "Obrigatório ao mudar o destino: informe um novo client token ou remova o salvo.",
   "bridges.dialog.mailAccount": "Caixa IMAP",
   "bridges.dialog.mailAccountPlaceholder": "Escolha uma caixa IMAP ativa",
   "bridges.dialog.mailNone": "Nenhuma caixa IMAP ativa está conectada ainda.",
+  "bridges.dialog.mailStale":
+    "A caixa IMAP vinculada anteriormente não está mais ativa. Escolha uma caixa ativa para salvar.",
   "bridges.dialog.mailLink": "Conectar em Fontes de dados",
   "bridges.dialog.defaultAgent": "Agente padrão",
   "bridges.dialog.allowlist": "Remetentes permitidos (um por linha)",
@@ -140,4 +162,10 @@ export default {
   "bridges.dialog.create": "Criar ponte",
   "bridges.created": "Ponte criada.",
   "bridges.updated": "Ponte atualizada.",
+  "bridges.error.apiToken": "Informe um novo token da API diferente para este destino.",
+  "bridges.error.clientToken": "Informe um novo client token ou remova o salvo ao mudar o destino.",
+  "bridges.error.webhookSecret":
+    "Informe um App Secret da Meta válido (mínimo de 16 caracteres, diferente ao mudar o destino).",
+  "bridges.error.verifyToken":
+    "Informe um token de verificação válido (mínimo de 16 caracteres, diferente ao mudar o destino).",
 } satisfies TranslationOf<typeof en>;

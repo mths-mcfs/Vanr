@@ -24,14 +24,28 @@ describe("Atendimento (pt-BR)", () => {
 
     await app.user.click(screen.getByRole("tab", { name: "Nota interna" }));
     expect(screen.getByRole("button", { name: "Salvar nota interna" })).toBeDefined();
+    const noteBox = screen.getByRole("textbox", { name: "Nota interna" }) as HTMLTextAreaElement;
+    await app.user.type(noteBox, "Nota sigilosa da equipe");
+    await app.user.click(screen.getByRole("tab", { name: "Responder ao cliente" }));
+    expect((screen.getByRole("textbox", { name: "Responder ao cliente" }) as HTMLTextAreaElement).value).toBe(
+      "",
+    );
+    expect(screen.getByRole("button", { name: "Enviar ao cliente" }).hasAttribute("disabled")).toBe(true);
 
     await app.user.click(screen.getByRole("link", { name: /Studio Maré/ }));
     expect(await screen.findByText("Estado incerto")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Tentar novamente" })).toBeNull();
+
+    await app.user.click(screen.getByRole("link", { name: /Marina Costa/ }));
+    await screen.findByText("Marina Costa", { selector: "h2" });
+    await app.user.click(screen.getByRole("button", { name: "Sugerir rascunho" }));
+    expect(
+      await screen.findByText("Atribua um agente a esta conversa ou ponte para sugerir um rascunho."),
+    ).toBeDefined();
   });
 
-  test("renderiza Configurações -> Pontes em português sem menção ao Chatwoot", async () => {
-    await renderApp({
+  test("renderiza Configurações -> Pontes em português com App Secret da Meta e sem menção ao Chatwoot", async () => {
+    const app = await renderApp({
       path: `/workspace/${WS}/settings/bridges`,
       signedInAs: "usr_jonas",
       languages: ["pt-BR"],
@@ -45,5 +59,13 @@ describe("Atendimento (pt-BR)", () => {
     expect(within(list).getAllByRole("button", { name: "Girar segredo" }).length).toBeGreaterThan(0);
     expect(within(list).getAllByRole("button", { name: "Revogar ponte" }).length).toBeGreaterThan(0);
     expect(document.body.textContent?.toLowerCase()).not.toContain("chatwoot");
+
+    const igRow = within(list).getByText("Instagram @birchwoodprint").closest("li") as HTMLElement;
+    await app.user.click(within(igRow).getByRole("button", { name: "Girar segredo" }));
+    const rotateDialog = await screen.findByRole("dialog", { name: /Girar o segredo de Instagram/ });
+    expect(within(rotateDialog).getByLabelText("Novo App Secret da Meta")).toBeDefined();
+    expect(within(rotateDialog).getByRole("button", { name: "Girar segredo" }).hasAttribute("disabled")).toBe(
+      true,
+    );
   });
 });
