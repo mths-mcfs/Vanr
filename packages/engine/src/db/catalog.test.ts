@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import postgres from "postgres";
+import { compactSnapshots, compactSnapshotText, isSnapshotFile } from "../../scripts/compact-snapshots.ts";
 import { type Catalog, type CatalogQuery, readCatalog } from "./catalog";
 import expected from "./fixtures/catalog.json";
 import atendimentoBridges from "./fixtures/catalog-atendimento-bridges.json";
@@ -119,6 +122,38 @@ describe("the migrations", () => {
   test("every migration in the journal has its additions listed", async () => {
     const journal = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
     expect(journal.entries.length).toBe(1 + additions.length);
+  });
+
+  test("every migration snapshot is compacted to a single line", () => {
+    const metaDir = join(MIGRATIONS_DIR, "meta");
+    const snapshots = readdirSync(metaDir).filter(isSnapshotFile).sort();
+    expect(snapshots.length).toBeGreaterThan(0);
+    const expanded = snapshots.filter((name) => {
+      const raw = readFileSync(join(metaDir, name), "utf8");
+      return raw !== compactSnapshotText(raw);
+    });
+    expect(
+      expanded,
+      "Run `bun run --cwd packages/engine db:compact-snapshots` to compact expanded snapshots.",
+    ).toEqual([]);
+  });
+
+  test("compactSnapshots minifies expanded snapshots and leaves _journal.json alone", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vanr-snapshots-"));
+    try {
+      const snap = join(dir, "0000_snapshot.json");
+      const journal = join(dir, "_journal.json");
+      const journalRaw = '{\n  "entries": []\n}\n';
+      writeFileSync(snap, '{\n  "version": "7",\n  "tables": {}\n}\n', "utf8");
+      writeFileSync(journal, journalRaw, "utf8");
+
+      expect(compactSnapshots(dir)).toEqual(["0000_snapshot.json"]);
+      expect(readFileSync(snap, "utf8")).toBe('{"version":"7","tables":{}}\n');
+      expect(readFileSync(journal, "utf8")).toBe(journalRaw);
+      expect(compactSnapshots(dir)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("0005 confines the old feedback lessons of a private channel or a DM, and only those, and drops people from private debates' search readers, once", async () => {
