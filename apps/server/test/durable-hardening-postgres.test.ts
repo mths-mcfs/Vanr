@@ -1982,4 +1982,460 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
     },
     2 * SERVER_TEST_MS,
   );
+
+  test(
+    "round-5 regressions on Postgres 18: acked-reply failed finish, failed private draft recovery, retryable reaction delete, and non-duplicate message.posted on effectsPending retry",
+    async () => {
+      const url = await testDatabaseUrl("hard_r5_finish_monotonic");
+      const admin = postgres(url, { max: 4, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: fakeProvider(),
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-r5.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "Hard R5");
+        const [pubBot] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "R5PgPub",
+            handle: "r5pgpub",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        const [codexDraftBot] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "R5PgCodexDraft",
+            handle: "r5pgcodexdraft",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            harnessKind: "codex",
+            harnessFallback: false,
+            environmentId: null,
+            ownerUserId: ana.user.id,
+            appearance: { color: "purple", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!pubBot || !codexDraftBot) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values([
+          { channelId: general, memberType: "agent", memberId: pubBot.id, draftFirst: false },
+          { channelId: general, memberType: "agent", memberId: codexDraftBot.id, draftFirst: true },
+        ]);
+
+        const origDb = s1.deps.db;
+        const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
+        const completedEvents: Array<{
+          runId?: string;
+          status?: string;
+          messageId?: string | null;
+          errorCode?: string;
+        }> = [];
+        const postedMessageIds: string[] = [];
+        const draftEvents: Array<{ draft?: { id?: string; runId?: string } }> = [];
+        s1.runtime.onRunEnd((end) => {
+          runEnds.push({ runId: end.runId, status: end.status, errorCode: end.errorCode });
+        });
+        const off = s1.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(
+              ev as { runId?: string; status?: string; messageId?: string | null; errorCode?: string },
+            );
+          } else if (ev.type === "message.posted") {
+            const msg = (ev as { message?: { id?: string } }).message;
+            if (msg?.id) postedMessageIds.push(msg.id);
+          } else if (ev.type === "draft.created") {
+            draftEvents.push(ev as { draft?: { id?: string; runId?: string } });
+          }
+        });
+
+        const rejectChain = (obj: object, message: string): object =>
+          new Proxy(obj, {
+            get(qb, qp) {
+              if (qp === "then") {
+                return (ok: unknown, reject: (e: unknown) => unknown) =>
+                  Promise.reject(new Error(message)).then(ok as never, reject);
+              }
+              if (qp === "catch") {
+                return (reject: (e: unknown) => unknown) => Promise.reject(new Error(message)).catch(reject);
+              }
+              const qv = Reflect.get(qb, qp, qb);
+              if (typeof qv !== "function") return qv;
+              return (...args: unknown[]) => {
+                const next = qv.apply(qb, args);
+                return next && typeof next === "object" ? rejectChain(next as object, message) : next;
+              };
+            },
+          });
+
+        const triggerLostAckAllReadsDown = async (opts: {
+          issueTitle?: string;
+          agent: typeof pubBot;
+          isDraft: boolean;
+          clientId?: string;
+        }) => {
+          let issueId: string | null = null;
+          if (opts.issueTitle) {
+            const createRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+              title: opts.issueTitle,
+            });
+            expect(createRes.status).toBe(201);
+            issueId = ((await createRes.json()) as { id: string }).id;
+          }
+          let lostAckFired = false;
+          let targetRunId: string | null = null;
+          const wrapSelectRunsDown = (target: object, prop: string | symbol) => {
+            const value = Reflect.get(target, prop, target);
+            if (prop === "select") {
+              return (...selectArgs: unknown[]) => {
+                const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                    return (tbl: unknown) => {
+                      const q = (v as (x: unknown) => unknown).call(b, tbl);
+                      if (tbl === runs && lostAckFired) {
+                        return rejectChain(q as object, "SIMULATED_PG_R5_RUN_READ_DOWN");
+                      }
+                      return q;
+                    };
+                  },
+                });
+              };
+            }
+            return typeof value === "function" ? value.bind(target) : value;
+          };
+          s1.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              if (prop === "transaction") {
+                const txFn = Reflect.get(target, prop, target) as (
+                  fn: (tx: unknown) => Promise<unknown>,
+                  ...r: unknown[]
+                ) => Promise<unknown>;
+                return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                  const res = await txFn.call(
+                    target,
+                    async (tx: unknown) =>
+                      fn(
+                        new Proxy(tx as object, {
+                          get(t, p) {
+                            return wrapSelectRunsDown(t, p);
+                          },
+                        }),
+                      ),
+                    ...rest,
+                  );
+                  const row = res as {
+                    authorKind?: string;
+                    authorId?: string;
+                    agentId?: string;
+                    runId?: string | null;
+                  };
+                  const matched = opts.isDraft
+                    ? row?.agentId === opts.agent.id && Boolean(row?.runId)
+                    : row?.authorKind === "agent" && row?.authorId === opts.agent.id && Boolean(row?.runId);
+                  if (!lostAckFired && matched) {
+                    lostAckFired = true;
+                    targetRunId = row.runId ?? null;
+                    throw new Error("SIMULATED_PG_R5_LOST_ACK");
+                  }
+                  return res;
+                };
+              }
+              return wrapSelectRunsDown(target, prop);
+            },
+          });
+          let triggerMessageId = "";
+          try {
+            if (issueId) {
+              const delRes = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/issues/${issueId}`,
+                "PATCH",
+                { delegate: { type: "agent", id: opts.agent.id } },
+              );
+              expect(delRes.status).toBe(200);
+            } else {
+              const postRes = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+                "POST",
+                { body: `@${opts.agent.handle} pg trigger r5`, clientId: opts.clientId ?? newId("c") },
+              );
+              expect(postRes.status).toBe(201);
+              triggerMessageId = ((await postRes.json()) as { id: string }).id;
+            }
+            await s1.deps.runtime.settle();
+            expect(lostAckFired).toBe(true);
+            expect(targetRunId).toBeTruthy();
+          } finally {
+            s1.deps.db = origDb;
+          }
+          if (issueId) {
+            const [session] = await origDb
+              .select()
+              .from(schema.issueSessions)
+              .where(eq(schema.issueSessions.issueId, issueId));
+            if (!session?.messageId) throw new Error("missing PG issue session trigger");
+            triggerMessageId = session.messageId;
+          }
+          return { issueId, runId: targetRunId ?? "", triggerMessageId };
+        };
+
+        try {
+          // 1. P2: Failed top-level `finish()` update after acknowledged reply commit.
+          {
+            const createRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+              title: "PG R5 Acked Reply Failed Finish",
+            });
+            expect(createRes.status).toBe(201);
+            const issue = (await createRes.json()) as { id: string };
+            let failedFinishUpdate = false;
+            s1.deps.db = new Proxy(origDb, {
+              get(target, prop) {
+                const value = Reflect.get(target, prop, target);
+                if (prop !== "update") return typeof value === "function" ? value.bind(target) : value;
+                return (tbl: unknown) => {
+                  const builder = (value as (t: unknown) => unknown).call(target, tbl);
+                  if (tbl !== runs) return builder;
+                  return new Proxy(builder as object, {
+                    get(b, p) {
+                      const v = Reflect.get(b, p, b);
+                      if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                      return (vals: { status?: string }) => {
+                        const q = (v as (x: unknown) => unknown).call(b, vals);
+                        if (vals?.status === "done" && !failedFinishUpdate) {
+                          failedFinishUpdate = true;
+                          return rejectChain(q as object, "SIMULATED_PG_R5_FINISH_UPDATE_FAIL");
+                        }
+                        return q;
+                      };
+                    },
+                  });
+                };
+              },
+            });
+            try {
+              const delRes = await ana.browser.json(
+                `/api/v1/workspaces/${workspaceId}/issues/${issue.id}`,
+                "PATCH",
+                { delegate: { type: "agent", id: pubBot.id } },
+              );
+              expect(delRes.status).toBe(200);
+              await s1.deps.runtime.settle();
+              expect(failedFinishUpdate).toBe(true);
+            } finally {
+              s1.deps.db = origDb;
+            }
+            const [sess1] = await origDb
+              .select()
+              .from(schema.issueSessions)
+              .where(eq(schema.issueSessions.issueId, issue.id));
+            if (!sess1?.runId || !sess1.messageId) throw new Error("missing PG session 1");
+            const [run1] = await origDb.select().from(runs).where(eq(runs.id, sess1.runId));
+            expect(run1?.status).toBe("done");
+            expect(runEnds.filter((e) => e.runId === sess1.runId)).toEqual([]);
+            expect(completedEvents.filter((e) => e.runId === sess1.runId)).toEqual([]);
+
+            await s1.runtime.tick();
+            await s1.deps.runtime.settle();
+            expect(runEnds.filter((e) => e.runId === sess1.runId)).toEqual([
+              { runId: sess1.runId, status: "done", errorCode: null },
+            ]);
+            expect(completedEvents.filter((e) => e.runId === sess1.runId)).toEqual([
+              expect.objectContaining({
+                runId: sess1.runId,
+                status: "done",
+                messageId: run1?.finalMessageId,
+              }),
+            ]);
+            expect(postedMessageIds.filter((id) => id === run1?.finalMessageId)).toHaveLength(1);
+            const [sess1After] = await origDb
+              .select()
+              .from(schema.issueSessions)
+              .where(eq(schema.issueSessions.issueId, issue.id));
+            expect(sess1After?.state).toBe("complete");
+            const [disp1] = await origDb
+              .select()
+              .from(schema.messageDispatches)
+              .where(
+                and(
+                  eq(schema.messageDispatches.messageId, sess1.messageId),
+                  eq(schema.messageDispatches.agentId, pubBot.id),
+                ),
+              );
+            expect(disp1?.state).toBe("handled");
+            expect(disp1?.status).toBe("answered");
+          }
+
+          // 2. P3: Lost-ACK committed failed private draft recovers `draft.created` once.
+          {
+            const { runId, triggerMessageId } = await triggerLostAckAllReadsDown({
+              agent: codexDraftBot,
+              isDraft: true,
+              clientId: "pg-r5-failed-draft",
+            });
+            const drafts = await origDb
+              .select()
+              .from(schema.agentDrafts)
+              .where(eq(schema.agentDrafts.runId, runId));
+            expect(drafts).toHaveLength(1);
+            expect(draftEvents.filter((e) => e.draft?.runId === runId)).toEqual([]);
+
+            await s1.runtime.tick();
+            await s1.deps.runtime.settle();
+            expect(draftEvents.filter((e) => e.draft?.runId === runId)).toEqual([
+              expect.objectContaining({ draft: expect.objectContaining({ id: drafts[0]?.id, runId }) }),
+            ]);
+            expect(completedEvents.filter((e) => e.runId === runId)).toEqual([
+              expect.objectContaining({
+                runId,
+                status: "failed",
+                errorCode: "harness.no_environment",
+                messageId: null,
+              }),
+            ]);
+            expect(runEnds.filter((e) => e.runId === runId)).toEqual([
+              { runId, status: "failed", errorCode: "harness.no_environment" },
+            ]);
+            const [disp2] = await origDb
+              .select()
+              .from(schema.messageDispatches)
+              .where(
+                and(
+                  eq(schema.messageDispatches.messageId, triggerMessageId),
+                  eq(schema.messageDispatches.agentId, codexDraftBot.id),
+                ),
+              );
+            expect(disp2?.state).toBe("handled");
+            expect(disp2?.status).toBe("failed");
+          }
+
+          // 3. P3: Failed reaction delete keeps 👀 retryable across Tick 2 AND boot `cleanupInterruptedRuns()`.
+          {
+            const part3 = await triggerLostAckAllReadsDown({
+              issueTitle: "PG R5 Reaction Delete Retry",
+              agent: pubBot,
+              isDraft: false,
+            });
+            let failedReactionDelete = false;
+            s1.deps.db = new Proxy(origDb, {
+              get(target, prop) {
+                const value = Reflect.get(target, prop, target);
+                if (prop !== "delete") return typeof value === "function" ? value.bind(target) : value;
+                return (tbl: unknown) => {
+                  const q = (value as (t: unknown) => unknown).call(target, tbl);
+                  if (tbl === schema.emojiReactions && !failedReactionDelete) {
+                    failedReactionDelete = true;
+                    return rejectChain(q as object, "SIMULATED_PG_R5_REACTION_DELETE_FAIL");
+                  }
+                  return q;
+                };
+              },
+            });
+            try {
+              await s1.runtime.tick();
+            } finally {
+              s1.deps.db = origDb;
+            }
+            expect(failedReactionDelete).toBe(true);
+            expect(completedEvents.filter((e) => e.runId === part3.runId)).toEqual([]);
+            await s1.runtime.tick();
+            await s1.deps.runtime.settle();
+            const acks3 = await origDb
+              .select()
+              .from(schema.emojiReactions)
+              .where(
+                and(
+                  eq(schema.emojiReactions.messageId, part3.triggerMessageId),
+                  eq(schema.emojiReactions.actorId, pubBot.id),
+                  eq(schema.emojiReactions.reaction, "👀"),
+                ),
+              );
+            expect(acks3).toHaveLength(0);
+            expect(completedEvents.filter((e) => e.runId === part3.runId)).toHaveLength(1);
+            expect(runEnds.filter((e) => e.runId === part3.runId)).toEqual([
+              { runId: part3.runId, status: "done", errorCode: null },
+            ]);
+          }
+
+          // 4. P3: Failed `effectsPending = false` mark after `message.posted` finishes on Tick 2 with ZERO duplicate `message.posted`.
+          {
+            const part4 = await triggerLostAckAllReadsDown({
+              issueTitle: "PG R5 EffectsPending Retry",
+              agent: pubBot,
+              isDraft: false,
+            });
+            const [run4] = await origDb.select().from(runs).where(eq(runs.id, part4.runId));
+            const finalMessageId = run4?.finalMessageId ?? "";
+            expect(finalMessageId).toBeTruthy();
+
+            let failedEffectsMark = false;
+            s1.deps.db = new Proxy(origDb, {
+              get(target, prop) {
+                const value = Reflect.get(target, prop, target);
+                if (prop !== "update") return typeof value === "function" ? value.bind(target) : value;
+                return (tbl: unknown) => {
+                  const builder = (value as (t: unknown) => unknown).call(target, tbl);
+                  if (tbl !== messages) return builder;
+                  return new Proxy(builder as object, {
+                    get(b, p) {
+                      const v = Reflect.get(b, p, b);
+                      if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                      return (vals: { effectsPending?: boolean }) => {
+                        const q = (v as (x: unknown) => unknown).call(b, vals);
+                        if (vals?.effectsPending === false && !failedEffectsMark) {
+                          failedEffectsMark = true;
+                          return rejectChain(q as object, "SIMULATED_PG_R5_EFFECTS_MARK_FAIL");
+                        }
+                        return q;
+                      };
+                    },
+                  });
+                };
+              },
+            });
+            try {
+              await s1.runtime.tick();
+            } finally {
+              s1.deps.db = origDb;
+            }
+            expect(failedEffectsMark).toBe(true);
+            expect(postedMessageIds.filter((id) => id === finalMessageId)).toHaveLength(1);
+
+            await s1.runtime.tick();
+            await s1.deps.runtime.settle();
+            const [msg4After] = await origDb.select().from(messages).where(eq(messages.id, finalMessageId));
+            expect(msg4After?.effectsPending).toBe(false);
+            expect(postedMessageIds.filter((id) => id === finalMessageId)).toHaveLength(1);
+            expect(completedEvents.filter((e) => e.runId === part4.runId)).toEqual([
+              expect.objectContaining({ runId: part4.runId, status: "done", messageId: finalMessageId }),
+            ]);
+            expect(runEnds.filter((e) => e.runId === part4.runId)).toEqual([
+              { runId: part4.runId, status: "done", errorCode: null },
+            ]);
+          }
+        } finally {
+          s1.deps.db = origDb;
+          off();
+        }
+      } finally {
+        await server1?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    3 * SERVER_TEST_MS,
+  );
 });

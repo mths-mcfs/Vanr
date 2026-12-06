@@ -387,6 +387,26 @@ interface FinishEnd {
   errorCode?: string;
 }
 
+interface FinishProgress {
+  replySettled?: boolean;
+  recoveredMessageId?: string;
+  draftEmitted?: boolean;
+  waitsClosed?: boolean;
+  reactionsCleared: Set<string>;
+  dispatchesHandled: Set<string>;
+  draftReceiptsBroadcasted?: boolean;
+  sessionSynced?: boolean;
+  terminalEmitted?: boolean;
+  budgetNoticed?: boolean;
+}
+
+function progressOf(live: Live): FinishProgress {
+  if (!live.finishProgress) {
+    live.finishProgress = { reactionsCleared: new Set(), dispatchesHandled: new Set() };
+  }
+  return live.finishProgress;
+}
+
 function resolveDeadlineMs(
   limits?: Pick<RunLimits, "deadlineAt">,
   override?: Date | number,
@@ -471,10 +491,14 @@ interface Live {
   deadlineAt?: number;
   /** The last fenced attempt that went into this run (`runFor`). */
   fence?: RunFence;
-  /** True while zero-row `finish()` waits to read the stored terminal run outcome (`onRunEnd` deferred). */
+  /** True while finalization is incomplete and queued for sweep retry (`onRunEnd` deferred). */
   outcomeUnresolved?: boolean;
+  /** True only after all terminal cleanup steps and lifecycle events have completed. */
+  finishCompleted?: boolean;
   /** Guards `notifyRunEnd` so listeners fire at most once even if `tick()` resolves before `ended()`. */
   runEndNotified?: boolean;
+  /** Monotonic per-step finalization progress shared between `finish()` and `retryUnresolvedFinishes()`. */
+  finishProgress?: FinishProgress;
 }
 
 /**
@@ -1632,13 +1656,15 @@ export class AgentRuntime implements RuntimePort {
             .returning()
         )[0] ?? null);
     if (terminalRun) onCommitted?.();
-    if (row)
+    if (row) {
+      if (terminalRun) progressOf(live).draftEmitted = true;
       this.deps.hub.toUser(
         live.workspaceId,
         forUserId,
         { type: "draft.created", draft: toDraft(row) },
         { channelId: live.channel.id },
       );
+    }
   }
 
   /**
@@ -2590,6 +2616,7 @@ export class AgentRuntime implements RuntimePort {
           },
         });
         posted++;
+        if (persistedTerminal) progressOf(live).replySettled = true;
         if (linkedActionsCount > 0) await publishActions(this.deps, message.id);
         return message;
       } catch (err) {
@@ -3508,7 +3535,10 @@ export class AgentRuntime implements RuntimePort {
         wouldDo: simulateCallback ? simulatedWouldDo : undefined,
         committed: storedOutcome !== null,
       });
-      await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger));
+      if (live.finishCompleted && !progressOf(live).budgetNoticed) {
+        progressOf(live).budgetNoticed = true;
+        await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger));
+      }
     } catch (caught) {
       const finishCommittedIfNeeded = async (noticeMessageId: string | null = null) => {
         if (committedOutcome === null) return false;
@@ -3536,7 +3566,7 @@ export class AgentRuntime implements RuntimePort {
           committed: true,
         };
         const deferIfUnfinished = () => {
-          if (!isTerminalStatus(live.status)) {
+          if (!live.finishCompleted) {
             live.outcomeUnresolved = true;
             this.enqueueUnresolvedFinish(
               live,
@@ -3553,7 +3583,8 @@ export class AgentRuntime implements RuntimePort {
         finishAttempted = true;
         try {
           await this.finish(live, finishEnd);
-          if (outcome.status === "done") {
+          if (outcome.status === "done" && live.finishCompleted && !progressOf(live).budgetNoticed) {
+            progressOf(live).budgetNoticed = true;
             await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger));
           }
         } catch (cleanupErr) {
@@ -3567,6 +3598,19 @@ export class AgentRuntime implements RuntimePort {
         if (stored) recordCommittedOutcome(stored);
       }
       if (await finishCommittedIfNeeded()) return;
+      if (finishAttempted && !live.finishCompleted) {
+        live.outcomeUnresolved = true;
+        this.enqueueUnresolvedFinish(live, false, {
+          status: "done",
+          handled: lastReplyMessageId || posted > 0 ? "answered" : "silent",
+          messageId: null,
+          finalMessageId: lastReplyMessageId,
+          wouldDo: simulateCallback ? simulatedWouldDo : undefined,
+          committed: false,
+        });
+        log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err: caught });
+        return;
+      }
       live.closing = true;
       // The time cap aborts through the controller: the error that comes up is the stream's; the cause is the TimeLimit.
       const reason: unknown = live.controller.signal.reason;
@@ -3762,6 +3806,103 @@ export class AgentRuntime implements RuntimePort {
     }
   }
 
+  private async completeFinishSteps(
+    live: Live,
+    resolved: {
+      status: "done" | "failed" | "canceled";
+      handled: FinishEnd["handled"];
+      messageId: string | null;
+      errorCode: string | null;
+    },
+    interrupted: boolean,
+  ): Promise<void> {
+    const { db } = this.deps;
+    const progress = progressOf(live);
+    const effectiveInterrupted =
+      resolved.status === "canceled" && (interrupted || resolved.errorCode === "interrupted");
+
+    let effectiveMessageId = resolved.messageId ?? progress.recoveredMessageId ?? null;
+    if (!live.draftFor && !progress.replySettled) {
+      const [replyRow] =
+        resolved.status === "done" && effectiveMessageId
+          ? await db.select().from(messages).where(eq(messages.id, effectiveMessageId))
+          : await db
+              .select()
+              .from(messages)
+              .where(eq(messages.runId, live.runId))
+              .orderBy(desc(messages.createdAt), desc(messages.id))
+              .limit(1);
+      if (replyRow?.effectsPending && !replyRow.deletedAt) {
+        await resumePost(this.deps, replyRow, live.channel);
+      }
+      if (
+        replyRow &&
+        !replyRow.deletedAt &&
+        !effectiveMessageId &&
+        resolved.status === "failed" &&
+        resolved.errorCode?.startsWith("harness.")
+      ) {
+        effectiveMessageId = replyRow.id;
+        progress.recoveredMessageId = replyRow.id;
+      }
+      progress.replySettled = true;
+    }
+    if (live.draftFor && !progress.draftEmitted) {
+      const [draftRow] = await db
+        .select()
+        .from(agentDrafts)
+        .where(eq(agentDrafts.runId, live.runId))
+        .orderBy(desc(agentDrafts.createdAt), desc(agentDrafts.id))
+        .limit(1);
+      if (draftRow) {
+        this.deps.hub.toUser(
+          live.workspaceId,
+          live.draftFor,
+          { type: "draft.created", draft: toDraft(draftRow) },
+          { channelId: live.channel.id },
+        );
+      }
+      progress.draftEmitted = true;
+    }
+    if (!progress.waitsClosed) {
+      await this.closeWaits(live.runId);
+      progress.waitsClosed = true;
+    }
+    await this.markHandled(live, live.handles, resolved.handled, { strictAck: true, progress });
+    if (!progress.sessionSynced) {
+      await syncSessions(this.deps, {
+        workspaceId: live.workspaceId,
+        runId: live.runId,
+        messageIds: live.handles,
+        phase: resolved.status === "failed" || effectiveInterrupted ? "failed" : resolved.status,
+        reason: effectiveInterrupted
+          ? "interrupted"
+          : resolved.status === "failed"
+            ? (resolved.errorCode ?? "failed")
+            : null,
+      });
+      progress.sessionSynced = true;
+    }
+    live.status = resolved.status;
+    live.errorCode = resolved.errorCode;
+    if (!progress.terminalEmitted) {
+      if (resolved.status === "canceled") {
+        this.emit(live, { type: "run.stopped", actorUserId: live.canceledBy });
+      } else {
+        this.emit(live, {
+          type: "run.completed",
+          status: resolved.status,
+          messageId: effectiveMessageId,
+          ...(resolved.errorCode ? { errorCode: resolved.errorCode } : {}),
+        });
+      }
+      progress.terminalEmitted = true;
+    }
+    live.finishCompleted = true;
+    live.outcomeUnresolved = false;
+    this.emit(live, { type: "run.idle" });
+  }
+
   private async retryUnresolvedFinishes(): Promise<void> {
     if (this.unresolvedFinishes.length === 0) return;
     const { db } = this.deps;
@@ -3784,9 +3925,10 @@ export class AgentRuntime implements RuntimePort {
         try {
           live.outcomeUnresolved = false;
           await this.finish(live, fallback);
-          if (!live.outcomeUnresolved) {
+          if (live.finishCompleted) {
             this.notifyRunEnd(live);
-            if (live.status === "done") {
+            if (live.status === "done" && !progressOf(live).budgetNoticed) {
+              progressOf(live).budgetNoticed = true;
               await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger)).catch(() => {});
             }
           }
@@ -3806,58 +3948,15 @@ export class AgentRuntime implements RuntimePort {
           fallbackErrorCode,
           false,
         );
-        const effectiveInterrupted =
-          resolved.status === "canceled" && (interrupted || resolved.errorCode === "interrupted");
-        let draftRow: typeof agentDrafts.$inferSelect | undefined;
-        if (resolved.status === "done" && resolved.messageId) {
-          const [replyRow] = await db.select().from(messages).where(eq(messages.id, resolved.messageId));
-          if (replyRow?.effectsPending && !replyRow.deletedAt) {
-            await resumePost(this.deps, replyRow, live.channel);
-          }
-        } else if (resolved.status === "done" && live.draftFor) {
-          [draftRow] = await db.select().from(agentDrafts).where(eq(agentDrafts.runId, live.runId)).limit(1);
-        }
-        await this.closeWaits(live.runId);
-        await this.markHandled(live, live.handles, resolved.handled);
-        await syncSessions(this.deps, {
-          workspaceId: live.workspaceId,
-          runId: live.runId,
-          messageIds: live.handles,
-          phase: resolved.status === "failed" || effectiveInterrupted ? "failed" : resolved.status,
-          reason: effectiveInterrupted
-            ? "interrupted"
-            : resolved.status === "failed"
-              ? (resolved.errorCode ?? "failed")
-              : null,
-        });
-        live.status = resolved.status;
-        live.errorCode = resolved.errorCode;
-        live.outcomeUnresolved = false;
-        if (draftRow && live.draftFor) {
-          this.deps.hub.toUser(
-            live.workspaceId,
-            live.draftFor,
-            { type: "draft.created", draft: toDraft(draftRow) },
-            { channelId: live.channel.id },
-          );
-        }
-        if (resolved.status === "canceled") {
-          this.emit(live, { type: "run.stopped", actorUserId: live.canceledBy });
-        } else {
-          this.emit(live, {
-            type: "run.completed",
-            status: resolved.status,
-            messageId: resolved.messageId,
-            ...(resolved.errorCode ? { errorCode: resolved.errorCode } : {}),
-          });
-        }
-        this.emit(live, { type: "run.idle" });
+        await this.completeFinishSteps(live, resolved, interrupted);
         this.notifyRunEnd(live);
-        if (resolved.status === "done") {
+        if (resolved.status === "done" && !progressOf(live).budgetNoticed) {
+          progressOf(live).budgetNoticed = true;
           await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger)).catch(() => {});
         }
       } catch (err) {
         log.warn("runtime.finish_retry_failed", { runId: live.runId, err });
+        live.outcomeUnresolved = true;
         this.unresolvedFinishes.push(item);
       }
     }
@@ -3931,49 +4030,62 @@ export class AgentRuntime implements RuntimePort {
       effectiveMessageId = resolved.messageId;
       effectiveErrorCode = resolved.errorCode;
     }
-    const effectiveInterrupted =
-      effectiveStatus === "canceled" && (interrupted || effectiveErrorCode === "interrupted");
-    live.status = effectiveStatus;
-    live.errorCode = effectiveErrorCode;
-    live.outcomeUnresolved = false;
-    if (effectiveStatus === "canceled") {
-      this.emit(live, { type: "run.stopped", actorUserId: live.canceledBy });
-    } else {
-      this.emit(live, {
-        type: "run.completed",
+    try {
+      await this.completeFinishSteps(
+        live,
+        {
+          status: effectiveStatus,
+          handled: effectiveHandled,
+          messageId: effectiveMessageId,
+          errorCode: effectiveErrorCode,
+        },
+        interrupted,
+      );
+    } catch (err) {
+      live.outcomeUnresolved = true;
+      this.enqueueUnresolvedFinish(live, interrupted, {
+        ...end,
         status: effectiveStatus,
+        handled: effectiveHandled,
         messageId: effectiveMessageId,
-        ...(effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
+        errorCode: effectiveErrorCode ?? undefined,
+        committed: true,
       });
+      log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err });
+      this.emit(live, { type: "run.idle" });
     }
-    await this.closeWaits(live.runId);
-    await this.markHandled(live, live.handles, effectiveHandled);
-    await syncSessions(this.deps, {
-      workspaceId: live.workspaceId,
-      runId: live.runId,
-      messageIds: live.handles,
-      phase: effectiveStatus === "failed" || effectiveInterrupted ? "failed" : effectiveStatus,
-      reason: effectiveInterrupted
-        ? "interrupted"
-        : effectiveStatus === "failed"
-          ? (effectiveErrorCode ?? "failed")
-          : null,
-    });
-    this.emit(live, { type: "run.idle" });
   }
 
-  private async markHandled(live: Live, messageIds: string[], status: HandledStatus) {
+  private async markHandled(
+    live: Live,
+    messageIds: string[],
+    status: HandledStatus,
+    opts?: { strictAck?: boolean; progress?: FinishProgress },
+  ) {
+    const progress = opts?.progress;
     for (const messageId of messageIds) {
-      await this.deps.db
-        .update(messageDispatches)
-        .set({ state: "handled", status, runId: live.runId })
-        .where(and(eq(messageDispatches.messageId, messageId), eq(messageDispatches.agentId, live.agent.id)));
-      this.emit(live, { type: "message.handled", messageId, status });
-      await this.ack(live.channel.id, live.agent.id, messageId, false);
+      // Remove 👀 BEFORE marking the dispatch handled so a transient delete failure keeps the
+      // dispatch `claimed` (retryable by `tick()` and eligible for boot `cleanupInterruptedRuns()`).
+      if (!progress?.reactionsCleared.has(messageId)) {
+        await this.ack(live.channel.id, live.agent.id, messageId, false, {
+          throwOnDeleteError: opts?.strictAck,
+        });
+        progress?.reactionsCleared.add(messageId);
+      }
+      if (!progress?.dispatchesHandled.has(messageId)) {
+        await this.deps.db
+          .update(messageDispatches)
+          .set({ state: "handled", status, runId: live.runId })
+          .where(
+            and(eq(messageDispatches.messageId, messageId), eq(messageDispatches.agentId, live.agent.id)),
+          );
+        this.emit(live, { type: "message.handled", messageId, status });
+        progress?.dispatchesHandled.add(messageId);
+      }
     }
     // "message.handled" of a draft run reaches only its requester: the channel gets the receipts as they read now,
     // so nobody keeps reading the agent as working on it (and no run is named).
-    if (!live.draftFor || messageIds.length === 0) return;
+    if (!live.draftFor || messageIds.length === 0 || progress?.draftReceiptsBroadcasted) return;
     const receipts = await receiptsFor(this.deps.db, messageIds);
     for (const messageId of messageIds) {
       const r = receipts.get(messageId);
@@ -3988,14 +4100,23 @@ export class AgentRuntime implements RuntimePort {
         queuedBy: r.queuedBy ?? [],
       });
     }
+    if (progress) progress.draftReceiptsBroadcasted = true;
   }
 
   /**
    * The agent reacts with 👀 to a person's message as soon as it picks it up, before calling the model, and takes
-   * the reaction back once it handled the message. A failure here doesn't bring the run down.
+   * the reaction back once it handled the message. Adding 👀 never fails a run; removing it rethrows when
+   * `throwOnDeleteError` is set so retryable finalization can retry instead of stranding 👀.
    */
-  private async ack(channelId: string, agentId: string, messageId: string, on: boolean) {
+  private async ack(
+    channelId: string,
+    agentId: string,
+    messageId: string,
+    on: boolean,
+    opts?: { throwOnDeleteError?: boolean },
+  ) {
     const { db, hub } = this.deps;
+    let changed: { id: string }[];
     try {
       const mine = and(
         eq(emojiReactions.messageId, messageId),
@@ -4003,14 +4124,20 @@ export class AgentRuntime implements RuntimePort {
         eq(emojiReactions.actorType, "agent"),
         eq(emojiReactions.actorId, agentId),
       );
-      const changed = on
+      changed = on
         ? await db
             .insert(emojiReactions)
             .values({ messageId, reaction: ACK_REACTION, actorType: "agent", actorId: agentId })
             .onConflictDoNothing()
             .returning({ id: emojiReactions.messageId })
         : await db.delete(emojiReactions).where(mine).returning({ id: emojiReactions.messageId });
-      if (!changed.length) return;
+    } catch (err) {
+      log.warn("runtime.ack_failed", { messageId, err });
+      if (!on && opts?.throwOnDeleteError) throw err;
+      return;
+    }
+    if (!changed.length) return;
+    try {
       const reactions = (await reactionsFor(db, [messageId])).get(messageId) ?? [];
       hub.toChannel(channelId, { type: "message.reactions_updated", messageId, reactions });
     } catch (err) {

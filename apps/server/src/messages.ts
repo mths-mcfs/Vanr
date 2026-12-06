@@ -856,10 +856,26 @@ export async function resumeUnsettledAgentPosts(deps: AppDeps, limit = 20): Prom
     }
   }
   for (const [id, b] of resumeBackoff) if (b.at <= now - 24 * 3_600_000) resumeBackoff.delete(id);
+  for (const [id, p] of settleProgress) if (p.at <= now - 24 * 3_600_000) settleProgress.delete(id);
 }
 
 /** Posts settling in this process now: a resend that comes meanwhile leaves them to the request that posted. */
 const settling = new Map<string, Promise<Message | null>>();
+
+interface SettleProgress {
+  broadcasted?: boolean;
+  unreadAnnounced?: boolean;
+  threadTouched?: boolean;
+  notified?: boolean;
+  at: number;
+}
+
+/**
+ * Per-post monotonic progress for in-flight / retrying `settlePost` calls so a failure after
+ * `message.posted` (for example on `UPDATE messages SET effects_pending = false`) finishes the
+ * remaining effects on retry without broadcasting a duplicate `message.posted` or duplicating notices.
+ */
+const settleProgress = new Map<string, SettleProgress>();
 
 /**
  * A resend of a post already written: what the first request left undone runs now (it failed, or the server fell
@@ -876,6 +892,8 @@ export async function resumePost(
   if (row.effectsPending) {
     const root = row.threadId ? await messageInWorkspace(deps.db, row.workspaceId, row.threadId) : null;
     await settlePost(deps, row, channel, root, then, row.createdAt);
+  } else {
+    settleProgress.delete(row.id);
   }
   // A draft's post answers its requester, who still has its closed run.
   return hydrateOne(deps.db, row, metaOf(row).draft?.by ?? null);
@@ -884,8 +902,9 @@ export async function resumePost(
 /**
  * The post's effects, then the caller's; the post is settled once they all ran. One settle per post at a time: a
  * resend joins the one under way, and each settle reads the post again right before it goes out (another may
- * have just finished it, or a delete come). Each effect is safe to run again except the notices, whose count a
- * resend after a failure past them can raise once more. `at` is the reply's time for the thread (the post's own, on a resend).
+ * have just finished it, or a delete come). Each effect records progress in `settleProgress` once it finishes so
+ * a retry after a later failure (like `effectsPending = false`) finishes the remaining work without repeating
+ * `message.posted` or notices. `at` is the reply's time for the thread (the post's own, on a resend).
  */
 function settlePost(
   deps: AppDeps,
@@ -898,6 +917,9 @@ function settlePost(
   const running = settling.get(posted.id);
   if (running) return running;
   const work = (async () => {
+    const progress: SettleProgress = settleProgress.get(posted.id) ?? { at: deps.now().getTime() };
+    progress.at = deps.now().getTime();
+    settleProgress.set(posted.id, progress);
     const author = { type: posted.authorKind, id: posted.authorId };
     await reindex(deps, { kind: "message", id: posted.id });
     // A draft whose run is still closed goes to the channel without the run, and to its requester with it.
@@ -909,24 +931,40 @@ function settlePost(
       const [row] = await tx.select().from(messages).where(eq(messages.id, posted.id)).for("share");
       if (!row?.effectsPending || row.deletedAt) return null;
       const message = await withLiveQuote(tx, toMessage(row));
-      const requester = message.runId ? closed?.get(message.runId) : undefined;
-      if (requester) {
-        deps.hub.toChannel(
-          channel.id,
-          { type: "message.posted", message: { ...message, runId: null } },
-          { exceptUserId: requester },
-        );
-        deps.hub.toUser(row.workspaceId, requester, { type: "message.posted", message });
-      } else deps.hub.toChannel(channel.id, { type: "message.posted", message });
+      if (!progress.broadcasted) {
+        const requester = message.runId ? closed?.get(message.runId) : undefined;
+        if (requester) {
+          deps.hub.toChannel(
+            channel.id,
+            { type: "message.posted", message: { ...message, runId: null } },
+            { exceptUserId: requester },
+          );
+          deps.hub.toUser(row.workspaceId, requester, { type: "message.posted", message });
+        } else deps.hub.toChannel(channel.id, { type: "message.posted", message });
+        progress.broadcasted = true;
+      }
       return { row, message };
     });
-    if (!sent) return null;
+    if (!sent) {
+      settleProgress.delete(posted.id);
+      return null;
+    }
     const { row, message } = sent;
-    if (!row.threadId) await announceUnread(deps, channel.id, author);
-    if (root) await touchThread(deps, { root, reply: row, author, at: resent ?? deps.now() });
-    await notifyForMessage(deps, { row, channel, author });
+    if (!row.threadId && !progress.unreadAnnounced) {
+      await announceUnread(deps, channel.id, author);
+      progress.unreadAnnounced = true;
+    }
+    if (root && !progress.threadTouched) {
+      await touchThread(deps, { root, reply: row, author, at: resent ?? deps.now() });
+      progress.threadTouched = true;
+    }
+    if (!progress.notified) {
+      await notifyForMessage(deps, { row, channel, author });
+      progress.notified = true;
+    }
     if ((await then?.(message)) === false) return message;
     await deps.db.update(messages).set({ effectsPending: false }).where(eq(messages.id, row.id));
+    settleProgress.delete(row.id);
     return message;
   })().finally(() => {
     if (settling.get(posted.id) === work) settling.delete(posted.id);
