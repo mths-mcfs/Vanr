@@ -1,9 +1,43 @@
+# Dependencies
 node_modules/
+
+# Build outputs
 dist/
+*.tsbuildinfo
+
+# Local data and environment
 .data/
+.env
+.env.*
+.envrc
+!.env.example
+!.env.*.example
+docker/pgbackrest.conf
+
+# Tests, coverage and Playwright
 .coverage/
+coverage/
 test-results/
 playwright-report/
-*.tsbuildinfo
-.env
-.env.local
+blob-report/
+**/playwright/.cache/
+*-junit.xml
+junit.xml
+
+# Logs, packages and profiling
+*.log
+*.tgz
+*.cpuprofile
+*.heapsnapshot
+vite.config.*.timestamp-*
+
+# OS and editors
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

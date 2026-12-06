@@ -1,0 +1,36 @@
+# Normalize line endings to LF across platforms.
+* text=auto eol=lf
+
+# Scripts
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Preserve exact line endings in dependency patches.
+*.patch -text -eol
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.pdf binary
+*.wasm binary
+*.zip binary
+*.gz binary
+*.tgz binary
+
+# Generated and noisy files (collapsed by default in GitHub PR diffs, excluded from language stats)
+bun.lock linguist-generated=true
+packages/client/src/contract-schemas.ts linguist-generated=true
+packages/engine/drizzle/** linguist-generated=true
+packages/engine/src/db/fixtures/*.json linguist-generated=true
+packages/ui/src/styles/grain/*.png linguist-generated=true
+scripts/ci/test-timings.json linguist-generated=true

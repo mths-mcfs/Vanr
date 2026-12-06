@@ -1,3 +1,4 @@
-.hutch/
-build/
-artifacts/
+# Electrobun devkit and build outputs
+/.hutch/
+/build/
+/artifacts/
