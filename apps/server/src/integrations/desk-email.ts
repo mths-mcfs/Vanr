@@ -550,7 +550,7 @@ const RFC5322_MONTHS = [
 ] as const;
 const RFC5322_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 const RFC5322_DATE_RE =
-  /^(?:(sun|mon|tue|wed|thu|fri|sat)\s*,\s*)?(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{2,})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s+([+-]\d{4}|ut|gmt|utc|[ecmp][sd]t)$/i;
+  /^(?:(sun|mon|tue|wed|thu|fri|sat)\s*,\s*)?(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s*(\d{2,})\s+(\d{2})\s*:\s*(\d{2})(?:\s*:\s*(\d{2}))?(?:\s+([+-]\d{4})|\s*(ut|gmt|utc|[ecmp][sd]t|[a-ik-z]))$/i;
 
 function decodeRfc5322Year(rawYear: string): number {
   const num = Number(rawYear);
@@ -579,9 +579,8 @@ function isValidReceivedDate(raw: string): boolean {
     const expectedDow = RFC5322_WEEKDAYS.indexOf(m[1].toLowerCase() as (typeof RFC5322_WEEKDAYS)[number]);
     if (new Date(Date.UTC(2000 + (year % 400), monthIdx, day)).getUTCDay() !== expectedDow) return false;
   }
-  const tz = m[8] as string;
-  if (tz.startsWith("+") || tz.startsWith("-")) {
-    const [tzH, tzM] = [Number(tz.slice(1, 3)), Number(tz.slice(3, 5))];
+  if (m[8] !== undefined) {
+    const [tzH, tzM] = [Number(m[8].slice(1, 3)), Number(m[8].slice(3, 5))];
     if (tzH > 23 || tzM > 59) return false;
   }
   return true;
