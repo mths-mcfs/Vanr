@@ -1432,9 +1432,10 @@ type PollStep =
   | { kind: "msg"; uid: number; raw: string; mail: ParsedMail }
   | { kind: "expunged"; uid: number };
 
-// RFC 5322 §4.1 allows backslash-quoted bare LF/CR inside CRLF-delimited header comments;
-// postal-mime splits headers on bare LF, so replace only quoted bare EOLs inside comments in
-// the CRLF header slice when handing bytes to parseMail while keeping raw wire bytes for auth.
+// RFC 5322 §4.1/§4.4 allows backslash-quoted bare LF/CR inside comments, quoted strings, and
+// domain literals of CRLF-delimited headers; postal-mime splits headers on bare LF, so replace
+// only those quoted bare EOLs in the CRLF header slice for parseMail while keeping raw bytes
+// untouched for parseRawHeaders and authentication.
 function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
   if (buf.length < 2 || buf[0] === 0x0a || (buf[0] === 0x0d && buf[1] === 0x0a)) return buf;
   const crlfEnd = buf.indexOf("\r\n\r\n");
@@ -1451,6 +1452,17 @@ function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
   let depth = 0;
   let inQuote = false;
   let inLiteral = false;
+  const skipQuotedPair = (i: number): number => {
+    const next = buf[i + 1];
+    if (next === 0x0d && buf[i + 2] === 0x0a) {
+      return buf[i + 3] === 0x20 || buf[i + 3] === 0x09 ? i + 3 : i;
+    }
+    if (next === 0x0a || next === 0x0d) {
+      if (!copy) copy = Buffer.from(buf);
+      copy[i + 1] = 0x20;
+    }
+    return i + 1;
+  };
   for (let i = 0; i < sep; i++) {
     const b = buf[i];
     if (b === 0x0d && buf[i + 1] === 0x0a) {
@@ -1464,42 +1476,15 @@ function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
       continue;
     }
     if (depth > 0) {
-      if (b === 0x5c && i + 1 < sep) {
-        const next = buf[i + 1];
-        if (next === 0x0d && buf[i + 2] === 0x0a) {
-          if (buf[i + 3] === 0x20 || buf[i + 3] === 0x09) i += 3;
-          continue;
-        }
-        if (next === 0x0a || next === 0x0d) {
-          if (!copy) copy = Buffer.from(buf);
-          copy[i + 1] = 0x20;
-        }
-        i++;
-      } else if (b === 0x28) {
-        depth++;
-      } else if (b === 0x29) {
-        depth--;
-      }
+      if (b === 0x5c && i + 1 < sep) i = skipQuotedPair(i);
+      else if (b === 0x28) depth++;
+      else if (b === 0x29) depth--;
     } else if (inQuote) {
-      if (b === 0x5c && i + 1 < sep) {
-        if (buf[i + 1] === 0x0d && buf[i + 2] === 0x0a) {
-          if (buf[i + 3] === 0x20 || buf[i + 3] === 0x09) i += 3;
-          continue;
-        }
-        i++;
-      } else if (b === 0x22) {
-        inQuote = false;
-      }
+      if (b === 0x5c && i + 1 < sep) i = skipQuotedPair(i);
+      else if (b === 0x22) inQuote = false;
     } else if (inLiteral) {
-      if (b === 0x5c && i + 1 < sep) {
-        if (buf[i + 1] === 0x0d && buf[i + 2] === 0x0a) {
-          if (buf[i + 3] === 0x20 || buf[i + 3] === 0x09) i += 3;
-          continue;
-        }
-        i++;
-      } else if (b === 0x5d) {
-        inLiteral = false;
-      }
+      if (b === 0x5c && i + 1 < sep) i = skipQuotedPair(i);
+      else if (b === 0x5d) inLiteral = false;
     } else if (b === 0x22) {
       inQuote = true;
     } else if (b === 0x5b) {

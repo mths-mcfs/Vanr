@@ -930,6 +930,15 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           ].join("\r\n"),
         },
         {
+          label: "valid-obs-qp-in-domain-literal-and-quoted-name",
+          rawWire: true,
+          auth: [
+            "Resent-Message-ID: <id@[127.0.0.1\\\n]>",
+            'Reply-To: "Bob \\\n" <bob@client.test>',
+            "Authentication-Results: mx.test; dmarc=pass header.from=client.test",
+          ].join("\r\n"),
+        },
+        {
           label: "explicit-v1-method",
           auth: "Authentication-Results: mx.test; dmarc/1=pass header.from=client.test",
         },
