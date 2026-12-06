@@ -1638,4 +1638,348 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
     },
     2 * SERVER_TEST_MS,
   );
+
+  test(
+    "round-4 regressions on Postgres 18: unresolved zero-row finish defers onRunEnd and recovers on tick/boot, and reply commit racing boot cleanup rolls back",
+    async () => {
+      const url = await testDatabaseUrl("hard_r4_finish_rollback");
+      const admin = postgres(url, { max: 4, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: fakeProvider(),
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-r4.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "Hard R4");
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "R4PgBot",
+            handle: "r4pgbot",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+
+        const origDb = s1.deps.db;
+        const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
+        const completedEvents: Array<{
+          runId?: string;
+          status?: string;
+          messageId?: string | null;
+          errorCode?: string;
+        }> = [];
+        s1.runtime.onRunEnd((end) => {
+          runEnds.push({ runId: end.runId, status: end.status, errorCode: end.errorCode });
+        });
+        const off = s1.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(
+              ev as { runId?: string; status?: string; messageId?: string | null; errorCode?: string },
+            );
+          }
+        });
+
+        const rejectChain = (obj: object, message: string): object =>
+          new Proxy(obj, {
+            get(qb, qp) {
+              if (qp === "then") {
+                return (ok: unknown, reject: (e: unknown) => unknown) =>
+                  Promise.reject(new Error(message)).then(ok as never, reject);
+              }
+              if (qp === "catch") {
+                return (reject: (e: unknown) => unknown) => Promise.reject(new Error(message)).catch(reject);
+              }
+              const qv = Reflect.get(qb, qp, qb);
+              if (typeof qv !== "function") return qv;
+              return (...args: unknown[]) => {
+                const next = qv.apply(qb, args);
+                return next && typeof next === "object" ? rejectChain(next as object, message) : next;
+              };
+            },
+          });
+
+        try {
+          // 1. P2 on real PostgreSQL 18: unresolved zero-row finish defers `onRunEnd` until reads recover,
+          //    then `tick()` finalizes dispatch, 👀 reaction, issue session, `run.completed`, and `onRunEnd` once.
+          const createIssueRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+            title: "PG R4 Unresolved Finish",
+          });
+          expect(createIssueRes.status).toBe(201);
+          const issue = (await createIssueRes.json()) as { id: string };
+
+          let lostAck = false;
+          let unresolvedRunId: string | null = null;
+          const wrapSelectRunsDown = (target: object, prop: string | symbol) => {
+            const value = Reflect.get(target, prop, target);
+            if (prop === "select") {
+              return (...selectArgs: unknown[]) => {
+                const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                    return (tbl: unknown) => {
+                      const q = (v as (x: unknown) => unknown).call(b, tbl);
+                      if (tbl === runs && lostAck) {
+                        return rejectChain(q as object, "SIMULATED_PG_R4_RUN_READ_DOWN");
+                      }
+                      return q;
+                    };
+                  },
+                });
+              };
+            }
+            return typeof value === "function" ? value.bind(target) : value;
+          };
+          s1.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              if (prop === "transaction") {
+                const txFn = Reflect.get(target, prop, target) as (
+                  fn: (tx: unknown) => Promise<unknown>,
+                  ...r: unknown[]
+                ) => Promise<unknown>;
+                return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                  const res = await txFn.call(
+                    target,
+                    async (tx: unknown) =>
+                      fn(
+                        new Proxy(tx as object, {
+                          get(t, p) {
+                            return wrapSelectRunsDown(t, p);
+                          },
+                        }),
+                      ),
+                    ...rest,
+                  );
+                  const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
+                  if (
+                    !lostAck &&
+                    row?.authorKind === "agent" &&
+                    row?.authorId === agt.id &&
+                    Boolean(row?.runId)
+                  ) {
+                    lostAck = true;
+                    unresolvedRunId = row.runId ?? null;
+                    throw new Error("SIMULATED_PG_R4_LOST_ACK");
+                  }
+                  return res;
+                };
+              }
+              return wrapSelectRunsDown(target, prop);
+            },
+          });
+          try {
+            const delRes = await ana.browser.json(
+              `/api/v1/workspaces/${workspaceId}/issues/${issue.id}`,
+              "PATCH",
+              { delegate: { type: "agent", id: agt.id } },
+            );
+            expect(delRes.status).toBe(200);
+            await s1.deps.runtime.settle();
+            expect(lostAck).toBe(true);
+            expect(unresolvedRunId).toBeTruthy();
+          } finally {
+            s1.deps.db = origDb;
+          }
+          const runId1 = unresolvedRunId ?? "";
+          const [runRow1] = await origDb.select().from(runs).where(eq(runs.id, runId1));
+          const [session1] = await origDb
+            .select()
+            .from(schema.issueSessions)
+            .where(eq(schema.issueSessions.issueId, issue.id));
+          if (!session1?.messageId) throw new Error("missing PG issue session trigger");
+          expect(runRow1?.status).toBe("done");
+          expect(runEnds.filter((e) => e.runId === runId1)).toEqual([]);
+          expect(completedEvents.filter((e) => e.runId === runId1)).toEqual([]);
+
+          await s1.runtime.tick();
+          await s1.deps.runtime.settle();
+
+          expect(runEnds.filter((e) => e.runId === runId1)).toEqual([
+            { runId: runId1, status: "done", errorCode: null },
+          ]);
+          expect(completedEvents.filter((e) => e.runId === runId1)).toEqual([
+            expect.objectContaining({ runId: runId1, status: "done", messageId: runRow1?.finalMessageId }),
+          ]);
+          const [dispatch1] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, session1.messageId),
+                eq(schema.messageDispatches.agentId, agt.id),
+              ),
+            );
+          expect(dispatch1?.state).toBe("handled");
+          expect(dispatch1?.status).toBe("answered");
+          const acks1 = await origDb
+            .select()
+            .from(schema.emojiReactions)
+            .where(
+              and(
+                eq(schema.emojiReactions.messageId, session1.messageId),
+                eq(schema.emojiReactions.actorId, agt.id),
+                eq(schema.emojiReactions.reaction, "👀"),
+              ),
+            );
+          expect(acks1).toHaveLength(0);
+          const [session1After] = await origDb
+            .select()
+            .from(schema.issueSessions)
+            .where(eq(schema.issueSessions.issueId, issue.id));
+          expect(session1After?.state).toBe("complete");
+          expect(await origDb.select().from(messages).where(eq(messages.runId, runId1))).toHaveLength(1);
+
+          // 1b. Boot `cleanupInterruptedRuns()` on real PostgreSQL 18 also reconciles a terminal `done` run's
+          //     lingering `claimed` dispatch to `handled/answered` (while keeping a truly interrupted active run `claimed`).
+          const [bootDoneTrigger] = await origDb
+            .insert(messages)
+            .values({
+              id: newId("msg"),
+              workspaceId,
+              channelId: general,
+              authorKind: "person",
+              authorId: ana.user.id,
+              body: "PG boot terminal dispatch trigger",
+            })
+            .returning();
+          if (!bootDoneTrigger) throw new Error("missing bootDoneTrigger");
+          await origDb.insert(schema.messageDispatches).values({
+            messageId: bootDoneTrigger.id,
+            agentId: agt.id,
+            state: "claimed",
+            runId: runId1,
+          });
+          await s1.runtime.cleanupInterruptedRuns();
+          const [bootDoneDispatch] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, bootDoneTrigger.id),
+                eq(schema.messageDispatches.agentId, agt.id),
+              ),
+            );
+          expect(bootDoneDispatch?.state).toBe("handled");
+          expect(bootDoneDispatch?.status).toBe("answered");
+
+          // 2. P3 on real PostgreSQL 18: boot cleanup finalizing the run right before `post()`'s transaction
+          //    causes `linked(tx, inserted)` to roll back the reply insert and reconcile against `failed/interrupted`.
+          let injectedCleanup = false;
+          let overlapRunId: string | null = null;
+          s1.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              const value = Reflect.get(target, prop, target);
+              if (prop !== "insert") return typeof value === "function" ? value.bind(target) : value;
+              return (tbl: unknown) => {
+                const builder = (value as (t: unknown) => unknown).call(target, tbl);
+                if (tbl !== schema.runEvents) return builder;
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "values") return typeof v === "function" ? v.bind(b) : v;
+                    return (row: { kind?: string; runId?: string }) => {
+                      const q = (v as (r: unknown) => PromiseLike<unknown>).call(b, row);
+                      if (row?.kind !== "text" || injectedCleanup) return q;
+                      return new Proxy(q as object, {
+                        get(qo, qp) {
+                          if (qp === "then") {
+                            return (ok: (x: unknown) => unknown, fail: (e: unknown) => unknown) =>
+                              q
+                                .then(async (res) => {
+                                  if (!injectedCleanup) {
+                                    injectedCleanup = true;
+                                    overlapRunId = row.runId ?? null;
+                                    const prevDb = s1.deps.db;
+                                    s1.deps.db = origDb;
+                                    try {
+                                      await s1.runtime.cleanupInterruptedRuns();
+                                    } finally {
+                                      s1.deps.db = prevDb;
+                                    }
+                                  }
+                                  return res;
+                                }, fail)
+                                .then(ok, fail);
+                          }
+                          const qv = Reflect.get(qo, qp, qo);
+                          return typeof qv === "function" ? qv.bind(qo) : qv;
+                        },
+                      });
+                    };
+                  },
+                });
+              };
+            },
+          });
+          try {
+            const postRes = await ana.browser.json(
+              `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+              "POST",
+              { body: `@${agt.handle} pg overlap boot cleanup`, clientId: "pg-r4-overlap" },
+            );
+            expect(postRes.status).toBe(201);
+            const triggerMsg = (await postRes.json()) as { id: string };
+            await s1.deps.runtime.settle();
+            expect(injectedCleanup).toBe(true);
+            expect(overlapRunId).toBeTruthy();
+            const runId2 = overlapRunId ?? "";
+
+            const [runRow2] = await origDb.select().from(runs).where(eq(runs.id, runId2));
+            expect(runRow2?.status).toBe("failed");
+            expect(runRow2?.errorCode).toBe("interrupted");
+            expect(runRow2?.finalMessageId).toBeNull();
+            expect(await origDb.select().from(messages).where(eq(messages.runId, runId2))).toHaveLength(0);
+            expect(completedEvents.filter((e) => e.runId === runId2)).toEqual([
+              expect.objectContaining({
+                runId: runId2,
+                status: "failed",
+                errorCode: "interrupted",
+                messageId: null,
+              }),
+            ]);
+            expect(runEnds.filter((e) => e.runId === runId2)).toEqual([
+              { runId: runId2, status: "failed", errorCode: "interrupted" },
+            ]);
+            const [dispatch2] = await origDb
+              .select()
+              .from(schema.messageDispatches)
+              .where(
+                and(
+                  eq(schema.messageDispatches.messageId, triggerMsg.id),
+                  eq(schema.messageDispatches.agentId, agt.id),
+                ),
+              );
+            expect(dispatch2?.state).toBe("handled");
+            expect(dispatch2?.status).toBe("failed");
+          } finally {
+            s1.deps.db = origDb;
+          }
+        } finally {
+          s1.deps.db = origDb;
+          off();
+        }
+      } finally {
+        await server1?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
 });

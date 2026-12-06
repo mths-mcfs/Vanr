@@ -2000,6 +2000,492 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       SERVER_TEST_MS,
     );
   });
+
+  describe("Round 4 regressions", () => {
+    let srv: RunningServer;
+    let ana: Person;
+    let workspaceId: string;
+    let general: string;
+    let pubBot: typeof agents.$inferSelect;
+    let draftBot: typeof agents.$inferSelect;
+
+    beforeAll(async () => {
+      srv = await startTestServer({ modelProvider: fakeProvider() });
+      ana = await signedIn(srv, "Ana", "ana@r4-regressions.test");
+      ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 4 Regressions"));
+      const [pb] = await srv.deps.db
+        .insert(agents)
+        .values({
+          id: newId("agt"),
+          workspaceId,
+          name: "R4Pub",
+          handle: "r4pub",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        })
+        .returning();
+      const [dbot] = await srv.deps.db
+        .insert(agents)
+        .values({
+          id: newId("agt"),
+          workspaceId,
+          name: "R4Draft",
+          handle: "r4draft",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "green", eyes: "dot", adornment: "none" },
+        })
+        .returning();
+      if (!pb || !dbot) throw new Error("agent insert failed");
+      pubBot = pb;
+      draftBot = dbot;
+      await srv.deps.db.insert(channelMemberships).values([
+        { channelId: general, memberType: "agent", memberId: pubBot.id, draftFirst: false },
+        { channelId: general, memberType: "agent", memberId: draftBot.id, draftFirst: true },
+      ]);
+    }, SERVER_TEST_MS);
+
+    afterAll(async () => {
+      await srv?.stop();
+    }, SERVER_TEST_MS);
+
+    const rejectChain = (obj: object, message: string): object =>
+      new Proxy(obj, {
+        get(qb, qp) {
+          if (qp === "then") {
+            return (ok: unknown, reject: (e: unknown) => unknown) =>
+              Promise.reject(new Error(message)).then(ok as never, reject);
+          }
+          if (qp === "catch") {
+            return (reject: (e: unknown) => unknown) => Promise.reject(new Error(message)).catch(reject);
+          }
+          const qv = Reflect.get(qb, qp, qb);
+          if (typeof qv !== "function") return qv;
+          return (...args: unknown[]) => {
+            const next = qv.apply(qb, args);
+            return next && typeof next === "object" ? rejectChain(next as object, message) : next;
+          };
+        },
+      });
+
+    test(
+      "unresolved zero-row finish defers onRunEnd until reads recover, then tick() finalizes dispatch/reaction/session/onRunEnd once, and boot cleanupInterruptedRuns() reconciles claimed dispatches of terminal runs",
+      async () => {
+        const origDb = srv.deps.db;
+        const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
+        const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
+        const createdMessageIds: string[] = [];
+        srv.runtime.onRunEnd((end) => {
+          runEnds.push({ runId: end.runId, status: end.status, errorCode: end.errorCode });
+        });
+        const off = srv.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(ev as { runId?: string; status?: string; messageId?: string | null });
+          } else if (ev.type === "message.posted") {
+            const msg = (ev as { message?: { id?: string } }).message;
+            if (msg?.id) createdMessageIds.push(msg.id);
+          }
+        });
+
+        const triggerUnresolvedDelegation = async (title: string) => {
+          const createRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+            title,
+          });
+          expect(createRes.status).toBe(201);
+          const issue = (await createRes.json()) as { id: string };
+
+          let lostAckFired = false;
+          let targetRunId: string | null = null;
+          let failedRunReads = 0;
+          const wrapSelectFailRuns = (target: object, prop: string | symbol) => {
+            const value = Reflect.get(target, prop, target);
+            if (prop === "select") {
+              return (...selectArgs: unknown[]) => {
+                const builder = (value as (...a: unknown[]) => unknown).apply(target, selectArgs);
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "from") return typeof v === "function" ? v.bind(b) : v;
+                    return (tbl: unknown) => {
+                      const q = (v as (x: unknown) => unknown).call(b, tbl);
+                      if (tbl === runs && lostAckFired) {
+                        failedRunReads++;
+                        return rejectChain(q as object, "SIMULATED_R4_RUN_READ_DOWN");
+                      }
+                      return q;
+                    };
+                  },
+                });
+              };
+            }
+            return typeof value === "function" ? value.bind(target) : value;
+          };
+          srv.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              if (prop === "transaction") {
+                const txFn = Reflect.get(target, prop, target) as (
+                  fn: (tx: unknown) => Promise<unknown>,
+                  ...r: unknown[]
+                ) => Promise<unknown>;
+                return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+                  const res = await txFn.call(
+                    target,
+                    async (tx: unknown) =>
+                      fn(
+                        new Proxy(tx as object, {
+                          get(t, p) {
+                            return wrapSelectFailRuns(t, p);
+                          },
+                        }),
+                      ),
+                    ...rest,
+                  );
+                  const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
+                  if (
+                    !lostAckFired &&
+                    row?.authorKind === "agent" &&
+                    row?.authorId === pubBot.id &&
+                    Boolean(row?.runId)
+                  ) {
+                    lostAckFired = true;
+                    targetRunId = row.runId ?? null;
+                    throw new Error("SIMULATED_R4_LOST_ACK");
+                  }
+                  return res;
+                };
+              }
+              return wrapSelectFailRuns(target, prop);
+            },
+          });
+          try {
+            const delRes = await ana.browser.json(
+              `/api/v1/workspaces/${workspaceId}/issues/${issue.id}`,
+              "PATCH",
+              { delegate: { type: "agent", id: pubBot.id } },
+            );
+            expect(delRes.status).toBe(200);
+            await srv.deps.runtime.settle();
+            expect(lostAckFired).toBe(true);
+            expect(failedRunReads).toBeGreaterThanOrEqual(4);
+            expect(targetRunId).toBeTruthy();
+          } finally {
+            srv.deps.db = origDb;
+          }
+          const runId = targetRunId ?? "";
+          const [session] = await origDb
+            .select()
+            .from(schema.issueSessions)
+            .where(eq(schema.issueSessions.issueId, issue.id));
+          if (!session?.messageId) throw new Error("missing issue session trigger messageId");
+          return { issueId: issue.id, runId, triggerMessageId: session.messageId };
+        };
+
+        try {
+          // Part A: Live recovery via `tick()` after reads come back online.
+          const partA = await triggerUnresolvedDelegation("R4 Tick Recovery");
+          const [runA] = await origDb.select().from(runs).where(eq(runs.id, partA.runId));
+          expect(runA?.status).toBe("done");
+          expect(runA?.finalMessageId).toBeTruthy();
+
+          // While unresolved, neither `onRunEnd` nor `run.completed` may have fired with `"failed"`.
+          expect(runEnds.filter((e) => e.runId === partA.runId)).toEqual([]);
+          expect(completedEvents.filter((e) => e.runId === partA.runId)).toEqual([]);
+
+          // Reads recovered -> `tick()` settles the reply AND finishes dispatch, reaction, session, events, and `onRunEnd`.
+          await srv.runtime.tick();
+          await srv.deps.runtime.settle();
+
+          expect(runEnds.filter((e) => e.runId === partA.runId)).toEqual([
+            { runId: partA.runId, status: "done", errorCode: null },
+          ]);
+          expect(completedEvents.filter((e) => e.runId === partA.runId)).toEqual([
+            expect.objectContaining({
+              runId: partA.runId,
+              status: "done",
+              messageId: runA?.finalMessageId,
+            }),
+          ]);
+          const [dispatchA] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, partA.triggerMessageId),
+                eq(schema.messageDispatches.agentId, pubBot.id),
+              ),
+            );
+          expect(dispatchA?.state).toBe("handled");
+          expect(dispatchA?.status).toBe("answered");
+
+          const ackReactionsA = await origDb
+            .select()
+            .from(schema.emojiReactions)
+            .where(
+              and(
+                eq(schema.emojiReactions.messageId, partA.triggerMessageId),
+                eq(schema.emojiReactions.actorId, pubBot.id),
+                eq(schema.emojiReactions.reaction, "👀"),
+              ),
+            );
+          expect(ackReactionsA).toHaveLength(0);
+
+          const [sessionA] = await origDb
+            .select()
+            .from(schema.issueSessions)
+            .where(eq(schema.issueSessions.issueId, partA.issueId));
+          expect(sessionA?.state).toBe("complete");
+
+          const msgsA = await origDb.select().from(messages).where(eq(messages.runId, partA.runId));
+          expect(msgsA).toHaveLength(1);
+          expect(msgsA[0]?.id).toBe(runA?.finalMessageId ?? undefined);
+          expect(msgsA[0]?.effectsPending).toBe(false);
+          expect(createdMessageIds).toContain(runA?.finalMessageId ?? "");
+
+          // A second tick must NOT duplicate `onRunEnd` or `run.completed`.
+          await srv.runtime.tick();
+          expect(runEnds.filter((e) => e.runId === partA.runId)).toHaveLength(1);
+          expect(completedEvents.filter((e) => e.runId === partA.runId)).toHaveLength(1);
+
+          // Part B: Boot recovery via `cleanupInterruptedRuns()` (simulating server crash before `tick()`).
+          const partB = await triggerUnresolvedDelegation("R4 Boot Cleanup Recovery");
+          const [runB] = await origDb.select().from(runs).where(eq(runs.id, partB.runId));
+          expect(runB?.status).toBe("done");
+          expect(runEnds.filter((e) => e.runId === partB.runId)).toEqual([]);
+
+          // Also seed a truly interrupted active run so we verify boot recovery preserves its resendable `claimed` dispatch.
+          const [interruptedTrigger] = await origDb
+            .insert(messages)
+            .values({
+              id: newId("msg"),
+              workspaceId,
+              channelId: general,
+              authorKind: "person",
+              authorId: ana.user.id,
+              body: "Interrupted active trigger",
+            })
+            .returning();
+          if (!interruptedTrigger) throw new Error("missing interrupted trigger");
+          const interruptedRunId = newId("run");
+          await origDb.insert(runs).values({
+            id: interruptedRunId,
+            workspaceId,
+            agentId: pubBot.id,
+            channelId: general,
+            sourceMessageId: interruptedTrigger.id,
+            status: "running",
+            model: pubBot.model,
+          });
+          await origDb.insert(schema.messageDispatches).values({
+            messageId: interruptedTrigger.id,
+            agentId: pubBot.id,
+            state: "claimed",
+            runId: interruptedRunId,
+          });
+
+          await srv.runtime.cleanupInterruptedRuns();
+
+          const [runBAfter] = await origDb.select().from(runs).where(eq(runs.id, partB.runId));
+          expect(runBAfter?.status).toBe("done");
+          const [dispatchB] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, partB.triggerMessageId),
+                eq(schema.messageDispatches.agentId, pubBot.id),
+              ),
+            );
+          expect(dispatchB?.state).toBe("handled");
+          expect(dispatchB?.status).toBe("answered");
+
+          const ackReactionsB = await origDb
+            .select()
+            .from(schema.emojiReactions)
+            .where(
+              and(
+                eq(schema.emojiReactions.messageId, partB.triggerMessageId),
+                eq(schema.emojiReactions.actorId, pubBot.id),
+                eq(schema.emojiReactions.reaction, "👀"),
+              ),
+            );
+          expect(ackReactionsB).toHaveLength(0);
+
+          const [sessionB] = await origDb
+            .select()
+            .from(schema.issueSessions)
+            .where(eq(schema.issueSessions.issueId, partB.issueId));
+          expect(sessionB?.state).toBe("complete");
+
+          const [interruptedRunAfter] = await origDb.select().from(runs).where(eq(runs.id, interruptedRunId));
+          expect(interruptedRunAfter?.status).toBe("failed");
+          expect(interruptedRunAfter?.errorCode).toBe("interrupted");
+          const [interruptedDispatchAfter] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, interruptedTrigger.id),
+                eq(schema.messageDispatches.agentId, pubBot.id),
+              ),
+            );
+          expect(interruptedDispatchAfter?.state).toBe("claimed");
+        } finally {
+          srv.deps.db = origDb;
+          off();
+        }
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "overlapping boot cleanup before reply or draft commit rolls back the insert and reconciles against failed/interrupted instead of emitting done/answered",
+      async () => {
+        const origDb = srv.deps.db;
+        const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
+        const completedEvents: Array<{
+          runId?: string;
+          status?: string;
+          messageId?: string | null;
+          errorCode?: string;
+        }> = [];
+        const draftEvents: Array<{ draft?: { runId?: string } }> = [];
+        srv.runtime.onRunEnd((end) => {
+          runEnds.push({ runId: end.runId, status: end.status, errorCode: end.errorCode });
+        });
+        const off = srv.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(
+              ev as { runId?: string; status?: string; messageId?: string | null; errorCode?: string },
+            );
+          } else if (ev.type === "draft.created") {
+            draftEvents.push(ev as { draft?: { runId?: string } });
+          }
+        });
+
+        const runOverlapScenario = async (agent: typeof pubBot, clientId: string, isDraft: boolean) => {
+          let injectedCleanup = false;
+          let capturedRunId: string | null = null;
+          srv.deps.db = new Proxy(origDb, {
+            get(target, prop) {
+              const value = Reflect.get(target, prop, target);
+              if (prop !== "insert") return typeof value === "function" ? value.bind(target) : value;
+              return (tbl: unknown) => {
+                const builder = (value as (t: unknown) => unknown).call(target, tbl);
+                if (tbl !== schema.runEvents) return builder;
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "values") return typeof v === "function" ? v.bind(b) : v;
+                    return (row: { kind?: string; runId?: string }) => {
+                      const q = (v as (r: unknown) => PromiseLike<unknown>).call(b, row);
+                      if (row?.kind !== "text" || injectedCleanup) return q;
+                      return new Proxy(q as object, {
+                        get(qo, qp) {
+                          if (qp === "then") {
+                            return (ok: (x: unknown) => unknown, fail: (e: unknown) => unknown) =>
+                              q
+                                .then(async (res) => {
+                                  if (!injectedCleanup) {
+                                    injectedCleanup = true;
+                                    capturedRunId = row.runId ?? null;
+                                    const prevDb = srv.deps.db;
+                                    srv.deps.db = origDb;
+                                    try {
+                                      // Simulate boot recovery finalizing the run right before `post()` / `saveDraft()`.
+                                      await srv.runtime.cleanupInterruptedRuns();
+                                    } finally {
+                                      srv.deps.db = prevDb;
+                                    }
+                                  }
+                                  return res;
+                                }, fail)
+                                .then(ok, fail);
+                          }
+                          const qv = Reflect.get(qo, qp, qo);
+                          return typeof qv === "function" ? qv.bind(qo) : qv;
+                        },
+                      });
+                    };
+                  },
+                });
+              };
+            },
+          });
+
+          try {
+            const res = await ana.browser.json(
+              `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
+              "POST",
+              { body: `@${agent.handle} reply racing boot cleanup`, clientId },
+            );
+            expect(res.status).toBe(201);
+            const triggerMsg = (await res.json()) as { id: string };
+            await srv.deps.runtime.settle();
+            expect(injectedCleanup).toBe(true);
+            expect(capturedRunId).toBeTruthy();
+            const runId = capturedRunId ?? "";
+
+            const [runRow] = await origDb.select().from(runs).where(eq(runs.id, runId));
+            expect(runRow?.status).toBe("failed");
+            expect(runRow?.errorCode).toBe("interrupted");
+            expect(runRow?.finalMessageId).toBeNull();
+
+            // Zero reply messages or drafts may have survived — the transaction MUST have rolled back!
+            const savedMsgs = await origDb.select().from(messages).where(eq(messages.runId, runId));
+            expect(savedMsgs).toHaveLength(0);
+            if (isDraft) {
+              const savedDrafts = await origDb
+                .select()
+                .from(schema.agentDrafts)
+                .where(eq(schema.agentDrafts.runId, runId));
+              expect(savedDrafts).toHaveLength(0);
+              expect(draftEvents.filter((e) => e.draft?.runId === runId)).toEqual([]);
+            }
+
+            // Events, listeners, and dispatch MUST reflect `failed / interrupted`, NEVER `done / answered`!
+            expect(completedEvents.filter((e) => e.runId === runId)).toEqual([
+              expect.objectContaining({
+                runId,
+                status: "failed",
+                errorCode: "interrupted",
+                messageId: null,
+              }),
+            ]);
+            expect(runEnds.filter((e) => e.runId === runId)).toEqual([
+              { runId, status: "failed", errorCode: "interrupted" },
+            ]);
+            const [dispatch] = await origDb
+              .select()
+              .from(schema.messageDispatches)
+              .where(
+                and(
+                  eq(schema.messageDispatches.messageId, triggerMsg.id),
+                  eq(schema.messageDispatches.agentId, agent.id),
+                ),
+              );
+            expect(dispatch?.state).toBe("handled");
+            expect(dispatch?.status).toBe("failed");
+          } finally {
+            srv.deps.db = origDb;
+          }
+        };
+
+        try {
+          await runOverlapScenario(pubBot, "r4-overlap-pub", false);
+          await runOverlapScenario(draftBot, "r4-overlap-draft", true);
+        } finally {
+          srv.deps.db = origDb;
+          off();
+        }
+      },
+      SERVER_TEST_MS,
+    );
+  });
 });
 
 const lastText = (req: ModelRequest) =>
