@@ -91,6 +91,7 @@ interface ReplayLedger {
   entries: ReplayCharge[];
   events: number;
   bytes: number;
+  lastAt: number;
 }
 
 interface ResolvedReplayBudget {
@@ -139,8 +140,11 @@ export class Hub implements Publisher {
   private readonly sentSeqs = new WeakMap<BrowserSocket, Map<string, Set<number>>>();
   /** Per-connection sliding-window replay work & rate ledger (GC'd automatically when socket closes). */
   private readonly connBudgets = new WeakMap<BrowserSocket, ReplayLedger>();
-  /** Per-session sliding-window replay ledger so rapidly reconnecting sockets cannot reset the budget. */
+  /** Per-session sliding-window replay ledger keyed by authenticated `sessionId`, ordered by `lastAt`. */
   private readonly sessionBudgets = new Map<string, ReplayLedger>();
+  /** Single unref'd timer expiring the oldest idle session ledger once its sliding window elapses. */
+  private sessionSweepTimer: ReturnType<typeof setTimeout> | null = null;
+  private sessionSweepAt: number | null = null;
   private readonly bufferSize: number;
   private readonly now: () => number;
   private readonly budget: ResolvedReplayBudget;
@@ -173,6 +177,7 @@ export class Hub implements Publisher {
   }
 
   add(ws: BrowserSocket): void {
+    this.pruneExpiredReplayBudgets();
     const { workspaceId, userId } = ws.data;
     add(this.byUser, `${workspaceId}:${userId}`, ws);
     add(this.byWorkspace, workspaceId, ws);
@@ -184,6 +189,7 @@ export class Hub implements Publisher {
     remove(this.byWorkspace, workspaceId, ws);
     for (const channelId of ws.data.channels) remove(this.byChannel, channelId, ws);
     ws.data.channels.clear();
+    this.pruneExpiredReplayBudgets();
   }
 
   subscribe(ws: BrowserSocket, channelId: string): void {
@@ -243,11 +249,16 @@ export class Hub implements Publisher {
         } else if (stream) {
           const now = this.now();
           const cutoff = now - this.budget.windowMs;
+          this.pruneExpiredReplayBudgets(now);
           const connLedger = this.connLedgerFor(ws, cutoff);
-          const sessLedger = this.sessionLedgerFor(ws, cutoff);
+          const sessKey = ws.data.sessionId;
+          const sessLedger = this.sessionLedgerFor(sessKey, cutoff);
+          const sessRequests = sessLedger?.entries.length ?? 0;
+          const sessEvents = sessLedger?.events ?? 0;
+          const sessBytes = sessLedger?.bytes ?? 0;
           if (
             connLedger.entries.length >= this.budget.maxRequests ||
-            sessLedger.entries.length >= this.budget.maxSessionRequests
+            sessRequests >= this.budget.maxSessionRequests
           ) {
             resync = true;
             reason = "replay_budget";
@@ -268,7 +279,7 @@ export class Hub implements Publisher {
               replayEvents++;
               if (
                 connLedger.events + replayEvents > this.budget.maxEvents ||
-                sessLedger.events + replayEvents > this.budget.maxSessionEvents
+                sessEvents + replayEvents > this.budget.maxSessionEvents
               ) {
                 exceeded = true;
                 break;
@@ -294,7 +305,7 @@ export class Hub implements Publisher {
               replayBytes += Buffer.byteLength(serialized, "utf8");
               if (
                 connLedger.bytes + replayBytes > this.budget.maxBytes ||
-                sessLedger.bytes + replayBytes > this.budget.maxSessionBytes
+                sessBytes + replayBytes > this.budget.maxSessionBytes
               ) {
                 exceeded = true;
                 break;
@@ -304,12 +315,12 @@ export class Hub implements Publisher {
             if (exceeded) {
               // Abort with zero gapped frames and signal resync, charging the rate attempt against both ledgers.
               this.recordLedger(connLedger, now, 0, 0);
-              this.recordLedger(sessLedger, now, 0, 0);
+              this.recordSessionLedger(sessKey, now, 0, 0);
               resync = true;
               reason = "replay_budget";
             } else {
               this.recordLedger(connLedger, now, frames.length, replayBytes);
-              this.recordLedger(sessLedger, now, frames.length, replayBytes);
+              this.recordSessionLedger(sessKey, now, frames.length, replayBytes);
               replayFrames = frames;
             }
           }
@@ -395,9 +406,21 @@ export class Hub implements Publisher {
   /** The session ended (sign-out, revoked): its sockets close at once. */
   dropSession(sessionId: string): void {
     for (const ws of this.sockets()) if (ws.data.sessionId === sessionId) this.cut(ws, 4401, "session ended");
-    for (const key of this.sessionBudgets.keys()) {
-      if (key.endsWith(`:${sessionId}`)) this.sessionBudgets.delete(key);
+    this.sessionBudgets.delete(sessionId);
+    this.pruneExpiredReplayBudgets();
+  }
+
+  /** Evicts expired session replay ledgers whose sliding window has elapsed and updates the idle sweep timer. */
+  pruneExpiredReplayBudgets(now = this.now()): number {
+    const cutoff = now - this.budget.windowMs;
+    let evicted = 0;
+    for (const [sessionId, ledger] of this.sessionBudgets) {
+      if (ledger.lastAt > cutoff) break;
+      this.sessionBudgets.delete(sessionId);
+      evicted++;
     }
+    this.syncSessionSweep(now);
+    return evicted;
   }
 
   /**
@@ -498,7 +521,7 @@ export class Hub implements Publisher {
   private connLedgerFor(ws: BrowserSocket, cutoff: number): ReplayLedger {
     let ledger = this.connBudgets.get(ws);
     if (!ledger) {
-      ledger = { entries: [], events: 0, bytes: 0 };
+      ledger = { entries: [], events: 0, bytes: 0, lastAt: 0 };
       this.connBudgets.set(ws, ledger);
     } else {
       this.pruneLedger(ledger, cutoff);
@@ -506,22 +529,58 @@ export class Hub implements Publisher {
     return ledger;
   }
 
-  private sessionLedgerFor(ws: BrowserSocket, cutoff: number): ReplayLedger {
-    if (this.sessionBudgets.size > 256) {
-      for (const [k, l] of this.sessionBudgets) {
-        this.pruneLedger(l, cutoff);
-        if (l.entries.length === 0) this.sessionBudgets.delete(k);
-      }
-    }
-    const key = `${ws.data.workspaceId}:${ws.data.userId}:${ws.data.sessionId}`;
-    let ledger = this.sessionBudgets.get(key);
-    if (!ledger) {
-      ledger = { entries: [], events: 0, bytes: 0 };
-      this.sessionBudgets.set(key, ledger);
-    } else {
-      this.pruneLedger(ledger, cutoff);
+  private sessionLedgerFor(sessionId: string, cutoff: number): ReplayLedger | undefined {
+    const ledger = this.sessionBudgets.get(sessionId);
+    if (!ledger) return undefined;
+    this.pruneLedger(ledger, cutoff);
+    if (ledger.entries.length === 0) {
+      this.sessionBudgets.delete(sessionId);
+      this.syncSessionSweep(cutoff + this.budget.windowMs);
+      return undefined;
     }
     return ledger;
+  }
+
+  private recordSessionLedger(sessionId: string, at: number, events: number, bytes: number): void {
+    const existing = this.sessionBudgets.get(sessionId);
+    const ledger = existing ?? { entries: [], events: 0, bytes: 0, lastAt: at };
+    this.recordLedger(ledger, at, events, bytes);
+    // Keep `sessionBudgets` sorted by `lastAt` so expiry pruning scans only expired head entries.
+    if (existing) this.sessionBudgets.delete(sessionId);
+    this.sessionBudgets.set(sessionId, ledger);
+    this.syncSessionSweep(at);
+  }
+
+  private syncSessionSweep(now: number): void {
+    const oldest = this.sessionBudgets.values().next().value;
+    if (!oldest) {
+      if (this.sessionSweepTimer !== null) {
+        clearTimeout(this.sessionSweepTimer);
+        this.sessionSweepTimer = null;
+        this.sessionSweepAt = null;
+      }
+      return;
+    }
+    const nextAt = oldest.lastAt + this.budget.windowMs + 1;
+    if (this.sessionSweepTimer !== null && this.sessionSweepAt !== null && this.sessionSweepAt <= nextAt) {
+      return;
+    }
+    if (this.sessionSweepTimer !== null) {
+      clearTimeout(this.sessionSweepTimer);
+    }
+    const delayMs = Math.max(1, Math.min(nextAt - now, 2_147_483_647));
+    const armedAt = now;
+    this.sessionSweepAt = nextAt;
+    const timer = setTimeout(() => {
+      this.sessionSweepTimer = null;
+      this.sessionSweepAt = null;
+      const currentNow = this.now();
+      // If a fake/frozen clock did not advance, skip re-arming to avoid spinning; next hub activity prunes.
+      if (currentNow <= armedAt) return;
+      this.pruneExpiredReplayBudgets(currentNow);
+    }, delayMs);
+    timer.unref?.();
+    this.sessionSweepTimer = timer;
   }
 
   private pruneLedger(ledger: ReplayLedger, cutoff: number): void {
@@ -541,6 +600,7 @@ export class Hub implements Publisher {
     ledger.entries.push({ at, events, bytes });
     ledger.events += events;
     ledger.bytes += bytes;
+    if (at > ledger.lastAt) ledger.lastAt = at;
   }
 
   private emit(target: string, event: RealtimeEvent) {

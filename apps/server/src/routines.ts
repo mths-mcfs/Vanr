@@ -1002,35 +1002,49 @@ async function clearRoutineHandoff(db: Db, executionId: string): Promise<void> {
     .where(and(eq(routineExecutions.id, executionId), isNotNull(routineExecutions.durableHandoffAt)));
 }
 
+const HANDOFF_PAGE_SIZE = 50;
+
 /**
  * Resumes routine executions whose old-version DBOS workflow was cancelled during a version upgrade
  * right before the replacement workflow started. Called on boot after DBOS launches; `drainQueues`
- * also sweeps these markers on every tick.
+ * also sweeps these markers on every tick. Keyset-paginates all marked rows so large upgrades never
+ * leave overflow executions stranded.
  */
 export async function resumeRoutineHandoffs(deps: AppDeps): Promise<number> {
   if (!canUseDurable(deps) || isDurableStopping()) return 0;
   const activeVersion = durableVersion();
   if (!activeVersion) return 0;
-  const pending = await deps.db
-    .select()
-    .from(routineExecutions)
-    .where(isNotNull(routineExecutions.durableHandoffAt))
-    .orderBy(asc(routineExecutions.durableHandoffAt), asc(routineExecutions.id))
-    .limit(50);
-  if (pending.length === 0) return 0;
   const { active } = await partitionPendingWorkflows("rtn:", activeVersion);
   let resumed = 0;
-  for (const row of pending) {
-    if (row.status !== "pending" && row.status !== "queued" && row.status !== "running") {
-      await clearRoutineHandoff(deps.db, row.id);
-      continue;
+  let cursor: string | null = null;
+  for (;;) {
+    if (isDurableStopping()) break;
+    const page = await deps.db
+      .select()
+      .from(routineExecutions)
+      .where(
+        cursor
+          ? and(isNotNull(routineExecutions.durableHandoffAt), gt(routineExecutions.id, cursor))
+          : isNotNull(routineExecutions.durableHandoffAt),
+      )
+      .orderBy(asc(routineExecutions.id))
+      .limit(HANDOFF_PAGE_SIZE);
+    if (page.length === 0) break;
+    for (const row of page) {
+      cursor = row.id;
+      if (isDurableStopping()) break;
+      if (row.status !== "pending" && row.status !== "queued" && row.status !== "running") {
+        await clearRoutineHandoff(deps.db, row.id);
+        continue;
+      }
+      if (active.has(row.id)) {
+        await clearRoutineHandoff(deps.db, row.id);
+        continue;
+      }
+      deps.runtime.track(startRoutineRun(deps, row), "routine.version_handoff");
+      resumed++;
     }
-    if (active.has(row.id)) {
-      await clearRoutineHandoff(deps.db, row.id);
-      continue;
-    }
-    deps.runtime.track(startRoutineRun(deps, row), "routine.version_handoff");
-    resumed++;
+    if (page.length < HANDOFF_PAGE_SIZE) break;
   }
   return resumed;
 }
@@ -1593,14 +1607,6 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
   const partitioned = activeVersion
     ? await partitionPendingWorkflows("rtn:", activeVersion)
     : { active: new Set<string>(), staleVersion: new Set<string>() };
-  const handoffRows = activeVersion
-    ? await deps.db
-        .select()
-        .from(routineExecutions)
-        .where(isNotNull(routineExecutions.durableHandoffAt))
-        .orderBy(asc(routineExecutions.durableHandoffAt), asc(routineExecutions.id))
-        .limit(50)
-    : [];
   const dispatched = new Set<string>();
   if (partitioned.staleVersion.size > 0) {
     const staleIds = [...partitioned.staleVersion];
@@ -1626,27 +1632,45 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
       }
     }
   }
-  // Resume any execution whose old-version workflow was cancelled right before a crash/error prevented
-  // starting the replacement fork, and protect it from `recoverInterrupted` so expired rows still go
-  // through the durable fork rather than being misclassified as legacy `interrupted` failures.
-  for (const row of handoffRows) {
-    if (row.status !== "pending" && row.status !== "queued" && row.status !== "running") {
-      await clearRoutineHandoff(deps.db, row.id);
-      continue;
-    }
-    if (partitioned.active.has(row.id)) {
-      await clearRoutineHandoff(deps.db, row.id);
-      continue;
-    }
-    if (!dispatched.has(row.id)) {
-      dispatched.add(row.id);
-      deps.runtime.track(startRoutineRun(deps, row), "routine.version_handoff");
+  // Resume every execution whose old-version workflow was cancelled right before a crash/error prevented
+  // starting the replacement fork. Keyset-paginate all marked handoffs so bursts past 50 never stall, and
+  // exclude ALL `durable_handoff_at IS NOT NULL` rows in SQL before legacy recovery / orphan sweeps run.
+  if (activeVersion) {
+    let handoffCursor: string | null = null;
+    for (;;) {
+      if (isDurableStopping()) break;
+      const handoffPage = await deps.db
+        .select()
+        .from(routineExecutions)
+        .where(
+          handoffCursor
+            ? and(isNotNull(routineExecutions.durableHandoffAt), gt(routineExecutions.id, handoffCursor))
+            : isNotNull(routineExecutions.durableHandoffAt),
+        )
+        .orderBy(asc(routineExecutions.id))
+        .limit(HANDOFF_PAGE_SIZE);
+      if (handoffPage.length === 0) break;
+      for (const row of handoffPage) {
+        handoffCursor = row.id;
+        if (isDurableStopping()) break;
+        if (row.status !== "pending" && row.status !== "queued" && row.status !== "running") {
+          await clearRoutineHandoff(deps.db, row.id);
+          continue;
+        }
+        if (partitioned.active.has(row.id)) {
+          await clearRoutineHandoff(deps.db, row.id);
+          continue;
+        }
+        if (!dispatched.has(row.id)) {
+          dispatched.add(row.id);
+          deps.runtime.track(startRoutineRun(deps, row), "routine.version_handoff");
+        }
+      }
+      if (handoffPage.length < HANDOFF_PAGE_SIZE) break;
     }
   }
-  const protectedIds = [
-    ...new Set([...partitioned.active, ...partitioned.staleVersion, ...handoffRows.map((r) => r.id)]),
-  ];
-  await recoverInterrupted(deps, protectedIds);
+  const protectedIds = [...new Set([...partitioned.active, ...partitioned.staleVersion, ...dispatched])];
+  await recoverInterrupted(deps, protectedIds, activeVersion !== null);
   // Recorded and never begun: the process fell between recording and running. The row holds the key (the
   // redelivery comes back `duplicate`), so it is the one that runs; `own` decides who takes it.
   const stale = new Date(deps.now().getTime() - PENDING_STALE_MS);
@@ -1658,6 +1682,7 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
         eq(routineExecutions.status, "pending"),
         lt(routineExecutions.at, stale),
         or(isNull(routineExecutions.notBefore), lt(routineExecutions.notBefore, stale)),
+        activeVersion ? isNull(routineExecutions.durableHandoffAt) : undefined,
         protectedIds.length > 0 ? notInArray(routineExecutions.id, protectedIds) : undefined,
       ),
     )
@@ -1681,7 +1706,7 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
  * DBOS-owned (`PENDING`/`ENQUEUED` on active version) executions are excluded before `LIMIT` so one
  * recovery owner holds each execution and legacy rows are never starved.
  */
-async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[]) {
+async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[], excludeHandoffs = false) {
   const { db } = deps;
   const now = deps.now().getTime();
   const expired = new Date(now - STALE_GRACE_MS);
@@ -1692,6 +1717,7 @@ async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[]
     .where(
       and(
         eq(routineExecutions.status, "running"),
+        excludeHandoffs ? isNull(routineExecutions.durableHandoffAt) : undefined,
         protectedIds.length > 0 ? notInArray(routineExecutions.id, [...protectedIds]) : undefined,
         // The deadline saved when it began (changing the cap later doesn't shorten a live execution).
         or(

@@ -839,11 +839,14 @@ const SWEEP_PAGE_SIZE = 50;
 const MAX_INSPECT_PER_TICK = 100;
 const MAX_RECOVER_PER_TICK = 20;
 
-const loops = new WeakMap<object, { running: Set<string>; again: Set<string>; sweepCursor: string | null }>();
+const loops = new WeakMap<
+  object,
+  { running: Set<string>; again: Set<string>; sweepCursor: string | null; startIntentCursor: string | null }
+>();
 function loopState(deps: AppDeps) {
   let state = loops.get(deps.hub);
   if (!state) {
-    state = { running: new Set(), again: new Set(), sweepCursor: null };
+    state = { running: new Set(), again: new Set(), sweepCursor: null, startIntentCursor: null };
     loops.set(deps.hub, state);
   }
   return state;
@@ -2200,37 +2203,92 @@ export async function debateDeadlines(deps: AppDeps) {
     const activeVersion = durableVersion();
     const state = loopState(deps);
     const seenInTick = new Set<string>();
-    let recovered = 0;
     // Recover newly opened durable debates whose initial DBOS workflow creation failed or crashed
-    // before DBOS recorded `deb:<id>`. Uses the partial index so start-intents never starve behind
-    // parked `human_turn` debates, while leaving legacy debates (`durable_start_intent_at is null`) untouched.
-    const pendingStarts = await deps.db
-      .select({ id: debates.id })
-      .from(debates)
-      .where(and(eq(debates.status, "open"), isNotNull(debates.durableStartIntentAt)))
-      .orderBy(asc(debates.durableStartIntentAt), asc(debates.id))
-      .limit(MAX_RECOVER_PER_TICK);
-    for (const { id } of pendingStarts) {
-      if (isDurableStopping() || recovered >= MAX_RECOVER_PER_TICK) break;
-      seenInTick.add(id);
-      if (state.running.has(id)) continue;
-      const latest = await findLatestWorkflow(debateWorkflowId(id));
-      if (latest) {
-        await deps.db
-          .update(debates)
-          .set({ durableStartIntentAt: null })
-          .where(and(eq(debates.id, id), isNotNull(debates.durableStartIntentAt)));
+    // before DBOS recorded `deb:<id>`. Uses its own rotating keyset cursor and independent recovery
+    // quota so failing start-intents neither starve later intents nor stall already-recorded workflows,
+    // while leaving legacy debates (`durable_start_intent_at is null`) untouched.
+    const intentStartCursor = state.startIntentCursor;
+    let intentCursor = intentStartCursor;
+    let intentWrapped = false;
+    let intentInspected = 0;
+    let intentRecovered = 0;
+    while (
+      intentInspected < MAX_INSPECT_PER_TICK &&
+      intentRecovered < MAX_RECOVER_PER_TICK &&
+      !isDurableStopping()
+    ) {
+      const pageLimit = Math.min(SWEEP_PAGE_SIZE, MAX_INSPECT_PER_TICK - intentInspected);
+      const intentFilter = intentWrapped
+        ? intentCursor !== null && intentStartCursor !== null
+          ? and(gt(debates.id, intentCursor), lte(debates.id, intentStartCursor))
+          : intentStartCursor !== null
+            ? lte(debates.id, intentStartCursor)
+            : undefined
+        : intentCursor !== null
+          ? gt(debates.id, intentCursor)
+          : undefined;
+      const intentWhere = intentFilter
+        ? and(eq(debates.status, "open"), isNotNull(debates.durableStartIntentAt), intentFilter)
+        : and(eq(debates.status, "open"), isNotNull(debates.durableStartIntentAt));
+      const pendingStarts = await deps.db
+        .select({ id: debates.id })
+        .from(debates)
+        .where(intentWhere)
+        .orderBy(asc(debates.id))
+        .limit(pageLimit);
+      for (const { id } of pendingStarts) {
         if (
-          (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
-          latest.applicationVersion === activeVersion
+          isDurableStopping() ||
+          intentInspected >= MAX_INSPECT_PER_TICK ||
+          intentRecovered >= MAX_RECOVER_PER_TICK
         ) {
-          continue;
+          break;
         }
+        intentCursor = id;
+        state.startIntentCursor = id;
+        seenInTick.add(id);
+        intentInspected++;
+        if (state.running.has(id)) continue;
+        const latest = await findLatestWorkflow(debateWorkflowId(id));
+        if (latest) {
+          await deps.db
+            .update(debates)
+            .set({ durableStartIntentAt: null })
+            .where(and(eq(debates.id, id), isNotNull(debates.durableStartIntentAt)));
+          if (
+            (latest.status === "PENDING" || latest.status === "ENQUEUED") &&
+            latest.applicationVersion === activeVersion
+          ) {
+            continue;
+          }
+        }
+        if (!(await debateNeedsAction(deps, id))) continue;
+        scheduleAdvance(deps, id);
+        intentRecovered++;
       }
-      if (!(await debateNeedsAction(deps, id))) continue;
-      scheduleAdvance(deps, id);
-      recovered++;
+      if (
+        isDurableStopping() ||
+        intentInspected >= MAX_INSPECT_PER_TICK ||
+        intentRecovered >= MAX_RECOVER_PER_TICK
+      ) {
+        break;
+      }
+      if (intentWrapped && intentCursor === intentStartCursor) {
+        break;
+      }
+      if (pendingStarts.length < pageLimit) {
+        if (!intentWrapped) {
+          state.startIntentCursor = null;
+          intentCursor = null;
+          if (intentStartCursor !== null) {
+            intentWrapped = true;
+            continue;
+          }
+        }
+        break;
+      }
     }
+    let recovered = 0;
     const startCursor = state.sweepCursor;
     let cursor = startCursor;
     let wrapped = false;

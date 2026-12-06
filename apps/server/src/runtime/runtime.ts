@@ -350,6 +350,15 @@ export interface RunLimits {
   mode?: RoutineMode;
 }
 
+class RunAlreadyTerminal extends Error {
+  constructor(readonly status: string) {
+    super(`run already terminal: ${status}`);
+  }
+}
+
+const isTerminalStatus = (status: string): status is "done" | "failed" | "canceled" =>
+  !ACTIVE_STATUSES.includes(status as (typeof ACTIVE_STATUSES)[number]);
+
 type PersistedWouldDo = { tool: string; title: string; effect: string; decision: string };
 
 interface TerminalRunWrite {
@@ -1315,6 +1324,7 @@ export class AgentRuntime implements RuntimePort {
         // A later attempt went while this one waited for the admission.
         if (stale()) return { kind: "fenced" as const };
         const running = this.liveOf(key);
+        const deadlineAt = resolveDeadlineMs(input.limits, input.deadlineAt);
         if (!running) {
           if (apiBudgetGates(agent) && (await this.budgetCheck(agent)) === "exhausted")
             return { kind: "budget" as const };
@@ -1326,12 +1336,12 @@ export class AgentRuntime implements RuntimePort {
             trigger,
             replyMeta: input.replyMeta,
             limits: input.limits,
-            deadlineAt: resolveDeadlineMs(input.limits, input.deadlineAt),
+            deadlineAt,
           });
           return { kind: "started" as const, runId };
         }
-        // The live run doesn't have this request's caps: instead of joining it, the caller tries later.
-        if (input.limits) return { kind: "busy" as const };
+        // The live run doesn't have this request's caps or deadline: instead of joining it, the caller tries later.
+        if (input.limits || deadlineAt !== undefined) return { kind: "busy" as const };
         // A fenced attempt goes into the run that answers it: a run that would put it off to the next one is
         // waited out first (outside the admission), so the run returned (and the one its fence stops) is that one.
         if (fence && (await this.defers(running, trigger)))
@@ -2325,16 +2335,40 @@ export class AgentRuntime implements RuntimePort {
         ? { ...terminalRun, ...(simulateCallback ? { wouldDo: simulatedWouldDo } : {}) }
         : undefined;
       if (draftFor) {
-        await this.saveDraft(live, draftFor, body, fullMeta, persistedTerminal, () => {
-          if (persistedTerminal) {
-            committedTerminal = true;
-            live.status = persistedTerminal.status;
-            live.errorCode = persistedTerminal.errorCode ?? null;
+        try {
+          await this.saveDraft(live, draftFor, body, fullMeta, persistedTerminal, () => {
+            if (persistedTerminal) {
+              committedTerminal = true;
+              live.status = persistedTerminal.status;
+              live.errorCode = persistedTerminal.errorCode ?? null;
+            }
+          });
+          posted++;
+          return null;
+        } catch (err) {
+          if (persistedTerminal && !committedTerminal) {
+            const [storedRun] = await this.deps.db
+              .select({ status: runs.status, errorCode: runs.errorCode })
+              .from(runs)
+              .where(eq(runs.id, live.runId))
+              .catch(() => []);
+            if (storedRun && isTerminalStatus(storedRun.status)) {
+              committedTerminal = true;
+              live.status = storedRun.status;
+              live.errorCode = storedRun.errorCode ?? null;
+              posted++;
+              log.warn("runtime.draft_commit_ack_lost", {
+                runId: live.runId,
+                status: storedRun.status,
+                err,
+              });
+              return null;
+            }
           }
-        });
-        posted++;
-        return null;
+          throw err;
+        }
       }
+      const clientId = `${live.runId}:${posted++}`;
       let committedRow: MessageRow | null = null;
       let linkedActionsCount = 0;
       try {
@@ -2343,11 +2377,24 @@ export class AgentRuntime implements RuntimePort {
           channel: live.channel,
           author: { type: "agent", id: live.agent.id },
           body,
-          clientId: `${live.runId}:${posted++}`,
+          clientId,
           threadId: live.threadId,
           meta: fullMeta,
           runId: live.runId,
           usage: { model: usageModel, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens },
+          guard:
+            persistedTerminal && persistedTerminal.status !== "done"
+              ? async (tx) => {
+                  const [current] = await tx
+                    .select({ status: runs.status })
+                    .from(runs)
+                    .where(eq(runs.id, live.runId))
+                    .for("update");
+                  if (current && isTerminalStatus(current.status)) {
+                    throw new RunAlreadyTerminal(current.status);
+                  }
+                }
+              : undefined,
           linked: async (tx, inserted) => {
             // Link the run's reversible actions AND commit any terminal run status in the SAME DB
             // transaction as the reply insert so a crash after commit never loses completion state.
@@ -2383,6 +2430,11 @@ export class AgentRuntime implements RuntimePort {
         if (linkedActionsCount > 0) await publishActions(this.deps, message.id);
         return message;
       } catch (err) {
+        if (err instanceof RunAlreadyTerminal) {
+          committedTerminal = true;
+          live.status = err.status as RunStatus;
+          return null;
+        }
         if (committedRow !== null && persistedTerminal) {
           // The reply and terminal run state already committed atomically; leave `effectsPending: true`
           // for `resumeUnsettledAgentPosts` instead of falling into the failure-notice catch path.
@@ -2390,6 +2442,50 @@ export class AgentRuntime implements RuntimePort {
           log.warn("runtime.reply_settle_failed", { runId: live.runId, messageId: row.id, err });
           if (linkedActionsCount > 0) await publishActions(this.deps, row.id).catch(() => {});
           return toMessage(row);
+        }
+        // Lost commit acknowledgment: the DB committed the reply + terminal run row before the caller
+        // received an error (so `onCommitted` never fired). Resolve from the stored receipt instead
+        // of falling into the failure-notice path.
+        if (persistedTerminal) {
+          const [storedRun] = await this.deps.db
+            .select()
+            .from(runs)
+            .where(eq(runs.id, live.runId))
+            .catch(() => []);
+          if (storedRun && isTerminalStatus(storedRun.status)) {
+            committedTerminal = true;
+            live.status = storedRun.status;
+            live.errorCode = storedRun.errorCode ?? null;
+            const receiptMsgId = storedRun.finalMessageId;
+            const [storedMsg] = receiptMsgId
+              ? await this.deps.db
+                  .select()
+                  .from(messages)
+                  .where(eq(messages.id, receiptMsgId))
+                  .catch(() => [])
+              : await this.deps.db
+                  .select()
+                  .from(messages)
+                  .where(
+                    and(
+                      eq(messages.channelId, live.channel.id),
+                      eq(messages.authorId, live.agent.id),
+                      eq(messages.clientId, clientId),
+                    ),
+                  )
+                  .catch(() => []);
+            log.warn("runtime.reply_commit_ack_lost", {
+              runId: live.runId,
+              status: storedRun.status,
+              messageId: storedMsg?.id ?? receiptMsgId ?? null,
+              err,
+            });
+            if (storedMsg) {
+              if (linkedActionsCount > 0) await publishActions(this.deps, storedMsg.id).catch(() => {});
+              return toMessage(storedMsg);
+            }
+            return null;
+          }
         }
         throw err;
       }
@@ -3237,6 +3333,18 @@ export class AgentRuntime implements RuntimePort {
       });
       await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger));
     } catch (caught) {
+      if (!committedTerminal) {
+        const [storedRun] = await db
+          .select({ status: runs.status, errorCode: runs.errorCode })
+          .from(runs)
+          .where(eq(runs.id, live.runId))
+          .catch(() => []);
+        if (storedRun && isTerminalStatus(storedRun.status)) {
+          committedTerminal = true;
+          live.status = storedRun.status;
+          live.errorCode = storedRun.errorCode ?? null;
+        }
+      }
       if (committedTerminal) {
         clearInterval(beat);
         if (deadline) clearTimeout(deadline);

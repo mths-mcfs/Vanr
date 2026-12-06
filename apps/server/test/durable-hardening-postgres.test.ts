@@ -16,7 +16,7 @@ import { and, eq } from "drizzle-orm";
 import postgres from "postgres";
 import { textProvider } from "../src/debate-benchmark";
 import { debateDeadlines, debateWorkflowId, openDebate } from "../src/debates";
-import { DURABLE_SCHEMA } from "../src/durable";
+import { DURABLE_SCHEMA, durableVersion } from "../src/durable";
 import {
   drainQueues,
   insertRoutine,
@@ -893,5 +893,309 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
       }
     },
     2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "round-1 regressions on Postgres 18: 52 expired handoffs all protected and drained, 21 debate start-intents rotate past 20 failures without stalling workflows, and lost commit ack leaves zero failure notices",
+    async () => {
+      const url = await testDatabaseUrl("hard_r1_regressions");
+      const admin = postgres(url, { max: 4, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+      const origStartWorkflow = DBOS.startWorkflow;
+
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((_agent, synth) =>
+            synth
+              ? JSON.stringify({ summary: "Rotated debate done", decision: "Ship" })
+              : debatePosition("Ship"),
+          ),
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-r1.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "Hard R1");
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "RegBot",
+            handle: "regbot",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+
+        // 1. P2 regression (routines.ts): 52 expired routine handoffs (past the old 50 cap), each with a
+        //    cancelled old workflow and `durable_handoff_at IS NOT NULL`. Block `:f1` only on #52 during
+        //    drain #1 so we prove BOTH: (a) drain #1 paginates and recovers all 51 unblocked handoffs
+        //    as `time_limit` (0 `interrupted`), AND (b) #52 stays protected from `recoverInterrupted`
+        //    and recovers cleanly on drain #2!
+        const expPolicy = {
+          missed: "once" as const,
+          missedWindowMin: 60,
+          overlap: "skip" as const,
+          maxCostUsd: 2,
+          maxSteps: 12,
+          maxMinutes: 30,
+          retries: 0,
+          pauseAfterFailures: 3,
+          alert: "off" as const,
+          review: false,
+        };
+        const expStart = new Date(Date.now() - 4 * 60 * 60_000);
+        const expDeadline = new Date(Date.now() - STALE_GRACE_MS - 60_000);
+        const handoffExecIds: string[] = [];
+        for (let i = 0; i < 52; i++) {
+          const rtn = await insertRoutine(s1.deps, {
+            workspaceId,
+            active: true,
+            createdBy: ana.user.id,
+            author: { type: "person", id: ana.user.id },
+            content: {
+              name: `Handoff Overflow ${i + 1}`,
+              prompt: "Expired handoff",
+              agentId: agt.id,
+              target: { kind: "debate", agentIds: [agt.id], roundLimit: 1 },
+              triggers: [{ kind: "webhook" }],
+              policy: expPolicy,
+            },
+          });
+          const reg = await registerFire(s1.deps, rtn.id, { trigger: "webhook", key: `ho-ovf-${i}` });
+          if (reg.duplicate) throw new Error("unexpected duplicate");
+          handoffExecIds.push(reg.run.id);
+          await s1.deps.db
+            .update(routineExecutions)
+            .set({
+              status: "running",
+              startedAt: expStart,
+              deadlineAt: expDeadline,
+              durableHandoffAt: new Date(Date.now() - 10_000 + i),
+            })
+            .where(eq(routineExecutions.id, reg.run.id));
+          await s1.deps.db
+            .update(routines)
+            .set({ runningSince: expStart, runningUntil: expDeadline })
+            .where(eq(routines.id, rtn.id));
+          await admin`
+            insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+              (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+            values
+              (${routineWorkflowId(reg.run.id)}, 'CANCELLED', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expStart.getTime()}, ${expStart.getTime()}, '1', 'vanr-durable')
+            on conflict (workflow_uuid) do nothing
+          `;
+        }
+        const blocked52Id = handoffExecIds[51] as string;
+        const blockedWorkflowIds = new Set<string>([routineWorkflowId(blocked52Id, 1)]);
+        DBOS.startWorkflow = ((target: unknown, params?: { workflowID?: string }) => {
+          if (params?.workflowID && blockedWorkflowIds.has(params.workflowID)) {
+            return async () => {
+              throw new Error(`SIMULATED_BLOCKED_WF:${params.workflowID}`);
+            };
+          }
+          return (origStartWorkflow as unknown as (t: unknown, p?: unknown) => unknown).call(
+            DBOS,
+            target,
+            params,
+          );
+        }) as unknown as typeof DBOS.startWorkflow;
+
+        await drainQueues(s1.deps);
+        await s1.deps.runtime.settle();
+
+        const first51Ids = handoffExecIds.slice(0, 51);
+        const rowsAfterDrain1 = await s1.deps.db.select().from(routineExecutions);
+        const byExecId1 = new Map(rowsAfterDrain1.map((r) => [r.id, r]));
+        for (const id of first51Ids) {
+          const row = byExecId1.get(id);
+          expect(row?.status).toBe("failed");
+          expect(row?.reason).toBe("time_limit");
+          expect(row?.durableHandoffAt).toBeNull();
+        }
+        // #52 failed to start `:f1`, yet `recoverInterrupted` MUST NOT mark it `interrupted`!
+        const row52AfterDrain1 = byExecId1.get(blocked52Id);
+        expect(row52AfterDrain1?.status).toBe("running");
+        expect(row52AfterDrain1?.reason).toBeNull();
+        expect(row52AfterDrain1?.durableHandoffAt).not.toBeNull();
+
+        // Unblock #52 and run drain #2 -> #52 completes through `:f1` as `time_limit`.
+        blockedWorkflowIds.clear();
+        await drainQueues(s1.deps);
+        await s1.deps.runtime.settle();
+        const [row52AfterDrain2] = await s1.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, blocked52Id));
+        expect(row52AfterDrain2?.status).toBe("failed");
+        expect(row52AfterDrain2?.reason).toBe("time_limit");
+        expect(row52AfterDrain2?.durableHandoffAt).toBeNull();
+
+        // 2. P2 regression (debates.ts): 21 debate start-intents where the first 20 permanently fail
+        //    pre-insert DBOS dispatch, plus 1 already-recorded ERROR workflow (`deb_wf_recorded`).
+        //    Tick 1 MUST still recover `deb_wf_recorded` (separate quota), and Tick 2 MUST rotate
+        //    past the 20 failing intents to recover the 21st (`deb_si_21`)!
+        const failingIntentIds = Array.from(
+          { length: 20 },
+          (_, i) => `deb_si_${String(i + 1).padStart(2, "0")}`,
+        );
+        const deb21Id = "deb_si_21";
+        for (const id of [...failingIntentIds, deb21Id]) {
+          blockedWorkflowIds.add(debateWorkflowId(id));
+        }
+        for (const id of [...failingIntentIds, deb21Id]) {
+          await openDebate(s1.deps, {
+            id,
+            workspaceId,
+            title: `Start Intent ${id}`,
+            goal: "Verify rotating start-intent cursor",
+            agentIds: [agt.id],
+            roundLimit: 0,
+            createdBy: { type: "person", id: ana.user.id },
+            requesterUserId: ana.user.id,
+            origin: { kind: "manual" },
+          });
+        }
+        await s1.deps.runtime.settle();
+        // Now unblock ONLY the 21st intent so ticks keep failing on the first 20.
+        blockedWorkflowIds.delete(debateWorkflowId(deb21Id));
+
+        // Seed 1 already-recorded debate with `durable_start_intent_at IS NULL` and an `ERROR` workflow.
+        const recordedDebId = "deb_wf_recorded";
+        await openDebate(s1.deps, {
+          id: recordedDebId,
+          workspaceId,
+          title: "Already Recorded Workflow",
+          goal: "Must not starve behind failing start-intents",
+          agentIds: [agt.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+          deferAdvance: true,
+        });
+        await s1.deps.db
+          .update(debates)
+          .set({ durableStartIntentAt: null })
+          .where(eq(debates.id, recordedDebId));
+        const recAt = Date.now() - 30_000;
+        await admin`
+          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+          values
+            (${debateWorkflowId(recordedDebId)}, 'ERROR', 'debate', '', '', '', '', '[]', '{}', null, 'simulated prior failure', 'test', ${recAt}, ${recAt}, ${durableVersion()}, 'vanr-durable')
+          on conflict (workflow_uuid) do nothing
+        `;
+
+        // Tick 1: tries first 20 failing intents, AND recovers `deb_wf_recorded` in the SAME tick!
+        await debateDeadlines(s1.deps);
+        await waitFor(async () => {
+          const [rec] = await s1.deps.db.select().from(debates).where(eq(debates.id, recordedDebId));
+          return rec?.status === "done";
+        });
+        await s1.deps.runtime.settle();
+
+        // Tick 2: rotates startIntentCursor past `deb_si_20` and recovers `deb_si_21`!
+        await debateDeadlines(s1.deps);
+        await waitFor(async () => {
+          const [d21] = await s1.deps.db.select().from(debates).where(eq(debates.id, deb21Id));
+          return d21?.status === "done";
+        });
+        await s1.deps.runtime.settle();
+        const [d21After] = await s1.deps.db.select().from(debates).where(eq(debates.id, deb21Id));
+        expect(d21After?.status).toBe("done");
+        expect(d21After?.durableStartIntentAt).toBeNull();
+        const [wf21] = await admin<{ status: string }[]>`
+          select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+          where workflow_uuid = ${debateWorkflowId(deb21Id)}
+        `;
+        expect(wf21?.status).toBe("SUCCESS");
+
+        // 3. P2 regression (runtime.ts) on real PostgreSQL 18: lost commit acknowledgment after the
+        //    reply + `runs.status = 'done'` transaction commits leaves `runs.status = 'done'`,
+        //    valid `final_message_id`, and EXACTLY 1 message row (zero bogus `run.failed` notice).
+        DBOS.startWorkflow = origStartWorkflow;
+        const ackRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Postgres Lost Commit Ack",
+            prompt: "Confirm deployment",
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            triggers: [{ kind: "webhook" }],
+            policy: expPolicy,
+          },
+        });
+        const regAck = await registerFire(s1.deps, ackRtn.id, { trigger: "webhook", key: "pg-lost-ack-1" });
+        if (regAck.duplicate) throw new Error("unexpected duplicate");
+
+        const origDb = s1.deps.db;
+        let injectedPgLostAck = 0;
+        s1.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+            return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+              const result = await (value as (...args: unknown[]) => Promise<unknown>).call(
+                target,
+                fn,
+                ...rest,
+              );
+              const maybeMsg = result as { authorKind?: string; authorId?: string; runId?: string | null };
+              if (
+                maybeMsg &&
+                maybeMsg.authorKind === "agent" &&
+                maybeMsg.authorId === agt.id &&
+                maybeMsg.runId &&
+                injectedPgLostAck++ === 0
+              ) {
+                throw new Error("SIMULATED_PG_LOST_COMMIT_ACK");
+              }
+              return result;
+            };
+          },
+        });
+        let ackExec: Awaited<ReturnType<typeof startRoutineRun>>;
+        try {
+          ackExec = await startRoutineRun(s1.deps, regAck.run);
+        } finally {
+          s1.deps.db = origDb;
+        }
+        expect(injectedPgLostAck).toBe(1);
+        expect(ackExec.status).toBe("ok");
+        expect(ackExec.runId).toBeTruthy();
+        expect(ackExec.messageId).toBeTruthy();
+        const [ackRunRow] = await s1.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, ackExec.runId ?? ""));
+        expect(ackRunRow?.status).toBe("done");
+        expect(ackRunRow?.finalMessageId).toBe(ackExec.messageId);
+        const ackMsgs = await s1.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.runId, ackExec.runId ?? ""));
+        expect(ackMsgs).toHaveLength(1);
+        expect(ackMsgs[0]?.id).toBe(ackExec.messageId ?? undefined);
+      } finally {
+        DBOS.startWorkflow = origStartWorkflow;
+        await server1?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    3 * SERVER_TEST_MS,
   );
 });

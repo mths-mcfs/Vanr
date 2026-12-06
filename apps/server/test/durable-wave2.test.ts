@@ -437,7 +437,7 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     SERVER_TEST_MS,
   );
 
-  test("subscribe replay enforces per-connection and per-session work/rate budgets with zero gapped frames", () => {
+  test("subscribe replay enforces per-connection and per-session work/rate budgets with zero gapped frames", async () => {
     let clockMs = 1_000_000;
     const budgetedHub = new Hub({
       bufferSize: 100,
@@ -453,11 +453,11 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         maxSessionBytes: 2_400,
       },
     });
-    const makeSocket = (userId: string, sessionId: string) => {
+    const makeSocket = (userId: string, sessionId: string, wsId = "w_budget") => {
       const sent: Record<string, unknown>[] = [];
       const data: BrowserSocketData = {
         kind: "browser",
-        workspaceId: "w_budget",
+        workspaceId: wsId,
         userId,
         sessionId,
         channels: new Set(),
@@ -552,6 +552,19 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     });
     expect(s2.sent.filter((f) => f.type === "event")).toHaveLength(0);
 
+    // 6b. Cross-workspace socket with the SAME authenticated sessionId MUST share the same per-session ledger
+    //     (not reset by switching workspaceId!). sess_1 already hit 4/4 session requests!
+    const sCrossWs = makeSocket("u1", "sess_1", "w_other_workspace");
+    const rCrossWs = budgetedHub.subscribeWithReplay(sCrossWs.ws, "ch_b", 2, "gen_budget");
+    expect(rCrossWs).toEqual({
+      epoch: "gen_budget",
+      seq: 3,
+      replayed: 0,
+      resync: true,
+      reason: "replay_budget",
+    });
+    expect(sCrossWs.sent.filter((f) => f.type === "event")).toHaveLength(0);
+
     // 7. A different user/session is unaffected, and hits maxBytes (1200) on ch_big with ZERO gapped frames!
     const sOther = makeSocket("u2", "sess_2");
     const rBig = budgetedHub.subscribeWithReplay(sOther.ws, "ch_big", 0, "gen_budget");
@@ -580,6 +593,37 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       replayed: 4,
       resync: false,
     });
+
+    // 10. Disconnected sessions expire and evict idle replay ledgers after windowMs (zero retained charges, even below 256 sessions).
+    const idleHub = new Hub({
+      streamEpoch: "gen_idle",
+      replayBudget: { windowMs: 25, maxRequests: 5, maxEvents: 10, maxBytes: 4_096 },
+    });
+    idleHub.toChannel("ch_idle", { type: "run.text_delta", runId: "r_idle", text: "z", seq: 0 });
+    const idleSock = {
+      data: {
+        kind: "browser",
+        workspaceId: "w_idle",
+        userId: "u_idle",
+        sessionId: "sess_idle_evict",
+        channels: new Set(),
+        lastTypingAt: new Map(),
+      } satisfies BrowserSocketData,
+      send() {},
+      close() {},
+    } as unknown as BrowserSocket;
+    idleHub.add(idleSock);
+    expect(idleHub.subscribeWithReplay(idleSock, "ch_idle", 0, "gen_idle")).toMatchObject({
+      replayed: 1,
+      resync: false,
+    });
+    idleHub.remove(idleSock);
+    expect(idleHub.sockets()).toHaveLength(0);
+    const idleLedgers = (idleHub as unknown as { sessionBudgets: Map<string, unknown> }).sessionBudgets;
+    expect(idleLedgers.size).toBe(1);
+    // Without ANY further traffic or sockets, the unref'd idle sweep timer evicts the expired ledger.
+    await waitFor(async () => idleLedgers.size === 0);
+    expect(idleLedgers.size).toBe(0);
   });
 
   test(
@@ -1188,6 +1232,213 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           srv.deps.ledger.spent = origSpent;
         }
       } finally {
+        await srv.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "lost commit acknowledgment after reply + runs.status='done' commit resolves from stored receipt with zero bogus failure notices, and standalone deadlineAt never joins an uncapped live run",
+    async () => {
+      let holdLiveStream = false;
+      let liveStreamStarted!: () => void;
+      const liveEntered = new Promise<void>((r) => {
+        liveStreamStarted = r;
+      });
+      let releaseLiveStream!: () => void;
+      const liveReleased = new Promise<void>((r) => {
+        releaseLiveStream = r;
+      });
+      const fake = fakeProvider();
+      const srv = await startTestServer({
+        modelProvider: {
+          kind: "fake",
+          stream: (req) => {
+            if (holdLiveStream) {
+              return (async function* () {
+                liveStreamStarted();
+                await liveReleased;
+                yield { type: "text" as const, text: "Uncapped live finished" };
+              })();
+            }
+            return fake.stream(req);
+          },
+        },
+      });
+      try {
+        const ana = await signedIn(srv, "Ana", "ana@lost-ack.test");
+        const { workspaceId, general } = await seedWorkspace(srv, ana, "Lost Ack");
+        const [agt] = await srv.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "AckBot",
+            handle: "ackbot",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await srv.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+        const [chanRow] = await srv.deps.db
+          .select()
+          .from(schema.channels)
+          .where(eq(schema.channels.id, general));
+        if (!chanRow) throw new Error("missing channel");
+
+        // 1. Inject a lost commit acknowledgment: the DB commits the reply + `runs.status = 'done'`
+        //    transaction, then throws BEFORE returning to `postMessage` (so `onCommitted` never fires!).
+        const rtn = await insertRoutine(srv.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Lost Ack Routine",
+            prompt: "Give concise update",
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "off",
+              review: false,
+            },
+          },
+        });
+        const reg = await registerFire(srv.deps, rtn.id, { trigger: "webhook", key: "lost-ack-1" });
+        if (reg.duplicate) throw new Error("unexpected duplicate");
+
+        const origDb = srv.deps.db;
+        let injectedLostAck = 0;
+        srv.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+            return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+              const result = await (value as (...args: unknown[]) => Promise<unknown>).call(
+                target,
+                fn,
+                ...rest,
+              );
+              const maybeMsg = result as { authorKind?: string; authorId?: string; runId?: string | null };
+              if (
+                maybeMsg &&
+                maybeMsg.authorKind === "agent" &&
+                maybeMsg.authorId === agt.id &&
+                maybeMsg.runId &&
+                injectedLostAck++ === 0
+              ) {
+                throw new Error("SIMULATED_LOST_COMMIT_ACK");
+              }
+              return result;
+            };
+          },
+        });
+        let exec: Awaited<ReturnType<typeof startRoutineRun>>;
+        try {
+          exec = await startRoutineRun(srv.deps, reg.run);
+        } finally {
+          srv.deps.db = origDb;
+        }
+        expect(injectedLostAck).toBe(1);
+        expect(exec.status).toBe("ok");
+        expect(exec.runId).toBeTruthy();
+        expect(exec.messageId).toBeTruthy();
+        const [runAfter] = await srv.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, exec.runId ?? ""));
+        expect(runAfter?.status).toBe("done");
+        expect(runAfter?.finalMessageId).toBe(exec.messageId);
+        // Conversation holds ONLY the 1 committed reply — ZERO bogus `run.failed` notice!
+        const runMsgs = await srv.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.runId, exec.runId ?? ""));
+        expect(runMsgs).toHaveLength(1);
+        expect(runMsgs[0]?.id).toBe(exec.messageId ?? undefined);
+
+        // 2. Standalone expired `deadlineAt` MUST NOT join an active uncapped run (returns `{ ok: false, code: "busy" }`),
+        //    and once the live run completes, a fresh standalone expired `deadlineAt` fails immediately with `time_limit`.
+        const [trigLive] = await srv.deps.db
+          .insert(messages)
+          .values({
+            id: newId("msg"),
+            workspaceId,
+            channelId: general,
+            authorKind: "person",
+            authorId: ana.user.id,
+            body: "Hold uncapped live stream",
+          })
+          .returning();
+        const [trigExpired] = await srv.deps.db
+          .insert(messages)
+          .values({
+            id: newId("msg"),
+            workspaceId,
+            channelId: general,
+            authorKind: "person",
+            authorId: ana.user.id,
+            body: "Expired standalone deadline",
+          })
+          .returning();
+        if (!trigLive || !trigExpired) throw new Error("missing triggers");
+
+        holdLiveStream = true;
+        const liveRun = await srv.deps.runtime.runFor({
+          agent: agt,
+          channel: chanRow,
+          trigger: trigLive,
+        });
+        expect(liveRun.ok).toBe(true);
+        if (!liveRun.ok) throw new Error("expected live run ok");
+        await liveEntered;
+
+        const rejected = await srv.runtime.runFor({
+          agent: agt,
+          channel: chanRow,
+          trigger: trigExpired,
+          deadlineAt: Date.now() - 1_000,
+        });
+        expect(rejected).toEqual({ ok: false, code: "busy" });
+
+        releaseLiveStream();
+        await liveRun.done;
+        holdLiveStream = false;
+
+        const standaloneExpired = await srv.runtime.runFor({
+          agent: agt,
+          channel: chanRow,
+          trigger: trigExpired,
+          deadlineAt: Date.now() - 1_000,
+        });
+        expect(standaloneExpired.ok).toBe(true);
+        if (!standaloneExpired.ok) throw new Error("expected fresh standalone run");
+        await standaloneExpired.done;
+        const [expiredRunRow] = await srv.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, standaloneExpired.runId));
+        expect(expiredRunRow).toMatchObject({ status: "failed", errorCode: "time_limit" });
+      } finally {
+        releaseLiveStream();
         await srv.stop();
       }
     },
