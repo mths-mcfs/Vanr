@@ -83,6 +83,13 @@ test("an object JSON can't hold is cut before it leaves QuickJS, not run out of 
     expect(evaluated.truncated).toBe(true);
     expect(evaluated[field]?.startsWith("A\u0001")).toBe(true);
   }
+  // Parsed whole, never by its cut start: a long fallback stays cut, and a long JSON one keeps its value.
+  const spaced = await run(`const o = { toString: () => "1" + " ".repeat(200_000) + "x" }; o.self = o; o`);
+  expect(spaced).toMatchObject({ result: `1${" ".repeat(199_999)}`, truncated: true });
+  const quoted = await run(
+    `const o = { toString: () => JSON.stringify("y".repeat(300_000)) }; o.self = o; o`,
+  );
+  expect(quoted).toMatchObject({ result: "y".repeat(200_000), truncated: true });
 });
 
 test("objects are dumped like QuickJS does, also when the prototype is hooked", async () => {
@@ -91,6 +98,11 @@ test("objects are dumped like QuickJS does, also when the prototype is hooked", 
   const toJSON =
     "Object.prototype.toJSON = function () { if (this.source) return { x: 1 }; }; ({ source: true })";
   expect(await run(toJSON)).toMatchObject({ result: "undefined", error: null });
+  // A second pass that throws shows nothing, as QuickJS does, and never calls `toString`.
+  const second =
+    await run(`Object.prototype.toJSON = function () { if (this.source) return { x: 1 }; throw Error("no"); };
+    ({ source: true, toString() { console.log("called"); return "fallback"; } })`);
+  expect(second).toMatchObject({ result: "", output: "", error: null });
   const located = await run(`const e = Object.defineProperties(new Error("example"), {
     fileName: { value: "example.js" }, lineNumber: { value: 42 } }); console.log(e); e`);
   expect(located.result).toContain('"fileName": "example.js",\n  "lineNumber": 42');

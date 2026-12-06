@@ -126,27 +126,35 @@ async function runInWorker(
       stringify(apply(slice, string(value), [0, ${TEXT_MAX + 1}])))(Reflect.apply, JSON.stringify, String.prototype.slice, String)`),
   );
   // `vm.dump` of an object JSON can't hold (a cycle, a BigInt) falls back to its `toString` as C text, cut at a
-  // NUL. This is the same dump done inside QuickJS. JSON text has no NUL and goes as is ("j"). The fallback is cut
-  // before it is quoted ("s"), or a long one would run QuickJS out of memory.
-  const dumpText = vm.unwrapResult(
+  // NUL. This is the same dump done inside QuickJS, sent as JSON text whose value is what `vm.dump` returns. A
+  // fallback that isn't JSON is cut before it is quoted, or a long one would run QuickJS out of memory.
+  const dumpJson = vm.unwrapResult(
     vm.evalCode(`((apply, stringify, parse, slice, string) => (value) => {
+      let props;
       try {
-        const props = parse(stringify(value));
-        const names = ["name", "message", "stack", "fileName", "lineNumber"];
-        if (props !== null && typeof props === "object")
-          for (let i = 0; i < names.length; i++) {
-            try {
-              if (props[names[i]] !== undefined) continue;
-              const prop = value[names[i]];
-              if (prop !== undefined) props[names[i]] = prop;
-            } catch {}
-          }
+        props = parse(stringify(value));
+      } catch {
+        let text = "";
+        try { text = string(value); } catch {}
+        try { return stringify(parse(text)); } catch {}
+        return stringify(apply(slice, text, [0, ${TEXT_MAX + 1}]));
+      }
+      const names = ["name", "message", "stack", "fileName", "lineNumber"];
+      if (props !== null && typeof props === "object")
+        for (let i = 0; i < names.length; i++) {
+          try {
+            if (props[names[i]] !== undefined) continue;
+            const prop = value[names[i]];
+            if (prop !== undefined) props[names[i]] = prop;
+          } catch {}
+        }
+      // QuickJS reads a failed second pass as empty text, and an undefined one as the word "undefined".
+      try {
         const json = stringify(props);
-        return "j" + (json === undefined ? "undefined" : json);
-      } catch {}
-      let text = "";
-      try { text = apply(slice, string(value), [0, ${TEXT_MAX + 1}]); } catch {}
-      return "s" + stringify(text);
+        return json === undefined ? '"undefined"' : json;
+      } catch {
+        return '""';
+      }
     })(Reflect.apply, JSON.stringify, JSON.parse, String.prototype.slice, String)`),
   );
   const fromVm = (fn: Handle, handle: Handle): string =>
@@ -160,13 +168,7 @@ async function runInWorker(
     if (state.type === "pending") return { type: state.type };
     if (state.type === "rejected") return { type: state.type, error: state.error.consume(dumped) };
     if (!state.notAPromise) return { type: state.type, value: state.value.consume(dumped) };
-    const sent = fromVm(dumpText, handle);
-    const text: string = sent.startsWith("j") ? sent.slice(1) : JSON.parse(sent.slice(1));
-    try {
-      return JSON.parse(text);
-    } catch {
-      return text;
-    }
+    return JSON.parse(fromVm(dumpJson, handle));
   };
   const textOf = (handle: Handle): string => {
     if (vm.typeof(handle) !== "object") return JSON.parse(fromVm(quote, handle));
