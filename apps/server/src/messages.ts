@@ -710,6 +710,11 @@ export interface PostMessageInput {
   guard?: (tx: Tx) => Promise<void>;
   /** Written in the insert's transaction, after the row: what points at the message exists with it or not at all. */
   linked?: (tx: Tx, row: MessageRow) => Promise<void>;
+  /**
+   * Called synchronously right after the insert (and `linked` / `countReply`) commits, before post-commit
+   * effects (`settlePost`) run. Lets callers distinguish a post-commit effect error from a rolled-back insert.
+   */
+  onCommitted?: (row: MessageRow) => void;
   /** Outside text (a connector's result): an `@name` in it is neither a mention nor a notice. */
   mentions?: boolean;
 }
@@ -796,6 +801,7 @@ export async function postMessage(deps: AppDeps, input: PostMessageInput): Promi
     }
     throw err;
   }
+  input.onCommitted?.(row);
   // The answer is what went out: a quote whose message was deleted meanwhile is blank in it too.
   const settled = await settlePost(deps, row, channel, root, input.then);
   return { message: settled ?? toMessage(row), created: true };

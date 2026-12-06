@@ -30,7 +30,13 @@ import {
 } from "../src/debates";
 import { bindDurableDeps, DURABLE_SCHEMA, durableVersion, getDurableDeps } from "../src/durable";
 import { validateAgUiEvent } from "../src/realtime/ag-ui";
-import { DEFAULT_CHANNEL_BUFFER_SIZE } from "../src/realtime/hub";
+import {
+  type BrowserSocket,
+  type BrowserSocketData,
+  DEFAULT_CHANNEL_BUFFER_SIZE,
+  DEFAULT_REPLAY_MAX_EVENTS,
+  Hub,
+} from "../src/realtime/hub";
 import {
   drainQueues,
   insertRoutine,
@@ -427,6 +433,763 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       client.stop();
       sock.close();
       await sock.closed;
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("subscribe replay enforces per-connection and per-session work/rate budgets with zero gapped frames", () => {
+    let clockMs = 1_000_000;
+    const budgetedHub = new Hub({
+      bufferSize: 100,
+      streamEpoch: "gen_budget",
+      now: () => clockMs,
+      replayBudget: {
+        windowMs: 5_000,
+        maxRequests: 3,
+        maxEvents: 5,
+        maxBytes: 1_200,
+        maxSessionRequests: 4,
+        maxSessionEvents: 8,
+        maxSessionBytes: 2_400,
+      },
+    });
+    const makeSocket = (userId: string, sessionId: string) => {
+      const sent: Record<string, unknown>[] = [];
+      const data: BrowserSocketData = {
+        kind: "browser",
+        workspaceId: "w_budget",
+        userId,
+        sessionId,
+        channels: new Set(),
+        lastTypingAt: new Map(),
+      };
+      const ws = {
+        data,
+        send(frame: string) {
+          sent.push(JSON.parse(frame) as Record<string, unknown>);
+        },
+        close() {},
+      } as unknown as BrowserSocket;
+      budgetedHub.add(ws);
+      return { ws, sent };
+    };
+
+    // Emit 4 small events on ch_a and 3 small events on ch_b.
+    for (let i = 0; i < 4; i++) {
+      budgetedHub.toChannel("ch_a", { type: "run.text_delta", runId: "r1", text: `a${i}`, seq: i });
+    }
+    for (let i = 0; i < 3; i++) {
+      budgetedHub.toChannel("ch_b", { type: "run.text_delta", runId: "r2", text: `b${i}`, seq: i });
+    }
+    // Emit 2 large events on ch_big that exceed maxBytes (1200) together.
+    for (let i = 0; i < 2; i++) {
+      budgetedHub.toChannel("ch_big", {
+        type: "run.text_delta",
+        runId: "r3",
+        text: "Z".repeat(700),
+        seq: i,
+      });
+    }
+
+    const s1 = makeSocket("u1", "sess_1");
+    // 1. Fresh subscribe without afterSeq and up-to-date afterSeq === latestSeq consume zero replay budget.
+    for (let i = 0; i < 10; i++) {
+      expect(budgetedHub.subscribeWithReplay(s1.ws, "ch_a")).toMatchObject({ resync: false, replayed: 0 });
+      expect(budgetedHub.subscribeWithReplay(s1.ws, "ch_a", 4, "gen_budget")).toMatchObject({
+        resync: false,
+        replayed: 0,
+      });
+    }
+    s1.sent.length = 0;
+
+    // 2. First replay of 4 events fits maxEvents (5) and maxBytes (1200).
+    const r1 = budgetedHub.subscribeWithReplay(s1.ws, "ch_a", 0, "gen_budget");
+    expect(r1).toEqual({ epoch: "gen_budget", seq: 4, replayed: 4, resync: false });
+    expect(s1.sent.filter((f) => f.type === "event")).toHaveLength(4);
+    s1.sent.length = 0;
+
+    // 3. Replaying 3 events on ch_b would hit 4 + 3 = 7 > maxEvents (5): MUST abort with ZERO gapped frames!
+    const r2 = budgetedHub.subscribeWithReplay(s1.ws, "ch_b", 0, "gen_budget");
+    expect(r2).toEqual({
+      epoch: "gen_budget",
+      seq: 3,
+      replayed: 0,
+      resync: true,
+      reason: "replay_budget",
+    });
+    expect(s1.sent).toEqual([
+      { type: "subscribed", channelId: "ch_b", epoch: "gen_budget", seq: 3, resync: true },
+    ]);
+    s1.sent.length = 0;
+
+    // 4. A 1-event replay still fits (4 + 1 = 5 <= maxEvents), consuming request #3.
+    const r3 = budgetedHub.subscribeWithReplay(s1.ws, "ch_b", 2, "gen_budget");
+    expect(r3).toEqual({ epoch: "gen_budget", seq: 3, replayed: 1, resync: false });
+    expect(s1.sent.filter((f) => f.type === "event")).toHaveLength(1);
+    s1.sent.length = 0;
+
+    // 5. Request #4 on same connection hits maxRequests (3) immediately without scanning/replaying!
+    const r4 = budgetedHub.subscribeWithReplay(s1.ws, "ch_b", 2, "gen_budget");
+    expect(r4).toEqual({
+      epoch: "gen_budget",
+      seq: 3,
+      replayed: 0,
+      resync: true,
+      reason: "replay_budget",
+    });
+    expect(s1.sent.filter((f) => f.type === "event")).toHaveLength(0);
+
+    // 6. Rapid reconnect on a NEW socket with the SAME sessionId shares per-session budget (used 5/8 events, 3/4 reqs):
+    //    Replaying 4 events on ch_a would hit 5 + 4 = 9 > maxSessionEvents (8) -> throttled with 0 frames!
+    const s2 = makeSocket("u1", "sess_1");
+    const r5 = budgetedHub.subscribeWithReplay(s2.ws, "ch_a", 0, "gen_budget");
+    expect(r5).toEqual({
+      epoch: "gen_budget",
+      seq: 4,
+      replayed: 0,
+      resync: true,
+      reason: "replay_budget",
+    });
+    expect(s2.sent.filter((f) => f.type === "event")).toHaveLength(0);
+
+    // 7. A different user/session is unaffected, and hits maxBytes (1200) on ch_big with ZERO gapped frames!
+    const sOther = makeSocket("u2", "sess_2");
+    const rBig = budgetedHub.subscribeWithReplay(sOther.ws, "ch_big", 0, "gen_budget");
+    expect(rBig).toEqual({
+      epoch: "gen_budget",
+      seq: 2,
+      replayed: 0,
+      resync: true,
+      reason: "replay_budget",
+    });
+    expect(sOther.sent.filter((f) => f.type === "event")).toHaveLength(0);
+
+    // 8. Advancing the sliding window past windowMs replenishes both connection and session budgets cleanly.
+    clockMs += 5_001;
+    s1.sent.length = 0;
+    const rReplenished = budgetedHub.subscribeWithReplay(s1.ws, "ch_a", 0, "gen_budget");
+    expect(rReplenished).toEqual({ epoch: "gen_budget", seq: 4, replayed: 4, resync: false });
+    expect(s1.sent.filter((f) => f.type === "event")).toHaveLength(4);
+
+    // 9. dropSession cleans up session budget state cleanly.
+    budgetedHub.dropSession("sess_1");
+    const sAfterDrop = makeSocket("u1", "sess_1");
+    expect(budgetedHub.subscribeWithReplay(sAfterDrop.ws, "ch_a", 0, "gen_budget")).toEqual({
+      epoch: "gen_budget",
+      seq: 4,
+      replayed: 4,
+      resync: false,
+    });
+  });
+
+  test(
+    "live WS subscribe replay budget emits wire-valid resync signal and triggers RealtimeClient HTTP refetch",
+    async () => {
+      const ch = await seedChannel(server, workspaceId, { name: "budget-live", members: [ana] });
+      const count = Math.floor(DEFAULT_REPLAY_MAX_EVENTS / 2) - 80; // 420 events (< 500 buffer, 3x > 1000 per-conn budget)
+      for (let i = 0; i < count; i++) {
+        server.deps.hub.toChannel(ch, {
+          type: "run.text_delta",
+          runId: "run_bud",
+          agentId: "agt_1",
+          text: "x",
+          seq: i,
+        });
+      }
+      const sock = await TestSocket.open(ana.browser, workspaceId);
+      const epoch = server.deps.hub.streamEpoch;
+      // Replay #1 (420 events) and #2 (420 events = 840 total) succeed.
+      sock.send({ type: "subscribe", channelId: ch, afterSeq: 0, epoch });
+      const sub1 = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(sub1).toMatchObject({ type: "subscribed", channelId: ch, seq: count, replayed: count });
+      await waitFor(async () => sock.frames.filter((f) => f.type === "event").length >= count);
+      sock.frames.length = 0;
+
+      sock.send({ type: "subscribe", channelId: ch, afterSeq: 0, epoch });
+      const sub2 = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(sub2).toMatchObject({ type: "subscribed", channelId: ch, seq: count, replayed: count });
+      await waitFor(async () => sock.frames.filter((f) => f.type === "event").length >= count);
+      sock.frames.length = 0;
+
+      // Replay #3 (840 + 420 > 1000) MUST trigger resync: true with ZERO replayed frames and wire-valid ack!
+      sock.send({ type: "subscribe", channelId: ch, afterSeq: 0, epoch });
+      const sub3 = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(sub3).toEqual({ type: "subscribed", channelId: ch, epoch, seq: count, resync: true });
+      // Deterministic FIFO fence: a follow-up up-to-date subscribe ack arrives only after all prior frames flush.
+      sock.send({ type: "subscribe", channelId: ch, afterSeq: count, epoch });
+      const fence = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
+      expect(fence).toEqual({ type: "subscribed", channelId: ch, epoch, seq: count });
+      expect(sock.frames.filter((f) => f.type === "event")).toEqual([]);
+      sock.close();
+      await sock.closed;
+
+      // Second socket on the same session consumes 840 more events (1680 total out of 2000 session budget),
+      // then a real RealtimeClient reconnects needing 350 buffered events (still inside the 500-event ring buffer!):
+      // the server sends the wire-valid budget resync ack and RealtimeClient triggers HTTP active-runs refetch.
+      const sock2 = await TestSocket.open(ana.browser, workspaceId);
+      for (let k = 0; k < 2; k++) {
+        sock2.send({ type: "subscribe", channelId: ch, afterSeq: 0, epoch });
+        await sock2.next((f) => f.type === "subscribed" && f.channelId === ch);
+        await waitFor(async () => sock2.frames.filter((f) => f.type === "event").length >= count);
+        sock2.frames.length = 0;
+      }
+      sock2.close();
+      await sock2.closed;
+
+      const clock = new ManualClock();
+      const resyncEvents: Array<[string, string]> = [];
+      const httpRefetches: Array<{ channelId: string; status: number }> = [];
+      const cookie = [...ana.browser.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
+      const client = new RealtimeClient({
+        baseUrl: server.url,
+        workspaceId,
+        clock,
+        random: () => 1,
+        onChannelResync: (id, reason) => {
+          resyncEvents.push([id, reason]);
+          void ana.browser
+            .json(`/api/v1/workspaces/${workspaceId}/channels/${id}/active-runs`, "GET")
+            .then((res) => httpRefetches.push({ channelId: id, status: res.status }));
+        },
+        createSocket: (url) => {
+          const ws = new WebSocket(url, { headers: { cookie, origin: server.url } } as never);
+          const adapter = {
+            get readyState() {
+              return ws.readyState;
+            },
+            send: (d: string) => ws.send(d),
+            close: (code?: number, reason?: string) => ws.close(code, reason),
+            onopen: null as ((ev: unknown) => void) | null,
+            onmessage: null as ((ev: { data: unknown }) => void) | null,
+            onclose: null as ((ev: { code: number; reason: string }) => void) | null,
+            onerror: null as ((ev: unknown) => void) | null,
+          };
+          ws.onopen = (ev) => adapter.onopen?.(ev);
+          ws.onmessage = (ev) => adapter.onmessage?.({ data: ev.data });
+          ws.onclose = (ev) => adapter.onclose?.({ code: ev.code, reason: ev.reason });
+          ws.onerror = (ev) => adapter.onerror?.(ev);
+          return adapter;
+        },
+      });
+      client.subscribe(ch);
+      client.start();
+      await waitFor(async () => client.status === "open" && client.channelCursor(ch) === count);
+
+      for (const s of server.deps.hub.sockets()) {
+        if (s.data.userId === ana.user.id && s.data.channels.has(ch)) s.close(4000, "budget drop");
+      }
+      await waitFor(async () => client.status === "reconnecting");
+      const burst = 350; // < DEFAULT_CHANNEL_BUFFER_SIZE (500), so NOT evicted; 1680 + 350 > 2000 session budget!
+      for (let i = 0; i < burst; i++) {
+        server.deps.hub.toChannel(ch, {
+          type: "run.text_delta",
+          runId: "run_bud_2",
+          agentId: "agt_1",
+          text: "y",
+          seq: i,
+        });
+      }
+      clock.advance(1000);
+      await waitFor(async () => resyncEvents.length === 1 && httpRefetches.length === 1);
+      expect(resyncEvents).toEqual([[ch, "evicted"]]);
+      expect(httpRefetches).toEqual([{ channelId: ch, status: 200 }]);
+      expect(client.channelCursor(ch)).toBe(count + burst);
+      client.stop();
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute deadlineAt)", () => {
+  test(
+    "atomic final reply + runs.status='done' survives post-commit settlePost failure without bogus error notice or duplicate replay, and preserves dry-run wouldDo across crash recovery",
+    async () => {
+      let modelCalls = 0;
+      const fake = fakeProvider();
+      const srv = await startTestServer({
+        modelProvider: {
+          kind: "fake",
+          stream: (req) => {
+            modelCalls++;
+            return fake.stream(req);
+          },
+        },
+      });
+      try {
+        const ana = await signedIn(srv, "Ana", "ana@atomic-reply.test");
+        const { workspaceId, general } = await seedWorkspace(srv, ana, "Atomic Reply");
+        const [agt] = await srv.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "AtomBot",
+            handle: "atombot",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await srv.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+        await srv.deps.db.insert(schema.agentGrants).values({
+          agentId: agt.id,
+          workspaceId,
+          connectionId: "",
+          scope: "*",
+        });
+
+        // 1. Forced post-commit `settlePost` failure on final reply: reply + `runs.status = 'done'` +
+        //    `runs.finalMessageId` commit atomically, ZERO failure notice posted, `cleanupInterruptedRuns`
+        //    leaves the run `done`, and recovery reuses the committed reply with ZERO extra LLM calls!
+        const rtn = await insertRoutine(srv.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Atomic Channel Routine",
+            prompt: "Give a status update",
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const reg = await registerFire(srv.deps, rtn.id, { trigger: "webhook", key: "atomic-1" });
+        if (reg.duplicate) throw new Error("unexpected duplicate");
+
+        const origToChannel = srv.deps.hub.toChannel;
+        const origDb = srv.deps.db;
+        let injectedSettleFault = 0;
+        let blockedFinishUpdate = 0;
+        srv.deps.hub.toChannel = (...args) => {
+          const ev = args[1] as { type?: string; message?: { author?: { type?: string } } };
+          if (
+            ev?.type === "message.posted" &&
+            ev.message?.author?.type === "agent" &&
+            injectedSettleFault++ === 0
+          ) {
+            throw new Error("SIMULATED_POST_COMMIT_SETTLE_CRASH");
+          }
+          return origToChannel.apply(srv.deps.hub, args);
+        };
+        // Also crash before finish()'s guarded top-level `db.update(runs)` can run, proving that
+        // `runs.status = 'done'` and `finalMessageId` committed inside postMessage's own transaction.
+        srv.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop !== "update") return typeof value === "function" ? value.bind(target) : value;
+            return (table: unknown) => {
+              const builder = origDb.update(table as never);
+              if (table !== runs) return builder;
+              return new Proxy(builder, {
+                get(b, p) {
+                  const v = Reflect.get(b, p, b);
+                  if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                  return (row: { status?: string }) => {
+                    if (row.status === "done") {
+                      blockedFinishUpdate++;
+                      throw new Error("SIMULATED_CRASH_BEFORE_FINISH_UPDATE");
+                    }
+                    return v.call(b, row);
+                  };
+                },
+              });
+            };
+          },
+        });
+        let doneExec: Awaited<ReturnType<typeof startRoutineRun>>;
+        try {
+          doneExec = await startRoutineRun(srv.deps, reg.run);
+        } finally {
+          srv.deps.hub.toChannel = origToChannel;
+          srv.deps.db = origDb;
+        }
+        expect(injectedSettleFault).toBe(1);
+        expect(blockedFinishUpdate).toBe(1);
+        expect(doneExec.status).toBe("ok");
+        expect(doneExec.runId).toBeTruthy();
+        expect(doneExec.messageId).toBeTruthy();
+        const callsAfterFirst = modelCalls;
+
+        // Verify `runs.status = 'done'` and `runs.finalMessageId` match the exact committed reply,
+        // and NO bogus error notice message was inserted under that run!
+        const [runRow] = await srv.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, doneExec.runId ?? ""));
+        expect(runRow?.status).toBe("done");
+        expect(runRow?.finalMessageId).toBe(doneExec.messageId);
+        const runMsgs = await srv.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.runId, doneExec.runId ?? ""));
+        expect(runMsgs).toHaveLength(1);
+        expect(runMsgs[0]?.id).toBe(doneExec.messageId ?? undefined);
+
+        // Simulate crash right after atomic commit (before routine_executions finished):
+        // boot `cleanupInterruptedRuns()` MUST NOT mark the `done` run interrupted, and re-running
+        // `startRoutineRun` MUST recover `ok` with ZERO extra LLM calls and ZERO duplicate replies!
+        await srv.runtime.cleanupInterruptedRuns();
+        const [runAfterCleanup] = await srv.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, doneExec.runId ?? ""));
+        expect(runAfterCleanup?.status).toBe("done");
+
+        const startedAt = new Date(Date.now() - 2_000);
+        const deadlineAt = new Date(Date.now() + 30 * 60_000);
+        await srv.deps.db
+          .update(routineExecutions)
+          .set({
+            status: "queued",
+            notBefore: startedAt,
+            startedAt: null,
+            deadlineAt: null,
+            finishedAt: null,
+            runId: null,
+            messageId: null,
+            summary: null,
+          })
+          .where(eq(routineExecutions.id, reg.run.id));
+        const [rewound] = await srv.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, reg.run.id));
+        if (!rewound) throw new Error("missing rewound execution");
+        const recovered = await startRoutineRun(srv.deps, rewound);
+        expect(recovered.status).toBe("ok");
+        expect(recovered.messageId).toBe(doneExec.messageId);
+        expect(recovered.runId).toBe(doneExec.runId);
+        expect(modelCalls).toBe(callsAfterFirst);
+        expect(
+          await srv.deps.db
+            .select()
+            .from(messages)
+            .where(eq(messages.runId, doneExec.runId ?? "")),
+        ).toHaveLength(1);
+
+        // 2. Dry-run (`test`) routine invoking `create_issue`: `runs.wouldDo` commits atomically with
+        //    `runs.status = 'done'` and `finalMessageId`, so crash recovery preserves BOTH `[create_issue, reply]`
+        //    in `routine_executions.wouldDo` with ZERO extra LLM calls!
+        const dryRtn = await insertRoutine(srv.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Dry Run Routine",
+            prompt: `Create issue [[tool:create_issue ${JSON.stringify({ title: "Durable dry-run issue" })}]]`,
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "dm",
+              review: false,
+            },
+          },
+        });
+        const regDry = await registerFire(srv.deps, dryRtn.id, {
+          trigger: "test",
+          key: "dry-run-1",
+          params: { by: ana.user.id },
+        });
+        if (regDry.duplicate) throw new Error("unexpected duplicate");
+        const firstDry = await startRoutineRun(srv.deps, regDry.run);
+        expect(firstDry.status).toBe("ok");
+        expect(firstDry.wouldDo).toEqual([
+          expect.objectContaining({ tool: "create_issue", decision: "allow" }),
+          expect.objectContaining({ tool: "reply", title: "Reply in #general", decision: "allow" }),
+        ]);
+        const callsAfterDry = modelCalls;
+        // Verify `runs.wouldDo` and `runs.finalMessageId` were persisted on the `runs` row itself!
+        const [dryRunRow] = await srv.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, firstDry.runId ?? ""));
+        expect(dryRunRow?.status).toBe("done");
+        expect(dryRunRow?.finalMessageId).toBe(firstDry.messageId);
+        expect(dryRunRow?.wouldDo).toEqual([
+          expect.objectContaining({ tool: "create_issue", decision: "allow" }),
+        ]);
+
+        // Rewind `routine_executions` (clearing `wouldDo`, `messageId`, `runId`) to simulate crash right
+        // after `runs.status = 'done'` committed and BEFORE `routine_executions` finished.
+        await srv.deps.db
+          .update(routineExecutions)
+          .set({
+            status: "queued",
+            notBefore: startedAt,
+            startedAt: null,
+            deadlineAt,
+            finishedAt: null,
+            runId: null,
+            messageId: null,
+            wouldDo: null,
+            summary: null,
+          })
+          .where(eq(routineExecutions.id, regDry.run.id));
+        const [dryRewound] = await srv.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regDry.run.id));
+        if (!dryRewound) throw new Error("missing dryRewound");
+        const recoveredDry = await startRoutineRun(srv.deps, dryRewound);
+        expect(recoveredDry.status).toBe("ok");
+        expect(recoveredDry.messageId).toBe(firstDry.messageId);
+        expect(recoveredDry.wouldDo).toEqual([
+          expect.objectContaining({ tool: "create_issue", decision: "allow" }),
+          expect.objectContaining({ tool: "reply", title: "Reply in #general", decision: "allow" }),
+        ]);
+        // Zero extra LLM calls on recovery and zero real issues created!
+        expect(modelCalls).toBe(callsAfterDry);
+        expect(
+          await srv.deps.db.select().from(schema.issues).where(eq(schema.issues.workspaceId, workspaceId)),
+        ).toHaveLength(0);
+
+        // 3. Step-limit terminal failure commits failure notice + `runs.status = 'failed', finalMessageId = null`
+        //    atomically; recovery preserves `step_limit` and NEVER misclassifies the failure notice as `ok`!
+        const limitRtn = await insertRoutine(srv.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Step Limit Routine",
+            prompt: `Trigger tool [[tool:create_issue ${JSON.stringify({ title: "Will hit step limit" })}]]`,
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 1,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "off",
+              review: false,
+            },
+          },
+        });
+        const regLimit = await registerFire(srv.deps, limitRtn.id, {
+          trigger: "webhook",
+          key: "step-limit-1",
+        });
+        if (regLimit.duplicate) throw new Error("unexpected duplicate");
+        const failedLimit = await startRoutineRun(srv.deps, regLimit.run);
+        expect(failedLimit.status).toBe("failed");
+        expect(failedLimit.reason).toBe("step_limit");
+        const [limitRunRow] = await srv.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, failedLimit.runId ?? ""));
+        expect(limitRunRow?.status).toBe("failed");
+        expect(limitRunRow?.errorCode).toBe("step_limit");
+        expect(limitRunRow?.finalMessageId).toBeNull();
+        const limitMsgs = await srv.deps.db
+          .select()
+          .from(messages)
+          .where(eq(messages.runId, failedLimit.runId ?? ""));
+        expect(limitMsgs).toHaveLength(1);
+        expect(limitMsgs[0]?.body).toContain("step_limit");
+        const callsAfterLimit = modelCalls;
+
+        await srv.deps.db
+          .update(routineExecutions)
+          .set({ status: "queued", notBefore: startedAt, finishedAt: null, runId: null, messageId: null })
+          .where(eq(routineExecutions.id, regLimit.run.id));
+        const [limitRewound] = await srv.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regLimit.run.id));
+        if (!limitRewound) throw new Error("missing limitRewound");
+        const recoveredLimit = await startRoutineRun(srv.deps, limitRewound);
+        expect(recoveredLimit.status).toBe("failed");
+        expect(recoveredLimit.reason).toBe("step_limit");
+        expect(modelCalls).toBe(callsAfterLimit);
+      } finally {
+        await srv.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "absolute deadlineAt in runtime.runFor() deducts admission delay before arming timeouts and aborts immediately when admission exhausts the deadline",
+    async () => {
+      let nowMs = Date.now();
+      let modelCalls = 0;
+      let holdModelStream = false;
+      const srv = await startTestServer({
+        now: () => new Date(nowMs),
+        modelProvider: {
+          kind: "fake",
+          stream: (req) => {
+            modelCalls++;
+            if (holdModelStream) {
+              return (async function* () {
+                await new Promise<void>((_resolve, reject) => {
+                  const onAbort = () =>
+                    reject(req.signal.reason ?? new DOMException("Aborted", "AbortError"));
+                  if (req.signal.aborted) onAbort();
+                  else req.signal.addEventListener("abort", onAbort, { once: true });
+                });
+              })();
+            }
+            return textProvider(() => "Should not succeed after deadline").stream(req);
+          },
+        },
+      });
+      try {
+        const ana = await signedIn(srv, "Ana", "ana@deadline-at.test");
+        const { workspaceId, general } = await seedWorkspace(srv, ana, "DeadlineAt");
+        const [agt] = await srv.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "ClockBot",
+            handle: "clockbot",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await srv.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+
+        // Case A: Admission delay exhausts the absolute `deadlineAt` -> fails immediately with `time_limit` and ZERO model calls!
+        const [chanRow] = await srv.deps.db
+          .select()
+          .from(schema.channels)
+          .where(eq(schema.channels.id, general));
+        if (!chanRow) throw new Error("missing channel");
+        const [trigA] = await srv.deps.db
+          .insert(messages)
+          .values({
+            id: newId("msg"),
+            workspaceId,
+            channelId: general,
+            authorKind: "person",
+            authorId: ana.user.id,
+            body: "Delayed admission past deadline",
+            createdAt: new Date(nowMs),
+          })
+          .returning();
+        if (!trigA) throw new Error("missing trigger A");
+
+        const origSpent = srv.deps.ledger.spent;
+        let advanceDuringAdmissionMs = 1_500;
+        let admissionHooked = false;
+        srv.deps.ledger.spent = async (...args) => {
+          if (!admissionHooked) {
+            admissionHooked = true;
+            // Deterministically simulate 1.5s of queueing/admission delay inside `this.admit(...)`!
+            nowMs += advanceDuringAdmissionMs;
+          }
+          return origSpent.apply(srv.deps.ledger, args);
+        };
+        try {
+          const startedA = await srv.deps.runtime.runFor({
+            agent: agt,
+            channel: chanRow,
+            trigger: trigA,
+            limits: {
+              scopes: [],
+              maxTurns: 4,
+              timeoutMs: 60_000, // Full cap is 60s, but absolute deadline is only 1s from now!
+              deadlineAt: new Date(nowMs + 1_000),
+            },
+          });
+          expect(startedA.ok).toBe(true);
+          if (!startedA.ok) throw new Error("expected runFor ok");
+          await startedA.done;
+          expect(admissionHooked).toBe(true);
+          expect(modelCalls).toBe(0);
+          const [runA] = await srv.deps.db.select().from(runs).where(eq(runs.id, startedA.runId));
+          expect(runA).toMatchObject({ status: "failed", errorCode: "time_limit" });
+
+          // Case B: Admission delay consumes 9,920ms of a 10,000ms deadline (with 60,000ms full timeoutMs) ->
+          // timer MUST be armed for ~80ms remaining, NOT 10s or 60s!
+          const [trigB] = await srv.deps.db
+            .insert(messages)
+            .values({
+              id: newId("msg"),
+              workspaceId,
+              channelId: general,
+              authorKind: "person",
+              authorId: ana.user.id,
+              body: "Delayed admission partial remaining",
+              createdAt: new Date(nowMs),
+            })
+            .returning();
+          if (!trigB) throw new Error("missing trigger B");
+          holdModelStream = true;
+          admissionHooked = false;
+          advanceDuringAdmissionMs = 9_920;
+          const wallBefore = Date.now();
+          const startedB = await srv.deps.runtime.runFor({
+            agent: agt,
+            channel: chanRow,
+            trigger: trigB,
+            limits: {
+              scopes: [],
+              maxTurns: 4,
+              timeoutMs: 60_000,
+              deadlineAt: nowMs + 10_000, // epoch ms form also supported
+            },
+          });
+          expect(startedB.ok).toBe(true);
+          if (!startedB.ok) throw new Error("expected runFor ok");
+          await startedB.done;
+          const elapsedWallMs = Date.now() - wallBefore;
+          expect(admissionHooked).toBe(true);
+          expect(modelCalls).toBe(1);
+          // Aborted near 80ms remaining rather than 10,000ms or 60,000ms!
+          expect(elapsedWallMs).toBeLessThan(2_000);
+          const [runB] = await srv.deps.db.select().from(runs).where(eq(runs.id, startedB.runId));
+          expect(runB).toMatchObject({ status: "failed", errorCode: "time_limit" });
+        } finally {
+          srv.deps.ledger.spent = origSpent;
+        }
+      } finally {
+        await srv.stop();
+      }
     },
     SERVER_TEST_MS,
   );

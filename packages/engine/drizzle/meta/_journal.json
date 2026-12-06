@@ -127,6 +127,13 @@
       "when": 1796507614507,
       "tag": "0017_atendimento_bridges",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796576522818,
+      "tag": "0018_durable_hardening",
+      "breakpoints": true
     }
   ]
 }

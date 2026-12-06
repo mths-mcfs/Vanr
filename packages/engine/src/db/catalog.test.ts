@@ -33,6 +33,57 @@ import { MIGRATIONS_DIR, openDb } from "./index";
 // migration adds what its own fixture lists, or redefines an object of the same table and name (an index whose
 // condition changed), and changes nothing else, so the whole chain builds the historical catalog plus those.
 const fixture: Catalog = expected;
+const durableHardening: Partial<Catalog> = {
+  columns: [
+    {
+      table: "debates",
+      name: "durable_start_intent_at",
+      type: "timestamp with time zone",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "routine_executions",
+      name: "durable_handoff_at",
+      type: "timestamp with time zone",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "runs",
+      name: "final_message_id",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "runs",
+      name: "would_do",
+      type: "jsonb",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+  ],
+  indexes: [
+    {
+      table: "debates",
+      name: "debates_durable_start_intent_idx",
+      definition:
+        "CREATE INDEX debates_durable_start_intent_idx ON public.debates USING btree (durable_start_intent_at) WHERE ((status = 'open'::text) AND (durable_start_intent_at IS NOT NULL))",
+    },
+    {
+      table: "routine_executions",
+      name: "routine_executions_durable_handoff_idx",
+      definition:
+        "CREATE INDEX routine_executions_durable_handoff_idx ON public.routine_executions USING btree (durable_handoff_at) WHERE (durable_handoff_at IS NOT NULL)",
+    },
+  ],
+};
+
 /** What each migration after the initial one adds, in the order of the journal. */
 const additions: Partial<Catalog>[] = [
   basesRelations,
@@ -53,6 +104,7 @@ const additions: Partial<Catalog>[] = [
   mcpTokenScopes,
   memoryBitemporalAndArchives,
   atendimentoBridges,
+  durableHardening,
 ];
 
 const sections = [
@@ -423,6 +475,76 @@ describe("the migrations", () => {
       ).toEqual({ workspace_id: "w1", mail_connection_id: null });
       await pg.exec(`delete from workspaces where id = 'w1'`);
       expect((await pg.query("select id from external_bridges where id = 'eb_1'")).rows).toHaveLength(0);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0018 upgrades 0017 cleanly, preserves pre-existing rows as NULL, and accepts rolling-upgrade inserts", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+          "--> statement-breakpoint",
+        ))
+          if (st.trim()) await pg.exec(st);
+      };
+      const target = tags.find((t) => t.startsWith("0018_")) ?? "";
+      expect(target).toStartWith("0018_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      // Seed pre-0018 rows in debates, runs, and routine_executions before applying 0018.
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values
+          ('ag1', 'w1', 'Lia', 'lia', 'm', 'u1', '{}');
+        insert into debates (id, workspace_id, title, goal, created_by) values
+          ('deb_legacy', 'w1', 'Legacy debate', 'Keep local owner', '{"type":"person","id":"u1"}');
+        insert into runs (id, workspace_id, agent_id, status, model) values
+          ('run_legacy', 'w1', 'ag1', 'done', 'm');
+        insert into routines (id, workspace_id, name, prompt, agent_id, target, trigger, created_by) values
+          ('rtn_1', 'w1', 'Daily', 'Check status', 'ag1', '{"kind":"file"}', '{"kind":"webhook"}', 'u1');
+        insert into routine_executions (id, routine_id, at, status) values
+          ('rrun_legacy', 'rtn_1', now(), 'running');
+      `);
+      await run(target);
+      expect(
+        (await pg.query("select id, durable_start_intent_at from debates where id = 'deb_legacy'")).rows,
+      ).toEqual([{ id: "deb_legacy", durable_start_intent_at: null }]);
+      expect(
+        (await pg.query("select id, final_message_id, would_do from runs where id = 'run_legacy'")).rows,
+      ).toEqual([{ id: "run_legacy", final_message_id: null, would_do: null }]);
+      expect(
+        (await pg.query("select id, durable_handoff_at from routine_executions where id = 'rrun_legacy'"))
+          .rows,
+      ).toEqual([{ id: "rrun_legacy", durable_handoff_at: null }]);
+      // Old-binary inserts omitting all 0018 columns succeed cleanly during rolling upgrades.
+      await pg.exec(`
+        insert into debates (id, workspace_id, title, goal, created_by) values
+          ('deb_rolling', 'w1', 'Rolling debate', 'Goal', '{"type":"person","id":"u1"}');
+        insert into runs (id, workspace_id, agent_id, status, model) values
+          ('run_rolling', 'w1', 'ag1', 'running', 'm');
+        insert into routine_executions (id, routine_id, at, status) values
+          ('rrun_rolling', 'rtn_1', now(), 'pending');
+      `);
+      // New-binary writes populate all 0018 columns cleanly.
+      await pg.exec(`
+        insert into debates (id, workspace_id, title, goal, created_by, durable_start_intent_at) values
+          ('deb_durable', 'w1', 'Durable debate', 'Goal', '{"type":"person","id":"u1"}', now());
+        insert into runs (id, workspace_id, agent_id, status, model, final_message_id, would_do) values
+          ('run_durable', 'w1', 'ag1', 'done', 'm', 'msg_1', '[{"tool":"create_issue","title":"Open","effect":"K1","decision":"allow"}]');
+        insert into routine_executions (id, routine_id, at, status, durable_handoff_at) values
+          ('rrun_handoff', 'rtn_1', now(), 'running', now());
+      `);
+      expect(
+        (await pg.query("select final_message_id, would_do from runs where id = 'run_durable'")).rows,
+      ).toEqual([
+        {
+          final_message_id: "msg_1",
+          would_do: [{ tool: "create_issue", title: "Open", effect: "K1", decision: "allow" }],
+        },
+      ]);
     } finally {
       await pg.close();
     }

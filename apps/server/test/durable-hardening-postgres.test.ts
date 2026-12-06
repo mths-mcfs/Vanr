@@ -1,0 +1,897 @@
+// Real Postgres + DBOS recovery tests for #241 durability hardening:
+// 1. Recoverable `start-intent` (`debates.durable_start_intent_at`) when DBOS fails/crashes before creating `deb:<id>`,
+//    covering both `debateDeadlines` sweep and `resumeDebates` boot recovery while preserving legacy local-owner cutover.
+// 2. Atomic final reply insert + `runs.status = 'done'` (`final_message_id`) + dry-run `would_do` persistence across
+//    real DBOS crash/restart recovery with zero duplicate replies and zero extra LLM calls.
+// 3. Routine version-upgrade crash window right after `DBOS.cancelWorkflow` (before `:f1` starts), resumed via
+//    `routine_executions.durable_handoff_at` on both `drainQueues` sweep and `resumeRoutineHandoffs` boot recovery.
+// 4. Absolute `deadlineAt` passed from routines into `runtime.runFor()` deducting admission latency on DBOS recovery.
+import { describe, expect, test } from "bun:test";
+import { DBOS } from "@dbos-inc/dbos-sdk";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import { fakeProvider } from "@vanr/engine/models/fake";
+import type { ModelRequest } from "@vanr/engine/models/types";
+import { and, eq } from "drizzle-orm";
+import postgres from "postgres";
+import { textProvider } from "../src/debate-benchmark";
+import { debateDeadlines, debateWorkflowId, openDebate } from "../src/debates";
+import { DURABLE_SCHEMA } from "../src/durable";
+import {
+  drainQueues,
+  insertRoutine,
+  registerFire,
+  routineWorkflowId,
+  STALE_GRACE_MS,
+  startRoutineRun,
+} from "../src/routines";
+import type { RunningServer } from "../src/server";
+import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
+import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { seedWorkspace } from "./seed";
+
+const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+
+const { agents, channelMemberships, debates, files, messages, routineExecutions, routines, runs } = schema;
+
+const lastText = (req: ModelRequest) =>
+  req.messages
+    .at(-1)
+    ?.content.flatMap((c) => (c.type === "text" ? [c.text] : []))
+    .join("") ?? "";
+
+const debatePosition = (answer: string) =>
+  `Position: ${answer}.\n${JSON.stringify({ answer, confidence: 0.8, reason: "", evidence: [] })}`;
+
+function makeDebateProvider(onCall: (agent: string, isSynthesis: boolean) => string) {
+  const scripted = textProvider((req) => {
+    const agent = /^You are (\S+)/.exec(req.system)?.[1] ?? "?";
+    return onCall(agent, /^Write the synthesis/.test(lastText(req)));
+  });
+  const fake = fakeProvider();
+  const isDebate = (req: ModelRequest) => /^(Round \d+ of|Write the synthesis)/.test(lastText(req));
+  return {
+    kind: "fake" as const,
+    stream: (req: ModelRequest) => (isDebate(req) ? scripted : fake).stream(req),
+  };
+}
+
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on real Postgres"), () => {
+  test(
+    "item 1: debate durable start-intent recovers via sweep and restart after pre-workflow DBOS failure while preserving legacy local owner",
+    async () => {
+      const url = await testDatabaseUrl("hard_deb_intent");
+      const admin = postgres(url, { max: 2, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+      let server2: RunningServer | null = null;
+      const origStartWorkflow = DBOS.startWorkflow;
+
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((_agent, synth) =>
+            synth
+              ? JSON.stringify({ summary: "Start-intent consensus", decision: "Ship" })
+              : debatePosition("Ship"),
+          ),
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-deb.test");
+        const { workspaceId } = await seedWorkspace(s1, ana, "Hard Debate Intent");
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "Ada",
+            handle: "ada",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+
+        // Inject forced DBOS.startWorkflow failures so two newly opened debates commit their DB row
+        // (with `durable_start_intent_at`) and fail BEFORE DBOS creates `deb:<id>`.
+        const blockedWorkflowIds = new Set<string>();
+        const sweepDebId = newId("deb");
+        const restartDebId = newId("deb");
+        blockedWorkflowIds.add(debateWorkflowId(sweepDebId));
+        blockedWorkflowIds.add(debateWorkflowId(restartDebId));
+
+        DBOS.startWorkflow = ((target: unknown, params?: { workflowID?: string }) => {
+          if (params?.workflowID && blockedWorkflowIds.has(params.workflowID)) {
+            return async () => {
+              throw new Error(`SIMULATED_DBOS_START_FAILURE:${params.workflowID}`);
+            };
+          }
+          return (origStartWorkflow as unknown as (t: unknown, p?: unknown) => unknown).call(
+            DBOS,
+            target,
+            params,
+          );
+        }) as unknown as typeof DBOS.startWorkflow;
+
+        const debSweep = await openDebate(s1.deps, {
+          id: sweepDebId,
+          workspaceId,
+          title: "Sweep Start-Intent Debate",
+          goal: "Recover via debateDeadlines when initial DBOS start fails",
+          agentIds: [agt.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        const debRestart = await openDebate(s1.deps, {
+          id: restartDebId,
+          workspaceId,
+          title: "Restart Start-Intent Debate",
+          goal: "Recover via resumeDebates on Server #2 without downgrading to legacy",
+          agentIds: [agt.id],
+          roundLimit: 0,
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+        });
+        await s1.deps.runtime.settle();
+
+        // Both debates persisted `durableStartIntentAt` atomically, and NEITHER has a DBOS workflow row yet.
+        expect(debSweep.durableStartIntentAt).not.toBeNull();
+        expect(debRestart.durableStartIntentAt).not.toBeNull();
+        const wfsBefore = await admin<{ workflow_uuid: string }[]>`
+          select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status
+          where workflow_uuid in (${debateWorkflowId(debSweep.id)}, ${debateWorkflowId(debRestart.id)})
+        `;
+        expect([...wfsBefore]).toEqual([]);
+
+        // Seed a legacy pre-upgrade open debate (`durableStartIntentAt = null`, zero DBOS workflows).
+        const legacyDebId = newId("deb");
+        const at = new Date();
+        await s1.deps.db.insert(debates).values({
+          id: legacyDebId,
+          workspaceId,
+          title: "Legacy Open Debate",
+          goal: "Must keep legacy local owner with zero forced DBOS cutover",
+          status: "open",
+          phase: "debating",
+          round: 0,
+          roundLimit: 0,
+          format: "decision",
+          createdBy: { type: "person", id: ana.user.id },
+          requesterUserId: ana.user.id,
+          leadUserId: ana.user.id,
+          agentIds: [agt.id],
+          userIds: [],
+          speakers: [{ type: "agent", id: agt.id }],
+          leadAgentId: agt.id,
+          pendingSpeakers: [{ type: "agent", id: agt.id }],
+          style: "standard",
+          roles: {},
+          channelId: null,
+          origin: { kind: "manual" },
+          options: [],
+          pseudonyms: { [agt.id]: "A" },
+          spendCapPercent: 10,
+          spendCapUsd: 1,
+          createdAt: at,
+          updatedAt: at,
+        });
+
+        // Path A: Unblock `debSweep` only and run ONE `debateDeadlines` sweep -> MUST dispatch `deb:<sweepDebId>` onto DBOS,
+        // clear `durableStartIntentAt`, and leave `legacyDebId` untouched (zero forced DBOS cutover)!
+        blockedWorkflowIds.delete(debateWorkflowId(debSweep.id));
+        await debateDeadlines(s1.deps);
+        await waitFor(async () => {
+          const [d] = await s1.deps.db.select().from(debates).where(eq(debates.id, debSweep.id));
+          const [wf] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${debateWorkflowId(debSweep.id)}
+          `;
+          return d?.status === "done" && wf?.status === "SUCCESS";
+        });
+        await s1.deps.runtime.settle();
+
+        const [sweepAfter] = await s1.deps.db.select().from(debates).where(eq(debates.id, debSweep.id));
+        expect(sweepAfter?.status).toBe("done");
+        expect(sweepAfter?.durableStartIntentAt).toBeNull();
+
+        const [legacyBeforeRestart] = await s1.deps.db
+          .select()
+          .from(debates)
+          .where(eq(debates.id, legacyDebId));
+        expect(legacyBeforeRestart?.status).toBe("open");
+        expect(
+          await admin`
+            select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid like ${`${debateWorkflowId(legacyDebId)}%`}
+          `,
+        ).toHaveLength(0);
+
+        // `debRestart` still has `durableStartIntentAt !== null` and zero DBOS workflows when Server #1 shuts down.
+        const [restartBeforeBoot] = await s1.deps.db
+          .select()
+          .from(debates)
+          .where(eq(debates.id, debRestart.id));
+        expect(restartBeforeBoot?.status).toBe("open");
+        expect(restartBeforeBoot?.durableStartIntentAt).not.toBeNull();
+        expect(
+          await admin`
+            select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid like ${`${debateWorkflowId(debRestart.id)}%`}
+          `,
+        ).toHaveLength(0);
+
+        // Path B: Restore DBOS.startWorkflow, stop Server #1, and boot Server #2 -> `resumeDebates` MUST dispatch
+        // `debRestart` onto DBOS (`deb:<restartDebId>`) AND recover `legacyDebId` via legacy local loop (0 DBOS rows)!
+        DBOS.startWorkflow = origStartWorkflow;
+        await server1.stop();
+        server1 = null;
+
+        server2 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: makeDebateProvider((_agent, synth) =>
+            synth
+              ? JSON.stringify({ summary: "Restarted consensus", decision: "Ship" })
+              : debatePosition("Ship"),
+          ),
+        });
+        const s2 = server2;
+        await waitFor(async () => {
+          const [dR] = await s2.deps.db.select().from(debates).where(eq(debates.id, debRestart.id));
+          const [dL] = await s2.deps.db.select().from(debates).where(eq(debates.id, legacyDebId));
+          const [wf] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${debateWorkflowId(debRestart.id)}
+          `;
+          return dR?.status === "done" && dL?.status === "done" && wf?.status === "SUCCESS";
+        });
+        await s2.deps.runtime.settle();
+
+        const [restartAfter] = await s2.deps.db.select().from(debates).where(eq(debates.id, debRestart.id));
+        expect(restartAfter?.status).toBe("done");
+        expect(restartAfter?.durableStartIntentAt).toBeNull();
+
+        const restartWfs = await admin<{ workflow_uuid: string; status: string }[]>`
+          select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status
+          where workflow_uuid like ${`${debateWorkflowId(debRestart.id)}%`}
+        `;
+        expect([...restartWfs]).toEqual([
+          { workflow_uuid: debateWorkflowId(debRestart.id), status: "SUCCESS" },
+        ]);
+
+        const legacyWfsAfter = await admin<{ workflow_uuid: string }[]>`
+          select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status
+          where workflow_uuid like ${`${debateWorkflowId(legacyDebId)}%`}
+        `;
+        expect([...legacyWfsAfter]).toEqual([]);
+      } finally {
+        DBOS.startWorkflow = origStartWorkflow;
+        await server1?.stop();
+        await server2?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "item 2: atomic final reply + runs.status='done' + dry-run wouldDo recover cleanly across DBOS restart with zero duplicate replies or model calls",
+    async () => {
+      const url = await testDatabaseUrl("hard_atomic_woulddo");
+      const admin = postgres(url, { max: 2, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+      let server2: RunningServer | null = null;
+
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: fakeProvider(),
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-atomic.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "Hard Atomic");
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "Bia",
+            handle: "bia",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+        await s1.deps.db.insert(schema.agentGrants).values({
+          agentId: agt.id,
+          workspaceId,
+          connectionId: "",
+          scope: "*",
+        });
+
+        const basePolicy = {
+          missed: "once" as const,
+          missedWindowMin: 60,
+          overlap: "skip" as const,
+          maxCostUsd: 2,
+          maxSteps: 12,
+          maxMinutes: 30,
+          retries: 0,
+          pauseAfterFailures: 3,
+          alert: "off" as const,
+          review: false,
+        };
+        const liveRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Live Atomic Reply",
+            prompt: "Summarize deployment status",
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            triggers: [{ kind: "webhook" }],
+            policy: basePolicy,
+          },
+        });
+        const dryRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Dry Run Atomic WouldDo",
+            prompt: `Open issue [[tool:create_issue ${JSON.stringify({ title: "Postgres Dry Run" })}]]`,
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            triggers: [{ kind: "webhook" }],
+            policy: basePolicy,
+          },
+        });
+
+        const regLive = await registerFire(s1.deps, liveRtn.id, { trigger: "webhook", key: "pg-live-1" });
+        const regDry = await registerFire(s1.deps, dryRtn.id, {
+          trigger: "test",
+          key: "pg-dry-1",
+          params: { by: ana.user.id },
+        });
+        if (regLive.duplicate || regDry.duplicate) throw new Error("unexpected duplicate");
+
+        const doneLive = await startRoutineRun(s1.deps, regLive.run);
+        const doneDry = await startRoutineRun(s1.deps, regDry.run);
+        expect(doneLive.status).toBe("ok");
+        expect(doneDry.status).toBe("ok");
+        expect(doneLive.runId).toBeTruthy();
+        expect(doneLive.messageId).toBeTruthy();
+        expect(doneDry.runId).toBeTruthy();
+        expect(doneDry.messageId).toBeTruthy();
+
+        const [liveRunRow] = await s1.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, doneLive.runId ?? ""));
+        const [dryRunRow] = await s1.deps.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, doneDry.runId ?? ""));
+        expect(liveRunRow?.status).toBe("done");
+        expect(liveRunRow?.finalMessageId).toBe(doneLive.messageId);
+        expect(dryRunRow?.status).toBe("done");
+        expect(dryRunRow?.finalMessageId).toBe(doneDry.messageId);
+        expect(dryRunRow?.wouldDo).toEqual([
+          expect.objectContaining({ tool: "create_issue", decision: "allow" }),
+        ]);
+
+        // Simulate crash right after the atomic reply + `runs.status = 'done'` + `would_do` commit
+        // and BEFORE `stepCompleteRoutine` wrote `routine_executions`!
+        const startedAt = new Date(Date.now() - 3_000);
+        const deadlineAt = new Date(Date.now() + 30 * 60_000);
+        for (const [execId, rtnId] of [
+          [regLive.run.id, liveRtn.id],
+          [regDry.run.id, dryRtn.id],
+        ] as const) {
+          await s1.deps.db
+            .update(routineExecutions)
+            .set({
+              status: "running",
+              startedAt,
+              deadlineAt,
+              finishedAt: null,
+              runId: null,
+              messageId: null,
+              wouldDo: null,
+              summary: null,
+            })
+            .where(eq(routineExecutions.id, execId));
+          await s1.deps.db
+            .update(routines)
+            .set({ runningSince: startedAt, runningUntil: deadlineAt })
+            .where(eq(routines.id, rtnId));
+        }
+
+        const liveWfId = routineWorkflowId(regLive.run.id);
+        const dryWfId = routineWorkflowId(regDry.run.id);
+        await server1.stop();
+        server1 = null;
+
+        await admin`
+          delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid in (${liveWfId}, ${dryWfId})
+        `;
+        await admin`
+          update ${admin(DURABLE_SCHEMA)}.workflow_status
+          set status = 'PENDING', output = null, error = null
+          where workflow_uuid in (${liveWfId}, ${dryWfId})
+        `;
+
+        // Boot Server #2 with a strict model call counter -> DBOS recovers BOTH workflows with ZERO model calls!
+        let server2ModelCalls = 0;
+        const fake2 = fakeProvider();
+        server2 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          modelProvider: {
+            kind: "fake",
+            stream: (req) => {
+              server2ModelCalls++;
+              return fake2.stream(req);
+            },
+          },
+        });
+        const s2 = server2;
+        await waitFor(async () => {
+          const [l] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regLive.run.id));
+          const [d] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regDry.run.id));
+          const wfs = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid in (${liveWfId}, ${dryWfId})
+          `;
+          return (
+            l?.status === "ok" &&
+            d?.status === "ok" &&
+            wfs.length === 2 &&
+            wfs.every((w) => w.status === "SUCCESS")
+          );
+        });
+        await s2.deps.runtime.settle();
+
+        expect(server2ModelCalls).toBe(0);
+        const [liveAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regLive.run.id));
+        const [dryAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regDry.run.id));
+        expect(liveAfter?.messageId).toBe(doneLive.messageId);
+        expect(liveAfter?.runId).toBe(doneLive.runId);
+        expect(dryAfter?.messageId).toBe(doneDry.messageId);
+        expect(dryAfter?.runId).toBe(doneDry.runId);
+        expect(dryAfter?.wouldDo).toEqual([
+          expect.objectContaining({ tool: "create_issue", decision: "allow" }),
+          expect.objectContaining({ tool: "reply", title: "Reply in #general", decision: "allow" }),
+        ]);
+        expect(
+          await s2.deps.db
+            .select()
+            .from(messages)
+            .where(eq(messages.runId, doneLive.runId ?? "")),
+        ).toHaveLength(1);
+        expect(
+          await s2.deps.db
+            .select()
+            .from(messages)
+            .where(eq(messages.runId, doneDry.runId ?? "")),
+        ).toHaveLength(1);
+      } finally {
+        await server1?.stop();
+        await server2?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "item 4a: routine version-upgrade crash right after DBOS.cancelWorkflow resumes via durable handoff on both sweep and restart",
+    async () => {
+      const url = await testDatabaseUrl("hard_rtn_handoff");
+      const admin = postgres(url, { max: 2, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+      let server2: RunningServer | null = null;
+      const origStartWorkflow = DBOS.startWorkflow;
+
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url, DURABLE_VERSION: "2" },
+          engine: "dbos",
+          modelProvider: textProvider(() => "Handoff recovered file body"),
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-handoff.test");
+        const { workspaceId } = await seedWorkspace(s1, ana, "Hard Handoff");
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "Ciro",
+            handle: "ciro",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+
+        const basePolicy = {
+          missed: "once" as const,
+          missedWindowMin: 60,
+          overlap: "skip" as const,
+          maxCostUsd: 2,
+          maxSteps: 12,
+          maxMinutes: 30,
+          retries: 1,
+          pauseAfterFailures: 3,
+          alert: "off" as const,
+          review: false,
+        };
+        const mkFileRtn = (name: string) =>
+          insertRoutine(s1.deps, {
+            workspaceId,
+            active: true,
+            createdBy: ana.user.id,
+            author: { type: "person", id: ana.user.id },
+            content: {
+              name,
+              prompt: `Generate ${name}`,
+              agentId: agt.id,
+              target: { kind: "file" },
+              triggers: [{ kind: "webhook" }],
+              policy: basePolicy,
+            },
+          });
+
+        const sweepRtn = await mkFileRtn("Handoff Sweep File");
+        const bootLiveRtn = await mkFileRtn("Handoff Boot File");
+        const bootExpiredRtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Handoff Boot Expired Debate",
+            prompt: "Should expire with time_limit not interrupted",
+            agentId: agt.id,
+            target: { kind: "debate", agentIds: [agt.id], roundLimit: 1 },
+            triggers: [{ kind: "webhook" }],
+            policy: basePolicy,
+          },
+        });
+
+        const regSweep = await registerFire(s1.deps, sweepRtn.id, { trigger: "webhook", key: "ho-sweep" });
+        const regBootLive = await registerFire(s1.deps, bootLiveRtn.id, {
+          trigger: "webhook",
+          key: "ho-boot-live",
+        });
+        const regBootExp = await registerFire(s1.deps, bootExpiredRtn.id, {
+          trigger: "webhook",
+          key: "ho-boot-exp",
+        });
+        if (regSweep.duplicate || regBootLive.duplicate || regBootExp.duplicate) {
+          throw new Error("unexpected duplicate");
+        }
+
+        const liveStart = new Date(Date.now() - 5_000);
+        const liveDeadline = new Date(Date.now() + 25 * 60_000);
+        const expStart = new Date(Date.now() - 4 * 60 * 60_000);
+        const expDeadline = new Date(Date.now() - STALE_GRACE_MS - 60_000);
+
+        const seedOldPending = async (execId: string, rtnId: string, startedAt: Date, deadlineAt: Date) => {
+          await s1.deps.db
+            .update(routineExecutions)
+            .set({ status: "running", startedAt, deadlineAt })
+            .where(eq(routineExecutions.id, execId));
+          await s1.deps.db
+            .update(routines)
+            .set({ runningSince: startedAt, runningUntil: deadlineAt })
+            .where(eq(routines.id, rtnId));
+          await admin`
+            insert into ${admin(DURABLE_SCHEMA)}.workflow_status
+              (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
+            values
+              (${routineWorkflowId(execId)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${startedAt.getTime()}, ${startedAt.getTime()}, '1', 'vanr-durable')
+            on conflict (workflow_uuid) do nothing
+          `;
+        };
+        await seedOldPending(regSweep.run.id, sweepRtn.id, liveStart, liveDeadline);
+        await seedOldPending(regBootLive.run.id, bootLiveRtn.id, liveStart, liveDeadline);
+        await seedOldPending(regBootExp.run.id, bootExpiredRtn.id, expStart, expDeadline);
+
+        // Force a crash right AFTER `DBOS.cancelWorkflow(oldWf)` by rejecting `:f1` creation for all three!
+        const blockedForks = new Set([
+          routineWorkflowId(regSweep.run.id, 1),
+          routineWorkflowId(regBootLive.run.id, 1),
+          routineWorkflowId(regBootExp.run.id, 1),
+        ]);
+        DBOS.startWorkflow = ((target: unknown, params?: { workflowID?: string }) => {
+          if (params?.workflowID && blockedForks.has(params.workflowID)) {
+            return async () => {
+              throw new Error(`SIMULATED_CRASH_AFTER_CANCEL:${params.workflowID}`);
+            };
+          }
+          return (origStartWorkflow as unknown as (t: unknown, p?: unknown) => unknown).call(
+            DBOS,
+            target,
+            params,
+          );
+        }) as unknown as typeof DBOS.startWorkflow;
+
+        await drainQueues(s1.deps);
+        await s1.deps.runtime.settle();
+
+        // All 3 old-version workflows are now `CANCELLED`, ZERO `:f1` workflows exist, and ALL 3 rows hold
+        // `durable_handoff_at IS NOT NULL` while staying `running` (including the expired one — NOT `interrupted`!).
+        for (const execId of [regSweep.run.id, regBootLive.run.id, regBootExp.run.id]) {
+          const [oldWf] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${routineWorkflowId(execId)}
+          `;
+          expect(oldWf?.status).toBe("CANCELLED");
+          const f1Wfs = await admin<{ workflow_uuid: string }[]>`
+            select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${routineWorkflowId(execId, 1)}
+          `;
+          expect([...f1Wfs]).toHaveLength(0);
+          const [row] = await s1.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, execId));
+          expect(row?.status).toBe("running");
+          expect(row?.durableHandoffAt).not.toBeNull();
+        }
+
+        // Path A (sweep): Unblock `regSweep` only and run `drainQueues` -> MUST immediately start `:f1`,
+        // complete `regSweep` to `ok`, clear `durableHandoffAt`, and STILL protect `regBootExp` from `recoverInterrupted`!
+        blockedForks.delete(routineWorkflowId(regSweep.run.id, 1));
+        await drainQueues(s1.deps);
+        await waitFor(async () => {
+          const [row] = await s1.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regSweep.run.id));
+          return row?.status === "ok";
+        });
+        await s1.deps.runtime.settle();
+
+        const [sweepAfter] = await s1.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regSweep.run.id));
+        expect(sweepAfter?.status).toBe("ok");
+        expect(sweepAfter?.durableHandoffAt).toBeNull();
+        const [sweepF1] = await admin<{ status: string }[]>`
+          select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+          where workflow_uuid = ${routineWorkflowId(regSweep.run.id, 1)}
+        `;
+        expect(sweepF1?.status).toBe("SUCCESS");
+
+        // `regBootExp` was STILL protected from `recoverInterrupted` (still `running` awaiting its handoff fork).
+        const [expStillProtected] = await s1.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regBootExp.run.id));
+        expect(expStillProtected?.status).toBe("running");
+
+        // Path B (restart): Restore `DBOS.startWorkflow`, stop Server #1, boot Server #2 on `DURABLE_VERSION = "2"`.
+        // WITHOUT manually calling `drainQueues`, `resumeRoutineHandoffs` on boot MUST start `:f1` for BOTH
+        // `regBootLive` (finishing `ok`) and `regBootExp` (closing cleanly as `time_limit`, NOT `interrupted`!).
+        DBOS.startWorkflow = origStartWorkflow;
+        await server1.stop();
+        server1 = null;
+
+        server2 = await startTestServer({
+          env: { DATABASE_URL: url, DURABLE_VERSION: "2" },
+          engine: "dbos",
+          modelProvider: textProvider(() => "Boot handoff file body"),
+        });
+        const s2 = server2;
+        await waitFor(async () => {
+          const [liveRow] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regBootLive.run.id));
+          const [expRow] = await s2.deps.db
+            .select()
+            .from(routineExecutions)
+            .where(eq(routineExecutions.id, regBootExp.run.id));
+          return liveRow?.status === "ok" && expRow?.status === "failed";
+        });
+        await s2.deps.runtime.settle();
+
+        const [bootLiveAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regBootLive.run.id));
+        expect(bootLiveAfter?.status).toBe("ok");
+        expect(bootLiveAfter?.durableHandoffAt).toBeNull();
+        expect(
+          await s2.deps.db
+            .select()
+            .from(files)
+            .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document"))),
+        ).toHaveLength(2);
+
+        const [bootExpAfter] = await s2.deps.db
+          .select()
+          .from(routineExecutions)
+          .where(eq(routineExecutions.id, regBootExp.run.id));
+        expect(bootExpAfter?.status).toBe("failed");
+        expect(bootExpAfter?.reason).toBe("time_limit");
+        expect(bootExpAfter?.durableHandoffAt).toBeNull();
+        expect(
+          await s2.deps.db
+            .select()
+            .from(debates)
+            .where(eq(debates.id, `deb_${regBootExp.run.id}`)),
+        ).toHaveLength(0);
+
+        for (const execId of [regBootLive.run.id, regBootExp.run.id]) {
+          const [f1] = await admin<{ status: string }[]>`
+            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
+            where workflow_uuid = ${routineWorkflowId(execId, 1)}
+          `;
+          expect(f1?.status).toBe("SUCCESS");
+        }
+      } finally {
+        DBOS.startWorkflow = origStartWorkflow;
+        await server1?.stop();
+        await server2?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "item 3: DBOS-recovered routine passes absolute deadlineAt to runtime.runFor() and deducts admission latency before calling the model",
+    async () => {
+      const url = await testDatabaseUrl("hard_rtn_deadline");
+      const admin = postgres(url, { max: 2, onnotice: () => {} });
+      let server1: RunningServer | null = null;
+      let nowMs = Date.now();
+      let modelCalls = 0;
+
+      try {
+        server1 = await startTestServer({
+          env: { DATABASE_URL: url },
+          engine: "dbos",
+          now: () => new Date(nowMs),
+          modelProvider: {
+            kind: "fake",
+            stream: (req) => {
+              modelCalls++;
+              return textProvider(() => "Should never run past deadline").stream(req);
+            },
+          },
+        });
+        const s1 = server1;
+        const ana = await signedIn(s1, "Ana", "ana@hard-deadline.test");
+        const { workspaceId, general } = await seedWorkspace(s1, ana, "Hard Deadline");
+        const [agt] = await s1.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "Dani",
+            handle: "dani",
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .returning();
+        if (!agt) throw new Error("agent insert failed");
+        await s1.deps.db.insert(channelMemberships).values({
+          channelId: general,
+          memberType: "agent",
+          memberId: agt.id,
+        });
+
+        const rtn = await insertRoutine(s1.deps, {
+          workspaceId,
+          active: true,
+          createdBy: ana.user.id,
+          author: { type: "person", id: ana.user.id },
+          content: {
+            name: "Deadline Admission Routine",
+            prompt: "Run before deadline",
+            agentId: agt.id,
+            target: { kind: "channel", channelId: general },
+            triggers: [{ kind: "webhook" }],
+            policy: {
+              missed: "once",
+              missedWindowMin: 60,
+              overlap: "skip",
+              maxCostUsd: 2,
+              maxSteps: 12,
+              maxMinutes: 30,
+              retries: 0,
+              pauseAfterFailures: 3,
+              alert: "off",
+              review: false,
+            },
+          },
+        });
+        const reg = await registerFire(s1.deps, rtn.id, { trigger: "webhook", key: "dl-admit-1" });
+        if (reg.duplicate) throw new Error("unexpected duplicate");
+
+        // Pre-claim execution as `running` with 29m59s already elapsed (only 1s left before `deadlineAt`).
+        const startedAt = new Date(nowMs - (30 * 60_000 - 1_000));
+        const deadlineAt = new Date(nowMs + 1_000);
+        await s1.deps.db
+          .update(routineExecutions)
+          .set({ status: "running", startedAt, deadlineAt })
+          .where(eq(routineExecutions.id, reg.run.id));
+        await s1.deps.db
+          .update(routines)
+          .set({ runningSince: startedAt, runningUntil: deadlineAt })
+          .where(eq(routines.id, rtn.id));
+
+        // Simulate 1.5s of queueing/admission delay inside `runtime.runFor()`'s admission check!
+        const origSpent = s1.deps.ledger.spent;
+        let delayed = false;
+        s1.deps.ledger.spent = async (...args) => {
+          if (!delayed) {
+            delayed = true;
+            nowMs += 1_500;
+          }
+          return origSpent.apply(s1.deps.ledger, args);
+        };
+        try {
+          const out = await startRoutineRun(s1.deps, reg.run);
+          expect(delayed).toBe(true);
+          expect(out.status).toBe("failed");
+          expect(out.reason).toBe("time_limit");
+          expect(modelCalls).toBe(0);
+          const [runRow] = await s1.deps.db
+            .select()
+            .from(runs)
+            .where(eq(runs.id, out.runId ?? ""));
+          expect(runRow).toMatchObject({ status: "failed", errorCode: "time_limit" });
+        } finally {
+          s1.deps.ledger.spent = origSpent;
+        }
+      } finally {
+        await server1?.stop();
+        await admin.end({ timeout: 5 });
+      }
+    },
+    2 * SERVER_TEST_MS,
+  );
+});

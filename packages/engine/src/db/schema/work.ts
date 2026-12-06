@@ -355,6 +355,8 @@ export const routineExecutions = pgTable(
     replayOf: text("replay_of"),
     /** A test run: the writes the execution would do, each with the gate's decision. */
     wouldDo: jsonb("would_do").$type<{ tool: string; title: string; effect: string; decision: string }[]>(),
+    /** Set durably before cancelling an old-version DBOS workflow so a crash before starting the replacement fork resumes it. */
+    durableHandoffAt: ts("durable_handoff_at"),
   },
   (t) => [
     index("routine_executions_routine_idx").on(t.routineId, t.at),
@@ -369,6 +371,9 @@ export const routineExecutions = pgTable(
       .on(t.routineId)
       .where(sql`status = 'queued' and trigger is distinct from 'retry'`),
     index("routine_executions_queue_idx").on(t.notBefore).where(sql`status = 'queued'`),
+    index("routine_executions_durable_handoff_idx")
+      .on(t.durableHandoffAt)
+      .where(sql`durable_handoff_at is not null`),
   ],
 );
 
