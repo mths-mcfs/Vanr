@@ -387,6 +387,16 @@ interface FinishEnd {
   errorCode?: string;
 }
 
+interface UnresolvedFinish {
+  live: Live;
+  interrupted: boolean;
+  fallback: FinishEnd;
+  /** True while a `tick()` retry is currently in flight for this run. */
+  retrying?: boolean;
+  /** True only for the generic catch-all fallback queued by `ended()` when `execute()` exited before `finish()`. */
+  generic?: boolean;
+}
+
 interface FinishProgress {
   replySettled?: boolean;
   recoveredMessageId?: string;
@@ -599,7 +609,7 @@ export class AgentRuntime implements RuntimePort {
   /** What ended runs left waiting and couldn't fail (the database fell again): each sweep tries it again. */
   private readonly unfailed: { live: Live; messageIds: string[] }[] = [];
   /** Zero-row finishes whose stored run outcome was unreadable: each sweep retries receipt-based finalization. */
-  private readonly unresolvedFinishes: { live: Live; interrupted: boolean; fallback: FinishEnd }[] = [];
+  private readonly unresolvedFinishes: UnresolvedFinish[] = [];
   private readonly approvalWaiters = new Map<string, (o: ApprovalOutcome) => void>();
   /** A person's edit of a waiting approval: the run revalidates and plans again. */
   private readonly approvalRevisers = new Map<string, ApprovalRequest["revise"]>();
@@ -2278,15 +2288,24 @@ export class AgentRuntime implements RuntimePort {
       if (this.byKey.get(live.key) === runId) this.byKey.delete(live.key);
       if (live.finishCompleted && !live.outcomeUnresolved) {
         this.notifyRunEnd(live);
-      } else if (!live.finishCompleted && !live.outcomeUnresolved) {
+      } else if (
+        !live.finishCompleted &&
+        !live.outcomeUnresolved &&
+        !this.unresolvedFinishes.some((item) => item.live.runId === runId)
+      ) {
         live.outcomeUnresolved = true;
-        this.enqueueUnresolvedFinish(live, false, {
-          status: "failed",
-          handled: "failed",
-          messageId: null,
-          error: "Run ended before finalization",
-          errorCode: "internal",
-        });
+        this.enqueueUnresolvedFinish(
+          live,
+          false,
+          {
+            status: "failed",
+            handled: "failed",
+            messageId: null,
+            error: "Run ended before finalization",
+            errorCode: "internal",
+          },
+          { generic: true },
+        );
       }
       // Null until the queue's read below came back: a failed read fails every message that waited.
       let queued: MessageRow[] | null = null;
@@ -3833,10 +3852,27 @@ export class AgentRuntime implements RuntimePort {
     };
   }
 
-  private enqueueUnresolvedFinish(live: Live, interrupted: boolean, fallback: FinishEnd): void {
-    if (!this.unresolvedFinishes.some((item) => item.live.runId === live.runId)) {
-      this.unresolvedFinishes.push({ live, interrupted, fallback });
+  private enqueueUnresolvedFinish(
+    live: Live,
+    interrupted: boolean,
+    fallback: FinishEnd,
+    opts?: { generic?: boolean },
+  ): void {
+    const existing = this.unresolvedFinishes.find((item) => item.live.runId === live.runId);
+    if (!existing) {
+      this.unresolvedFinishes.push({ live, interrupted, fallback, generic: opts?.generic });
+      return;
     }
+    if (!opts?.generic && existing.generic) {
+      existing.interrupted = interrupted;
+      existing.fallback = fallback;
+      existing.generic = false;
+    }
+  }
+
+  private removeUnresolvedFinish(runId: string): void {
+    const idx = this.unresolvedFinishes.findIndex((item) => item.live.runId === runId);
+    if (idx !== -1) this.unresolvedFinishes.splice(idx, 1);
   }
 
   private async completeFinishSteps(
@@ -3950,64 +3986,77 @@ export class AgentRuntime implements RuntimePort {
     }
     live.finishCompleted = true;
     live.outcomeUnresolved = false;
+    this.removeUnresolvedFinish(live.runId);
     this.emit(live, { type: "run.idle" });
   }
 
   private async retryUnresolvedFinishes(): Promise<void> {
     if (this.unresolvedFinishes.length === 0) return;
     const { db } = this.deps;
-    for (const item of this.unresolvedFinishes.splice(0)) {
-      const { live, interrupted, fallback } = item;
-      let stored: { status: string; finalMessageId: string | null; errorCode: string | null } | null;
-      try {
-        const rows = await db
-          .select({ status: runs.status, finalMessageId: runs.finalMessageId, errorCode: runs.errorCode })
-          .from(runs)
-          .where(eq(runs.id, live.runId));
-        stored = rows[0] ?? null;
-      } catch (err) {
-        log.warn("runtime.finish_retry_read_failed", { runId: live.runId, err });
-        this.unresolvedFinishes.push(item);
+    for (const item of [...this.unresolvedFinishes]) {
+      if (item.retrying) continue;
+      const { live } = item;
+      if (live.finishCompleted) {
+        this.removeUnresolvedFinish(live.runId);
         continue;
       }
-      if (!stored) continue;
-      if (!isTerminalStatus(stored.status)) {
+      item.retrying = true;
+      try {
+        let stored: { status: string; finalMessageId: string | null; errorCode: string | null } | null;
         try {
-          live.outcomeUnresolved = false;
-          await this.finish(live, fallback);
-          if (live.finishCompleted) {
-            this.notifyRunEnd(live);
-            if (live.status === "done" && !progressOf(live).budgetNoticed) {
-              progressOf(live).budgetNoticed = true;
-              await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger)).catch(() => {});
+          const rows = await db
+            .select({ status: runs.status, finalMessageId: runs.finalMessageId, errorCode: runs.errorCode })
+            .from(runs)
+            .where(eq(runs.id, live.runId));
+          stored = rows[0] ?? null;
+        } catch (err) {
+          log.warn("runtime.finish_retry_read_failed", { runId: live.runId, err });
+          continue;
+        }
+        if (!stored) {
+          this.removeUnresolvedFinish(live.runId);
+          continue;
+        }
+        if (!isTerminalStatus(stored.status)) {
+          try {
+            // Keep `live.outcomeUnresolved = true` and retain `item` in `unresolvedFinishes` until
+            // `finish()` completes so an overlapping `ended()` never queues a generic failure fallback.
+            await this.finish(live, item.fallback);
+            if (live.finishCompleted) {
+              this.removeUnresolvedFinish(live.runId);
+              this.notifyRunEnd(live);
+              if (live.status === "done" && !progressOf(live).budgetNoticed) {
+                progressOf(live).budgetNoticed = true;
+                await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger)).catch(() => {});
+              }
             }
+          } catch (err) {
+            log.warn("runtime.finish_retry_failed", { runId: live.runId, err });
+            live.outcomeUnresolved = true;
+          }
+          continue;
+        }
+        try {
+          const fallbackErrorCode = item.fallback.errorCode ?? (item.interrupted ? "interrupted" : null);
+          const resolved = await this.resolveStoredFinish(
+            live,
+            { ...stored, status: stored.status },
+            item.fallback,
+            fallbackErrorCode,
+            false,
+          );
+          await this.completeFinishSteps(live, resolved, item.interrupted);
+          this.notifyRunEnd(live);
+          if (resolved.status === "done" && !progressOf(live).budgetNoticed) {
+            progressOf(live).budgetNoticed = true;
+            await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger)).catch(() => {});
           }
         } catch (err) {
           log.warn("runtime.finish_retry_failed", { runId: live.runId, err });
           live.outcomeUnresolved = true;
-          this.unresolvedFinishes.push(item);
         }
-        continue;
-      }
-      try {
-        const fallbackErrorCode = fallback.errorCode ?? (interrupted ? "interrupted" : null);
-        const resolved = await this.resolveStoredFinish(
-          live,
-          { ...stored, status: stored.status },
-          fallback,
-          fallbackErrorCode,
-          false,
-        );
-        await this.completeFinishSteps(live, resolved, interrupted);
-        this.notifyRunEnd(live);
-        if (resolved.status === "done" && !progressOf(live).budgetNoticed) {
-          progressOf(live).budgetNoticed = true;
-          await this.budgetNotices(live.agent, live.channel.id, personOf(live.trigger)).catch(() => {});
-        }
-      } catch (err) {
-        log.warn("runtime.finish_retry_failed", { runId: live.runId, err });
-        live.outcomeUnresolved = true;
-        this.unresolvedFinishes.push(item);
+      } finally {
+        item.retrying = false;
       }
     }
   }
@@ -4070,6 +4119,7 @@ export class AgentRuntime implements RuntimePort {
       if (!stored || !isTerminalStatus(stored.status)) {
         live.outcomeUnresolved = true;
         if (stored) this.enqueueUnresolvedFinish(live, interrupted, end);
+        else this.removeUnresolvedFinish(live.runId);
         log.warn("runtime.finish_outcome_unresolved", {
           runId: live.runId,
           status: stored?.status ?? "missing",

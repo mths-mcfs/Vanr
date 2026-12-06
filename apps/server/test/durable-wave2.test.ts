@@ -3834,6 +3834,259 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       },
       SERVER_TEST_MS,
     );
+
+    test(
+      "Round 7 P2: overlapping tick() retry write rejecting while original closeWaits()/ended() finishes preserves explicit canceled outcome",
+      async () => {
+        const origDb = srv.deps.db;
+        const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
+        const completedEvents: Array<{ runId?: string; status?: string; errorCode?: string }> = [];
+        const stoppedEvents: Array<{ runId?: string }> = [];
+        srv.runtime.onRunEnd((end) => {
+          runEnds.push({ runId: end.runId, status: end.status, errorCode: end.errorCode });
+        });
+        const off = srv.deps.hub.onPublish((_t, ev) => {
+          if (ev.type === "run.completed") {
+            completedEvents.push(ev as { runId?: string; status?: string; errorCode?: string });
+          } else if (ev.type === "run.stopped") {
+            stoppedEvents.push(ev as { runId?: string });
+          }
+        });
+
+        const createRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+          title: "R7 Overlapping Retry Cancel Preserved",
+        });
+        expect(createRes.status).toBe(201);
+        const issue = (await createRes.json()) as { id: string };
+
+        let streamEntered!: () => void;
+        const entered = new Promise<void>((r) => {
+          streamEntered = r;
+        });
+        streamHandler = (req) =>
+          (async function* () {
+            streamEntered();
+            await new Promise<void>((_res, rej) => {
+              const onAbort = () => rej(req.signal.reason ?? new DOMException("Aborted", "AbortError"));
+              if (req.signal.aborted) onAbort();
+              else req.signal.addEventListener("abort", onAbort, { once: true });
+            });
+          })();
+
+        let closeWaitsEntered!: () => void;
+        const cwEntered = new Promise<void>((r) => {
+          closeWaitsEntered = r;
+        });
+        let releaseCloseWaits!: () => void;
+        const cwReleased = new Promise<void>((r) => {
+          releaseCloseWaits = r;
+        });
+        let retryWriteEntered!: () => void;
+        const rwEntered = new Promise<void>((r) => {
+          retryWriteEntered = r;
+        });
+        let releaseRetryWrite!: () => void;
+        const rwReleased = new Promise<void>((r) => {
+          releaseRetryWrite = r;
+        });
+
+        const holdThenReject = (
+          obj: object,
+          onEnter: () => void,
+          gate: Promise<void>,
+          message: string,
+        ): object =>
+          new Proxy(obj, {
+            get(qb, qp) {
+              if (qp === "then") {
+                return (ok: unknown, reject: (e: unknown) => unknown) =>
+                  (async () => {
+                    onEnter();
+                    await gate;
+                    throw new Error(message);
+                  })().then(ok as never, reject);
+              }
+              if (qp === "catch") {
+                return (reject: (e: unknown) => unknown) =>
+                  (async () => {
+                    onEnter();
+                    await gate;
+                    throw new Error(message);
+                  })().catch(reject);
+              }
+              const qv = Reflect.get(qb, qp, qb);
+              if (typeof qv !== "function") return qv;
+              return (...args: unknown[]) => {
+                const next = qv.apply(qb, args);
+                return next && typeof next === "object"
+                  ? holdThenReject(next as object, onEnter, gate, message)
+                  : next;
+              };
+            },
+          });
+
+        const holdThenRun = (obj: object, onEnter: () => void, gate: Promise<void>): object =>
+          new Proxy(obj, {
+            get(qb, qp) {
+              if (qp === "then") {
+                return (ok: (v: unknown) => unknown, fail: (e: unknown) => unknown) =>
+                  (async () => {
+                    onEnter();
+                    await gate;
+                    return await (qb as PromiseLike<unknown>);
+                  })().then(ok, fail);
+              }
+              const qv = Reflect.get(qb, qp, qb);
+              if (typeof qv !== "function") return qv;
+              return (...args: unknown[]) => {
+                const next = qv.apply(qb, args);
+                return next && typeof next === "object" ? holdThenRun(next as object, onEnter, gate) : next;
+              };
+            },
+          });
+
+        let cancelUpdates = 0;
+        let pausedCloseWaits = false;
+        srv.deps.db = new Proxy(origDb, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (prop !== "update") return typeof value === "function" ? value.bind(target) : value;
+            return (tbl: unknown) => {
+              const builder = (value as (t: unknown) => unknown).call(target, tbl);
+              if (tbl === runs) {
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                    return (vals: { status?: string }) => {
+                      const q = (v as (x: unknown) => unknown).call(b, vals);
+                      if (vals?.status === "canceled") {
+                        cancelUpdates++;
+                        if (cancelUpdates === 1) {
+                          return rejectChain(q as object, "SIMULATED_R7_CANCEL_FAIL_1");
+                        }
+                        if (cancelUpdates === 2) {
+                          return holdThenReject(
+                            q as object,
+                            retryWriteEntered,
+                            rwReleased,
+                            "SIMULATED_R7_CANCEL_FAIL_2",
+                          );
+                        }
+                      }
+                      return q;
+                    };
+                  },
+                });
+              }
+              if (tbl === schema.approvals && cancelUpdates >= 1 && !pausedCloseWaits) {
+                return new Proxy(builder as object, {
+                  get(b, p) {
+                    const v = Reflect.get(b, p, b);
+                    if (p !== "set") return typeof v === "function" ? v.bind(b) : v;
+                    return (vals: { status?: string }) => {
+                      const q = (v as (x: unknown) => unknown).call(b, vals);
+                      if (vals?.status === "canceled" && !pausedCloseWaits) {
+                        pausedCloseWaits = true;
+                        return holdThenRun(q as object, closeWaitsEntered, cwReleased);
+                      }
+                      return q;
+                    };
+                  },
+                });
+              }
+              return builder;
+            };
+          },
+        });
+
+        let runId = "";
+        let triggerMessageId = "";
+        try {
+          const delRes = await ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/issues/${issue.id}`,
+            "PATCH",
+            { delegate: { type: "agent", id: pubBot.id } },
+          );
+          expect(delRes.status).toBe(200);
+          await entered;
+          const [sess] = await origDb
+            .select()
+            .from(schema.issueSessions)
+            .where(eq(schema.issueSessions.issueId, issue.id));
+          if (!sess?.runId || !sess.messageId) throw new Error("missing R7 session");
+          runId = sess.runId;
+          triggerMessageId = sess.messageId;
+
+          // 1. Explicitly stop the run: first terminal UPDATE runs rejects, original `closeWaits()` pauses.
+          await srv.runtime.cancel(runId, ana.user.id);
+          await cwEntered;
+
+          // 2. Start `tick()` while original `closeWaits()` is still paused -> retry UPDATE runs enters and pauses.
+          const tick1 = srv.runtime.tick();
+          await rwEntered;
+
+          // 3. Let original `closeWaits()` and `ended()` finish while `tick1`'s retry write is STILL in flight!
+          releaseCloseWaits();
+          await srv.deps.runtime.settle();
+
+          // 4. Now reject `tick1`'s retry write and finish `tick1`.
+          releaseRetryWrite();
+          await tick1;
+          expect(cancelUpdates).toBe(2);
+        } finally {
+          releaseCloseWaits();
+          releaseRetryWrite();
+          streamHandler = null;
+          srv.deps.db = origDb;
+        }
+
+        try {
+          // Next healthy tick MUST preserve `canceled` (NOT overwrite with `failed/internal`)!
+          await srv.runtime.tick();
+          await srv.deps.runtime.settle();
+
+          const [runAfter] = await origDb.select().from(runs).where(eq(runs.id, runId));
+          expect(runAfter?.status).toBe("canceled");
+          expect(runAfter?.errorCode).toBeNull();
+          expect(stoppedEvents.filter((e) => e.runId === runId)).toHaveLength(1);
+          expect(completedEvents.filter((e) => e.runId === runId)).toEqual([]);
+          expect(runEnds.filter((e) => e.runId === runId)).toEqual([
+            { runId, status: "canceled", errorCode: null },
+          ]);
+          const [disp] = await origDb
+            .select()
+            .from(schema.messageDispatches)
+            .where(
+              and(
+                eq(schema.messageDispatches.messageId, triggerMessageId),
+                eq(schema.messageDispatches.agentId, pubBot.id),
+              ),
+            );
+          expect(disp?.state).toBe("handled");
+          expect(disp?.status).toBe("canceled");
+          const acks = await origDb
+            .select()
+            .from(schema.emojiReactions)
+            .where(
+              and(
+                eq(schema.emojiReactions.messageId, triggerMessageId),
+                eq(schema.emojiReactions.actorId, pubBot.id),
+                eq(schema.emojiReactions.reaction, "👀"),
+              ),
+            );
+          expect(acks).toHaveLength(0);
+          const [sessAfter] = await origDb
+            .select()
+            .from(schema.issueSessions)
+            .where(eq(schema.issueSessions.issueId, issue.id));
+          expect(sessAfter?.state).toBe("canceled");
+        } finally {
+          off();
+        }
+      },
+      SERVER_TEST_MS,
+    );
   });
 });
 
