@@ -10,10 +10,12 @@ import {
   pollDeskEmailBridges,
   recoverPendingDeskDeliveries,
 } from "../src/integrations/desk-bridges";
+import { bindDeskRuntime, resetDeskRuntimeForTest } from "../src/integrations/desk-compiler";
 import { isSenderAuthenticated, parseRawHeaders, resolveMailAuthTrust } from "../src/integrations/desk-email";
 import { connectImap } from "../src/integrations/mail";
 import { buildMail, parseMail } from "../src/integrations/mime";
 import type { RunningServer } from "../src/server";
+import { type ScriptedDesk, scriptedDesk, seedDeskSector } from "./desk-kit";
 import { type FakeMailServer, startFakeMail } from "./fake-mail";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
 import { call, seedAgent, ws } from "./route-calls";
@@ -24,6 +26,7 @@ const sig = (sec: string, body: string) =>
   `sha256=${createHmac("sha256", sec).update(Buffer.from(body, "utf8")).digest("hex")}`;
 
 let server: RunningServer;
+let model: ScriptedDesk;
 let skewMs = 0;
 const calls: { url: string; headers: Headers; body: string }[] = [];
 const fakeFetch: typeof fetch = Object.assign(
@@ -63,6 +66,8 @@ async function team() {
   const agent = await seedAgent(server, workspaceId, admin, `lia${n}`, [general]);
   const w = ws(workspaceId);
   const me: WorkspaceMember = { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" };
+  // Auto-reply runs only on a bridge bound to a sector; no debounce, so `settle` sees the reply at once.
+  const bound = { sectorId: await seedDeskSector(server, workspaceId), deskConfig: { debounceMs: 0 } };
   const mk = (body: Record<string, unknown>) => call(admin, "POST", `${w}/desk/bridges`, body);
   const mkMail = (mailConnectionId?: string, extra?: Record<string, unknown>) =>
     mk({
@@ -89,7 +94,22 @@ async function team() {
       body: string;
       attachments: { url?: string }[];
     }[];
-  return { w, workspaceId, admin, member, agent, me, mk, mkMail, patchBr, send, sendRow, retry, msgsOf };
+  return {
+    w,
+    workspaceId,
+    admin,
+    member,
+    agent,
+    me,
+    bound,
+    mk,
+    mkMail,
+    patchBr,
+    send,
+    sendRow,
+    retry,
+    msgsOf,
+  };
 }
 
 const mails: FakeMailServer[] = [];
@@ -244,8 +264,13 @@ beforeAll(async () => {
     env: { ALLOW_PRIVATE_NETWORKS: "true", ALLOW_PLAINTEXT_INTEGRATIONS: "true" },
     now: () => new Date(Date.now() + skewMs),
   });
+  model = scriptedDesk({ test: true });
+  bindDeskRuntime(server.deps, { model: model.port });
 }, SERVER_TEST_MS);
-afterAll(() => server.stop(), SERVER_TEST_MS);
+afterAll(async () => {
+  resetDeskRuntimeForTest(server.deps);
+  await server.stop();
+}, SERVER_TEST_MS);
 beforeEach(() => {
   configureDeskLimitsForTest({ outboundRetryDelayMs: 0, outboundClaimLeaseMs: 1_000, mailPollMs: 60_000 });
   calls.length = 0;
@@ -291,6 +316,7 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
           agentId: t.agent.id,
           autoReplyEnabled: true,
           allowlist: ["user-42"],
+          ...t.bound,
         });
         const bid: string = cr.body.bridge.id;
         const hook = `${server.url}/api/v1/webhooks/bridges/${bid}`;
@@ -433,6 +459,46 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
 
 describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
   test(
+    "a burst of 3 IMAP messages in one conversation coalesces into one desk-runtime turn and one reply",
+    async () => {
+      const t = await team();
+      const mail = await startMail();
+      const acct = await connectMail(t.me, mail);
+      const cr = await t.mkMail(acct.id, {
+        agentId: t.agent.id,
+        accountRef: "mx.test",
+        autoReplyEnabled: true,
+        allowlist: ["joao@client.test"],
+        sectorId: t.bound.sectorId,
+        deskConfig: { debounceMs: 300 },
+      });
+      expect(cr.status).toBe(201);
+      const bid: string = cr.body.bridge.id;
+      await pollMail();
+      const asked = model.requests.length;
+      deliver(mail, "joao@client.test", "Burst", "Hi, first part", { id: "<burst-1@c.test>" });
+      deliver(mail, "joao@client.test", "Re: Burst", "second part", {
+        id: "<burst-2@c.test>",
+        inReplyTo: "<burst-1@c.test>",
+      });
+      deliver(mail, "joao@client.test", "Re: Burst", "[[reply:One reply for the burst]]", {
+        id: "<burst-3@c.test>",
+        inReplyTo: "<burst-1@c.test>",
+      });
+      expect(await pollMail()).toBe(3);
+      await settle(server);
+      const rows = await convRows(bid);
+      expect(rows).toHaveLength(1);
+      const turns = model.requests.slice(asked);
+      expect(turns).toHaveLength(1);
+      expect(JSON.stringify(turns[0]?.messages)).toContain("second part");
+      expect(mail.sent).toHaveLength(1);
+      expect((await parseMail(mail.sent[0]?.raw ?? "")).text).toContain("One reply for the burst");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "validation, testDeskBridge, webhook rejection, baseline poll, idempotent re-poll & loop/bounce filtering",
     async () => {
       const [t, other] = [await team(), await team()];
@@ -552,6 +618,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         accountRef: "mx.test",
         autoReplyEnabled: true,
         allowlist: ["joao@client.test"],
+        ...t.bound,
       });
       const bid: string = cr.bridge.id;
       const lastUid = async () =>
@@ -600,21 +667,14 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
 
       // Internal note stays excluded from email auto-reply prompt.
       await t.send(conv1.id, "internal_note", "INTERNAL_VIP_SECRET");
-      const prompts: string[] = [];
-      const origComplete = server.deps.runtime.complete.bind(server.deps.runtime);
-      server.deps.runtime.complete = (async (req) => {
-        prompts.push(req.prompt);
-        return origComplete(req);
-      }) as typeof server.deps.runtime.complete;
-      try {
-        deliver(mail1, "joao@client.test", "Re: Order 99", "[[reply:Checking!]]", {
-          inReplyTo: auto1.messageId,
-        });
-        expect(await pollMail()).toBe(1);
-        await settle(server);
-      } finally {
-        server.deps.runtime.complete = origComplete;
-      }
+      const asked = model.requests.length;
+      deliver(mail1, "joao@client.test", "Re: Order 99", "[[reply:Checking!]]", {
+        inReplyTo: auto1.messageId,
+      });
+      expect(await pollMail()).toBe(1);
+      await settle(server);
+      const prompts = model.requests.slice(asked).map((r) => r.system + JSON.stringify(r.messages));
+      expect(prompts).toHaveLength(1);
       expect(prompts[0]).not.toContain("INTERNAL_VIP_SECRET");
       const auto2 = await parseMail(mail1.sent[1]?.raw ?? "");
 
@@ -782,6 +842,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         agentId: t.agent.id,
         autoReplyEnabled: true,
         allowlist: ["joao@client.test"],
+        ...t.bound,
       });
       expect(crUnconf.status).toBe(201);
       const bid: string = crUnconf.body.bridge.id;
@@ -1015,7 +1076,10 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(validIngested).toBe(validCases.length);
       await settle(server);
       expect((await convRows(bid)).length).toBe(convsBeforeValid);
-      expect(mail.sent.length).toBe(sentBeforeValid + validCases.length);
+      // The burst lands in one conversation, whose debounce lane coalesces it: at least one auto-reply, never more
+      // than one per message.
+      expect(mail.sent.length).toBeGreaterThan(sentBeforeValid);
+      expect(mail.sent.length).toBeLessThanOrEqual(sentBeforeValid + validCases.length);
       const rootBodies = (await t.msgsOf(rootConv.id)).map((m) => m.body);
       for (const c of validCases) expect(rootBodies).toContain(`[[reply:OK ${c.label}]]`);
 
@@ -1660,6 +1724,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           agentId: t.agent.id,
           autoReplyEnabled: true,
           allowlist: [tc.sender],
+          ...t.bound,
         });
         expect(cr.status).toBe(201);
         const bid: string = cr.body.bridge.id;
