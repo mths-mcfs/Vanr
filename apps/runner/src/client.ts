@@ -803,7 +803,15 @@ export class RunnerClient {
             ? await this.ledger.once(
                 { scope: scopeKey(scope), agentId: principal.id, op, key: frame.idempotencyKey },
                 parsed.data,
-                () => this.run(op as RunnerOp, parsed.data, ctx, masks),
+                controller.signal,
+                (shared) =>
+                  this.run(
+                    op as RunnerOp,
+                    parsed.data,
+                    { ...ctx, signal: shared.signal },
+                    masks,
+                    shared.resumed,
+                  ),
               )
             : await this.run(op as RunnerOp, parsed.data, ctx, masks);
       if (controller.signal.aborted) return;
@@ -857,8 +865,14 @@ export class RunnerClient {
     return agent;
   }
 
-  // biome-ignore lint/suspicious/noExplicitAny: each op validates its own args with the schema before getting here
-  private async run(op: RunnerOp, args: any, ctx: OpContext, masks: Masks): Promise<unknown> {
+  private async run(
+    op: RunnerOp,
+    // biome-ignore lint/suspicious/noExplicitAny: each op validates its own args with the schema before getting here
+    args: any,
+    ctx: OpContext,
+    masks: Masks,
+    resumed = false,
+  ): Promise<unknown> {
     switch (op) {
       case "exec":
         return execOp(ctx, args);
@@ -877,6 +891,7 @@ export class RunnerClient {
       case "job.status":
         return this.jobs.status(args.jobId, ctx.agent?.scope);
       case "job.cancel":
+        // Without a scope, the server's own stop (a kill switch, a canceled assignment) reaches any job.
         return this.jobs.cancel(args.jobId, ctx.agent?.scope);
       case "job.output":
         return this.jobs.output(args.jobId, args.tail, ctx.agent?.scope);
@@ -887,8 +902,13 @@ export class RunnerClient {
         return this.secrets.store(this.needAgent(ctx.agent), args, ctx.signal);
       case "secret.list":
         return { secrets: this.secrets.list(this.needAgent(ctx.agent)) };
-      case "secret.remove":
-        return this.secrets.remove(this.needAgent(ctx.agent), args.name);
+      case "secret.remove": {
+        // Without a scope, the server's own delete takes the name out of every vault of the agent.
+        const agent = this.needAgent(ctx.agent);
+        return agent.scope
+          ? this.secrets.remove(agent, args.name)
+          : this.secrets.removeEverywhere(agent, args.name);
+      }
       case "access.reduce":
         return { access: this.reduceAccess(args) };
       case "harness.turn":
@@ -909,9 +929,9 @@ export class RunnerClient {
       case "staging.diff":
         return stagingDiffOp(ctx, args, this.opts.home, [...masks, ...(this.allMasks() ?? [])]);
       case "staging.promote":
-        return stagingPromoteOp(ctx, args, this.opts.home);
+        return stagingPromoteOp(ctx, args, this.opts.home, resumed);
       case "staging.discard":
-        return stagingDiscardOp(ctx, args, this.opts.home);
+        return stagingDiscardOp(ctx, args, this.opts.home, resumed);
       case "browser.open":
       case "browser.act":
       case "browser.inspect":

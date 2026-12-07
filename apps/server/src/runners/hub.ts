@@ -9,6 +9,8 @@ import {
   CODE_MODE_FEATURE,
   featureFor,
   type HarnessEvent,
+  IDEMPOTENCY_KEY_RE,
+  IDEMPOTENT_OPS,
   INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
   type OpArgs,
@@ -16,12 +18,15 @@ import {
   type RunnerOp,
   SECTOR_SCOPE_FEATURE,
   type ServerFrame,
+  sectorScope,
   TERMINAL_COLS_MAX,
   TERMINAL_COLS_MIN,
   TERMINAL_INPUT_MAX_BYTES,
   TERMINAL_ROWS_MAX,
   TERMINAL_ROWS_MIN,
   type TerminalState,
+  VALIDATE_RUN_DEFAULT_SECONDS,
+  VALIDATE_RUN_MAX_SECONDS,
 } from "@vanr/engine/runner-protocol";
 import type { ServerWebSocket } from "bun";
 import { log } from "../logger";
@@ -195,6 +200,35 @@ interface CallOptions {
 function missingFeature(has: (feature: string) => boolean, op: RunnerOp, opts: CallOptions): string | null {
   const needed = [featureFor(op), opts.sector ? SECTOR_SCOPE_FEATURE : null];
   return needed.find((f): f is string => f !== null && !has(f)) ?? null;
+}
+
+/** Room past a validation's own time limit for its snapshot and its answer. */
+const VALIDATE_RUN_ALLOWANCE_MS = 15_000;
+
+/** The call's deadline when the caller names none: a validation gets its own time limit plus the allowance. */
+export function defaultDeadlineMs(op: RunnerOp, args: Record<string, unknown>): number {
+  if (op !== "validate.run") return 60_000;
+  const asked = typeof args.timeoutSeconds === "number" ? args.timeoutSeconds : VALIDATE_RUN_DEFAULT_SECONDS;
+  return Math.min(asked, VALIDATE_RUN_MAX_SECONDS) * 1000 + VALIDATE_RUN_ALLOWANCE_MS;
+}
+
+const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
+
+/**
+ * Why the runner would drop the request's frame (it parses it whole, so the call would just time out), or why
+ * the scope does not belong to this call: it was authorized for one agent on one runner.
+ */
+function invalidRequest(runnerId: string, op: RunnerOp, opts: CallOptions): string | null {
+  const key = opts.idempotencyKey;
+  if (key !== undefined && (!IDEMPOTENCY_KEY_RE.test(key) || !IDEMPOTENT.has(op)))
+    return `${op} cannot take the idempotency key ${JSON.stringify(key)}`;
+  const sector = opts.sector;
+  if (!sector) return null;
+  if (!opts.agent) return "A sector request needs an agent";
+  if (sector.agentId !== opts.agent.id || sector.runnerId !== runnerId)
+    return "This sector scope was authorized for another agent or runner";
+  if (!sectorScope.safeParse(sector.frame).success) return "This sector scope does not fit a runner request";
+  return null;
 }
 
 export class RunnerHub {
@@ -396,8 +430,8 @@ export class RunnerHub {
         "not_allowed",
         `This runner's version cannot do this yet (${missing}); it updates itself when it can`,
       );
-    if (opts.sector && !opts.agent)
-      throw new RunnerCallError("bad_request", "A sector request needs an agent");
+    const invalid = invalidRequest(runnerId, op, opts);
+    if (invalid) throw new RunnerCallError("bad_request", invalid);
     const authorized = opts.authorized ?? this.authorization(runnerId, opts.agent?.id);
     const release = await this.slot(runnerId, opts.agent?.id ?? null, opts.signal);
     const id = newId("rq");
@@ -418,12 +452,15 @@ export class RunnerHub {
           this.send(runnerId, { type: "cancel", id });
           reject(canceled());
         };
-        const timer = setTimeout(() => {
-          this.pending.delete(id);
-          this.deleteTerminal(id);
-          this.send(runnerId, { type: "cancel", id });
-          reject(new RunnerCallError("timeout", "The runner did not answer in time"));
-        }, opts.timeoutMs ?? 60_000);
+        const timer = setTimeout(
+          () => {
+            this.pending.delete(id);
+            this.deleteTerminal(id);
+            this.send(runnerId, { type: "cancel", id });
+            reject(new RunnerCallError("timeout", "The runner did not answer in time"));
+          },
+          opts.timeoutMs ?? defaultDeadlineMs(op, args as Record<string, unknown>),
+        );
         const socket = this.sockets.get(runnerId);
         if (!socket) {
           clearTimeout(timer);

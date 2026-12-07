@@ -1,5 +1,16 @@
 import { afterAll, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sealSecret } from "@vanr/contract";
@@ -17,7 +28,7 @@ import { CdpBrowser } from "./cdp";
 import { featuresOf, RunnerClient } from "./client";
 import { RUNNER_VERSION } from "./config";
 import { Jobs } from "./jobs";
-import { OpLedger } from "./op-ledger";
+import { LEDGER_KEEP_MS, type LedgerRun, OpLedger } from "./op-ledger";
 import {
   execOp,
   type OpContext,
@@ -30,6 +41,7 @@ import {
 } from "./ops";
 import { agentCliStateDir, type CommandSandbox, defaultPolicyContext, sandboxOff } from "./sandbox";
 import { SecretStore } from "./secrets";
+import { realSandbox } from "./testing/sandbox";
 import { openValidator } from "./validate-run";
 
 // A sector request (`scope` on the frame, set by the server) runs in a partition of its own: its folders, folder
@@ -263,13 +275,53 @@ test("a sector job runs sandboxed, and a job is found only from the scope it sta
   expect(await codeOfSync(() => j.status("job_sector_a", scope("sec_b")))).toBe("not_found");
   expect(await codeOfSync(() => j.status("job_sector_a"))).toBe("not_found");
   expect(await codeOfSync(() => j.status("job_own_0001", scope("sec_a")))).toBe("not_found");
+  // Cancel: another sector's request does not reach the job; the server's own stop (no scope) does, so a paused
+  // sector's running job can still be stopped.
+  const killed: string[] = [];
+  Reflect.get(j, "running").set("job_sector_a", { kill: () => killed.push("job_sector_a") });
   expect(j.cancel("job_sector_a", scope("sec_b"))).toEqual({ canceled: false });
+  expect(killed).toEqual([]);
+  expect(j.cancel("job_sector_a", scope("sec_a"))).toEqual({ canceled: true });
+  expect(j.cancel("job_sector_a")).toEqual({ canceled: true });
+  expect(killed).toEqual(["job_sector_a", "job_sector_a"]);
 });
 
-test("the agent's browser answers only the scope that opened it", async () => {
+test("a sector removes only its own secret; the server's delete (no scope) removes it from every vault", async () => {
+  const { store, add } = await storeAt(fresh("home"));
+  for (const p of [agent, inSector("sec_a"), inSector("sec_b")]) await add(p, "TOKEN", "token-value");
+  const has = (p: Principal) => store.list(p).some((x) => x.name === "TOKEN");
+  expect(store.remove(inSector("sec_a"), "TOKEN")).toEqual({ removed: true });
+  expect([has(agent), has(inSector("sec_a")), has(inSector("sec_b"))]).toEqual([true, false, true]);
+  expect(store.removeEverywhere(agent, "TOKEN")).toEqual({ removed: true });
+  expect([has(agent), has(inSector("sec_a")), has(inSector("sec_b"))]).toEqual([false, false, false]);
+  expect(store.removeEverywhere(agent, "TOKEN")).toEqual({ removed: false });
+});
+
+/** A browser with one open session and the given launches in progress, without Chrome. */
+function fakeBrowser(open: Principal | null, launching: Principal | null = null) {
   const browser = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
-  const session = { agent: inSector("sec_a"), policy: { driver: "agent" }, lock: Promise.resolve() };
-  Object.assign(browser, { sessions: new Map([[agent.id, session]]), starting: new Map(), opts: {} });
+  const applied: unknown[] = [];
+  const session = {
+    agent: open,
+    policy: { driver: "agent" },
+    lock: Promise.resolve(),
+    pages: [{ sessionId: "s" }],
+    active: 0,
+    signal: null,
+    unwinding: new Set(),
+    cdp: { send: async () => ({}), closed: false },
+    stream: null,
+    view: 0,
+    blocked: [],
+    op: null,
+  };
+  Object.assign(browser, {
+    sessions: new Map(open ? [[agent.id, session]] : []),
+    starting: new Map(launching ? [[agent.id, new Promise(() => {})]] : []),
+    launching: new Map(launching ? [[agent.id, launching]] : []),
+    opts: { opTimeoutMs: 5_000 },
+    setPolicy: (_s: unknown, policy: unknown) => applied.push(policy),
+  });
   const handle = (op: string, p: Principal, args: unknown = {}) =>
     codeOf(
       (Reflect.get(browser, "handle") as (...a: unknown[]) => Promise<unknown>).call(
@@ -280,10 +332,54 @@ test("the agent's browser answers only the scope that opened it", async () => {
         () => true,
       ),
     );
+  return { browser, session, applied, handle };
+}
+
+test("the agent's browser answers only the scope that opened it; the person's and the server's control reach it", async () => {
+  const { handle, applied } = fakeBrowser(inSector("sec_a"));
   expect(await handle("browser.inspect", inSector("sec_b"), { action: "click" })).toBe("not_allowed");
-  expect(await handle("browser.policy", agent, { policy: {} })).toBe("not_allowed");
+  expect(await handle("browser.open", agent, { url: "https://x.test", policy: {} })).toBe("not_allowed");
+  expect(await handle("browser.policy", inSector("sec_b"), { policy: {} })).toBe("not_allowed");
+  expect(await handle("live_view.stop", inSector("sec_b"), {})).toBe("not_allowed");
   expect(await handle("browser.close", inSector("sec_b"), { driver: "agent" })).toBe("not_allowed");
+  // Without a scope: the site rules and who drives, and the live view, reach the sector's browser.
+  expect(await handle("browser.policy", agent, { policy: { driver: "person" } })).toBe("went");
+  expect(applied).toEqual([{ driver: "person" }]);
+  expect(await handle("live_view.stop", agent, {})).toBe("went");
+  // A browser still launching counts with the scope that launches it.
+  const launching = fakeBrowser(null, inSector("sec_a"));
+  expect(await launching.handle("browser.close", inSector("sec_b"), { driver: "agent" })).toBe("not_allowed");
+  expect(await launching.handle("browser.inspect", agent, { action: "click" })).toBe("not_allowed");
 });
+
+test("an action on an open browser uses that request's allowlist and folders, not the launch's", async () => {
+  const wide = inSector("sec_a", { secretAllowlist: ["API"], folders: ["/srv/shared"] });
+  const narrow = inSector("sec_a");
+  const { browser, session } = fakeBrowser(wide);
+  const seen: (Principal | null)[] = [];
+  Object.assign(browser, {
+    session: async () => session,
+    holding: (_s: unknown, fn: () => unknown) => fn(),
+    act: async (s: { agent: Principal }) => {
+      seen.push(s.agent);
+      return { ok: true, url: "", title: "" };
+    },
+    withEvidence: async (_s: unknown, r: unknown) => r,
+    forAgent: async (_s: unknown, r: unknown) => r,
+  });
+  const act = Reflect.get(browser, "handle") as (...a: unknown[]) => Promise<unknown>;
+  await act.call(
+    browser,
+    "browser.act",
+    narrow,
+    { action: "type_secret", name: "API", policy: {} },
+    () => true,
+  );
+  expect(seen).toEqual([narrow]);
+  expect(session.agent).toEqual(narrow);
+});
+
+const live = () => new AbortController().signal;
 
 test("an idempotency key returns the first success, on disk, and refuses other arguments", async () => {
   const at = { scope: "workspace_1/sec_a", agentId: agent.id, op: "staging.promote", key: "step_000001" };
@@ -291,26 +387,117 @@ test("an idempotency key returns the first success, on disk, and refuses other a
   let runs = 0;
   const run = async () => ({ n: ++runs });
   const ledger = new OpLedger(home);
-  expect(await ledger.once(at, { stagingId: "staging-aaaaaa" }, run)).toEqual({ n: 1 });
-  expect(await ledger.once(at, { stagingId: "staging-aaaaaa" }, run)).toEqual({ n: 1 });
+  const args = { stagingId: "staging-aaaaaa" };
+  expect(await ledger.once(at, args, live(), run)).toEqual({ n: 1 });
+  expect(await ledger.once(at, args, live(), run)).toEqual({ n: 1 });
   // A runner that restarted reads the answer from disk.
-  expect(await new OpLedger(home).once(at, { stagingId: "staging-aaaaaa" }, run)).toEqual({ n: 1 });
-  expect(await codeOf(ledger.once(at, { stagingId: "staging-bbbbbb" }, run))).toBe("bad_request");
+  expect(await new OpLedger(home).once(at, args, live(), run)).toEqual({ n: 1 });
+  expect(await codeOf(ledger.once(at, { stagingId: "staging-bbbbbb" }, live(), run))).toBe("bad_request");
   // The same key in another sector is another request.
-  expect(
-    await ledger.once({ ...at, scope: "workspace_1/sec_b" }, { stagingId: "staging-aaaaaa" }, run),
-  ).toEqual({
-    n: 2,
-  });
+  expect(await ledger.once({ ...at, scope: "workspace_1/sec_b" }, args, live(), run)).toEqual({ n: 2 });
   // Two at once run once; a failure is not kept, so a retry runs again.
   const slow = { ...at, key: "step_000002" };
-  const pair = await Promise.all([ledger.once(slow, {}, run), ledger.once(slow, {}, run)]);
+  const pair = await Promise.all([ledger.once(slow, {}, live(), run), ledger.once(slow, {}, live(), run)]);
   expect(pair).toEqual([{ n: 3 }, { n: 3 }]);
   const failing = { ...at, key: "step_000003" };
-  expect(
-    await codeOf(ledger.once(failing, {}, async () => Promise.reject(new RunnerError("internal", "x")))),
-  ).toBe("internal");
-  expect(await ledger.once(failing, {}, run)).toEqual({ n: 4 });
+  const fail = async () => Promise.reject(new RunnerError("internal", "x"));
+  expect(await codeOf(ledger.once(failing, {}, live(), fail))).toBe("internal");
+  expect(await ledger.once(failing, {}, live(), run)).toEqual({ n: 4 });
+});
+
+test("an answer older than the retention runs again, without a restart", async () => {
+  const home = fresh("ledger");
+  let now = Date.now();
+  const ledger = new OpLedger(home, () => now);
+  const at = { scope: "", agentId: agent.id, op: "validate.run", key: "step_000001" };
+  let runs = 0;
+  const run = async () => ({ n: ++runs });
+  expect(await ledger.once(at, {}, live(), run)).toEqual({ n: 1 });
+  expect(await ledger.once(at, {}, live(), run)).toEqual({ n: 1 });
+  now += LEDGER_KEEP_MS + 60_000;
+  const [file] = readdirSync(home);
+  utimesSync(
+    join(home, file as string),
+    new Date(now - LEDGER_KEEP_MS - 1000),
+    new Date(now - LEDGER_KEEP_MS - 1000),
+  );
+  expect(await ledger.once(at, {}, live(), run)).toEqual({ n: 2 });
+});
+
+test("a caller that leaves a shared run does not stop it for the others; a run all callers left is not kept", async () => {
+  const home = fresh("ledger");
+  const ledger = new OpLedger(home);
+  const at = { scope: "workspace_1/sec_a", agentId: agent.id, op: "validate.run", key: "step_000001" };
+  let release: () => void = () => {};
+  const signals: AbortSignal[] = [];
+  const validation = async ({ signal }: LedgerRun) => {
+    signals.push(signal);
+    await new Promise<void>((r) => {
+      release = r;
+      signal.addEventListener("abort", () => r(), { once: true });
+    });
+    return { outcome: signal.aborted ? "canceled" : "passed" };
+  };
+  const first = new AbortController();
+  const one = codeOf(ledger.once(at, {}, first.signal, validation));
+  const two = ledger.once(at, {}, live(), validation);
+  first.abort();
+  expect(await one).toBe("canceled");
+  expect(signals[0]?.aborted).toBe(false);
+  release();
+  expect(await two).toEqual({ outcome: "passed" });
+  // Every caller leaves: the run stops, and its `canceled` is not the key's answer, even after a restart.
+  const again = { ...at, key: "step_000002" };
+  const a = new AbortController();
+  const b = new AbortController();
+  const both = [
+    codeOf(ledger.once(again, {}, a.signal, validation)),
+    codeOf(ledger.once(again, {}, b.signal, validation)),
+  ];
+  a.abort();
+  b.abort();
+  expect(await Promise.all(both)).toEqual(["canceled", "canceled"]);
+  await Bun.sleep(5);
+  expect(signals.at(-1)?.aborted).toBe(true);
+  const fresh2 = new OpLedger(home);
+  const ran = fresh2.once(again, {}, live(), validation);
+  await Bun.sleep(5);
+  release();
+  expect(await ran).toEqual({ outcome: "passed" });
+});
+
+test("a promote or discard whose answer was not kept answers the same on a retry with its key", async () => {
+  const home = fresh("home");
+  const ledgerDir = fresh("ledger");
+  const ledger = new OpLedger(ledgerDir);
+  const access = accessWith();
+  const a = opContext(inSector("sec_a"), sandboxOff(), { access });
+  const { stagingId } = stagingCreateOp(a, {}, home);
+  stagingWriteOp(a, { stagingId, path: "app.txt", content: "new", encoding: "utf8" }, home);
+  const at = { scope: "workspace_1/sec_a", agentId: agent.id, op: "staging.promote", key: "step_000001" };
+  // The op commits, then the answer cannot be written (the ledger folder turned read-only).
+  const unwritable = (run: (r: LedgerRun) => unknown) => async (r: LedgerRun) => {
+    const out = await run(r);
+    chmodSync(ledgerDir, 0o500);
+    return out;
+  };
+  const promote = async (r: LedgerRun) => stagingPromoteOp(a, { stagingId }, home, r.resumed);
+  expect(await codeOf(ledger.once(at, { stagingId }, live(), unwritable(promote)))).not.toBe("went");
+  chmodSync(ledgerDir, 0o700);
+  expect(readFileSync(join(access.agentRoot(inSector("sec_a")), "app.txt"), "utf8")).toBe("new");
+  expect(await ledger.once(at, { stagingId }, live(), promote)).toEqual({
+    status: "promoted",
+    promoted: ["app.txt"],
+    rolledBack: [],
+    conflicts: [],
+  });
+  const gone = { ...at, op: "staging.discard", key: "step_000002" };
+  const discard = async (r: LedgerRun) => stagingDiscardOp(a, { stagingId }, home, r.resumed);
+  expect(await codeOf(ledger.once(gone, { stagingId }, live(), unwritable(discard)))).not.toBe("went");
+  chmodSync(ledgerDir, 0o700);
+  expect(await ledger.once(gone, { stagingId }, live(), discard)).toEqual({ discarded: true });
+  // Without the key's record, a promote of a spent staging is not mistaken for that answer.
+  expect(await codeOfSync(() => stagingDiscardOp(a, { stagingId }, home))).toBe("not_found");
 });
 
 test("staging over a sector folder: stage, diff, promote and discard; protected paths and other sectors refused", async () => {
@@ -433,4 +620,48 @@ test.if(validatorOn)(
     ]);
     expect(existsSync(join(root, "x"))).toBe(false);
   },
+);
+
+const sandbox = await realSandbox();
+const sandboxOn = sandbox.status().state === "on";
+
+test("where the sandbox is required, the sector sandbox test runs", () => {
+  if (process.env.VANR_SANDBOX_REQUIRED !== "1") return;
+  expect(sandbox.status().state).toBe("on");
+});
+
+test.if(sandboxOn)(
+  "with the work folder outside the home, a sandboxed command reads only its own folders in it",
+  async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "i253b11-workdir-"));
+    try {
+      const access = accessWith([], workDir);
+      const home = fresh("home");
+      const ctx = (p: Principal) => opContext(p, sandbox, { access, policy: defaultPolicyContext(home) });
+      const b = access.agentRoot(inSector("sec_b"));
+      writeFileSync(join(b, "customers.txt"), "SECTOR-B-ONLY");
+      const own = await execOp(ctx(inSector("sec_a")), {
+        command: "echo mine > mine.txt && cat mine.txt",
+        timeoutSeconds: 30,
+      });
+      expect(own.stdout).toBe("mine\n");
+      // The way to its own folder shows its own parents only: no other sector, no file of one.
+      for (const [who, path, hidden] of [
+        [inSector("sec_a"), join(b, "customers.txt"), "SECTOR-B-ONLY"],
+        [inSector("sec_a"), join(workDir, ".sectors", "workspace_1"), "sec_b"],
+        [agent, join(b, "customers.txt"), "SECTOR-B-ONLY"],
+        [agent, join(workDir, ".sectors"), "workspace_1"],
+      ] as const) {
+        const r = await execOp(ctx(who), {
+          command: `cat ${path} || ls -A ${path}; echo END`,
+          timeoutSeconds: 30,
+        });
+        expect(r.stdout).toContain("END");
+        expect(r.stdout).not.toContain(hidden);
+      }
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  },
+  60_000,
 );

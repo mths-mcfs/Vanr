@@ -442,6 +442,18 @@ export class SecretStore {
   }
 
   /**
+   * The server's own delete (no scope: it also reaches a paused or archived sector): the name goes out of the
+   * agent's vault and out of every sector vault it has.
+   */
+  removeEverywhere(agent: AgentRef, name: string): { removed: boolean } {
+    const own = { id: agent.id, handle: agent.handle };
+    let removed = this.remove(own, name).removed;
+    for (const scope of this.sectorsOf(agent))
+      removed = this.remove({ ...own, scope }, name).removed || removed;
+    return { removed };
+  }
+
+  /**
    * The values a request may use (a command's variables and files, the browser's typing): in a sector, only the
    * entries its allowlist names, none when the list is empty.
    */

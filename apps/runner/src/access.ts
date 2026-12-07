@@ -373,6 +373,14 @@ export class Access {
   }
 
   /**
+   * The work folder by its real path. An agent process gets it denied for reading, with only its own folders
+   * open inside it: the other agents' folders and every sector's stay out of reach, wherever the work folder is.
+   */
+  workRoot(): string {
+    return real(this.get().workDir);
+  }
+
+  /**
    * The agent's folder in the work folder (created the first time), by its real path: the one root every op
    * starts from (the ops on files, the secret files, the sandbox's folders, the jobs). A work folder that is a
    * link is the person's choice, and its target is the work folder; a link that leads nowhere fails here.

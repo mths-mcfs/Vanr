@@ -29,6 +29,7 @@ import {
   TERMINAL_ROWS_MAX,
   TERMINAL_ROWS_MIN,
   type TerminalState,
+  VALIDATE_RUN_DEFAULT_SECONDS,
   type ValidateRunResult,
 } from "@vanr/engine/runner-protocol";
 import { plainTerminal } from "@vanr/engine/terminal";
@@ -265,7 +266,8 @@ export async function execOp(
         readable: [...folders, ...extraReadable],
         writable: args.writable ?? folders,
         liberated: folders.slice(1),
-        denyRead: args.denyRead,
+        // Without an agent the root is the work folder itself, already the whole reach.
+        denyRead: [...(args.denyRead ?? []), ...(ctx.agent ? [ctx.access.workRoot()] : [])],
         denyWrite: args.denyWrite,
         domains: domainsFor(network),
         network,
@@ -710,7 +712,7 @@ export async function validateRunOp(
     secretMasks: run.masks,
     env: args.env,
     assertions: args.assertions,
-    timeoutMs: (args.timeoutSeconds ?? 120) * 1000,
+    timeoutMs: (args.timeoutSeconds ?? VALIDATE_RUN_DEFAULT_SECONDS) * 1000,
     signal: ctx.signal,
   });
   const { sha256, files, bytes, intact, excluded } = r.snapshot;
@@ -791,15 +793,19 @@ export function stagingDiffOp(
 
 /**
  * Finishes a promote the runner was stopped in the middle of; when that undid it (or there was none), promotes.
- * Every staged path is checked again first: the work folder may have changed since it was staged.
+ * Every staged path is checked again first: the work folder may have changed since it was staged. `resumed`: a
+ * keyed retry whose first run may have completed without its answer being kept; that answer comes back.
  */
 export function stagingPromoteOp(
   ctx: OpContext,
   args: { stagingId: string },
   home: string,
+  resumed = false,
 ): StagingPromoteResult {
   ctx.access.requireActive();
   const staging = openStaging(ctx, home, args.stagingId);
+  const done = resumed ? staging.committed() : null;
+  if (done) return done;
   const recovered = staging.recover();
   if (recovered && recovered.status !== "rolled_back") return recovered;
   for (const entry of staging.manifest()) stageable(ctx, staging, entry.path);
@@ -807,12 +813,21 @@ export function stagingPromoteOp(
   return staging.promote({ signal: ctx.signal });
 }
 
+/** `resumed`: a keyed retry whose first run may have removed the staging already; then it is discarded. */
 export function stagingDiscardOp(
   ctx: OpContext,
   args: { stagingId: string },
   home: string,
+  resumed = false,
 ): { discarded: true } {
   ctx.access.requireActive();
-  openStaging(ctx, home, args.stagingId).discard();
+  let staging: StagingWorkspace;
+  try {
+    staging = openStaging(ctx, home, args.stagingId);
+  } catch (err) {
+    if (resumed && err instanceof RunnerError && err.code === "not_found") return { discarded: true };
+    throw err;
+  }
+  staging.discard();
   return { discarded: true };
 }

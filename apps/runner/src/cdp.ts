@@ -508,6 +508,15 @@ const CDP_EVENTS = {
 
 const personDriving = () => new RunnerError("person_driving", "A person has control of this browser");
 
+/**
+ * The person's and the server's control of a browser, sent without a scope: a close by a person, the site rules
+ * and who drives (`browser.policy`) and the live view.
+ */
+function isControl(op: RunnerOp, args: unknown, agent: Principal): boolean {
+  if (op === "browser.close") return (args as OpArgs<"browser.close">).driver !== "agent";
+  return !agent.scope && (op === "browser.policy" || op.startsWith("live_view."));
+}
+
 /** The agent's browser is open in another scope (a sector, or outside one): this request does not touch it. */
 function sameScope(open: Principal, asked: Principal) {
   if (scopeKey(open.scope) !== scopeKey(asked.scope))
@@ -541,6 +550,8 @@ export class CdpBrowser implements BrowserDriver {
   private readonly sessions = new Map<string, Session>();
   /** Chrome starting: whoever asks for the session meanwhile waits for the same one, instead of opening another on the same profile. */
   private readonly starting = new Map<string, Promise<Session>>();
+  /** Who is launching each browser in `starting`: its scope counts before the session exists. */
+  private readonly launching = new Map<string, Principal>();
   private closing = false;
 
   constructor(private readonly opts: CdpBrowserOptions) {}
@@ -553,11 +564,12 @@ export class CdpBrowser implements BrowserDriver {
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (signal?.aborted) throw canceled();
-    // One browser per agent, bound to the scope that opened it: a request from another sector (or from outside
-    // one) neither drives it nor reads it. Only a person's close reaches it from anywhere.
-    const open = this.sessions.get(agent.id);
-    const personClose = op === "browser.close" && (args as OpArgs<"browser.close">).driver !== "agent";
-    if (open && !personClose) sameScope(open.agent, agent);
+    // One browser per agent, bound to the scope that opened it: a request from another sector neither drives it
+    // nor reads it. The person's and the server's control (a close by a person, the site rules and who drives,
+    // the live view, all sent without a scope) reaches it from anywhere.
+    const open = this.sessions.get(agent.id)?.agent ?? this.launching.get(agent.id);
+    const control = isControl(op, args, agent);
+    if (open && !control) sameScope(open, agent);
     switch (op) {
       case "browser.close": {
         // The agent does not close a browser a person took over; the person (without `driver`) closes it.
@@ -588,7 +600,7 @@ export class CdpBrowser implements BrowserDriver {
       }
       case "live_view.start": {
         const a = args as OpArgs<"live_view.start">;
-        const s = await this.session(agent, send, a.policy);
+        const s = await this.session(agent, send, a.policy, control);
         // Aborted while the browser started: the stream does not start (the browser stays open).
         if (signal?.aborted) throw canceled();
         if (a.view !== undefined) s.view = a.view;
@@ -623,6 +635,9 @@ export class CdpBrowser implements BrowserDriver {
           if (signal?.aborted) throw canceled();
           // The person took over after the server checked: the action does not happen (the server waits for them to hand it back).
           if (s.policy.driver === "person") throw personDriving();
+          // The secrets and folders this action may use are this request's (a sector narrowed since the launch
+          // narrows the open browser too).
+          s.agent = agent;
           this.setPolicy(s, policy);
 
           const work = () =>
@@ -759,22 +774,27 @@ export class CdpBrowser implements BrowserDriver {
     agent: Principal,
     send: (frame: RunnerFrame) => boolean,
     policy: BrowserPolicy,
+    control = false,
   ): Promise<Session> {
     if (this.closing) throw canceled();
     const live = this.sessions.get(agent.id);
     if (live && !live.cdp.closed) {
-      sameScope(live.agent, agent);
+      if (!control) sameScope(live.agent, agent);
       live.send = send;
       return live;
     }
     let start = this.starting.get(agent.id);
     if (!start) {
-      start = this.launch(agent, send, policy).finally(() => this.starting.delete(agent.id));
+      start = this.launch(agent, send, policy).finally(() => {
+        this.starting.delete(agent.id);
+        this.launching.delete(agent.id);
+      });
       this.starting.set(agent.id, start);
+      this.launching.set(agent.id, agent);
     }
     const s = await start;
     if (this.closing) throw canceled();
-    sameScope(s.agent, agent);
+    if (!control) sameScope(s.agent, agent);
     s.send = send;
     return s;
   }

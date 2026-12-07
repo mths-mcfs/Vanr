@@ -1,6 +1,6 @@
 // The runner hub on real runner sockets: a Bun server registers each connection under its runner id, and
 // the test plays the runner, reading the `request` frames and answering through the hub.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
 import {
   INTERACTIVE_TERMINAL_FEATURE,
@@ -10,6 +10,7 @@ import {
   VALIDATE_RUN_FEATURE,
 } from "@vanr/engine/runner-protocol";
 import {
+  defaultDeadlineMs,
   RunnerCallError,
   RunnerHub,
   type RunnerSocket,
@@ -819,16 +820,19 @@ describe("runner hub", () => {
 // A runner that lacks a capability would drop the sector scope (it does not know the field) or the op: the request
 // never goes out to it.
 describe("sector scope and capabilities over wire v2", () => {
-  const sector = {
-    frame: { workspaceId: "w1", sectorId: "sec_a", secretAllowlist: ["API"], folders: ["/srv/shared"] },
-  } as AuthorizedSectorScope;
+  const frame = { workspaceId: "w1", sectorId: "sec_a", secretAllowlist: ["API"], folders: ["/srv/shared"] };
+  const scopeFor = (runnerId: string, agentId = "a1", f: object = frame) =>
+    ({ frame: f, agentId, runnerId }) as AuthorizedSectorScope;
+  const sector = scopeFor("new-runner");
   const lia = { id: "a1", handle: "lia" };
 
   test("a runner without the capabilities gets no sector request, no validation and no staging", async () => {
     const r = await runner("old-runner");
     try {
       const refused = [
-        failure(hub.call("old-runner", "exec", { command: "ls" }, { agent: lia, sector })),
+        failure(
+          hub.call("old-runner", "exec", { command: "ls" }, { agent: lia, sector: scopeFor("old-runner") }),
+        ),
         failure(hub.call("old-runner", "validate.run", { argv: ["true"] }, { agent: lia })),
         failure(hub.call("old-runner", "staging.promote", { stagingId: "staging-abcdef" }, { agent: lia })),
       ];
@@ -878,6 +882,92 @@ describe("sector scope and capabilities over wire v2", () => {
       hub.onResult(socketOf("new-runner"), { id: frames[1]?.id as string, ok: true, data: {} });
       await plain;
     } finally {
+      r.ws.close();
+    }
+  });
+
+  test("a request the runner would drop, or a scope checked for another agent or runner, never goes out", async () => {
+    const r = await runner("strict-runner", [
+      SECTOR_SCOPE_FEATURE,
+      VALIDATE_RUN_FEATURE,
+      STAGING_OVERLAY_FEATURE,
+    ]);
+    try {
+      const promote = { stagingId: "staging-abcdef" };
+      const refused = [
+        hub.call("strict-runner", "staging.promote", promote, { agent: lia, idempotencyKey: "fixed" }),
+        hub.call("strict-runner", "exec", { command: "ls" }, { agent: lia, idempotencyKey: "step-000001" }),
+        hub.call(
+          "strict-runner",
+          "exec",
+          { command: "ls" },
+          { agent: lia, sector: scopeFor("other-runner") },
+        ),
+        hub.call(
+          "strict-runner",
+          "exec",
+          { command: "ls" },
+          {
+            agent: { id: "a2", handle: "bob" },
+            sector: scopeFor("strict-runner"),
+          },
+        ),
+        hub.call(
+          "strict-runner",
+          "exec",
+          { command: "ls" },
+          {
+            agent: lia,
+            sector: scopeFor("strict-runner", "a1", {
+              ...frame,
+              folders: Array.from({ length: 201 }, (_, i) => `/f${i}`),
+            }),
+          },
+        ),
+        hub.call(
+          "strict-runner",
+          "exec",
+          { command: "ls" },
+          {
+            agent: lia,
+            sector: scopeFor("strict-runner", "a1", {
+              ...frame,
+              secretAllowlist: Array.from({ length: 201 }, (_, i) => `S${i}`),
+            }),
+          },
+        ),
+      ];
+      for (const out of await Promise.all(refused.map(failure))) expect(out.code).toBe("bad_request");
+      await Bun.sleep(20);
+      expect(r.frames).toEqual([]);
+    } finally {
+      r.ws.close();
+    }
+  });
+
+  test("a validation's deadline is its own time limit plus room for the snapshot and the answer", () => {
+    expect(defaultDeadlineMs("exec", {})).toBe(60_000);
+    expect(defaultDeadlineMs("validate.run", { argv: ["true"] })).toBe(135_000);
+    expect(defaultDeadlineMs("validate.run", { argv: ["true"], timeoutSeconds: 90 })).toBe(105_000);
+    expect(defaultDeadlineMs("validate.run", { argv: ["true"], timeoutSeconds: 9_999 })).toBe(615_000);
+  });
+
+  test("hub.call arms a validation's deadline from its own time limit", async () => {
+    const r = await runner("deadline-runner", [VALIDATE_RUN_FEATURE]);
+    const timer = spyOn(globalThis, "setTimeout");
+    try {
+      const call = hub.call(
+        "deadline-runner",
+        "validate.run",
+        { argv: ["true"], timeoutSeconds: 90 },
+        { agent: lia },
+      );
+      const [request] = await r.until(1);
+      expect(timer.mock.calls.some((c) => c[1] === 105_000)).toBe(true);
+      hub.onResult(socketOf("deadline-runner"), { id: request?.id as string, ok: true, data: {} });
+      await call;
+    } finally {
+      timer.mockRestore();
       r.ws.close();
     }
   });

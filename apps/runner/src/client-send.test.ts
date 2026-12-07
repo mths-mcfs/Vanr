@@ -550,6 +550,12 @@ test("property: a request aborted at any point of waiting has no effect and no a
         removed.push(name);
         return { removed: true };
       },
+      // The server's delete without a scope: the same sync effect, across the agent's vaults.
+      removeEverywhere: (_a: unknown, name: string) => {
+        effectAt = points;
+        removed.push(name);
+        return { removed: true };
+      },
     };
     const policy = defaultPolicyContext(home);
     const cases = [

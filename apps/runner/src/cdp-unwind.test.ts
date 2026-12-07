@@ -16,7 +16,11 @@ function browserWithOneSession(timeout = 60_000) {
     unwinding: new Set(),
     cdp: { send: async () => ({}) },
   };
-  Object.assign(b, { sessions: new Map([[agent.id, session]]), opts: { opTimeoutMs: timeout } });
+  Object.assign(b, {
+    sessions: new Map([[agent.id, session]]),
+    launching: new Map(),
+    opts: { opTimeoutMs: timeout },
+  });
   const calls: string[] = [];
   let hang: () => void = () => {};
   let entered: () => void = () => {};

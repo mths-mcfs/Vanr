@@ -348,6 +348,9 @@ const agentRef = z.object({ id: z.string().max(64), handle: z.string().max(64) }
 export type AgentRef = z.infer<typeof agentRef>;
 
 const SCOPE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** Caps of a sector scope, the same as the sectors service's: a sector past them gets no scope at all. */
+export const MAX_SECTOR_SECRETS = 200;
+export const MAX_SECTOR_FOLDERS = 200;
 
 /**
  * The sector a request runs for, as the server authorized it (never taken from an op's arguments). Every
@@ -358,8 +361,8 @@ const SCOPE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const sectorScope = z.object({
   workspaceId: z.string().regex(SCOPE_ID),
   sectorId: z.string().regex(SCOPE_ID),
-  secretAllowlist: z.array(z.string().min(1).max(100)).max(100).default([]),
-  folders: z.array(z.string().min(1).max(1024)).max(100).default([]),
+  secretAllowlist: z.array(z.string().min(1).max(200)).max(MAX_SECTOR_SECRETS).default([]),
+  folders: z.array(z.string().min(1).max(1024)).max(MAX_SECTOR_FOLDERS).default([]),
 });
 export type SectorScope = z.infer<typeof sectorScope>;
 
@@ -437,6 +440,10 @@ export const serverFrame = z.discriminatedUnion("type", [
 export type ServerFrame = z.infer<typeof serverFrame>;
 
 // ---- ops ----
+
+/** `validate.run`'s time limit when the request names none, and the most it may name. */
+export const VALIDATE_RUN_DEFAULT_SECONDS = 120;
+export const VALIDATE_RUN_MAX_SECONDS = 600;
 
 /** A staging's id, as the runner names its folder. */
 export const STAGING_ID_RE = /^staging-[A-Za-z0-9]{6}$/;
@@ -624,7 +631,7 @@ export const opArgs = {
       )
       .max(20)
       .optional(),
-    timeoutSeconds: z.number().int().min(1).max(600).optional(),
+    timeoutSeconds: z.number().int().min(1).max(VALIDATE_RUN_MAX_SECONDS).optional(),
   }),
   /** A new staging over the agent's folder (or `path`, one of its folders). */
   "staging.create": z.object({ path: z.string().min(1).max(1024).optional() }),

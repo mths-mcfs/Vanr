@@ -800,8 +800,12 @@ export class Jobs {
     return { lines: lines.slice(-n), truncated: lines.length > n };
   }
 
+  /**
+   * A sector's request cancels only that sector's jobs. Without a scope it is the server's own stop (a paused
+   * sector, a canceled assignment): it reaches the job whatever scope started it.
+   */
   cancel(jobId: string, scope?: Principal["scope"]): { canceled: boolean } {
-    if (!this.ownedBy(jobId, scope)) return { canceled: false };
+    if (scope && !this.ownedBy(jobId, scope)) return { canceled: false };
     const r = this.running.get(jobId);
     if (r) {
       r.kill();
@@ -888,7 +892,8 @@ export class Jobs {
       readable: [...folders, ...(cli?.read ?? [])],
       writable: [...folders, ...(cli?.write ?? [])],
       liberated: folders.slice(1),
-      denyRead: cli?.denyRead ?? [],
+      // Only the agent's own folders stay readable inside the work folder.
+      denyRead: [...(cli?.denyRead ?? []), this.opts.access.workRoot()],
       denyWrite: cli?.denyWrite ?? [],
       runnerInner: { read: [], write: cli?.innerWrite ?? [] },
       domains: [...domainsFor(network), ...(args.executor === "shell" ? [] : CLI_DOMAINS[args.executor])],

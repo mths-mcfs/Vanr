@@ -516,6 +516,18 @@ export class StagingWorkspace {
     });
   }
 
+  /**
+   * The answer of the last promote when it completed: what a retry of that same promote gets back (a completed
+   * promote leaves nothing for `recover`). `null` when no promote completed.
+   */
+  committed(): PromoteResult | null {
+    const records = this.journal().read();
+    const begin = records.find((r) => r.t === "begin");
+    const end = records.findLast((r) => r.t === "end");
+    if (begin?.t !== "begin" || end?.t !== "end" || end.status !== "promoted") return null;
+    return { status: "promoted", promoted: begin.changes.map((c) => c.path), rolledBack: [], conflicts: [] };
+  }
+
   /** Deletes the staging folder. Refused while a promote is unfinished. */
   discard(): void {
     const gone = `${this.dir}.discarded-${randomBytes(8).toString("hex")}`;
