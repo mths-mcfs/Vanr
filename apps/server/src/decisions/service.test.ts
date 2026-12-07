@@ -515,12 +515,17 @@ describe("resolving", () => {
     };
     const strict = await ask(false);
     const free = await ask(true);
+    const padded = await ask(false);
     const { ports } = recordingPorts();
     const answer = (id: string, choice: string) =>
       resolveDecision(server.deps, ports, people.bia, id, { outcome: "resolved", choice, note: null });
     expect(await status(answer(strict.id, "FedEx"))).toBe("400:invalid_request");
     expect(await status(answer(strict.id, "UPS"))).toBe(200);
     expect(await status(answer(free.id, "FedEx"))).toBe(200);
+    // A direct call saves and wakes with the option it matched, not the padding around it.
+    expect((await answer(padded.id, " UPS ")).resolution?.choice).toBe("UPS");
+    const [wake] = (await eventsOf(DECISION_RESOLVED)).filter((e) => e.subjectId === padded.id);
+    expect(wake?.payload).toMatchObject({ choice: "UPS" });
   });
 
   test("an item outside a process run queues no wake intent; a precedent needs a sector", async () => {

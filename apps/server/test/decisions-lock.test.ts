@@ -8,7 +8,8 @@
 // With VANR_TEST_DROP_LOCKS=1 the same double leaves the locks out: the CI postgres job runs that mode too and
 // expects each to fail on its outcome, which proves it catches a missing lock: the item's row lock
 // (LOCK_OUTCOME_MISMATCH(decision-resolve)), the agent's under an approval's decision (decision-owner) and the
-// workspace's against a role change (decision-role). These run only in the CI postgres job.
+// workspace's against a role change (decision-role) and against the owner rejoining (decision-rejoin). These run
+// only in the CI postgres job.
 import { describe, expect, test } from "bun:test";
 import type { ActorRef } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
@@ -28,7 +29,7 @@ import {
   settleApprovalItem,
 } from "../src/decisions/service";
 import { conflict, HttpError } from "../src/http";
-import { changeRole } from "../src/members";
+import { changeRole, joinWorkspace } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
@@ -369,6 +370,54 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
     });
   }, 60_000);
 
+  test("forced: an approval's decision waits on the workspace's row lock, so the owner rejoining first refuses the fallback admin", async () => {
+    await withServer("dec_rejoin", async (server, admin, { me }) => {
+      // The agent's owner left, so the admin Dani decides for it until Zed comes back.
+      const zed = await signedIn(server, "Zed", "zed@dec-rejoin.test");
+      const dani = await memberOf(server, me.workspaceId, "Dani", "dani@dec-rejoin.test", "admin");
+      const daniMember: WorkspaceMember = {
+        workspaceId: me.workspaceId,
+        userId: dani.user.id,
+        role: "admin",
+        handle: "dani",
+      };
+      const { approval, item } = await approvalOf(server, { ...me, userId: zed.user.id });
+      const { ports } = recordingPorts();
+      // A holds right after locking the workspace to admit Zed. With the lock B waits for A, then reads Zed as a
+      // member and refuses Dani; without it, B reads the members from before A and approves.
+      const run = await forcedPair(
+        admin,
+        "decision-rejoin",
+        "select",
+        (side, hooks) => {
+          const db = instrumented(server.deps.db, hooks);
+          if (side === "B")
+            return settled(
+              side,
+              resolveDecision({ ...server.deps, db }, ports, daniMember, item.id, approve),
+            );
+          const input = {
+            workspaceId: me.workspaceId,
+            userId: zed.user.id,
+            name: "Zed",
+            role: "member" as const,
+          };
+          return joinWorkspace(db, input).then(() => "A:joined");
+        },
+        { match: '"workspaces"' },
+      );
+      expect(run.aPids[0]).not.toBe(run.bPids[0]);
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.approvals)
+        .where(eq(schema.approvals.id, approval.id));
+      const got = { results: [run.a, run.b], approval: String(row?.status) };
+      const want = { results: ["A:joined", "B:403"], approval: "pending" };
+      outcome("decision-rejoin", got, want);
+      expect(got).toEqual(want);
+    });
+  }, 60_000);
+
   test("the queue and the approval's own route at once take the same lock order: one wins, the other gets 409, no deadlock", async () => {
     await withServer("dec_order", async (server, admin, { me }) => {
       const { approval, item } = await approvalOf(server, me);
@@ -389,21 +438,23 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
           if (!next) throw conflict("approval.already_resolved", "Already decided");
           await settleApprovalItem(tx, next, at);
         });
-      // A (the queue) holds right after its first lock; B (the card) runs until it writes the item. In opposite
-      // orders B waits on A's item while A waits on B's approval: a deadlock.
+      // A (the card) holds right after deciding the approval, before it writes the item; B (the queue) runs until
+      // it decides the approval too. In the same order B waits on A's approval and then reads it decided; if the
+      // queue took the item before the approval, A would wait on B's item while B waits on A's approval: a
+      // deadlock.
       const run = await forcedPair(
         admin,
         "approval-order",
-        "select",
+        "update",
         (side, hooks) => {
           const db = instrumented(server.deps.db, hooks);
           return side === "A"
-            ? settled(side, resolveDecision({ ...server.deps, db }, ports, me, item.id, approve))
-            : settled(side, onCard(db));
+            ? settled(side, onCard(db))
+            : settled(side, resolveDecision({ ...server.deps, db }, ports, me, item.id, approve));
         },
-        { match: " for ", bKind: "update", bMatch: "decision_items" },
+        { match: '"approvals"' },
       );
-      expect([run.a, run.b]).toEqual(["A:409", "B:resolved"]);
+      expect([run.a, run.b]).toEqual(["A:resolved", "B:409"]);
       const [row] = await server.deps.db
         .select()
         .from(schema.decisionItems)

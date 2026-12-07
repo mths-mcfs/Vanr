@@ -5,7 +5,6 @@ import { handleFrom, uniqueHandle } from "@vanr/engine/text";
 import { and, count, eq, inArray, isNull, ne } from "drizzle-orm";
 import { RECONNECT } from "./calendar-google";
 import { archiveOrphans, lockPrivateChannels } from "./channels";
-import { isUniqueViolation } from "./db-errors";
 import { conflict, forbidden, HttpError, notFound } from "./http";
 
 const {
@@ -34,45 +33,37 @@ export async function takenHandles(db: Db, workspaceId: string): Promise<Set<str
 
 /**
  * Adds the person to the workspace with a free handle and to #general. Idempotent: an existing member keeps
- * their role. Two accepts at once can race for the same handle; the unique index decides and we try the next.
+ * their role. It locks the workspace row first, like role changes and removals (`lockedRoles`): admissions run
+ * one at a time, so two accepts can't take the same handle, and a check that read the members under a share
+ * lock on the workspace (an approval's owner, decisions/service.ts) still holds when it commits.
  */
 export async function joinWorkspace(
   db: Db,
   input: { workspaceId: string; userId: string; name: string; role: Role },
 ): Promise<{ joined: boolean }> {
-  const [existing] = await db
-    .select({ role: members.role })
-    .from(members)
-    .where(and(eq(members.workspaceId, input.workspaceId), eq(members.userId, input.userId)));
-  if (existing) return { joined: false };
-  const base = handleFrom(input.name);
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const handle = uniqueHandle(base, await takenHandles(db, input.workspaceId));
-    try {
-      await db
-        .insert(members)
-        .values({ workspaceId: input.workspaceId, userId: input.userId, role: input.role, handle });
-      break;
-    } catch (err) {
-      if (!isUniqueViolation(err)) throw err;
-      const [again] = await db
-        .select({ role: members.role })
-        .from(members)
-        .where(and(eq(members.workspaceId, input.workspaceId), eq(members.userId, input.userId)));
-      if (again) return { joined: false };
+  return db.transaction(async (tx) => {
+    const [workspace] = await tx
+      .select({ general: workspaces.defaultChannelId })
+      .from(workspaces)
+      .where(eq(workspaces.id, input.workspaceId))
+      .for("update");
+    const [existing] = await tx
+      .select({ role: members.role })
+      .from(members)
+      .where(and(eq(members.workspaceId, input.workspaceId), eq(members.userId, input.userId)));
+    if (existing) return { joined: false };
+    const handle = uniqueHandle(handleFrom(input.name), await takenHandles(tx, input.workspaceId));
+    await tx
+      .insert(members)
+      .values({ workspaceId: input.workspaceId, userId: input.userId, role: input.role, handle });
+    if (workspace?.general) {
+      await tx
+        .insert(channelMemberships)
+        .values({ channelId: workspace.general, memberType: "person", memberId: input.userId })
+        .onConflictDoNothing();
     }
-  }
-  const [workspace] = await db
-    .select({ general: workspaces.defaultChannelId })
-    .from(workspaces)
-    .where(eq(workspaces.id, input.workspaceId));
-  if (workspace?.general) {
-    await db
-      .insert(channelMemberships)
-      .values({ channelId: workspace.general, memberType: "person", memberId: input.userId })
-      .onConflictDoNothing();
-  }
-  return { joined: true };
+    return { joined: true };
+  });
 }
 
 /** Creates the workspace with the requester as owner and the #general channel. */

@@ -27,7 +27,7 @@ import { notifyForMessage } from "../src/notify-sources";
 import { registerInvitations } from "../src/routes/invitations";
 import type { RunningServer } from "../src/server";
 import { Browser, body, signedIn, startTestServer } from "./harness";
-import { afterFirstTransaction, forcedPair, gate, instrumented, outcome } from "./lock-double";
+import { afterFirstTransaction, forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -146,7 +146,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(
       });
     }, 60_000);
 
-    test("email accepts recover a real handle collision and commit both claims and memberships", async () => {
+    test("email accepts of the same name at once take different handles and commit both claims and memberships", async () => {
       await withServer("handles", async (server) => {
         const ana = await signedIn(server, "Ana", "ana@handles.test");
         const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
@@ -169,58 +169,30 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           expect(res.status).toBe(201);
           tokens.push((await body(res)).url.split("/invite/")[1]);
         }
-        const ready = gate();
-        const pids = new Set<number>();
         const errors: (string | null)[] = [];
-        let arrivals = 0;
-        // Hold both accepts after takenHandles' final read, before either can insert "sam".
-        let timedOut = false;
-        const timeout = setTimeout(() => {
-          timedOut = true;
-          ready.open();
-        }, 5_000);
-        try {
-          const results = await Promise.all(
-            people.map((user, i) => {
-              const app = new Hono<AppEnv>();
-              app.onError((err, c) => {
-                errors.push(pgCode(err));
-                return c.json({}, 500);
-              });
-              app.use("*", async (c, next) => {
-                c.set("user", user);
-                c.set("deps", {
-                  ...server.deps,
-                  db: instrumented(server.deps.db, {
-                    pids,
-                    after: {
-                      kind: "select",
-                      match: 'from "agents"',
-                      run: async () => {
-                        if (++arrivals === 2) ready.open();
-                        await ready.opened;
-                      },
-                    },
-                  }),
-                });
-                await next();
-              });
-              registerInvitations(app);
-              return app.request(`/api/v1/invitations/${tokens[i]}/accept`, { method: "POST" });
-            }),
-          );
-          expect(timedOut).toBe(false);
-          expect(arrivals).toBeGreaterThanOrEqual(2);
-          expect(pids.size).toBeGreaterThanOrEqual(2);
-          outcome(
-            "handle-accept",
-            { statuses: results.map((r) => r.status), errors },
-            { statuses: [200, 200], errors: [] },
-          );
-        } finally {
-          ready.open();
-          clearTimeout(timeout);
-        }
+        // Both accepts at once, each on its own connection: joining locks the workspace's row, so the second
+        // reads the handles after the first committed and takes the next one.
+        const results = await Promise.all(
+          people.map((user, i) => {
+            const app = new Hono<AppEnv>();
+            app.onError((err, c) => {
+              errors.push(pgCode(err));
+              return c.json({}, 500);
+            });
+            app.use("*", async (c, next) => {
+              c.set("user", user);
+              c.set("deps", server.deps);
+              await next();
+            });
+            registerInvitations(app);
+            return app.request(`/api/v1/invitations/${tokens[i]}/accept`, { method: "POST" });
+          }),
+        );
+        outcome(
+          "handle-accept",
+          { statuses: results.map((r) => r.status), errors },
+          { statuses: [200, 200], errors: [] },
+        );
         const userIds = people.map((u) => u.id);
         const joined = await server.deps.db
           .select()

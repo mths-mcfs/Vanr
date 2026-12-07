@@ -403,11 +403,12 @@ export async function resolveDecision(
     throw badRequest("Only an item of a process run keeps a process precedent", { field: "precedent" });
   // A process question with options takes one of them, unless it also allows a free answer.
   const options = row.kind === "process_ask" && Array.isArray(row.payload.options) ? row.payload.options : [];
+  const choice = input.choice.trim();
   if (
     input.outcome === "resolved" &&
     options.length > 0 &&
     row.payload.allowFreeText !== true &&
-    !options.includes(input.choice.trim())
+    !options.includes(choice)
   )
     throw badRequest("Pick one of the question's options", { field: "choice" });
   const at = deps.now();
@@ -421,7 +422,7 @@ export async function resolveDecision(
     if (!locked) throw notFound("Decision not found");
     if (locked.status !== "pending") throw alreadyResolved();
     const after: (() => Promise<void>)[] = [];
-    const resolution: DecisionResolution = { choice: input.choice, note: input.note };
+    const resolution: DecisionResolution = { choice, note: input.note };
     if (input.wiki) {
       const page = await ports.wiki.writePage(tx, {
         actor,
