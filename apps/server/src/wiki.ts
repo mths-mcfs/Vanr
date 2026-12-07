@@ -3,15 +3,18 @@
 // links, the search (seam 5) and the page's live session, if there is one.
 import type {
   ActorRef,
+  WikiDocKind,
+  WikiDocStatus,
   WikiDraft,
   WikiPage,
   WikiPageProvenance,
   WikiPageSummary,
+  WikiPolicySpec,
   WikiVersion,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import type { BlobStore } from "@vanr/engine/blobs";
-import { type Db, schema } from "@vanr/engine/db";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { applyProps, type PropDef, type PropError, type Props } from "@vanr/engine/props";
 import { slugify } from "@vanr/engine/wiki/links";
@@ -30,7 +33,15 @@ import { accessView, canReadPage, readablePagesSql, type WikiAccess, type WikiVi
 import { logChange } from "./wiki-changes";
 import { checkLinks, inboundFor, namesOf, reresolveLinks, syncLinks } from "./wiki-links";
 
-const { knowledgePages, pageRevisions, wikiPageViews, wikiPageDocs, wikiPropSchemas, members } = schema;
+const {
+  knowledgePages,
+  pageRevisions,
+  wikiPageViews,
+  wikiPageDocs,
+  wikiPropSchemas,
+  members,
+  sectorMembers,
+} = schema;
 export type WikiRow = typeof knowledgePages.$inferSelect;
 export type Author = ActorRef & { actingFor?: string };
 
@@ -162,6 +173,9 @@ export function toSummary(row: WikiRow): WikiPageSummary {
     altTitles: row.aliases,
     restricted: row.access !== null,
     agentEdits: row.agentEdits,
+    docKind: row.docKind,
+    docStatus: row.docStatus,
+    sectorId: row.sectorId,
   };
 }
 
@@ -646,13 +660,53 @@ async function freeSlug(db: Db | Tx, workspaceId: string, title: string): Promis
 }
 
 /** After a write: search and live session. A failure here doesn't undo the version (it goes to the log). */
-async function afterWrite(deps: AppDeps, row: WikiRow, origin: SaveOrigin) {
+export async function afterWrite(deps: AppDeps, row: WikiRow, origin: SaveOrigin) {
   await reindex(deps, { kind: "wiki", id: row.id });
   if (origin !== "live") deps.wikiLive.pageSaved(row);
 }
 
 /** Where the write came from: the live session doesn't get back what it published itself. */
 export type SaveOrigin = "api" | "live";
+
+/** What kind of document a page is: its kind, its status, its sector and a policy's limits. */
+export interface DocFields {
+  docKind?: WikiDocKind;
+  docStatus?: WikiDocStatus;
+  sectorId?: string | null;
+  policySpec?: WikiPolicySpec | null;
+}
+
+/**
+ * `wiki.page_updated` in the write's transaction: the event exists exactly when the change committed. Only ids
+ * and the page's document fields go in it, never the title or the text, so a consumer can't leak a page its
+ * reader doesn't read. Every change it records is a new version, keyed by it (a retried producer records it
+ * once).
+ */
+export async function recordPageUpdated(
+  tx: Tx,
+  page: WikiRow,
+  action: "created" | "updated" | "promoted",
+  actor: ActorRef,
+  extra: Record<string, unknown> = {},
+) {
+  await insertDomainEvent(tx, {
+    workspaceId: page.workspaceId,
+    sectorId: page.sectorId,
+    type: "wiki.page_updated",
+    subjectKind: "wiki_page",
+    subjectId: page.id,
+    actor: { type: actor.type, id: actor.id },
+    payload: {
+      ...extra,
+      pageId: page.id,
+      version: page.version,
+      action,
+      docKind: page.docKind,
+      docStatus: page.docStatus,
+    },
+    dedupeKey: `wiki.page_updated:${page.id}:v${page.version}`,
+  });
+}
 
 /** A new page's fields. */
 export interface NewPage {
@@ -668,6 +722,8 @@ export interface NewPage {
   note?: string | null;
   /** Who reads the new page; absent, the whole workspace. A restricted page gets an unguessable slug. */
   access?: WikiAccess | null;
+  /** The document fields; the caller checked the sector and who may make the page official. */
+  doc?: DocFields;
 }
 
 export async function createPage(
@@ -710,7 +766,7 @@ export async function createPages(
   return rows;
 }
 
-async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<WikiRow> {
+export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<WikiRow> {
   const access = input.access ?? null;
   const slug = access ? restrictedSlug(input.title) : await freeSlug(tx, input.workspaceId, input.title);
   const id = newId("wiki");
@@ -730,6 +786,10 @@ async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<WikiRow> {
       version: 1,
       sourceType: input.sourceType ?? null,
       access,
+      docKind: input.doc?.docKind ?? "doc",
+      docStatus: input.doc?.docStatus ?? "draft",
+      sectorId: input.doc?.sectorId ?? null,
+      policySpec: input.doc?.policySpec ?? null,
       updatedBy: input.author,
       createdAt: at,
       updatedAt: at,
@@ -749,10 +809,11 @@ async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<WikiRow> {
   await syncLinks(tx, created);
   await reresolveLinks(tx, created.workspaceId, namesOf(created));
   await logChange(tx, { page: created, action: "create", author: input.author, at });
+  await recordPageUpdated(tx, created, "created", input.author);
   return created;
 }
 
-type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /**
  * The page's row read for a write: locked until the write's transaction ends, so a lock, a trash or another
@@ -814,6 +875,54 @@ export const memberLock = {
 
 const roleIn = (tx: Tx, workspaceId: string, userId: string) => memberLock.role(tx, workspaceId, userId);
 
+/** The person's role in the sector (null: not in it), held until the write that reads it ends (`lock`). */
+export async function sectorRole(db: Db, workspaceId: string, userId: string, sectorId: string, lock = true) {
+  const q = db
+    .select({ role: sectorMembers.role })
+    .from(sectorMembers)
+    .where(
+      and(
+        eq(sectorMembers.workspaceId, workspaceId),
+        eq(sectorMembers.sectorId, sectorId),
+        eq(sectorMembers.userId, userId),
+      ),
+    );
+  const [m] = lock ? await q.for("share") : await q;
+  return m?.role ?? null;
+}
+
+/** Whether a person with `role` governs official pages of `sectorId`: an admin, or the sector's lead. */
+async function governsWith(
+  db: Db,
+  workspaceId: string,
+  userId: string,
+  role: WorkspaceMember["role"] | null,
+  sectorId: string | null,
+  lock = true,
+) {
+  if (!role) return false;
+  if (can(role, "configure")) return true;
+  return !!sectorId && (await sectorRole(db, workspaceId, userId, sectorId, lock)) === "lead";
+}
+
+/**
+ * Whether `who` governs the official pages of `sectorId` (null: the workspace's), by the roles read in `tx`: a
+ * workspace admin, or the sector's lead. Never an agent: making a rule official is a person's decision.
+ */
+export async function governs(tx: Tx, workspaceId: string, who: ActorRef, sectorId: string | null) {
+  if (who.type !== "person") return false;
+  return governsWith(tx, workspaceId, who.id, await roleIn(tx, workspaceId, who.id), sectorId);
+}
+
+export const governorOnly = (sectorId: string | null) =>
+  new HttpError(
+    403,
+    "wiki.official.governor",
+    sectorId
+      ? "Only the sector's lead or an admin can change its official pages"
+      : "Only an admin can change the workspace's official pages",
+  );
+
 /** Whether `who` may write a locked page, decided with the role read in `tx`: only a person who is an admin. */
 export async function bypassesLock(tx: Tx, workspaceId: string, who: ActorRef): Promise<boolean> {
   if (who.type !== "person") return false;
@@ -854,13 +963,41 @@ export async function requireWriter(tx: Tx, workspaceId: string, who: ActorRef) 
     throw forbidden("You are not a member of this workspace any more");
 }
 
-const pageLocked = () => new HttpError(403, "wiki.page_locked", "This page is locked");
+export const pageLocked = () => new HttpError(403, "wiki.page_locked", "This page is locked");
 
 /** The page's row for a write that needs it outside the trash, locked in `tx`. */
-async function livePage(tx: Tx, id: string): Promise<WikiRow> {
+export async function livePage(tx: Tx, id: string): Promise<WikiRow> {
   const row = await pageLock.row(tx, id);
   if (!row || row.deletedAt) throw notFound("Page not found");
   return row;
+}
+
+/** A new version's fields, for `savePage` and for a write inside a caller's transaction (`writeVersion`). */
+export interface VersionInput {
+  author: Author;
+  canBypassLock: boolean;
+  body?: string;
+  title?: string;
+  folder?: string;
+  tags?: string[];
+  aliases?: string[];
+  props?: Props;
+  note?: string | null;
+  /** The document fields written with the version; the caller checked who may change them. */
+  doc?: DocFields;
+  inTx?: (tx: Tx, page: WikiRow) => Promise<void>;
+  /** Automatic publication may credit a former member for edits accepted before they left. */
+  attributionOnly?: boolean;
+  /** Whose role decides the lock when the author is only the credit (a proposal's decider). */
+  lockBypassBy?: ActorRef;
+  /**
+   * The body computed on the locked row, after `inTx` (a proposal's accepted changes land on the text
+   * as it is now, so there is no parent version to check). Null: nothing to save; the transaction
+   * still commits what `inTx` and `bodyFor` wrote, and the page comes back unchanged.
+   */
+  bodyFor?: (tx: Tx, page: WikiRow) => Promise<string | null>;
+  /** What `wiki.page_updated` says the version was (a promotion's own action), when not a plain update. */
+  event?: { action: "promoted"; extra?: Record<string, unknown> };
 }
 
 /**
@@ -872,115 +1009,124 @@ async function livePage(tx: Tx, id: string): Promise<WikiRow> {
  */
 export async function savePage(
   deps: AppDeps,
-  input: {
-    row: WikiRow;
-    author: Author;
-    canBypassLock: boolean;
-    parentVersion?: number;
-    body?: string;
-    title?: string;
-    folder?: string;
-    tags?: string[];
-    aliases?: string[];
-    props?: Props;
-    note?: string | null;
-    origin?: SaveOrigin;
-    inTx?: (tx: Tx, page: WikiRow) => Promise<void>;
-    /** Automatic publication may credit a former member for edits accepted before they left. */
-    attributionOnly?: boolean;
-    /** Whose role decides the lock when the author is only the credit (a proposal's decider). */
-    lockBypassBy?: ActorRef;
-    /**
-     * The body computed on the locked row, after `inTx` (a proposal's accepted changes land on the text
-     * as it is now, so there is no parent version to check). Null: nothing to save; the transaction
-     * still commits what `inTx` and `bodyFor` wrote, and the page comes back unchanged.
-     */
-    bodyFor?: (tx: Tx, page: WikiRow) => Promise<string | null>;
-  },
+  input: VersionInput & { row: WikiRow; parentVersion?: number; origin?: SaveOrigin },
 ): Promise<WikiRow> {
-  if (input.title !== undefined && input.title !== input.row.title) checkTitle(input.title);
-  rejectNul([input.body, input.title, input.folder, input.tags, input.aliases, input.props, input.note]);
-  if (input.body !== undefined) checkLinks(input.body);
+  checkVersion(input, input.row);
   const at = deps.now();
-  const result = await writeTx(deps.db, async (tx) => {
-    const row = await livePage(tx, input.row.id);
-    if (!input.attributionOnly) {
-      await requireWriter(tx, row.workspaceId, input.author);
-      await requireReader(tx, row, input.author);
-    }
-    const decider = input.lockBypassBy ?? input.author;
-    // Who decides for someone else's text must still read the page: a 404 before the lock's 403, which
-    // would tell them the page is locked.
-    if (input.lockBypassBy) await requireReader(tx, row, input.lockBypassBy);
-    if (row.locked && !(input.canBypassLock && (await bypassesLock(tx, row.workspaceId, decider))))
-      throw pageLocked();
-    // Without a parent version the caller saves over the version it read.
-    const expected = input.parentVersion ?? input.row.version;
-    if (!input.bodyFor && expected !== row.version)
-      throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
-        currentVersion: row.version,
-      });
-    await input.inTx?.(tx, row);
-    const computed = input.bodyFor ? await input.bodyFor(tx, row) : undefined;
-    if (computed === null) return { saved: false as const, row };
-    const next = row.version + 1;
-    const body = computed ?? input.body ?? row.body;
-    const title = input.title ?? row.title;
-    const aliases = input.aliases !== undefined ? normalizeAltTitles(input.aliases, title) : row.aliases;
-    const props = input.props ?? row.props;
-    const [updated] = await tx
-      .update(knowledgePages)
-      .set({
-        body,
-        title,
-        version: next,
-        aliases,
-        props,
-        updatedBy: input.author,
-        updatedAt: at,
-        ...(input.folder !== undefined ? { folder: normalizeFolder(input.folder) } : {}),
-        ...(input.tags !== undefined ? { tags: normalizeTags(input.tags) } : {}),
-      })
-      .where(eq(knowledgePages.id, row.id))
-      .returning();
-    if (!updated) throw notFound("Page not found");
-    await tx.insert(pageRevisions).values({
-      pageId: row.id,
-      version: next,
-      title,
-      body,
-      props,
-      author: input.author,
-      note: input.note ?? null,
-      createdAt: at,
-    });
-    if (body !== row.body) await syncLinks(tx, updated);
-    const renamed =
-      title !== row.title || updated.folder !== row.folder || aliases.join("\n") !== row.aliases.join("\n");
-    if (renamed) await reresolveLinks(tx, updated.workspaceId, [...namesOf(row), ...namesOf(updated)]);
-    if (title !== row.title)
-      await logChange(tx, { page: updated, action: "rename", author: input.author, at, detail: row.title });
-    if (updated.folder !== row.folder)
-      await logChange(tx, {
-        page: updated,
-        action: "move",
-        author: input.author,
-        at,
-        detail: updated.folder,
-      });
-    // A rename or a move alone has its own line; anything else (body, properties, tags) is an "update".
-    if (body !== row.body || props !== row.props || (title === row.title && updated.folder === row.folder))
-      await logChange(tx, {
-        page: updated,
-        action: "update",
-        author: input.author,
-        at,
-        detail: String(next),
-      });
-    return { saved: true as const, row: updated };
-  });
+  // Without a parent version the caller saves over the version it read.
+  const expected = input.parentVersion ?? input.row.version;
+  const result = await writeTx(deps.db, (tx) => writeVersion(tx, input.row.id, expected, input, at));
   if (result.saved) await afterWrite(deps, result.row, input.origin ?? "api");
   return result.row;
+}
+
+/** The checks of a version's fields that need no database, against the row the caller read. */
+export function checkVersion(input: VersionInput, row: Pick<WikiRow, "title">) {
+  if (input.title !== undefined && input.title !== row.title) checkTitle(input.title);
+  rejectNul([
+    input.body,
+    input.title,
+    input.folder,
+    input.tags,
+    input.aliases,
+    input.props,
+    input.note,
+    input.doc,
+  ]);
+  if (input.body !== undefined) checkLinks(input.body);
+}
+
+/**
+ * The version written in `tx`, the caller's transaction, over the page `pageId` locked here: `expected` is
+ * the version the edit was made over (another save first is 409). The search and the live session wait for
+ * the caller's commit (`afterWrite`). `checkVersion` ran before.
+ */
+export async function writeVersion(
+  tx: Tx,
+  pageId: string,
+  expected: number,
+  input: VersionInput,
+  at: Date,
+): Promise<{ saved: boolean; row: WikiRow }> {
+  const row = await livePage(tx, pageId);
+  if (!input.attributionOnly) {
+    await requireWriter(tx, row.workspaceId, input.author);
+    await requireReader(tx, row, input.author);
+  }
+  const decider = input.lockBypassBy ?? input.author;
+  // Who decides for someone else's text must still read the page: a 404 before the lock's 403, which
+  // would tell them the page is locked.
+  if (input.lockBypassBy) await requireReader(tx, row, input.lockBypassBy);
+  if (row.locked && !(input.canBypassLock && (await bypassesLock(tx, row.workspaceId, decider))))
+    throw pageLocked();
+  if (!input.bodyFor && expected !== row.version)
+    throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
+      currentVersion: row.version,
+    });
+  await input.inTx?.(tx, row);
+  const computed = input.bodyFor ? await input.bodyFor(tx, row) : undefined;
+  if (computed === null) return { saved: false, row };
+  const next = row.version + 1;
+  const body = computed ?? input.body ?? row.body;
+  const title = input.title ?? row.title;
+  const aliases = input.aliases !== undefined ? normalizeAltTitles(input.aliases, title) : row.aliases;
+  const props = input.props ?? row.props;
+  const doc = input.doc ?? {};
+  const [updated] = await tx
+    .update(knowledgePages)
+    .set({
+      body,
+      title,
+      version: next,
+      aliases,
+      props,
+      updatedBy: input.author,
+      updatedAt: at,
+      ...(input.folder !== undefined ? { folder: normalizeFolder(input.folder) } : {}),
+      ...(input.tags !== undefined ? { tags: normalizeTags(input.tags) } : {}),
+      ...(doc.docKind !== undefined ? { docKind: doc.docKind } : {}),
+      ...(doc.docStatus !== undefined ? { docStatus: doc.docStatus } : {}),
+      ...(doc.sectorId !== undefined ? { sectorId: doc.sectorId } : {}),
+      ...(doc.policySpec !== undefined ? { policySpec: doc.policySpec } : {}),
+    })
+    .where(eq(knowledgePages.id, row.id))
+    .returning();
+  if (!updated) throw notFound("Page not found");
+  await tx.insert(pageRevisions).values({
+    pageId: row.id,
+    version: next,
+    title,
+    body,
+    props,
+    author: input.author,
+    note: input.note ?? null,
+    createdAt: at,
+  });
+  if (body !== row.body) await syncLinks(tx, updated);
+  const renamed =
+    title !== row.title || updated.folder !== row.folder || aliases.join("\n") !== row.aliases.join("\n");
+  if (renamed) await reresolveLinks(tx, updated.workspaceId, [...namesOf(row), ...namesOf(updated)]);
+  if (title !== row.title)
+    await logChange(tx, { page: updated, action: "rename", author: input.author, at, detail: row.title });
+  if (updated.folder !== row.folder)
+    await logChange(tx, {
+      page: updated,
+      action: "move",
+      author: input.author,
+      at,
+      detail: updated.folder,
+    });
+  // A rename or a move alone has its own line; anything else (body, properties, tags) is an "update".
+  if (body !== row.body || props !== row.props || (title === row.title && updated.folder === row.folder))
+    await logChange(tx, {
+      page: updated,
+      action: "update",
+      author: input.author,
+      at,
+      detail: String(next),
+    });
+  await recordPageUpdated(tx, updated, input.event?.action ?? "updated", input.author, input.event?.extra);
+  return { saved: true, row: updated };
 }
 
 /**
@@ -1070,6 +1216,9 @@ export async function canManageAccess(db: Db, row: WikiRow, me: WorkspaceMember 
   if (!me || row.deletedAt) return false;
   if (can(me.role, "configure")) return true;
   if (row.locked) return false;
+  // An official or archived page's audience is its governor's: who created it doesn't hide or open it alone.
+  if (row.docStatus !== "draft")
+    return governsWith(db, row.workspaceId, me.userId, me.role, row.sectorId, false);
   return createdBy(await firstAuthor(db, row.id), me.userId);
 }
 
@@ -1080,6 +1229,10 @@ export const accessManagerOnly = (userId: string) => async (tx: Tx, page: WikiRo
   await requireReader(tx, page, { type: "person", id: userId });
   if (can(role, "configure")) return;
   if (page.locked) throw pageLocked();
+  if (page.docStatus !== "draft") {
+    if (await governsWith(tx, page.workspaceId, userId, role, page.sectorId)) return;
+    throw governorOnly(page.sectorId);
+  }
   if (!createdBy(await firstAuthor(tx, page.id), userId))
     throw new HttpError(
       403,
@@ -1093,6 +1246,10 @@ async function deleterCheck(db: Db | Tx, row: WikiRow, userId: string, role: Wor
   if (!role) throw forbidden("You are not a member of this workspace any more");
   const admin = can(role, "configure");
   if (row.locked && !admin) throw pageLocked();
+  if (row.docStatus !== "draft") {
+    if (await governsWith(db, row.workspaceId, userId, role, row.sectorId)) return;
+    throw governorOnly(row.sectorId);
+  }
   const first = await firstAuthor(db, row.id);
   if (!admin && !(first?.type === "person" && first.id === userId))
     throw forbidden("Only who created the page or an admin can delete it");

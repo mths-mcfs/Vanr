@@ -1,7 +1,8 @@
 // Wiki: tree, page, search, create, edit with a version, rename (rewriting the [[links]]), move, lock, pin,
 // trash, history with diff and restore, properties, links panel, live draft, graph, the pages agents read
 // most and the Obsidian vault (zip). Saving a quote from a message, debate or assignment (`append`) comes
-// with the slice of the chat, debates and assignments routes.
+// with the slice of the chat, debates and assignments routes. The official wiki: a page's document fields,
+// the promotion to official with its check, the knowledge watchers over Bases and the compiled external FAQ.
 import type {
   ActorRef,
   WikiDecision,
@@ -36,7 +37,7 @@ import {
   accessManagerOnly,
   adminOnly,
   allPages,
-  createPage,
+  createPages,
   historyOf,
   MAX_BODY,
   memberOnly,
@@ -72,10 +73,33 @@ import {
   resolveComment,
 } from "../wiki-annotations";
 import { CHANGES_PAGE, logChange, readChanges, readIndex } from "../wiki-changes";
-import { CHECK_NOW_GAP_MS, checkWorkspace, readChecks } from "../wiki-checks";
+import {
+  CHECK_NOW_GAP_MS,
+  checkWikiPromotion,
+  checkWorkspace,
+  PROMOTION_NEIGHBORS,
+  readChecks,
+} from "../wiki-checks";
 import { deleteWikiGitConfig, getWikiGitConfig, saveWikiGitConfig, syncWikiGit } from "../wiki-git";
 import { linkingPages, panelOf, planRenames, viewerEdges } from "../wiki-links";
+import {
+  checkNewDoc,
+  compileExternalFaqPackage,
+  patchMeta,
+  promotePage,
+  requireGovernorOf,
+} from "../wiki-official";
 import { attachmentsOf, exportVault, importVault, unzipVault } from "../wiki-vault";
+import {
+  checkWatcher,
+  createWatcher,
+  deleteWatcher,
+  listWatchers,
+  toWatcher,
+  updateWatcher,
+  watcherAssertion,
+  watcherQuery,
+} from "../wiki-watchers";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 import { workspaceOutOfBudget } from "../workspace-spend";
 
@@ -85,6 +109,10 @@ const title = z.string().trim().min(1).max(200);
 const tags = z.array(z.string().max(60)).max(40);
 const altTitles = z.array(z.string().max(200)).max(20);
 const folder = z.string().max(300);
+const docKind = z.enum(["doc", "policy", "faq_external"]);
+const sectorId = z.string().min(1).max(64).nullable();
+const policySpec = z.record(z.string(), z.unknown()).nullable();
+const watcherName = z.string().trim().min(1).max(200);
 const isAdmin = (me: WorkspaceMember) => can(me.role, "configure");
 /** Versions and other numbers of the routes are Postgres integers: past 32 bits they are rejected here. */
 const INT32_MAX = 2_147_483_647;
@@ -276,22 +304,38 @@ export function registerWiki(app: Hono<AppEnv>) {
           tags: tags.optional(),
           altTitles: altTitles.optional(),
           props: z.record(z.string(), z.unknown()).optional(),
+          docKind: docKind.optional(),
+          sectorId: sectorId.optional(),
+          policySpec: policySpec.optional(),
         })
         .strict(),
     );
     const props = input.props
       ? writeProps((await propSchemaOf(deps.db, me.workspaceId)).defs, {}, input.props)
       : undefined;
-    const row = await createPage(deps, {
-      workspaceId: me.workspaceId,
-      title: input.title,
-      folder: input.folder,
-      body: input.body,
-      tags: input.tags,
-      aliases: input.altTitles,
-      props,
-      author: me$(me),
-    });
+    // A new page is a draft: making it official is the promotion's.
+    const doc = { docKind: input.docKind, sectorId: input.sectorId, policySpec: input.policySpec };
+    const [row] = await createPages(
+      deps,
+      me.workspaceId,
+      me$(me),
+      [
+        {
+          workspaceId: me.workspaceId,
+          title: input.title,
+          folder: input.folder,
+          body: input.body,
+          tags: input.tags,
+          aliases: input.altTitles,
+          props,
+          author: me$(me),
+          doc,
+        },
+      ],
+      undefined,
+      (tx) => checkNewDoc(tx, me.workspaceId, doc, me$(me)),
+    );
+    if (!row) throw new Error("wiki insert failed");
     return c.json(await pageView(c, me, row.slug), 201);
   });
 
@@ -339,30 +383,91 @@ export function registerWiki(app: Hono<AppEnv>) {
           altTitles: altTitles.optional(),
           tags: tags.optional(),
           agentEdits: z.enum(["direct", "propose"]).optional(),
+          docKind: docKind.optional(),
+          docStatus: z.enum(["draft", "archived"]).optional(),
+          sectorId: sectorId.optional(),
+          policySpec: policySpec.optional(),
         })
         .strict(),
     );
-    let current = row;
-    if (input.props || input.altTitles || input.tags) {
-      const props = input.props
-        ? writeProps((await propSchemaOf(deps.db, me.workspaceId)).defs, row.props, input.props)
-        : undefined;
-      current = await savePage(deps, {
-        row: current,
-        author: me$(me),
-        canBypassLock: isAdmin(me),
-        parentVersion: input.parentVersion,
-        props,
-        aliases: input.altTitles,
-        tags: input.tags,
-        note: "meta",
-      });
-    }
-    // How an agent changes the page is not a version: whoever may edit the page picks it. It goes after the
-    // versioned fields, so a stale `parentVersion` (409) leaves the mode as it was.
-    if (input.agentEdits && input.agentEdits !== current.agentEdits)
-      current = await patchPage(deps, current, { agentEdits: input.agentEdits }, unlockedFor(me$(me)));
+    const props = input.props
+      ? writeProps((await propSchemaOf(deps.db, me.workspaceId)).defs, row.props, input.props)
+      : undefined;
+    // One transaction over the version the person read: a refused part (a stale version, a sector) writes
+    // nothing. The agents' edit mode is not a version; the document fields are (official only by promotion).
+    const current = await patchMeta(deps, row, me, {
+      parentVersion: input.parentVersion,
+      props,
+      aliases: input.altTitles,
+      tags: input.tags,
+      agentEdits: input.agentEdits,
+      doc: {
+        docKind: input.docKind,
+        docStatus: input.docStatus,
+        sectorId: input.sectorId,
+        policySpec: input.policySpec,
+      },
+    });
     return c.json(await pageView(c, me, current.slug));
+  });
+
+  // The promotion's check alone, for the owner to read before promoting (it asks the model: the governor's).
+  app.post(`${WORKSPACE}/wiki/pages/:pageId/promotion/check`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await page(c, me);
+    await requireGovernorOf(deps, row, me);
+    return c.json(
+      await checkWikiPromotion(deps, row, viewerOf(me), {
+        model: () => deps.runtime.providerForWorkspace(me.workspaceId),
+      }),
+    );
+  });
+
+  // Draft (or archived) to official: the check runs on `parentVersion`. Its findings block the promotion until
+  // the owner cancels, overrides with a reason, or opens proposals on the pages in conflict.
+  app.post(`${WORKSPACE}/wiki/pages/:pageId/promote`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await page(c, me);
+    const input = await readWikiJson(
+      c,
+      z
+        .object({
+          parentVersion: version,
+          resolution: z.enum(["cancel", "override", "propose"]).optional(),
+          reason: z.string().trim().max(1000).optional(),
+          proposals: z
+            .array(
+              z
+                .object({
+                  slug: z.string().min(1).max(300),
+                  note: z.string().trim().max(2000).default(""),
+                  edits: z
+                    .array(
+                      z
+                        .object({ oldStr: z.string().min(1).max(MAX_BODY), newStr: z.string().max(MAX_BODY) })
+                        .strict(),
+                    )
+                    .min(1)
+                    .max(20),
+                })
+                .strict(),
+            )
+            .max(PROMOTION_NEIGHBORS)
+            .optional(),
+        })
+        .strict(),
+    );
+    const out = await promotePage(deps, { row, me, ...input });
+    if (out.outcome === "promoted")
+      return c.json({
+        outcome: out.outcome,
+        report: out.report,
+        exception: out.exception,
+        page: await pageView(c, me, out.page.slug),
+      });
+    return c.json(out);
   });
 
   // The slug stays: addresses keep working. The [[links]] by the old title are rewritten in the pages that
@@ -1006,6 +1111,84 @@ export function registerWiki(app: Hono<AppEnv>) {
     // What it could check is stored; the pairs left wait for a check with budget.
     if (ran === "out_of_budget") throw workspaceOutOfBudget();
     return c.json(await snapshot(deps.db, (tx) => readChecks(tx, viewerOf(me))));
+  });
+
+  // Knowledge watchers: a premise of a page checked against a Base's rows.
+  app.get(`${WORKSPACE}/wiki/watchers`, async (c) => {
+    const me = requireMember(c);
+    const q = readQuery(
+      c,
+      z.object({
+        pageId: z.string().min(1).max(300).optional(),
+        databaseId: z.string().min(1).max(64).optional(),
+      }),
+    );
+    const rows = await listWatchers(c.get("deps"), me, { pageSlug: q.pageId, databaseId: q.databaseId });
+    return c.json({ watchers: rows.map(toWatcher) });
+  });
+
+  app.post(`${WORKSPACE}/wiki/watchers`, async (c) => {
+    const me = requireMember(c);
+    const input = await readWikiJson(
+      c,
+      z
+        .object({
+          name: watcherName,
+          databaseId: z.string().min(1).max(64),
+          pageId: z.string().min(1).max(300).nullable().optional(),
+          sectorId: sectorId.optional(),
+          query: watcherQuery,
+          assertion: watcherAssertion,
+        })
+        .strict(),
+    );
+    const row = await createWatcher(c.get("deps"), me, { ...input, pageSlug: input.pageId });
+    return c.json(toWatcher(row), 201);
+  });
+
+  app.patch(`${WORKSPACE}/wiki/watchers/:watcherId`, async (c) => {
+    const me = requireMember(c);
+    const input = await readWikiJson(
+      c,
+      z
+        .object({
+          name: watcherName.optional(),
+          status: z.enum(["active", "paused", "archived"]).optional(),
+          query: watcherQuery.optional(),
+          assertion: watcherAssertion.optional(),
+        })
+        .strict(),
+    );
+    return c.json(toWatcher(await updateWatcher(c.get("deps"), me, param(c, "watcherId"), input)));
+  });
+
+  app.delete(`${WORKSPACE}/wiki/watchers/:watcherId`, async (c) => {
+    const me = requireMember(c);
+    await deleteWatcher(c.get("deps"), me, param(c, "watcherId"));
+    return c.body(null, 204);
+  });
+
+  app.post(`${WORKSPACE}/wiki/watchers/:watcherId/check`, async (c) => {
+    const me = requireMember(c);
+    const check = await checkWatcher(c.get("deps"), me, param(c, "watcherId"));
+    return c.json({
+      watcher: toWatcher(check.row),
+      value: check.value,
+      holds: check.holds,
+      fired: check.fired,
+      skipped: check.skipped ?? null,
+    });
+  });
+
+  // The external FAQ as a customer channel gets it: the official `faq_external` pages, compiled.
+  app.get(`${WORKSPACE}/wiki/faq`, async (c) => {
+    const me = requireMember(c);
+    const q = readQuery(c, z.object({ sectorId: z.string().min(1).max(64).optional() }));
+    const pkg = await compileExternalFaqPackage(c.get("deps"), {
+      workspaceId: me.workspaceId,
+      sectorId: q.sectorId ?? null,
+    });
+    return c.json({ ...pkg, compiledAt: pkg.compiledAt.toISOString() });
   });
 
   // Manual, ACL-bound, SSRF-guarded Wiki Git sync (workspace admins only; zero auto-sync).
