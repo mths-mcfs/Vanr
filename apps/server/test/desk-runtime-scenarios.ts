@@ -923,6 +923,34 @@ export function registerDeskScenarios(
           .where(eq(schema.outsideCalendars.id, cal));
         expect(await check()).toHaveLength(5);
 
+        // Busy time in the owner's other (ungranted) outside calendar still blocks availability (A5).
+        const personal = newId("ocal");
+        await server.deps.db.insert(schema.outsideCalendars).values({
+          id: personal,
+          workspaceId: world.workspaceId,
+          userId: owner,
+          name: "Personal",
+          url: "sealed",
+          host: "personal.example",
+          readAt: new Date(),
+        });
+        await server.deps.db.insert(schema.outsideBusyTimes).values({
+          calendarId: personal,
+          workspaceId: world.workspaceId,
+          userId: owner,
+          start: new Date(`${D}T17:00:00.000Z`),
+          end: new Date(`${D}T18:00:00.000Z`),
+        });
+        const withPersonal = await check();
+        expect(withPersonal).toEqual([
+          { start: iso(at(0)), end: iso(at(9)) },
+          { start: iso(at(10)), end: iso(at(11)) },
+          { start: iso(at(11, 30)), end: iso(at(13)) },
+          { start: iso(at(14)), end: iso(at(15)) },
+          { start: iso(at(16)), end: iso(at(17)) },
+          { start: iso(at(18)), end: iso(at(24)) },
+        ]);
+
         // The owner leaving the sector takes the calendar out at once.
         await server.deps.db
           .delete(schema.sectorMembers)

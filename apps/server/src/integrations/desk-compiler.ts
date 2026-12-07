@@ -37,12 +37,12 @@ import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
 import type { PropDef } from "@vanr/engine/props";
 import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentBudgetScope, workspaceBudgetScope } from "../agents";
 import { cellText, namesOf } from "../bases/core";
 import { queryRows } from "../bases/query";
-import { BUSY_LIMIT, expand } from "../calendar";
+import { BUSY_LIMIT, busyOf, expand } from "../calendar";
 import { googleBusyOf } from "../calendar-google";
 import { unreadOutside } from "../calendar-ics";
 import type { AppDeps } from "../context";
@@ -62,7 +62,6 @@ const {
   externalMessages: msgs,
   domainEvents,
   members,
-  outsideBusyTimes,
   outsideCalendars,
   processes,
   sectorGrants,
@@ -703,22 +702,11 @@ export async function deskCalendarCheck(
   if (!(to > from)) return [];
   const owners = [...new Set(cals.map((c) => c.userId))];
   if ((await unreadOutside(deps, snap.workspaceId, owners, to)).length) return [];
-  const busy: { start: Date; end: Date }[] = await deps.db
-    .select({ start: outsideBusyTimes.start, end: outsideBusyTimes.end })
-    .from(outsideBusyTimes)
-    .where(
-      and(
-        eq(outsideBusyTimes.workspaceId, snap.workspaceId),
-        inArray(
-          outsideBusyTimes.calendarId,
-          cals.map((c) => c.id),
-        ),
-        lt(outsideBusyTimes.start, to),
-        gt(outsideBusyTimes.end, from),
-      ),
-    )
-    .limit(BUSY_LIMIT);
-  busy.push(...(await googleBusyOf(deps.db, snap.workspaceId, owners, from, to, BUSY_LIMIT)));
+  const outsideBusy = await busyOf(deps.db, snap.workspaceId, owners, from, to, BUSY_LIMIT + 1);
+  if (outsideBusy.length > BUSY_LIMIT) return [];
+  const googleBusy = await googleBusyOf(deps.db, snap.workspaceId, owners, from, to, BUSY_LIMIT + 1);
+  if (googleBusy.length > BUSY_LIMIT) return [];
+  const busy: { start: Date; end: Date }[] = [...outsideBusy, ...googleBusy];
   for (const userId of owners) {
     signal.throwIfAborted();
     const person = JSON.stringify({ type: "person", id: userId });
@@ -738,7 +726,8 @@ export async function deskCalendarCheck(
           or(sql`${calendarEntries.rule} is not null`, gte(calendarEntries.end, from)),
         ),
       )
-      .limit(500);
+      .limit(501);
+    if (rows.length > 500) return [];
     for (const row of rows)
       for (const ev of expand(row, from, to)) busy.push({ start: new Date(ev.start), end: new Date(ev.end) });
   }
