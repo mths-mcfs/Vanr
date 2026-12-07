@@ -16,14 +16,21 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
 import type { AppDeps } from "../src/context";
-import { answerRound, changeDebate, commentOn, openDebate, stopDebate } from "../src/debates";
+import {
+  answerRound,
+  changeDebate,
+  commentOn,
+  openDebate,
+  scheduleAdvance,
+  stopDebate,
+} from "../src/debates";
 import { drainQueues, dueRoutines, registerFire } from "../src/routines";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { call, seedAgent, ws } from "./route-calls";
-import { memberOf, seedWorkspace } from "./seed";
+import { memberOf, seedChannel, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 const N = 12;
@@ -349,6 +356,81 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("accepting a debate suggestion on
           ),
         );
       expect(opened).toHaveLength(won[0]?.body.debate ? 1 : 0);
+    } finally {
+      await server.stop();
+    }
+  }, 120_000);
+});
+
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the debate.concluded event on Postgres"), () => {
+  test("only a workspace debate not opened by a routine reaches the bus, marked untrusted when outside content made it", async () => {
+    const server = await startTestServer({ env: { DATABASE_URL: await testDatabaseUrl("deb_event") } });
+    try {
+      const ana = await signedIn(server, "Ana", "ana@deb-event.test");
+      const { workspaceId } = await seedWorkspace(server, ana, "Events");
+      const me: ActorRef = { type: "person", id: ana.user.id };
+      const secret = await seedChannel(server, workspaceId, {
+        name: "board",
+        visibility: "private",
+        members: [ana],
+      });
+      const conclude = async (title: string, extra: Partial<Parameters<typeof openDebate>[1]> = {}) => {
+        const opened = await openDebate(server.deps, {
+          workspaceId,
+          title,
+          goal: "Decide",
+          agentIds: [],
+          speakers: [me],
+          roundLimit: 1,
+          createdBy: me,
+          requesterUserId: ana.user.id,
+          origin: { kind: "manual" },
+          ...extra,
+        });
+        await server.deps.runtime.settle();
+        const [row] = await server.deps.db
+          .select()
+          .from(schema.debates)
+          .where(eq(schema.debates.id, opened.id));
+        if (!row) throw new Error("no debate");
+        await answerRound(server.deps, row, me, { kind: "speaker", body: "yes", claimData: claim });
+        scheduleAdvance(server.deps, opened.id);
+        await server.deps.runtime.settle();
+        const [done] = await server.deps.db
+          .select()
+          .from(schema.debates)
+          .where(eq(schema.debates.id, opened.id));
+        expect([title, done?.status]).toEqual([title, "done"]);
+        return server.deps.db
+          .select()
+          .from(schema.domainEvents)
+          .where(
+            and(
+              eq(schema.domainEvents.type, "debate.concluded"),
+              eq(schema.domainEvents.subjectId, opened.id),
+            ),
+          );
+      };
+      const pub = await conclude("public");
+      expect(pub).toHaveLength(1);
+      expect(pub[0]).toMatchObject({
+        untrusted: false,
+        source: null,
+        dedupeKey: `debate.concluded:${pub[0]?.subjectId}`,
+      });
+      expect(await conclude("private", { channelId: secret })).toEqual([]);
+      expect(
+        await conclude("routine", { origin: { kind: "routine", routineId: "rtn_x", agentId: "agt_x" } }),
+      ).toEqual([]);
+      const outside = await conclude("outside", { origin: { kind: "manual", untrusted: "webhook" } });
+      expect(outside).toHaveLength(1);
+      expect(outside[0]).toMatchObject({ untrusted: true, source: "webhook" });
+      const all = await server.deps.db
+        .select()
+        .from(schema.domainEvents)
+        .where(eq(schema.domainEvents.type, "debate.concluded"));
+      expect(all).toHaveLength(2);
+      expect(JSON.stringify(all)).not.toContain(secret);
     } finally {
       await server.stop();
     }

@@ -914,6 +914,24 @@ export async function governs(tx: Tx, workspaceId: string, who: ActorRef, sector
   return governsWith(tx, workspaceId, who.id, await roleIn(tx, workspaceId, who.id), sectorId);
 }
 
+/**
+ * A policy page past its draft (official or archived): what Business CI enforces is its text, so only its
+ * governor changes it, through any path (an edit, an agent's tool, an accepted proposal, the live session).
+ */
+export const governedText = (row: Pick<WikiRow, "docKind" | "docStatus">) =>
+  row.docKind === "policy" && row.docStatus !== "draft";
+
+/** Whether the member may write the text of `row` live: any page but a governed policy, which needs its governor. */
+export async function mayWriteText(
+  db: Db,
+  row: Pick<WikiRow, "docKind" | "docStatus" | "workspaceId" | "sectorId">,
+  userId: string,
+  role: WorkspaceMember["role"] | null,
+): Promise<boolean> {
+  if (!governedText(row)) return true;
+  return governsWith(db, row.workspaceId, userId, role, row.sectorId, false);
+}
+
 export const governorOnly = (sectorId: string | null) =>
   new HttpError(
     403,
@@ -1069,6 +1087,14 @@ export async function writeVersion(
   const next = row.version + 1;
   const body = computed ?? input.body ?? row.body;
   const title = input.title ?? row.title;
+  // Who decides the text of a governed policy is its governor, read in this transaction: the author, or the
+  // decider who accepts someone else's text.
+  if (
+    governedText(row) &&
+    (body !== row.body || title !== row.title) &&
+    !(await governs(tx, row.workspaceId, decider, row.sectorId))
+  )
+    throw governorOnly(row.sectorId);
   const aliases = input.aliases !== undefined ? normalizeAltTitles(input.aliases, title) : row.aliases;
   const props = input.props ?? row.props;
   const doc = input.doc ?? {};

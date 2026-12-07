@@ -27,6 +27,7 @@ import {
   type Author,
   bypassesLock,
   MAX_BODY,
+  mayWriteText,
   pageBySlug,
   pageLock,
   readProvenanceSidecar,
@@ -568,8 +569,12 @@ export function createWikiCollab(
     // is gone for this connection, like a deleted one.
     const pages = await db
       .select({
+        workspaceId: knowledgePages.workspaceId,
         slug: knowledgePages.slug,
         locked: knowledgePages.locked,
+        docKind: knowledgePages.docKind,
+        docStatus: knowledgePages.docStatus,
+        sectorId: knowledgePages.sectorId,
         deletedAt: knowledgePages.deletedAt,
       })
       .from(knowledgePages)
@@ -584,7 +589,11 @@ export function createWikiCollab(
     for (const doc of p.docs.values()) {
       const page = pages.find((x) => x.slug === doc.slug);
       if (!page || page.deletedAt) return "revoked";
-      if (page.locked && !doc.readOnly && !can(m.role, "configure")) return "read_only";
+      if (!doc.readOnly) {
+        if (page.locked && !can(m.role, "configure")) return "read_only";
+        if (!(await mayWriteText(db, page, userId, m.role))) return "read_only";
+        if (closing) return "revoked";
+      }
     }
     if (generation === p.rightGeneration) p.rightReadAt = at;
     return "ok";
@@ -728,12 +737,35 @@ export function createWikiCollab(
     const current = m.serializePreserving(before, s.baseBody);
     let target = row.body;
     if (s.dirty && current !== s.baseBody) {
-      const merged = merge3(s.baseBody, current, row.body);
-      if (!merged.ok || merged.text.length > MAX_BODY) {
-        s.conflictVersion = row.version;
-        return null;
+      let allowDirtyMerge = true;
+      if (row.docKind === "policy" && row.docStatus !== "draft") {
+        const db = getDeps().db;
+        if (s.editors.length === 0) allowDirtyMerge = false;
+        else {
+          for (const editor of s.editors) {
+            if (editor.type !== "person") {
+              allowDirtyMerge = false;
+              break;
+            }
+            const [em] = await db
+              .select({ role: members.role })
+              .from(members)
+              .where(and(eq(members.workspaceId, row.workspaceId), eq(members.userId, editor.id)));
+            if (!em || !(await mayWriteText(db, row, editor.id, em.role))) {
+              allowDirtyMerge = false;
+              break;
+            }
+          }
+        }
       }
-      target = merged.text;
+      if (allowDirtyMerge) {
+        const merged = merge3(s.baseBody, current, row.body);
+        if (!merged.ok || merged.text.length > MAX_BODY) {
+          s.conflictVersion = row.version;
+          return null;
+        }
+        target = merged.text;
+      }
     }
     const oldBaseBody = s.baseBody;
     const oldSteps = [...s.liveSteps];
@@ -982,7 +1014,11 @@ export function createWikiCollab(
       // The page must be one the person reads; one they don't is gone, like one that doesn't exist.
       const page = await pageBySlug(deps.db, { workspaceId, userId: context.userId }, slug).catch(() => null);
       if (closing || !page) throw new Error("not_found");
-      if (page.locked && !can(m.role, "configure")) connectionConfig.readOnly = true;
+      if (
+        (page.locked && !can(m.role, "configure")) ||
+        !(await mayWriteText(deps.db, page, context.userId, m.role))
+      )
+        connectionConfig.readOnly = true;
       // One person's sockets on one page (tabs): past the cap the newest one closes.
       const open = [...peers].filter(
         (o) =>
@@ -1320,14 +1356,40 @@ export function createWikiCollab(
     p.rightGeneration++;
     return track(async () => {
       if (p.closed || !p.apply(await verdict(p, { force: true }))) return;
-      if (closing || !slug) return;
-      const doc = [...p.docs.values()].find((d) => d.slug === slug);
-      if (!doc?.readOnly) return;
-      const [page] = await getDeps()
-        .db.select({ locked: knowledgePages.locked })
+      if (closing) return;
+      const readOnlySlugs = slug
+        ? [...p.docs.values()].filter((d) => d.slug === slug && d.readOnly).map((d) => d.slug)
+        : [...p.docs.values()].filter((d) => d.readOnly).map((d) => d.slug);
+      if (readOnlySlugs.length === 0) return;
+      const db = getDeps().db;
+      const [m] = await db
+        .select({ role: members.role })
+        .from(members)
+        .where(and(eq(members.workspaceId, p.data.workspaceId), eq(members.userId, p.data.userId)));
+      if (closing || !m) return;
+      const pages = await db
+        .select({
+          workspaceId: knowledgePages.workspaceId,
+          locked: knowledgePages.locked,
+          docKind: knowledgePages.docKind,
+          docStatus: knowledgePages.docStatus,
+          sectorId: knowledgePages.sectorId,
+        })
         .from(knowledgePages)
-        .where(and(eq(knowledgePages.workspaceId, p.data.workspaceId), eq(knowledgePages.slug, slug)));
-      if (page && !page.locked) p.close(CLOSE.readOnly);
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, p.data.workspaceId),
+            inArray(knowledgePages.slug, readOnlySlugs),
+          ),
+        );
+      for (const page of pages) {
+        if (closing || p.closed) return;
+        const unlockedForUser = !page.locked || can(m.role, "configure");
+        if (unlockedForUser && (await mayWriteText(db, page, p.data.userId, m.role))) {
+          p.close(CLOSE.readOnly);
+          return;
+        }
+      }
     })();
   }
 
