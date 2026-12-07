@@ -967,6 +967,7 @@ test.each(["canceled", "timeout"] as const)(
     const workDone = Promise.withResolvers<void>();
     const inWork = Promise.withResolvers<void>();
     const session = {
+      agent: a,
       lock: Promise.resolve(),
       policy: { driver: "agent" },
       pages: [{ sessionId: "s" }],
