@@ -59,13 +59,16 @@ async function storedDraft(srv: RunningServer, workspaceId: string, slug: string
   return { ...d, text: md.serialize(md.fromYDoc(doc)) };
 }
 
-/** The next `count` transactions fail the way Postgres aborts a deadlock (SQLSTATE 40P01). */
+/**
+ * The wiki's next `count` transactions fail the way Postgres aborts a deadlock (SQLSTATE 40P01). Only the wiki's:
+ * the domain event bus claims the events the wiki records in transactions of its own.
+ */
 function deadlockNext(srv: RunningServer, count: number, code = "40P01") {
   const { db } = srv.deps;
   const original = db.transaction.bind(db);
   let left = count;
   db.transaction = (async (...args: Parameters<typeof original>) => {
-    if (left > 0) {
+    if (left > 0 && new Error().stack?.includes("/src/wiki")) {
       left--;
       if (left === 0) db.transaction = original;
       throw Object.assign(new Error("injected deadlock"), { code });
@@ -75,12 +78,15 @@ function deadlockNext(srv: RunningServer, count: number, code = "40P01") {
   return () => (db.transaction = original);
 }
 
-/** Captures the timers with these delays (they don't run on their own): `fire` runs the latest one. */
+/**
+ * Captures the live wiki's timers with these delays (they don't run on their own): `fire` runs the latest one.
+ * Only wiki-collab's: other services schedule the same delays (the domain event bus polls every second).
+ */
 function captureTimers(delays: readonly number[]) {
   const real = globalThis.setTimeout;
   const caught: { ms: number; run: () => void }[] = [];
   globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms !== undefined && delays.includes(ms)) {
+    if (ms !== undefined && delays.includes(ms) && new Error().stack?.includes("wiki-collab")) {
       caught.push({ ms, run: () => fn(...args) });
       return real(() => {}, 0);
     }

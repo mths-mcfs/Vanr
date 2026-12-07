@@ -80,6 +80,9 @@ export const AREAS = [
   "work",
   "debates",
   "control",
+  "sectors",
+  "processes",
+  "decisions",
 ] as const;
 export type Area = (typeof AREAS)[number];
 
@@ -169,6 +172,19 @@ export const ROUTES = {
   // Control.
   approvals: inWorkspace("/approvals", "control"),
   proposals: inWorkspace("/proposals", "control"),
+
+  // Sectors.
+  sectors: inWorkspace("/sectors", "sectors"),
+  sector: inWorkspace("/sectors/$sectorId", "sectors"),
+
+  // Processes.
+  processes: inWorkspace("/processes", "processes"),
+  process: inWorkspace("/processes/$processId", "processes"),
+  processRun: inWorkspace("/processes/$processId/runs/$runId", "processes"),
+
+  // Decisions.
+  decisions: inWorkspace("/decisions", "decisions"),
+  decision: inWorkspace("/decisions/$decisionId", "decisions"),
 } as const satisfies Record<string, RouteSpec>;
 
 export type RouteId = keyof typeof ROUTES;

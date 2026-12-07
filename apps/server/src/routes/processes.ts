@@ -41,6 +41,7 @@ import {
   updateProcess,
 } from "../processes/service";
 import { MAX_INPUT_BYTES, simulateProcess } from "../processes/simulate";
+import { processChanged, processRunChanged } from "../realtime/signals";
 import { canReadPage } from "../wiki-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
@@ -88,6 +89,25 @@ function launchError(result: Extract<ProcessLaunchResult, { ok: false }>): HttpE
   return conflict(`process.${result.reason}`, text[result.reason]);
 }
 
+type Row = { id: string; workspaceId: string; sectorId: string };
+type RunRef = { id: string; workspaceId: string; processId: string; sectorId: string; status: string };
+
+/** Tells the workspace's browsers the process changed, and hands the row on. */
+function changed<R extends Row>(c: Ctx, row: R): R {
+  processChanged(c.get("deps"), row.workspaceId, { processId: row.id, sectorId: row.sectorId });
+  return row;
+}
+
+function runChanged<R extends RunRef>(c: Ctx, run: R): R {
+  processRunChanged(c.get("deps"), run.workspaceId, {
+    processId: run.processId,
+    runId: run.id,
+    sectorId: run.sectorId,
+    status: run.status,
+  });
+  return run;
+}
+
 export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
   const motor = () => {
     const m = ports.motor();
@@ -116,7 +136,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     const { db, now } = c.get("deps");
     const a = await sectorProcessAccess(db, me, body.sectorId);
     const { row, issues } = await createProcess(db, a, { ...body, by: me.userId, at: now() });
-    return c.json({ process: toProcess(row, true), issues }, 201);
+    return c.json({ process: toProcess(changed(c, row), true), issues }, 201);
   });
 
   // The drafter writes nothing: the person reviews the spec and creates the process with it.
@@ -170,13 +190,14 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     );
     const { db, now } = c.get("deps");
     const { row, issues } = await updateProcess(db, a, patch, now());
-    return c.json({ process: toProcess(row, true), issues });
+    return c.json({ process: toProcess(changed(c, row), true), issues });
   });
 
   // Only a process that never ran deletes (409 `process.has_history`): archive keeps it.
   app.delete(PROCESS, async (c) => {
     const a = await access(c);
     await deleteProcess(c.get("deps").db, a);
+    changed(c, a.process);
     return c.body(null, 204);
   });
 
@@ -190,7 +211,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
       note: body.note ?? null,
       at: now(),
     });
-    return c.json({ process: toProcess(row, true), version: toVersion(version) }, 201);
+    return c.json({ process: toProcess(changed(c, row), true), version: toVersion(version) }, 201);
   });
 
   app.get(`${PROCESS}/versions`, async (c) => {
@@ -214,7 +235,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
       note: body.note ?? null,
       at: now(),
     });
-    return c.json({ process: toProcess(row, true), version: toVersion(version) }, 201);
+    return c.json({ process: toProcess(changed(c, row), true), version: toVersion(version) }, 201);
   });
 
   app.post(`${PROCESS}/pause`, async (c) => {
@@ -225,7 +246,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     );
     const { db, now } = c.get("deps");
     return c.json({
-      process: toProcess(await pauseProcess(db, a, { reason: reason || null, at: now() }), true),
+      process: toProcess(changed(c, await pauseProcess(db, a, { reason: reason || null, at: now() })), true),
     });
   });
 
@@ -236,13 +257,13 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     // Runs the pause stopped look again now instead of at their next check; a wake that fails only logs (the
     // resume committed), and the run looks again at its next check.
     await ports.motor()?.resumePaused(a.workspaceId, a.process.id);
-    return c.json({ process: toProcess(row, true) });
+    return c.json({ process: toProcess(changed(c, row), true) });
   });
 
   app.post(`${PROCESS}/archive`, async (c) => {
     const a = await access(c);
     const { db, now } = c.get("deps");
-    return c.json({ process: toProcess(await archiveProcess(db, a, now()), true) });
+    return c.json({ process: toProcess(changed(c, await archiveProcess(db, a, now())), true) });
   });
 
   // A dry run of the draft or of a version: nothing is written, called or sent.
@@ -317,7 +338,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
       authorize: { userId: me.userId },
     });
     if (!result.ok) throw launchError(result);
-    const run = await getRun(c.get("deps").db, a, result.run.id);
+    const run = runChanged(c, await getRun(c.get("deps").db, a, result.run.id));
     return c.json({ run: toRun(run), duplicate: result.duplicate }, result.duplicate ? 200 : 201);
   });
 
@@ -358,14 +379,16 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     const me = requireMember(c);
     if (!a.manage) throw forbidden("Only the sector's leads and workspace admins stop its processes");
     const run = await getRun(c.get("deps").db, a, param(c, "runId"));
-    return c.json({ run: toRun(await motor().cancel(run, { type: "person", id: me.userId })) });
+    return c.json({
+      run: toRun(runChanged(c, await motor().cancel(run, { type: "person", id: me.userId }))),
+    });
   });
 
   app.post(`${RUN}/resume`, async (c) => {
     const a = await access(c);
     if (!a.manage) throw forbidden("Only the sector's leads and workspace admins resume its processes");
     const run = await getRun(c.get("deps").db, a, param(c, "runId"));
-    return c.json({ run: toRun(await motor().resume(run)) });
+    return c.json({ run: toRun(runChanged(c, await motor().resume(run))) });
   });
 }
 

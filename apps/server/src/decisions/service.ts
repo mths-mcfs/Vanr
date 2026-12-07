@@ -414,6 +414,15 @@ export async function resolveDecision(
   const at = deps.now();
   const actor: ActorRef = { type: "person", id: me.userId };
   const { next, after } = await db.transaction(async (tx) => {
+    // The writers lock the workspace's row on their own (the precedent's writer FOR NO KEY UPDATE, before
+    // `members`), after rows whose foreign keys already took KEY SHARE on it. Taking the stronger lock first keeps
+    // that upgrade from queueing behind a role change waiting on our KEY SHARE: the same order as members.ts.
+    if (input.wiki || input.precedent)
+      await tx
+        .select({ id: workspaces.id })
+        .from(workspaces)
+        .where(eq(workspaces.id, me.workspaceId))
+        .for("no key update");
     const [locked] = await tx
       .select()
       .from(decisionItems)

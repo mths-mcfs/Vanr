@@ -139,8 +139,13 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "channel.unread": { keys: (_p, ctx) => [ws(ctx)("listChannels"), ws(ctx)("getDms")] },
   "channel.budget": { keys: (_p, ctx) => [ws(ctx)("listChannels")] },
 
+  // An approval is also an item of the decision queue (`action_approval`).
   "approval.requested": {
-    keys: (p, ctx) => [ws(ctx)("listApprovals"), ws(ctx)("getAgentInbox", { agentId: p.agentId })],
+    keys: (p, ctx) => [
+      ws(ctx)("listApprovals"),
+      ws(ctx)("getAgentInbox", { agentId: p.agentId }),
+      ws(ctx)("listDecisions"),
+    ],
   },
   "approval.resolved": {
     keys: (p, ctx) => [
@@ -148,6 +153,8 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("getApproval", { approvalId: p.approvalId }),
       ws(ctx)("getAgentInbox", { agentId: p.agentId }),
       ws(ctx)("listApprovalStats"),
+      ws(ctx)("listDecisions"),
+      ws(ctx)("getDecisionCoverage"),
     ],
   },
   "proposal.created": { keys: (_p, ctx) => [ws(ctx)("listProposals"), ws(ctx)("getAgentInbox")] },
@@ -311,6 +318,62 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
       ws(ctx)("listDeskConversations"),
       ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
+    ],
+  },
+
+  "sector.updated": {
+    keys: (p, ctx) => {
+      const k = ws(ctx);
+      const sectorId = p.sectorId;
+      return [
+        k("listSectors"),
+        k("getSector", { sectorId }),
+        k("getSectorBudget", { sectorId }),
+        k("listSectorMembers", { sectorId }),
+        k("listSectorGrants", { sectorId }),
+        // A paused or archived sector changes what its processes may do.
+        k("listProcesses"),
+      ];
+    },
+  },
+  "process.updated": {
+    keys: (p, ctx) => {
+      const k = ws(ctx);
+      const processId = p.processId;
+      return [
+        k("listProcesses"),
+        k("getProcess", { processId }),
+        k("listProcessVersions", { processId }),
+        k("getProcessVersion", { processId }),
+      ];
+    },
+  },
+  "process.run_updated": {
+    keys: (p, ctx) => {
+      const k = ws(ctx);
+      const { processId, runId } = p;
+      return [
+        k("listProcessRuns", { processId }),
+        k("getProcessRun", { processId, runId }),
+        k("listProcessRunSteps", { processId, runId }),
+        // A run's waits and asks are items of the queue, and its spend is the sector's.
+        k("listDecisions"),
+        k("getSectorBudget", { sectorId: p.sectorId }),
+      ];
+    },
+  },
+  "decision.updated": {
+    keys: (p, ctx) => [
+      ws(ctx)("listDecisions"),
+      ws(ctx)("getDecision", { decisionId: p.decisionId }),
+      ws(ctx)("getDecisionCoverage"),
+    ],
+  },
+  "knowledge.premise_challenged": {
+    keys: (p, ctx) => [
+      ws(ctx)("listWikiWatchers"),
+      ws(ctx)("listDecisions"),
+      ws(ctx)("getWikiPage", { pageId: p.pageId }),
     ],
   },
 };

@@ -27,6 +27,9 @@ const MODULES: { readonly [A in Area]: () => Promise<AreaModule<A>> } = {
   work: () => import("../areas/work/module.ts"),
   debates: () => import("../areas/debates/module.ts"),
   control: () => import("../areas/control/module.ts"),
+  sectors: () => import("../areas/sectors/module.ts"),
+  processes: () => import("../areas/processes/module.ts"),
+  decisions: () => import("../areas/decisions/module.ts"),
 };
 
 /** The screen an area built for a route, or undefined when it has none yet. */

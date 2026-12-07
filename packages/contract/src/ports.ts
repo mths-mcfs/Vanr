@@ -86,6 +86,12 @@ export interface ProcessLaunchInput {
   sourceEventId?: string | null;
   startedBy: ActorRef | null;
   trigger: ProcessRunTrigger;
+  /**
+   * Outside content started it (flag A: a webhook, an email, an untrusted event). The run reads it back from what
+   * the launch points at (`sourceEventId`, `routineExecutionId` or a desk trigger), so an untrusted launch without
+   * any of them is refused.
+   */
+  untrusted?: boolean;
   workspaceId: string;
 }
 

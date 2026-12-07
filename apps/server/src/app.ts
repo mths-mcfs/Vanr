@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { memoryTxWriter } from "./agent-memory";
 import { registerArchivedAgentGuard } from "./agents";
 import type { AppDeps, AppEnv } from "./context";
 import { errorBody, HttpError } from "./http";
@@ -16,6 +17,7 @@ import { registerConnectors } from "./routes/connectors";
 import { registerControl } from "./routes/control";
 import { registerConversation } from "./routes/conversation";
 import { registerDebates } from "./routes/debates";
+import { registerDecisions } from "./routes/decisions";
 import { registerDesk, registerDeskWebhooks } from "./routes/desk";
 import { registerDrive } from "./routes/drive";
 import { registerDriveUploads } from "./routes/drive-upload";
@@ -27,11 +29,13 @@ import { registerIssues } from "./routes/issues";
 import { registerMcp } from "./routes/mcp";
 import { registerMemories } from "./routes/memories";
 import { registerNotifications } from "./routes/notifications";
+import { registerProcesses } from "./routes/processes";
 import { registerPush } from "./routes/push";
 import { registerRoutines } from "./routes/routines";
 import { registerRunnerRequests } from "./routes/runner-requests";
 import { registerRunners } from "./routes/runners";
 import { registerSearch } from "./routes/search";
+import { registerSectors } from "./routes/sectors";
 import { registerSkills } from "./routes/skills";
 import { registerThreads } from "./routes/threads";
 import { registerWaitlist } from "./routes/waitlist";
@@ -39,6 +43,7 @@ import { registerWiki } from "./routes/wiki";
 import { registerWorkspaces } from "./routes/workspaces";
 import { type FirstUserPlace, type SignupQueueLimits, signupGate } from "./signup-queue";
 import { createStatic } from "./static";
+import { wikiTxWriter } from "./wiki-official";
 import { registerWorkspaceScope } from "./workspace-scope";
 
 /** Paths that accept multipart (a file upload to the Drive). Every other write is JSON only. */
@@ -182,6 +187,9 @@ export function createApp(
   registerRunners(app);
   registerRunnerRequests(app);
   registerAssignments(app);
+  registerSectors(app);
+  registerProcesses(app, { motor: () => deps.processes ?? null });
+  registerDecisions(app, { wiki: wikiTxWriter(deps), memory: memoryTxWriter(deps) });
 
   app.all("/api/*", (c) =>
     c.json(

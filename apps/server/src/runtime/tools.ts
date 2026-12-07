@@ -64,6 +64,7 @@ import { channelNameOf, postMessage, reactionsFor } from "../messages";
 import { notifyReaction } from "../notify-sources";
 import { queueSend } from "../outbox";
 import { resolveFilters } from "../search-index";
+import { businessCiGate } from "./business-ci";
 import { hasRequesterScopedBlocks, untrustedSourcesInArchive } from "./compaction";
 import { linksIn } from "./preview";
 
@@ -2154,6 +2155,12 @@ export async function runTool(
   // Review mode: a write the table would let through asks too (as a workspace's rule would).
   const reviewed = !!mode?.review && writes;
   if (reviewed) call = { ...call, policy: "ask" };
+  // Business CI in a sector's channel, before the gate: it only makes the gate stricter (business-ci.ts). A gap
+  // asks a person, never the reviewer or a remembered rule.
+  const ci = writes && !mode?.simulate ? await businessCiGate(ctx, call) : null;
+  if (ci?.kind === "blocked") return { content: ci.text, isError: true };
+  const ciAsks = ci?.kind === "ask";
+  if (ciAsks) call = { ...call, policy: "ask" };
   const decision = gate(ctx.risk, call);
   if (mode?.simulate && writes) {
     // Without a preview of its own, the title is just the name: the input goes with it, so the person sees what.
@@ -2175,7 +2182,7 @@ export async function runTool(
   // Shortcuts of the request, always after the gate: a rule the person remembered, then the reviewer (review mode
   // takes neither).
   const shortcut =
-    decision.kind === "ask" && !reviewed ? await shortcutOf(ctx, tool.name, plan, decision) : null;
+    decision.kind === "ask" && !reviewed && !ciAsks ? await shortcutOf(ctx, tool.name, plan, decision) : null;
   if (shortcut?.kind === "allow") {
     await ctx.recordDecision({
       tool: tool.name,
@@ -2202,7 +2209,7 @@ export async function runTool(
       card: plan.card,
       editable: plan.editable,
       credential: plan.credential ?? null,
-      rule: rememberable(decision) && !reviewed ? (plan.rule ?? null) : null,
+      rule: rememberable(decision) && !reviewed && !ciAsks ? (plan.rule ?? null) : null,
       reviewed: shortcut?.kind === "ask",
       revise: (edits) => revise(ctx, tool, input, plan.editable, edits, granted),
     });

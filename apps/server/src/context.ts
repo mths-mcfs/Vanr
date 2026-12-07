@@ -18,6 +18,7 @@ import type { GoogleCalendarApi } from "./integrations/google-calendar";
 import type { GuardedConnector } from "./integrations/sql-identity";
 import type { Mailer } from "./mailer";
 import type { MessageRow } from "./messages";
+import type { ProcessMotor } from "./processes/motor";
 import type { PushSender } from "./push";
 import type { Hub } from "./realtime/hub";
 import type { ComputerProvider } from "./runners/cloud-provider";
@@ -78,6 +79,11 @@ export interface AppDeps {
   assignmentEngine: AssignmentEngine;
   /** Tests: the verifier in place of the model's (a clean-context agent through `runtime.complete`). */
   assignmentVerifier?: Verifier;
+  /**
+   * The process motor (processes/motor): launches and wakes process runs. Unset in deps a test builds by hand;
+   * the process routes then answer 503 and a sector's resume wakes no run.
+   */
+  processes?: ProcessMotor;
 }
 
 /** What `RuntimePort.complete` asks for: a text from an agent outside a conversation. */
@@ -107,6 +113,9 @@ export interface CompleteInput {
   model?: string;
   /** The channel the spend belongs to: it goes into the ledger and into the channel's cap. */
   channelId?: string | null;
+  /** A process step's call: the run row carries the process run and its sector (the step links it by them). */
+  processRunId?: string;
+  sectorId?: string;
 }
 
 export type CompleteResult =

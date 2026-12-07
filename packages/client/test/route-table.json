@@ -57,6 +57,16 @@
       "path": "/api/v1/workspaces/:workspaceId/memory-reviews/:memoryReviewId/approve"
     },
     {
+      "name": "archiveProcess",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/archive"
+    },
+    {
+      "name": "archiveSector",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/archive"
+    },
+    {
       "name": "askIssueAgent",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/ask-agent"
@@ -72,11 +82,26 @@
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/debates/:debateId/cancel"
     },
+    {
+      "name": "cancelProcessRun",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/runs/:runId/cancel"
+    },
     { "name": "cancelRun", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/runs/:runId/cancel" },
     {
       "name": "checkIssueCriteria",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/criteria/check"
+    },
+    {
+      "name": "checkWikiPagePromotion",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promotion/check"
+    },
+    {
+      "name": "checkWikiWatcher",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/wiki/watchers/:watcherId/check"
     },
     {
       "name": "chooseAssignmentDecision",
@@ -279,6 +304,12 @@
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/messages/:messageId/reactions"
     },
+    { "name": "createProcess", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/processes" },
+    {
+      "name": "createProcessDraft",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/draft"
+    },
     { "name": "createPushSubscription", "verb": "POST", "path": "/api/v1/push/subscriptions" },
     { "name": "createReminder", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/reminders" },
     { "name": "createRoutine", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/routines" },
@@ -292,10 +323,17 @@
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/runs/:runId/skill-draft"
     },
+    { "name": "createSector", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/sectors" },
+    {
+      "name": "createSectorGrant",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/grants"
+    },
     { "name": "createSkill", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/skills" },
     { "name": "createThread", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/threads" },
     { "name": "createWaitlist", "verb": "POST", "path": "/api/v1/waitlist" },
     { "name": "createWikiPage", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/wiki/pages" },
+    { "name": "createWikiWatcher", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/wiki/watchers" },
     { "name": "createWorkspace", "verb": "POST", "path": "/api/v1/workspaces" },
     {
       "name": "decideAssignmentCommand",
@@ -429,6 +467,11 @@
       "path": "/api/v1/workspaces/:workspaceId/network-requests/:networkRequestId"
     },
     {
+      "name": "deleteProcess",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId"
+    },
+    {
       "name": "deleteReminder",
       "verb": "DELETE",
       "path": "/api/v1/workspaces/:workspaceId/reminders/:reminderId"
@@ -439,6 +482,12 @@
       "path": "/api/v1/workspaces/:workspaceId/routines/:routineId"
     },
     { "name": "deleteRunner", "verb": "DELETE", "path": "/api/v1/workspaces/:workspaceId/runners/:runnerId" },
+    { "name": "deleteSector", "verb": "DELETE", "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId" },
+    {
+      "name": "deleteSectorMember",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/members/:userId"
+    },
     { "name": "deleteSkill", "verb": "DELETE", "path": "/api/v1/workspaces/:workspaceId/skills/:skillId" },
     { "name": "deleteThread", "verb": "DELETE", "path": "/api/v1/workspaces/:workspaceId/threads/:threadId" },
     {
@@ -455,6 +504,11 @@
       "name": "deleteWikiTrash",
       "verb": "DELETE",
       "path": "/api/v1/workspaces/:workspaceId/wiki/trash/:trashId"
+    },
+    {
+      "name": "deleteWikiWatcher",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/wiki/watchers/:watcherId"
     },
     {
       "name": "deliverSecretRequest",
@@ -486,6 +540,11 @@
       "name": "dismissDebateSuggestion",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/debate-suggestions/:messageId/dismiss"
+    },
+    {
+      "name": "dismissDecision",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/decisions/:decisionId/dismiss"
     },
     { "name": "draftIssueSpec", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/issues/spec" },
     {
@@ -628,6 +687,12 @@
       "path": "/api/v1/workspaces/:workspaceId/credentials/platform"
     },
     { "name": "getDebate", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/debates/:debateId" },
+    { "name": "getDecision", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/decisions/:decisionId" },
+    {
+      "name": "getDecisionCoverage",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/decisions/coverage"
+    },
     { "name": "getDesktopReleaseLatest", "verb": "GET", "path": "/api/v1/desktop/releases/latest" },
     { "name": "getDms", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/dms" },
     { "name": "getFile", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/files/:fileId" },
@@ -672,11 +737,28 @@
     },
     { "name": "getOverview", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/overview" },
     { "name": "getPeople", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/people" },
+    { "name": "getProcess", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/processes/:processId" },
+    {
+      "name": "getProcessRun",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/runs/:runId"
+    },
+    {
+      "name": "getProcessVersion",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/versions/:n"
+    },
     { "name": "getPushKey", "verb": "GET", "path": "/api/v1/push/key" },
     { "name": "getRun", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/runs/:runId" },
     { "name": "getRunnerPairing", "verb": "GET", "path": "/api/v1/runner-pairings/:pairingCode" },
     { "name": "getSearch", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/search" },
     { "name": "getSearchPalette", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/search/palette" },
+    { "name": "getSector", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId" },
+    {
+      "name": "getSectorBudget",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/budget"
+    },
     { "name": "getSettings", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/settings" },
     { "name": "getSkill", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/skills/:skillId" },
     {
@@ -694,6 +776,7 @@
     },
     { "name": "getUsage", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/usage" },
     { "name": "getUsageReport", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/usage/report" },
+    { "name": "getWikiFaq", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/wiki/faq" },
     { "name": "getWikiGraph", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/wiki/graph" },
     { "name": "getWikiPage", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId" },
     {
@@ -921,6 +1004,7 @@
     { "name": "listDatabases", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/databases" },
     { "name": "listDebateMetrics", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/debates/metrics" },
     { "name": "listDebates", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/debates" },
+    { "name": "listDecisions", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/decisions" },
     {
       "name": "listFileVersions",
       "verb": "GET",
@@ -973,6 +1057,22 @@
       "path": "/api/v1/workspaces/:workspaceId/notifications/counts"
     },
     { "name": "listNotifications", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/notifications" },
+    {
+      "name": "listProcessRunSteps",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/runs/:runId/steps"
+    },
+    {
+      "name": "listProcessRuns",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/runs"
+    },
+    {
+      "name": "listProcessVersions",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/versions"
+    },
+    { "name": "listProcesses", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/processes" },
     { "name": "listProposals", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/proposals" },
     { "name": "listReminders", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/reminders" },
     {
@@ -989,6 +1089,17 @@
       "verb": "GET",
       "path": "/api/v1/workspaces/:workspaceId/sandbox-settings"
     },
+    {
+      "name": "listSectorGrants",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/grants"
+    },
+    {
+      "name": "listSectorMembers",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/members"
+    },
+    { "name": "listSectors", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/sectors" },
     { "name": "listSkills", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/skills" },
     {
       "name": "listStorageMigrationStatus",
@@ -1008,6 +1119,7 @@
     },
     { "name": "listWikiPages", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/wiki/pages" },
     { "name": "listWikiProps", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/wiki/props" },
+    { "name": "listWikiWatchers", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/wiki/watchers" },
     {
       "name": "lockWikiPage",
       "verb": "POST",
@@ -1060,9 +1172,29 @@
       "path": "/api/v1/workspaces/:workspaceId/routines/parse-schedule"
     },
     {
+      "name": "pauseProcess",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/pause"
+    },
+    {
+      "name": "pauseSector",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/pause"
+    },
+    {
       "name": "pinWikiPage",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/pin"
+    },
+    {
+      "name": "promoteWikiPage",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promote"
+    },
+    {
+      "name": "publishProcess",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/publish"
     },
     {
       "name": "publishWikiPageDraft",
@@ -1165,6 +1297,11 @@
       "path": "/api/v1/workspaces/:workspaceId/invitations/:invitationId/resend"
     },
     {
+      "name": "resolveDecision",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/decisions/:decisionId/resolve"
+    },
+    {
       "name": "restoreAgentInstructionVersion",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/instruction-versions/:instructionVersionId/restore"
@@ -1185,6 +1322,11 @@
       "path": "/api/v1/workspaces/:workspaceId/memories/:memoryId/versions/:versionId/restore"
     },
     {
+      "name": "restoreProcessVersion",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/versions/:n/restore"
+    },
+    {
       "name": "restoreWikiPageVersion",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/versions/:versionId/restore"
@@ -1198,6 +1340,21 @@
       "name": "resumeDebate",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/debates/:debateId/resume"
+    },
+    {
+      "name": "resumeProcess",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/resume"
+    },
+    {
+      "name": "resumeProcessRun",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/runs/:runId/resume"
+    },
+    {
+      "name": "resumeSector",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/resume"
     },
     {
       "name": "retryAssignmentCommand",
@@ -1233,6 +1390,11 @@
       "name": "revokeRunner",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/runners/:runnerId/revoke"
+    },
+    {
+      "name": "revokeSectorGrant",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/grants/:grantId"
     },
     {
       "name": "rotateCredential",
@@ -1426,8 +1588,18 @@
       "verb": "PUT",
       "path": "/api/v1/workspaces/:workspaceId/sandbox-settings"
     },
+    {
+      "name": "setSectorMember",
+      "verb": "PUT",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/members/:userId"
+    },
     { "name": "setStorage", "verb": "PUT", "path": "/api/v1/workspaces/:workspaceId/storage" },
     { "name": "setWikiProps", "verb": "PUT", "path": "/api/v1/workspaces/:workspaceId/wiki/props" },
+    {
+      "name": "simulateProcess",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/simulate"
+    },
     {
       "name": "skipDebate",
       "verb": "POST",
@@ -1452,6 +1624,11 @@
       "name": "startConnectorOauth",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/connectors/:connectorId/oauth/start"
+    },
+    {
+      "name": "startProcessRun",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId/runs"
     },
     {
       "name": "stopAgentBrowser",
@@ -1566,11 +1743,17 @@
       "path": "/api/v1/workspaces/:workspaceId/memories/:memoryId"
     },
     {
+      "name": "updateProcess",
+      "verb": "PATCH",
+      "path": "/api/v1/workspaces/:workspaceId/processes/:processId"
+    },
+    {
       "name": "updateRoutine",
       "verb": "PATCH",
       "path": "/api/v1/workspaces/:workspaceId/routines/:routineId"
     },
     { "name": "updateRunner", "verb": "PATCH", "path": "/api/v1/workspaces/:workspaceId/runners/:runnerId" },
+    { "name": "updateSector", "verb": "PATCH", "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId" },
     { "name": "updateSettings", "verb": "PATCH", "path": "/api/v1/workspaces/:workspaceId/settings" },
     { "name": "updateSkill", "verb": "PATCH", "path": "/api/v1/workspaces/:workspaceId/skills/:skillId" },
     { "name": "updateThread", "verb": "PATCH", "path": "/api/v1/workspaces/:workspaceId/threads/:threadId" },
@@ -1578,6 +1761,11 @@
       "name": "updateWikiPageMeta",
       "verb": "PATCH",
       "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/meta"
+    },
+    {
+      "name": "updateWikiWatcher",
+      "verb": "PATCH",
+      "path": "/api/v1/workspaces/:workspaceId/wiki/watchers/:watcherId"
     },
     { "name": "updateWorkspace", "verb": "PATCH", "path": "/api/v1/workspaces/:workspaceId" },
     { "name": "uploadFile", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/files/files" },

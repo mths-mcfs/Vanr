@@ -163,6 +163,7 @@ const OTHER_FAMILIES: Record<string, string> = {
   databases: "outside databases the workspace connects",
   "debate-suggestions": "suggests a debate; a debate picks only active agents",
   debates: "debates; a debate picks only active agents",
+  decisions: "a person resolves a queued decision; an approval's agent is checked as in /approvals",
   desk: "Atendimento bridges, conversations, internal notes and drafts; binding, assigning, drafting and auto-replying refuse an archived agent",
   drafts: "the person's own private drafts; posting one goes through the channel post's checks",
   dms: "opens a DM, refused with an archived agent",
@@ -180,12 +181,14 @@ const OTHER_FAMILIES: Record<string, string> = {
   me: "the person's own profile",
   members: "people",
   notifications: "the person's inbox",
+  processes: "a sector's processes; an agent_task step picks only a granted, active agent",
   reminders: "a reminder for an archived agent answers 404",
   routines: "routines; a routine's run refuses an archived agent (agent_gone)",
   "runner-pairings": "pairs a runner",
   runners: "runners; moving agents onto one is classified",
   "sandbox-settings": "the workspace's sandbox",
   search: "asks the search",
+  sectors: "sectors; granting an archived agent answers 404 (the grant looks only at active agents)",
   settings: "the workspace's settings",
   skills: "the workspace's skill library; an agent's own list is under /agents/:agentId",
   storage: "the workspace's storage",
@@ -255,6 +258,10 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
     checked: "routines: a replay is a routine run, which refuses an archived agent (agent_gone)",
   },
   "POST /runs/:runId/cancel": { ends: "stops a run" },
+  "POST /processes/:processId/runs/:runId/cancel": { ends: "stops a process run" },
+  "POST /processes/:processId/runs/:runId/resume": {
+    none: "a paused process run looks again; its agent_task steps pick only active agents",
+  },
   "POST /runs/:runId/terminal/takeover": {
     checked:
       "terminal: acquiring keyboard control refuses an archived agent (agent.archived); release stays open",

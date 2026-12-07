@@ -17,10 +17,10 @@ import type {
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, desc, eq, gte, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { createMemory, lockActiveAgent } from "../agent-memory";
+import { createMemory } from "../agent-memory";
 import { canReadChannel, readableChannel, readableChannelsSql } from "../channels";
 import type { AppEnv, WorkspaceMember } from "../context";
 import {
@@ -45,6 +45,7 @@ import {
   trailEntry,
   UNDO_WINDOW_MS,
 } from "../control";
+import { settleApprovalItem } from "../decisions/service";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
 import { actorName, toAction } from "../messages";
@@ -55,7 +56,54 @@ import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope"
 const rememberedEntry = (at: Date, name: string, label: string) =>
   trailEntry(at, "remembered", `${name} allowed this for 30 days (${label})`, { name, label });
 
-const { approvals, proposals, questions, reversibleActions, gateDecisions, messages, runs } = schema;
+const {
+  agents,
+  approvals,
+  members,
+  proposals,
+  questions,
+  reversibleActions,
+  gateDecisions,
+  messages,
+  runs,
+  workspaces,
+} = schema;
+
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/**
+ * The decider's authority as of the locks the decision commits under, in the decision queue's order
+ * (decisions/service.ts `resolveApprovalItem`): the workspace's row (role changes and removals lock it), the agent's,
+ * then the owner and the caller's role read again. A change of owner, role or membership after the request's checks
+ * doesn't let the old authority decide, and either entry point decides once. Approving runs the agent's action: an
+ * archived agent's is refused.
+ */
+async function lockDecider(tx: Tx, me: WorkspaceMember, agentId: string, approving: boolean) {
+  await tx
+    .select({ id: workspaces.id })
+    .from(workspaces)
+    .where(eq(workspaces.id, me.workspaceId))
+    .for("share");
+  const [agent] = await tx
+    .select({ ownerUserId: agents.ownerUserId, archivedAt: agents.archivedAt })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.workspaceId, me.workspaceId)))
+    .for("share");
+  if (!agent) throw notFound("Agent not found");
+  if (approving && agent.archivedAt) throw conflict("agent.archived", "This agent was archived");
+  const rows = await tx
+    .select({ userId: members.userId, role: members.role })
+    .from(members)
+    .where(
+      and(eq(members.workspaceId, me.workspaceId), inArray(members.userId, [agent.ownerUserId, me.userId])),
+    );
+  const role = rows.find((r) => r.userId === me.userId)?.role;
+  const owner = {
+    ownerUserId: agent.ownerUserId,
+    ownerIsMember: rows.some((r) => r.userId === agent.ownerUserId),
+  };
+  if (!role || !canDecideFor({ ...me, role }, owner)) throw forbidden("Only the agent's owner decides");
+}
 
 const decideBody = z.object({
   reason: z.string().trim().max(1000).optional(),
@@ -247,15 +295,20 @@ export function registerControl(app: Hono<AppEnv>) {
         if (!runtime.awaitsApproval(row.id)) {
           // The run that asked already ended (it shouldn't happen: the end of a run cancels its pending ones).
           const entry = trailEntry(at, "canceled", "The work stopped before a decision");
-          const [ended] = await db
-            .update(approvals)
-            .set({
-              status: "canceled",
-              decidedAt: at,
-              trail: sql`${approvals.trail} || ${JSON.stringify([entry])}::jsonb`,
-            })
-            .where(and(eq(approvals.id, row.id), eq(approvals.status, "pending")))
-            .returning();
+          const ended = await db.transaction(async (tx) => {
+            const [ended] = await tx
+              .update(approvals)
+              .set({
+                status: "canceled",
+                decidedAt: at,
+                trail: sql`${approvals.trail} || ${JSON.stringify([entry])}::jsonb`,
+              })
+              .where(and(eq(approvals.id, row.id), eq(approvals.status, "pending")))
+              .returning();
+            // Its item in the decision queue closes with it.
+            if (ended) await settleApprovalItem(tx, ended, at);
+            return ended;
+          });
           if (ended) await publishApproval(deps, ended, "approval.resolved");
           throw conflict("approval.gone", "The agent is no longer waiting for this");
         }
@@ -267,8 +320,7 @@ export function registerControl(app: Hono<AppEnv>) {
               ]
             : [trailEntry(at, "rejected", `Rejected by ${name}`, { name, reason: reason ?? "" })];
         const next = await db.transaction(async (tx) => {
-          // Approving runs the agent's action: an archived agent's is refused, under its row lock (`archiveAgent`).
-          if (decision === "approved") await lockActiveAgent(tx, row.agentId);
+          await lockDecider(tx, me, row.agentId, decision === "approved");
           const next = await recordDecision(tx, row, {
             status: decision,
             deciderUserId: me.userId,
@@ -277,6 +329,8 @@ export function registerControl(app: Hono<AppEnv>) {
             entries,
           });
           if (!next) throw alreadyResolved();
+          // The approval's item in the decision queue closes in the same transaction.
+          await settleApprovalItem(tx, next, at, reason ?? null);
           if (remembers && next.ruleKey && next.ruleLabel)
             await rememberRule(tx, {
               workspaceId: me.workspaceId,
@@ -336,7 +390,7 @@ export function registerControl(app: Hono<AppEnv>) {
       ...(body.remember && rule ? [rememberedEntry(at, name, rule.label)] : []),
     ];
     const next = await db.transaction(async (tx) => {
-      await lockActiveAgent(tx, row.agentId);
+      await lockDecider(tx, me, row.agentId, true);
       const next = await recordDecision(tx, row, {
         status: "approved",
         deciderUserId: me.userId,
@@ -359,6 +413,7 @@ export function registerControl(app: Hono<AppEnv>) {
         },
       });
       if (!next) throw alreadyResolved();
+      await settleApprovalItem(tx, next, at, body.reason ?? null);
       if (body.remember && rule)
         await rememberRule(tx, {
           workspaceId: me.workspaceId,

@@ -355,6 +355,7 @@ describe("process target", () => {
       routineId: row.id,
       routineExecutionId: run?.id ?? "",
       sourceEventId: null,
+      untrusted: false,
       startedBy: { type: "person", id: ana.user.id },
     });
     expect(run).toMatchObject({

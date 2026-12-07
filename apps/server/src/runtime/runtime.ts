@@ -73,6 +73,8 @@ import {
   UNDO_WINDOW_MS,
 } from "../control";
 import { debateDeadlines, resumeDebates } from "../debates";
+import { fromApproval } from "../decisions/projectors";
+import { enqueueDecision } from "../decisions/service";
 import { toDraft } from "../drafts";
 import { pollConnectorTasks } from "../integrations/connector-tasks";
 import { pollDeskEmailBridges, recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
@@ -891,6 +893,8 @@ export class AgentRuntime implements RuntimePort {
         agentId: agent.id,
         sourceChannelId: input.sourceChannelId ?? null,
         debateId: input.debateId ?? null,
+        processRunId: input.processRunId ?? null,
+        sectorId: input.sectorId ?? null,
         status: "running",
         what: whatOf(input.what),
         model,
@@ -2961,45 +2965,51 @@ export class AgentRuntime implements RuntimePort {
             };
           const created = this.deps.now();
           const title = req.card.title ?? req.preview.title;
-          const [row] = await db
-            .insert(approvals)
-            .values({
-              id: newId("apv"),
-              workspaceId: live.workspaceId,
-              agentId: live.agent.id,
-              channelId: live.channel.id,
-              threadId: live.threadId,
-              runId: live.runId,
-              tool: req.tool,
-              scope: req.card.scope ?? `tool:${req.tool}`,
-              title,
-              // The effect's whole text, uncut: it is what the person approves.
-              detail: req.preview.body ?? "",
-              params: req.card.params ?? {},
-              why: req.card.why ?? "",
-              issue: req.card.issue ?? null,
-              connector: req.card.connector ?? null,
-              linkedAccount: req.card.linkedAccount ?? null,
-              effect: req.effect,
-              gateReason: req.gateReason,
-              flags: req.reasons.map((r) => ({ flag: r.flag, source: r.source })),
-              preview: req.preview,
-              input: req.input,
-              payloadHash: req.payloadHash,
-              editable: req.editable,
-              ruleKey: req.rule?.key ?? null,
-              ruleLabel: req.rule?.label ?? null,
-              requesterUserId: live.trigger.authorId,
-              expiresAt: new Date(created.getTime() + DECISION_TTL_MS),
-              trail: [
-                trailEntry(created, "requested", `${live.agent.name} asked`, { name: live.agent.name }),
-                ...(req.reviewed
-                  ? [trailEntry(created, "reviewed", "The reviewer model asked for a person")]
-                  : []),
-              ],
-            })
-            .returning();
-          if (!row) throw new Error("approval insert returned nothing");
+          // The approval and its item in the decision queue exist together: either entry point decides it once.
+          const row = await db.transaction(async (tx) => {
+            const [row] = await tx
+              .insert(approvals)
+              .values({
+                id: newId("apv"),
+                workspaceId: live.workspaceId,
+                sectorId: live.channel.sectorId ?? null,
+                agentId: live.agent.id,
+                channelId: live.channel.id,
+                threadId: live.threadId,
+                runId: live.runId,
+                tool: req.tool,
+                scope: req.card.scope ?? `tool:${req.tool}`,
+                title,
+                // The effect's whole text, uncut: it is what the person approves.
+                detail: req.preview.body ?? "",
+                params: req.card.params ?? {},
+                why: req.card.why ?? "",
+                issue: req.card.issue ?? null,
+                connector: req.card.connector ?? null,
+                linkedAccount: req.card.linkedAccount ?? null,
+                effect: req.effect,
+                gateReason: req.gateReason,
+                flags: req.reasons.map((r) => ({ flag: r.flag, source: r.source })),
+                preview: req.preview,
+                input: req.input,
+                payloadHash: req.payloadHash,
+                editable: req.editable,
+                ruleKey: req.rule?.key ?? null,
+                ruleLabel: req.rule?.label ?? null,
+                requesterUserId: live.trigger.authorId,
+                expiresAt: new Date(created.getTime() + DECISION_TTL_MS),
+                trail: [
+                  trailEntry(created, "requested", `${live.agent.name} asked`, { name: live.agent.name }),
+                  ...(req.reviewed
+                    ? [trailEntry(created, "reviewed", "The reviewer model asked for a person")]
+                    : []),
+                ],
+              })
+              .returning();
+            if (!row) throw new Error("approval insert returned nothing");
+            await enqueueDecision(tx, fromApproval(row));
+            return row;
+          });
           await this.recordDecision(live, {
             tool: req.tool,
             decision: {

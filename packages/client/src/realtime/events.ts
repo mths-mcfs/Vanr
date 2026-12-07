@@ -206,6 +206,28 @@ export const BROWSER_EVENTS = {
   "desk.bridge_updated": s.object({ bridgeId: id }),
   "desk.conversation_updated": s.object({ conversationId: id, bridgeId: opt(id) }),
   "desk.message_created": s.object({ conversationId: id, messageId: id, bridgeId: opt(id) }),
+
+  // Sectors, processes, decisions and official knowledge: ids only, to the whole workspace. Each reader asks
+  // again over HTTP, through what it may see.
+  /** A sector's row, members or grants changed (also when it was created or deleted). */
+  "sector.updated": s.object({ sectorId: id }),
+  /** A process's row, draft or versions changed (also when it was created or deleted). */
+  "process.updated": s.object({ processId: id, sectorId: opt(id) }),
+  /** A run started, ended, or a person stopped or resumed it. */
+  "process.run_updated": s.object({
+    processId: id,
+    runId: id,
+    sectorId: opt(s.nullable(id)),
+    status: opt(s.string),
+  }),
+  /** A queued decision was resolved or dismissed. */
+  "decision.updated": s.object({ decisionId: id, sectorId: opt(s.nullable(id)) }),
+  /** A knowledge watcher saw its page's premise break. */
+  "knowledge.premise_challenged": s.object({
+    watcherId: id,
+    pageId: opt(s.nullable(id)),
+    sectorId: opt(s.nullable(id)),
+  }),
 } as const;
 
 export type BrowserEventName = keyof typeof BROWSER_EVENTS;

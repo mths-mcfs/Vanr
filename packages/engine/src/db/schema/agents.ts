@@ -74,7 +74,8 @@ export const agents = pgTable(
     uniqueIndex("agents_handle_uq").on(t.workspaceId, t.handle),
     unique("agents_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("agents_workspace_idx").on(t.workspaceId),
-    // Archiving the Principal Agent keeps its flag: handing the role over clears it first.
+    // One Principal Agent per workspace, archived rows included: archiving it keeps the flag, and handing the
+    // role over (`takePrincipal`, under the workspace's `lockPrincipal`) clears every other row's flag first.
     uniqueIndex("agents_primary_uq").on(t.workspaceId).where(sql`is_primary`),
   ],
 );

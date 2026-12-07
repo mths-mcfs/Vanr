@@ -2098,6 +2098,8 @@ async function prepareLaunch(
       routineId: row.id,
       routineExecutionId: run.id,
       sourceEventId: fromEvent && typeof event?.id === "string" ? event.id : null,
+      // The motor reads flag A back from the fire (`routineExecutionId`): its trigger and its payload's `untrusted`.
+      untrusted: !!context?.untrusted || origin.trigger === "webhook" || origin.trigger === "email",
       startedBy: { type: "person", id: startedBy },
     },
     missing,

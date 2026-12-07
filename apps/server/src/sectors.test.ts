@@ -39,6 +39,8 @@ const caio = { id: "u_caio", name: "Caio" };
 let ws = "";
 let other = "";
 const recheckedUsers: { workspaceId: string; userId: string }[] = [];
+/** What the routes told the workspace's browsers. */
+const signals: { workspaceId: string; event: { type: string; [k: string]: unknown } }[] = [];
 
 beforeAll(async () => {
   opened = await openDb({ kind: "pglite", dataDir: null });
@@ -53,7 +55,10 @@ beforeAll(async () => {
       recheckedUsers.push({ workspaceId, userId });
     },
   };
-  const deps = { db, now: () => at, ledger, wikiLive } as unknown as AppDeps;
+  const hub = {
+    toWorkspace: (workspaceId: string, event: { type: string }) => signals.push({ workspaceId, event }),
+  };
+  const deps = { db, now: () => at, ledger, wikiLive, hub } as unknown as AppDeps;
   app = new Hono<AppEnv>();
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(errorBody(err.code, err.message, err.params), err.status);
@@ -138,6 +143,8 @@ describe("sectors: routes and access", () => {
   test("an admin creates a sector; the slug comes from the name and is unique among live sectors", async () => {
     const s = await sector("Vendas Óticas", { budgetPerMonthUsd: 50 });
     expect(s.slug).toBe("vendas-oticas");
+    // The workspace's browsers hear of it by id only, and read the sector again over HTTP.
+    expect(signals.at(-1)).toEqual({ workspaceId: ws, event: { type: "sector.updated", sectorId: s.id } });
     const again = await call(ana, "POST", `${ws}/sectors`, { name: "Other", slug: "vendas-oticas" });
     expect(again.status).toBe(409);
     expect(again.json.error.code).toBe("sector.slug_taken");

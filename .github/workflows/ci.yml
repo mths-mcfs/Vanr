@@ -100,7 +100,7 @@ jobs:
   postgres:
     # The migration against a real Postgres (with pgvector, as in production); PGlite covers the rest.
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     services:
       postgres:
         image: pgvector/pgvector:0.8.6-pg18@sha256:2ba9ca5f2e7daa0f0e7723cba1ee9167bab54efd3640516a44ac1a928dd67e7a
@@ -963,6 +963,232 @@ jobs:
       - run: bun test apps/server/test/agent-tools-postgres.test.ts
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      # A sector's budget: two reservations at once never overspend its month, a delete waits on a reservation in
+      # flight, and both sides of midnight count against the right month.
+      - run: bun test apps/server/test/sector-budget-lock.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      - name: The forced sector budget tests fail without the locks
+        run: |
+          set +e
+          bun test apps/server/test/sector-budget-lock.test.ts --test-name-pattern forced > forced-sectors.log 2>&1
+          status=$?
+          cat forced-sectors.log
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the forced sector budget tests passed without the locks"
+            exit 1
+          fi
+          for broken in LOCK_WAIT_TIMEOUT CONNECTION_CLOSED "Unhandled error" "timed out"; do
+            if grep -aqF "$broken" forced-sectors.log; then
+              echo "::error::the forced sector budget tests broke ($broken) instead of failing on their outcome"
+              exit 1
+            fi
+          done
+          set -- sector-budget sector-delete sector-month
+          for label in "$@"; do
+            if ! grep -aqF "LOCK_OUTCOME_MISMATCH($label)" forced-sectors.log; then
+              echo "::error::the forced $label test did not fail on its outcome without the lock"
+              exit 1
+            fi
+          done
+          failed=$(grep -a '^(fail) ' forced-sectors.log | sed -E 's/^\(fail\) //; s/ \[[0-9.]+m?s\]$//' | sort -u)
+          if printf '%s\n' "$failed" | grep -qv forced; then
+            echo "::error::a test outside the forced ones failed without the locks: $failed"
+            exit 1
+          fi
+          count=$(printf '%s\n' "$failed" | grep -c .)
+          if [ "$count" -ne "$#" ]; then
+            echo "::error::$count distinct forced tests failed without the locks, expected $#"
+            exit 1
+          fi
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+          VANR_TEST_DROP_LOCKS: "1"
+      # One Principal Agent per workspace when two hand-overs cross.
+      - run: bun test apps/server/test/agent-primary.test.ts --test-name-pattern "on Postgres"
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      # The domain event outbox: two buses claim one due event once, and a producer's own delivery skips a claimed one.
+      - run: bun test apps/server/test/domain-events-lock.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      - name: The forced domain event tests fail without the locks
+        run: |
+          set +e
+          bun test apps/server/test/domain-events-lock.test.ts --test-name-pattern forced > forced-events.log 2>&1
+          status=$?
+          cat forced-events.log
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the forced domain event tests passed without the locks"
+            exit 1
+          fi
+          for broken in LOCK_WAIT_TIMEOUT CONNECTION_CLOSED "Unhandled error" "timed out"; do
+            if grep -aqF "$broken" forced-events.log; then
+              echo "::error::the forced domain event tests broke ($broken) instead of failing on their outcome"
+              exit 1
+            fi
+          done
+          set -- domain-events-claim domain-events-now
+          for label in "$@"; do
+            if ! grep -aqF "LOCK_OUTCOME_MISMATCH($label)" forced-events.log; then
+              echo "::error::the forced $label test did not fail on its outcome without the lock"
+              exit 1
+            fi
+          done
+          failed=$(grep -a '^(fail) ' forced-events.log | sed -E 's/^\(fail\) //; s/ \[[0-9.]+m?s\]$//' | sort -u)
+          if printf '%s\n' "$failed" | grep -qv forced; then
+            echo "::error::a test outside the forced ones failed without the locks: $failed"
+            exit 1
+          fi
+          count=$(printf '%s\n' "$failed" | grep -c .)
+          if [ "$count" -ne "$#" ]; then
+            echo "::error::$count distinct forced tests failed without the locks, expected $#"
+            exit 1
+          fi
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+          VANR_TEST_DROP_LOCKS: "1"
+      # Process runs: a publish, a pause and a delete each lock the process before a launch reads it.
+      - run: bun test apps/server/test/process-runs-lock.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      - name: The forced process run tests fail without the locks
+        run: |
+          set +e
+          bun test apps/server/test/process-runs-lock.test.ts --test-name-pattern forced > forced-processes.log 2>&1
+          status=$?
+          cat forced-processes.log
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the forced process run tests passed without the locks"
+            exit 1
+          fi
+          for broken in LOCK_WAIT_TIMEOUT CONNECTION_CLOSED "Unhandled error" "timed out"; do
+            if grep -aqF "$broken" forced-processes.log; then
+              echo "::error::the forced process run tests broke ($broken) instead of failing on their outcome"
+              exit 1
+            fi
+          done
+          set -- process-publish process-launch-pause process-delete-launch
+          for label in "$@"; do
+            if ! grep -aqF "LOCK_OUTCOME_MISMATCH($label)" forced-processes.log; then
+              echo "::error::the forced $label test did not fail on its outcome without the lock"
+              exit 1
+            fi
+          done
+          failed=$(grep -a '^(fail) ' forced-processes.log | sed -E 's/^\(fail\) //; s/ \[[0-9.]+m?s\]$//' | sort -u)
+          if printf '%s\n' "$failed" | grep -qv forced; then
+            echo "::error::a test outside the forced ones failed without the locks: $failed"
+            exit 1
+          fi
+          count=$(printf '%s\n' "$failed" | grep -c .)
+          if [ "$count" -ne "$#" ]; then
+            echo "::error::$count distinct forced tests failed without the locks, expected $#"
+            exit 1
+          fi
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+          VANR_TEST_DROP_LOCKS: "1"
+      # Routines that start processes: a fire reads its sector under the sector's row lock and sees a pause that committed.
+      - run: bun test apps/server/test/routines-process.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      - name: The forced process routine test fails without the lock
+        run: |
+          set +e
+          bun test apps/server/test/routines-process.test.ts --test-name-pattern forced > forced-routine-process.log 2>&1
+          status=$?
+          cat forced-routine-process.log
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the forced process routine tests passed without the locks"
+            exit 1
+          fi
+          for broken in LOCK_WAIT_TIMEOUT CONNECTION_CLOSED "Unhandled error" "timed out"; do
+            if grep -aqF "$broken" forced-routine-process.log; then
+              echo "::error::the forced process routine tests broke ($broken) instead of failing on their outcome"
+              exit 1
+            fi
+          done
+          set -- routine-sector-pause
+          for label in "$@"; do
+            if ! grep -aqF "LOCK_OUTCOME_MISMATCH($label)" forced-routine-process.log; then
+              echo "::error::the forced $label test did not fail on its outcome without the lock"
+              exit 1
+            fi
+          done
+          failed=$(grep -a '^(fail) ' forced-routine-process.log | sed -E 's/^\(fail\) //; s/ \[[0-9.]+m?s\]$//' | sort -u)
+          if printf '%s\n' "$failed" | grep -qv forced; then
+            echo "::error::a test outside the forced ones failed without the locks: $failed"
+            exit 1
+          fi
+          count=$(printf '%s\n' "$failed" | grep -c .)
+          if [ "$count" -ne "$#" ]; then
+            echo "::error::$count distinct forced tests failed without the locks, expected $#"
+            exit 1
+          fi
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+          VANR_TEST_DROP_LOCKS: "1"
+      # Official wiki promotion with pgvector: an unlinked contradicting official page is found by its meaning.
+      - run: bun test apps/server/test/wiki-pgvector.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      # Sector and process precedents: bitemporal stores, one live precedent per path, the writer in the caller's transaction.
+      - run: bun test apps/server/test/precedents.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      # Business CI's database ports (policies, Base facts, sectors) on Postgres.
+      - run: bun test apps/server/src/ci/evaluator.test.ts --test-name-pattern "on Postgres"
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      # The decision queue: a second resolution of one item writes nothing and gets 409, and an approval's item decides
+      # under the workspace's and the agent's row locks.
+      - run: bun test apps/server/test/decisions-lock.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      - name: The forced decision tests fail without the locks
+        run: |
+          set +e
+          bun test apps/server/test/decisions-lock.test.ts --test-name-pattern forced > forced-decisions.log 2>&1
+          status=$?
+          cat forced-decisions.log
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the forced decision tests passed without the locks"
+            exit 1
+          fi
+          for broken in LOCK_WAIT_TIMEOUT CONNECTION_CLOSED "Unhandled error" "timed out"; do
+            if grep -aqF "$broken" forced-decisions.log; then
+              echo "::error::the forced decision tests broke ($broken) instead of failing on their outcome"
+              exit 1
+            fi
+          done
+          set -- decision-resolve decision-owner decision-role decision-rejoin
+          for label in "$@"; do
+            if ! grep -aqF "LOCK_OUTCOME_MISMATCH($label)" forced-decisions.log; then
+              echo "::error::the forced $label test did not fail on its outcome without the lock"
+              exit 1
+            fi
+          done
+          failed=$(grep -a '^(fail) ' forced-decisions.log | sed -E 's/^\(fail\) //; s/ \[[0-9.]+m?s\]$//' | sort -u)
+          if printf '%s\n' "$failed" | grep -qv forced; then
+            echo "::error::a test outside the forced ones failed without the locks: $failed"
+            exit 1
+          fi
+          count=$(printf '%s\n' "$failed" | grep -c .)
+          if [ "$count" -ne "$#" ]; then
+            echo "::error::$count distinct forced tests failed without the locks, expected $#"
+            exit 1
+          fi
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+          VANR_TEST_DROP_LOCKS: "1"
+      # The desk runtime's fenced replies and handoffs on Postgres.
+      - run: bun test apps/server/test/desk-runtime-postgres.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      # The server wired end to end: the post-bots routes, the motor, the bus and the decision writers on Postgres.
+      - run: bun test apps/server/test/post-bots-wiring.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
 
   sandbox:
     # The runner's real sandbox (bubblewrap + socat): the attack tests of the isolation of the agent's
@@ -988,9 +1214,10 @@ jobs:
           fi
       # validate-run: the validator's own bubblewrap (no network, no Unix socket, read-only snapshot) next to
       # normal srt work; staging: promote with competing edits, interruptions and a killed process.
+      # sector-scope: one sector's folders, browser profile, CLI state and secrets stay out of another's.
       - run: >-
           bun test apps/runner/src/sandbox.test.ts apps/runner/src/cli-state.test.ts apps/runner/src/net-mode.test.ts
-          apps/runner/src/validate-run.test.ts apps/runner/src/staging.test.ts
+          apps/runner/src/validate-run.test.ts apps/runner/src/staging.test.ts apps/runner/src/sector-scope.test.ts
           --reporter=junit --reporter-outfile=sandbox-junit.xml
         env:
           # Makes the test fail if any real srt test would be skipped.

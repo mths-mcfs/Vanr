@@ -5,6 +5,7 @@ import type { ActorRef, CalendarEvent, IssueStage, RoutineTrigger } from "@vanr/
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { injectionNotice } from "@vanr/engine/injection";
+import { untrustedSources } from "@vanr/engine/memory";
 import { localParts } from "@vanr/engine/recurrence";
 import { parseSchedulePhrase } from "@vanr/engine/recurrence-text";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
@@ -1315,7 +1316,8 @@ const createRoutineTool = defineStored({
 /**
  * Whether everyone in this run's conversation may know about the routine: one of this channel, of a public
  * channel, or of a file or a debate (the whole workspace sees those). A routine that writes to a person's DM or
- * conversation shows only in a DM run that person started.
+ * conversation, or starts a sector's process (its runs are the sector's), shows only in a DM run that person
+ * started.
  */
 async function inRunAudience(ctx: ToolContext, row: RoutineRow): Promise<boolean> {
   const target = targetOf(row);
@@ -1330,6 +1332,7 @@ async function inRunAudience(ctx: ToolContext, row: RoutineRow): Promise<boolean
     }
     case "dm":
     case "conversation":
+    case "process":
       return ctx.channel.kind === "dm" && row.createdBy === ctx.trigger?.authorId;
   }
 }
@@ -1364,10 +1367,11 @@ const listRoutinesTool = defineStored({
     const rows = await seenRoutines(ctx, all);
     if (rows.length === 0) return "You have no routines.";
     return rows
-      .map(
-        (r) =>
-          `${r.id} · "${r.name}" · ${r.active ? "active" : "paused"} · next ${r.nextFireAt?.toISOString() ?? "—"}`,
-      )
+      .map((r) => {
+        const target = targetOf(r);
+        const what = target.kind === "process" ? ` · starts process ${target.processId}` : "";
+        return `${r.id} · "${r.name}"${what} · ${r.active ? "active" : "paused"} · next ${r.nextFireAt?.toISOString() ?? "—"}`;
+      })
       .join("\n");
   },
 });
@@ -1499,7 +1503,12 @@ const openDebateTool = defineStored({
         createdBy: self(ctx),
         requesterUserId: ctx.trigger?.authorId ?? null,
         channelId: ctx.channel.id,
-        origin: { kind: "manual", agentId: ctx.agent.id },
+        // A run that read outside content opens an untrusted debate: its conclusion carries that source (flag A).
+        origin: {
+          kind: "manual",
+          agentId: ctx.agent.id,
+          ...(untrustedSources(ctx.risk).length ? { untrusted: untrustedSources(ctx.risk).join(", ") } : {}),
+        },
       }),
     );
     await ctx.postCard(debate.title, { debate: { debateId: debate.id, title: debate.title } });

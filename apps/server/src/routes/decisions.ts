@@ -15,6 +15,7 @@ import {
   seesSector,
 } from "../decisions/service";
 import { forbidden, param, readJson, readQuery } from "../http";
+import { decisionChanged } from "../realtime/signals";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const KINDS = [
@@ -118,6 +119,7 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
       ...(body.wiki ? { wiki: body.wiki } : {}),
       ...(body.precedent ? { precedent: body.precedent } : {}),
     });
+    decisionChanged(c.get("deps"), me.workspaceId, { decisionId: item.id, sectorId: item.sectorId });
     return c.json(item satisfies DecisionItem);
   });
 
@@ -129,6 +131,7 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
       choice: "dismiss",
       note: body.note ?? null,
     });
+    decisionChanged(c.get("deps"), me.workspaceId, { decisionId: item.id, sectorId: item.sectorId });
     return c.json(item satisfies DecisionItem);
   });
 }

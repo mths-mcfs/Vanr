@@ -20,10 +20,13 @@ import type { AgentRow } from "../agents";
 import { assignmentToolsFor } from "../assignments/tools";
 import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
+import { coverageFor } from "../decisions/coverage";
 import { environmentToolsFor } from "../runners/agent-tools";
 import { cloudToolsFor } from "../runners/cloud-tools";
 import { AGENT_TOOLS } from "../runtime/content-tools";
+import { type CoordinatorPorts, coordinatorTools } from "../runtime/coordinator-tools";
 import { DRAFT_REFUSAL, define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
+import { sectorBudget, sectorCredentials } from "../sectors";
 import {
   activeConnections,
   agentConnections,
@@ -618,20 +621,52 @@ async function candidatesOf(deps: AppDeps, agent: AgentRow) {
 
 type Candidate = Awaited<ReturnType<typeof candidatesOf>>[number];
 
+/** A connection the run may use, and whether the sector's grant is what lends it. */
+type CredentialPick = Candidate & { sectorOwned: boolean };
+
+/**
+ * The connection each service's calls go out under (P10). In a sector's channel the sector's credential port picks
+ * it: the sector's granted account, else the agent's own, else the workspace's, and nothing at all when the agent
+ * isn't granted to the sector or the sector is paused. Outside a sector, the agent's own replaces the workspace's.
+ */
+async function picksOf(
+  deps: AppDeps,
+  agent: AgentRow,
+  sectorId: string | null,
+  candidates: readonly Candidate[],
+): Promise<CredentialPick[]> {
+  if (sectorId === null)
+    return credentialsFor(candidates, agent.id).map((c) => ({ ...c, sectorOwned: false }));
+  const port = sectorCredentials(deps.db);
+  const out: CredentialPick[] = [];
+  for (const service of new Set(candidates.map((c) => c.key))) {
+    const [pick] = await port.candidates({
+      workspaceId: agent.workspaceId,
+      sectorId,
+      agentId: agent.id,
+      service,
+    });
+    const conn = pick && candidates.find((c) => c.id === pick.id);
+    if (conn) out.push({ ...conn, sectorOwned: pick.owner === "sector" });
+  }
+  return out;
+}
+
 /**
  * The agent's level on a connection in a channel: the workspace's grant (an own account writes), lowered by the
  * channel's rules on that service. null when the connection is out, or replaced by the agent's own account.
  */
 function levelIn(
   agent: AgentRow,
-  conn: Candidate,
+  conn: CredentialPick,
   candidates: readonly Candidate[],
   allow: ReturnType<typeof allowance>,
   rules: Awaited<ReturnType<typeof channelRulesOf>>,
   channelId: string,
 ) {
   if (conn.status !== "active") return null;
-  const granted = conn.agentId === agent.id ? "write" : allow.connection(conn);
+  // The sector's `use`/`write` grant lends the account; the tool's own access still decides what it may do.
+  const granted = conn.sectorOwned || conn.agentId === agent.id ? "write" : allow.connection(conn);
   const sameService = candidates.filter((c) => c.key === conn.key).map((c) => c.id);
   return effectiveLevel(granted, rules, channelId, sameService);
 }
@@ -664,7 +699,13 @@ export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAcces
   const allow = allowance(await grantsOf(deps.db, agent.id));
   const rules = await channelRulesOf(deps.db, agent.workspaceId, agent.id);
   const candidates = await candidatesOf(deps, agent);
-  const conn = credentialsFor(candidates, agent.id).find((c) => c.id === use.connectionId);
+  // A queued continuation is checked against the sector's grants as they are now: a revoked one stops it.
+  const [channel] = await deps.db
+    .select({ sectorId: schema.channels.sectorId })
+    .from(schema.channels)
+    .where(eq(schema.channels.id, use.channelId));
+  const picks = await picksOf(deps, agent, channel?.sectorId ?? null, candidates);
+  const conn = picks.find((c) => c.id === use.connectionId);
   const now = conn?.tools.find((t) => t.name === use.tool);
   const eff = conn ? levelIn(agent, conn, candidates, allow, rules, use.channelId) : null;
   if (!conn || !now?.confirmed || now.access === "off" || !eff) return { ok: false, why: "off" };
@@ -675,7 +716,7 @@ export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAcces
   if (!(eff.level === "write" || (eff.level === "read" && now.access === "read")))
     return { ok: false, why: "off" };
   if (now.access !== use.access || (eff.ask && !use.asks)) return { ok: false, why: "changed" };
-  const { key: _, ...row } = conn;
+  const { key: _, sectorOwned: __, ...row } = conn;
   return { ok: true, row };
 }
 
@@ -698,10 +739,11 @@ export async function toolsFor(
   const clients = new Map<string, McpSession>();
   const rules = await channelRulesOf(deps.db, workspaceId, agent.id);
   const candidates = await candidatesOf(deps, agent);
-  for (const conn of credentialsFor(candidates, agent.id)) {
+  for (const conn of await picksOf(deps, agent, where.channel.sectorId, candidates)) {
     const eff = levelIn(agent, conn, candidates, allow, rules, where.channel.id);
+    const { key: _, sectorOwned: __, ...row } = conn;
     if (eff)
-      tools.push(...connectionTools(deps, agent, conn, eff.level, taken, clients, allow.denied, eff.ask));
+      tools.push(...connectionTools(deps, agent, row, eff.level, taken, clients, allow.denied, eff.ask));
   }
   const run = { deps, agent, workspaceId, channel: where.channel };
   for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
@@ -717,6 +759,16 @@ export async function toolsFor(
   const assignmentNames = new Set(assignment.map((t) => t.name));
   const out = [...tools.filter((t) => !assignmentNames.has(t.name)), ...assignment];
   if (await hasDatabases(run)) out.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
+  // The Principal Agent coordinates the sectors over the server's motor (coordinator-tools.ts).
+  const motor = deps.processes;
+  if (agent.isPrimary && motor) {
+    const ports: CoordinatorPorts = {
+      budget: sectorBudget(deps.db),
+      coverage: (viewer) => coverageFor(deps.db, viewer),
+      launch: motor,
+    };
+    out.push(...coordinatorTools(ports).filter((t) => !allow.denied(t.name)));
+  }
   // Two tools with one name: the model's API refuses the whole request, and the run would fail on every call.
   const seen = new Set<string>();
   for (const t of out) {

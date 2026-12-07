@@ -26,7 +26,7 @@ import {
 } from "./drive";
 import { forbidden, HttpError, notFound } from "./http";
 import { columnsOf, type IssueChange, seesIssue, updateIssue } from "./issues";
-import { anchorOf, nextRunOf, triggersOf } from "./routines";
+import { anchorOf, editsRoutine, nextRunOf, stopsRoutine, triggersOf } from "./routines";
 import { unindex } from "./search-index";
 import { refreshPage, savePage } from "./wiki";
 import { canReadPage } from "./wiki-access";
@@ -46,6 +46,26 @@ const {
 } = schema;
 
 const changed = (message: string) => new HttpError(409, "action.changed_since", message);
+
+/**
+ * A sector's routine scheduled by an agent: pausing it (the undo) takes whoever may stop it, turning it back on
+ * (the redo) whoever may change it, as on the routine's own routes (`stopsRoutine`, `editsRoutine`).
+ */
+async function routineAuthority(deps: AppDeps, row: ActionRow, actorUserId: string, what: "edit" | "stop") {
+  const [r] = await deps.db
+    .select({ createdBy: routines.createdBy, sectorId: routines.sectorId })
+    .from(routines)
+    .where(and(eq(routines.id, row.target.id), eq(routines.workspaceId, row.workspaceId)));
+  if (!r?.sectorId) return;
+  const [m] = await deps.db
+    .select()
+    .from(members)
+    .where(and(eq(members.workspaceId, row.workspaceId), eq(members.userId, actorUserId)));
+  if (!m) throw forbidden("You are not a member of this workspace any more");
+  const me = { workspaceId: row.workspaceId, userId: m.userId, role: m.role, handle: m.handle };
+  if (!(what === "edit" ? await editsRoutine(deps.db, me, r) : await stopsRoutine(deps.db, me, r)))
+    throw forbidden("Only the sector's leads change this routine");
+}
 const gone = (message: string) => new HttpError(409, "action.gone", message);
 const person = (userId: string): ActorRef => ({ type: "person", id: userId });
 
@@ -570,7 +590,8 @@ export const CONTENT_UNDOERS: Record<
   },
   routine_scheduled: {
     // Undo pauses the routine (its run history stays).
-    async undo(deps, row) {
+    async undo(deps, row, actorUserId) {
+      await routineAuthority(deps, row, actorUserId, "stop");
       const done = await deps.db
         .update(routines)
         .set({ active: false, nextFireAt: null })
@@ -584,7 +605,8 @@ export const CONTENT_UNDOERS: Record<
         .returning({ id: routines.id });
       if (done.length === 0) throw changed("The routine is already paused or gone");
     },
-    async redo(deps, row) {
+    async redo(deps, row, actorUserId) {
+      await routineAuthority(deps, row, actorUserId, "edit");
       const [r] = await deps.db
         .select()
         .from(routines)

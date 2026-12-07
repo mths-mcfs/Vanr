@@ -19,6 +19,8 @@ export interface CreateAgentBody {
   appearance?: T.AgentAppearance;
   channelIds?: string[];
   advisor?: T.AgentAdvisor | null;
+  /** Names the workspace's principal agent (whoever may configure the workspace); one per workspace. */
+  isPrimary?: boolean;
 }
 
 export type UpdateAgentBody = Partial<Omit<CreateAgentBody, "channelIds" | "handle">> & {

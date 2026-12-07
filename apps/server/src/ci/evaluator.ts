@@ -533,7 +533,7 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
  * Whether the involved sectors may read the Base: one of the workspace whose page (when it sits in one) the whole
  * workspace reads, owned by the workspace or by one of them, or granted to one of them and not revoked.
  */
-async function baseReadable(
+export async function baseReadable(
   db: Db,
   workspaceId: string,
   sectorIds: readonly string[],

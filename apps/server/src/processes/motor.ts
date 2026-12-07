@@ -62,7 +62,7 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { type GateCall, gate, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { type ProcessSpec, type ProcessStep, validateProcessSpec } from "@vanr/engine/process-spec";
-import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { isPublicChannel } from "../channels";
 import type { AppDeps } from "../context";
 import { pgCode } from "../db-errors";
@@ -222,7 +222,10 @@ export interface ConnectorActionPort {
   ): Promise<StepResult>;
 }
 
-/** A write to the workspace, in the motor's transaction: it commits with the effect key and the step's success. */
+/**
+ * A write to the workspace, in the motor's transaction: it commits with the effect key and the step's success.
+ * `afterCommit` runs once that transaction committed (search index, live editors), never after a rollback.
+ */
 export interface WorkspaceMutationPort {
   apply(
     tx: Tx,
@@ -232,7 +235,7 @@ export interface WorkspaceMutationPort {
       input: Record<string, unknown>;
       idempotencyKey: string;
     },
-  ): Promise<StepResult>;
+  ): Promise<StepResult & { afterCommit?: () => Promise<void> }>;
 }
 
 /** An error from a connector that proves nothing was sent: the step may retry under the same key. */
@@ -1636,6 +1639,7 @@ async function workspaceEffect(
   const key = effectKeyOf(run, step);
   const tool = `workspace.${step.config.target}.${step.config.operation}`;
   if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit");
+  let afterCommit: (() => Promise<void>) | undefined;
   await deps.db.transaction(async (tx) => {
     const [claimed] = await tx
       .insert(effectKeys)
@@ -1644,13 +1648,18 @@ async function workspaceEffect(
       .returning({ key: effectKeys.key });
     let result: StepResult;
     if (claimed) {
-      result = await port.apply(tx, {
+      const applied = await port.apply(tx, {
         ...ctx,
         target: step.config.target,
         operation: step.config.operation,
         input: step.config.input ?? {},
         idempotencyKey: key,
       });
+      afterCommit = applied.afterCommit;
+      result = {
+        output: applied.output,
+        ...(applied.costUsd !== undefined ? { costUsd: applied.costUsd } : {}),
+      };
       // Too big rolls the write back with the key: nothing happened, and nothing will on a retry either.
       tooLarge(result.output);
       await tx
@@ -1665,6 +1674,8 @@ async function workspaceEffect(
     await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
     await writeSuccess(tx, deps, run, row, result);
   });
+  // Committed: the search index and the live editors catch up. A failure there leaves the write standing.
+  await afterCommit?.().catch((err) => log.error("process.after_commit_failed", { runId: run.id, err }));
   return "recorded";
 }
 
@@ -1865,7 +1876,8 @@ export class ProcessMotor implements ProcessLaunchPort {
   /**
    * Binds the motor for the workflows' steps and registers the workflows. With DBOS, call it before DBOS launches
    * (before `assignmentEngine.start()`): the launch resumes pending `proc:` workflows at once, and their steps find
-   * the motor here. `start()` calls it too, for the local loop.
+   * the motor here. The local loop needs no binding: its steps read this motor, so servers in one process (tests)
+   * each keep their own.
    */
   register(): void {
     if (bound?.motor === this) return;
@@ -1883,9 +1895,11 @@ export class ProcessMotor implements ProcessLaunchPort {
    * loop.
    */
   async start(): Promise<void> {
-    this.register();
     this.durable = canUseDurable(this.getDeps());
-    if (this.durable) await registerProcessQueue(this.cfg.stepsPerSector);
+    if (this.durable) {
+      this.register();
+      await registerProcessQueue(this.cfg.stepsPerSector);
+    }
     this.started = true;
     await this.sweep();
     const every = this.opts.sweepEveryMs ?? 5 * 60_000;
@@ -1915,6 +1929,9 @@ export class ProcessMotor implements ProcessLaunchPort {
    * transaction, so a lead removed after the request's check launches nothing.
    */
   async launch(input: ProcessLaunchInput & { authorize?: { userId: string } }): Promise<ProcessLaunchResult> {
+    // `provenanceOf` reads flag A back from these: without one, the run would forget it came from outside.
+    if (input.untrusted && input.trigger !== "desk" && !input.sourceEventId && !input.routineExecutionId)
+      throw new Error("An untrusted launch needs the event or routine fire it came from");
     const deps = this.getDeps();
     const { db } = deps;
     const [found] = await db
@@ -2143,20 +2160,23 @@ export class ProcessMotor implements ProcessLaunchPort {
    * committed, a wake that fails is logged and the run looks again at its next check.
    */
   async resumePaused(workspaceId: string, processId: string): Promise<void> {
+    await this.wakePaused(workspaceId, eq(processRuns.processId, processId), { processId });
+  }
+
+  /** The same after a sector resumed: every paused run of the sector's processes looks again. */
+  async resumeSectorPaused(workspaceId: string, sectorId: string): Promise<void> {
+    await this.wakePaused(workspaceId, eq(processRuns.sectorId, sectorId), { sectorId });
+  }
+
+  private async wakePaused(workspaceId: string, scope: SQL, what: Record<string, string>): Promise<void> {
     let paused: { id: string }[];
     try {
       paused = await this.getDeps()
         .db.select({ id: processRuns.id })
         .from(processRuns)
-        .where(
-          and(
-            eq(processRuns.workspaceId, workspaceId),
-            eq(processRuns.processId, processId),
-            eq(processRuns.status, "paused"),
-          ),
-        );
+        .where(and(eq(processRuns.workspaceId, workspaceId), scope, eq(processRuns.status, "paused")));
     } catch (err) {
-      log.error("process.resume_failed", { processId, err });
+      log.error("process.resume_failed", { ...what, err });
       return;
     }
     for (const r of paused)

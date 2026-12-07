@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { diskBlobs, memoryBlobs } from "@vanr/engine/blobs";
 import { openDb, schema } from "@vanr/engine/db";
+import { DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
 import type { PiProviderKind } from "@vanr/engine/models/pi-provider";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider } from "@vanr/engine/models/types";
@@ -17,8 +18,11 @@ import { registerDebateWorkflow } from "./debates";
 import { purgeTrash } from "./drive";
 import { extractPending } from "./drive-extract";
 import { bindDurableDeps } from "./durable";
+import { DomainEventBus } from "./events/bus";
+import { serverSubscribers } from "./events/subscribers";
 import { errorBody } from "./http";
 import { holdInstanceLock } from "./instance-lock";
+import { bindDeskRuntime, stopDeskRuntime } from "./integrations/desk-compiler";
 import { createGoogleCalendarApi } from "./integrations/google-calendar";
 import { guardedFetch } from "./integrations/net";
 import { type GuardedConnector, postgresGuardedConnector } from "./integrations/sql-identity";
@@ -26,6 +30,8 @@ import { routedBlobs } from "./integrations/storage";
 import { log } from "./logger";
 import { createMailer, type Mailer } from "./mailer";
 import { createProviderLookup, testModelCheck } from "./models";
+import { processExecutors } from "./processes/executors";
+import { ProcessMotor, type ProcessMotorOptions } from "./processes/motor";
 import { loadVapid, webPushSender } from "./push";
 import {
   browserClose,
@@ -39,7 +45,7 @@ import { type BrowserSocket, type BrowserSocketData, Hub } from "./realtime/hub"
 import { isTransfer, TRANSFER_IDLE_SECONDS } from "./routes/drive";
 import { expireUploads } from "./routes/drive-upload";
 import { hasPendingInvite, INVITE_COOKIE } from "./routes/invitations";
-import { registerRoutineWorkflow } from "./routines";
+import { bindRoutineProcessLaunch, registerRoutineWorkflow } from "./routines";
 import { dropAllLiveViews } from "./runners/browser-live";
 import { type ComputerProvider, cloudProviderFor } from "./runners/cloud-provider";
 import { RunnerHub, type RunnerSocketData } from "./runners/hub";
@@ -47,6 +53,7 @@ import { revalidateInterventions } from "./runners/requests";
 import { runnerClose, runnerMessage, runnerOpen, runnerSocketData } from "./runners/socket";
 import { AgentRuntime } from "./runtime/runtime";
 import { backfillSearch, createSearchIndex, searchTick } from "./search-index";
+import { sectorBudget } from "./sectors";
 import { FirstUserPlace, SIGNUP_QUEUE_LIMITS, type SignupQueueLimits, signupDecision } from "./signup-queue";
 import { postgresLedger } from "./usage-ledger";
 import {
@@ -63,6 +70,7 @@ import {
   MAX_FRAME as WIKI_MAX_FRAME,
 } from "./wiki-collab";
 import { wikiMarkdown } from "./wiki-md";
+import { faqCompiler } from "./wiki-official";
 
 interface StartOptions {
   config: Config;
@@ -106,6 +114,8 @@ interface StartOptions {
   cloud?: ComputerProvider;
   /** The runtime's sweep (waits, notifications, routines, the send queue, reminders); 0 turns the timer off. */
   tickEveryMs?: number;
+  /** Tests: the process motor's executors, effect policy, slots or sweep in place of the server's. */
+  processes?: Partial<ProcessMotorOptions>;
 }
 
 /** The boot's steps that touch the outside: the instance lock, the database and the VAPID keys. */
@@ -386,6 +396,10 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     tickEveryMs: opts.tickEveryMs,
   });
   const ledger = postgresLedger(db, PRICES);
+  // The process motor answers for each run's sector: its budget, its credentials, its grants (processes/executors).
+  const budget = sectorBudget(db);
+  const { executors, effects } = processExecutors(() => deps, budget);
+  const motor = new ProcessMotor(() => deps, { budget, executors, effects, ...opts.processes });
   const deps: AppDeps = {
     config: effective,
     db,
@@ -429,6 +443,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
       },
     ),
     ...(opts.assignmentVerifier ? { assignmentVerifier: opts.assignmentVerifier } : {}),
+    processes: motor,
   };
   const lookup = createProviderLookup(deps, {
     forceFake: opts.forceFakeModels,
@@ -490,9 +505,11 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   await runtime.cleanupInterruptedRuns();
   // 2. Only the server that owns DBOS registers durable workflows and binds live deps before DBOS launches
   //    so a local server in the same process never overwrites or clears an active DBOS owner's deps.
+  //    The process motor binds itself here too: DBOS resumes pending `proc:` workflows during its launch.
   if (deps.assignmentEngine.kind === "dbos") {
     registerDebateWorkflow();
     registerRoutineWorkflow();
+    motor.register();
     const unbindDurable = bindDurableDeps(() => deps);
     undo.push(unbindDurable);
   }
@@ -503,7 +520,39 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   undo.push(() => deps.assignmentEngine.stop());
   undo.push(() => runtime.stop());
   await deps.assignmentEngine.start();
-  // 4. Resume legacy/background services and start the periodic tick sweep.
+  // 4. Once DBOS is up: the motor registers its step queue and recovers open runs, routines start processes
+  //    through it, and the domain event bus delivers. Their stops run in reverse (bus, motor) before runtime.stop()
+  //    and DBOS.shutdown().
+  bindRoutineProcessLaunch(deps, motor);
+  undo.push(() => bindRoutineProcessLaunch(deps, null));
+  undo.push(() => motor.stop());
+  await motor.start();
+  const bus = new DomainEventBus(db);
+  for (const sub of serverSubscribers(deps, motor)) bus.subscribe(sub);
+  undo.push(() => bus.stop());
+  bus.start();
+  // The desk's customer turns: the sector's FAQ package, its budget and the workspace's model (the injected one in
+  //    tests). Its stop aborts the turns in flight before the bus and the motor stop.
+  bindDeskRuntime(deps, {
+    faq: faqCompiler(deps),
+    sectorBudget: budget,
+    model: {
+      async resolve({ workspaceId }) {
+        const provider = await providerFor({ workspaceId, credentialId: null });
+        if ("error" in provider) return { error: provider.error };
+        return {
+          provider,
+          model: utilityModel(provider.kind, DEFAULT_MODEL),
+          test: provider.kind === "fake",
+        };
+      },
+    },
+  });
+  undo.push(() => {
+    stopDeskRuntime(deps);
+    bindDeskRuntime(deps, null);
+  });
+  // 5. Resume legacy/background services and start the periodic tick sweep.
   await runtime.startBackground();
   undo.push(() => stopRecalcs(deps));
   await resumeRecalcs(deps);
