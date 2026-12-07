@@ -33,6 +33,16 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const toMicros = (amountUsd: number) => Math.round(amountUsd * 1_000_000);
 
 /**
+ * An estimate in micros, rounded up: a fraction of a micro costs a whole one, but a decimal amount the float only
+ * misses by its last bits (4.03 * 1e6 = 4030000.0000000005) stays the micro it means.
+ */
+export function estimateMicros(usd: number): number {
+  const micros = usd * 1_000_000;
+  const near = Math.round(micros);
+  return Math.abs(micros - near) <= Math.abs(micros) * Number.EPSILON * 4 ? near : Math.ceil(micros);
+}
+
+/**
  * Bounds of what enters the ledger. One reservation or call above $10,000, or above 100 million tokens in
  * one field, is a bug or an attack, not usage; a negative or non-finite value would lower the spending (a
  * negative reservation frees room under the cap). Both are rejected before touching the database. A cap only
@@ -149,7 +159,10 @@ async function sectorSpent(tx: Tx | Db, sectorId: string, at: Date): Promise<num
   return Number(row?.sum ?? 0);
 }
 
-/** A sector's month in one statement, so one snapshot: spent and still reserved, in micros. */
+/**
+ * A sector's month in one statement, so one snapshot: spent and still reserved, in micros. A sector's holds count
+ * whatever month they were opened in: one opened before midnight on the 31st settles in the new month.
+ */
 export async function sectorMonth(
   db: Db,
   sectorId: string,
@@ -157,7 +170,6 @@ export async function sectorMonth(
 ): Promise<{ spent: number; reserved: number }> {
   const { start, end } = monthBounds(at);
   const scope = `sector:${sectorId}`;
-  const period = periodKey({ period: "month" }, at);
   const [row] = await db
     .select({
       spent: sql<number | string | null>`(
@@ -166,14 +178,13 @@ export async function sectorMonth(
       reserved: sql<number | string | null>`(
         select sum(r.estimate_micros) from usage_reservation_scopes s
         join usage_reservations r on r.id = s.reservation_id
-        where s.scope = ${scope} and s.period = ${period} and r.status = 'open'
-          and r.expires_at > ${at.toISOString()}::timestamptz)`,
+        where s.scope = ${scope} and r.status = 'open' and r.expires_at > ${at.toISOString()}::timestamptz)`,
     })
     .from(sql`(select 1) as one`);
   return { spent: Number(row?.spent ?? 0), reserved: Number(row?.reserved ?? 0) };
 }
 
-/** What the scope's reservations still open at `at` hold in its period, in micros. */
+/** What the scope's reservations still open at `at` hold in its period (a sector's: in any), in micros. */
 export async function reservedMicros(
   tx: Tx | Db,
   scope: Pick<BudgetScope, "kind" | "id" | "period">,
@@ -186,7 +197,7 @@ export async function reservedMicros(
     .where(
       and(
         eq(usageReservationScopes.scope, scopeKey(scope)),
-        eq(usageReservationScopes.period, periodKey(scope, at)),
+        scope.kind === "sector" ? undefined : eq(usageReservationScopes.period, periodKey(scope, at)),
         eq(usageReservations.status, "open"),
         gt(usageReservations.expiresAt, at),
       ),
@@ -216,14 +227,14 @@ const byKey = (scopes: readonly BudgetScope[]) =>
   [...scopes].sort((a, b) => (scopeKey(a) < scopeKey(b) ? -1 : 1));
 
 /**
- * The sector a call's lines carry: the call's own, or the one its sector scope names. Both, and different, is a
- * caller's bug: the line would count for one sector and the cap hold for another.
+ * The one sector a call is for: the call's own, the reservation's, or the one its sector scope names. Two different
+ * ones are a caller's bug: the line would count for one sector and the cap hold for another.
  */
-function lineSector(call: ModelCall, scopes: readonly BudgetScope[]): string | null {
-  const named = [...new Set(scopes.filter((s) => s.kind === "sector").map((s) => s.id))];
-  if (named.length > 1 || (call.sectorId && named.length === 1 && named[0] !== call.sectorId))
-    throw new RangeError(`one call goes to one sector (got ${[call.sectorId, ...named].join(", ")})`);
-  return call.sectorId ?? named[0] ?? null;
+function oneSector(scopes: readonly BudgetScope[], ...given: (string | null | undefined)[]): string | null {
+  const named = [...given, ...scopes.filter((s) => s.kind === "sector").map((s) => s.id)];
+  const ids = [...new Set(named.filter((id): id is string => !!id))];
+  if (ids.length > 1) throw new RangeError(`one call goes to one sector (got ${ids.join(", ")})`);
+  return ids[0] ?? null;
 }
 
 /**
@@ -236,19 +247,19 @@ function writeScopes(scopes: readonly BudgetScope[], sectorId: string | null): r
 }
 
 /**
- * Locks the sectors the reservation names (`FOR SHARE`) before any counter: deleting a sector locks its row first, so
- * it waits for a reservation in flight and then sees it open. A sector that doesn't exist reserves nothing.
+ * The sector's row, locked before any counter (`FOR NO KEY UPDATE`): the sector's reservations go one at a time
+ * whatever month they count in, a delete (`FOR UPDATE`) waits for one in flight and then sees it open, and a pause
+ * or a new cap committed first is what the reservation reads. A settle's line only takes `FOR KEY SHARE` on the row,
+ * which this lock lets through. A sector that doesn't exist reserves nothing.
  */
-async function lockSectors(tx: Tx, workspaceId: string, scopes: readonly BudgetScope[]) {
-  for (const scope of byKey(scopes)) {
-    if (scope.kind !== "sector") continue;
-    const [row] = await tx
-      .select({ id: sectors.id })
-      .from(sectors)
-      .where(and(eq(sectors.id, scope.id), eq(sectors.workspaceId, workspaceId)))
-      .for("share");
-    if (!row) throw new RangeError(`no sector ${scope.id} in workspace ${workspaceId}`);
-  }
+async function lockSector(tx: Tx, workspaceId: string, sectorId: string) {
+  const [row] = await tx
+    .select({ status: sectors.status, archivedAt: sectors.archivedAt, cap: sectors.budgetPerMonthUsd })
+    .from(sectors)
+    .where(and(eq(sectors.id, sectorId), eq(sectors.workspaceId, workspaceId)))
+    .for("no key update");
+  if (!row) throw new RangeError(`no sector ${sectorId} in workspace ${workspaceId}`);
+  return { stopped: row.status === "paused" || row.archivedAt !== null, cap: row.cap };
 }
 
 /**
@@ -323,14 +334,34 @@ async function writeLines(
 
 export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
   return {
-    async reserve({ workspaceId, scopes, estimateUsd, at }) {
+    async reserve({ workspaceId, scopes: asked, estimateUsd, at, sectorId: given }) {
       assertUsd("estimateUsd", estimateUsd);
-      for (const { limitUsd } of scopes)
+      for (const { limitUsd } of asked)
         if (!Number.isFinite(limitUsd) || limitUsd < 0)
           throw new RangeError(`limitUsd must be a finite number of at least 0 (got ${limitUsd})`);
-      const estimate = Math.ceil(estimateUsd * 1_000_000);
+      const estimate = estimateMicros(estimateUsd);
+      const sectorId = oneSector(asked, given);
       return db.transaction(async (tx) => {
-        await lockSectors(tx, workspaceId, scopes);
+        let scopes = asked;
+        if (sectorId) {
+          // The sector's cap is the one saved now, not the caller's copy: a cap lowered or set meanwhile holds.
+          const live = await lockSector(tx, workspaceId, sectorId);
+          const cap: BudgetScope = { kind: "sector", id: sectorId, limitUsd: live.cap ?? 0, period: "month" };
+          scopes = [...asked.filter((s) => s.kind !== "sector"), ...(live.cap === null ? [] : [cap])];
+          if (live.stopped) {
+            const [spent, reserved] = [
+              await sectorSpent(tx, sectorId, at),
+              await reservedMicros(tx, cap, at),
+            ];
+            return {
+              ok: false as const,
+              scope: { ...cap, limitUsd: 0 },
+              spentUsd: spent / 1e6,
+              reservedUsd: reserved / 1e6,
+              limitUsd: 0,
+            };
+          }
+        }
         for (const scope of byKey(scopes)) {
           const counted = await lockCounter(tx, workspaceId, scope, at);
           const spent =
@@ -356,6 +387,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           estimateUsd,
           at,
           expiresAt: new Date(at.getTime() + RESERVATION_TTL_MS),
+          sectorId,
         };
         await tx.insert(usageReservations).values({
           id: reservation.id,
@@ -365,11 +397,13 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           at,
           expiresAt: reservation.expiresAt,
         });
-        if (scopes.length)
+        // The sector's link, capped or not: a delete sees the call in flight, and a cap set meanwhile counts it.
+        const held = writeScopes(scopes, sectorId);
+        if (held.length)
           await tx
             .insert(usageReservationScopes)
             .values(
-              scopes.map((s) => ({
+              held.map((s) => ({
                 reservationId: reservation.id,
                 scope: scopeKey(s),
                 period: periodKey(s, at),
@@ -382,7 +416,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
 
     async settle(reservation, call) {
       const out = checkedLines(book, call, reservation.estimateUsd);
-      const sectorId = lineSector(call, reservation.scopes);
+      const sectorId = oneSector(reservation.scopes, call.sectorId, reservation.sectorId);
       const scopes = writeScopes(reservation.scopes, sectorId);
       return db.transaction(async (tx) => {
         const [claimed] = await tx
@@ -410,7 +444,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
 
     async record(call, capScopes) {
       checkedLines(book, call);
-      const sectorId = lineSector(call, capScopes);
+      const sectorId = oneSector(capScopes, call.sectorId);
       const scopes = writeScopes(capScopes, sectorId);
       return db.transaction(async (tx) => {
         await lockCounters(tx, call.workspaceId, scopes, call.at);

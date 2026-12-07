@@ -24,7 +24,7 @@ import {
   setSectorMember,
   updateSector,
 } from "./sectors";
-import { postgresLedger } from "./usage-ledger";
+import { estimateMicros, postgresLedger } from "./usage-ledger";
 import { registerWorkspaceScope } from "./workspace-scope";
 
 const at = new Date("2026-12-07T12:00:00Z");
@@ -603,6 +603,44 @@ describe("sectors: the budget in the ledger", () => {
     expect(settled).toBe(true);
     expect(check).toMatchObject({ ok: false, reason: "budget" });
     expect(check.status.spentUsd + check.status.reservedUsd).toBe(10);
+  });
+
+  test("an exact decimal fit passes check and reserve; only a real fraction of a micro rounds up", async () => {
+    expect([4.03, 9999.99, 0.0000001, 4.0300001].map(estimateMicros)).toEqual([
+      4_030_000, 9_999_990_000, 1, 4_030_001,
+    ]);
+    const s = await sector("Exact", { budgetPerMonthUsd: 4.03 });
+    const check = await sectorBudget(opened.db).check({
+      workspaceId: ws,
+      sectorId: s.id,
+      estimateUsd: 4.03,
+      at,
+    });
+    expect(check.ok).toBe(true);
+    expect(
+      (await ledger.reserve({ workspaceId: ws, scopes: [], sectorId: s.id, estimateUsd: 4.03, at })).ok,
+    ).toBe(true);
+  });
+
+  test("an uncapped sector's call in flight blocks delete, and counts once a cap is set", async () => {
+    const s = await sector("Uncapped in flight");
+    const held = await ledger.reserve({ workspaceId: ws, scopes: [], sectorId: s.id, estimateUsd: 6, at });
+    if (!held.ok) throw new Error("refused");
+    expect((await call(ana, "DELETE", `${ws}/sectors/${s.id}`)).json.error.code).toBe("sector.in_use");
+    await call(ana, "PATCH", `${ws}/sectors/${s.id}`, { budgetPerMonthUsd: 10 });
+    expect(
+      await ledger.reserve({ workspaceId: ws, scopes: [], sectorId: s.id, estimateUsd: 6, at }),
+    ).toMatchObject({
+      ok: false,
+      reservedUsd: 6,
+      limitUsd: 10,
+    });
+    // The line carries the reservation's sector even when the call doesn't name it.
+    await ledger.settle(held.reservation, modelCall({ sectorId: null, usd: 2 }));
+    expect(await sectorBudget(opened.db).status({ workspaceId: ws, sectorId: s.id, at })).toMatchObject({
+      spentUsd: 2,
+      reservedUsd: 0,
+    });
   });
 
   test("a sector without a cap reports no limit and never refuses on budget", async () => {

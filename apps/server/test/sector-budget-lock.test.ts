@@ -8,7 +8,8 @@
 // both read an empty sector and both pass: the test then fails with LOCK_OUTCOME_MISMATCH(sector-budget), which
 // proves it catches a missing lock. The second forced test does the same for deleting a sector while its first
 // reservation is in flight: the reservation share-locks the sector's row, the delete waits for it and then sees it
-// open (LOCK_OUTCOME_MISMATCH(sector-delete) without the locks). These run only where VANR_TEST_POSTGRES_URL points
+// open (LOCK_OUTCOME_MISMATCH(sector-delete) without the locks). The third holds a December reservation and starts
+// a January one, whose counter row is another: only the sector's row lock orders them (LOCK_OUTCOME_MISMATCH(sector-month)). These run only where VANR_TEST_POSTGRES_URL points
 // to a throwaway Postgres.
 import { describe, expect, test } from "bun:test";
 import { type Db, openDb, schema } from "@vanr/engine/db";
@@ -168,6 +169,59 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
       outcome("sector-delete", [run.a, run.b], ["reserved", "sector.in_use"]);
       const [still] = await db.select().from(schema.sectors).where(eq(schema.sectors.id, scope.id));
       outcome("sector-delete", still?.id, scope.id);
+    });
+  }, 30_000);
+
+  test("a pause or a lower cap committed before reserve takes the sector's lock is what it reads", async () => {
+    await withSector("sbl_live", 10, async (db, scope) => {
+      const ledger = postgresLedger(db, CONTRACT_PRICES);
+      const where = eq(schema.sectors.id, scope.id);
+      // The caller still holds the old $10 scope.
+      await db.update(schema.sectors).set({ budgetPerMonthUsd: 1 }).where(where);
+      expect(await ledger.reserve({ workspaceId: WS, scopes: [scope], estimateUsd: 6, at })).toMatchObject({
+        ok: false,
+        limitUsd: 1,
+      });
+      await db.update(schema.sectors).set({ budgetPerMonthUsd: null, status: "paused" }).where(where);
+      expect(
+        (await ledger.reserve({ workspaceId: WS, scopes: [], sectorId: scope.id, estimateUsd: 0, at })).ok,
+      ).toBe(false);
+    });
+  }, 30_000);
+
+  test("across midnight UTC on the 31st, a December hold counts against January's cap", async () => {
+    await withSector("sbl_month", 10, async (db, scope) => {
+      const ledger = postgresLedger(db, CONTRACT_PRICES);
+      const dec = new Date("2026-12-31T23:59:59Z");
+      const jan = new Date("2027-01-01T00:00:01Z");
+      const reserve = (when: Date) =>
+        ledger.reserve({ workspaceId: WS, scopes: [scope], estimateUsd: 10, at: when });
+      const first = await reserve(dec);
+      if (!first.ok) throw new Error("refused");
+      expect((await reserve(jan)).ok).toBe(false);
+      await ledger.settle(first.reservation, { ...usd(10, scope.id), at: jan });
+      expect((await reserve(jan)).ok).toBe(false);
+      expect(await ledger.spent(scope, jan)).toBe(10);
+    });
+  }, 30_000);
+
+  test("forced: on both sides of midnight, January's reservation waits on the sector's row lock, so $10 + $10 passes once", async () => {
+    await withSector("sbl_midnight", 10, async (db, scope, admin) => {
+      const run = await forcedPair(
+        admin,
+        "sector-month",
+        "select",
+        (side, hooks) =>
+          postgresLedger(instrumented(db, hooks), CONTRACT_PRICES).reserve({
+            workspaceId: WS,
+            scopes: [scope],
+            estimateUsd: 10,
+            // Different months, so different counter rows: only the sector's row lock orders them.
+            at: new Date(side === "A" ? "2026-12-31T23:59:59Z" : "2027-01-01T00:00:01Z"),
+          }),
+        { match: "usage_reservation_scopes" },
+      );
+      outcome("sector-month", [run.a.ok, run.b.ok], [true, false]);
     });
   }, 30_000);
 });

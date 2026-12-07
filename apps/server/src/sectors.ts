@@ -44,7 +44,7 @@ import {
   grantsOf as agentGrantsOf,
   allowance,
 } from "./integrations/access";
-import { sectorMonth } from "./usage-ledger";
+import { estimateMicros, sectorMonth } from "./usage-ledger";
 
 const { sectors, sectorMembers, sectorGrants } = schema;
 
@@ -588,7 +588,7 @@ export function sectorBudget(db: Db): SectorBudgetPort {
         throw new RangeError(`estimateUsd must be a finite number of at least 0 (got ${estimateUsd})`);
       const { status, used, limit } = await month(workspaceId, sectorId, at);
       if (status.paused) return { ok: false, reason: "paused", status };
-      if (limit !== null && used + Math.ceil(estimateUsd * 1_000_000) > limit)
+      if (limit !== null && used + estimateMicros(estimateUsd) > limit)
         return { ok: false, reason: "budget", status };
       return { ok: true, status };
     },
