@@ -1,0 +1,181 @@
+// The workspace's Principal Agent (`agents.is_primary`): naming one on create or edit, handing the role over, the
+// archive giving it up, and an archived agent that still holds the flag not blocking the next one (the unique index
+// covers archived rows too). Only whoever configures the workspace and manages its agents moves the role. On a real
+// Postgres, hand-overs at once all succeed and leave exactly one Principal Agent.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { schema } from "@vanr/engine/db";
+import { and, eq } from "drizzle-orm";
+import type { RunningServer } from "../src/server";
+import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { memberOf, type Person, seedWorkspace } from "./seed";
+
+const { agents } = schema;
+
+let n = 0;
+const email = (who: string) => `${who}${++n}@agent-primary.test`;
+
+function api(server: RunningServer, who: Person, workspaceId: string) {
+  const base = `/api/v1/workspaces/${workspaceId}/agents`;
+  return {
+    create: (handle: string, more: Record<string, unknown> = {}) =>
+      who.browser.json(base, "POST", { name: handle, handle, role: "assistant", ...more }),
+    patch: (id: string, input: Record<string, unknown>) => who.browser.json(`${base}/${id}`, "PATCH", input),
+    archive: (id: string) => who.browser.json(`${base}/${id}`, "DELETE"),
+    get: (id: string) => who.browser.json(`${base}/${id}`, "GET"),
+    primaries: async () =>
+      (
+        await server.deps.db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true)))
+      ).map((r) => r.id),
+  };
+}
+
+async function created(res: Response): Promise<string> {
+  expect(res.status).toBe(201);
+  return (await body(res)).id;
+}
+
+describe("the Principal Agent", () => {
+  let server: RunningServer;
+  beforeAll(async () => {
+    server = await startTestServer();
+  }, SERVER_TEST_MS);
+  afterAll(() => server?.stop(), SERVER_TEST_MS);
+
+  async function team() {
+    const ana = await signedIn(server, "Ana", email("ana"));
+    const { workspaceId } = await seedWorkspace(server, ana, "Bakery");
+    const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
+    return { ana, beto, workspaceId, as: (who: Person) => api(server, who, workspaceId) };
+  }
+
+  test(
+    "named on create, handed over on edit, given up on archive, and an archived holder doesn't block the next",
+    async () => {
+      const { ana, as } = await team();
+      const a = as(ana);
+      const lia = await created(await a.create("lia", { isPrimary: true }));
+      expect(await a.primaries()).toEqual([lia]);
+      expect((await body(await a.get(lia))).isPrimary).toBe(true);
+
+      // A second agent created as primary takes the role: the first gives it up in the same transaction.
+      const max = await created(await a.create("max", { isPrimary: true }));
+      expect(await a.primaries()).toEqual([max]);
+      expect((await body(await a.get(lia))).isPrimary).toBe(false);
+
+      // Back to Lia by an edit.
+      const back = await a.patch(lia, { isPrimary: true });
+      expect(back.status).toBe(200);
+      expect((await body(back)).isPrimary).toBe(true);
+      expect(await a.primaries()).toEqual([lia]);
+
+      // The archive takes the flag off: the workspace has no Principal Agent until someone names one.
+      expect((await a.archive(lia)).status).toBe(204);
+      expect(await a.primaries()).toEqual([]);
+      // An archived agent can't take the role back.
+      expect((await a.patch(lia, { isPrimary: true })).status).toBe(409);
+
+      // An archived agent that still holds the flag (archived before the archive cleared it) doesn't fail the
+      // next hand-over with a unique violation: the hand-over clears it first.
+      await server.deps.db.update(agents).set({ isPrimary: true }).where(eq(agents.id, lia));
+      expect((await a.patch(max, { isPrimary: true })).status).toBe(200);
+      expect(await a.primaries()).toEqual([max]);
+      await server.deps.db.update(agents).set({ isPrimary: false }).where(eq(agents.id, max));
+      await server.deps.db.update(agents).set({ isPrimary: true }).where(eq(agents.id, lia));
+      const zoe = await created(await a.create("zoe", { isPrimary: true }));
+      expect(await a.primaries()).toEqual([zoe]);
+
+      // Taking the role away leaves none.
+      expect((await a.patch(zoe, { isPrimary: false })).status).toBe(200);
+      expect(await a.primaries()).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a member, and an agent's owner without the admin role, can't move the role",
+    async () => {
+      const { ana, beto, as } = await team();
+      const lia = await created(await as(ana).create("lia", { isPrimary: true }));
+      // Beto owns Max but only manages its appearance and audience.
+      const max = await created(await as(ana).create("max", { ownerUserId: beto.user.id }));
+      expect((await as(beto).create("bia", { isPrimary: true })).status).toBe(403);
+      expect((await as(beto).patch(max, { isPrimary: true })).status).toBe(403);
+      expect((await as(beto).patch(lia, { isPrimary: false })).status).toBe(403);
+      expect(await as(ana).primaries()).toEqual([lia]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an agent without its own budget or key is created and edited; it runs on the workspace's",
+    async () => {
+      const { ana, as } = await team();
+      const a = as(ana);
+      const lia = await created(await a.create("lia", { isPrimary: true }));
+      const detail = await body(await a.get(lia));
+      expect(detail.budgetInherited).toBe(true);
+      expect(detail.credentialId).toBeNull();
+      expect((await a.patch(lia, { budgetPerMonthUsd: 20 })).status).toBe(200);
+      expect((await a.patch(lia, { budgetPerMonthUsd: null })).status).toBe(200);
+      expect((await body(await a.get(lia))).budgetInherited).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "hand-overs at once leave exactly one Principal Agent",
+    async () => {
+      const { ana, as } = await team();
+      const a = as(ana);
+      const ids = await Promise.all(
+        ["a1", "a2", "a3", "a4", "a5"].map(async (h) => created(await a.create(h))),
+      );
+      const results = await Promise.all(ids.map((id) => a.patch(id, { isPrimary: true })));
+      expect(results.map((r) => r.status)).toEqual(ids.map(() => 200));
+      expect(await a.primaries()).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the Principal Agent on Postgres"), () => {
+  let server: RunningServer;
+  beforeAll(async () => {
+    server = await startTestServer({ env: { DATABASE_URL: await testDatabaseUrl("agent_primary") } });
+  }, 2 * SERVER_TEST_MS);
+  afterAll(() => server?.stop(), SERVER_TEST_MS);
+
+  test(
+    "twelve hand-overs and creations at once never answer 500 (no 23505) and leave exactly one",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId } = await seedWorkspace(server, ana, "Bakery");
+      const a = api(server, ana, workspaceId);
+      const ids = await Promise.all(
+        ["p1", "p2", "p3", "p4", "p5", "p6"].map(async (h) => created(await a.create(h))),
+      );
+      // An archived agent still holding the flag is in the way of every one of them.
+      await a.archive(ids[0] ?? "");
+      await server.deps.db
+        .update(agents)
+        .set({ isPrimary: true })
+        .where(eq(agents.id, ids[0] ?? ""));
+      const results = await Promise.all([
+        ...ids.slice(1).map((id) => a.patch(id, { isPrimary: true })),
+        ...["c1", "c2", "c3", "c4", "c5", "c6", "c7"].map((h) => a.create(h, { isPrimary: true })),
+      ]);
+      expect(results.map((r) => r.status).sort()).toEqual([
+        ...ids.slice(1).map(() => 200),
+        ...Array(7).fill(201),
+      ]);
+      expect(await a.primaries()).toHaveLength(1);
+    },
+    2 * SERVER_TEST_MS,
+  );
+});
