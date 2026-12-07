@@ -13,7 +13,9 @@
 // Locks: every write takes the sector's row `FOR SHARE` and then the process's `FOR UPDATE`, the order a launch takes
 // them in (sector, process, then the run it inserts) and the one the sector's own writes start from. Two publishes
 // of one process number their versions one after the other, and a pause, an archive or a delete either commits
-// before a launch reads the process or waits for the launch's run to commit.
+// before a launch reads the process or waits for the launch's run to commit. A publish, a restore and an HTTP launch
+// then read the person's roles again `FOR SHARE` (`stillManages`): a lead removed after the request's check changes
+// nothing.
 //
 // Deleting: runs keep their process (`ON DELETE RESTRICT`), so a process that ran is archived, never deleted.
 import {
@@ -39,7 +41,7 @@ import type { WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";
 import { badRequest, conflict, forbidden, HttpError, notFound } from "../http";
 
-const { processes, processVersions, processRuns, processRunSteps, sectors, sectorMembers } = schema;
+const { processes, processVersions, processRuns, processRunSteps, sectors, sectorMembers, members } = schema;
 
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type ProcessRow = typeof processes.$inferSelect;
@@ -194,6 +196,39 @@ export async function processAccess(db: Db, me: WorkspaceMember, processId: stri
 const requireManage = (access: SectorProcessAccess) => {
   if (!access.manage) throw forbidden("Only the sector's leads and workspace admins change its processes");
 };
+
+/**
+ * The person's roles read again inside a write's transaction, `FOR SHARE` until it commits: one who left the
+ * workspace or the sector since the request's check gets 404, one who is no longer a lead 403. Taken after the
+ * process's row, so a removal either commits first or waits for the write.
+ */
+export async function stillManages(
+  tx: Tx,
+  workspaceId: string,
+  sectorId: string,
+  userId: string,
+): Promise<void> {
+  const [member] = await tx
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, userId)))
+    .for("share");
+  if (!member) throw processNotFound();
+  if (can(member.role, "configure")) return;
+  const [m] = await tx
+    .select({ role: sectorMembers.role })
+    .from(sectorMembers)
+    .where(
+      and(
+        eq(sectorMembers.workspaceId, workspaceId),
+        eq(sectorMembers.sectorId, sectorId),
+        eq(sectorMembers.userId, userId),
+      ),
+    )
+    .for("share");
+  if (!m) throw processNotFound();
+  if (m.role !== "lead") throw forbidden("Only the sector's leads and workspace admins change its processes");
+}
 
 // ---- Reading ----
 
@@ -516,6 +551,7 @@ export async function publishProcess(
       live: true,
     });
     if (locked.status === "archived") throw processArchived();
+    await stillManages(tx, access.workspaceId, access.sectorId, input.by);
     if (!locked.draftSpec) throw conflict("process.no_draft", "There is no draft to publish");
     const result = validateProcessSpec(locked.draftSpec);
     if (!result.ok) throw invalidForPublish(result.issues);
@@ -545,6 +581,7 @@ export async function restoreProcessVersion(
       live: true,
     });
     if (locked.status === "archived") throw processArchived();
+    await stillManages(tx, access.workspaceId, access.sectorId, input.by);
     const old = await versionOf(tx, locked.workspaceId, locked.id, input.n);
     if (!old) throw notFound("Version not found");
     if (locked.version === input.n) throw conflict("process.unchanged", "That version is the published one");

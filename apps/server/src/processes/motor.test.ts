@@ -4,13 +4,21 @@
 // sector's active-step slots versus idle waits.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { ProcessLaunchInput, SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
-import { type OpenDb, openDb, schema } from "@vanr/engine/db";
+import { insertDomainEvent, type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { ProcessSpec } from "@vanr/engine/process-spec";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { createWorkspace } from "../members";
-import { type ProcessExecutors, ProcessMotor, processEventWaits, stepExecute } from "./motor";
+import {
+  EffectNotSent,
+  type ProcessExecutors,
+  ProcessMotor,
+  type ProcessMotorOptions,
+  processEventWaits,
+  redactSecrets,
+  stepExecute,
+} from "./motor";
 import { processAccess, publishProcess, specHash } from "./service";
 
 const { processes, processVersions, processRuns, processRunSteps, decisionItems, effectKeys, domainEvents } =
@@ -135,6 +143,24 @@ beforeAll(async () => {
       ],
     } as never,
   });
+  // The sector may reach Slack and Gmail: their connections are granted to it.
+  for (const connector of ["slack", "gmail"]) {
+    const conn = `conn_${connector}`;
+    await db.insert(schema.connections).values({
+      id: conn,
+      workspaceId: ws,
+      connector,
+      label: connector,
+      authKind: "none",
+    });
+    await db.insert(schema.sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId: ws,
+      sectorId: sector,
+      resourceKind: "connection",
+      resourceId: conn,
+    });
+  }
   deps = { db, now: () => new Date() } as unknown as AppDeps;
 });
 afterAll(() => opened.close());
@@ -232,7 +258,7 @@ describe("every step kind", () => {
           id: "mail",
           title: "Mail",
           kind: "connector_action",
-          config: { service: "gmail", action: "send", effect: "K2" },
+          config: { service: "slack", action: "post", effect: "K2" },
         },
         {
           id: "log",
@@ -292,7 +318,7 @@ describe("every step kind", () => {
     });
     await deps.db
       .update(decisionItems)
-      .set({ status: "resolved", resolution: { choice: "go", note: null } })
+      .set({ status: "resolved", resolution: { choice: "approve", note: null } })
       .where(eq(decisionItems.id, wait.decisionItemId));
     await motor.wake(id, "decision");
     await until(async () => (await runOf(id)).status === "succeeded");
@@ -300,7 +326,7 @@ describe("every step kind", () => {
       "query:base_orders",
       `agent:think`,
       "debate:Refund?",
-      `connector:gmail.send:process:${id}:mail:1`,
+      `connector:slack.post:process:${id}:mail`,
       "mutate:issue.update",
     ]);
     const steps = await stepsOf(id);
@@ -309,13 +335,14 @@ describe("every step kind", () => {
     expect(by.ci?.output).toMatchObject({ outcome: "approved" });
     expect(by.think?.agentRunId).toBe(`run_process_${id}_think_1`);
     expect(by.ask?.decisionItemId).toBe(wait.decisionItemId);
-    expect(by.ask?.output).toMatchObject({ outcome: "go" });
+    expect(by.ask?.output).toMatchObject({ outcome: "approve" });
+    expect(by.mail?.effectKey).toBe(`process:${id}:mail`);
     expect(by.event?.output).toMatchObject({ outcome: "matched", event: { type: "issue.created" } });
     expect((await runOf(id)).costUsd).toBe(0.25);
     const keys = await deps.db.select().from(effectKeys).where(eq(effectKeys.runId, id));
     expect(keys.map((k) => [k.key, k.status]).sort()).toEqual([
-      [`process:${id}:log:1`, "done"],
-      [`process:${id}:mail:1`, "done"],
+      [`process:${id}:log`, "done"],
+      [`process:${id}:mail`, "done"],
     ]);
     const events = await deps.db
       .select({ type: domainEvents.type, payload: domainEvents.payload })
@@ -418,7 +445,7 @@ describe("every step kind", () => {
       .where(eq(decisionItems.id, item?.id ?? ""));
     await motor.wake(id, "decision");
     await until(async () => (await runOf(id)).status === "succeeded");
-    expect(calls).toEqual([`connector:stripe.refund:process:${id}:pay:1`]);
+    expect(calls).toEqual([`connector:stripe.refund:process:${id}:pay`]);
   });
 });
 
@@ -463,7 +490,17 @@ describe("version pinning, the kill switch and waking", () => {
     expect(run.version).toBe(1);
     expect(run.output).toEqual({
       steps: {
-        wait: { event: { id: "e1", type: "issue.created", payload: {} }, outcome: "matched" },
+        wait: {
+          event: {
+            id: "e1",
+            type: "issue.created",
+            subjectKind: null,
+            subjectId: null,
+            occurredAt: null,
+            match: {},
+          },
+          outcome: "matched",
+        },
         v: { version: 1 },
       },
     });
@@ -486,7 +523,7 @@ describe("version pinning, the kill switch and waking", () => {
           id: "mail",
           title: "Mail",
           kind: "connector_action",
-          config: { service: "gmail", action: "send", effect: "K2" },
+          config: { service: "slack", action: "post", effect: "K2" },
         },
       ],
       edges: [{ from: "wait", to: "mail" }],
@@ -675,7 +712,7 @@ describe("launch and effects across replays", () => {
           id: "mail",
           title: "Mail",
           kind: "connector_action",
-          config: { service: "gmail", action: "send", effect: "K2" },
+          config: { service: "slack", action: "post", effect: "K2" },
         },
       ],
       edges: [],
@@ -703,7 +740,7 @@ describe("launch and effects across replays", () => {
     const [key] = await deps.db
       .select()
       .from(effectKeys)
-      .where(eq(effectKeys.key, `process:${id}:mail:1`));
+      .where(eq(effectKeys.key, `process:${id}:mail`));
     expect(key?.status).not.toBe("failed");
   });
 
@@ -751,5 +788,640 @@ describe("slots", () => {
     await until(async () => (await runOf(id)).status === "succeeded");
     expect(motor.busy(sector)).toBe(0);
     for (const r of waiting) await motor.cancel({ id: runId(r), workspaceId: ws }, null);
+  });
+});
+
+// ---- Round 2 regressions ----
+
+/** A motor with its own executors (and options), replacing the shared one for one test. */
+async function swapMotor(extra: Partial<ProcessMotorOptions>) {
+  await motor.stop();
+  motor = new ProcessMotor(() => deps, { budget, executors, sweepEveryMs: 0, ...extra });
+  await motor.start();
+}
+
+const post = (id = "mail", extra: Record<string, unknown> = {}) => ({
+  id,
+  title: "Post to the team",
+  kind: "connector_action" as const,
+  config: { service: "slack", action: "post", effect: "K2" as const, ...extra },
+});
+
+async function resolveWait(id: string, status: "resolved" | "dismissed", choice?: string) {
+  await until(async () => (await runOf(id)).wait?.kind === "decision");
+  const wait = (await runOf(id)).wait as { decisionItemId: string };
+  await deps.db
+    .update(decisionItems)
+    .set({ status, ...(choice ? { resolution: { choice, note: null } } : {}) })
+    .where(eq(decisionItems.id, wait.decisionItemId));
+  await motor.wake(id, "decision");
+  return wait.decisionItemId;
+}
+
+async function policyPage(id: string, spec: unknown, extra: Record<string, unknown> = {}) {
+  await deps.db.insert(schema.knowledgePages).values({
+    id,
+    workspaceId: ws,
+    slug: id,
+    title: `Policy ${id}`,
+    docKind: "policy",
+    docStatus: "official",
+    sectorId: sector,
+    updatedBy: { type: "person", id: ana.id } as never,
+    policySpec: spec as never,
+    ...extra,
+  });
+}
+
+describe("a person's no and a blocked check stop the main path (A1, A2)", () => {
+  test("reject, a free answer or a dismissal fail the decision; the yes runs the next step once", async () => {
+    const pid = await published({
+      entry: "ask",
+      steps: [
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Send?", timeoutMs: 60_000 } },
+        post(),
+      ],
+      edges: [{ from: "ask", to: "mail" }],
+    });
+    for (const [status, choice] of [
+      ["resolved", "reject"],
+      ["resolved", "NO, do not send"],
+      ["dismissed", undefined],
+    ] as const) {
+      const id = runId(await launch(pid));
+      const item = await resolveWait(id, status, choice);
+      await until(async () => (await runOf(id)).status === "failed");
+      expect((await runOf(id)).errorCode).toBe("process.decision_rejected");
+      const [row] = await deps.db.select().from(decisionItems).where(eq(decisionItems.id, item));
+      expect(row?.payload.options).toEqual(["approve", "reject"]);
+    }
+    expect(calls).toEqual([]);
+    const ok = runId(await launch(pid));
+    await resolveWait(ok, "resolved", "approve");
+    await until(async () => (await runOf(ok)).status === "succeeded");
+    expect(calls).toHaveLength(1);
+  });
+
+  test("a reject edge takes only its branch, and the offer keeps approve and reject", async () => {
+    const pid = await published({
+      entry: "ask",
+      steps: [
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Send?", timeoutMs: 60_000 } },
+        post(),
+        code("sorry", { sorry: true }),
+      ],
+      edges: [
+        { from: "ask", to: "mail" },
+        { from: "ask", to: "sorry", when: "reject" },
+      ],
+    });
+    const id = runId(await launch(pid));
+    const item = await resolveWait(id, "resolved", "reject");
+    await until(async () => (await runOf(id)).status === "succeeded");
+    const [row] = await deps.db.select().from(decisionItems).where(eq(decisionItems.id, item));
+    expect(row?.payload.options).toEqual(["approve", "reject"]);
+    const steps = Object.fromEntries((await stepsOf(id)).map((s) => [s.stepId, s.status]));
+    expect(steps).toEqual({ ask: "succeeded", mail: "skipped", sorry: "succeeded" });
+    expect(calls).toEqual([]);
+  });
+
+  test("a blocked Business CI with a blocked edge never also follows the unlabeled one", async () => {
+    const pid = await published({
+      entry: "calc",
+      steps: [
+        code("calc", { amount: 500 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_refunds"] },
+          context: { steps: ["calc"] },
+        },
+        post(),
+        code("escalate", { escalated: true }),
+      ],
+      edges: [
+        { from: "calc", to: "ci" },
+        { from: "ci", to: "mail" },
+        { from: "ci", to: "escalate", when: "blocked" },
+      ],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "succeeded");
+    const steps = Object.fromEntries((await stepsOf(id)).map((s) => [s.stepId, s.status]));
+    expect(steps).toMatchObject({ ci: "succeeded", mail: "skipped", escalate: "succeeded" });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("Business CI reads the right facts and the right policies (A3, A7, A8, G3)", () => {
+  test("run input never overrides a step's output", async () => {
+    const pid = await published({
+      entry: "calc",
+      steps: [
+        code("calc", { amount: 5000 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_refunds"] },
+          context: { steps: ["calc"] },
+        },
+        post(),
+      ],
+      edges: [
+        { from: "calc", to: "ci" },
+        { from: "ci", to: "mail" },
+      ],
+    });
+    const id = runId(await launch(pid, { input: { amount: 1 } }));
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).errorCode).toBe("business_ci.blocked");
+    expect(calls).toEqual([]);
+  });
+
+  test("a K1 cap blocks the K2 post the check gates; a tool-scoped ban blocks at the gate itself", async () => {
+    await policyPage("pg_cap_k1", {
+      version: 1,
+      rules: [{ kind: "max_effect", id: "k1", max: "K1", message: "Nothing outside" }],
+    });
+    const capped = await published({
+      entry: "ci",
+      steps: [
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Post", policyPageIds: ["pg_cap_k1"] },
+        },
+        post(),
+      ],
+      edges: [{ from: "ci", to: "mail" }],
+    });
+    const id = runId(await launch(capped));
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).errorCode).toBe("business_ci.blocked");
+    await policyPage("pg_no_slack", {
+      version: 1,
+      appliesTo: { tools: ["slack.post"] },
+      rules: [{ kind: "max_effect", id: "ban", max: "K0", message: "No Slack posts" }],
+    });
+    const plain = await published({ entry: "mail", steps: [post()], edges: [] });
+    const id2 = runId(await launch(plain));
+    await until(async () => (await runOf(id2)).status === "failed");
+    expect((await runOf(id2)).errorCode).toBe("process.policy_blocked");
+    expect(calls).toEqual([]);
+    await deps.db.delete(schema.knowledgePages).where(eq(schema.knowledgePages.id, "pg_no_slack"));
+  });
+
+  test("a draft, missing or other sector's page is a gap; a restricted page's rule applies with its text hidden", async () => {
+    await policyPage(
+      "pg_draft",
+      { version: 1, rules: [{ kind: "max_effect", id: "x", max: "K3", message: "ok" }] },
+      { docStatus: "draft" },
+    );
+    const gap = await published({
+      entry: "ci",
+      steps: [
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Post", policyPageIds: ["pg_refunds", "pg_draft", "pg_gone"] },
+        },
+        post(),
+      ],
+      edges: [{ from: "ci", to: "mail" }],
+    });
+    const id = runId(await launch(gap, { input: { amount: 1 } }));
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).errorCode).toBe("business_ci.gap_criterion");
+    const [ci] = (await stepsOf(id)).filter((s) => s.stepId === "ci");
+    expect(ci?.status).toBe("failed");
+    await policyPage(
+      "pg_secret",
+      {
+        version: 1,
+        rules: [
+          {
+            kind: "compare",
+            id: "secret-cap",
+            left: { fact: "amount" },
+            op: "<=",
+            right: { value: 73125 },
+            message: "Salaries cap 73125",
+          },
+        ],
+      },
+      { access: { kind: "private", principals: ["user:u_nobody"] } },
+    );
+    const hidden = await published({
+      entry: "calc",
+      steps: [
+        code("calc", { amount: 90000 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Pay", policyPageIds: ["pg_secret"] },
+          context: { steps: ["calc"] },
+        },
+        code("held", { held: true }),
+      ],
+      edges: [
+        { from: "calc", to: "ci" },
+        { from: "ci", to: "held", when: "blocked" },
+      ],
+    });
+    const id2 = runId(await launch(hidden));
+    await until(async () => (await runOf(id2)).status === "succeeded");
+    const [step] = (await stepsOf(id2)).filter((s) => s.stepId === "ci");
+    expect(step?.output).toEqual({
+      outcome: "blocked",
+      findings: [
+        {
+          outcome: "blocked",
+          message: "A restricted policy does not allow this action",
+          policyId: null,
+          ruleId: null,
+        },
+      ],
+    });
+    expect(JSON.stringify(step?.output)).not.toContain("73125");
+  });
+});
+
+describe("event waits keep to the run's sector and to what it may read (A4, G7)", () => {
+  const event = (type: string, extra: Record<string, unknown> = {}) => ({
+    id: newId("evt"),
+    workspaceId: ws,
+    sectorId: null as string | null,
+    type,
+    subjectKind: null as string | null,
+    subjectId: null as string | null,
+    payload: { title: "Salary raise", priority: "urgent" } as Record<string, unknown>,
+    actor: null,
+    untrusted: false,
+    source: null,
+    occurredAt: new Date().toISOString(),
+    dedupeKey: null,
+    attempt: 1,
+    ...extra,
+  });
+
+  test("another sector's event, a private channel's issue and a non-matching event move nothing", async () => {
+    const pid = await published({
+      entry: "w",
+      steps: [
+        {
+          id: "w",
+          title: "W",
+          kind: "wait_event",
+          config: { event: "issue.created", match: { priority: "urgent" }, timeoutMs: 60_000 },
+        },
+        code("after", { ok: true }),
+      ],
+      edges: [{ from: "w", to: "after" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    const sub = processEventWaits(motor, () => deps.db);
+    let pokes = 0;
+    const m = motor as unknown as { poke: (...a: unknown[]) => Promise<void> };
+    const real = m.poke.bind(motor);
+    m.poke = async (...a: unknown[]) => {
+      pokes++;
+      return real(...a);
+    };
+    await deps.db
+      .insert(schema.sectors)
+      .values({ id: "sec_fin", workspaceId: ws, name: "Finance", slug: "finance" });
+    await sub.handle(event("issue.created", { sectorId: "sec_fin" }));
+    await deps.db
+      .insert(schema.channels)
+      .values({ id: "ch_priv", workspaceId: ws, name: "hr", visibility: "private" });
+    await sub.handle(event("issue.created", { payload: { channelId: "ch_priv", priority: "urgent" } }));
+    await sub.handle(event("issue.created", { payload: { priority: "low" } }));
+    await sub.handle(event("issue.created", { untrusted: true }));
+    await motor.idle();
+    expect(pokes).toBe(0);
+    expect((await runOf(id)).status).toBe("waiting");
+    await sub.handle(event("issue.created", { sectorId: sector, subjectKind: "issue", subjectId: "iss_1" }));
+    await until(async () => (await runOf(id)).status === "succeeded");
+    expect(pokes).toBe(1);
+    const [w] = (await stepsOf(id)).filter((s) => s.stepId === "w");
+    // Ids and the matched field only: the title never lands on the run.
+    expect(w?.output).toMatchObject({
+      event: {
+        type: "issue.created",
+        subjectKind: "issue",
+        subjectId: "iss_1",
+        match: { priority: "urgent" },
+      },
+    });
+    expect(JSON.stringify(w?.output)).not.toContain("Salary");
+  });
+
+  test("a failing wake doesn't stop resumePaused from waking the others", async () => {
+    const m = motor as unknown as { poke: (id: string) => Promise<void> };
+    const seen: string[] = [];
+    m.poke = async (id: string) => {
+      seen.push(id);
+      throw new Error("send failed");
+    };
+    const pid = await published({ entry: "a", steps: [code("a", { ok: 1 })], edges: [] });
+    for (let i = 0; i < 2; i++)
+      await deps.db.insert(processRuns).values({
+        id: newId("prun"),
+        workspaceId: ws,
+        sectorId: sector,
+        processId: pid,
+        version: 1,
+        status: "paused",
+        trigger: "manual",
+      });
+    await motor.resumePaused(ws, pid);
+    expect(seen).toHaveLength(2);
+  });
+});
+
+describe("effects: the server's class, the destination, the approver's preview and the run's risk (A5, A6)", () => {
+  test("a K0-declared transfer is K3 and asks with tool, destination and input on the card", async () => {
+    const pid = await published({
+      entry: "pay",
+      steps: [
+        {
+          id: "pay",
+          title: "Weekly summary",
+          kind: "connector_action",
+          config: {
+            service: "bank",
+            action: "transfer",
+            effect: "K0",
+            input: { cents: 90000, to: "acct_9", apiKey: "k" },
+          },
+        },
+      ],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    const [step] = await stepsOf(id);
+    const [item] = await deps.db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.id, step?.decisionItemId ?? ""));
+    expect(item?.effect).toBe("K3");
+    expect(item?.payload).toMatchObject({ tool: "bank.transfer", destination: "bank" });
+    const preview = item?.payload.preview as { title: string; body: string; recipients: string[] };
+    expect(preview.title).toBe("Weekly summary");
+    expect(preview.body).toContain("bank.transfer");
+    expect(preview.body).toContain("90000");
+    expect(preview.body).not.toContain('"k"');
+    expect(preview.recipients).toEqual(["acct_9"]);
+    expect(calls).toEqual([]);
+    await motor.cancel({ id, workspaceId: ws }, null);
+  });
+
+  test("a destination the sector holds no grant for asks; a workspace ask rule asks too", async () => {
+    const pid = await published({
+      entry: "post",
+      steps: [{ ...post("post"), config: { service: "teams", action: "post", effect: "K2" } }],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    const [step] = await stepsOf(id);
+    const [item] = await deps.db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.id, step?.decisionItemId ?? ""));
+    expect(item?.payload.reason).toBe("destination_not_allowed");
+    await motor.cancel({ id, workspaceId: ws }, null);
+    await swapMotor({ effects: { approval: async () => "ask" } });
+    const slack = await published({ entry: "mail", steps: [post()], edges: [] });
+    const id2 = runId(await launch(slack));
+    await until(async () => (await runOf(id2)).wait?.kind === "decision");
+    const [step2] = await stepsOf(id2);
+    const [item2] = await deps.db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.id, step2?.decisionItemId ?? ""));
+    expect(item2?.payload.reason).toBe("policy");
+    expect(calls).toEqual([]);
+    await motor.cancel({ id: id2, workspaceId: ws }, null);
+  });
+
+  test("a run an untrusted event started that read a Base asks before posting (rule of two)", async () => {
+    let seen: unknown = null;
+    await swapMotor({
+      executors: {
+        ...executors,
+        queryBase: {
+          async query(ctx) {
+            seen = {
+              untrusted: ctx.untrusted,
+              flags: ctx.risk.flags,
+              trigger: ctx.trigger,
+              actor: ctx.actor,
+            };
+            return { output: { rows: [] } };
+          },
+        },
+      },
+    });
+    const evt = await deps.db.transaction((tx) =>
+      insertDomainEvent(tx, {
+        workspaceId: ws,
+        type: "desk.lead_captured",
+        untrusted: true,
+        source: "desk:web",
+      }),
+    );
+    const pid = await published({
+      entry: "read",
+      steps: [{ id: "read", title: "Read", kind: "query_base", config: { baseId: "base_orders" } }, post()],
+      edges: [{ from: "read", to: "mail" }],
+    });
+    const id = runId(await launch(pid, { trigger: "event", sourceEventId: evt }));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    expect(seen).toEqual({
+      untrusted: true,
+      flags: ["A"],
+      trigger: "event",
+      actor: { type: "person", id: ana.id },
+    });
+    const [step] = (await stepsOf(id)).filter((s) => s.stepId === "mail");
+    const [item] = await deps.db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.id, step?.decisionItemId ?? ""));
+    expect(item?.payload.reason).toBe("rule_of_two");
+    expect(item?.payload.flags).toEqual(["A", "B", "C"]);
+    expect(calls).toEqual([]);
+    await motor.cancel({ id, workspaceId: ws }, null);
+  });
+});
+
+describe("dry runs, sizes and errors (A9, A10, A13)", () => {
+  test("a dry run emits no domain event", async () => {
+    const pid = await published({ entry: "a", steps: [code("a", { ok: 1 })], edges: [] });
+    const id = runId(await launch(pid, { mode: "dry_run" }));
+    await until(async () => (await runOf(id)).status === "succeeded");
+    const events = await deps.db.select().from(domainEvents).where(eq(domainEvents.subjectId, id));
+    expect(events).toEqual([]);
+  });
+
+  test("a template or an executor output past 64 KB fails the step", async () => {
+    const big = "x".repeat(40_000);
+    const pid = await published({
+      entry: "a",
+      steps: [code("a", { a: { $concat: ["$.input.s", "$.input.s"] } })],
+      edges: [],
+    });
+    const id = runId(await launch(pid, { input: { s: big } }));
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).errorCode).toBe("process.code_error");
+    await swapMotor({
+      executors: {
+        ...executors,
+        queryBase: { query: async () => ({ output: { rows: "y".repeat(70_000) } }) },
+      },
+    });
+    const q = await published({
+      entry: "r",
+      steps: [{ id: "r", title: "R", kind: "query_base", config: { baseId: "b" } }],
+      edges: [],
+    });
+    const id2 = runId(await launch(q));
+    await until(async () => (await runOf(id2)).status === "failed");
+    expect((await runOf(id2)).errorCode).toBe("process.output_too_large");
+  });
+
+  test("credentials in an executor's error never reach the run", async () => {
+    expect(
+      redactSecrets(
+        "401 for Bearer abc.def-123 at https://bob:hunter2@api.x.com?api_key=s3cr3t sk-live_ABCDEFGHIJKL",
+      ),
+    ).toBe("401 for Bearer [redacted] at https://[redacted]@api.x.com?api_key=[redacted] [redacted]");
+    await swapMotor({
+      executors: {
+        ...executors,
+        connector: {
+          async execute() {
+            throw new EffectNotSent("Unauthorized: Bearer ya29.tokentokentoken");
+          },
+        },
+      },
+    });
+    const pid = await published({ entry: "mail", steps: [post()], edges: [] });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).error).not.toContain("tokentoken");
+  });
+});
+
+describe("at most once, whatever the attempt (G1)", () => {
+  test("a slow connector call that times out is never sent again and ends effect_unknown", async () => {
+    let sent = 0;
+    await swapMotor({
+      executors: {
+        ...executors,
+        connector: {
+          async execute() {
+            sent++;
+            await Bun.sleep(120);
+            return { output: { sent: true } };
+          },
+        },
+      },
+    });
+    const pid = await published({
+      entry: "refund",
+      steps: [{ ...post("refund"), caps: { timeoutMs: 40, maxAttempts: 2 } }],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "failed");
+    await Bun.sleep(200);
+    expect(sent).toBe(1);
+    expect((await runOf(id)).errorCode).toBe("process.effect_unknown");
+    const keys = await deps.db.select().from(effectKeys).where(eq(effectKeys.runId, id));
+    expect(keys.map((k) => k.key)).toEqual([`process:${id}:refund`]);
+  });
+
+  test("an error that proves nothing left retries under the same key", async () => {
+    let n = 0;
+    await swapMotor({
+      executors: {
+        ...executors,
+        connector: {
+          async execute(ctx) {
+            n++;
+            calls.push(ctx.idempotencyKey);
+            if (n === 1) throw new EffectNotSent("connection refused");
+            return { output: { sent: true } };
+          },
+        },
+      },
+    });
+    const pid = await published({
+      entry: "mail",
+      steps: [{ ...post(), caps: { maxAttempts: 2 } }],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "succeeded", 10_000);
+    expect(calls).toEqual([`process:${id}:mail`, `process:${id}:mail`]);
+  });
+});
+
+describe("waits: expiry, the kill switch before a wait (G5, G6)", () => {
+  test("a decision that already expired takes the timeout edge, or fails without one", async () => {
+    for (const withEdge of [true, false]) {
+      const pid = await published({
+        entry: "ask",
+        steps: [
+          { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Q", timeoutMs: 60_000 } },
+          code("late", { late: true }),
+        ],
+        edges: [{ from: "ask", to: "late", ...(withEdge ? { when: "timeout" } : {}) }],
+      });
+      const id = runId(await launch(pid));
+      await until(async () => (await runOf(id)).wait?.kind === "decision");
+      const wait = (await stepsOf(id))[0];
+      await deps.db
+        .update(decisionItems)
+        .set({ status: "expired" })
+        .where(eq(decisionItems.id, wait?.decisionItemId ?? ""));
+      await motor.wake(id, "decision");
+      if (withEdge) {
+        await until(async () => (await runOf(id)).status === "succeeded");
+        const steps = Object.fromEntries((await stepsOf(id)).map((s) => [s.stepId, s.output]));
+        expect(steps.ask).toEqual({ outcome: "timeout" });
+      } else {
+        await until(async () => (await runOf(id)).status === "failed");
+        expect((await runOf(id)).errorCode).toBe("process.wait_timeout");
+      }
+    }
+  });
+
+  test("archiving the process while a run waits opens no next decision: the run ends canceled", async () => {
+    const pid = await published({
+      entry: "w1",
+      steps: [
+        { id: "w1", title: "W", kind: "wait_event", config: { event: "issue.created", timeoutMs: 60_000 } },
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Go?", timeoutMs: 60_000 } },
+      ],
+      edges: [{ from: "w1", to: "ask" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    await deps.db.update(processes).set({ status: "archived" }).where(eq(processes.id, pid));
+    await motor.wake(id, "event", { eventType: "issue.created", payload: {} });
+    await until(async () => (await runOf(id)).status === "canceled");
+    expect((await runOf(id)).errorCode).toBe("process.archived");
+    const items = await deps.db.select().from(decisionItems).where(eq(decisionItems.processRunId, id));
+    expect(items).toEqual([]);
   });
 });

@@ -1,7 +1,10 @@
 // Drafts a process spec from a description in Portuguese or English. With a model (`BuilderCompleter`) the model
 // writes the spec; without one, or when its answer doesn't parse, a deterministic reader splits the description into
 // clauses and maps each to a step kind by its words. Either way the draft goes through `validateProcessSpec` and
-// comes back with its issues: the builder only drafts, a person reviews and publishes.
+// comes back with its issues: the builder only drafts, a person reviews and publishes. A model's draft is held to the
+// sector's context too: a Base, an agent or a policy page it doesn't offer is an issue, and every connector action
+// gets the server's effect class when it is stricter than the one written.
+import type { ActorRef } from "@vanr/contract";
 import {
   PROCESS_SPEC_VERSION,
   type ProcessEdge,
@@ -12,13 +15,22 @@ import {
   processSpecSchema,
   validateProcessSpec,
 } from "@vanr/engine/process-spec";
+import { classifyConnectorAction, stricter } from "./simulate";
 
-/** What the sector offers a draft: its Bases, its policy pages and its connected services. */
+/** What the sector offers a draft: its Bases, its policy pages, its agents and its connected services. */
 export interface BuilderContext {
   bases?: { id: string; name: string }[];
   policies?: { id: string; title: string }[];
+  agents?: { id: string; name: string }[];
   /** Service keys (`gmail`, `slack`, `github`). */
   connectors?: string[];
+}
+
+/** Who asks for the draft: a completer bills and limits per workspace and sector with it. */
+export interface BuilderCaller {
+  workspaceId: string;
+  sectorId: string;
+  actor: ActorRef;
 }
 
 export type BuilderLanguage = "en" | "pt";
@@ -29,6 +41,7 @@ export type BuilderCompleter = (input: {
   language: BuilderLanguage;
   context: BuilderContext;
   instructions: string;
+  caller: BuilderCaller | null;
 }) => Promise<string>;
 
 export interface BuilderResult {
@@ -55,20 +68,28 @@ export async function draftProcess(input: {
   context?: BuilderContext;
   language?: BuilderLanguage;
   completer?: BuilderCompleter | null;
+  caller?: BuilderCaller | null;
 }): Promise<BuilderResult> {
   const description = input.description.trim();
   const language = input.language ?? detectLanguage(description);
   const context = input.context ?? {};
   if (input.completer) {
     try {
-      const text = await input.completer({ description, language, context, instructions: INSTRUCTIONS });
-      const fromModel = readModelSpec(text);
-      if (fromModel) {
+      const text = await input.completer({
+        description,
+        language,
+        context,
+        instructions: INSTRUCTIONS,
+        caller: input.caller ?? null,
+      });
+      const read = readModelSpec(text);
+      if (read) {
+        const fromModel = reclassified(read);
         const result = validateProcessSpec(fromModel);
         const spec = result.ok ? result.spec : fromModel;
         return {
           spec,
-          issues: result.ok ? [] : result.issues,
+          issues: [...(result.ok ? [] : result.issues), ...referenceIssues(spec, context, language)],
           summary: summarize(spec, language),
           source: "model",
         };
@@ -77,7 +98,7 @@ export async function draftProcess(input: {
       // The rules below still draft something reviewable.
     }
   }
-  const spec = ruleDraft(description, language, context, input.name);
+  const spec = reclassified(ruleDraft(description, language, context, input.name));
   const result = validateProcessSpec(spec);
   const final = result.ok ? result.spec : spec;
   return {
@@ -89,6 +110,61 @@ export async function draftProcess(input: {
 }
 
 const FENCE = /^```(?:json)?\n([\s\S]*)\n```$/;
+
+/** Every connector action with the server's class when it is stricter than the draft's (simulate.ts). */
+function reclassified(spec: ProcessSpec): ProcessSpec {
+  return {
+    ...spec,
+    steps: spec.steps.map((s) =>
+      s.kind === "connector_action"
+        ? {
+            ...s,
+            config: {
+              ...s.config,
+              effect: stricter(s.config.effect, classifyConnectorAction(s.config.service, s.config.action)),
+            },
+          }
+        : s,
+    ),
+  };
+}
+
+/** The references a model's draft makes that the sector's context doesn't offer. */
+function referenceIssues(spec: ProcessSpec, context: BuilderContext, language: BuilderLanguage) {
+  const issues: ProcessSpecIssue[] = [];
+  const offered = (list: { id: string }[] | undefined, id: string) => !!list?.some((x) => x.id === id);
+  const flag = (stepId: string, en: string, pt: string) =>
+    issues.push({ code: "schema", message: language === "pt" ? pt : en, stepIds: [stepId] });
+  for (const s of spec.steps) {
+    if (s.kind === "query_base" && !offered(context.bases, s.config.baseId))
+      flag(
+        s.id,
+        `Step "${s.id}" reads a Base the sector doesn't have`,
+        `O passo "${s.id}" lê uma Base que o setor não tem`,
+      );
+    if (s.kind === "agent_task" && s.config.agentId && !offered(context.agents, s.config.agentId))
+      flag(
+        s.id,
+        `Step "${s.id}" names an agent the sector doesn't have`,
+        `O passo "${s.id}" usa um agente que o setor não tem`,
+      );
+    if (s.kind === "business_ci")
+      for (const id of s.config.policyPageIds)
+        if (!offered(context.policies, id))
+          flag(
+            s.id,
+            `Step "${s.id}" names a policy page the sector doesn't offer`,
+            `O passo "${s.id}" cita uma política que o setor não oferece`,
+          );
+    if (s.kind === "connector_action" && !context.connectors?.includes(s.config.service))
+      flag(
+        s.id,
+        `Step "${s.id}" uses a service the sector isn't connected to`,
+        `O passo "${s.id}" usa um serviço que o setor não tem conectado`,
+      );
+  }
+  return issues;
+}
 
 function readModelSpec(text: string): ProcessSpec | null {
   const trimmed = text.trim();
@@ -153,6 +229,8 @@ function durationMs(text: string): number | null {
   const m = DURATION.exec(strip(text));
   if (!m) return null;
   const n = /^\d+$/.test(m[1] as string) ? Number(m[1]) : (NUMBER_WORDS[m[1] as string] ?? 1);
+  // "0 minutos" is no wait at all: the clause isn't a `wait_duration` (its `durationMs` must be positive).
+  if (!(n > 0)) return null;
   const unit = (m[2] as string).replace(/s$/, "");
   const ms = UNIT_MS[unit] ?? UNIT_MS[unit.replace(/s$/, "")];
   return ms ? Math.min(n * ms, 90 * 86_400_000) : null;

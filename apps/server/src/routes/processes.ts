@@ -5,13 +5,19 @@
 import type { ProcessLaunchResult } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { validateProcessSpec } from "@vanr/engine/process-spec";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, or } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { type BuilderCompleter, type BuilderContext, draftProcess } from "../processes/builder";
-import { type ProcessMotor, policiesFor } from "../processes/motor";
+import {
+  allowedServicesFor,
+  effectTools,
+  type ProcessMotor,
+  policiesFor,
+  toolPoliciesFor,
+} from "../processes/motor";
 import {
   archiveProcess,
   createProcess,
@@ -34,7 +40,8 @@ import {
   toVersion,
   updateProcess,
 } from "../processes/service";
-import { simulateProcess } from "../processes/simulate";
+import { MAX_INPUT_BYTES, simulateProcess } from "../processes/simulate";
+import { canReadPage } from "../wiki-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const PROCESS = `${WORKSPACE}/processes/:processId`;
@@ -52,6 +59,15 @@ const name = z.string().trim().min(1).max(200);
 const description = z.string().max(4000);
 const note = z.string().trim().max(2000).nullable().optional();
 const input = z.record(z.string(), z.unknown());
+
+/** A launch's or a simulation's input past `MAX_INPUT_BYTES` answers 413 before anything runs. */
+function boundedInput(value: Record<string, unknown>): Record<string, unknown> {
+  if (Buffer.byteLength(JSON.stringify(value)) > MAX_INPUT_BYTES)
+    throw new HttpError(413, "process.input_too_large", `The input passes ${MAX_INPUT_BYTES} bytes`, {
+      field: "input",
+    });
+  return value;
+}
 
 const access = (c: Ctx) => processAccess(c.get("deps").db, requireMember(c), param(c, "processId"));
 const versionParam = (c: Ctx) => {
@@ -126,6 +142,11 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
       ...(body.language ? { language: body.language } : {}),
       context: await builderContext(c, body.sectorId),
       completer: ports.completer ?? null,
+      caller: {
+        workspaceId: me.workspaceId,
+        sectorId: body.sectorId,
+        actor: { type: "person", id: me.userId },
+      },
     });
     return c.json(result);
   });
@@ -212,7 +233,8 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     const a = await access(c);
     const { db, now } = c.get("deps");
     const row = await resumeProcess(db, a, now());
-    // Runs the pause stopped look again now instead of at their next check.
+    // Runs the pause stopped look again now instead of at their next check; a wake that fails only logs (the
+    // resume committed), and the run looks again at its next check.
     await ports.motor()?.resumePaused(a.workspaceId, a.process.id);
     return c.json({ process: toProcess(row, true) });
   });
@@ -238,6 +260,8 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
         .strict(),
     );
     const { db } = c.get("deps");
+    const me = requireMember(c);
+    boundedInput(body.input);
     if (body.draft && !a.manage) throw forbidden("Only those who may change the process see its draft");
     const raw = body.draft
       ? a.process.draftSpec
@@ -249,16 +273,17 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
       throw new HttpError(400, "process.invalid_spec", "The process can't run yet", {
         issues: checked.issues,
       });
-    const policies = await policiesFor(
-      db,
-      { workspaceId: a.workspaceId, sectorId: a.sectorId },
-      checked.spec,
-    );
+    // The caller's own reading of the policies: a page they can't read is checked only in a live run.
+    const scope = { workspaceId: a.workspaceId, sectorId: a.sectorId };
+    const viewer = { workspaceId: me.workspaceId, userId: me.userId };
     return c.json({
       simulation: simulateProcess({
         spec: checked.spec,
         input: body.input,
-        policies,
+        policies: await policiesFor(db, scope, checked.spec, viewer),
+        toolPolicies: await toolPoliciesFor(db, scope, effectTools(checked.spec), viewer),
+        allowedServices: await allowedServicesFor(db, scope),
+        trigger: "manual",
         ...(body.answers ? { answers: body.answers } : {}),
       }),
     });
@@ -278,14 +303,18 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
         })
         .strict(),
     );
+    const mode = body.mode ?? "live";
     const result = await motor().launch({
       workspaceId: me.workspaceId,
       processId: a.process.id,
-      input: body.input,
-      mode: body.mode ?? "live",
-      dedupeKey: body.dedupeKey ?? null,
+      input: boundedInput(body.input),
+      mode,
+      // The client's key lives in its own namespace: it can't collide with a routine's, the coordinator's or the
+      // other mode's.
+      dedupeKey: body.dedupeKey ? `http:${mode}:${body.dedupeKey}` : null,
       trigger: "manual",
       startedBy: { type: "person", id: me.userId },
+      authorize: { userId: me.userId },
     });
     if (!result.ok) throw launchError(result);
     const run = await getRun(c.get("deps").db, a, result.run.id);
@@ -340,29 +369,33 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
   });
 }
 
-/** What the drafter may use from the sector: its Bases, its policy pages and its granted connections. */
+/**
+ * What the drafter may use from the sector: its Bases, the official policy pages of the sector and of the workspace
+ * the caller can read (a restricted page's title never reaches the model), its granted agents and connections.
+ */
 async function builderContext(c: Ctx, sectorId: string): Promise<BuilderContext> {
   const { db } = c.get("deps");
   const me = requireMember(c);
-  const { dbDatabases, knowledgePages, sectorGrants, connections } = schema;
-  const [bases, policies, grants] = await Promise.all([
+  const { dbDatabases, knowledgePages, sectorGrants, connections, agents } = schema;
+  const [bases, pages, grants, granted] = await Promise.all([
     db
       .select({ id: dbDatabases.id, name: dbDatabases.title })
       .from(dbDatabases)
       .where(and(eq(dbDatabases.workspaceId, me.workspaceId), eq(dbDatabases.sectorId, sectorId)))
       .limit(50),
     db
-      .select({ id: knowledgePages.id, title: knowledgePages.title })
+      .select({ id: knowledgePages.id, title: knowledgePages.title, access: knowledgePages.access })
       .from(knowledgePages)
       .where(
         and(
           eq(knowledgePages.workspaceId, me.workspaceId),
-          eq(knowledgePages.sectorId, sectorId),
+          or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, sectorId)),
           eq(knowledgePages.docKind, "policy"),
+          eq(knowledgePages.docStatus, "official"),
           isNull(knowledgePages.deletedAt),
         ),
       )
-      .limit(50),
+      .limit(100),
     db
       .select({ connector: connections.connector })
       .from(sectorGrants)
@@ -376,6 +409,29 @@ async function builderContext(c: Ctx, sectorId: string): Promise<BuilderContext>
         ),
       )
       .limit(50),
+    db
+      .select({ id: agents.id, name: agents.name })
+      .from(sectorGrants)
+      .innerJoin(agents, and(eq(agents.id, sectorGrants.resourceId), eq(agents.workspaceId, me.workspaceId)))
+      .where(
+        and(
+          eq(sectorGrants.workspaceId, me.workspaceId),
+          eq(sectorGrants.sectorId, sectorId),
+          eq(sectorGrants.resourceKind, "agent"),
+          isNull(sectorGrants.revokedAt),
+        ),
+      )
+      .limit(50),
   ]);
-  return { bases, policies, connectors: [...new Set(grants.map((g) => g.connector))] };
+  const viewer = { workspaceId: me.workspaceId, userId: me.userId };
+  const policies: { id: string; title: string }[] = [];
+  for (const p of pages)
+    if (await canReadPage(db, viewer, { workspaceId: me.workspaceId, access: p.access ?? null }))
+      policies.push({ id: p.id, title: p.title });
+  return {
+    bases,
+    policies: policies.slice(0, 50),
+    agents: granted,
+    connectors: [...new Set(grants.map((g) => g.connector))],
+  };
 }

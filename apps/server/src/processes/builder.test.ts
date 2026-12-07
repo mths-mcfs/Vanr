@@ -28,9 +28,10 @@ describe("the deterministic reader", () => {
     const [ci, , wait, mail, task] = out.spec.steps;
     expect(ci?.kind === "business_ci" && ci.config.policyPageIds).toEqual(["pg_refund"]);
     expect(wait?.kind === "wait_duration" && wait.config.durationMs).toBe(2 * 86_400_000);
+    // Sending is K3 on the server, whatever the draft wrote.
     expect(mail?.kind === "connector_action" && mail.config).toMatchObject({
       service: "gmail",
-      effect: "K2",
+      effect: "K3",
     });
     expect(task?.kind === "mutate_workspace" && task.config).toEqual({
       target: "issue",
@@ -99,5 +100,55 @@ describe("the model", () => {
       },
     });
     expect(broken.source).toBe("rules");
+  });
+});
+
+describe("the draft against the sector (A14, G8)", () => {
+  test("a model's draft naming what the sector doesn't offer has issues, and its K0 transfer becomes K3", async () => {
+    let caller: unknown = null;
+    const out = await draftProcess({
+      description: "pay the supplier",
+      context: { bases: [{ id: "db_ok", name: "Ok" }], policies: [], agents: [], connectors: ["slack"] },
+      caller: { workspaceId: "ws_1", sectorId: "sec_1", actor: { type: "person", id: "u_1" } },
+      completer: async (input) => {
+        caller = input.caller;
+        return JSON.stringify({
+          version: 1,
+          name: "Pay",
+          triggers: [{ kind: "manual" }],
+          entry: "read",
+          steps: [
+            { id: "read", title: "Read", kind: "query_base", config: { baseId: "db_other" } },
+            {
+              id: "think",
+              title: "Think",
+              kind: "agent_task",
+              config: { instructions: "x", agentId: "agt_x" },
+            },
+            {
+              id: "pay",
+              title: "Pay",
+              kind: "connector_action",
+              config: { service: "bank", action: "transfer", effect: "K0" },
+            },
+          ],
+          edges: [
+            { from: "read", to: "think" },
+            { from: "think", to: "pay" },
+          ],
+        });
+      },
+    });
+    expect(caller).toEqual({ workspaceId: "ws_1", sectorId: "sec_1", actor: { type: "person", id: "u_1" } });
+    expect(out.source).toBe("model");
+    expect(out.issues.map((i) => i.stepIds[0])).toEqual(["read", "think", "pay"]);
+    const pay = out.spec.steps.find((s) => s.id === "pay");
+    expect(pay?.kind === "connector_action" && pay.config.effect).toBe("K3");
+  });
+
+  test("zero minutes is no wait step", async () => {
+    const out = await draftProcess({ description: "Esperar 0 minutos e enviar email" });
+    expect(validateProcessSpec(out.spec).ok).toBe(true);
+    expect(out.spec.steps.some((s) => s.kind === "wait_duration")).toBe(false);
   });
 });

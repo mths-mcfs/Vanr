@@ -11,7 +11,9 @@
 // hold no slot of their sector (P6), a run survives a restart on the version it pinned while a new one is published,
 // an outside call cut by a crash is not sent again on the replay while a committed workspace write is not redone, the
 // step links of agent runs and decision items hold, and a decision resolved while its wake was lost still moves the
-// run once its workflow forks. These run only where VANR_TEST_POSTGRES_URL points to a throwaway Postgres.
+// run once its workflow forks; canceling a run that waits on a decision ends its workflow at once, and a fork the
+// row never learned of is found and adopted by the sweep. These run only where VANR_TEST_POSTGRES_URL points to a
+// throwaway Postgres.
 import { describe, expect, test } from "bun:test";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import type { ProcessLaunchInput, SectorBudgetPort } from "@vanr/contract";
@@ -22,7 +24,7 @@ import postgres from "postgres";
 import type { AppDeps, WorkspaceMember } from "../src/context";
 import { pgCode } from "../src/db-errors";
 import { resolveDecision } from "../src/decisions/service";
-import { getDurableDeps } from "../src/durable";
+import { durableVersion, getDurableDeps } from "../src/durable";
 import { decisionWakeRelay, toBusEvent } from "../src/events/bus";
 import { HttpError } from "../src/http";
 import { createWorkspace } from "../src/members";
@@ -282,7 +284,13 @@ async function durableServer(
   url: string,
   opts: Omit<ProcessMotorOptions, "budget">,
 ): Promise<Omit<Durable, "w">> {
-  const motor = new ProcessMotor(getDurableDeps, { budget, sweepEveryMs: 0, ...opts });
+  // Every outside destination is allowed here: these tests are about durability, not the allowlist.
+  const motor = new ProcessMotor(getDurableDeps, {
+    budget,
+    sweepEveryMs: 0,
+    effects: { destinationAllowed: async () => true },
+    ...opts,
+  });
   motor.register();
   const server = await startTestServer({ env: { DATABASE_URL: url }, engine: "dbos" });
   await motor.start();
@@ -462,7 +470,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
             id: "mail",
             title: "Mail",
             kind: "connector_action",
-            config: { service: "gmail", action: "send", effect: "K2" },
+            config: { service: "slack", action: "post", effect: "K2" },
           },
         ],
         edges: [],
@@ -488,7 +496,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       const [key] = await w.db
         .select()
         .from(effectKeys)
-        .where(eq(effectKeys.key, `process:${id}:mail:1`));
+        .where(eq(effectKeys.key, `process:${id}:mail`));
       expect(key?.status).toBe("pending");
     } finally {
       await stopDurable(d);
@@ -641,4 +649,75 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       await stopDurable(d);
     }
   }, 180_000);
+
+  test("canceling a run that waits on a decision ends its workflow at once (G2)", async () => {
+    const url = await testDatabaseUrl("prl_cancel");
+    const d = await durableServer(url, {});
+    try {
+      const w = await seed(d.server.deps.db, "cancel");
+      const pid = await processWith(w, {
+        entry: "ask",
+        steps: [
+          {
+            id: "ask",
+            title: "Ask",
+            kind: "wait_decision",
+            config: { question: "Go?", timeoutMs: 3_600_000 },
+          },
+          code("done", { ok: true }),
+        ],
+        edges: [{ from: "ask", to: "done" }],
+      });
+      const id = okId(await d.motor.launch(launchInput(w, pid)));
+      await until(async () => (await runOf(w.db, id)).wait?.kind === "decision");
+      await until(async () => (await DBOS.getWorkflowStatus(`proc:${id}`))?.status === "PENDING");
+      await d.motor.cancel({ id, workspaceId: w.ws }, null);
+      expect((await runOf(w.db, id)).status).toBe("canceled");
+      await until(async () => (await DBOS.getWorkflowStatus(`proc:${id}`))?.status === "SUCCESS", 10_000);
+    } finally {
+      await stopDurable(d);
+    }
+  }, 120_000);
+
+  test("a fork the run's row never learned of is adopted by the sweep, not forked again (G4)", async () => {
+    const url = await testDatabaseUrl("prl_fork");
+    const d = await durableServer(url, {});
+    try {
+      const w = await seed(d.server.deps.db, "fork");
+      const pid = await processWith(w, {
+        entry: "w",
+        steps: [
+          {
+            id: "w",
+            title: "W",
+            kind: "wait_event",
+            config: { event: "issue.created", timeoutMs: 3_600_000 },
+          },
+        ],
+        edges: [],
+      });
+      const id = okId(await d.motor.launch(launchInput(w, pid)));
+      await until(async () => (await runOf(w.db, id)).status === "waiting");
+      // A crash between the fork and the row's update: DBOS has `:f1`, the row still says `proc:<id>`.
+      await DBOS.cancelWorkflow(`proc:${id}`);
+      const version = durableVersion();
+      await DBOS.forkWorkflow(`proc:${id}`, 0, {
+        newWorkflowID: `proc:${id}:f1`,
+        ...(version ? { applicationVersion: version } : {}),
+      });
+      expect((await runOf(w.db, id)).workflowId).toBe(`proc:${id}`);
+      await d.motor.sweep();
+      expect((await runOf(w.db, id)).workflowId).toBe(`proc:${id}:f1`);
+      expect(await DBOS.getWorkflowStatus(`proc:${id}:f2`)).toBeNull();
+      await d.motor.sweep();
+      expect((await runOf(w.db, id)).workflowId).toBe(`proc:${id}:f1`);
+      await d.motor.wake(id, "event", { eventType: "issue.created", payload: {} });
+      await until(async () => (await runOf(w.db, id)).status === "succeeded");
+      // A run that ended is never forked again.
+      await d.motor.sweep();
+      expect(await DBOS.getWorkflowStatus(`proc:${id}:f2`)).toBeNull();
+    } finally {
+      await stopDurable(d);
+    }
+  }, 120_000);
 });

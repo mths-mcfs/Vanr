@@ -23,60 +23,104 @@
 // - The sector's and the process's kill switch and the sector's budget are checked at launch and again before
 //   every active step, inside the step: a run whose sector or process paused stops as `paused` before its next
 //   active step and goes on once both are active again; an archived process ends its runs canceled.
-// - Side effects run once. A connector call claims its `effect_keys` row before going out and records the answer
-//   after: a crash in between leaves the key `pending`, and the replay fails the step (`process.effect_unknown`)
-//   instead of calling twice. A workspace write runs in the same transaction as its key and the step's success.
+// - Side effects run once per step, whatever the attempt: the key is `process:<runId>:<stepId>`. A connector call
+//   claims its `effect_keys` row before going out and records the answer after: a crash in between, a timeout or an
+//   error that may have reached the service leaves the step failed for good (`process.effect_unknown`) instead of
+//   calling twice; only an error the connector marks as never sent (`dispatched: false`) releases the key for a retry.
+//   A workspace write runs in the same transaction as its key and the step's success, and a timed-out one never
+//   retries (its transaction may still commit).
+// - A check or a person's decision goes the main way only on a yes: a refusal, a dismissal or a blocked verdict
+//   fails the step unless an edge is labeled for it (simulate.ts).
 // - A step's agent run and decision item carry the run's id (`runs.process_run_id`, `decision_items.process_run_id`)
 //   before the step row points at them: the composite FKs refuse anything else.
 // - A step waiting on a decision reads the committed `decision_items` row every time it starts or resumes, so a
 //   decision resolved before the wait or lost in a fork still moves the run.
-// - Effects go through the gate (effects.ts): K3, a deny or the rule of two stop at a person, as a `process_ask`
-//   decision whose approval is checked against the payload hash before the effect runs.
+// - Effects go through the gate (effects.ts): K3, a deny, a destination the sector may not reach, a workspace `ask`
+//   rule or the rule of two stop at a person, as a `process_ask` decision whose approval is checked against the
+//   payload hash before the effect runs. The class is the stricter of the server's and the spec's; the run's risk
+//   carries A (outside content started it), B (it read a Base or ran an agent) and C (it acted outside). Official
+//   policies scoped to the tool (`appliesTo`) are checked there too.
 // - Its domain events carry `processRunId` (and the routine that launched it), so routines don't fire on what a
-//   process they started did.
+//   process they started did. A dry run emits none.
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import type {
   ActorRef,
   DomainEventInput,
+  EffectClass,
   ProcessLaunchInput,
   ProcessLaunchPort,
   ProcessLaunchResult,
   ProcessRunRef,
   ProcessRunStatus,
   ProcessWait,
+  RiskReason,
   SectorBudgetPort,
 } from "@vanr/contract";
-import type { BusinessCIOutcome, BusinessCIPolicy } from "@vanr/engine/business-ci";
+import type { BusinessCIOutcome } from "@vanr/engine/business-ci";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { gate } from "@vanr/engine/effects";
+import { gate, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { type ProcessSpec, type ProcessStep, validateProcessSpec } from "@vanr/engine/process-spec";
-import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { isPublicChannel } from "../channels";
 import type { AppDeps } from "../context";
+import { pgCode } from "../db-errors";
 import { fromProcessAsk } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
-import { canUseDurable, durableVersion, isDurableActive, trackDurableWorkflow } from "../durable";
+import {
+  canUseDurable,
+  durableVersion,
+  findLatestWorkflow,
+  isDurableActive,
+  trackDurableWorkflow,
+} from "../durable";
 import type { BusEvent, Subscriber, WakeTarget } from "../events/bus";
 import { conflict } from "../http";
 import { log } from "../logger";
 import { sectorStopped } from "../sectors";
-import { type ProcessRunRow, type ProcessRunStepRow, type Tx, versionOf } from "./service";
+import { canReadPage, type WikiViewer } from "../wiki-access";
+import { type ProcessRunRow, type ProcessRunStepRow, stillManages, type Tx, versionOf } from "./service";
 import {
+  appliesToTool,
   businessCiVerdict,
+  checkRouted,
   contextOf,
+  type EffectContext,
   effectCall,
   evaluateTemplate,
+  factsOf,
+  gatedEffects,
   hasEdgeFor,
+  isAffirmative,
+  MAX_STEP_OUTPUT_BYTES,
   outcomeOf,
-  runRisk,
+  outputTooLarge,
+  type Provenance,
+  policyVerdict,
+  riskOf,
+  type ScopedPolicy,
   type StepState,
   simulateProcess,
   TemplateError,
   walk,
 } from "./simulate";
 
-const { processes, processRuns, processRunSteps, sectors, decisionItems, effectKeys, runs, knowledgePages } =
-  schema;
+const {
+  processes,
+  processRuns,
+  processRunSteps,
+  sectors,
+  decisionItems,
+  effectKeys,
+  runs,
+  knowledgePages,
+  domainEvents,
+  routineExecutions,
+  sectorGrants,
+  connections,
+  issues,
+  debates,
+} = schema;
 
 /** The persisted DBOS queue the active steps run on, partitioned by sector. */
 export const PROCESS_QUEUE = "vanr_process_steps";
@@ -114,6 +158,13 @@ export interface StepContext {
   attempt: number;
   input: Record<string, unknown>;
   steps: Record<string, Record<string, unknown>>;
+  /** How the run started, and who started it. */
+  trigger: string;
+  actor: ActorRef | null;
+  /** Outside content started the run (a desk customer, a webhook, an email, an untrusted event). */
+  untrusted: boolean;
+  /** The run's risk so far: A untrusted provenance, B read the workspace's data, C acted outside. */
+  risk: { flags: RiskFlag[]; reasons: RiskReason[] };
   /** Aborted when the step runs past its time limit. */
   signal: AbortSignal;
 }
@@ -154,7 +205,11 @@ export interface DebateCheckPort {
   check(ctx: StepContext & { question: string; sectorIds: string[] }): Promise<StepResult>;
 }
 
-/** An outside call. The `idempotencyKey` is the same for the same step attempt, so the connector can drop a repeat. */
+/**
+ * An outside call. The `idempotencyKey` is the same for every attempt of the step, so the connector can drop a
+ * repeat. A call that fails before anything left throws an error with `dispatched: false` (`EffectNotSent`): only
+ * then may the step retry; any other error, or a timeout, ends the step as `process.effect_unknown`.
+ */
 export interface ConnectorActionPort {
   execute(
     ctx: StepContext & {
@@ -180,6 +235,14 @@ export interface WorkspaceMutationPort {
   ): Promise<StepResult>;
 }
 
+/** An error from a connector that proves nothing was sent: the step may retry under the same key. */
+export class EffectNotSent extends Error {
+  readonly dispatched = false;
+}
+
+const notSent = (err: unknown) =>
+  typeof err === "object" && err !== null && (err as { dispatched?: unknown }).dispatched === false;
+
 export interface ProcessExecutors {
   code?: CodeExecutor;
   queryBase?: QueryBasePort;
@@ -190,9 +253,30 @@ export interface ProcessExecutors {
   mutate?: WorkspaceMutationPort;
 }
 
+/** What the server decides about an effect besides the spec. Each answer can only make the gate stricter. */
+export interface EffectPolicyPort {
+  /** The server's class of a connector action (the connection's tool access); null: the default classifier. */
+  classify?(input: {
+    workspaceId: string;
+    sectorId: string;
+    service: string;
+    action: string;
+  }): Promise<EffectClass | null>;
+  /** Whether the sector may reach the connector's destination. Default: it holds a live grant of that service. */
+  destinationAllowed?(input: {
+    workspaceId: string;
+    sectorId: string;
+    service: string;
+    input: Record<string, unknown>;
+  }): Promise<boolean>;
+  /** A workspace rule that wants a person on this call (a connection or mailbox in approval mode). */
+  approval?(input: { workspaceId: string; sectorId: string; tool: string }): Promise<"ask" | null>;
+}
+
 export interface ProcessMotorOptions {
   budget: SectorBudgetPort;
   executors?: ProcessExecutors;
+  effects?: EffectPolicyPort;
   /** Active steps per sector at once (the queue's `partitionConcurrency`). */
   stepsPerSector?: number;
   /** How often the motor makes sure every open run has a live loop; 0 turns the timer off. */
@@ -202,6 +286,7 @@ export interface ProcessMotorOptions {
 interface MotorConfig {
   budget: SectorBudgetPort;
   executors: ProcessExecutors;
+  effects?: EffectPolicyPort;
   stepsPerSector: number;
 }
 
@@ -269,7 +354,24 @@ const maxAttempts = (spec: ProcessSpec, s: ProcessStep) => s.caps?.maxAttempts ?
 const estimateUsd = (spec: ProcessSpec, s: ProcessStep | null) =>
   ((s?.caps?.maxCostCents ?? spec.caps?.maxCostCents ?? 0) as number) / 100;
 const backoffMs = (attempt: number) => Math.min(60_000, 1_000 * 2 ** Math.max(0, attempt - 1));
-const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err)).slice(0, 2_000);
+
+/** Hides what looks like a credential in an executor's error before it is stored and shown on the run. */
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{4,}/gi, "$1 [redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[redacted]@")
+    .replace(
+      /\b((?:x-)?api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|password|passwd|authorization|auth)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi,
+      "$1$2[redacted]",
+    )
+    .replace(
+      /\b(?:(?:sk|pk|rk|ghp|gho|ghs|ghu|xox[abprs])[-_][A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]{10,}|AKIA[A-Z0-9]{12,})/g,
+      "[redacted]",
+    );
+}
+
+const errorText = (err: unknown) =>
+  redactSecrets((err instanceof Error ? err.message : String(err)).slice(0, 4_000)).slice(0, 2_000);
 
 /** The outputs of the steps that succeeded, by step id. */
 function outputsOf(latest: Map<string, StepRow>): Map<string, Record<string, unknown>> {
@@ -312,8 +414,8 @@ function runEvent(run: RunRow, type: string): DomainEventInput {
 }
 
 /**
- * Ends the run once, with its event in the same transaction; pending decisions of the run close as canceled. A run
- * that already ended stays as it was.
+ * Ends the run once, with its event in the same transaction (none for a dry run); pending decisions of the run close
+ * as canceled. A run that already ended stays as it was.
  */
 async function finishRun(
   deps: AppDeps,
@@ -354,7 +456,8 @@ async function finishRun(
           eq(decisionItems.status, "pending"),
         ),
       );
-    await insertDomainEvent(tx, runEvent(row, RUN_EVENT[status]));
+    // A dry run did nothing a routine or a waiting run may react to.
+    if (row.mode !== "dry_run") await insertDomainEvent(tx, runEvent(row, RUN_EVENT[status]));
     return true;
   });
 }
@@ -522,6 +625,13 @@ export async function stepNext(deps: AppDeps, cfg: MotorConfig, runId: string): 
       continue;
     }
     if (isWaitKind(next.ready)) {
+      // The kill switch holds before a wait opens too: an archived process opens no new decision for a person.
+      const stop = await stopReason(deps, cfg, run, spec, next.ready);
+      if (stop) {
+        const a = await pauseFor(deps, run, stop);
+        if (a) return a;
+        continue;
+      }
       await openWait(deps, run, spec, next.ready);
       continue;
     }
@@ -551,8 +661,18 @@ async function recordSkips(deps: AppDeps, run: RunRow, spec: ProcessSpec, ids: s
 
 /** The dry run: the whole walk in one step, with the writes it would make and nothing else. */
 async function finishDryRun(deps: AppDeps, run: RunRow, spec: ProcessSpec) {
-  const policies = await policiesFor(deps.db, run, spec);
-  const sim = simulateProcess({ spec, input: run.input, policies, trigger: run.trigger });
+  const scope = { workspaceId: run.workspaceId, sectorId: run.sectorId };
+  const provenance = await provenanceOf(deps.db, run);
+  const sim = simulateProcess({
+    spec,
+    input: run.input,
+    policies: await policiesFor(deps.db, scope, spec, null),
+    toolPolicies: await toolPoliciesFor(deps.db, scope, effectTools(spec), null),
+    allowedServices: await allowedServicesFor(deps.db, scope),
+    trigger: run.trigger,
+    untrusted: provenance.untrusted,
+    untrustedSource: provenance.source,
+  });
   const failedStep = sim.steps.find((s) => s.status === "failed");
   await finishRun(deps, run, sim.status, {
     output: { steps: sim.output },
@@ -561,30 +681,145 @@ async function finishDryRun(deps: AppDeps, run: RunRow, spec: ProcessSpec) {
   });
 }
 
-/** The policy pages the spec's `business_ci` steps name, with their rules: the run's sector's or the workspace's. */
+type Scope = Pick<RunRow, "workspaceId" | "sectorId">;
+
+/** Marks each page the viewer can't read as restricted; with no viewer (a run's output), any page with an access list. */
+async function scoped(
+  db: Db,
+  workspaceId: string,
+  rows: { id: string; spec: unknown; access: Parameters<typeof canReadPage>[2]["access"] }[],
+  viewer: WikiViewer | null,
+): Promise<ScopedPolicy[]> {
+  const out: ScopedPolicy[] = [];
+  for (const r of rows) {
+    const readable = viewer
+      ? await canReadPage(db, viewer, { workspaceId, access: r.access ?? null })
+      : r.access == null;
+    out.push({ id: r.id, spec: r.spec ?? null, ...(readable ? {} : { restricted: true }) });
+  }
+  return out;
+}
+
+/** Only official, live policy pages of the run's sector or of the whole workspace count. */
+const officialPolicyIn = (scope: Scope) =>
+  and(
+    eq(knowledgePages.workspaceId, scope.workspaceId),
+    eq(knowledgePages.docKind, "policy"),
+    eq(knowledgePages.docStatus, "official"),
+    isNull(knowledgePages.deletedAt),
+    or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, scope.sectorId)),
+  );
+
+/**
+ * The official policy pages the spec's `business_ci` steps name, with their rules: the run's sector's or the
+ * workspace's. A page `viewer` can't read (any page with an access list when there is no viewer) comes back
+ * `restricted`, so its rules still apply while its text stays hidden.
+ */
 export async function policiesFor(
   db: Db,
-  run: Pick<RunRow, "workspaceId" | "sectorId">,
+  scope: Scope,
   spec: ProcessSpec,
-): Promise<BusinessCIPolicy[]> {
+  viewer: WikiViewer | null,
+): Promise<ScopedPolicy[]> {
   const ids = [
     ...new Set(spec.steps.flatMap((s) => (s.kind === "business_ci" ? s.config.policyPageIds : []))),
   ];
   if (ids.length === 0) return [];
   const rows = await db
-    .select({ id: knowledgePages.id, spec: knowledgePages.policySpec, sectorId: knowledgePages.sectorId })
+    .select({ id: knowledgePages.id, spec: knowledgePages.policySpec, access: knowledgePages.access })
+    .from(knowledgePages)
+    .where(and(officialPolicyIn(scope), inArray(knowledgePages.id, ids)));
+  return scoped(db, scope.workspaceId, rows, viewer);
+}
+
+/** The tools of the spec's effect steps. */
+export const effectTools = (spec: ProcessSpec) =>
+  spec.steps.flatMap((s) =>
+    s.kind === "connector_action"
+      ? [`${s.config.service}.${s.config.action}`]
+      : s.kind === "mutate_workspace"
+        ? [`workspace.${s.config.target}.${s.config.operation}`]
+        : [],
+  );
+
+/** The official policies of the sector or the workspace whose rules name one of `tools` (`appliesTo`). */
+export async function toolPoliciesFor(
+  db: Db,
+  scope: Scope,
+  tools: readonly string[],
+  viewer: WikiViewer | null,
+): Promise<ScopedPolicy[]> {
+  if (tools.length === 0) return [];
+  const rows = await db
+    .select({ id: knowledgePages.id, spec: knowledgePages.policySpec, access: knowledgePages.access })
     .from(knowledgePages)
     .where(
       and(
-        eq(knowledgePages.workspaceId, run.workspaceId),
-        inArray(knowledgePages.id, ids),
-        eq(knowledgePages.docKind, "policy"),
-        isNull(knowledgePages.deletedAt),
+        officialPolicyIn(scope),
+        or(
+          ...tools.map(
+            (t) => sql`${knowledgePages.policySpec}->'appliesTo'->'tools' @> ${JSON.stringify([t])}::jsonb`,
+          ),
+        ),
       ),
     );
-  return rows
-    .filter((r) => r.sectorId === null || r.sectorId === run.sectorId)
-    .map((r) => ({ id: r.id, spec: r.spec ?? null }));
+  const policies = await scoped(db, scope.workspaceId, rows, viewer);
+  return policies.filter((p) => tools.some((t) => appliesToTool(p, t)));
+}
+
+/** The connector services the sector holds a live grant for: the destinations its runs may reach. */
+export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]> {
+  const rows = await db
+    .select({ connector: connections.connector })
+    .from(sectorGrants)
+    .innerJoin(
+      connections,
+      and(eq(connections.id, sectorGrants.resourceId), eq(connections.workspaceId, sectorGrants.workspaceId)),
+    )
+    .where(
+      and(
+        eq(sectorGrants.workspaceId, scope.workspaceId),
+        eq(sectorGrants.sectorId, scope.sectorId),
+        eq(sectorGrants.resourceKind, "connection"),
+        isNull(sectorGrants.revokedAt),
+        isNull(connections.revokedAt),
+      ),
+    );
+  return [...new Set(rows.map((r) => r.connector))];
+}
+
+/**
+ * Whether outside content started the run, from what the run row keeps: a desk run, an untrusted source event, or a
+ * routine fired by a webhook or an email (or whose fire carried outside text). It never changes for a run.
+ */
+export async function provenanceOf(db: Db | Tx, run: RunRow): Promise<Provenance> {
+  if (run.trigger === "desk") return { untrusted: true, source: "desk" };
+  if (run.sourceEventId) {
+    const [event] = await db
+      .select({ untrusted: domainEvents.untrusted, source: domainEvents.source, type: domainEvents.type })
+      .from(domainEvents)
+      .where(and(eq(domainEvents.workspaceId, run.workspaceId), eq(domainEvents.id, run.sourceEventId)));
+    if (event?.untrusted) return { untrusted: true, source: event.source ?? `event ${event.type}` };
+  }
+  if (run.routineExecutionId) {
+    const [fire] = await db
+      .select({ trigger: routineExecutions.trigger, payload: routineExecutions.payload })
+      .from(routineExecutions)
+      .where(eq(routineExecutions.id, run.routineExecutionId));
+    if (fire?.trigger === "webhook" || fire?.trigger === "email")
+      return { untrusted: true, source: `routine ${fire.trigger}` };
+    if (fire?.payload?.untrusted) return { untrusted: true, source: fire.payload.untrusted };
+  }
+  return { untrusted: false, source: null };
+}
+
+/** The run's risk before `stepId`: its provenance and what the steps that succeeded did. */
+async function riskBefore(db: Db, run: RunRow, spec: ProcessSpec, latest: Map<string, StepRow>) {
+  const done = [...latest.values()]
+    .filter((r) => r.status === "succeeded")
+    .map((r) => stepOf(spec, r.stepId))
+    .filter((s): s is ProcessStep => s !== null);
+  return riskOf({ trigger: run.trigger, ...(await provenanceOf(db, run)) }, done);
 }
 
 // ---- Waits ----
@@ -603,12 +838,16 @@ async function openWait(deps: AppDeps, run: RunRow, spec: ProcessSpec, step: Pro
   const at = deps.now();
   const until = new Date(at.getTime() + waitMs(s));
   await deps.db.transaction(async (tx) => {
+    // A cancel or an end that committed first wins: no decision opens for a run that is over.
+    if (!(await lockLiveRun(tx, run.id))) return;
     let decisionItemId: string | null = null;
     let wait: ProcessWait;
     if (s.kind === "wait_decision") {
-      const options = spec.edges
+      // A yes and a no always, plus every outcome an edge is labeled for.
+      const labeled = spec.edges
         .filter((e) => e.from === s.id && e.when !== undefined && e.when !== "timeout")
         .map((e) => e.when as string);
+      const options = [...new Set(["approve", "reject", ...labeled])];
       const { row } = await enqueueDecision(
         tx,
         fromProcessAsk({
@@ -619,7 +858,7 @@ async function openWait(deps: AppDeps, run: RunRow, spec: ProcessSpec, step: Pro
           attempt: 1,
           question: s.config.question,
           options,
-          allowFreeText: options.length === 0,
+          allowFreeText: false,
           dueAt: until,
         }),
       );
@@ -651,7 +890,17 @@ async function openWait(deps: AppDeps, run: RunRow, spec: ProcessSpec, step: Pro
   });
 }
 
-async function decisionOf(db: Db, run: RunRow, id: string | null) {
+/** Locks the run's row for the rest of the transaction; false when it already ended. */
+async function lockLiveRun(tx: Tx, runId: string): Promise<boolean> {
+  const [row] = await tx
+    .select({ status: processRuns.status })
+    .from(processRuns)
+    .where(eq(processRuns.id, runId))
+    .for("update");
+  return !!row && !isTerminal(row.status);
+}
+
+async function decisionOf(db: Db | Tx, run: RunRow, id: string | null) {
   if (!id) return null;
   const [row] = await db
     .select({
@@ -691,11 +940,17 @@ async function settleWait(
     const d = await decisionOf(db, run, row.decisionItemId);
     if (d?.status === "pending") return waitFor("decision");
     if (d?.status === "resolved" && d.resolution?.choice === "approve") {
-      await db
-        .update(processRunSteps)
-        .set({ status: "pending" })
-        .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")));
-      await resumeRunning(deps, run);
+      // The step goes back to `exec` and the run leaves `waiting` together, or neither does.
+      await db.transaction(async (tx) => {
+        await tx
+          .update(processRunSteps)
+          .set({ status: "pending" })
+          .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")));
+        await tx
+          .update(processRuns)
+          .set({ status: "running", wait: null, waitUntil: null, updatedAt: deps.now() })
+          .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
+      });
       return null;
     }
     await failStep(
@@ -719,7 +974,7 @@ async function settleWait(
       return null;
     }
     if (until !== null && now < until) return waitFor("wake");
-    await timeoutWait(deps, run, spec, row);
+    await db.transaction((tx) => timeoutWait(tx, deps, run, spec, row));
     return null;
   }
 
@@ -729,18 +984,37 @@ async function settleWait(
     const d = await decisionOf(db, run, row.decisionItemId);
     if (!d || d.status === "pending") {
       if (until !== null && now < until) return waitFor("decision");
-      if (row.decisionItemId)
-        await db
-          .update(decisionItems)
-          .set({ status: "expired", updatedAt: deps.now() })
-          .where(and(eq(decisionItems.id, row.decisionItemId), eq(decisionItems.status, "pending")));
-      // The person decided right at the deadline: their answer wins.
-      const after = await decisionOf(db, run, row.decisionItemId);
-      if (after && after.status !== "pending" && after.status !== "expired") return null;
-      await timeoutWait(deps, run, spec, row);
+      // The deadline passed: the item expires and the step times out in one transaction. When the item is no
+      // longer pending, the person decided right at the deadline: their answer wins on the next look.
+      await db.transaction(async (tx) => {
+        if (row.decisionItemId) {
+          const [expired] = await tx
+            .update(decisionItems)
+            .set({ status: "expired", updatedAt: deps.now() })
+            .where(and(eq(decisionItems.id, row.decisionItemId), eq(decisionItems.status, "pending")))
+            .returning({ id: decisionItems.id });
+          if (!expired) return;
+        }
+        await timeoutWait(tx, deps, run, spec, row);
+      });
       return null;
     }
+    if (d.status === "expired") {
+      await db.transaction((tx) => timeoutWait(tx, deps, run, spec, row));
+      return null;
+    }
+    // Only a yes takes the main way; a no, a dismissal or a cancel goes where an edge labeled for it leads, or
+    // nowhere: the step fails.
     const outcome = d.status === "resolved" ? (d.resolution?.choice ?? "resolved") : d.status;
+    if (!isAffirmative(outcome) && !hasEdgeFor(spec, step.id, outcome)) {
+      await failStep(
+        deps,
+        run,
+        row,
+        new StepError("process.decision_rejected", `${step.title}: the answer was ${outcome.slice(0, 200)}`),
+      );
+      return null;
+    }
     await succeedWait(deps, run, row, { outcome, note: d.resolution?.note ?? null });
     return null;
   }
@@ -749,61 +1023,66 @@ async function settleWait(
   return null;
 }
 
-async function resumeRunning(deps: AppDeps, run: RunRow) {
-  await deps.db
+async function succeedWaitIn(
+  tx: Tx,
+  deps: AppDeps,
+  run: RunRow,
+  row: StepRow,
+  output: Record<string, unknown>,
+) {
+  const at = deps.now();
+  const [done] = await tx
+    .update(processRunSteps)
+    .set({ status: "succeeded", output, finishedAt: at })
+    .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")))
+    .returning({ id: processRunSteps.id });
+  if (!done) return;
+  await tx
     .update(processRuns)
-    .set({ status: "running", wait: null, waitUntil: null, updatedAt: deps.now() })
+    .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
     .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
 }
 
-async function succeedWait(deps: AppDeps, run: RunRow, row: StepRow, output: Record<string, unknown>) {
-  const at = deps.now();
-  await deps.db.transaction(async (tx) => {
-    const [done] = await tx
-      .update(processRunSteps)
-      .set({ status: "succeeded", output, finishedAt: at })
-      .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")))
-      .returning({ id: processRunSteps.id });
-    if (!done) return;
-    await tx
-      .update(processRuns)
-      .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
-      .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
-  });
-}
+const succeedWait = (deps: AppDeps, run: RunRow, row: StepRow, output: Record<string, unknown>) =>
+  deps.db.transaction((tx) => succeedWaitIn(tx, deps, run, row, output));
 
 /** A deadline passed: a `timeout` edge takes it, otherwise the step fails. */
-async function timeoutWait(deps: AppDeps, run: RunRow, spec: ProcessSpec, row: StepRow) {
-  if (hasEdgeFor(spec, row.stepId, "timeout")) await succeedWait(deps, run, row, { outcome: "timeout" });
+async function timeoutWait(tx: Tx, deps: AppDeps, run: RunRow, spec: ProcessSpec, row: StepRow) {
+  if (hasEdgeFor(spec, row.stepId, "timeout"))
+    await succeedWaitIn(tx, deps, run, row, { outcome: "timeout" });
   else
-    await failStep(deps, run, row, new StepError("process.wait_timeout", "The wait ran past its deadline"));
+    await failStepIn(
+      tx,
+      deps,
+      run,
+      row,
+      new StepError("process.wait_timeout", "The wait ran past its deadline"),
+    );
 }
 
-async function failStep(deps: AppDeps, run: RunRow, row: StepRow, err: unknown) {
+async function failStepIn(tx: Tx, deps: AppDeps, run: RunRow, row: StepRow, err: unknown) {
   const at = deps.now();
   const code = err instanceof StepError ? err.code : "process.step_error";
   const retryable = err instanceof StepError ? err.retryable : true;
-  await deps.db.transaction(async (tx) => {
-    await tx
-      .update(processRunSteps)
-      .set({
-        status: "failed",
-        error: errorText(err),
-        output: { errorCode: code, retryable },
-        finishedAt: at,
-      })
-      .where(
-        and(
-          eq(processRunSteps.id, row.id),
-          inArray(processRunSteps.status, ["pending", "running", "waiting"]),
-        ),
-      );
-    await tx
-      .update(processRuns)
-      .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
-      .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
-  });
+  await tx
+    .update(processRunSteps)
+    .set({
+      status: "failed",
+      error: errorText(err),
+      output: { errorCode: code, retryable },
+      finishedAt: at,
+    })
+    .where(
+      and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, ["pending", "running", "waiting"])),
+    );
+  await tx
+    .update(processRuns)
+    .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
+    .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
 }
+
+const failStep = (deps: AppDeps, run: RunRow, row: StepRow, err: unknown) =>
+  deps.db.transaction((tx) => failStepIn(tx, deps, run, row, err));
 
 // ---- exec ----
 
@@ -859,6 +1138,8 @@ export async function stepExecute(
 
   const controller = new AbortController();
   const limit = step.caps?.timeoutMs ?? spec.caps?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
+  const risk = await riskBefore(db, run, spec, latest);
+  const provenance = await provenanceOf(db, run);
   const ctx: StepContext = {
     workspaceId: run.workspaceId,
     sectorId: run.sectorId,
@@ -869,18 +1150,24 @@ export async function stepExecute(
     attempt,
     input: ctxData.input,
     steps: ctxData.steps,
+    trigger: run.trigger,
+    actor: run.startedBy ?? null,
+    untrusted: provenance.untrusted,
+    risk: { flags: [...risk.flags], reasons: [...risk.reasons] },
     signal: controller.signal,
   };
+  const effect: EffectProgress = { claimed: false };
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new StepError("process.step_timeout", `The step ran past ${limit} ms`, true));
+        reject(timedOut(step, limit, effect));
       }, limit);
     });
-    const result = await Promise.race([runKind(deps, cfg, run, spec, step, row, ctx), timeout]);
+    const result = await Promise.race([runKind(deps, cfg, run, spec, step, row, ctx, risk, effect), timeout]);
     if (result === "waiting" || result === "recorded") return result === "waiting" ? "waiting" : "done";
+    tooLarge(result.output);
     await deps.db.transaction((tx) => writeSuccess(tx, deps, run, row, result));
     return "done";
   } catch (err) {
@@ -894,6 +1181,35 @@ export async function stepExecute(
 
 type KindResult = (StepResult & { agentRunId?: string | null }) | "recorded" | "waiting";
 
+/** Whether an effect step claimed its key: past that point a timeout can't tell whether it went out. */
+interface EffectProgress {
+  claimed: boolean;
+}
+
+/**
+ * The error of a step that ran past its limit. A plain step may retry; a connector call that claimed its key may
+ * have gone out (`process.effect_unknown`), and a workspace write's transaction may still commit: neither retries.
+ */
+function timedOut(step: ProcessStep, limit: number, effect: EffectProgress): StepError {
+  if (step.kind === "connector_action" && effect.claimed)
+    return new StepError(
+      "process.effect_unknown",
+      `The action ran past ${limit} ms and may have gone out: check it before running the process again`,
+    );
+  if (step.kind === "mutate_workspace")
+    return new StepError("process.step_timeout", `The workspace write ran past ${limit} ms`);
+  return new StepError("process.step_timeout", `The step ran past ${limit} ms`, true);
+}
+
+/** A step output past the cap fails the step for good: running it again gives the same output. */
+function tooLarge(output: unknown) {
+  if (outputTooLarge(output))
+    throw new StepError(
+      "process.output_too_large",
+      `The step's output passes ${MAX_STEP_OUTPUT_BYTES} bytes`,
+    );
+}
+
 const missing = (what: string) =>
   new StepError("process.executor_missing", `This server has no ${what} for process steps yet`);
 
@@ -905,6 +1221,8 @@ async function runKind(
   step: ProcessStep,
   row: StepRow,
   ctx: StepContext,
+  risk: RiskTracker,
+  effect: EffectProgress,
 ): Promise<KindResult> {
   const ex = cfg.executors;
   switch (step.kind) {
@@ -931,22 +1249,33 @@ async function runKind(
         ...ctx,
         instructions: step.config.instructions,
         agentId: step.config.agentId ?? null,
-        idempotencyKey: effectKeyOf(run, step, row),
+        // An agent run is no outside effect: each attempt starts its own.
+        idempotencyKey: `process:${run.id}:${step.id}:${row.attempt}`,
       });
       if (res.agentRunId) await requireLinkedAgentRun(deps.db, run, res.agentRunId);
       return res;
     }
     case "business_ci": {
-      const verdict = ex.businessCi
-        ? await ex.businessCi.evaluate({
-            ...ctx,
-            action: step.config.action,
-            policyPageIds: step.config.policyPageIds,
-          })
-        : businessCiVerdict(step, ctx, await policiesFor(deps.db, run, spec), runRisk(run.trigger));
+      let verdict: { outcome: BusinessCIOutcome; findings: unknown[]; costUsd?: number };
+      if (ex.businessCi)
+        verdict = await ex.businessCi.evaluate({
+          ...ctx,
+          action: step.config.action,
+          policyPageIds: step.config.policyPageIds,
+        });
+      else {
+        // The policies run on the effects this check gates, as the gate will see them.
+        const calls = await Promise.all(
+          gatedEffects(spec, step.id).map(async (s) =>
+            effectCall(s, await effectContextFor(deps, cfg, run, s)),
+          ),
+        );
+        const scope = { workspaceId: run.workspaceId, sectorId: run.sectorId };
+        verdict = businessCiVerdict(step, ctx, await policiesFor(deps.db, scope, spec, null), risk, calls);
+      }
       const out: StepResult = {
         output: { outcome: verdict.outcome, findings: verdict.findings },
-        ...("costUsd" in verdict && typeof verdict.costUsd === "number" ? { costUsd: verdict.costUsd } : {}),
+        ...(typeof verdict.costUsd === "number" ? { costUsd: verdict.costUsd } : {}),
       };
       blockUnlessRouted(spec, step, verdict.outcome, "business_ci");
       return out;
@@ -958,13 +1287,14 @@ async function runKind(
         question: step.config.question,
         sectorIds: step.config.sectorIds ?? [],
       });
-      blockUnlessRouted(spec, step, outcomeOf(res.output) ?? "approved", "debate");
-      return res;
+      const outcome = outcomeOf(res.output) ?? "approved";
+      blockUnlessRouted(spec, step, outcome, "debate");
+      return { ...res, output: { ...res.output, outcome } };
     }
     case "connector_action":
-      return connectorEffect(deps, cfg, run, step, row, ctx);
+      return connectorEffect(deps, cfg, run, spec, step, row, ctx, risk, effect);
     case "mutate_workspace":
-      return workspaceEffect(deps, cfg, run, step, row, ctx);
+      return workspaceEffect(deps, cfg, run, spec, step, row, ctx, risk);
     case "wait_decision":
     case "wait_duration":
     case "wait_event":
@@ -972,10 +1302,13 @@ async function runKind(
   }
 }
 
-/** A check that didn't approve stops the run, unless the spec routes that outcome somewhere (`when: "blocked"`). */
+/**
+ * A check that didn't approve stops the run, unless the spec routes that outcome somewhere (`when: "blocked"`); a
+ * routed one goes only that way (the walk takes unlabeled edges on a yes alone).
+ */
 function blockUnlessRouted(spec: ProcessSpec, step: ProcessStep, outcome: string, what: string) {
-  if (outcome !== "approved" && !hasEdgeFor(spec, step.id, outcome))
-    throw new StepError(`${what}.${outcome}`, `${step.title}: ${outcome}`);
+  if (!checkRouted(spec, step, outcome))
+    throw new StepError(`${what}.${outcome.slice(0, 60)}`, `${step.title}: ${outcome.slice(0, 200)}`);
 }
 
 async function requireLinkedAgentRun(db: Db, run: RunRow, agentRunId: string) {
@@ -989,20 +1322,70 @@ async function requireLinkedAgentRun(db: Db, run: RunRow, agentRunId: string) {
     throw new StepError("process.agent_run_unlinked", "The agent run does not carry this process run's id");
 }
 
-const effectKeyOf = (run: RunRow, step: ProcessStep, row: StepRow) =>
-  `process:${run.id}:${step.id}:${row.attempt}`;
+/** One key per step, whatever the attempt: a retry finds what the first attempt claimed instead of sending again. */
+const effectKeyOf = (run: RunRow, step: ProcessStep) => `process:${run.id}:${step.id}`;
+
+type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>;
+
+/** The server's view of an effect: its class, whether the sector may reach the destination, a workspace rule. */
+async function effectContextFor(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  step: EffectStep,
+): Promise<EffectContext> {
+  const port = cfg.effects;
+  const where = { workspaceId: run.workspaceId, sectorId: run.sectorId };
+  const tool =
+    step.kind === "connector_action"
+      ? `${step.config.service}.${step.config.action}`
+      : `workspace.${step.config.target}.${step.config.operation}`;
+  const policy = (await port?.approval?.({ ...where, tool })) ?? null;
+  if (step.kind !== "connector_action") return { destinationAllowed: true, policy };
+  const { service, action } = step.config;
+  const serverEffect = (await port?.classify?.({ ...where, service, action })) ?? null;
+  const destinationAllowed = port?.destinationAllowed
+    ? await port.destinationAllowed({ ...where, service, input: step.config.input ?? {} })
+    : (await allowedServicesFor(deps.db, where)).includes(service);
+  return { serverEffect, destinationAllowed, policy };
+}
 
 /**
- * The gate on an effect: allow goes on; deny fails; ask turns the step into a `process_ask` approval and the run
- * waits. Returns true when the effect may run now.
+ * The gate on an effect: the official policies scoped to its tool first (a block fails the step, a gap asks a
+ * person), then the effect gate on the run's risk: allow goes on; deny fails; ask turns the step into a
+ * `process_ask` approval and the run waits. Returns true when the effect may run now.
  */
 async function gateEffect(
   deps: AppDeps,
+  cfg: MotorConfig,
   run: RunRow,
-  step: Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>,
+  step: EffectStep,
   row: StepRow,
+  ctx: StepContext,
+  risk: RiskTracker,
 ): Promise<boolean> {
-  const decision = gate(runRisk(run.trigger), effectCall(step));
+  let call = effectCall(step, await effectContextFor(deps, cfg, run, step));
+  const policies = await toolPoliciesFor(
+    deps.db,
+    { workspaceId: run.workspaceId, sectorId: run.sectorId },
+    [call.tool],
+    null,
+  );
+  if (policies.length > 0) {
+    const verdict = policyVerdict({
+      calls: [call],
+      facts: factsOf(ctx, [call.input as Record<string, unknown>]),
+      policies,
+      risk,
+    });
+    if (verdict.outcome === "blocked")
+      throw new StepError(
+        "process.policy_blocked",
+        `A policy blocks ${call.tool}: ${verdict.findings.map((f) => f.message).join("; ")}`.slice(0, 1_000),
+      );
+    if (verdict.outcome !== "approved") call = { ...call, policy: "ask" };
+  }
+  const decision = gate(risk, call);
   if (decision.kind === "allow") return true;
   if (decision.kind === "deny")
     throw new StepError("process.effect_denied", `The effect gate denies this action: ${decision.reason}`);
@@ -1018,7 +1401,10 @@ async function gateEffect(
     throw new StepError("process.effect_rejected", "A person did not approve the action");
   }
   const at = deps.now();
+  const destination = call.destination.kind === "external" ? call.destination.target : call.destination.kind;
   await deps.db.transaction(async (tx) => {
+    // A run canceled meanwhile opens no approval.
+    if (!(await lockLiveRun(tx, run.id))) throw new StepError("process.run_ended", "The run ended");
     const { row: item } = await enqueueDecision(tx, {
       ...fromProcessAsk({
         workspaceId: run.workspaceId,
@@ -1029,6 +1415,7 @@ async function gateEffect(
         question: `Approve: ${step.title}`,
         options: ["approve", "reject"],
       }),
+      summary: `${call.tool} → ${destination}`,
       effect: decision.effect,
       payload: {
         stepId: step.id,
@@ -1037,6 +1424,9 @@ async function gateEffect(
         allowFreeText: false,
         payloadHash: decision.payloadHash,
         reason: decision.reason,
+        flags: decision.flags,
+        tool: call.tool,
+        destination,
         preview: decision.preview,
       },
     });
@@ -1071,40 +1461,52 @@ const fromKey = (o: KeyOutput | null): Record<string, unknown> => {
   }
 };
 
+const effectUnknown = () =>
+  new StepError(
+    "process.effect_unknown",
+    "The action may have gone out: check it before running the process again",
+  );
+
 /**
- * An outside call, at most once per step attempt: the key is claimed (committed) before the call and marked done
- * after. A key still `pending` on a replay means the call may have gone out before a crash: the step fails instead
- * of calling again.
+ * An outside call, at most once per step: the key is claimed (committed, and written on the step row) before the
+ * call and marked done after. A key that is still `pending` or `failed` when a later attempt or a replay looks at it
+ * means the call may have gone out: the step fails for good instead of calling again. Only an error that proves
+ * nothing was sent releases the key, and the step may retry.
  */
 async function connectorEffect(
   deps: AppDeps,
   cfg: MotorConfig,
   run: RunRow,
+  _spec: ProcessSpec,
   step: Extract<ProcessStep, { kind: "connector_action" }>,
   row: StepRow,
   ctx: StepContext,
+  risk: RiskTracker,
+  effect: EffectProgress,
 ): Promise<KindResult> {
   const port = cfg.executors.connector;
   if (!port) throw missing("connector runner");
-  if (!(await gateEffect(deps, run, step, row))) return "waiting";
+  if (!(await gateEffect(deps, cfg, run, step, row, ctx, risk))) return "waiting";
   const { db } = deps;
-  const key = effectKeyOf(run, step, row);
+  const key = effectKeyOf(run, step);
   const tool = `${step.config.service}.${step.config.action}`;
-  const [claimed] = await db
-    .insert(effectKeys)
-    .values({ key, workspaceId: run.workspaceId, tool, runId: run.id, status: "pending" })
-    .onConflictDoNothing()
-    .returning({ key: effectKeys.key });
+  // An attempt that already ran past its limit claims nothing: the next attempt will.
+  if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
+  const claimed = await db.transaction(async (tx) => {
+    const [mine] = await tx
+      .insert(effectKeys)
+      .values({ key, workspaceId: run.workspaceId, tool, runId: run.id, status: "pending" })
+      .onConflictDoNothing()
+      .returning({ key: effectKeys.key });
+    if (mine) await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
+    return !!mine;
+  });
   if (!claimed) {
     const [prior] = await db.select().from(effectKeys).where(eq(effectKeys.key, key));
     if (prior?.status === "done") return { output: fromKey(prior.output) };
-    if (prior?.status === "failed")
-      throw new StepError("process.effect_failed", prior.output?.content ?? "The action failed", true);
-    throw new StepError(
-      "process.effect_unknown",
-      "The action may have gone out before a restart: check it before running the process again",
-    );
+    throw effectUnknown();
   }
+  effect.claimed = true;
   let result: StepResult;
   try {
     result = await port.execute({
@@ -1116,19 +1518,30 @@ async function connectorEffect(
       idempotencyKey: key,
     });
   } catch (err) {
+    if (notSent(err)) {
+      // Nothing left: the key goes back, and a retry claims it again.
+      await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
+      throw new StepError("process.effect_failed", errorText(err), true);
+    }
     await db
       .update(effectKeys)
       .set({ status: "failed", output: { content: errorText(err), isError: true } })
       .where(eq(effectKeys.key, key));
-    throw new StepError("process.effect_failed", errorText(err), true);
+    throw new StepError(
+      "process.effect_unknown",
+      `The action failed after it may have gone out: ${errorText(err)}`.slice(0, 2_000),
+    );
   }
+  const big = outputTooLarge(result.output);
   await db.transaction(async (tx) => {
     await tx
       .update(effectKeys)
-      .set({ status: "done", output: keyOutput(result.output) })
+      .set({ status: "done", output: keyOutput(big ? { truncated: true } : result.output) })
       .where(eq(effectKeys.key, key));
-    await writeSuccess(tx, deps, run, row, result);
+    if (!big) await writeSuccess(tx, deps, run, row, result);
   });
+  // It went out once; its answer was too big to keep, and running it again would send it again.
+  if (big) tooLarge(result.output);
   return "recorded";
 }
 
@@ -1137,15 +1550,18 @@ async function workspaceEffect(
   deps: AppDeps,
   cfg: MotorConfig,
   run: RunRow,
+  _spec: ProcessSpec,
   step: Extract<ProcessStep, { kind: "mutate_workspace" }>,
   row: StepRow,
   ctx: StepContext,
+  risk: RiskTracker,
 ): Promise<KindResult> {
   const port = cfg.executors.mutate;
   if (!port) throw missing("workspace writer");
-  if (!(await gateEffect(deps, run, step, row))) return "waiting";
-  const key = effectKeyOf(run, step, row);
+  if (!(await gateEffect(deps, cfg, run, step, row, ctx, risk))) return "waiting";
+  const key = effectKeyOf(run, step);
   const tool = `workspace.${step.config.target}.${step.config.operation}`;
+  if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit");
   await deps.db.transaction(async (tx) => {
     const [claimed] = await tx
       .insert(effectKeys)
@@ -1161,14 +1577,18 @@ async function workspaceEffect(
         input: step.config.input ?? {},
         idempotencyKey: key,
       });
+      // Too big rolls the write back with the key: nothing happened, and nothing will on a retry either.
+      tooLarge(result.output);
       await tx
         .update(effectKeys)
         .set({ status: "done", output: keyOutput(result.output) })
         .where(eq(effectKeys.key, key));
     } else {
       const [prior] = await tx.select().from(effectKeys).where(eq(effectKeys.key, key));
-      result = { output: fromKey(prior?.output ?? null) };
+      if (prior?.status !== "done") throw effectUnknown();
+      result = { output: fromKey(prior.output) };
     }
+    await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
     await writeSuccess(tx, deps, run, row, result);
   });
   return "recorded";
@@ -1353,6 +1773,7 @@ export class ProcessMotor implements ProcessLaunchPort {
     this.cfg = {
       budget: opts.budget,
       executors: opts.executors ?? {},
+      ...(opts.effects ? { effects: opts.effects } : {}),
       stepsPerSector: Math.max(1, opts.stepsPerSector ?? DEFAULT_STEPS_PER_SECTOR),
     };
     this.slots = new SectorSlots(this.cfg.stepsPerSector);
@@ -1415,7 +1836,11 @@ export class ProcessMotor implements ProcessLaunchPort {
 
   // ---- launching ----
 
-  async launch(input: ProcessLaunchInput): Promise<ProcessLaunchResult> {
+  /**
+   * `authorize`: the person launching from the HTTP route; their role is read again, locked, inside the launch's
+   * transaction, so a lead removed after the request's check launches nothing.
+   */
+  async launch(input: ProcessLaunchInput & { authorize?: { userId: string } }): Promise<ProcessLaunchResult> {
     const deps = this.getDeps();
     const { db } = deps;
     const [found] = await db
@@ -1445,6 +1870,8 @@ export class ProcessMotor implements ProcessLaunchPort {
         .for("share");
       if (!process || process.status === "archived" || process.sectorId !== found.sectorId)
         return { ok: false, reason: "not_found" };
+      if (input.authorize)
+        await stillManages(tx, input.workspaceId, process.sectorId, input.authorize.userId);
       if (sectorStopped(sector)) return { ok: false, reason: "sector_paused" };
       if (process.status === "paused") return { ok: false, reason: "process_paused" };
       if (process.version === null) return { ok: false, reason: "not_published" };
@@ -1488,7 +1915,7 @@ export class ProcessMotor implements ProcessLaunchPort {
         if (dup) return { ok: true, duplicate: true, run: refOf(dup) };
         throw new Error("process run insert returned nothing");
       }
-      await insertDomainEvent(tx, runEvent(row, RUN_EVENT.started));
+      if (row.mode !== "dry_run") await insertDomainEvent(tx, runEvent(row, RUN_EVENT.started));
       return { ok: true, duplicate: false, run: refOf(row), row };
     });
     if (out.ok && !out.duplicate && out.row) {
@@ -1519,11 +1946,16 @@ export class ProcessMotor implements ProcessLaunchPort {
    * the tables again (a decision, a resume, a cancel).
    */
   async wake(runId: string, topic = "wake", payload: Record<string, unknown> = {}): Promise<void> {
-    if (topic === "event") await this.recordEvent(runId, payload);
+    // An event that isn't the one the run waits for wakes nothing.
+    if (topic === "event" && !(await this.recordEvent(runId, payload))) return;
     await this.poke(runId);
   }
 
-  /** Records a domain event on the run's waiting `wait_event` step, when it is the event the step waits for. */
+  /**
+   * Records a domain event on the run's waiting `wait_event` step, when it is the event the step waits for. The step
+   * keeps the event's ids and the fields its `match` named, never the payload: the run's readers may not read where
+   * the event came from.
+   */
   private async recordEvent(runId: string, payload: Record<string, unknown>): Promise<boolean> {
     const deps = this.getDeps();
     const run = await runById(deps.db, runId);
@@ -1532,12 +1964,25 @@ export class ProcessMotor implements ProcessLaunchPort {
     const step = spec ? stepOf(spec, run.wait.stepId) : null;
     if (step?.kind !== "wait_event" || payload.eventType !== step.config.event) return false;
     const data = (payload.payload ?? {}) as Record<string, unknown>;
-    for (const [k, v] of Object.entries(step.config.match ?? {})) if (data[k] !== v) return false;
+    const matched: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(step.config.match ?? {})) {
+      if (!Object.hasOwn(data, k) || data[k] !== v) return false;
+      Object.defineProperty(matched, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
     const latest = (await latestSteps(deps.db, run)).get(step.id);
     if (latest?.status !== "waiting") return false;
+    const text = (v: unknown) => (typeof v === "string" ? v : null);
+    const event = {
+      id: text(payload.eventId),
+      type: payload.eventType,
+      subjectKind: text(payload.subjectKind),
+      subjectId: text(payload.subjectId),
+      occurredAt: text(payload.occurredAt),
+      match: matched,
+    };
     const [done] = await deps.db
       .update(processRunSteps)
-      .set({ output: { event: { id: payload.eventId ?? null, type: payload.eventType, payload: data } } })
+      .set({ output: { event } })
       .where(
         and(
           eq(processRunSteps.id, latest.id),
@@ -1549,8 +1994,11 @@ export class ProcessMotor implements ProcessLaunchPort {
     return !!done;
   }
 
-  /** Sends the run a wake on the topic it waits on. */
-  private async poke(runId: string) {
+  /**
+   * Sends the run a wake on the topic it waits on (read from its row), or on every topic in `topics`: a cancel
+   * clears the row's wait before it wakes the workflow, so it names the topics itself.
+   */
+  private async poke(runId: string, topics?: readonly ("decision" | "wake")[]) {
     if (this.stopped || !this.started) return;
     if (!this.durable) {
       this.loop(runId);
@@ -1558,8 +2006,8 @@ export class ProcessMotor implements ProcessLaunchPort {
     }
     const run = await runById(this.getDeps().db, runId);
     if (!run?.workflowId) return;
-    const topic = run.wait?.kind === "decision" ? "decision" : "wake";
-    await DBOS.send(run.workflowId, { kind: "wake" }, topic);
+    for (const topic of topics ?? [run.wait?.kind === "decision" ? "decision" : "wake"])
+      await DBOS.send(run.workflowId, { kind: "wake" }, topic);
   }
 
   /** The decision wake relay's target (events/bus.ts): the workflow that waits for the run now. */
@@ -1598,7 +2046,11 @@ export class ProcessMotor implements ProcessLaunchPort {
       errorCode: "process.canceled",
       error: by?.type === "person" ? "Canceled by a person" : "Canceled",
     });
-    await this.poke(row.id).catch((err) => log.error("process.wake_failed", { runId: row.id, err }));
+    // The workflow may be in `recv` on either topic (a decision, or a wake for anything else): wake both, so it
+    // reads the cancel now instead of at its next deadline.
+    await this.poke(row.id, ["decision", "wake"]).catch((err) =>
+      log.error("process.wake_failed", { runId: row.id, err }),
+    );
     return (await runById(deps.db, row.id)) ?? row;
   }
 
@@ -1612,19 +2064,29 @@ export class ProcessMotor implements ProcessLaunchPort {
     return row;
   }
 
-  /** Wakes the process's paused runs after its sector or the process itself resumed. */
+  /**
+   * Wakes the process's paused runs after its sector or the process itself resumed. Best effort: the resume already
+   * committed, a wake that fails is logged and the run looks again at its next check.
+   */
   async resumePaused(workspaceId: string, processId: string): Promise<void> {
-    const paused = await this.getDeps()
-      .db.select({ id: processRuns.id })
-      .from(processRuns)
-      .where(
-        and(
-          eq(processRuns.workspaceId, workspaceId),
-          eq(processRuns.processId, processId),
-          eq(processRuns.status, "paused"),
-        ),
-      );
-    for (const r of paused) await this.poke(r.id);
+    let paused: { id: string }[];
+    try {
+      paused = await this.getDeps()
+        .db.select({ id: processRuns.id })
+        .from(processRuns)
+        .where(
+          and(
+            eq(processRuns.workspaceId, workspaceId),
+            eq(processRuns.processId, processId),
+            eq(processRuns.status, "paused"),
+          ),
+        );
+    } catch (err) {
+      log.error("process.resume_failed", { processId, err });
+      return;
+    }
+    for (const r of paused)
+      await this.poke(r.id).catch((err) => log.error("process.wake_failed", { runId: r.id, err }));
   }
 
   // ---- recovery ----
@@ -1650,31 +2112,58 @@ export class ProcessMotor implements ProcessLaunchPort {
     }
   }
 
+  /**
+   * Makes sure the run has a live workflow on this version. The newest fork DBOS knows (`findLatestWorkflow`) is
+   * the truth, not `process_runs.workflow_id`: a crash between a fork and the row's update left the row behind, and
+   * the row is set back to it. A run that ended meanwhile is never forked.
+   */
   private async ensure(row: RunRow): Promise<string | null> {
     if (!isDurableActive()) return null;
     const deps = this.getDeps();
     const version = durableVersion();
-    const current = row.workflowId ?? processWorkflowId(row.id);
-    const status = await DBOS.getWorkflowStatus(current);
-    if (!status) {
-      await DBOS.startWorkflow(registerProcessWorkflow(), { workflowID: current })(row.id);
-      if (!row.workflowId)
-        await deps.db.update(processRuns).set({ workflowId: current }).where(eq(processRuns.id, row.id));
-      return current;
+    const point = async (workflowId: string) => {
+      await deps.db
+        .update(processRuns)
+        .set({ workflowId })
+        .where(and(eq(processRuns.id, row.id), notInArray(processRuns.status, [...TERMINAL])));
+      return workflowId;
+    };
+    const latest = await findLatestWorkflow(processWorkflowId(row.id));
+    if (!latest) {
+      const fresh = await runById(deps.db, row.id);
+      if (!fresh || isTerminal(fresh.status)) return null;
+      const id = processWorkflowId(row.id);
+      await DBOS.startWorkflow(registerProcessWorkflow(), { workflowID: id })(row.id);
+      return point(id);
     }
-    if (status.status === "PENDING" || status.status === "ENQUEUED") {
-      if (status.applicationVersion === version) return current;
-      await DBOS.cancelWorkflow(current);
+    if (latest.status === "PENDING" || latest.status === "ENQUEUED") {
+      if (latest.applicationVersion === version)
+        return row.workflowId === latest.workflowID ? latest.workflowID : point(latest.workflowID);
+      await DBOS.cancelWorkflow(latest.workflowID);
     }
-    const fork = Number(/:f(\d+)$/.exec(current)?.[1] ?? 0) + 1;
-    const id = processWorkflowId(row.id, fork);
-    await DBOS.forkWorkflow(current, 0, {
-      newWorkflowID: id,
-      ...(version ? { applicationVersion: version } : {}),
+    // Read the run again right before forking: a workflow that just ended it (SUCCESS) is left alone.
+    const fresh = await runById(deps.db, row.id);
+    if (!fresh || isTerminal(fresh.status)) return null;
+    const id = processWorkflowId(row.id, latest.fork + 1);
+    try {
+      await DBOS.forkWorkflow(latest.workflowID, 0, {
+        newWorkflowID: id,
+        ...(version ? { applicationVersion: version } : {}),
+      });
+    } catch (err) {
+      // Another sweep forked it first: point the row at the fork that exists.
+      const now = await findLatestWorkflow(processWorkflowId(row.id));
+      if (!now || now.fork < latest.fork + 1) throw err;
+      log.info("process.workflow_fork_raced", { runId: row.id, to: now.workflowID, code: pgCode(err) });
+      return point(now.workflowID);
+    }
+    log.info("process.workflow_forked", {
+      runId: row.id,
+      from: latest.workflowID,
+      to: id,
+      status: latest.status,
     });
-    await deps.db.update(processRuns).set({ workflowId: id }).where(eq(processRuns.id, row.id));
-    log.info("process.workflow_forked", { runId: row.id, from: current, to: id, status: status.status });
-    return id;
+    return point(id);
   }
 
   // ---- local loop ----
@@ -1766,29 +2255,72 @@ export async function wakeProcessRun(runId: string, topic = "wake", payload: Rec
   await bound?.motor.wake(runId, topic, payload);
 }
 
+const PAGE_SUBJECTS = new Set(["page", "wiki_page", "knowledge_page"]);
+
 /**
- * The bus subscriber that hands domain events to the runs waiting for them (`wait_event`). Only trusted events: a
- * customer's message never moves a run that didn't come from the desk.
+ * Whether a sector's run may hear this event, by the rules routines follow: content from a private channel or a DM
+ * (the payload's `channelId`, an issue's or a debate's channel), a page with an access list, or a payload marked
+ * private stays with the people who read it, and a sector's run reads nobody's in particular.
+ */
+async function reachesSectorRuns(db: Db, event: BusEvent): Promise<boolean> {
+  const p = event.payload;
+  if (p.private === true || p.visibility === "private") return false;
+  let channelId = typeof p.channelId === "string" ? p.channelId : null;
+  if (!channelId && event.subjectId && event.subjectKind === "issue") {
+    const [issue] = await db
+      .select({ channelId: issues.channelId })
+      .from(issues)
+      .where(and(eq(issues.workspaceId, event.workspaceId), eq(issues.id, event.subjectId)));
+    channelId = issue?.channelId ?? null;
+  }
+  if (!channelId && event.subjectId && event.subjectKind === "debate") {
+    const [debate] = await db
+      .select({ channelId: debates.channelId })
+      .from(debates)
+      .where(and(eq(debates.workspaceId, event.workspaceId), eq(debates.id, event.subjectId)));
+    channelId = debate?.channelId ?? null;
+  }
+  if (channelId && !(await isPublicChannel(db, event.workspaceId, channelId))) return false;
+  if (event.subjectId && event.subjectKind && PAGE_SUBJECTS.has(event.subjectKind)) {
+    const [page] = await db
+      .select({ access: knowledgePages.access })
+      .from(knowledgePages)
+      .where(and(eq(knowledgePages.workspaceId, event.workspaceId), eq(knowledgePages.id, event.subjectId)));
+    if (page?.access) return false;
+  }
+  return true;
+}
+
+/**
+ * The bus subscriber that hands domain events to the runs waiting for them (`wait_event`). Only trusted events (a
+ * customer's message never moves a run that didn't come from the desk), only the runs of the event's sector (or any
+ * sector's, for an event with none), and only what the event's channel lets a sector read (`reachesSectorRuns`).
  */
 export function processEventWaits(motor: ProcessMotor, db: () => Db): Subscriber {
   return {
     name: "process.event_waits",
     async handle(event) {
+      if (event.untrusted) return;
       const waiting = await db()
         .select({ id: processRuns.id })
         .from(processRuns)
         .where(
           and(
             eq(processRuns.workspaceId, event.workspaceId),
+            event.sectorId ? eq(processRuns.sectorId, event.sectorId) : undefined,
             eq(processRuns.status, "waiting"),
             sql`${processRuns.wait}->>'kind' = 'event'`,
             sql`${processRuns.wait}->>'eventType' = ${event.type}`,
           ),
         );
+      if (waiting.length === 0 || !(await reachesSectorRuns(db(), event))) return;
       for (const run of waiting)
         await motor.wake(run.id, "event", {
           eventId: event.id,
           eventType: event.type,
+          subjectKind: event.subjectKind,
+          subjectId: event.subjectId,
+          occurredAt: event.occurredAt,
           payload: event.payload,
         });
     },

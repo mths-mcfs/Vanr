@@ -12,12 +12,14 @@ import { createWorkspace, joinWorkspace } from "../members";
 import { registerProcesses } from "../routes/processes";
 import { registerWorkspaceScope } from "../workspace-scope";
 import { ProcessMotor } from "./motor";
-import { specHash } from "./service";
+import { processAccess, publishProcess, specHash } from "./service";
 
 let opened: OpenDb;
 let app: Hono<AppEnv>;
 let motor: ProcessMotor;
 let connectorCalls = 0;
+/** What the drafter's model was shown, call by call. */
+const completerSaw: { context: unknown; caller: unknown }[] = [];
 
 // Ana owns the workspace, Lia leads Sales, Bia is a member of Sales, Rui is in no sector, Caio owns another workspace.
 const ana = { id: "u_ana", name: "Ana" };
@@ -101,7 +103,14 @@ beforeAll(async () => {
     await next();
   });
   registerWorkspaceScope(app);
-  registerProcesses(app, { motor: () => motor });
+  registerProcesses(app, {
+    motor: () => motor,
+    // A model that never answers with a spec: the rules draft, and the test reads what it was shown.
+    completer: async ({ context, caller }) => {
+      completerSaw.push({ context, caller });
+      return "no spec here";
+    },
+  });
 });
 afterAll(async () => {
   await motor.stop();
@@ -357,8 +366,9 @@ describe("the drafter and the dry run", () => {
     });
     expect(sim.status).toBe(200);
     expect(sim.json.simulation.status).toBe("succeeded");
+    // Sending is K3 on the server, whatever the spec declared.
     expect(sim.json.simulation.wouldDo).toEqual([
-      { tool: "gmail.send", title: "Email the customer", effect: "K2", decision: "allow" },
+      { tool: "gmail.send", title: "Email the customer", effect: "K3", decision: "ask" },
       { tool: "stripe.refund", title: "Refund the card", effect: "K3", decision: "ask" },
       { tool: "workspace.issue.delete", title: "Delete the ticket", effect: "K3", decision: "ask" },
     ]);
@@ -378,9 +388,103 @@ describe("the drafter and the dry run", () => {
       await opened.db.select().from(schema.processRuns).where(eq(schema.processRuns.id, dry.json.run.id))
     )[0];
     expect(run?.status).toBe("succeeded");
-    expect(run?.wouldDo?.map((w) => w.decision)).toEqual(["allow", "ask", "ask"]);
+    expect(run?.wouldDo?.map((w) => w.decision)).toEqual(["ask", "ask", "ask"]);
+    // Not even a run event: a routine never fires on a dry run.
     const after = await counts();
-    expect({ ...after, runs: after.runs - 1, events: after.events - 2 }).toEqual(mid);
+    expect({ ...after, runs: after.runs - 1 }).toEqual(mid);
     expect(connectorCalls).toBe(callsBefore);
+  });
+});
+
+describe("Round 2: inputs, keys, roles and the drafter's context (A8, A10, A11, A12)", () => {
+  test("an input past 64 KB answers 413 on launch and simulate", async () => {
+    const p = await newProcess();
+    await call(lia, "POST", `${ws}/processes/${p.id}/publish`, {});
+    const big = { blob: "x".repeat(70_000) };
+    const launch = await call(lia, "POST", `${ws}/processes/${p.id}/runs`, { input: big });
+    expect(launch.status).toBe(413);
+    expect(launch.json.error.code).toBe("process.input_too_large");
+    expect((await call(bia, "POST", `${ws}/processes/${p.id}/simulate`, { input: big })).status).toBe(413);
+  });
+
+  test("a client's dedupeKey is namespaced by mode: a dry run's key never answers a live launch", async () => {
+    const p = await newProcess();
+    await call(lia, "POST", `${ws}/processes/${p.id}/publish`, {});
+    const dry = await call(lia, "POST", `${ws}/processes/${p.id}/runs`, { mode: "dry_run", dedupeKey: "k1" });
+    const live = await call(lia, "POST", `${ws}/processes/${p.id}/runs`, { dedupeKey: "k1" });
+    expect(live.status).toBe(201);
+    expect(live.json.duplicate).toBe(false);
+    expect(live.json.run.id).not.toBe(dry.json.run.id);
+    const [row] = await opened.db
+      .select()
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, live.json.run.id));
+    expect(row?.dedupeKey).toBe("http:live:k1");
+    await motor.idle();
+  });
+
+  test("a lead removed after the request's check publishes and launches nothing", async () => {
+    const p = await newProcess();
+    await call(lia, "POST", `${ws}/processes/${p.id}/publish`, {});
+    await call(lia, "PATCH", `${ws}/processes/${p.id}`, {
+      draftSpec: spec([code("calc", { v: 2 })], [], "calc"),
+    });
+    const me = { workspaceId: ws, userId: lia.id, role: "member" as const, handle: "lia" };
+    const access = await processAccess(opened.db, me, p.id);
+    await opened.db
+      .update(schema.sectorMembers)
+      .set({ role: "member" })
+      .where(eq(schema.sectorMembers.userId, lia.id));
+    try {
+      const err = await publishProcess(opened.db, access, { by: lia.id, note: null, at: new Date() }).catch(
+        (e) => e,
+      );
+      expect(err).toBeInstanceOf(HttpError);
+      expect((err as HttpError).status).toBe(403);
+      const launched = await motor
+        .launch({
+          workspaceId: ws,
+          processId: p.id,
+          input: {},
+          trigger: "manual",
+          startedBy: { type: "person", id: lia.id },
+          authorize: { userId: lia.id },
+        })
+        .catch((e) => e);
+      expect((launched as HttpError).status).toBe(403);
+    } finally {
+      await opened.db
+        .update(schema.sectorMembers)
+        .set({ role: "lead" })
+        .where(eq(schema.sectorMembers.userId, lia.id));
+    }
+  });
+
+  test("the drafter's model sees only official policies the caller reads, and who asks", async () => {
+    const page = (id: string, extra: Record<string, unknown>) =>
+      opened.db.insert(schema.knowledgePages).values({
+        id,
+        workspaceId: ws,
+        slug: id,
+        title: `Title ${id}`,
+        docKind: "policy",
+        docStatus: "official",
+        updatedBy: { type: "person", id: ana.id } as never,
+        ...extra,
+      });
+    await page("pg_sales", { sectorId: sales });
+    await page("pg_global", { sectorId: null });
+    await page("pg_draft", { sectorId: sales, docStatus: "draft" });
+    await page("pg_secret", { sectorId: sales, access: { kind: "private", principals: ["user:u_ana"] } });
+    completerSaw.length = 0;
+    const res = await call(lia, "POST", `${ws}/processes/draft`, {
+      sectorId: sales,
+      description: "verificar a política",
+    });
+    expect(res.status).toBe(200);
+    const seen = completerSaw[0] as { context: { policies: { id: string }[] }; caller: unknown };
+    expect(seen.context.policies.map((p) => p.id).sort()).toEqual(["pg_global", "pg_sales"]);
+    expect(JSON.stringify(seen.context)).not.toContain("pg_secret");
+    expect(seen.caller).toEqual({ workspaceId: ws, sectorId: sales, actor: { type: "person", id: lia.id } });
   });
 });
