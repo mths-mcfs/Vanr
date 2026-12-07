@@ -8,13 +8,14 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { injectionNotice, injectionSignals } from "@vanr/engine/injection";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, desc, eq, ilike, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { agentInWorkspace, requireActiveAgent } from "../agents";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { personalPlanError, requireCanTalk, withPlanOwner } from "../runners/plans";
 import { talkBlock } from "../runtime/route";
+import { sectorStopped } from "../sectors";
 import {
   autoReplyOn,
   cancelDeskBridgeTurns,
@@ -39,11 +40,13 @@ import { outsideText } from "./outside-text";
 
 const {
   agents,
+  domainEvents,
   externalBridges: bridges,
   externalConversations: convs,
   externalMessages: msgs,
   members,
   runners,
+  sectors,
   users,
 } = schema;
 type BridgeRow = typeof bridges.$inferSelect;
@@ -1262,12 +1265,49 @@ async function sendProviderMessage(
   }
 }
 
+/**
+ * A handoff's or a gap's own closing reply: saved in the transaction that switched the conversation's auto-reply
+ * off, so the conversation still carries the reply's time. Any later edit of the conversation revokes it.
+ */
+async function closingReply(db: Db, msg: MsgRow, c: ConvRow): Promise<boolean> {
+  if (c.autoReplyOverride !== "off" || !msg.runId?.startsWith("desk-batch:")) return false;
+  if (c.updatedAt.getTime() !== msg.createdAt.getTime()) return false;
+  const [ev] = await db
+    .select({ id: domainEvents.id })
+    .from(domainEvents)
+    .where(
+      and(
+        eq(domainEvents.workspaceId, msg.workspaceId),
+        inArray(domainEvents.type, ["desk.handoff_requested", "desk.knowledge_gap"]),
+        inArray(domainEvents.dedupeKey, [`${msg.runId}:handoff`, `${msg.runId}:gap`]),
+      ),
+    )
+    .limit(1);
+  return Boolean(ev);
+}
+
 async function evalLiveGate(
   db: Db,
   msg: MsgRow,
   p: DeliveryPayload,
   opts?: { url?: string | null; lock?: boolean },
 ) {
+  // Every desk transaction locks in one order: the sector, the bridge, the conversation (a sector's delete locks the
+  // sector, then its bridges). So an auto-reply finds its sector before it locks the bridge.
+  let sector: Pick<typeof sectors.$inferSelect, "id" | "status" | "archivedAt"> | undefined;
+  if (p.isAutoReply) {
+    const [pre] = await db
+      .select({ sectorId: bridges.sectorId })
+      .from(bridges)
+      .where(byBridge(msg.workspaceId, msg.bridgeId));
+    if (pre?.sectorId) {
+      const sq = db
+        .select({ id: sectors.id, status: sectors.status, archivedAt: sectors.archivedAt })
+        .from(sectors)
+        .where(and(eq(sectors.workspaceId, msg.workspaceId), eq(sectors.id, pre.sectorId)));
+      [sector] = opts?.lock ? await sq.for("share") : await sq;
+    }
+  }
   const bq = db.select().from(bridges).where(byBridge(msg.workspaceId, msg.bridgeId));
   const [b] = opts?.lock ? await bq.for("share") : await bq;
   if (!b) return { ok: false as const, reason: "bridge_deleted", deleted: true };
@@ -1285,10 +1325,17 @@ async function evalLiveGate(
     mailAccount = mc;
   }
   if (p.isAutoReply) {
+    // An unbound bridge never answers on its own (P4); a paused, archived or deleted sector stops it.
+    if (b.sectorId === null) return { ok: false as const, reason: "bridge_unbound", deleted: false };
+    if (sector && sector.id !== b.sectorId)
+      return { ok: false as const, reason: "bridge_config_changed", deleted: false };
+    if (!sector || sectorStopped(sector))
+      return { ok: false as const, reason: "sector_paused", deleted: false };
     const cq = db.select().from(convs).where(byConv(msg.workspaceId, msg.conversationId));
     const [c] = opts?.lock ? await cq.for("share") : await cq;
     if (!c) return { ok: false as const, reason: "conversation_deleted", deleted: true };
-    if (!autoReplyOn(b, c)) return { ok: false as const, reason: "auto_reply_disabled", deleted: false };
+    if (!autoReplyOn(b, c) && !(await closingReply(db, msg, c)))
+      return { ok: false as const, reason: "auto_reply_disabled", deleted: false };
     if (!allowed(b.allowlistJson, p.target))
       return {
         ok: false as const,

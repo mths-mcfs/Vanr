@@ -25,22 +25,26 @@ import {
   DeskToolset,
   type DeskTurnResult,
   type FunnelStage,
+  PrefixTooLargeError,
   type ReserveStep,
   runDeskTurn,
 } from "@vanr/desk-runtime";
-import { effectiveFilter } from "@vanr/engine/bases/view";
+import { effectiveFilter, filterKind } from "@vanr/engine/bases/view";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
+import type { PropDef } from "@vanr/engine/props";
 import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentBudgetScope, workspaceBudgetScope } from "../agents";
 import { cellText, namesOf } from "../bases/core";
 import { queryRows } from "../bases/query";
-import { expand } from "../calendar";
+import { BUSY_LIMIT, expand } from "../calendar";
+import { googleBusyOf } from "../calendar-google";
+import { unreadOutside } from "../calendar-ics";
 import type { AppDeps } from "../context";
 import { badRequest } from "../http";
 import { log } from "../logger";
@@ -153,6 +157,11 @@ function normPersona(p: z.output<typeof deskPersonaBody> | null): T.DeskOutbound
   return { name: p.name, signature: p.signature || null, tone: p.tone || null };
 }
 
+/** Reads other Bases, which the sector may not: never granted, never projected. */
+const derived = (d: PropDef) => d.type === "relation" || d.type === "formula" || d.type === "rollup";
+/** A column `catalog_search` matches the query against. */
+const searchable = (d: PropDef) => !derived(d) && filterKind(d) === "text";
+
 /** The grants as saved: every database, view, column and calendar must exist in the workspace. */
 async function checkDeskConfig(db: Db, workspaceId: string, raw: T.DeskConfig): Promise<T.DeskConfig> {
   const cfg = parsed(deskConfigBody, raw, "deskConfig");
@@ -181,9 +190,15 @@ async function checkDeskConfig(db: Db, workspaceId: string, raw: T.DeskConfig): 
       );
     if (views.length !== grant.viewIds.length)
       throw badRequest("A granted view is not one of the Base's own views", { field: "deskConfig" });
-    const props = new Set(table.defs.map((d) => d.id));
-    if (grant.columns.some((c) => !props.has(c)))
+    const granted = grant.columns.map((c) => table.defs.find((d) => d.id === c));
+    if (granted.some((d) => !d))
       throw badRequest("A granted column is not a property of the Base", { field: "deskConfig" });
+    if (granted.some((d) => d && derived(d)))
+      throw badRequest("A relation, formula or rollup column reads other Bases and can't be granted", {
+        field: "deskConfig",
+      });
+    if (!granted.some((d) => d && searchable(d)))
+      throw badRequest("Grant at least one text column to search the Base by", { field: "deskConfig" });
   }
   const calendarIds = cfg.calendarAvailability?.calendarIds ?? [];
   if (calendarIds.length) {
@@ -387,7 +402,8 @@ export async function compileDeskPrefix(
     .where(eq(workspaces.id, input.workspaceId));
   const business = `${ws?.name ?? "the business"} (${input.sector.name})`;
   const persona = personaText(input.persona);
-  const policies = input.sector.description.trim() ? [input.sector.description] : [];
+  // The sector's description is internal: only its external FAQ speaks to customers.
+  const policies: string[] = [];
   const key = [
     input.workspaceId,
     input.sector.id,
@@ -542,8 +558,9 @@ async function baseReachable(
 const CELL_MAX = 500;
 
 /**
- * Searches the granted Bases by title, each through its granted views (their filters always apply) and projected onto
- * the granted columns only, as primitives. A relation never resolves to the other table's titles.
+ * Searches the granted Bases on their granted text columns only, each through its granted views (their filters always
+ * apply) and projected onto the granted columns only, as primitives. A relation, formula or rollup column is never
+ * read: it would bring values from Bases the sector can't read.
  */
 export async function deskCatalogSearch(
   deps: AppDeps,
@@ -581,8 +598,9 @@ export async function deskCatalogSearch(
         ),
       )
       .orderBy(asc(dbViews.id));
-    const cols = grant.columns.flatMap((id) => table.defs.filter((d) => d.id === id));
-    if (!cols.length || !views.length) continue;
+    const cols = grant.columns.flatMap((id) => table.defs.filter((d) => d.id === id && !derived(d)));
+    const match = cols.filter(searchable);
+    if (!match.length || !views.length) continue;
     const names = await namesOf(deps.db, snap.workspaceId);
     for (const view of views) {
       signal.throwIfAborted();
@@ -591,8 +609,8 @@ export async function deskCatalogSearch(
         table,
         {
           filter: effectiveFilter(view.config, table.defs),
+          within: { or: match.map((d) => ({ prop: d.id, op: "contains", value: query.query })) },
           sorts: view.config.sorts,
-          search: query.query,
           limit: query.limit,
         },
         { now, me },
@@ -648,8 +666,10 @@ export function freeSlots(
 
 /**
  * Free slots of the granted calendars: outside calendars (`outside_calendars`) whose owner is still a member of the
- * workspace and of the bridge's sector. Busy times come from the calendar's own busy list and from the owner's events
- * here; only `{ start, end }` ever leaves, never a title, place, description or participant.
+ * workspace and of the bridge's sector, from now on. Busy times come from the calendar's own busy list, the owner's
+ * Google Calendar, the owner's events here and the workspace-wide ones; only `{ start, end }` ever leaves, never a
+ * title, place, description or participant. An owner's outside calendar not read in full shows no time at all, as
+ * `find_available_time` does: its busy times aren't known.
  */
 export async function deskCalendarCheck(
   deps: AppDeps,
@@ -678,8 +698,11 @@ export async function deskCalendarCheck(
     .where(and(eq(outsideCalendars.workspaceId, snap.workspaceId), inArray(outsideCalendars.id, ids)));
   if (!cals.length) return [];
   signal.throwIfAborted();
-  const from = new Date(`${query.from}T00:00:00.000Z`);
+  const from = new Date(Math.max(Date.parse(`${query.from}T00:00:00.000Z`), deps.now().getTime()));
   const to = new Date(Date.parse(`${query.to}T00:00:00.000Z`) + DAY_MS);
+  if (!(to > from)) return [];
+  const owners = [...new Set(cals.map((c) => c.userId))];
+  if ((await unreadOutside(deps, snap.workspaceId, owners, to)).length) return [];
   const busy: { start: Date; end: Date }[] = await deps.db
     .select({ start: outsideBusyTimes.start, end: outsideBusyTimes.end })
     .from(outsideBusyTimes)
@@ -694,8 +717,9 @@ export async function deskCalendarCheck(
         gt(outsideBusyTimes.end, from),
       ),
     )
-    .limit(2000);
-  for (const userId of new Set(cals.map((c) => c.userId))) {
+    .limit(BUSY_LIMIT);
+  busy.push(...(await googleBusyOf(deps.db, snap.workspaceId, owners, from, to, BUSY_LIMIT)));
+  for (const userId of owners) {
     signal.throwIfAborted();
     const person = JSON.stringify({ type: "person", id: userId });
     const rows = await deps.db
@@ -707,6 +731,8 @@ export async function deskCalendarCheck(
           or(
             sql`${calendarEntries.createdBy} @> ${person}::jsonb`,
             sql`${calendarEntries.participants} @> ${`[${person}]`}::jsonb`,
+            // An event with no one named is the whole workspace's.
+            sql`not (${calendarEntries.participants} @> '[{"type":"person"}]'::jsonb)`,
           ),
           lt(calendarEntries.start, to),
           or(sql`${calendarEntries.rule} is not null`, gte(calendarEntries.end, from)),
@@ -795,9 +821,10 @@ export interface DeskOutboundTarget {
 }
 
 /**
- * Saves what a fenced turn produced in one transaction, after checking under locks that it may still be said: the
- * bridge (`FOR SHARE`) unchanged and on, its sector running, the conversation (`FOR NO KEY UPDATE`, so two flushes of
- * the same batch and an inbound write take turns) still auto-replied, and no inbound message newer than the batch. The
+ * Saves what a fenced turn produced in one transaction, after checking under locks that it may still be said: its
+ * sector (`FOR SHARE`) running, the bridge (`FOR SHARE`) unchanged and on, the conversation (`FOR NO KEY UPDATE`, so
+ * two flushes of the same batch and an inbound write take turns) still auto-replied, and no inbound message newer than
+ * the batch. The locks go in the order every desk transaction takes them, the one a sector's delete takes too. The
  * batch key goes on the reply (`runId`) and, suffixed, on every event's `dedupeKey`: a retried or raced flush saves
  * nothing twice.
  */
@@ -819,6 +846,11 @@ export async function saveDeskOutcome(
   const fenced = (reason: DeskFenceReason): DeskSaved => ({ kind: "fenced", reason });
   try {
     return await deps.db.transaction(async (tx): Promise<DeskSaved> => {
+      const [sector] = await tx
+        .select({ status: sectors.status, archivedAt: sectors.archivedAt })
+        .from(sectors)
+        .where(and(eq(sectors.workspaceId, snap.workspaceId), eq(sectors.id, snap.sectorId)))
+        .for("share");
       const [b] = await tx
         .select()
         .from(bridges)
@@ -828,11 +860,6 @@ export async function saveDeskOutcome(
       if (!b.enabled) return fenced("bridge_paused");
       if (b.version !== snap.version || b.destinationEpoch !== snap.epoch || b.sectorId !== snap.sectorId)
         return fenced("bridge_config_changed");
-      const [sector] = await tx
-        .select({ status: sectors.status, archivedAt: sectors.archivedAt })
-        .from(sectors)
-        .where(and(eq(sectors.workspaceId, snap.workspaceId), eq(sectors.id, snap.sectorId)))
-        .for("share");
       if (!sector || sectorStopped(sector)) return fenced("sector_paused");
       const [c] = await tx
         .select()
@@ -909,11 +936,18 @@ export async function saveDeskOutcome(
             .set({ lastMessageAt: now, lastMessagePreview: msg.body.slice(0, 160), updatedAt: now })
             .where(eq(convs.id, c.id));
       }
-      // A person takes over a handoff or a gap: the conversation waits for them, and the desk stays quiet in it.
-      if (result.outcome.kind === "handoff" || result.outcome.kind === "gap")
+      // A person takes over a handoff or a gap: the conversation waits for them, and the desk stays quiet in it. Its
+      // own closing reply still goes out (`closingReply` in desk-bridges). A sector out of budget only waits: the desk
+      // answers again once the budget renews.
+      const o = result.outcome;
+      if (o.kind === "handoff" || o.kind === "gap")
         await tx
           .update(convs)
-          .set({ status: "pending", autoReplyOverride: "off", updatedAt: now })
+          .set({
+            status: "pending",
+            ...(o.kind === "handoff" && o.reason === "budget" ? {} : { autoReplyOverride: "off" as const }),
+            updatedAt: now,
+          })
           .where(eq(convs.id, c.id));
       return { kind: "saved", messageId, eventIds };
     });
@@ -941,11 +975,13 @@ async function insertOutcomeEvents(
     sectorId: snap.sectorId,
     subjectKind: "desk_conversation",
     subjectId: snap.conversationId,
-    actor: { type: "agent", id: input.agentId } satisfies ActorRef,
+    // No agent actor: routines skip what an agent did, and these events are for routines to pick up (B5 D1).
+    actor: null,
     untrusted: true,
     source: `desk:${snap.bridgeId}`,
   };
   const meta = {
+    agentId: input.agentId,
     bridgeId: snap.bridgeId,
     conversationId: snap.conversationId,
     messageIds: input.batchIds,
@@ -1317,20 +1353,35 @@ async function runTurn(
     workspaceId: snap.workspaceId,
     sector,
     persona: bridge.outboundPersona ?? null,
+  }).catch((err) => {
+    if (err instanceof PrefixTooLargeError) return null;
+    throw err;
   });
   const { toolset, processIds } = await deskToolsetFor(deps, bridge, snap);
-  const result = await runDeskTurn({
-    provider: model.provider,
-    model: model.model,
-    prefix,
-    tools: toolset,
-    history,
-    batch: inbound.map((m) => ({ id: m.id, text: m.body, at: m.createdAt })),
-    stage,
-    known: await knownLeadFields(deps.db, snap),
-    reserve: reserveStep(deps, snap, model, agent),
-    signal,
-  });
+  // An external FAQ past the desk's prompt budget can't be sent: a person answers instead of no one.
+  if (!prefix) log.warn("desk.prefix_too_large", { bridgeId: bridge.id, sectorId: sector.id });
+  const result: Pick<DeskTurnResult, "outcome" | "leadFields"> = prefix
+    ? await runDeskTurn({
+        provider: model.provider,
+        model: model.model,
+        prefix,
+        tools: toolset,
+        history,
+        batch: inbound.map((m) => ({ id: m.id, text: m.body, at: m.createdAt })),
+        stage,
+        known: await knownLeadFields(deps.db, snap),
+        reserve: reserveStep(deps, snap, model, agent),
+        signal,
+      })
+    : {
+        outcome: {
+          kind: "handoff",
+          reason: "out_of_scope",
+          summary: "The sector's external FAQ is over the desk's prompt budget: shorten it, and answer here.",
+          text: null,
+        },
+        leadFields: {},
+      };
   // A newer message arrived while the model worked: none of this turn is kept, the next batch answers it all.
   if (!fence()) return;
   const saved = await saveDeskOutcome(deps, { snap, out, batch: inbound, result, processIds });

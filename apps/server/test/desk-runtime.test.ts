@@ -19,9 +19,15 @@ import { deskWorld, registerDeskScenarios } from "./desk-runtime-scenarios";
 import { SERVER_TEST_MS, startTestServer } from "./harness";
 import { call } from "./route-calls";
 
-const okFetch: typeof fetch = Object.assign(async () => Response.json({ ok: true }), {
-  preconnect: () => {},
-});
+/** The bodies sent to the provider, in order. */
+const sent: string[] = [];
+const okFetch: typeof fetch = Object.assign(
+  async (_url: string | URL | Request, init?: RequestInit) => {
+    sent.push(String(init?.body ?? ""));
+    return Response.json({ ok: true });
+  },
+  { preconnect: () => {} },
+);
 
 let server: RunningServer;
 let model: ScriptedDesk;
@@ -39,7 +45,7 @@ afterAll(async () => {
   await server.stop();
 }, SERVER_TEST_MS);
 
-registerDeskScenarios(() => ({ server, model }));
+registerDeskScenarios(() => ({ server, model, sent }));
 
 describe("bridge binding validation", () => {
   test(

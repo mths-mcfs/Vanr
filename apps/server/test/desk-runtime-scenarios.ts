@@ -10,6 +10,7 @@ import { PRICES } from "@vanr/engine/models/prices";
 import { estimateUsd } from "@vanr/engine/usage";
 import { and, asc, eq } from "drizzle-orm";
 import { createDatabase } from "../src/bases/write";
+import { configureDeskLimitsForTest, recoverPendingDeskDeliveries } from "../src/integrations/desk-bridges";
 import {
   bindDeskRuntime,
   deskCalendarCheck,
@@ -19,6 +20,12 @@ import {
   type Snapshot,
   saveDeskOutcome,
 } from "../src/integrations/desk-compiler";
+import {
+  bindRoutineProcessLaunch,
+  DEFAULT_POLICY,
+  handleDomainEventForRoutines,
+  insertRoutine,
+} from "../src/routines";
 import { sectorBudget } from "../src/sectors";
 import type { RunningServer } from "../src/server";
 import type { ScriptedDesk } from "./desk-kit";
@@ -140,7 +147,7 @@ export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts
 type World = Awaited<ReturnType<typeof deskWorld>>;
 
 /** A conversation with inbound messages written straight to the database, so no turn is queued. */
-async function rawConversation(server: RunningServer, world: World, bodies: string[]) {
+export async function rawConversation(server: RunningServer, world: World, bodies: string[]) {
   const b = await world.bridgeRow();
   if (!b) throw new Error("no bridge");
   const cid = newId("ecv");
@@ -188,7 +195,41 @@ async function rawConversation(server: RunningServer, world: World, bodies: stri
 
 const signal = () => new AbortController().signal;
 
-export function registerDeskScenarios(get: () => { server: RunningServer; model: ScriptedDesk }) {
+/** A reply saved by the desk and not yet dispatched: what a restart or a retry finds pending. */
+export async function pendingReply(server: RunningServer, world: World, text: string) {
+  const raw = await rawConversation(server, world, ["Hi"]);
+  const saved = await saveDeskOutcome(server.deps, {
+    snap: raw.snap,
+    out: raw.out,
+    batch: raw.rows,
+    result: { outcome: { kind: "replied", text }, leadFields: {} },
+    processIds: new Map(),
+  });
+  if (saved.kind !== "saved" || !saved.messageId) throw new Error(`not saved: ${JSON.stringify(saved)}`);
+  return { ...raw, messageId: saved.messageId };
+}
+
+export const messageRow = async (server: RunningServer, id: string) =>
+  (await server.deps.db.select().from(msgs).where(eq(msgs.id, id)))[0];
+
+const KILLS = ["pause", "archive", "delete"] as const;
+/** The sector's kill switch, or its delete: the bridge is left unbound (`ON DELETE SET NULL`). */
+async function killSector(server: RunningServer, sectorId: string, kill: (typeof KILLS)[number]) {
+  const db = server.deps.db;
+  if (kill === "pause")
+    await db.update(sectors).set({ status: "paused", pausedAt: new Date() }).where(eq(sectors.id, sectorId));
+  else if (kill === "archive")
+    await db.update(sectors).set({ archivedAt: new Date() }).where(eq(sectors.id, sectorId));
+  else await db.delete(sectors).where(eq(sectors.id, sectorId));
+}
+const killReason = (kill: (typeof KILLS)[number]) => (kill === "delete" ? "bridge_unbound" : "sector_paused");
+
+const dayIso = (offsetDays: number) =>
+  new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10);
+
+export function registerDeskScenarios(
+  get: () => { server: RunningServer; model: ScriptedDesk; sent: string[] },
+) {
   describe("debounce and the generation fence", () => {
     test(
       "a 3-message webhook burst coalesces into one desk-runtime turn and one reply",
@@ -438,15 +479,19 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
 
   describe("outcomes as untrusted domain events", () => {
     test(
-      "a handoff saves its reply, waits for a person and stays quiet after; a gap emits desk.knowledge_gap",
+      "a handoff sends its reply, waits for a person and stays quiet after; a gap emits desk.knowledge_gap and sends its reply",
       async () => {
-        const { server, model } = get();
+        const { server, model, sent } = get();
         const world = await deskWorld(server, model);
         const res = await world.post(
-          "[[handoff:customer_request:Wants a human]] [[reply:A person will reply]]",
+          `[[handoff:customer_request:Wants a human]] [[reply:A person will reply ${world.tag}]]`,
         );
         await settle(server);
-        expect((await world.outbound()).map((m) => m.body)).toEqual(["A person will reply"]);
+        const out = await world.outbound();
+        expect(out.map((m) => [m.body, m.deliveryStatus, m.deliveryError])).toEqual([
+          [`A person will reply ${world.tag}`, "sent", null],
+        ]);
+        expect(sent.filter((b) => b.includes(`A person will reply ${world.tag}`))).toHaveLength(1);
         const [ev] = await world.events("desk.handoff_requested");
         expect(ev).toMatchObject({
           untrusted: true,
@@ -462,8 +507,27 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
         await settle(server);
         expect(world.asked()).toHaveLength(before);
 
+        // An operator touching the conversation before the reply left takes it back.
+        const late = await pendingReply(server, world, "Late closing reply");
+        const lateKey = late.rows.map((r) => r.id);
+        await server.deps.db.insert(domainEvents).values({
+          id: newId("dev"),
+          workspaceId: world.workspaceId,
+          type: "desk.handoff_requested",
+          dedupeKey: `${batchIdempotencyKey(late.cid, lateKey)}:handoff`,
+          payload: {},
+        });
+        await server.deps.db
+          .update(convs)
+          .set({ autoReplyOverride: "off", updatedAt: new Date(Date.now() + 5_000) })
+          .where(eq(convs.id, late.cid));
+        await recoverPendingDeskDeliveries(server.deps, { forceExpired: true });
+        await settle(server);
+        const lateRow = await messageRow(server, late.messageId);
+        expect([lateRow?.deliveryStatus, lateRow?.deliveryError]).toEqual(["revoked", "auto_reply_disabled"]);
+
         const other = await deskWorld(server, model);
-        await other.post("[[gap:Do you ship to Mars?]]");
+        await other.post(`[[gap:Do you ship to Mars?]] [[reply:Let me ask the team ${other.tag}]]`);
         await settle(server);
         const [gap] = await other.events("desk.knowledge_gap");
         expect(gap).toMatchObject({
@@ -472,7 +536,10 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
           sectorId: other.sectorId,
         });
         expect(gap?.payload.question).toContain("Do you ship to Mars?");
-        expect(await other.outbound()).toHaveLength(0);
+        expect((await other.outbound()).map((m) => [m.body, m.deliveryStatus])).toEqual([
+          [`Let me ask the team ${other.tag}`, "sent"],
+        ]);
+        expect(sent.filter((b) => b.includes(`Let me ask the team ${other.tag}`))).toHaveLength(1);
       },
       SERVER_TEST_MS,
     );
@@ -529,6 +596,12 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
           const handoffs = await world.events("desk.handoff_requested");
           expect(handoffs.map((e) => e.payload.reason)).toEqual(["budget"]);
           expect((await world.outbound()).map((m) => m.body)).toEqual(["Paid answer"]);
+          // Out of budget, the conversation only waits: the desk answers again once the budget renews.
+          const [conv] = await server.deps.db
+            .select()
+            .from(convs)
+            .where(eq(convs.id, handoffs[0]?.subjectId ?? ""));
+          expect([conv?.status, conv?.autoReplyOverride]).toEqual(["pending", "inherit"]);
         } finally {
           bindDeskRuntime(server.deps, { model: model.port });
         }
@@ -681,6 +754,7 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
         const { server, model } = get();
         const world = await deskWorld(server, model);
         const owner = world.admin.user.id;
+        const D = dayIso(3);
         const cal = newId("ocal");
         const strangerCal = newId("ocal");
         await server.deps.db.insert(schema.outsideCalendars).values([
@@ -691,6 +765,7 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
             name: "Work",
             url: "sealed",
             host: "cal.example",
+            readAt: new Date(),
           },
           {
             id: strangerCal,
@@ -699,6 +774,7 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
             name: "Beto",
             url: "sealed",
             host: "cal.example",
+            readAt: new Date(),
           },
         ]);
         await server.deps.db
@@ -709,15 +785,15 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
             calendarId: cal,
             workspaceId: world.workspaceId,
             userId: owner,
-            start: new Date("2026-12-10T09:00:00Z"),
-            end: new Date("2026-12-10T10:00:00Z"),
+            start: new Date(`${D}T09:00:00Z`),
+            end: new Date(`${D}T10:00:00Z`),
           },
           {
             calendarId: strangerCal,
             workspaceId: world.workspaceId,
             userId: world.member.user.id,
-            start: new Date("2026-12-10T12:00:00Z"),
-            end: new Date("2026-12-10T13:00:00Z"),
+            start: new Date(`${D}T12:00:00Z`),
+            end: new Date(`${D}T13:00:00Z`),
           },
         ]);
         await server.deps.db.insert(schema.calendarEntries).values({
@@ -726,10 +802,39 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
           title: "Board: secret merger",
           description: "Confidential terms",
           location: "Room 42",
-          start: new Date("2026-12-10T15:00:00Z"),
-          end: new Date("2026-12-10T16:00:00Z"),
+          start: new Date(`${D}T15:00:00Z`),
+          end: new Date(`${D}T16:00:00Z`),
           participants: [{ type: "person", id: owner }],
           createdBy: { type: "person", id: owner },
+        });
+        // A company-wide event (no one named) and the owner's Google busy time count as busy too.
+        await server.deps.db.insert(schema.calendarEntries).values({
+          id: newId("cev"),
+          workspaceId: world.workspaceId,
+          title: "All hands",
+          start: new Date(`${D}T13:00:00Z`),
+          end: new Date(`${D}T14:00:00Z`),
+          participants: [],
+          createdBy: { type: "person", id: world.member.user.id },
+        });
+        const gcal = newId("gcc");
+        await server.deps.db.insert(schema.googleCalendarConnections).values({
+          id: gcal,
+          workspaceId: world.workspaceId,
+          userId: owner,
+          email: "owner@example.com",
+          accessToken: "a",
+          refreshToken: "r",
+          tokenExpiresAt: new Date(),
+          importedUntil: new Date(Date.now() + 60 * 86_400_000),
+        });
+        await server.deps.db.insert(schema.googleCalendarBusyTimes).values({
+          connectionId: gcal,
+          workspaceId: world.workspaceId,
+          userId: owner,
+          googleId: "g1",
+          start: new Date(`${D}T11:00:00Z`),
+          end: new Date(`${D}T11:30:00Z`),
         });
         const foreign = newId("ocal");
         const other = await deskWorld(server, model);
@@ -771,26 +876,52 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
           agentId: world.agent.id,
         };
         const check = () =>
-          deskCalendarCheck(
-            server.deps,
-            snap,
-            { from: "2026-12-10", to: "2026-12-10", durationMinutes: 30 },
-            signal(),
-          );
+          deskCalendarCheck(server.deps, snap, { from: D, to: D, durationMinutes: 30 }, signal());
         const slots = await check();
+        const at = (h: number, m = 0) => new Date(`${D}T00:00:00.000Z`).getTime() + (h * 60 + m) * 60_000;
+        const iso = (t: number) => new Date(t).toISOString();
         expect(slots).toEqual([
-          { start: "2026-12-10T00:00:00.000Z", end: "2026-12-10T09:00:00.000Z" },
-          { start: "2026-12-10T10:00:00.000Z", end: "2026-12-10T15:00:00.000Z" },
-          { start: "2026-12-10T16:00:00.000Z", end: "2026-12-11T00:00:00.000Z" },
+          { start: iso(at(0)), end: iso(at(9)) },
+          { start: iso(at(10)), end: iso(at(11)) },
+          { start: iso(at(11, 30)), end: iso(at(13)) },
+          { start: iso(at(14)), end: iso(at(15)) },
+          { start: iso(at(16)), end: iso(at(24)) },
         ]);
         for (const s of slots) expect(Object.keys(s).sort()).toEqual(["end", "start"]);
         expect(JSON.stringify(slots)).not.toMatch(/Board|merger|Confidential|Room/);
 
-        await world.post("[[calendar:2026-12-10:2026-12-10]]");
+        await world.post(`[[calendar:${D}:${D}]]`);
         await settle(server);
         const [reply] = await world.outbound();
-        expect(reply?.body).toContain("2026-12-10T10:00:00.000Z");
+        expect(reply?.body).toContain(iso(at(10)));
         expect(reply?.body).not.toMatch(/Board|merger|Confidential|Room/);
+
+        // Past days are never free, and today starts now.
+        const past = await deskCalendarCheck(
+          server.deps,
+          snap,
+          { from: dayIso(-2), to: dayIso(-1), durationMinutes: 30 },
+          signal(),
+        );
+        expect(past).toEqual([]);
+        const today = await deskCalendarCheck(
+          server.deps,
+          snap,
+          { from: dayIso(0), to: dayIso(0) },
+          signal(),
+        );
+        for (const s of today) expect(Date.parse(s.start)).toBeGreaterThanOrEqual(Date.now() - 60_000);
+        // An outside calendar not read in full shows no free time at all.
+        await server.deps.db
+          .update(schema.outsideCalendars)
+          .set({ readAt: null })
+          .where(eq(schema.outsideCalendars.id, cal));
+        expect(await check()).toEqual([]);
+        await server.deps.db
+          .update(schema.outsideCalendars)
+          .set({ readAt: new Date() })
+          .where(eq(schema.outsideCalendars.id, cal));
+        expect(await check()).toHaveLength(5);
 
         // The owner leaving the sector takes the calendar out at once.
         await server.deps.db
@@ -802,6 +933,264 @@ export function registerDeskScenarios(get: () => { server: RunningServer; model:
         // So does a paused sector, mid-flight.
         await server.deps.db.update(sectors).set({ status: "paused" }).where(eq(sectors.id, world.sectorId));
         await expect(check()).rejects.toThrow();
+      },
+      SERVER_TEST_MS,
+    );
+  });
+
+  describe("the sector's kill switch on replies already saved", () => {
+    for (const kill of KILLS)
+      test(
+        `a sector ${kill} revokes a pending auto-reply on recovery and during a 429 backoff`,
+        async () => {
+          const { server, model, sent } = get();
+          const world = await deskWorld(server, model);
+          const pending = await pendingReply(server, world, `Recovered ${world.tag}`);
+          await killSector(server, world.sectorId, kill);
+          await recoverPendingDeskDeliveries(server.deps, { forceExpired: true });
+          await settle(server);
+          const row = await messageRow(server, pending.messageId);
+          expect([row?.deliveryStatus, row?.deliveryError]).toEqual(["revoked", killReason(kill)]);
+          expect(sent.some((b) => b.includes(`Recovered ${world.tag}`))).toBe(false);
+
+          // The sector stops while the first try waits out a 429.
+          const retry = await deskWorld(server, model);
+          const backoff = await pendingReply(server, retry, `Backoff ${retry.tag}`);
+          const tries: string[] = [];
+          const busy: typeof fetch = Object.assign(
+            async (_url: string | URL | Request, init?: RequestInit) => {
+              const body = String(init?.body ?? "");
+              if (!body.includes(`Backoff ${retry.tag}`)) return Response.json({ ok: true });
+              tries.push(body);
+              await killSector(server, retry.sectorId, kill);
+              return new Response("slow down", { status: 429 });
+            },
+            { preconnect: () => {} },
+          );
+          configureDeskLimitsForTest({ outboundRetryDelayMs: 10 });
+          try {
+            await recoverPendingDeskDeliveries(server.deps, { fetch: busy, forceExpired: true });
+            await settle(server);
+          } finally {
+            configureDeskLimitsForTest();
+          }
+          const after = await messageRow(server, backoff.messageId);
+          expect([after?.deliveryStatus, after?.deliveryError, tries.length]).toEqual([
+            "revoked",
+            killReason(kill),
+            1,
+          ]);
+        },
+        SERVER_TEST_MS,
+      );
+  });
+
+  describe("what a customer can reach", () => {
+    test(
+      "catalog_search matches granted text columns only, never an ungranted title, and never grants or reads a derived column",
+      async () => {
+        const { server, model } = get();
+        const world = await deskWorld(server, model);
+        const base = await createDatabase(server.deps, {
+          workspaceId: world.workspaceId,
+          title: "Menu",
+          actor: { type: "person", id: world.admin.user.id },
+          defs: [
+            { id: "p_name", name: "Name", type: "text" },
+            { id: "p_status", name: "Status", type: "text" },
+            { id: "p_price", name: "Price", type: "number" },
+            { id: "p_cost", name: "Secret cost", type: "text" },
+          ],
+          titlePropId: "p_name",
+          rows: [
+            { p_name: "Pizza Secret Recipe", p_status: "public", p_price: 30, p_cost: "COST-9" },
+            { p_name: "Pasta", p_status: "public", p_price: 25, p_cost: "COST-7" },
+          ],
+        });
+        await server.deps.db
+          .update(schema.dbDatabases)
+          .set({ sectorId: world.sectorId })
+          .where(eq(schema.dbDatabases.id, base.id));
+        const [table] = await server.deps.db
+          .select()
+          .from(schema.dbTables)
+          .where(eq(schema.dbTables.databaseId, base.id));
+        const [view] = await server.deps.db
+          .select()
+          .from(schema.dbViews)
+          .where(eq(schema.dbViews.databaseId, base.id));
+        if (!table || !view) throw new Error("no table");
+        const setType = (def: (typeof table.defs)[number]) =>
+          server.deps.db
+            .update(schema.dbTables)
+            .set({ defs: table.defs.map((d) => (d.id === def.id ? def : d)) })
+            .where(eq(schema.dbTables.id, table.id));
+        const grant = (columns: string[]) =>
+          world.patch({
+            deskConfig: {
+              tools: ["catalog_search"],
+              bases: [{ databaseId: base.id, viewIds: [view.id], columns }],
+            },
+          });
+
+        // Nothing to search by, or a column that reads other Bases: refused.
+        expect((await grant(["p_price"])).status).toBe(400);
+        await setType({
+          id: "p_cost",
+          name: "Secret cost",
+          type: "relation",
+          relation: { tableId: "dbt_x" },
+        });
+        expect((await grant(["p_status", "p_cost"])).status).toBe(400);
+        await setType({ id: "p_cost", name: "Secret cost", type: "text" });
+        expect((await grant(["p_status", "p_price", "p_cost"])).status).toBe(200);
+
+        const b = await world.bridgeRow();
+        if (!b) throw new Error("no bridge");
+        const snap: Snapshot = {
+          workspaceId: world.workspaceId,
+          bridgeId: b.id,
+          version: b.version,
+          epoch: b.destinationEpoch,
+          sectorId: world.sectorId,
+          conversationId: "ecv_none",
+          agentId: world.agent.id,
+        };
+        const search = (query: string) =>
+          deskCatalogSearch(server.deps, snap, { query, limit: 10 }, signal());
+        // The title is not granted: asking for it finds nothing.
+        expect(await search("Secret Recipe")).toEqual([]);
+        expect(await search("Pizza")).toEqual([]);
+        expect((await search("COST-9")).map((r) => r.Price)).toEqual([30]);
+        // A granted column turned into a formula after the grant is dropped from the projection and the match.
+        await setType({
+          id: "p_cost",
+          name: "Secret cost",
+          type: "formula",
+          formula: { expression: 'prop("Name")', resultType: "text" },
+        });
+        expect(await search("COST-9")).toEqual([]);
+        const rows = await search("public");
+        expect(rows).toHaveLength(2);
+        for (const r of rows) expect(Object.keys(r).sort()).toEqual(["Price", "Status"]);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "the sector's internal description never reaches the desk's system prompt",
+      async () => {
+        const { server, model } = get();
+        const world = await deskWorld(server, model);
+        await server.deps.db
+          .update(sectors)
+          .set({ description: `INTERNAL-ONLY margin notes ${world.tag}` })
+          .where(eq(sectors.id, world.sectorId));
+        await world.post("[[reply:Hello]]");
+        await settle(server);
+        const [req] = world.asked();
+        if (!req) throw new Error("the model was not asked");
+        expect(req.system).not.toContain("INTERNAL-ONLY");
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "an external FAQ past the prompt budget hands the conversation to a person instead of going silent",
+      async () => {
+        const { server, model } = get();
+        const world = await deskWorld(server, model);
+        const answer = "We open every day from nine to six, holidays included. ".repeat(120);
+        expect(answer.length).toBeGreaterThan(5_000);
+        bindDeskRuntime(server.deps, {
+          model: model.port,
+          faq: {
+            compileExternalFaqPackage: async () => ({
+              text: `## When do you open?\n${answer}`,
+              hash: world.tag,
+              compiledAt: new Date(),
+              pageIds: [],
+              sectorId: world.sectorId,
+              workspaceId: world.workspaceId,
+            }),
+          },
+        });
+        try {
+          const res = await world.post("[[reply:Never asked]]");
+          await settle(server);
+          expect(world.asked()).toHaveLength(0);
+          const handoffs = await world.events("desk.handoff_requested");
+          expect(handoffs.map((e) => e.payload.reason)).toEqual(["out_of_scope"]);
+          const [conv] = await server.deps.db
+            .select()
+            .from(convs)
+            .where(eq(convs.id, res.body.conversationId as string));
+          expect(conv?.status).toBe("pending");
+        } finally {
+          bindDeskRuntime(server.deps, { model: model.port });
+        }
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "a desk event reaches a routine listening for it",
+      async () => {
+        const { server, model } = get();
+        const world = await deskWorld(server, model, { intake: true });
+        await world.post("[[handoff:customer_request:Call me back]]");
+        await settle(server);
+        const [row] = await world.events("desk.handoff_requested");
+        if (!row) throw new Error("no event");
+        expect(row.actor).toBeNull();
+        const launched: string[] = [];
+        bindRoutineProcessLaunch(server.deps, {
+          async launch(input) {
+            launched.push(input.processId);
+            return {
+              ok: true,
+              duplicate: false,
+              run: {
+                id: newId("prun"),
+                processId: input.processId,
+                sectorId: world.sectorId,
+                status: "queued",
+                version: 1,
+              },
+            };
+          },
+        });
+        await insertRoutine(server.deps, {
+          workspaceId: world.workspaceId,
+          content: {
+            name: "Call back handoffs",
+            prompt: "Start the intake",
+            agentId: world.agent.id,
+            target: { kind: "process", processId: world.intakeId, inputMapping: {} },
+            triggers: [{ kind: "event", event: "desk.handoff_requested" }],
+            policy: { ...DEFAULT_POLICY },
+          },
+          active: true,
+          createdBy: world.admin.user.id,
+          author: { type: "person", id: world.admin.user.id },
+          sectorId: world.sectorId,
+        });
+        const fired = await handleDomainEventForRoutines(server.deps, {
+          id: row.id,
+          workspaceId: row.workspaceId,
+          type: row.type,
+          actor: row.actor,
+          occurredAt: row.occurredAt.toISOString(),
+          payload: row.payload,
+          sectorId: row.sectorId,
+          source: row.source,
+          subjectId: row.subjectId,
+          subjectKind: row.subjectKind,
+          untrusted: row.untrusted,
+        });
+        await settle(server);
+        expect(fired).toHaveLength(1);
+        expect(launched).toEqual([world.intakeId]);
       },
       SERVER_TEST_MS,
     );
