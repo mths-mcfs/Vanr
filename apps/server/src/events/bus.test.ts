@@ -218,26 +218,40 @@ describe("retries", () => {
     expect(flaky.got.map((e) => e.attempt)).toEqual([3]);
   });
 
-  test("a subscriber that outlives its lease and fails doesn't keep a healthy one from running", async () => {
-    // One attempt per tick.
-    const bus = new DomainEventBus(db, { leaseMs: 200, maxAttempts: 2, batch: 1 });
-    bus.subscribe({
-      name: "slow",
-      async handle() {
-        await Bun.sleep(300);
-        throw new Error("too slow");
-      },
-    });
-    const healthy = recorder("healthy");
-    bus.subscribe(healthy.sub);
-    const id = await emit();
-    // The slow one runs out the lease, so the healthy one isn't started; the next attempt starts with it.
-    expect(await bus.tick()).toBe(0);
-    expect(healthy.got).toEqual([]);
-    expect(await bus.tick()).toBe(0);
-    expect(healthy.got).toHaveLength(1);
-    expect(await rowOf(id)).toMatchObject({ status: "dead", attempts: 2, deliveredTo: ["healthy"] });
-  });
+  // `healthy` returns at once; the others outlive the 200ms lease, then return (`slow-success…`) or throw.
+  test.each([
+    { names: ["fail", "healthy"], maxAttempts: 2, deliveredTo: ["healthy"] },
+    { names: ["slow-success", "healthy", "fail"], maxAttempts: 2, deliveredTo: ["slow-success", "healthy"] },
+    {
+      names: ["slow-success-1", "healthy", "fail-1", "fail-2", "fail-3", "slow-success-2"],
+      maxAttempts: 8,
+      deliveredTo: ["slow-success-1", "healthy", "slow-success-2"],
+    },
+  ])(
+    "subscribers that outlive their lease don't keep a healthy one from running: $names",
+    async ({ names, maxAttempts, deliveredTo }) => {
+      // One attempt per tick.
+      const bus = new DomainEventBus(db, { leaseMs: 200, maxAttempts, batch: 1 });
+      const calls: [number, string][] = [];
+      for (const name of names) {
+        bus.subscribe({
+          name,
+          async handle({ attempt }) {
+            calls.push([attempt, name]);
+            if (name === "healthy") return;
+            await Bun.sleep(300);
+            if (name.startsWith("fail")) throw new Error("too slow");
+          },
+        });
+      }
+      const id = await emit();
+      for (let n = 0; n <= maxAttempts && (await rowOf(id)).status !== "dead"; n++) await bus.tick();
+      // The first attempt's lease runs out before it reaches the healthy one; the next attempt starts with it.
+      expect(calls.filter(([, name]) => name === "healthy")).toEqual([[2, "healthy"]]);
+      expect(await rowOf(id)).toMatchObject({ status: "dead", deliveredTo });
+    },
+    10_000,
+  );
 
   test("the backoff doubles up to its cap", () => {
     const opts = { baseBackoffMs: 1_000, maxBackoffMs: 5_000 };

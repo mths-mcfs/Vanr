@@ -209,11 +209,13 @@ async function deliver(
   }
   const event = toBusEvent(row);
   const errors: string[] = [];
-  const pending = subs.filter((sub) => !row.deliveredTo.includes(sub.name) && takes(sub, event));
-  // Each attempt starts one subscriber further along: one that outlives the lease can't keep the ones after it
-  // from ever running.
-  const start = pending.length > 0 ? (Math.max(1, row.attempts) - 1) % pending.length : 0;
-  for (const sub of [...pending.slice(start), ...pending.slice(0, start)]) {
+  const matching = subs.filter((sub) => takes(sub, event));
+  // Each attempt starts one subscriber further along the stable list, before skipping who already succeeded:
+  // within as many attempts as there are subscribers, each one runs first on a fresh lease, so one that
+  // outlives the lease can't keep another from ever running.
+  const start = matching.length > 0 ? (Math.max(1, row.attempts) - 1) % matching.length : 0;
+  const rotated = [...matching.slice(start), ...matching.slice(0, start)];
+  for (const sub of rotated.filter((s) => !row.deliveredTo.includes(s.name))) {
     // Still ours and within the lease, renewed for this subscriber: otherwise another bus has it.
     if (!(await fenced(db, row, token, { availableAt: after(opts.leaseMs) }, true))) return "lost";
     try {
