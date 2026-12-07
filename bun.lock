@@ -22,7 +22,7 @@
     },
     "apps/runner": {
       "name": "@vanr/runner",
-      "version": "0.1.0",
+      "version": "0.3.0",
       "bin": {
         "vanr-runner": "./src/main.ts",
       },
@@ -50,6 +50,7 @@
         "@pdf-lib/fontkit": "1.1.1",
         "@tmcp/adapter-zod": "0.1.9",
         "@vanr/contract": "workspace:*",
+        "@vanr/desk-runtime": "workspace:*",
         "@vanr/engine": "workspace:*",
         "@vanr/product": "workspace:*",
         "@vanr/runner": "workspace:*",
@@ -179,6 +180,14 @@
     "packages/contract": {
       "name": "@vanr/contract",
       "version": "0.1.0",
+    },
+    "packages/desk-runtime": {
+      "name": "@vanr/desk-runtime",
+      "version": "0.1.0",
+      "dependencies": {
+        "@vanr/engine": "workspace:*",
+        "zod": "4.6.7",
+      },
     },
     "packages/engine": {
       "name": "@vanr/engine",
@@ -1067,6 +1076,8 @@
     "@vanr/client": ["@vanr/client@workspace:packages/client"],
 
     "@vanr/contract": ["@vanr/contract@workspace:packages/contract"],
+
+    "@vanr/desk-runtime": ["@vanr/desk-runtime@workspace:packages/desk-runtime"],
 
     "@vanr/desktop": ["@vanr/desktop@workspace:apps/desktop"],
 

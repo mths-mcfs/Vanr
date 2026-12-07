@@ -1,0 +1,190 @@
+import { describe, expect, test } from "bun:test";
+import { batchIdempotencyKey, type DebounceBatch, type DebounceClock, DebounceQueue } from "../src/debounce";
+
+/** A clock the test moves by hand: timers fire in order as time passes. */
+function manualClock() {
+  let now = 0;
+  let next = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const clock: DebounceClock = {
+    now: () => now,
+    setTimeout: (fn, ms) => {
+      timers.set(++next, { at: now + ms, fn });
+      return next;
+    },
+    clearTimeout: (h) => {
+      timers.delete(h as number);
+    },
+  };
+  const advance = async (ms: number) => {
+    const end = now + ms;
+    for (;;) {
+      const due = [...timers.entries()].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      now = due[1].at;
+      due[1].fn();
+      await Promise.resolve();
+    }
+    now = end;
+  };
+  return { clock, advance };
+}
+
+interface Msg {
+  id: string;
+}
+const msg = (id: string): Msg => ({ id });
+
+/** A turn that waits until the test releases it, then persists only if the fence passes. */
+function harness(quietMs = 1000, maxWaitMs = 5000) {
+  const { clock, advance } = manualClock();
+  const started: DebounceBatch<Msg>[] = [];
+  const persisted: { key: string; ids: string[] }[] = [];
+  const release: (() => void)[] = [];
+  const queue: DebounceQueue<Msg> = new DebounceQueue<Msg>({
+    quietMs,
+    maxWaitMs,
+    clock,
+    run: async (batch) => {
+      started.push(batch);
+      await new Promise<void>((resolve, reject) => {
+        release.push(resolve);
+        batch.signal.addEventListener("abort", () => reject(batch.signal.reason), { once: true });
+      });
+      if (queue.fence(batch))
+        persisted.push({ key: batch.batchIdempotencyKey, ids: batch.items.map((i) => i.id) });
+    },
+  });
+  const finishTurn = async () => {
+    release.pop()?.();
+    await queue.idle();
+  };
+  return { queue, advance, started, persisted, finishTurn };
+}
+
+describe("the debounce queue", () => {
+  test("a burst within the quiet window becomes one batch, in arrival order", async () => {
+    const h = harness();
+    for (const id of ["m1", "m2", "m3", "m4", "m5"]) {
+      h.queue.push("conv", msg(id));
+      await h.advance(400);
+    }
+    expect(h.started).toHaveLength(0);
+    await h.advance(1000);
+    expect(h.started).toHaveLength(1);
+    expect(h.started[0]?.generation).toBe(5);
+    await h.finishTurn();
+    expect(h.persisted).toEqual([
+      {
+        key: batchIdempotencyKey("conv", ["m1", "m2", "m3", "m4", "m5"]),
+        ids: ["m1", "m2", "m3", "m4", "m5"],
+      },
+    ]);
+    expect(h.queue.pending("conv")).toEqual([]);
+  });
+
+  test("a message arriving mid-generation aborts the stale turn, which persists nothing", async () => {
+    const h = harness();
+    h.queue.push("conv", msg("m1"));
+    await h.advance(1000);
+    const stale = h.started[0];
+    h.queue.push("conv", msg("m2"));
+    expect(stale?.signal.aborted).toBe(true);
+    expect(stale && h.queue.fence(stale)).toBe(false);
+    await h.queue.idle();
+    await h.advance(1000);
+    expect(h.started).toHaveLength(2);
+    expect(h.started[1]?.items.map((i) => i.id)).toEqual(["m1", "m2"]);
+    await h.finishTurn();
+    expect(h.persisted.map((p) => p.ids)).toEqual([["m1", "m2"]]);
+  });
+
+  test("once fenced, a turn is no longer aborted and the new message waits for the next turn", async () => {
+    const { clock, advance } = manualClock();
+    const batches: DebounceBatch<Msg>[] = [];
+    let unblock: () => void = () => {};
+    const queue: DebounceQueue<Msg> = new DebounceQueue<Msg>({
+      quietMs: 100,
+      maxWaitMs: 1000,
+      clock,
+      run: async (batch) => {
+        batches.push(batch);
+        if (!queue.fence(batch) || batches.length > 1) return;
+        await new Promise<void>((resolve) => {
+          unblock = resolve;
+        });
+      },
+    });
+    queue.push("conv", msg("m1"));
+    await advance(100);
+    queue.push("conv", msg("m2"));
+    expect(batches[0]?.signal.aborted).toBe(false);
+    await advance(100);
+    expect(batches).toHaveLength(1);
+    unblock();
+    await queue.idle();
+    expect(batches.map((b) => b.items.map((i) => i.id))).toEqual([["m1"], ["m2"]]);
+  });
+
+  test("a steady stream still starts a turn by the maximum wait", async () => {
+    const h = harness(1000, 3000);
+    for (let i = 0; i < 10; i++) {
+      h.queue.push("conv", msg(`m${i}`));
+      await h.advance(500);
+      if (h.started.length) break;
+    }
+    expect(h.started).toHaveLength(1);
+    expect(h.started[0]?.items.length).toBeGreaterThanOrEqual(6);
+    expect(h.started[0]?.items.length).toBeLessThanOrEqual(7);
+  });
+
+  test("conversations debounce independently and the same id is queued once", async () => {
+    const h = harness();
+    expect(h.queue.push("a", msg("x"))).toBe(true);
+    expect(h.queue.push("a", msg("x"))).toBe(false);
+    h.queue.push("b", msg("x"));
+    expect(h.queue.generation("a")).toBe(1);
+    await h.advance(1000);
+    expect(h.started.map((b) => b.key).sort()).toEqual(["a", "b"]);
+    expect(h.started[0]?.batchIdempotencyKey).not.toBe(h.started[1]?.batchIdempotencyKey);
+  });
+
+  test("a turn that fails while current answers its batch; the error goes to onError", async () => {
+    const { clock, advance } = manualClock();
+    const errors: unknown[] = [];
+    const queue = new DebounceQueue<Msg>({
+      quietMs: 10,
+      maxWaitMs: 100,
+      clock,
+      run: async () => {
+        throw new Error("model down");
+      },
+      onError: (err) => errors.push(err),
+    });
+    queue.push("conv", msg("m1"));
+    await advance(10);
+    await queue.idle();
+    expect(errors).toHaveLength(1);
+    expect(queue.pending("conv")).toEqual([]);
+  });
+
+  test("the idempotency key depends only on the conversation and the message ids", () => {
+    expect(batchIdempotencyKey("c", ["a", "b"])).toBe(batchIdempotencyKey("c", ["a", "b"]));
+    expect(batchIdempotencyKey("c", ["a", "b"])).not.toBe(batchIdempotencyKey("c", ["ab"]));
+    expect(batchIdempotencyKey("c", ["a"])).not.toBe(batchIdempotencyKey("d", ["a"]));
+  });
+
+  test("close aborts unfenced turns and stops the timers", async () => {
+    const h = harness();
+    h.queue.push("a", msg("m1"));
+    await h.advance(1000);
+    h.queue.push("b", msg("m2"));
+    h.queue.close();
+    expect(h.started[0]?.signal.aborted).toBe(true);
+    await h.queue.idle();
+    await h.advance(5000);
+    expect(h.started).toHaveLength(1);
+    expect(h.persisted).toEqual([]);
+  });
+});
