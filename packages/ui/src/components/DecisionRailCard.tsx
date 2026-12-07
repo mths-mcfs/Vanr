@@ -27,13 +27,13 @@ export function DecisionRailCard({
       <span className="vr-decision-card__rail" aria-hidden="true" />
       {(kind !== undefined || meta !== undefined) && (
         <div className="vr-decision-card__head">
-          {kind !== undefined && <p className="vr-decision-card__kind">{kind}</p>}
+          {kind !== undefined && <div className="vr-decision-card__kind">{kind}</div>}
           {meta !== undefined && <div className="vr-decision-card__meta">{meta}</div>}
         </div>
       )}
-      <p className="vr-decision-card__title" id={titleId}>
+      <div className="vr-decision-card__title" id={titleId}>
         {title}
-      </p>
+      </div>
       {children !== undefined && <div className="vr-decision-card__body">{children}</div>}
       {actions !== undefined && <div className="vr-decision-card__actions">{actions}</div>}
     </article>

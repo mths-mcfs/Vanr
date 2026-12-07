@@ -298,7 +298,7 @@ export const ptBR: Copy = {
     decision: {
       kind: "Lacuna de conhecimento",
       title: "Um cliente pode receber reembolso depois de 30 dias?",
-      body: "Nenhuma regra da wiki do Financeiro cobre reembolso fora do prazo. A sua resposta vira a regra.",
+      body: "Nenhuma regra da wiki do Financeiro cobre reembolso fora do prazo. Decida só este caso ou salve a sua resposta como regra.",
       decideButton: "Decidir",
       deferButton: "Perguntar ao Financeiro",
       approvalKind: "Aprovação",

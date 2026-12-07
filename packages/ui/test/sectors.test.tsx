@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { renderToString } from "react-dom/server";
-import { CoverageBar, coverageShares, DecisionRailCard, EffectScaleBar, SectorBadge } from "../src/index.ts";
+import {
+  CoverageBar,
+  coverageShares,
+  DecisionRailCard,
+  EffectScaleBar,
+  type KillSwitchToggleProps,
+  SectorBadge,
+} from "../src/index.ts";
 import { sectorCases } from "./sectorCases.tsx";
 
 describe("sector and decision primitives render without warnings", () => {
@@ -87,7 +94,18 @@ test("a decision card is named by its title", () => {
   const html = renderToString(<DecisionRailCard title="Approve the payout" />);
   const labelledBy = html.match(/<article aria-labelledby="([^"]+)"/)?.[1];
   expect(labelledBy).toBeDefined();
-  expect(html).toContain(`id="${labelledBy}">Approve the payout</p>`);
+  expect(html).toContain(`id="${labelledBy}">Approve the payout</div>`);
   expect(html).not.toContain("vr-decision-card__head");
   expect(html).not.toContain("vr-decision-card__actions");
+});
+
+test("a decision card names itself after a heading passed as its title", () => {
+  const html = renderToString(<DecisionRailCard title={<h2>Approve the payout</h2>} />);
+  const labelledBy = html.match(/<article aria-labelledby="([^"]+)"/)?.[1];
+  expect(html).toContain(`id="${labelledBy}"><h2>Approve the payout</h2></div>`);
+});
+
+test("the kill switch takes no asChild, so its control is always its own button", () => {
+  const takesAsChild: "asChild" extends keyof KillSwitchToggleProps ? true : false = false;
+  expect(takesAsChild).toBe(false);
 });

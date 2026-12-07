@@ -238,6 +238,28 @@ if (process.env.VANR_DOM_TEST !== "1") {
     expect(word()).toBe("Running");
   });
 
+  test("a disabled kill switch stays a native button and ignores clicks", async () => {
+    const changes: boolean[] = [];
+    await act(() =>
+      root.render(
+        <KillSwitchToggle
+          label="Finance"
+          paused={false}
+          disabled
+          onPausedChange={(next) => changes.push(next)}
+          stateLabels={{ running: "Running", paused: "Paused" }}
+        />,
+      ),
+    );
+    const control = container.querySelector<HTMLButtonElement>('[role="switch"]');
+    expect(control?.tagName).toBe("BUTTON");
+    expect(control?.disabled).toBe(true);
+    await act(() => control?.click());
+    await act(() => container.querySelector("label")?.click());
+    expect(changes).toEqual([]);
+    expect(control?.getAttribute("aria-checked")).toBe("true");
+  });
+
   test("a face's eyes turn to the pointer, go back when it leaves, and stay still for reduced motion", async () => {
     const look = { color: "lavanda", eyes: "oval", adornment: "none" };
     let reduced = false;

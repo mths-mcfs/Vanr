@@ -4,7 +4,7 @@ import { cx } from "../internal/cx.ts";
 
 export type KillSwitchToggleProps = Omit<
   ComponentPropsWithRef<typeof SwitchPrimitive.Root>,
-  "children" | "checked" | "defaultChecked" | "onCheckedChange"
+  "asChild" | "children" | "checked" | "defaultChecked" | "onCheckedChange"
 > & {
   /** Visible label: what the switch stops, such as the sector's name. */
   label: ReactNode;

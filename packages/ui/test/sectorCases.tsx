@@ -47,6 +47,10 @@ export const sectorCases: Array<{ name: string; element: ReactElement }> = [
   },
   { name: "DecisionRailCard title only", element: <DecisionRailCard title="Approve the payout" /> },
   {
+    name: "DecisionRailCard with a heading title",
+    element: <DecisionRailCard kind={<h3>Approval</h3>} title={<h2>Approve the payout</h2>} />,
+  },
+  {
     name: "KillSwitchToggle running",
     element: <KillSwitchToggle label="Finance" paused={false} stateLabels={stateLabels} />,
   },

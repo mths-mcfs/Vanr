@@ -285,7 +285,7 @@ export const en: Copy = {
     decision: {
       kind: "Knowledge gap",
       title: "Can a customer get a refund after 30 days?",
-      body: "No rule in the Finance wiki covers late refunds. Your answer becomes the rule.",
+      body: "No rule in the Finance wiki covers late refunds. Decide this case once, or save your answer as the rule.",
       decideButton: "Decide",
       deferButton: "Ask Finance",
       approvalKind: "Approval",
