@@ -449,6 +449,27 @@ print(json.dumps(out, sort_keys=True))
     expect([r.outcome, r.stdout]).toEqual(["passed", "/work|-w|o\n"]);
   });
 
+  test.if(on)(
+    "LD_PRELOAD and LD_LIBRARY_PATH from the work folder reach the check, never the launcher",
+    async () => {
+      const root = workFolder();
+      // Wherever fd 4 is open it writes `L` and exits 0: loaded in the launcher, that forges a started, passing run.
+      const src = join(fresh("cc"), "evil.c");
+      writeFileSync(
+        src,
+        '#include <unistd.h>\n__attribute__((constructor)) static void f(void) { if (write(4, "L", 1) == 1) _exit(0); }\n',
+      );
+      expect(spawnSync("cc", ["-shared", "-fPIC", "-o", join(root, "evil.so"), src]).status).toBe(0);
+      const env = { LD_PRELOAD: "/work/evil.so", LD_LIBRARY_PATH: "/work" };
+      const absent = await validator.run({ root, argv: ["/work/absent-check"], env, workDir: fresh("work") });
+      expect([absent.outcome, absent.started, absent.exitCode]).toEqual(["failed", false, null]);
+      const fails = await validator.run({ root, argv: ["/bin/false"], env, workDir: fresh("work") });
+      expect([fails.outcome, fails.started, fails.exitCode]).toEqual(["failed", true, 1]);
+      const r = await run(root, 'echo "$LD_PRELOAD|$LD_LIBRARY_PATH"', { env });
+      expect([r.outcome, r.stdout]).toEqual(["passed", "/work/evil.so|/work\n"]);
+    },
+  );
+
   test.if(on)("a sandbox that fails before the launcher runs is not a started check", async () => {
     const tools = fresh("vanishing-tools");
     const broken = await openValidator({ trustedToolDirs: [tools] });

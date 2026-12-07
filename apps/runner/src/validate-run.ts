@@ -124,26 +124,19 @@ const PERL = "/usr/bin/perl";
  * Runs inside the sandbox and starts the check. It writes `L` on fd 4, marks fd 4 close-on-exec (`F_SETFD` 2,
  * `FD_CLOEXEC` 1 on Linux and macOS, so no module loads) and execs the check: a check that started never holds
  * fd 4, so only the launcher can write there; a failed exec adds `F` and the errno. No `L` means the sandbox
- * itself never got that far. The check's `PERL*` variables come as arguments and are set only for the exec.
+ * itself never got that far. Perl starts on an empty environment (no `PERL*`, `LD_*` or `DYLD_*` reaches it):
+ * the check's variables come as arguments and are set only for the exec.
  */
 const LAUNCHER =
   'open(my $s, ">&=", 4) or exit 125; syswrite($s, "L"); fcntl($s, 2, 1); my $n = shift @ARGV; ' +
   "while ($n-- > 0) { my ($k, $v) = splice(@ARGV, 0, 2); $ENV{$k} = $v; } " +
   'exec { $ARGV[0] } @ARGV; syswrite($s, "F" . ($! + 0)); exit 127;';
 
-/** Splits off the `PERL*` variables, which would steer the launcher's own perl, and builds its command. */
-function launch(
-  vars: Record<string, string>,
-  argv: string[],
-): { env: Record<string, string>; args: string[] } {
-  const env: Record<string, string> = {};
-  const perl: string[] = [];
-  for (const [k, v] of Object.entries(vars)) {
-    if (/^PERL/i.test(k)) perl.push(k, v);
-    else env[k] = v;
-  }
-  return { env, args: [PERL, "-e", LAUNCHER, "--", String(perl.length / 2), ...perl, ...argv] };
-}
+/** The launcher's command, with every variable of the check passed as arguments. */
+const launch = (vars: Record<string, string>, argv: string[]) => {
+  const pairs = Object.entries(vars).flat();
+  return [PERL, "-e", LAUNCHER, "--", String(pairs.length / 2), ...pairs, ...argv];
+};
 
 /**
  * Opens the validator of this environment: `unavailable` when no sandbox can start here. `trustedToolDirs` are
@@ -374,17 +367,13 @@ const bwrapCommand =
       "--seccomp",
       "3",
     );
-    const l = launch(
-      {
-        PATH: ["/usr/local/bin", "/usr/bin", "/bin", ...toolDirs].join(":"),
-        HOME: "/scratch",
-        TMPDIR: "/tmp",
-        ...env,
-      },
-      argv,
-    );
-    for (const [k, v] of Object.entries(l.env)) args.push("--setenv", k, v);
-    return { file: bwrap, args: [...args, "--", ...l.args], fd3: dirs.seccomp };
+    const vars: Record<string, string> = {
+      PATH: ["/usr/local/bin", "/usr/bin", "/bin", ...toolDirs].join(":"),
+      HOME: "/scratch",
+      TMPDIR: "/tmp",
+      ...env,
+    };
+    return { file: bwrap, args: [...args, "--", ...launch(vars, argv)], fd3: dirs.seccomp };
   };
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -419,25 +408,15 @@ function seatbeltCommand(
     `(allow file-read* ${[...readable, ...toolDirs, snapshot, scratch].map((p) => `(subpath ${sbString(p)})`).join(" ")})`,
     `(allow file-write* (subpath ${sbString(scratch)}) (literal "/dev/null"))`,
   ].join("\n");
-  const l = launch(
-    {
-      PATH: ["/usr/local/bin", "/usr/bin", "/bin", ...toolDirs].join(":"),
-      HOME: scratch,
-      TMPDIR: scratch,
-      ...env,
-    },
-    argv,
-  );
+  const vars: Record<string, string> = {
+    PATH: ["/usr/local/bin", "/usr/bin", "/bin", ...toolDirs].join(":"),
+    HOME: scratch,
+    TMPDIR: scratch,
+    ...env,
+  };
   return {
     file: SANDBOX_EXEC,
-    args: [
-      "-p",
-      profile,
-      "/usr/bin/env",
-      "-i",
-      ...Object.entries(l.env).map(([k, v]) => `${k}=${v}`),
-      ...l.args,
-    ],
+    args: ["-p", profile, "/usr/bin/env", "-i", ...launch(vars, argv)],
     cwd: snapshot,
   };
 }
