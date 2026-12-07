@@ -2837,6 +2837,37 @@
     line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
   }
+
+  .work-graph--editable .work-graph__start {
+    position: absolute;
+    inset: 0;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--vr-space-3);
+    pointer-events: none;
+  }
+
+  .work-graph--editable .work-graph__start-title {
+    margin: 0 0 var(--vr-space-3);
+    padding: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-graph--editable .work-graph__start-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--vr-space-2);
+    pointer-events: auto;
+  }
 }
 
 /* Outside @layer vanr.app: overrides @layer xyflow shipped by @xyflow/react/dist/base.css with 100% #193 tokens. */
@@ -2882,6 +2913,31 @@
   border-radius: var(--vr-radius-pill);
   background-color: var(--vr-line-control);
   opacity: 0;
+}
+
+.work-graph--editable .react-flow__node {
+  cursor: grab;
+}
+
+.work-graph--editable .react-flow__node.dragging {
+  cursor: grabbing;
+}
+
+.work-graph--editable .react-flow__handle.work-graph__handle.connectable {
+  width: 10px;
+  height: 10px;
+  background-color: var(--vr-accent);
+  cursor: crosshair;
+  opacity: 0.45;
+}
+
+.work-graph--editable .react-flow__node:hover .react-flow__handle.work-graph__handle.connectable,
+.work-graph--editable .react-flow__node:focus-visible .react-flow__handle.work-graph__handle.connectable,
+.work-graph--editable .react-flow__node.selected .react-flow__handle.work-graph__handle.connectable,
+.work-graph--editable .react-flow__handle.work-graph__handle.connectingfrom,
+.work-graph--editable .react-flow__handle.work-graph__handle.connectingto,
+.work-graph--editable .react-flow__handle.work-graph__handle.clickconnecting {
+  opacity: 1;
 }
 
 .work-graph .react-flow__edge-text {

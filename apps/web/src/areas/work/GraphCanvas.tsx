@@ -1,14 +1,17 @@
 // Lazy-loaded interactive graph canvas built on @xyflow/react and @dagrejs/dagre, styled strictly
 // with Vanr #193 design tokens. Supports both automatic Dagre layout (Assignments, Routines, Debates)
-// and preserved coordinates (JSON Canvas 1.0 .canvas previews).
+// and preserved coordinates (JSON Canvas 1.0 .canvas previews). With `editable` it becomes a
+// controlled step-graph editor: the parent owns the graph and gets every edit through `onGraphChange`.
 import dagre from "@dagrejs/dagre";
 import {
   Background,
   BackgroundVariant,
+  type Connection,
   type Edge,
   Handle,
   MarkerType,
   type Node,
+  type NodeChangeset,
   type NodeProps,
   type NodeTypes,
   Panel,
@@ -16,10 +19,11 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  type XYPosition,
 } from "@xyflow/react";
 import "@xyflow/react/dist/base.css";
 import { AgentSigil, Avatar, Button, Chip } from "@vanr/ui";
-import { ExternalLink, Maximize2, Minus, Plus, X } from "lucide-react";
+import { ExternalLink, Maximize2, Minus, Plus, Redo2, Trash2, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import "../../styles/work.css";
@@ -98,6 +102,31 @@ export interface GraphEdgeInput {
 
 export type GraphLayoutMode = "dagre" | "preserved";
 export type GraphDirection = "LR" | "TB";
+
+export interface GraphPaletteItem {
+  /** Prefix of the ids given to new nodes of this kind (`<kind>-1`, `<kind>-2`, ...). */
+  kind: string;
+  label: string;
+  data: GraphCardNodeData;
+}
+
+export interface GraphEditLabels {
+  addFirst: string;
+  toolbar: string;
+  undo: string;
+  redo: string;
+  remove: string;
+}
+
+export interface GraphEditConfig {
+  palette: readonly GraphPaletteItem[];
+  labels: GraphEditLabels;
+  /**
+   * Receives the whole next graph after every edit, undo and redo. Every node carries its position,
+   * so feeding the graph back keeps the layout the person sees.
+   */
+  onGraphChange: (nodes: GraphNodeInput[], edges: GraphEdgeInput[]) => void;
+}
 
 const DEFAULT_WIDTH = 248;
 const DEFAULT_HEIGHT = 112;
@@ -251,7 +280,57 @@ export function buildFlowEdges(
   });
 }
 
-function CardHandles() {
+/** Whether an edge source -> target keeps the graph a DAG without self-loops or duplicate edges. */
+export function canConnect(edges: readonly GraphEdgeInput[], source: string, target: string): boolean {
+  if (source === target) return false;
+  const next = new Map<string, string[]>();
+  for (const edge of edges) {
+    if (edge.source === source && edge.target === target) return false;
+    next.set(edge.source, [...(next.get(edge.source) ?? []), edge.target]);
+  }
+  const seen = new Set<string>();
+  const stack = [target];
+  for (let id = stack.pop(); id !== undefined; id = stack.pop()) {
+    if (id === source) return false;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    stack.push(...(next.get(id) ?? []));
+  }
+  return true;
+}
+
+function freshId(prefix: string, taken: ReadonlySet<string>): string {
+  let n = 1;
+  while (taken.has(`${prefix}-${n}`)) n++;
+  return `${prefix}-${n}`;
+}
+
+function handleSide(
+  handle: string | null | undefined,
+  type: "source" | "target",
+): GraphHandleSide | undefined {
+  return HANDLE_SIDES.find(({ side }) => handle === `${type}-${side}`)?.side;
+}
+
+/** Where a new node goes: one rank past the last node in the flow direction, or the origin. */
+function nextNodePosition(nodes: readonly Node[], direction: GraphDirection): XYPosition {
+  if (nodes.length === 0) return { x: 0, y: 0 };
+  const extent = (node: Node) =>
+    direction === "LR"
+      ? node.position.x + Number(node.style?.width ?? DEFAULT_WIDTH)
+      : node.position.y + Number(node.style?.height ?? DEFAULT_HEIGHT);
+  const last = nodes.reduce((far, node) => (extent(node) > extent(far) ? node : far));
+  return direction === "LR"
+    ? { x: extent(last) + 64, y: last.position.y }
+    : { x: last.position.x, y: extent(last) + 64 };
+}
+
+function isTextEntry(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || target.closest("input, textarea, select") !== null;
+}
+
+function CardHandles({ connectable }: { connectable: boolean }) {
   return (
     <>
       {HANDLE_SIDES.map(({ side, position }) => (
@@ -261,7 +340,7 @@ function CardHandles() {
           type="source"
           position={position}
           className="work-graph__handle"
-          isConnectable={false}
+          isConnectable={connectable}
         />
       ))}
       {HANDLE_SIDES.map(({ side, position }) => (
@@ -271,14 +350,14 @@ function CardHandles() {
           type="target"
           position={position}
           className="work-graph__handle"
-          isConnectable={false}
+          isConnectable={connectable}
         />
       ))}
     </>
   );
 }
 
-function VanrCardNode({ data, selected }: NodeProps<Node<GraphCardNodeData>>) {
+function VanrCardNode({ data, selected, isConnectable }: NodeProps<Node<GraphCardNodeData>>) {
   return (
     <div
       className="work-graph__node"
@@ -287,7 +366,7 @@ function VanrCardNode({ data, selected }: NodeProps<Node<GraphCardNodeData>>) {
       data-selected={selected ? "true" : undefined}
       data-unavailable={data.unavailable ? "true" : undefined}
     >
-      <CardHandles />
+      <CardHandles connectable={isConnectable} />
       {(data.eyebrow !== undefined || data.badge !== undefined) && (
         <div className="work-graph__node-top">
           {data.eyebrow !== undefined && <span className="work-graph__eyebrow">{data.eyebrow}</span>}
@@ -316,14 +395,14 @@ function VanrCardNode({ data, selected }: NodeProps<Node<GraphCardNodeData>>) {
   );
 }
 
-function VanrGroupNode({ data, selected }: NodeProps<Node<GraphCardNodeData>>) {
+function VanrGroupNode({ data, selected, isConnectable }: NodeProps<Node<GraphCardNodeData>>) {
   return (
     <div
       className="work-graph__group"
       data-tone={data.tone ?? "neutral"}
       data-selected={selected ? "true" : undefined}
     >
-      <CardHandles />
+      <CardHandles connectable={isConnectable} />
       {data.title !== "" && <span className="work-graph__group-label">{data.title}</span>}
     </div>
   );
@@ -377,6 +456,78 @@ export interface GraphCanvasProps {
   direction?: GraphDirection;
   emptyLabel?: string;
   className?: string;
+  /** Turns the canvas into a controlled editor; without it the graph is read-only. */
+  editable?: GraphEditConfig;
+}
+
+interface GraphSnapshot {
+  nodes: GraphNodeInput[];
+  edges: GraphEdgeInput[];
+}
+
+const NO_MOVES: ReadonlyMap<string, XYPosition> = new Map();
+
+function EditToolbar({
+  config,
+  showPalette,
+  canUndo,
+  canRedo,
+  canRemove,
+  onAdd,
+  onUndo,
+  onRedo,
+  onRemove,
+}: {
+  config: GraphEditConfig;
+  showPalette: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  canRemove: boolean;
+  onAdd: (item: GraphPaletteItem) => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onRemove: () => void;
+}) {
+  return (
+    <Panel position="top-left" className="work-graph__controls">
+      <div className="work-graph__toolbar" role="toolbar" aria-label={config.labels.toolbar}>
+        {showPalette &&
+          config.palette.map((item) => (
+            <Button key={item.kind} size="sm" variant="ghost" onClick={() => onAdd(item)}>
+              <Plus size={14} aria-hidden="true" />
+              {item.label}
+            </Button>
+          ))}
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={config.labels.undo}
+          disabled={!canUndo}
+          onClick={onUndo}
+        >
+          <Undo2 size={14} aria-hidden="true" />
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={config.labels.redo}
+          disabled={!canRedo}
+          onClick={onRedo}
+        >
+          <Redo2 size={14} aria-hidden="true" />
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={config.labels.remove}
+          disabled={!canRemove}
+          onClick={onRemove}
+        >
+          <Trash2 size={14} aria-hidden="true" />
+        </Button>
+      </div>
+    </Panel>
+  );
 }
 
 function GraphCanvasInner({
@@ -387,21 +538,65 @@ function GraphCanvasInner({
   direction = "LR",
   emptyLabel,
   className,
+  editable,
 }: GraphCanvasProps) {
   const t = useMessages("work");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [history, setHistory] = useState<{ past: GraphSnapshot[]; future: GraphSnapshot[] }>({
+    past: [],
+    future: [],
+  });
   const graphRef = useRef<HTMLDivElement>(null);
 
-  const flowNodes = useMemo(
-    () => (layout === "preserved" ? layoutPreserved(nodes) : layoutWithDagre(nodes, edges, direction)),
-    [nodes, edges, layout, direction],
-  );
+  const isEditable = editable !== undefined;
+  const flowNodes = useMemo(() => {
+    if (layout === "preserved") return layoutPreserved(nodes);
+    const laid = layoutWithDagre(nodes, edges, direction);
+    if (!isEditable) return laid;
+    return laid.map((node, index) => {
+      const saved = nodes[index]?.position;
+      return saved === undefined ? node : { ...node, position: saved };
+    });
+  }, [nodes, edges, layout, direction, isEditable]);
   const flowEdges = useMemo(() => buildFlowEdges(edges, layout, direction), [edges, layout, direction]);
+
+  const [moved, setMoved] = useState({ from: flowNodes, at: NO_MOVES });
+  const moves = moved.from === flowNodes ? moved.at : NO_MOVES;
+
+  const shownNodes = useMemo(
+    () =>
+      !isEditable
+        ? flowNodes
+        : flowNodes.map((node) => ({
+            ...node,
+            position: moves.get(node.id) ?? node.position,
+            selected: node.id === selectedId,
+          })),
+    [isEditable, flowNodes, moves, selectedId],
+  );
+  const shownEdges = useMemo(
+    () =>
+      !isEditable
+        ? flowEdges
+        : flowEdges.map((edge) =>
+            edge.id === selectedEdgeId
+              ? {
+                  ...edge,
+                  selected: true,
+                  style: { ...edge.style, stroke: "var(--vr-focus)", strokeWidth: 2.5 },
+                }
+              : edge,
+          ),
+    [isEditable, flowEdges, selectedEdgeId],
+  );
 
   const selectedNode = useMemo(
     () => (selectedId === null ? null : (nodes.find((node) => node.id === selectedId) ?? null)),
     [nodes, selectedId],
   );
+  const selectedEdge =
+    selectedEdgeId === null ? null : (edges.find((edge) => edge.id === selectedEdgeId) ?? null);
 
   // Intercept Escape in window capture phase while the inspector is open so it closes the inspector
   // before reaching document-level capture listeners (e.g. Radix Dialog in Drive Preview).
@@ -432,6 +627,7 @@ function GraphCanvasInner({
   }, [selectedNode]);
 
   const handleNodeClick = useCallback((_: React.MouseEvent, node: Node<GraphCardNodeData>) => {
+    setSelectedEdgeId(null);
     setSelectedId(node.id);
   }, []);
 
@@ -447,38 +643,189 @@ function GraphCanvasInner({
     }
   }, []);
 
-  if (nodes.length === 0) {
+  if (nodes.length === 0 && !isEditable) {
     return <p className="page__muted">{emptyLabel ?? t("graph.empty")}</p>;
   }
 
+  const current = (): GraphSnapshot => {
+    const at = new Map(flowNodes.map((node) => [node.id, node.position]));
+    return {
+      nodes: nodes.map((node) => ({ ...node, position: at.get(node.id) ?? { x: 0, y: 0 } })),
+      edges: [...edges],
+    };
+  };
+
+  const commit = (before: GraphSnapshot, next: GraphSnapshot) => {
+    setHistory((past) => ({ past: [...past.past, before], future: [] }));
+    editable?.onGraphChange(next.nodes, next.edges);
+  };
+
+  const addNode = (item: GraphPaletteItem) => {
+    const before = current();
+    const id = freshId(item.kind, new Set(nodes.map((node) => node.id)));
+    const node: GraphNodeInput = { id, data: item.data, position: nextNodePosition(flowNodes, direction) };
+    commit(before, { nodes: [...before.nodes, node], edges: before.edges });
+  };
+
+  const connect = (connection: Connection) => {
+    if (!canConnect(edges, connection.source, connection.target)) return;
+    const before = current();
+    const sourceSide = handleSide(connection.sourceHandle, "source");
+    const targetSide = handleSide(connection.targetHandle, "target");
+    const edge: GraphEdgeInput = {
+      id: freshId("edge", new Set(edges.map((each) => each.id))),
+      source: connection.source,
+      target: connection.target,
+      ...(sourceSide !== undefined && { sourceSide }),
+      ...(targetSide !== undefined && { targetSide }),
+    };
+    commit(before, { nodes: before.nodes, edges: [...before.edges, edge] });
+  };
+
+  const moveNodes = (changes: NodeChangeset<Node<GraphCardNodeData>>) => {
+    const positions = changes.getByType("position");
+    if (positions.length === 0) return;
+    const before = current();
+    const canonical = new Map(before.nodes.map((node) => [node.id, node.position]));
+    const at = new Map(moves);
+    const settled = new Map<string, XYPosition>();
+    for (const { id, position, dragging } of positions) {
+      if (position === undefined) continue;
+      if (dragging === true) {
+        at.set(id, position);
+        continue;
+      }
+      at.delete(id);
+      const from = canonical.get(id);
+      if (from?.x !== position.x || from?.y !== position.y) settled.set(id, position);
+    }
+    setMoved({ from: flowNodes, at });
+    if (settled.size === 0) return;
+    commit(before, {
+      nodes: before.nodes.map((node) => ({ ...node, position: settled.get(node.id) ?? node.position })),
+      edges: before.edges,
+    });
+  };
+
+  const removeSelection = () => {
+    const before = current();
+    if (selectedNode !== null) {
+      const id = selectedNode.id;
+      setSelectedId(null);
+      commit(before, {
+        nodes: before.nodes.filter((node) => node.id !== id),
+        edges: before.edges.filter((edge) => edge.source !== id && edge.target !== id),
+      });
+    } else if (selectedEdge !== null) {
+      setSelectedEdgeId(null);
+      commit(before, {
+        nodes: before.nodes,
+        edges: before.edges.filter((edge) => edge.id !== selectedEdge.id),
+      });
+    }
+  };
+
+  const undo = () => {
+    const previous = history.past.at(-1);
+    if (previous === undefined) return;
+    setHistory({ past: history.past.slice(0, -1), future: [current(), ...history.future] });
+    editable?.onGraphChange(previous.nodes, previous.edges);
+  };
+
+  const redo = () => {
+    const [next, ...later] = history.future;
+    if (next === undefined) return;
+    setHistory({ past: [...history.past, current()], future: later });
+    editable?.onGraphChange(next.nodes, next.edges);
+  };
+
+  const handleEditKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isTextEntry(event.target)) return;
+    const key = event.key.toLowerCase();
+    const shortcut = event.metaKey || event.ctrlKey;
+    if (shortcut && (key === "z" || key === "y")) {
+      event.preventDefault();
+      if (key === "y" || event.shiftKey) redo();
+      else undo();
+    } else if (
+      (event.key === "Delete" || event.key === "Backspace") &&
+      (selectedNode ?? selectedEdge) !== null
+    ) {
+      event.preventDefault();
+      removeSelection();
+    }
+  };
+
+  const graphClass = ["work-graph", isEditable && "work-graph--editable", className]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <div
-      ref={graphRef}
-      className={className ? `work-graph ${className}` : "work-graph"}
-      data-testid="graph-canvas"
-    >
+    <div ref={graphRef} className={graphClass} data-testid="graph-canvas">
       <section className="work-graph__frame" aria-label={ariaLabel} data-grain="off">
         <ReactFlow
-          nodes={flowNodes}
-          edges={flowEdges}
+          nodes={shownNodes}
+          edges={shownEdges}
           nodeTypes={NODE_TYPES}
           fitView
           fitViewOptions={{ padding: 0.16, duration: 0 }}
           minZoom={0.2}
           maxZoom={2}
-          nodesDraggable={false}
-          nodesConnectable={false}
-          edgesFocusable={false}
+          nodesDraggable={isEditable}
+          nodesConnectable={isEditable}
+          edgesFocusable={isEditable}
           elementsSelectable
           elevateNodesOnSelect={layout !== "preserved"}
           proOptions={{ hideAttribution: true }}
           onNodeClick={handleNodeClick}
-          onKeyDown={handleFlowKeyDown}
-          onPaneClick={() => setSelectedId(null)}
+          onKeyDown={(event) => {
+            handleFlowKeyDown(event);
+            if (isEditable) handleEditKeyDown(event);
+          }}
+          onPaneClick={() => {
+            setSelectedId(null);
+            setSelectedEdgeId(null);
+          }}
+          {...(isEditable && {
+            deleteKeyCode: null,
+            onNodesChange: moveNodes,
+            onConnect: connect,
+            isValidConnection: (connection) => canConnect(edges, connection.source, connection.target),
+            onEdgeClick: (_, edge) => {
+              setSelectedId(null);
+              setSelectedEdgeId(edge.id);
+            },
+          })}
         >
           <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
           <GraphToolbar />
+          {editable !== undefined && (
+            <EditToolbar
+              config={editable}
+              showPalette={nodes.length > 0}
+              canUndo={history.past.length > 0}
+              canRedo={history.future.length > 0}
+              canRemove={(selectedNode ?? selectedEdge) !== null}
+              onAdd={addNode}
+              onUndo={undo}
+              onRedo={redo}
+              onRemove={removeSelection}
+            />
+          )}
         </ReactFlow>
+        {editable !== undefined && nodes.length === 0 && (
+          <fieldset className="work-graph__start">
+            <legend className="work-graph__start-title">{editable.labels.addFirst}</legend>
+            <div className="work-graph__start-actions">
+              {editable.palette.map((item) => (
+                <Button key={item.kind} size="sm" onClick={() => addNode(item)}>
+                  <Plus size={14} aria-hidden="true" />
+                  {item.label}
+                </Button>
+              ))}
+            </div>
+          </fieldset>
+        )}
       </section>
       {selectedNode !== null && (
         <aside
