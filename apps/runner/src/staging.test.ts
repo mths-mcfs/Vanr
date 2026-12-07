@@ -1,10 +1,13 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -180,7 +183,7 @@ describe("staging", () => {
     expect(reopened.promote().status).toBe("promoted");
   });
 
-  test("a write that landed but whose record did not is recognized by its content", () => {
+  test("a write that landed but whose record did not is recognized by the inode its intent named", () => {
     const { target, ws } = setup();
     stageAll(ws);
     spawnSync(process.execPath, [
@@ -232,5 +235,202 @@ describe("staging", () => {
     expect(statSync(join(target, "a.txt")).mode & 0o777).toBe(0o640);
     expect(statSync(join(target, "tool.sh")).mode & 0o777).toBe(0o755);
     ws.discard();
+  });
+});
+
+/** Promotes in a child process that SIGKILLs itself right after `path` is reported. */
+function crashAfter(ws: StagingWorkspace, path: string) {
+  const r = spawnSync(process.execPath, [
+    "-e",
+    `const { StagingWorkspace } = await import(${JSON.stringify(join(import.meta.dir, "staging.ts"))});
+     StagingWorkspace.open(${JSON.stringify(ws.dir)}).promote({
+       progress: (s) => { if (s.path === ${JSON.stringify(path)}) process.kill(process.pid, "SIGKILL"); },
+     });`,
+  ]);
+  expect(r.signal).toBe("SIGKILL");
+}
+
+const journalOf = (ws: StagingWorkspace) => join(ws.dir, "journal.jsonl");
+const records = (ws: StagingWorkspace) =>
+  readFileSync(journalOf(ws), "utf8")
+    .trimEnd()
+    .split("\n")
+    .map((l) => JSON.parse(l) as { t: string; i?: number });
+const scratchLeft = (target: string) =>
+  readdirSync(target, { recursive: true }).filter((f) => String(f).includes(".vanr-staging-"));
+
+describe("staging under faults", () => {
+  test("a journal write failing right after a change landed rolls that change back too", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    const real = fs.writeSync;
+    const spy = spyOn(fs, "writeSync").mockImplementation(((
+      fd: number,
+      buf: Uint8Array,
+      ...rest: never[]
+    ) => {
+      if (Buffer.from(buf).includes('"t":"done","i":1')) throw new Error("EIO");
+      return (real as (...a: unknown[]) => number)(fd, buf, ...rest);
+    }) as typeof fs.writeSync);
+    let r: ReturnType<StagingWorkspace["promote"]>;
+    try {
+      r = ws.promote();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(r.status).toBe("rolled_back");
+    expect(r.conflicts[0]).toMatchObject({ path: "b.txt", reason: "io_error" });
+    expect(r.rolledBack).toEqual(["b.txt", "a.txt"]);
+    expect(untouched(target)).toEqual(ORIGINAL);
+    expect(ws.recover()).toBeNull();
+    expect(scratchLeft(target)).toEqual([]);
+  });
+
+  test("short journal writes are completed, and a torn tail is cut before the next record", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    const real = fs.writeSync;
+    const spy = spyOn(fs, "writeSync").mockImplementation(((
+      fd: number,
+      buf: Uint8Array,
+      off?: number | null,
+      len?: number | null,
+      pos?: number | null,
+    ) => {
+      const from = off ?? 0;
+      const want = len ?? buf.byteLength - from;
+      return real(fd, buf, from, Math.max(1, Math.floor(want / 2)), pos ?? null);
+    }) as typeof fs.writeSync);
+    try {
+      expect(ws.promote().status).toBe("promoted");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(
+      records(ws)
+        .map((r) => r.t)
+        .at(-1),
+    ).toBe("end");
+    expect(ws.recover()).toBeNull();
+
+    const { target: t2, ws: w2 } = setup();
+    stageAll(w2);
+    crashAfter(w2, "b.txt");
+    fs.appendFileSync(journalOf(w2), `{"t":"undo","i":1,"torn":"${"x".repeat(200)}`);
+    expect(StagingWorkspace.open(w2.dir).recover()?.status).toBe("rolled_back");
+    expect(records(w2).at(-1) as unknown).toEqual({ t: "end", status: "rolled_back" });
+    expect(untouched(t2)).toEqual(ORIGINAL);
+    expect(untouched(target)).toEqual({ a: "a2\n", b: "b2\n", c: "c2\n", old: null, added: "added\n" });
+  });
+
+  test("a progress callback that throws rolls back what was promoted", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    const r = ws.promote({
+      progress: (step) => {
+        if (step.path === "b.txt") throw new Error("listener broke");
+      },
+    });
+    expect(r.status).toBe("rolled_back");
+    expect(r.conflicts[0]).toMatchObject({ path: "b.txt", reason: "interrupted" });
+    expect(untouched(target)).toEqual(ORIGINAL);
+  });
+
+  test("recovery removes the folders an addition created, even when its done record was torn", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    crashAfter(ws, "new/dir/added.txt");
+    const lines = readFileSync(journalOf(ws), "utf8").trimEnd().split("\n");
+    expect(JSON.parse(lines.at(-1) as string)).toMatchObject({ t: "done", i: 3 });
+    writeFileSync(journalOf(ws), `${lines.slice(0, -1).join("\n")}\n{"t":"don`);
+    const r = StagingWorkspace.open(ws.dir).recover();
+    expect(r?.status).toBe("rolled_back");
+    expect(untouched(target)).toEqual(ORIGINAL);
+    expect(existsSync(join(target, "new"))).toBe(false);
+  });
+
+  test("recovery never takes a file it cannot prove is the runner's: same content by someone else stays", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    crashAfter(ws, "b.txt");
+    writeFileSync(join(target, "b.tmp"), "b2\n");
+    renameSync(join(target, "b.tmp"), join(target, "b.txt"));
+    const r = StagingWorkspace.open(ws.dir).recover();
+    expect(r?.status).toBe("rolled_back_partial");
+    expect(r?.conflicts.map((c) => [c.path, c.phase, c.reason])).toEqual([
+      ["", "commit", "interrupted"],
+      ["b.txt", "rollback", "modified"],
+    ]);
+    expect(untouched(target)).toEqual({ ...ORIGINAL, b: "b2\n" });
+  });
+
+  test("undo steps replay cleanly after a crash between a restore and its undo record", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    crashAfter(ws, "c.txt");
+    const before = readFileSync(journalOf(ws), "utf8");
+    expect(StagingWorkspace.open(ws.dir).recover()?.status).toBe("rolled_back");
+    writeFileSync(journalOf(ws), before);
+    const again = StagingWorkspace.open(ws.dir).recover();
+    expect(again?.status).toBe("rolled_back");
+    expect(again?.rolledBack).toEqual([]);
+    expect(untouched(target)).toEqual(ORIGINAL);
+    expect(scratchLeft(target)).toEqual([]);
+  });
+
+  test("a file that appears at an addition's path during the promote is kept: conflicted", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    const r = ws.promote({
+      progress: (step) => {
+        if (step.path !== "c.txt") return;
+        mkdirSync(join(target, "new/dir"), { recursive: true });
+        writeFileSync(join(target, "new/dir/added.txt"), "theirs\n");
+      },
+    });
+    expect(r.status).toBe("conflicted");
+    expect(r.conflicts.map((c) => [c.path, c.phase, c.reason])).toEqual([
+      ["new/dir/added.txt", "commit", "appeared"],
+    ]);
+    expect(untouched(target)).toEqual({ ...ORIGINAL, added: "theirs\n" });
+  });
+
+  test("a second handle cannot recover while a promote is running", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    let refused = "";
+    const r = ws.promote({
+      progress: (step) => {
+        if (step.path !== "a.txt") return;
+        try {
+          StagingWorkspace.open(ws.dir).recover();
+        } catch (err) {
+          refused = (err as Error).message;
+        }
+      },
+    });
+    expect(refused).toContain("busy");
+    expect(r.status).toBe("promoted");
+    expect(untouched(target)).toEqual({ a: "a2\n", b: "b2\n", c: "c2\n", old: null, added: "added\n" });
+  });
+
+  test("a secret across lines is masked in the diff before it is split into lines", () => {
+    const { ws } = setup();
+    const pem = "-----BEGIN KEY-----\nAAAASECRETLINE1\nBBBBSECRETLINE2\n-----END KEY-----";
+    ws.write("a.txt", `a1\n${pem}\n`);
+    const diff = ws.diff([[pem, "[secret PEM]"]]);
+    expect(diff).not.toContain("SECRETLINE");
+    expect(diff).toContain("+[secret PEM]\n");
+  });
+
+  test("an addition under a path that became a file is a preflight conflict, not a crash", () => {
+    const { target, ws } = setup();
+    ws.write("parent/child.txt", "x");
+    writeFileSync(join(target, "parent"), "a file now");
+    const r = ws.promote();
+    expect(r.status).toBe("conflicted");
+    expect(r.conflicts.map((c) => [c.path, c.phase, c.reason])).toEqual([
+      ["parent/child.txt", "preflight", "invalid_file"],
+    ]);
   });
 });

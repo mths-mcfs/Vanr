@@ -18,7 +18,7 @@ import { forceRemoveTree } from "./code-mode/fs-safe";
 import { which } from "./jobs";
 import { defaultPolicyContext, fsPolicy } from "./sandbox";
 import { realSandbox } from "./testing/sandbox";
-import { openValidator, seccompFilter, takeSnapshot, type ValidateRunInput } from "./validate-run";
+import { execute, openValidator, seccompFilter, takeSnapshot, type ValidateRunInput } from "./validate-run";
 
 setDefaultTimeout(30_000);
 
@@ -47,7 +47,8 @@ function workFolder(): string {
   mkdirSync(join(root, ".git"));
   writeFileSync(join(root, ".git/config"), `[remote "origin"]\n\turl = https://x:${SECRET}@example.com/r\n`);
   symlinkSync("a.txt", join(root, "inner-link"));
-  symlinkSync("/etc/hostname", join(root, "outer-link"));
+  writeFileSync(join(base, "outside.txt"), "outside");
+  symlinkSync(join(base, "outside.txt"), join(root, "outer-link"));
   symlinkSync(".secrets/api.key", join(root, "secret-link"));
   spawnSync("mkfifo", [join(root, "pipe")]);
   return root;
@@ -136,6 +137,21 @@ describe("snapshot", () => {
     expect(takeSnapshot(root, join(fresh("snap"), "s"), snapshotOpts).sha256).not.toBe(a.sha256);
   });
 
+  test("a link through a folder link keeps the target the filesystem gives it", () => {
+    const root = fresh("links");
+    mkdirSync(join(root, "a/b"), { recursive: true });
+    writeFileSync(join(root, "a/file.txt"), "nested");
+    writeFileSync(join(root, "file.txt"), "top-level");
+    symlinkSync("a/b", join(root, "dlink"));
+    symlinkSync("dlink/../file.txt", join(root, "link2"));
+    symlinkSync("missing.txt", join(root, "broken"));
+    const dest = join(fresh("snap"), "s");
+    const snap = takeSnapshot(root, dest, { secretPaths: [], secretMasks: [] });
+    expect(readFileSync(join(root, "link2"), "utf8")).toBe("nested");
+    expect(readFileSync(join(dest, "link2"), "utf8")).toBe("nested");
+    expect(snap.excluded).toEqual([{ path: "broken", reason: "symlink_unresolved" }]);
+  });
+
   test("a secret given by its absolute path through a linked root is still left out", () => {
     const root = workFolder();
     const link = join(fresh("alias"), "ws");
@@ -145,6 +161,29 @@ describe("snapshot", () => {
       secretMasks: [],
     });
     expect(snap.excluded).toContainEqual({ path: ".secrets/api.key", reason: "secret_path" });
+  });
+});
+
+describe("process lifetime", () => {
+  test("a descendant holding the output open cannot keep the run alive, and is killed with its group", async () => {
+    const pidFile = join(fresh("pid"), "sleeper");
+    const t0 = Date.now();
+    const r = await execute(
+      { file: "/bin/sh", args: ["-c", `sleep 30 & echo $! > ${pidFile}; echo done`] },
+      { timeoutMs: 20_000 },
+    );
+    expect([r.ended, r.exitCode, r.stdout]).toEqual(["exit", 0, "done\n"]);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await Bun.sleep(100);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  test("a timeout kills the whole group even when a child holds the output", async () => {
+    const t0 = Date.now();
+    const r = await execute({ file: "/bin/sh", args: ["-c", "sleep 30 & sleep 30"] }, { timeoutMs: 200 });
+    expect(r.ended).toBe("timeout");
+    expect(Date.now() - t0).toBeLessThan(5_000);
   });
 });
 
@@ -286,8 +325,14 @@ out["pair"] = b.recv(1).decode()
 print(json.dumps(out, sort_keys=True))
 `,
       );
+      const withTools = await openValidator({ trustedToolDirs: [tools] });
       try {
-        const r = await run(root, "python3 probe.py", { toolDirs: [tools] });
+        const r = await withTools.run({
+          root,
+          argv: ["python3", "probe.py"],
+          workDir: fresh("work"),
+          timeoutMs: 20_000,
+        });
         expect(r.stderr).toBe("");
         expect(JSON.parse(r.stdout)).toEqual({
           host: "socket:EPERM",
@@ -347,7 +392,42 @@ print(json.dumps(out, sort_keys=True))
   test.if(on)("folders that would bring the work folder back in are refused", async () => {
     const root = workFolder();
     await expect(run(root, "true", { workDir: join(root, "inner") })).rejects.toThrow("must not contain");
-    await expect(run(root, "true", { toolDirs: [dirname(root)] })).rejects.toThrow("outside the snapshot");
+    const wide = await openValidator({ trustedToolDirs: [dirname(root)] });
+    await expect(wide.run({ root, argv: ["true"], workDir: fresh("work") })).rejects.toThrow(
+      "outside the snapshot",
+    );
+  });
+
+  test.if(on)("a check that never started cannot pass, whatever exit code it expects", async () => {
+    const root = workFolder();
+    writeFileSync(join(root, "bad.sh"), "#!/nonexistent/interpreter\n", { mode: 0o755 });
+    for (const argv of [["/work/absent-check"], ["/work/bad.sh"]]) {
+      const r = await validator.run({
+        root,
+        argv,
+        workDir: fresh("work"),
+        assertions: [{ kind: "exit_code", equals: 1 }],
+      });
+      expect([r.outcome, r.started, r.exitCode, r.assertions[0]?.passed]).toEqual([
+        "failed",
+        false,
+        null,
+        false,
+      ]);
+    }
+  });
+
+  test.if(on)("a snapshot changed during the run fails the check even when the check passed", async () => {
+    const workDir = fresh("work");
+    const pending = validator.run({ root: workFolder(), argv: ["/bin/sh", "-c", "sleep 1"], workDir });
+    await Bun.sleep(400);
+    const runDir = readdirSync(workDir).find((d) => d.startsWith("validate-")) as string;
+    const snapshot = join(workDir, runDir, "snapshot");
+    spawnSync("chmod", ["u+w", snapshot]);
+    writeFileSync(join(snapshot, "planted.txt"), "x");
+    const r = await pending;
+    expect(r.exitCode).toBe(0);
+    expect([r.snapshot.intact, r.outcome]).toEqual([false, "failed"]);
   });
 
   describe("next to normal work", async () => {

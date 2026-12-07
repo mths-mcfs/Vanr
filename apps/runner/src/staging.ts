@@ -1,15 +1,29 @@
 // Staging: changes to a work folder go to a folder of their own first and reach the work folder only on
-// `promote`. What staging promises is per file, not all-or-nothing across files: each file is committed by an
-// atomic rename in its own folder (POSIX `rename(2)`, any local filesystem) after its revision (device, inode,
-// size, mode, SHA-256) is checked against the one staged from. Before the first write a journal on disk lists
-// every change, and each write is recorded with the revision it left. A conflict or an interruption between
-// two writes undoes the ones already made, newest first, each only while the file is still what the runner
-// wrote; a file someone changed in between is left as they made it and named in the result. A promote cut
-// short by the process dying is undone by `recover()` from the journal.
+// `promote`. The promise is per file, not all-or-nothing across files.
+//
+// Each change is committed with POSIX calls on one folder at a time (any local filesystem): the new content is
+// written and fsynced to a temporary file next to its target first, a file being replaced or deleted is moved
+// aside with `rename(2)` and checked to be the exact revision (device, inode, size, mode, SHA-256) staged from,
+// and the new file goes in with `link(2)`, which never replaces anything that appeared at the path meanwhile.
+// So a writer that does not use staging and replaces files by rename is never overwritten: its file is moved
+// back, or kept, and the change is a conflict. One that edits the file in place through a descriptor it opened
+// earlier is not fenced: an edit landing after the moved file was checked goes with the old file when the promote
+// completes, and comes back with it on rollback.
+//
+// A journal on disk, fsynced, names every change before the first write, and each change's temporary file by
+// inode before it is linked: a file at the target is the runner's only when it is that inode. A conflict or an
+// interruption undoes the changes already made, newest first; a file someone else changed is left as it is and
+// named in the result. `recover()` does the same from the journal after the process died, and every undo step
+// can run again. One promote, recover or discard at a time per staging, across processes (a lock file).
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   constants,
+  fchmodSync,
+  fstatSync,
   fsyncSync,
+  ftruncateSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -17,18 +31,18 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
-  writeFileSync,
+  unlinkSync,
   writeSync,
 } from "node:fs";
-import { isAbsolute, join, normalize, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { inside, RunnerError, real, realExisting } from "./access";
 import {
   atomicWriteFileSafe,
-  ConcurrentFileConflictError,
   ensureParentDirsSafe,
   type FileRevision,
   fileModeBits,
   forceRemoveTree,
+  openDirectorySafe,
   openRegularFileSafe,
   readBoundedFromFd,
   revisionsEqual,
@@ -36,7 +50,7 @@ import {
   sha256Hex,
   unlinkVerifiedFileSafe,
 } from "./code-mode/fs-safe";
-import { maskSecrets } from "./secrets";
+import { maskBytes, maskSecrets } from "./secrets";
 
 export const STAGING_MAX_FILES = 1_000;
 export const STAGING_MAX_BYTES = 64 * 1024 * 1024;
@@ -50,25 +64,20 @@ export interface ManifestEntry {
   size: number;
 }
 
+type ConflictReason = "modified" | "appeared" | "missing" | "invalid_file";
+
 export interface PromoteConflict {
   path: string;
   phase: "preflight" | "commit" | "rollback";
-  reason:
-    | "modified"
-    | "appeared"
-    | "missing"
-    | "invalid_file"
-    | "invalid_staged_file"
-    | "interrupted"
-    | "io_error";
+  reason: ConflictReason | "invalid_staged_file" | "interrupted" | "io_error";
   message: string;
 }
 
 /**
  * - `promoted`: every change is in the work folder.
  * - `conflicted`: a file changed under the staging; the work folder holds none of the changes.
- * - `rolled_back`: interrupted; every write made was undone.
- * - `rolled_back_partial`: some writes could not be undone; `conflicts` with phase `rollback` are those files.
+ * - `rolled_back`: interrupted; every change made was undone.
+ * - `rolled_back_partial`: some changes could not be undone; `conflicts` with phase `rollback` are those files.
  */
 export interface PromoteResult {
   status: "promoted" | "conflicted" | "rolled_back" | "rolled_back_partial";
@@ -91,21 +100,28 @@ interface Change {
   staged: { bytes: Buffer; mode: number } | null;
 }
 
-interface Applied {
+type FileId = { dev: string; ino: string };
+
+/** A change the promote began: whatever of it landed is undone from this. */
+interface Started {
   index: number;
-  change: Change;
-  post: FileRevision | null;
-  createdDirs: string[];
+  path: string;
+  base: Base;
+  tmp: FileId | null;
+  /** What the promote writes there (`null` for a deletion). */
+  wrote: Wrote | null;
+  dirs: string[];
 }
 
+type Wrote = { sha256: string; mode: number };
+
 type JournalRecord =
-  | {
-      t: "begin";
-      changes: { path: string; base: StoredBase; stagedSha256: string | null; stagedMode: number | null }[];
-    }
-  | { t: "intent"; i: number }
-  | { t: "done"; i: number; post: StoredRevision | null; createdDirs: string[] }
+  | { t: "begin"; txn: string; changes: { path: string; base: StoredBase; wrote: Wrote | null }[] }
+  | { t: "dirs"; i: number; dirs: string[] }
+  | { t: "intent"; i: number; tmp: FileId | null }
+  | { t: "done"; i: number }
   | { t: "undo"; i: number }
+  | { t: "commit" }
   | { t: "end"; status: PromoteResult["status"] };
 
 type StoredRevision = { dev: string; ino: string; size: string; sha256: string; mode: number };
@@ -136,6 +152,22 @@ const loadBase = (b: StoredBase): Base =>
 const storeBase = (b: Base): StoredBase =>
   b.kind === "absent" ? b : { kind: "file", revision: store(b.revision), backup: b.backup };
 
+const idOf = (st: { dev: bigint; ino: bigint }): FileId => ({ dev: String(st.dev), ino: String(st.ino) });
+const isId = (st: { dev: bigint; ino: bigint } | undefined, id: FileId | null) =>
+  !!st && !!id && String(st.dev) === id.dev && String(st.ino) === id.ino;
+const lst = (path: string) => lstatSync(path, { throwIfNoEntry: false, bigint: true });
+
+class Conflict extends Error {
+  constructor(
+    readonly reason: ConflictReason,
+    message: string,
+    /** Nothing of the change is left in the work folder. */
+    readonly untouched = false,
+  ) {
+    super(message);
+  }
+}
+
 /** A relative path inside the work folder, normalized; anything else is refused. */
 function cleanRel(rel: string): string {
   const n = normalize(rel);
@@ -145,6 +177,115 @@ function cleanRel(rel: string): string {
 }
 
 const errnoOf = (err: unknown) => (err as { code?: string } | null)?.code;
+
+function writeAll(fd: number, bytes: Uint8Array, position?: number): void {
+  let off = 0;
+  while (off < bytes.byteLength) {
+    const n = writeSync(
+      fd,
+      bytes,
+      off,
+      bytes.byteLength - off,
+      position === undefined ? null : position + off,
+    );
+    if (n <= 0) throw new Error("The write made no progress");
+    off += n;
+  }
+}
+
+/** Creates `path` (never over an existing entry) with `bytes`, synced to disk; returns its identity. */
+function writeDurable(path: string, bytes: Uint8Array, mode: number): FileId {
+  const fd = openSync(
+    path,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    mode,
+  );
+  try {
+    writeAll(fd, bytes);
+    fchmodSync(fd, mode);
+    fsyncSync(fd);
+    return idOf(fstatSync(fd, { bigint: true }));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function fsyncDir(path: string): void {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Links `from` at `to` unless something is already at `to`. */
+function linkNoClobber(from: string, to: string): boolean {
+  try {
+    linkSync(from, to);
+    return true;
+  } catch (err) {
+    if (errnoOf(err) === "EEXIST") return false;
+    throw err;
+  }
+}
+
+function unlinkIf(path: string, id: FileId | null): void {
+  if (isId(lst(path), id)) unlinkSync(path);
+}
+
+/** The revision of the file at `path`, read through a descriptor that never follows a link. */
+function revisionAt(path: string): FileRevision | null {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    if (errnoOf(err) === "ENOENT") return null;
+    throw new Conflict("invalid_file", `${basename(path)} cannot be read as a file (${errnoOf(err)})`);
+  }
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile()) throw new Conflict("invalid_file", `${basename(path)} is not a plain file`);
+    const { bytes } = readBoundedFromFd(fd, Number(st.size));
+    return { dev: st.dev, ino: st.ino, size: st.size, sha256: sha256Hex(bytes), mode: fileModeBits(st.mode) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Folders a new file at `rel` needs that do not exist yet, shallowest first; a non-folder on the way conflicts. */
+function missingDirs(target: string, rel: string): string[] {
+  const parts = dirname(rel) === "." ? [] : dirname(rel).split(sep);
+  const missing: string[] = [];
+  let cur = target;
+  for (const part of parts) {
+    cur = join(cur, part);
+    if (missing.length) {
+      missing.push(cur);
+      continue;
+    }
+    const st = lst(cur);
+    if (!st) missing.push(cur);
+    else if (!st.isDirectory())
+      throw new Conflict(
+        "invalid_file",
+        `${rel} cannot be added: ${cur.slice(target.length + 1)} is not a folder`,
+      );
+  }
+  return missing;
+}
+
+/** Runs `fn` with the verified folder of `rel` in the work folder, synced afterwards. */
+function inParent<T>(target: string, rel: string, fn: (anchor: string) => T): T {
+  const parent = openDirectorySafe(target, dirname(join(target, rel)), rel);
+  try {
+    const out = fn(parent.anchor);
+    fsyncSync(parent.fd);
+    return out;
+  } finally {
+    closeSync(parent.fd);
+  }
+}
 
 export class StagingWorkspace {
   private constructor(
@@ -166,6 +307,8 @@ export class StagingWorkspace {
     const dir = mkdtempSync(join(parent, "staging-"));
     mkdirSync(join(dir, "files"), { mode: 0o700 });
     mkdirSync(join(dir, "base"), { mode: 0o700 });
+    fsyncDir(dir);
+    fsyncDir(parent);
     const ws = new StagingWorkspace(dir, target, new Map());
     ws.saveMeta();
     return ws;
@@ -191,37 +334,40 @@ export class StagingWorkspace {
   /** Copies the live file into the staging (or notes that it does not exist) and returns its staged path. */
   stage(rel: string): string {
     const path = cleanRel(rel);
-    this.capture(path);
+    this.locked(() => this.capture(path));
     return join(this.filesRoot, path);
   }
 
   write(rel: string, content: string | Uint8Array, opts: { mode?: number } = {}): void {
     const path = cleanRel(rel);
-    this.capture(path);
-    const dest = join(this.filesRoot, path);
-    ensureParentDirsSafe(this.filesRoot, dest, path);
-    const base = this.tracked.get(path) as Base;
-    const mode = opts.mode ?? (base.kind === "file" ? base.revision.mode : 0o644);
-    atomicWriteFileSafe({
-      root: this.filesRoot,
-      targetPath: dest,
-      displayPath: path,
-      bytes: Buffer.from(content),
-      mode,
+    this.locked(() => {
+      this.capture(path);
+      const dest = join(this.filesRoot, path);
+      ensureParentDirsSafe(this.filesRoot, dest, path);
+      const base = this.tracked.get(path) as Base;
+      atomicWriteFileSafe({
+        root: this.filesRoot,
+        targetPath: dest,
+        displayPath: path,
+        bytes: Buffer.from(content),
+        mode: opts.mode ?? (base.kind === "file" ? base.revision.mode : 0o644),
+      });
     });
   }
 
   remove(rel: string): void {
     const path = cleanRel(rel);
-    this.capture(path);
-    const dest = join(this.filesRoot, path);
-    if (!lstatSync(dest, { throwIfNoEntry: false })) return;
-    const { revision } = readRegular(this.filesRoot, path);
-    unlinkVerifiedFileSafe({
-      root: this.filesRoot,
-      targetPath: dest,
-      displayPath: path,
-      expectedRevision: revision,
+    this.locked(() => {
+      this.capture(path);
+      const dest = join(this.filesRoot, path);
+      if (!lstatSync(dest, { throwIfNoEntry: false })) return;
+      const { revision } = readRegular(this.filesRoot, path);
+      unlinkVerifiedFileSafe({
+        root: this.filesRoot,
+        targetPath: dest,
+        displayPath: path,
+        expectedRevision: revision,
+      });
     });
   }
 
@@ -244,130 +390,162 @@ export class StagingWorkspace {
     }));
   }
 
-  /** Unified diff of every change, with the secrets masked. */
+  /** Unified diff of every change; secrets are masked in the contents before they are split into lines. */
   diff(masks: [string, string][] = []): string {
     const { changes } = this.changes();
-    const parts = changes.map((c) => {
-      const before = c.base.kind === "file" ? this.backup(c.base) : null;
-      return fileDiff(c.path, before, c.staged?.bytes ?? null);
-    });
-    return maskSecrets(parts.join(""), masks);
+    return changes
+      .map((c) => {
+        const before = c.base.kind === "file" ? maskBytes(this.backup(c.base), masks) : null;
+        const after = c.staged ? maskBytes(c.staged.bytes, masks) : null;
+        return fileDiff(maskSecrets(c.path, masks), before, after);
+      })
+      .join("");
   }
 
   promote(opts: { signal?: AbortSignal; progress?: (step: PromoteStep) => void } = {}): PromoteResult {
-    if (this.unfinished())
-      throw new RunnerError("not_allowed", "A promote was interrupted: recover it first");
-    const { changes, invalid } = this.changes();
-    if (invalid.length) return { status: "conflicted", promoted: [], rolledBack: [], conflicts: invalid };
-    const conflicts = changes.flatMap((c) => {
-      const why = this.differsFromBase(c);
-      return why ? [{ path: c.path, phase: "preflight" as const, ...why }] : [];
-    });
-    if (conflicts.length) return { status: "conflicted", promoted: [], rolledBack: [], conflicts };
+    return this.locked(() => {
+      if (this.unfinished())
+        throw new RunnerError("not_allowed", "A promote was interrupted: recover it first");
+      const { changes, invalid } = this.changes();
+      if (invalid.length) return { status: "conflicted", promoted: [], rolledBack: [], conflicts: invalid };
+      const conflicts = changes.flatMap((c) => {
+        const why = this.differsFromBase(c);
+        return why ? [{ path: c.path, phase: "preflight" as const, ...why }] : [];
+      });
+      if (conflicts.length) return { status: "conflicted", promoted: [], rolledBack: [], conflicts };
 
-    const journal = new Journal(join(this.dir, "journal.jsonl"));
-    journal.reset();
-    journal.append({
-      t: "begin",
-      changes: changes.map((c) => ({
-        path: c.path,
-        base: storeBase(c.base),
-        stagedSha256: c.staged ? sha256Hex(c.staged.bytes) : null,
-        stagedMode: c.staged?.mode ?? null,
-      })),
-    });
-    const applied: Applied[] = [];
-    for (const [index, change] of changes.entries()) {
-      let cause: PromoteConflict | null = null;
-      if (opts.signal?.aborted)
-        cause = {
-          path: change.path,
-          phase: "commit",
-          reason: "interrupted",
-          message: "The promote was stopped",
-        };
-      else {
-        journal.append({ t: "intent", i: index });
-        try {
-          const done = this.apply(change);
-          journal.append({
-            t: "done",
-            i: index,
-            post: done.post && store(done.post),
-            createdDirs: done.createdDirs,
-          });
-          applied.push({ index, change, ...done });
-        } catch (err) {
-          cause = {
-            path: change.path,
-            phase: "commit",
-            reason: err instanceof ConcurrentFileConflictError ? "modified" : "io_error",
-            message: err instanceof Error ? err.message : String(err),
+      const txn = randomBytes(8).toString("hex");
+      const journal = this.journal();
+      journal.reset();
+      journal.append({
+        t: "begin",
+        txn,
+        changes: changes.map((c) => ({ path: c.path, base: storeBase(c.base), wrote: wroteOf(c) })),
+      });
+      const started: Started[] = [];
+      for (const [index, change] of changes.entries()) {
+        const cause = this.step(index, change, txn, journal, started, { ...opts, of: changes.length });
+        if (cause) {
+          const undone = this.rollback(started, txn, journal);
+          const status: PromoteResult["status"] = undone.failed.length
+            ? "rolled_back_partial"
+            : cause.reason === "interrupted" || cause.reason === "io_error"
+              ? "rolled_back"
+              : "conflicted";
+          journal.tryAppend({ t: "end", status });
+          return {
+            status,
+            promoted: [],
+            rolledBack: undone.rolledBack,
+            conflicts: [cause, ...undone.failed],
           };
         }
       }
-      if (cause) {
-        const undone = this.rollback(applied, journal);
-        const status: PromoteResult["status"] = undone.failed.length
-          ? "rolled_back_partial"
-          : cause.reason === "modified"
-            ? "conflicted"
-            : "rolled_back";
-        journal.append({ t: "end", status });
-        return { status, promoted: [], rolledBack: undone.rolledBack, conflicts: [cause, ...undone.failed] };
-      }
-      opts.progress?.({ index, path: change.path, of: changes.length });
-    }
-    journal.append({ t: "end", status: "promoted" });
-    return { status: "promoted", promoted: changes.map((c) => c.path), rolledBack: [], conflicts: [] };
+      journal.append({ t: "commit" });
+      this.finish(started, txn);
+      journal.append({ t: "end", status: "promoted" });
+      return { status: "promoted", promoted: changes.map((c) => c.path), rolledBack: [], conflicts: [] };
+    });
   }
 
   /**
-   * Undoes a promote cut short (the process died between two writes). `null` when there is nothing to undo.
-   * A write whose record did not reach the journal is recognized by its content.
+   * Finishes a promote cut short (the process died in the middle of it): past its last write it completes,
+   * otherwise it is undone. `null` when there is nothing to finish.
    */
   recover(): PromoteResult | null {
-    const journal = new Journal(join(this.dir, "journal.jsonl"));
-    const records = journal.read();
-    const begin = records.find((r) => r.t === "begin");
-    if (begin?.t !== "begin") return null;
-    const end = records.findLast((r) => r.t === "end");
-    if (end?.t === "end" && end.status !== "rolled_back_partial") return null;
-    const undone = new Set(records.flatMap((r) => (r.t === "undo" ? [r.i] : [])));
-    const applied: Applied[] = [];
-    for (const [index, c] of begin.changes.entries()) {
-      if (undone.has(index)) continue;
-      const change: Change = { path: c.path, base: loadBase(c.base), staged: null };
-      const done = records.find((r) => r.t === "done" && r.i === index);
-      if (done?.t === "done") {
-        applied.push({ index, change, post: done.post && load(done.post), createdDirs: done.createdDirs });
-        continue;
+    return this.locked(() => {
+      const journal = this.journal();
+      const records = journal.read();
+      const begin = records.find((r) => r.t === "begin");
+      if (begin?.t !== "begin") return null;
+      const end = records.findLast((r) => r.t === "end");
+      if (end?.t === "end" && end.status !== "rolled_back_partial") return null;
+      const started: Started[] = [];
+      for (const [index, c] of begin.changes.entries()) {
+        const dirs = records.find((r) => r.t === "dirs" && r.i === index);
+        const intent = records.find((r) => r.t === "intent" && r.i === index);
+        if (!dirs && !intent) continue;
+        started.push({
+          index,
+          path: c.path,
+          base: loadBase(c.base),
+          tmp: intent?.t === "intent" ? intent.tmp : null,
+          wrote: c.wrote,
+          dirs: dirs?.t === "dirs" ? dirs.dirs : [],
+        });
       }
-      if (!records.some((r) => r.t === "intent" && r.i === index)) continue;
-      const landed = this.landed(c);
-      if (landed) applied.push({ index, change, post: landed.post, createdDirs: [] });
-    }
-    const undo = this.rollback(applied, journal);
-    const status = undo.failed.length ? "rolled_back_partial" : "rolled_back";
-    journal.append({ t: "end", status });
-    const cause: PromoteConflict = {
-      path: "",
-      phase: "commit",
-      reason: "interrupted",
-      message: "The runner stopped in the middle of a promote",
-    };
-    return { status, promoted: [], rolledBack: undo.rolledBack, conflicts: [cause, ...undo.failed] };
+      const paths = begin.changes.map((c) => c.path);
+      if (records.some((r) => r.t === "commit")) {
+        this.finish(started, begin.txn);
+        journal.append({ t: "end", status: "promoted" });
+        return { status: "promoted", promoted: paths, rolledBack: [], conflicts: [] };
+      }
+      const undone = new Set(records.flatMap((r) => (r.t === "undo" ? [r.i] : [])));
+      const undo = this.rollback(
+        started.filter((s) => !undone.has(s.index)),
+        begin.txn,
+        journal,
+      );
+      const status = undo.failed.length ? "rolled_back_partial" : "rolled_back";
+      journal.tryAppend({ t: "end", status });
+      const cause: PromoteConflict = {
+        path: "",
+        phase: "commit",
+        reason: "interrupted",
+        message: "The runner stopped in the middle of a promote",
+      };
+      return { status, promoted: [], rolledBack: undo.rolledBack, conflicts: [cause, ...undo.failed] };
+    });
   }
 
   /** Deletes the staging folder. Refused while a promote is unfinished. */
   discard(): void {
-    if (this.unfinished())
-      throw new RunnerError("not_allowed", "A promote was interrupted: recover it first");
+    this.locked(() => {
+      if (this.unfinished())
+        throw new RunnerError("not_allowed", "A promote was interrupted: recover it first");
+    });
     forceRemoveTree(this.dir);
   }
 
+  /**
+   * Runs `fn` holding the staging's lock file. A lock whose process is gone (killed in the middle) is taken
+   * over; one held by a live process, this one included, refuses the call.
+   */
+  private locked<T>(fn: () => T): T {
+    const lock = join(this.dir, "lock");
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+        try {
+          writeAll(fd, Buffer.from(String(process.pid)));
+        } finally {
+          closeSync(fd);
+        }
+        break;
+      } catch (err) {
+        if (errnoOf(err) !== "EEXIST" || attempt > 0) throw err;
+        const holder = Number(readFileSync(lock, "utf8"));
+        if (holder && alive(holder))
+          throw new RunnerError(
+            "not_allowed",
+            "The staging is busy with another promote, recover or discard",
+          );
+        unlinkSync(lock);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      unlinkSync(lock);
+    }
+  }
+
+  private journal(): Journal {
+    return new Journal(this.dir);
+  }
+
   private unfinished(): boolean {
-    const records = new Journal(join(this.dir, "journal.jsonl")).read();
+    const records = this.journal().read();
     const end = records.findLast((r) => r.t === "end");
     return (
       records.some((r) => r.t === "begin") &&
@@ -378,14 +556,14 @@ export class StagingWorkspace {
   private capture(path: string): void {
     if (this.tracked.has(path)) return;
     if (this.tracked.size >= STAGING_MAX_FILES) throw new RunnerError("too_large", "Too many files staged");
-    const live = join(this.target, path);
-    const st = lstatSync(live, { throwIfNoEntry: false });
+    const st = lstatSync(join(this.target, path), { throwIfNoEntry: false });
     if (!st) {
       this.tracked.set(path, { kind: "absent" });
     } else {
       const { bytes, revision } = readRegular(this.target, path);
       const backup = `${this.tracked.size}`;
-      writeFileSync(join(this.dir, "base", backup), bytes, { mode: 0o600, flag: "wx" });
+      writeDurable(join(this.dir, "base", backup), bytes, 0o600);
+      fsyncDir(join(this.dir, "base"));
       const dest = join(this.filesRoot, path);
       ensureParentDirsSafe(this.filesRoot, dest, path);
       atomicWriteFileSafe({
@@ -407,8 +585,10 @@ export class StagingWorkspace {
       tracked: Object.fromEntries([...this.tracked].map(([p, b]) => [p, storeBase(b)])),
     };
     const tmp = join(this.dir, "meta.json.tmp");
-    writeFileSync(tmp, JSON.stringify(meta), { mode: 0o600 });
+    if (lst(tmp)) unlinkSync(tmp);
+    writeDurable(tmp, Buffer.from(JSON.stringify(meta)), 0o600);
     renameSync(tmp, join(this.dir, "meta.json"));
+    fsyncDir(this.dir);
   }
 
   private backup(base: { backup: string }): Buffer {
@@ -461,18 +641,19 @@ export class StagingWorkspace {
   }
 
   private differsFromBase(c: Change): Pick<PromoteConflict, "reason" | "message"> | null {
-    const live = join(this.target, c.path);
-    if (c.base.kind === "absent") {
-      return lstatSync(live, { throwIfNoEntry: false })
-        ? { reason: "appeared", message: `${c.path} appeared in the work folder after it was staged` }
-        : null;
-    }
     try {
+      if (c.base.kind === "absent") {
+        missingDirs(this.target, c.path);
+        return lst(join(this.target, c.path))
+          ? { reason: "appeared", message: `${c.path} appeared in the work folder after it was staged` }
+          : null;
+      }
       const { revision } = readRegular(this.target, c.path);
       return revisionsEqual(revision, c.base.revision)
         ? null
         : { reason: "modified", message: `${c.path} changed in the work folder after it was staged` };
     } catch (err) {
+      if (err instanceof Conflict) return { reason: err.reason, message: err.message };
       if (err instanceof RunnerError && err.code === "not_found")
         return {
           reason: "missing",
@@ -482,98 +663,215 @@ export class StagingWorkspace {
     }
   }
 
-  private apply(c: Change): { post: FileRevision | null; createdDirs: string[] } {
-    const live = join(this.target, c.path);
-    if (c.staged === null) {
-      if (c.base.kind !== "file") throw new Error("nothing to delete");
-      unlinkVerifiedFileSafe({
-        root: this.target,
-        targetPath: live,
-        displayPath: c.path,
-        expectedRevision: c.base.revision,
-      });
-      return { post: null, createdDirs: [] };
-    }
-    const createdDirs = c.base.kind === "absent" ? ensureParentDirsSafe(this.target, live, c.path) : [];
+  /** One change of a promote and its progress report; what stopped it, if anything. */
+  private step(
+    index: number,
+    change: Change,
+    txn: string,
+    journal: Journal,
+    started: Started[],
+    opts: { signal?: AbortSignal; progress?: (step: PromoteStep) => void; of: number },
+  ): PromoteConflict | null {
+    const stopped = (reason: PromoteConflict["reason"], err: unknown): PromoteConflict => ({
+      path: change.path,
+      phase: "commit",
+      reason,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (opts.signal?.aborted) return stopped("interrupted", "The promote was stopped");
     try {
-      const post = atomicWriteFileSafe({
-        root: this.target,
-        targetPath: live,
-        displayPath: c.path,
-        bytes: c.staged.bytes,
-        mode: c.staged.mode,
-        ...(c.base.kind === "file" ? { expectedRevision: c.base.revision } : { expectAbsent: true }),
-      });
-      return { post, createdDirs };
+      this.apply(index, change, txn, journal, started);
+      journal.append({ t: "done", i: index });
     } catch (err) {
-      for (const d of [...createdDirs].reverse()) rmdirIfEmptySafe(this.target, d);
+      return stopped(err instanceof Conflict ? err.reason : "io_error", err);
+    }
+    try {
+      opts.progress?.({ index, path: change.path, of: opts.of });
+    } catch (err) {
+      return stopped("interrupted", err);
+    }
+    return null;
+  }
+
+  /** Commits one change; `started` gets it before anything of it is written. */
+  private apply(index: number, c: Change, txn: string, journal: Journal, started: Started[]): void {
+    const entry: Started = { index, path: c.path, base: c.base, tmp: null, wrote: wroteOf(c), dirs: [] };
+    started.push(entry);
+    if (c.staged && c.base.kind === "absent") {
+      entry.dirs = missingDirs(this.target, c.path);
+      if (entry.dirs.length) {
+        journal.append({ t: "dirs", i: index, dirs: entry.dirs });
+        ensureParentDirsSafe(this.target, join(this.target, c.path), c.path);
+      }
+    }
+    const names = scratchNames(txn, index);
+    try {
+      this.place(c, entry, names, journal);
+    } catch (err) {
+      if (err instanceof Conflict && err.untouched) {
+        started.pop();
+        for (const d of [...entry.dirs].reverse()) rmdirIfEmptySafe(this.target, d);
+      }
       throw err;
     }
   }
 
-  /** Undoes `applied`, newest first; each only while the file is what the promote left. */
+  private place(c: Change, entry: Started, names: ReturnType<typeof scratchNames>, journal: Journal): void {
+    inParent(this.target, c.path, (anchor) => {
+      const leaf = join(anchor, basename(c.path));
+      const tmp = join(anchor, names.tmp);
+      if (c.staged) entry.tmp = writeDurable(tmp, c.staged.bytes, c.staged.mode);
+      try {
+        journal.append({ t: "intent", i: entry.index, tmp: entry.tmp });
+        if (c.base.kind === "file") moveAside(leaf, join(anchor, names.aside), c.base.revision, c.path);
+        if (c.staged && !linkNoClobber(tmp, leaf))
+          throw new Conflict(
+            "appeared",
+            `${c.path} appeared in the work folder during the promote`,
+            c.base.kind === "absent",
+          );
+      } finally {
+        unlinkIf(tmp, entry.tmp);
+      }
+    });
+  }
+
+  /** After the last write: the old files moved aside go. */
+  private finish(started: Started[], txn: string): void {
+    for (const s of started) {
+      if (s.base.kind !== "file") continue;
+      const base = idOf(s.base.revision);
+      inParent(this.target, s.path, (anchor) =>
+        unlinkIf(join(anchor, scratchNames(txn, s.index).aside), base),
+      );
+    }
+  }
+
+  /** Undoes `started`, newest first. Each step checks what is there first, so it can run again after a crash. */
   private rollback(
-    applied: Applied[],
+    started: Started[],
+    txn: string,
     journal: Journal,
   ): { rolledBack: string[]; failed: PromoteConflict[] } {
     const rolledBack: string[] = [];
     const failed: PromoteConflict[] = [];
-    for (const a of [...applied].reverse()) {
-      const { change, post } = a;
-      const live = join(this.target, change.path);
+    for (const s of [...started].reverse()) {
       try {
-        if (change.base.kind === "absent") {
-          if (!post) throw new Error("nothing was written");
-          unlinkVerifiedFileSafe({
-            root: this.target,
-            targetPath: live,
-            displayPath: change.path,
-            expectedRevision: post,
-          });
-          for (const d of [...a.createdDirs].reverse()) rmdirIfEmptySafe(this.target, d);
-        } else {
-          const restored = atomicWriteFileSafe({
-            root: this.target,
-            targetPath: live,
-            displayPath: change.path,
-            bytes: this.backup(change.base),
-            mode: change.base.revision.mode,
-            ...(post ? { expectedRevision: post } : { expectAbsent: true }),
-          });
-          this.tracked.set(change.path, { ...change.base, revision: restored });
-        }
-        journal.append({ t: "undo", i: a.index });
-        rolledBack.push(change.path);
+        if (this.undo(s, txn)) rolledBack.push(s.path);
+        journal.tryAppend({ t: "undo", i: s.index });
       } catch (err) {
         failed.push({
-          path: change.path,
+          path: s.path,
           phase: "rollback",
-          reason: err instanceof ConcurrentFileConflictError ? "modified" : "io_error",
+          reason: err instanceof Conflict ? err.reason : "io_error",
           message: err instanceof Error ? err.message : String(err),
         });
       }
     }
-    this.saveMeta();
     return { rolledBack, failed };
   }
 
-  /** After a crash between a write and its record: what the live file shows of that write, if it landed. */
-  private landed(c: {
-    path: string;
-    base: StoredBase;
-    stagedSha256: string | null;
-    stagedMode: number | null;
-  }): { post: FileRevision | null } | null {
-    const live = join(this.target, c.path);
-    if (c.stagedSha256 === null) return lstatSync(live, { throwIfNoEntry: false }) ? null : { post: null };
-    try {
-      const { revision } = readRegular(this.target, c.path);
-      return revision.sha256 === c.stagedSha256 && revision.mode === c.stagedMode ? { post: revision } : null;
-    } catch {
-      return null;
-    }
+  /** `true` when something was put back, `false` when nothing of the change was there. */
+  private undo(s: Started, txn: string): boolean {
+    const names = scratchNames(txn, s.index);
+    const base = s.base.kind === "file" ? idOf(s.base.revision) : null;
+    let did = false;
+    const parentGone = !lst(dirname(join(this.target, s.path)));
+    if (!parentGone)
+      inParent(this.target, s.path, (anchor) => {
+        const leaf = join(anchor, basename(s.path));
+        const aside = join(anchor, names.aside);
+        const back = join(anchor, names.back);
+        if (s.tmp) unlinkIf(join(anchor, names.tmp), s.tmp);
+        else if (lst(join(anchor, names.tmp))?.isFile()) unlinkSync(join(anchor, names.tmp));
+        const stray = lst(back);
+        if (stray && isId(stray, s.tmp)) unlinkSync(back);
+        else if (stray && !lst(leaf) && linkNoClobber(back, leaf)) unlinkSync(back);
+
+        const live = lst(leaf);
+        if (live && isId(live, s.tmp)) {
+          renameSync(leaf, back);
+          if (!isId(lst(back), s.tmp) || !holds(back, s.wrote)) {
+            if (linkNoClobber(back, leaf)) unlinkSync(back);
+            throw new Conflict("modified", `${s.path} changed during the rollback; left as it is`);
+          }
+          unlinkSync(back);
+          did = true;
+        } else if (live && !isId(live, base)) {
+          throw new Conflict(
+            "modified",
+            `${s.path} was changed by someone else during the promote; left as it is`,
+          );
+        }
+        if (!base) return;
+        if (isId(lst(leaf), base)) {
+          unlinkIf(aside, base);
+          return;
+        }
+        if (lst(leaf))
+          throw new Conflict("appeared", `${s.path} appeared during the rollback; left as it is`);
+        if (!isId(lst(aside), base))
+          throw new Conflict("missing", `${s.path} and its original are both gone; nothing to put back`);
+        if (!linkNoClobber(aside, leaf))
+          throw new Conflict("appeared", `${s.path} appeared during the rollback; left as it is`);
+        unlinkSync(aside);
+        did = true;
+      });
+    else if (base) throw new Conflict("missing", `The folder of ${s.path} is gone; nothing to put back`);
+    for (const d of [...s.dirs].reverse()) rmdirIfEmptySafe(this.target, d);
+    return did;
   }
 }
+
+const wroteOf = (c: Change): Wrote | null =>
+  c.staged && { sha256: sha256Hex(c.staged.bytes), mode: c.staged.mode };
+
+/** The file at `path` still has the content and mode the promote wrote. */
+function holds(path: string, wrote: Wrote | null): boolean {
+  try {
+    const now = revisionAt(path);
+    return !!now && !!wrote && now.sha256 === wrote.sha256 && now.mode === wrote.mode;
+  } catch {
+    return false;
+  }
+}
+
+/** Names of a change's scratch entries next to its file in the work folder. */
+const scratchNames = (txn: string, index: number) => ({
+  tmp: `.vanr-staging-${txn}-${index}.new`,
+  aside: `.vanr-staging-${txn}-${index}.old`,
+  back: `.vanr-staging-${txn}-${index}.back`,
+});
+
+/** Moves the file at `leaf` aside, keeping it there only when it is exactly `base`. */
+function moveAside(leaf: string, aside: string, base: FileRevision, rel: string): void {
+  try {
+    renameSync(leaf, aside);
+  } catch (err) {
+    if (errnoOf(err) === "ENOENT")
+      throw new Conflict("missing", `${rel} was removed from the work folder during the promote`, true);
+    throw err;
+  }
+  let moved: FileRevision | null = null;
+  try {
+    moved = revisionAt(aside);
+  } catch {
+    moved = null;
+  }
+  if (moved && revisionsEqual(moved, base)) return;
+  const back = linkNoClobber(aside, leaf);
+  if (back) unlinkSync(aside);
+  throw new Conflict("modified", `${rel} changed in the work folder during the promote`, back);
+}
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return errnoOf(err) === "EPERM";
+  }
+};
 
 function readRegular(root: string, rel: string): { bytes: Buffer; revision: FileRevision } {
   const opened = openRegularFileSafe(root, join(root, rel), rel);
@@ -582,7 +880,7 @@ function readRegular(root: string, rel: string): { bytes: Buffer; revision: File
       throw new RunnerError("too_large", `${rel} is too large`);
     const { bytes, truncated } = readBoundedFromFd(opened.fd, Number(opened.stat.size));
     if (truncated || BigInt(bytes.byteLength) !== opened.stat.size)
-      throw new ConcurrentFileConflictError(`${rel} changed while it was read`);
+      throw new Conflict("modified", `${rel} changed while it was read`);
     return {
       bytes,
       revision: {
@@ -598,21 +896,46 @@ function readRegular(root: string, rel: string): { bytes: Buffer; revision: File
   }
 }
 
-/** Append-only, fsynced journal of one promote. */
+/**
+ * Append-only, fsynced journal of one promote. A record cut by a crash can only be the last line: it is
+ * ignored when read and cut off before the next record is written.
+ */
 class Journal {
-  constructor(private readonly path: string) {}
+  private readonly path: string;
 
-  reset(): void {
-    writeFileSync(this.path, "", { mode: 0o600 });
+  constructor(private readonly dir: string) {
+    this.path = join(dir, "journal.jsonl");
   }
 
-  append(record: JournalRecord): void {
-    const fd = openSync(this.path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT, 0o600);
+  reset(): void {
+    const fd = openSync(this.path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC, 0o600);
     try {
-      writeSync(fd, `${JSON.stringify(record)}\n`);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
+    }
+    fsyncDir(this.dir);
+  }
+
+  append(record: JournalRecord): void {
+    const fd = openSync(this.path, constants.O_RDWR | constants.O_CREAT, 0o600);
+    try {
+      const text = readFileSync(fd);
+      const keep = text.lastIndexOf(10) + 1;
+      if (keep !== text.byteLength) ftruncateSync(fd, keep);
+      writeAll(fd, Buffer.from(`${JSON.stringify(record)}\n`), keep);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** For records whose loss only makes a later `recover()` redo work that is safe to redo. */
+  tryAppend(record: JournalRecord): void {
+    try {
+      this.append(record);
+    } catch {
+      // The next recover() replays from what is there.
     }
   }
 
@@ -624,7 +947,6 @@ class Journal {
       if (errnoOf(err) === "ENOENT") return [];
       throw err;
     }
-    // A line cut by a crash in the middle of its write is the last one, and it never happened.
     return text.split("\n").flatMap((line) => {
       try {
         return line ? [JSON.parse(line) as JournalRecord] : [];

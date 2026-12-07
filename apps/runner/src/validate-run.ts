@@ -40,6 +40,7 @@ import { maskBytes, maskSecrets } from "./secrets";
 export const SNAPSHOT_MAX_FILES = 20_000;
 export const SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
 const OUTPUT_MAX = 256 * 1024;
+const PIPE_GRACE_MS = 500;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const BWRAP_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_BWRAP`;
 
@@ -63,8 +64,6 @@ export interface ValidateRunInput {
   secretPaths?: string[];
   /** `SecretStore.masks`: a file holding any form of a secret stays out of the snapshot. */
   secretMasks?: [string, string][];
-  /** Extra folders mounted read-only at their own path (a toolchain outside `/usr`). */
-  toolDirs?: string[];
   env?: Record<string, string>;
   assertions?: ValidateAssertion[];
   timeoutMs?: number;
@@ -75,6 +74,7 @@ export type ExclusionReason =
   | "secret_path"
   | "secret_content"
   | "symlink_escapes_root"
+  | "symlink_unresolved"
   | "special_file"
   | "vcs_metadata";
 
@@ -88,6 +88,8 @@ export interface SnapshotInfo {
 
 export interface ValidateRunResult {
   outcome: "passed" | "failed" | "timed_out" | "canceled";
+  /** `false` when the sandbox or the check's executable never started: the exit code is not the check's. */
+  started: boolean;
   exitCode: number | null;
   signal: string | null;
   stdout: string;
@@ -100,6 +102,8 @@ export interface ValidateRunResult {
 
 interface Engine {
   status: ValidatorStatus;
+  /** Lines the engine itself writes to stderr when it fails before the check runs. */
+  startFailure: string;
   command(run: RunDirs, argv: string[], env: Record<string, string>, toolDirs: string[]): Spawnable;
 }
 
@@ -109,18 +113,24 @@ interface RunDirs {
   seccomp: string;
 }
 
-interface Spawnable {
+export interface Spawnable {
   file: string;
   args: string[];
   /** Opened just before the spawn, as fd 3 of the child. */
   fd3?: string;
 }
 
-/** Opens the validator of this environment: `unavailable` when no sandbox can start here. */
-export async function openValidator(opts: { bwrapPath?: string | null } = {}): Promise<Validator> {
+/**
+ * Opens the validator of this environment: `unavailable` when no sandbox can start here. `trustedToolDirs` are
+ * runner-chosen toolchain folders (outside `/usr`) mounted read-only in every run; never a per-request input.
+ */
+export async function openValidator(
+  opts: { bwrapPath?: string | null; trustedToolDirs?: string[] } = {},
+): Promise<Validator> {
   const engine = pickEngine(opts);
-  if (engine.status.state !== "on") return new Validator(engine);
-  const validator = new Validator(engine);
+  const toolDirs = (opts.trustedToolDirs ?? []).map((d) => realExisting(d));
+  if (engine.status.state !== "on") return new Validator(engine, toolDirs);
+  const validator = new Validator(engine, toolDirs);
   const probeRoot = mkdtempSync(join(tmpdir(), "vanr-validate-probe-"));
   try {
     mkdirSync(join(probeRoot, "src"));
@@ -132,21 +142,27 @@ export async function openValidator(opts: { bwrapPath?: string | null } = {}): P
     if (r.exitCode !== 0) throw new Error(r.stderr.trim() || `exit ${r.exitCode}`);
     return validator;
   } catch (err) {
-    return new Validator({
-      ...engine,
-      status: {
-        state: "unavailable",
-        engine: null,
-        reason: `The validation sandbox did not start: ${err instanceof Error ? err.message : String(err)}`,
+    return new Validator(
+      {
+        ...engine,
+        status: {
+          state: "unavailable",
+          engine: null,
+          reason: `The validation sandbox did not start: ${err instanceof Error ? err.message : String(err)}`,
+        },
       },
-    });
+      toolDirs,
+    );
   } finally {
     forceRemoveTree(probeRoot);
   }
 }
 
 export class Validator {
-  constructor(private readonly engine: Engine) {}
+  constructor(
+    private readonly engine: Engine,
+    private readonly toolDirs: string[],
+  ) {}
 
   status(): ValidatorStatus {
     return this.engine.status;
@@ -164,7 +180,7 @@ export class Validator {
         "not_allowed",
         "The validation folder and the work folder must not contain each other",
       );
-    const toolDirs = (input.toolDirs ?? []).map((d) => realExisting(d));
+    const toolDirs = this.toolDirs;
     for (const d of toolDirs)
       if (inside(d, root) || inside(root, d) || inside(workDir, d))
         throw new RunnerError("not_allowed", `${d} would expose the work folder outside the snapshot`);
@@ -176,7 +192,7 @@ export class Validator {
       scratch: join(runDir, "scratch"),
       seccomp: join(runDir, "seccomp.bpf"),
     };
-    const started = Date.now();
+    const startedAt = Date.now();
     try {
       mkdirSync(dirs.scratch, { mode: 0o700 });
       const copy = takeSnapshot(root, dirs.snapshot, {
@@ -191,28 +207,37 @@ export class Validator {
       });
       const stdout = maskSecrets(run.stdout, masks);
       const stderr = maskSecrets(run.stderr, masks);
+      let intact: boolean;
+      try {
+        intact = hashTree(dirs.snapshot) === copy.sha256;
+      } catch {
+        intact = false;
+      }
+      const started = !(run.exitCode === 1 && stderr.startsWith(this.engine.startFailure));
+      const exitCode = started ? run.exitCode : null;
       const wanted = input.assertions ?? [];
       const checks = wanted.some((a) => a.kind === "exit_code")
         ? wanted
         : [{ kind: "exit_code", equals: 0 } as const, ...wanted];
-      const assertions = checks.map((a) => ({ ...a, passed: holds(a, run.exitCode, stdout, stderr) }));
+      const assertions = checks.map((a) => ({ ...a, passed: holds(a, exitCode, stdout, stderr) }));
       return {
         outcome:
           run.ended === "timeout"
             ? "timed_out"
             : run.ended === "canceled"
               ? "canceled"
-              : assertions.every((a) => a.passed)
+              : started && intact && assertions.every((a) => a.passed)
                 ? "passed"
                 : "failed",
-        exitCode: run.exitCode,
+        started,
+        exitCode,
         signal: run.signal,
         stdout,
         stderr,
         outputTruncated: run.truncated,
         assertions,
-        snapshot: { ...copy, intact: hashTree(dirs.snapshot) === copy.sha256 },
-        durationMs: Date.now() - started,
+        snapshot: { ...copy, intact },
+        durationMs: Date.now() - startedAt,
       };
     } finally {
       forceRemoveTree(runDir);
@@ -245,6 +270,7 @@ function cleanEnv(given: Record<string, string>, masks: [string, string][]): Rec
 function pickEngine(opts: { bwrapPath?: string | null }): Engine {
   const unavailable = (reason: string): Engine => ({
     status: { state: "unavailable", engine: null, reason },
+    startFailure: "",
     command: () => {
       throw new RunnerError("sandbox_not_ready", reason);
     },
@@ -253,11 +279,19 @@ function pickEngine(opts: { bwrapPath?: string | null }): Engine {
     const bwrap = opts.bwrapPath ?? process.env[BWRAP_ENV] ?? which("bwrap");
     if (!bwrap) return unavailable("Install bubblewrap (bwrap) to validate in a sandbox");
     if (!SECCOMP_ARCH[process.arch]) return unavailable(`No Unix-socket filter for ${process.arch}`);
-    return { status: { state: "on", engine: "bubblewrap", reason: null }, command: bwrapCommand(bwrap) };
+    return {
+      status: { state: "on", engine: "bubblewrap", reason: null },
+      startFailure: "bwrap: ",
+      command: bwrapCommand(bwrap),
+    };
   }
   if (process.platform === "darwin") {
     if (!existsSync(SANDBOX_EXEC)) return unavailable("sandbox-exec is missing");
-    return { status: { state: "on", engine: "seatbelt", reason: null }, command: seatbeltCommand };
+    return {
+      status: { state: "on", engine: "seatbelt", reason: null },
+      startFailure: SEATBELT_START_FAILURE,
+      command: seatbeltCommand,
+    };
   }
   return unavailable(`No validation sandbox for ${process.platform} yet`);
 }
@@ -328,6 +362,7 @@ const bwrapCommand =
   };
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+const SEATBELT_START_FAILURE = "vanr-validate: ";
 
 const sbString = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
@@ -366,7 +401,7 @@ function seatbeltCommand(
       ...Object.entries(vars).map(([k, v]) => `${k}=${v}`),
       "/bin/sh",
       "-c",
-      'cd "$1" && shift && exec "$@"',
+      `cd "$1" && shift && command -v "$1" >/dev/null 2>&1 || { echo "${SEATBELT_START_FAILURE}cannot start $1" >&2; exit 1; }; exec "$@"`,
       "sh",
       snapshot,
       ...argv,
@@ -374,7 +409,7 @@ function seatbeltCommand(
   };
 }
 
-interface Ran {
+export interface Ran {
   exitCode: number | null;
   signal: string | null;
   stdout: string;
@@ -383,7 +418,15 @@ interface Ran {
   ended: "exit" | "timeout" | "canceled";
 }
 
-async function execute(cmd: Spawnable, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<Ran> {
+/**
+ * Runs `cmd` in a process group of its own. A timeout or a cancel kills the whole group; once the direct child
+ * exits, what is left of the group is killed too and the output pipes are closed after a short grace, so a
+ * descendant holding them open cannot keep the run alive.
+ */
+export async function execute(
+  cmd: Spawnable,
+  opts: { timeoutMs: number; signal?: AbortSignal },
+): Promise<Ran> {
   if (opts.signal?.aborted) throw new RunnerError("canceled", "Canceled");
   const fd3 = cmd.fd3 ? openSync(cmd.fd3, constants.O_RDONLY) : null;
   try {
@@ -391,9 +434,11 @@ async function execute(cmd: Spawnable, opts: { timeoutMs: number; signal?: Abort
       const child = spawn(cmd.file, cmd.args, {
         stdio: fd3 === null ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", fd3],
         env: {},
+        detached: true,
       });
       let ended: Ran["ended"] = "exit";
       let truncated = false;
+      let settled = false;
       const out = { stdout: "", stderr: "" };
       const collect = (key: "stdout" | "stderr") => (s: string) => {
         const room = OUTPUT_MAX - out[key].length;
@@ -402,23 +447,41 @@ async function execute(cmd: Spawnable, opts: { timeoutMs: number; signal?: Abort
       };
       child.stdout?.setEncoding("utf8").on("data", collect("stdout"));
       child.stderr?.setEncoding("utf8").on("data", collect("stderr"));
+      const killGroup = () => {
+        try {
+          if (child.pid) process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      };
       const stop = (why: Ran["ended"]) => {
-        ended = why;
-        child.kill("SIGKILL");
+        if (ended === "exit") ended = why;
+        killGroup();
       };
       const timer = setTimeout(() => stop("timeout"), opts.timeoutMs);
       const onAbort = () => stop("canceled");
       opts.signal?.addEventListener("abort", onAbort, { once: true });
+      const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onAbort);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        done({ exitCode: code, signal, ...out, truncated, ended });
+      };
       child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         opts.signal?.removeEventListener("abort", onAbort);
         fail(new RunnerError("sandbox_not_ready", err.message));
       });
-      child.on("close", (code, signal) => {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener("abort", onAbort);
-        done({ exitCode: code, signal, ...out, truncated, ended });
+      child.on("exit", (code, signal) => {
+        killGroup();
+        setTimeout(() => finish(code, signal), PIPE_GRACE_MS);
       });
+      child.on("close", (code, signal) => finish(code, signal));
     });
   } finally {
     if (fd3 !== null) closeSync(fd3);
@@ -528,12 +591,17 @@ export function takeSnapshot(
           if (e.name === ".git") excluded.push({ path: rel, reason: "vcs_metadata" });
           else walk(src, out);
         } else if (e.isSymbolicLink()) {
-          const target = readlinkSync(join(opened.anchor, e.name));
-          const lexical = resolve(opened.openedPath, target);
-          if (!inside(lexical, root) || secrets.has(lexical)) {
+          let target: string | null;
+          try {
+            target = realpathSync(src);
+          } catch {
+            target = null;
+          }
+          if (target === null) excluded.push({ path: rel, reason: "symlink_unresolved" });
+          else if (!inside(target, root) || secrets.has(target))
             excluded.push({ path: rel, reason: "symlink_escapes_root" });
-          } else {
-            symlinkSync(relative(opened.openedPath, lexical) || ".", out);
+          else {
+            symlinkSync(relative(opened.openedPath, target) || ".", out);
             count(0);
           }
         } else if (e.isFile()) {
