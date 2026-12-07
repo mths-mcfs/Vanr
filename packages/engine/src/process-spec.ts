@@ -42,31 +42,38 @@ const MAX_JSON_DEPTH = 32;
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 /**
- * Plain JSON data: finite numbers, arrays and plain objects, no cycle, at most `MAX_JSON_DEPTH` levels. Walks
- * with its own stack, so a deep value is refused instead of overflowing the call stack. An object shared by
- * two branches is fine; only one that contains itself is a cycle.
+ * A fresh copy of plain JSON data: finite numbers, dense arrays and plain objects, no cycle, at most
+ * `MAX_JSON_DEPTH` levels. Anything else gives `undefined`. The depth cap bounds the recursion, so a deep value
+ * is refused instead of overflowing the call stack. An object shared by two branches is copied into each; only
+ * one that contains itself is a cycle.
  */
-function isJsonValue(root: unknown): boolean {
-  const path = new Set<object>();
-  const stack: { value: unknown; depth: number; leave?: true }[] = [{ value: root, depth: 0 }];
-  for (let top = stack.pop(); top !== undefined; top = stack.pop()) {
-    const { value, depth } = top;
-    if (top.leave) path.delete(value as object);
-    else if (typeof value === "number") {
-      if (!Number.isFinite(value)) return false;
-    } else if (value !== null && typeof value !== "string" && typeof value !== "boolean") {
-      if (typeof value !== "object" || depth >= MAX_JSON_DEPTH || path.has(value)) return false;
-      const proto = Object.getPrototypeOf(value);
-      if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return false;
-      path.add(value);
-      stack.push({ value, depth, leave: true });
-      for (const child of Object.values(value)) stack.push({ value: child, depth: depth + 1 });
-    }
+function copyJson(value: unknown, depth = 0, path = new Set<object>()): JsonValue | undefined {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== "object" || depth >= MAX_JSON_DEPTH || path.has(value)) return undefined;
+  const proto = Object.getPrototypeOf(value);
+  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return undefined;
+  path.add(value);
+  const keys = Array.isArray(value) ? Array.from(value.keys(), String) : Object.keys(value);
+  const entries: [string, JsonValue][] = [];
+  for (const key of keys) {
+    const child = Object.hasOwn(value, key)
+      ? copyJson((value as Record<string, unknown>)[key], depth + 1, path)
+      : undefined;
+    if (child === undefined) return undefined;
+    entries.push([key, child]);
   }
-  return true;
+  path.delete(value);
+  return Array.isArray(value) ? entries.map(([, child]) => child) : Object.fromEntries(entries);
 }
-const jsonValue = z.custom<JsonValue>(isJsonValue, {
-  message: `Expected plain JSON with no cycle and at most ${MAX_JSON_DEPTH} levels`,
+const jsonValue = z.unknown().transform((value, ctx): JsonValue => {
+  const copy = copyJson(value);
+  if (copy !== undefined) return copy;
+  ctx.addIssue({
+    code: "custom",
+    message: `Expected plain JSON with no cycle, no hole and at most ${MAX_JSON_DEPTH} levels`,
+  });
+  return z.NEVER;
 });
 const payload = z.record(z.string().min(1).max(64), jsonValue);
 const timeoutMs = z.number().int().positive().max(MAX_WAIT_MS);

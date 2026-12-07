@@ -216,6 +216,34 @@ describe("process spec validation", () => {
     });
   });
 
+  test("a payload array with a hole is a schema issue, at any depth", () => {
+    const withInput = (input: unknown) => ({
+      ...discount,
+      steps: discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
+    });
+    // biome-ignore lint/suspicious/noSparseArray: the hole is the case under test.
+    for (const holey of [Array(1), [, 1], { a: [{ b: [1, , 2] }] }])
+      expect(codes(withInput({ holey }))).toEqual(["schema"]);
+  });
+
+  test("an accepted spec owns its payloads: editing the source afterwards does not change it", () => {
+    const shared = { status: "ready" };
+    const input = { left: shared, right: [shared] };
+    const apply = discount.steps.find((s) => s.id === "apply");
+    if (apply?.kind !== "mutate_workspace") throw new Error("missing apply step");
+    const step = { ...apply, config: { ...apply.config, input } };
+    const validated = validateProcessSpec({ ...discount, entry: "apply", steps: [step], edges: [] });
+    const flowed = applyFlowEditToSpec(discount, { nodes: [{ id: "apply", entry: true, step }], edges: [] });
+    expect(flowed.issues).toEqual([]);
+    if (!validated.ok) throw new Error("expected a valid spec");
+    shared.status = "changed";
+    input.right.push({ status: "extra" });
+    for (const spec of [validated.spec, flowed.spec])
+      expect(spec.steps[0]?.config).toMatchObject({
+        input: { left: { status: "ready" }, right: [{ status: "ready" }] },
+      });
+  });
+
   test("two branches with different labels may join the same step; the same labelled edge twice may not", () => {
     const review = {
       id: "review",
