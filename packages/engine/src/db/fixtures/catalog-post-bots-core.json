@@ -1484,15 +1484,21 @@
     },
     {
       "table": "decision_items",
-      "name": "decision_items_process_run_tenant_fk",
+      "name": "decision_items_process_run_sector_chk",
+      "type": "c",
+      "definition": "CHECK (((process_run_id IS NULL) OR (sector_id IS NOT NULL)))"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_process_run_sector_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, process_run_id) REFERENCES process_runs(workspace_id, id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_run_id) REFERENCES process_runs(workspace_id, sector_id, id) ON DELETE CASCADE"
     },
     {
       "table": "decision_items",
       "name": "decision_items_sector_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
     },
     {
       "table": "decision_items",
@@ -1523,6 +1529,12 @@
       "name": "decision_items_updated_at_not_null",
       "type": "n",
       "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
     },
     {
       "table": "decision_items",
@@ -1588,7 +1600,7 @@
       "table": "domain_events",
       "name": "domain_events_sector_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
     },
     {
       "table": "domain_events",
@@ -1651,6 +1663,12 @@
       "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
     },
     {
+      "table": "gate_decisions",
+      "name": "gate_decisions_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
       "table": "knowledge_pages",
       "name": "knowledge_pages_doc_kind_chk",
       "type": "c",
@@ -1678,7 +1696,7 @@
       "table": "knowledge_pages",
       "name": "knowledge_pages_sector_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
     },
     {
       "table": "knowledge_pages",
@@ -1792,7 +1810,7 @@
       "table": "memories",
       "name": "memories_process_sector_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id, process_id) REFERENCES processes(workspace_id, sector_id, id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_id) REFERENCES processes(workspace_id, sector_id, id) ON DELETE RESTRICT"
     },
     {
       "table": "memories",
@@ -1804,7 +1822,49 @@
       "table": "memories",
       "name": "memories_sector_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "memories",
+      "name": "memories_superseded_process_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, process_id, superseded_by) REFERENCES memories(workspace_id, process_id, id) ON DELETE SET NULL (superseded_by)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_superseded_scope_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, scope, superseded_by) REFERENCES memories(workspace_id, scope, id) ON DELETE SET NULL (superseded_by)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_superseded_sector_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, superseded_by) REFERENCES memories(workspace_id, sector_id, id) ON DELETE SET NULL (superseded_by)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_process_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, process_id, id)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_scope_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, scope, id)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_sector_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, sector_id, id)"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_agent_run_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, agent_run_id) REFERENCES runs(workspace_id, id) ON DELETE SET NULL (agent_run_id)"
     },
     {
       "table": "process_run_steps",
@@ -1823,6 +1883,12 @@
       "name": "process_run_steps_created_at_not_null",
       "type": "n",
       "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_decision_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, decision_item_id) REFERENCES decision_items(workspace_id, id) ON DELETE SET NULL (decision_item_id)"
     },
     {
       "table": "process_run_steps",
@@ -2005,6 +2071,12 @@
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
     },
     {
+      "table": "process_runs",
+      "name": "process_runs_workspace_sector_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, sector_id, id)"
+    },
+    {
       "table": "process_versions",
       "name": "process_versions_author_not_null",
       "type": "n",
@@ -2168,15 +2240,27 @@
     },
     {
       "table": "runs",
-      "name": "runs_process_run_tenant_fk",
+      "name": "runs_process_run_sector_chk",
+      "type": "c",
+      "definition": "CHECK (((process_run_id IS NULL) OR (sector_id IS NOT NULL)))"
+    },
+    {
+      "table": "runs",
+      "name": "runs_process_run_sector_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, process_run_id) REFERENCES process_runs(workspace_id, id) ON DELETE SET NULL (process_run_id)"
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_run_id) REFERENCES process_runs(workspace_id, sector_id, id) ON DELETE SET NULL (process_run_id)"
     },
     {
       "table": "runs",
       "name": "runs_sector_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "runs",
+      "name": "runs_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
     },
     {
       "table": "sector_grants",
@@ -2387,13 +2471,19 @@
       "name": "sectors_workspace_id_workspaces_id_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "usage_lines",
+      "name": "usage_lines_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
     }
   ],
   "indexes": [
     {
       "table": "agents",
       "name": "agents_primary_uq",
-      "definition": "CREATE UNIQUE INDEX agents_primary_uq ON public.agents USING btree (workspace_id) WHERE (is_primary AND (archived_at IS NULL))"
+      "definition": "CREATE UNIQUE INDEX agents_primary_uq ON public.agents USING btree (workspace_id) WHERE is_primary"
     },
     {
       "table": "approvals",
@@ -2434,6 +2524,11 @@
       "table": "decision_items",
       "name": "decision_items_sector_idx",
       "definition": "CREATE INDEX decision_items_sector_idx ON public.decision_items USING btree (workspace_id, sector_id, status) WHERE (sector_id IS NOT NULL)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX decision_items_workspace_id_id_uq ON public.decision_items USING btree (workspace_id, id)"
     },
     {
       "table": "domain_events",
@@ -2496,6 +2591,21 @@
       "definition": "CREATE UNIQUE INDEX memories_sector_path_uq ON public.memories USING btree (workspace_id, sector_id, path) WHERE ((scope = 'sector'::text) AND (archived = false) AND (path IS NOT NULL))"
     },
     {
+      "table": "memories",
+      "name": "memories_workspace_process_id_uq",
+      "definition": "CREATE UNIQUE INDEX memories_workspace_process_id_uq ON public.memories USING btree (workspace_id, process_id, id)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_scope_id_uq",
+      "definition": "CREATE UNIQUE INDEX memories_workspace_scope_id_uq ON public.memories USING btree (workspace_id, scope, id)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_sector_id_uq",
+      "definition": "CREATE UNIQUE INDEX memories_workspace_sector_id_uq ON public.memories USING btree (workspace_id, sector_id, id)"
+    },
+    {
       "table": "process_run_steps",
       "name": "process_run_steps_attempt_uq",
       "definition": "CREATE UNIQUE INDEX process_run_steps_attempt_uq ON public.process_run_steps USING btree (run_id, step_id, attempt)"
@@ -2541,6 +2651,11 @@
       "definition": "CREATE UNIQUE INDEX process_runs_workspace_id_id_uq ON public.process_runs USING btree (workspace_id, id)"
     },
     {
+      "table": "process_runs",
+      "name": "process_runs_workspace_sector_id_uq",
+      "definition": "CREATE UNIQUE INDEX process_runs_workspace_sector_id_uq ON public.process_runs USING btree (workspace_id, sector_id, id)"
+    },
+    {
       "table": "process_versions",
       "name": "process_versions_pkey",
       "definition": "CREATE UNIQUE INDEX process_versions_pkey ON public.process_versions USING btree (id)"
@@ -2579,6 +2694,11 @@
       "table": "runs",
       "name": "runs_process_run_idx",
       "definition": "CREATE INDEX runs_process_run_idx ON public.runs USING btree (process_run_id) WHERE (process_run_id IS NOT NULL)"
+    },
+    {
+      "table": "runs",
+      "name": "runs_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX runs_workspace_id_id_uq ON public.runs USING btree (workspace_id, id)"
     },
     {
       "table": "sector_grants",

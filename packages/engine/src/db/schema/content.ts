@@ -236,11 +236,12 @@ export const knowledgePages = pgTable(
     index("knowledge_pages_purge_idx").on(t.expungeAt).where(sql`deleted_at is not null`),
     index("knowledge_pages_doc_idx").on(t.workspaceId, t.docKind, t.docStatus),
     index("knowledge_pages_sector_idx").on(t.workspaceId, t.sectorId).where(sql`sector_id is not null`),
+    // Deleting the sector must not turn its policies into workspace-wide ones: archive the sector instead.
     foreignKey({
       name: "knowledge_pages_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
-    }).onDelete("set null"),
+    }).onDelete("restrict"),
     check("knowledge_pages_doc_kind_chk", sql`${t.docKind} in ('doc', 'policy', 'faq_external')`),
     check("knowledge_pages_doc_status_chk", sql`${t.docStatus} in ('draft', 'official', 'archived')`),
   ],

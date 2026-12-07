@@ -74,7 +74,8 @@ export const agents = pgTable(
     uniqueIndex("agents_handle_uq").on(t.workspaceId, t.handle),
     unique("agents_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("agents_workspace_idx").on(t.workspaceId),
-    uniqueIndex("agents_primary_uq").on(t.workspaceId).where(sql`is_primary and archived_at is null`),
+    // Archiving the Principal Agent keeps its flag: handing the role over clears it first.
+    uniqueIndex("agents_primary_uq").on(t.workspaceId).where(sql`is_primary`),
   ],
 );
 
@@ -155,16 +156,19 @@ export const runs = pgTable(
       .on(t.channelId)
       .where(sql`status in ('queued','running','paused_for_input','paused_for_approval')`),
     index("runs_process_run_idx").on(t.processRunId).where(sql`process_run_id is not null`),
+    unique("runs_workspace_id_id_uq").on(t.workspaceId, t.id),
     foreignKey({
       name: "runs_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
-    }).onDelete("set null"),
+    }).onDelete("restrict"),
+    // A run linked to a process run works for that run's sector.
     foreignKey({
-      name: "runs_process_run_tenant_fk",
-      columns: [t.workspaceId, t.processRunId],
-      foreignColumns: [processRuns.workspaceId, processRuns.id],
+      name: "runs_process_run_sector_fk",
+      columns: [t.workspaceId, t.sectorId, t.processRunId],
+      foreignColumns: [processRuns.workspaceId, processRuns.sectorId, processRuns.id],
     }).onDelete("set null"),
+    check("runs_process_run_sector_chk", sql`${t.processRunId} is null or ${t.sectorId} is not null`),
   ],
 );
 
@@ -295,16 +299,36 @@ export const memories = pgTable(
       .on(t.workspaceId, t.processId, t.path)
       .where(sql`scope = 'process' and archived = false and path is not null`),
     index("memories_sector_idx").on(t.workspaceId, t.sectorId, t.processId).where(sql`sector_id is not null`),
+    // Precedents keep their owner: a sector or process with precedents is archived, not deleted.
     foreignKey({
       name: "memories_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
-    }).onDelete("cascade"),
+    }).onDelete("restrict"),
     foreignKey({
       name: "memories_process_sector_fk",
       columns: [t.workspaceId, t.sectorId, t.processId],
       foreignColumns: [processes.workspaceId, processes.sectorId, processes.id],
-    }).onDelete("cascade"),
+    }).onDelete("restrict"),
+    // The successor is in the same workspace and store (and the same sector or process, when it has one).
+    unique("memories_workspace_scope_id_uq").on(t.workspaceId, t.scope, t.id),
+    unique("memories_workspace_sector_id_uq").on(t.workspaceId, t.sectorId, t.id),
+    unique("memories_workspace_process_id_uq").on(t.workspaceId, t.processId, t.id),
+    foreignKey({
+      name: "memories_superseded_scope_fk",
+      columns: [t.workspaceId, t.scope, t.supersededBy],
+      foreignColumns: [t.workspaceId, t.scope, t.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "memories_superseded_sector_fk",
+      columns: [t.workspaceId, t.sectorId, t.supersededBy],
+      foreignColumns: [t.workspaceId, t.sectorId, t.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "memories_superseded_process_fk",
+      columns: [t.workspaceId, t.processId, t.supersededBy],
+      foreignColumns: [t.workspaceId, t.processId, t.id],
+    }).onDelete("set null"),
     check(
       "memories_scope_owner_chk",
       sql`(${t.scope} in ('agent', 'person', 'workspace') and ${t.sectorId} is null and ${t.processId} is null) or (${t.scope} = 'sector' and ${t.sectorId} is not null and ${t.processId} is null and ${t.agentId} is null and ${t.ownerUserId} is null) or (${t.scope} = 'process' and ${t.sectorId} is not null and ${t.processId} is not null and ${t.agentId} is null and ${t.ownerUserId} is null)`,

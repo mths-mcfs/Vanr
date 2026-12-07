@@ -77,6 +77,28 @@ describe("contract schemas", () => {
     });
   });
 
+  test("a domain event keeps its workspace, which routes an event with no sector", () => {
+    const event = {
+      id: "evt_1",
+      actor: null,
+      occurredAt: "2026-12-07T09:00:00.000Z",
+      payload: { rowId: "row_1" },
+      sectorId: null,
+      source: null,
+      subjectId: "row_1",
+      subjectKind: "row",
+      type: "base.row_updated",
+      untrusted: false,
+      workspaceId: "w1",
+    };
+    expect(s.parse(C.DomainEvent, event)).toEqual(event);
+    const { workspaceId: _, ...noWorkspace } = event;
+    expect(C.DomainEvent.check(noWorkspace, "$")).toEqual({
+      ok: false,
+      issue: { path: "$.workspaceId", expected: "string" },
+    });
+  });
+
   test("a file's content is a union discriminated by kind", () => {
     expect(s.parse(C.FileContent, { kind: "diagram", mermaid: "graph TD" })).toEqual({
       kind: "diagram",

@@ -159,20 +159,22 @@ export const decisionItems = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
+    unique("decision_items_workspace_id_id_uq").on(t.workspaceId, t.id),
     foreignKey({
       name: "decision_items_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
-    }).onDelete("set null"),
+    }).onDelete("restrict"),
     foreignKey({
       name: "decision_items_approval_tenant_fk",
       columns: [t.workspaceId, t.approvalId],
       foreignColumns: [approvals.workspaceId, approvals.id],
     }).onDelete("cascade"),
+    // An item of a process run is in that run's sector.
     foreignKey({
-      name: "decision_items_process_run_tenant_fk",
-      columns: [t.workspaceId, t.processRunId],
-      foreignColumns: [processRuns.workspaceId, processRuns.id],
+      name: "decision_items_process_run_sector_fk",
+      columns: [t.workspaceId, t.sectorId, t.processRunId],
+      foreignColumns: [processRuns.workspaceId, processRuns.sectorId, processRuns.id],
     }).onDelete("cascade"),
     uniqueIndex("decision_items_dedupe_uq").on(t.workspaceId, t.dedupeKey).where(sql`dedupe_key is not null`),
     uniqueIndex("decision_items_approval_uq").on(t.approvalId).where(sql`approval_id is not null`),
@@ -190,6 +192,10 @@ export const decisionItems = pgTable(
       sql`${t.status} in ('pending', 'resolved', 'dismissed', 'expired', 'canceled')`,
     ),
     check("decision_items_approval_chk", sql`${t.kind} <> 'action_approval' or ${t.approvalId} is not null`),
+    check(
+      "decision_items_process_run_sector_chk",
+      sql`${t.processRunId} is null or ${t.sectorId} is not null`,
+    ),
   ],
 );
 

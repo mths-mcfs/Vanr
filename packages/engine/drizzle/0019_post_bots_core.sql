@@ -1,6 +1,3 @@
-ALTER TABLE "db_databases" ADD CONSTRAINT "db_databases_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
-ALTER TABLE "knowledge_pages" ADD CONSTRAINT "knowledge_pages_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
-ALTER TABLE "approvals" ADD CONSTRAINT "approvals_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
 CREATE TABLE "knowledge_watchers" (
 	"id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
@@ -43,9 +40,11 @@ CREATE TABLE "decision_items" (
 	"created_by" jsonb,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "decision_items_workspace_id_id_uq" UNIQUE("workspace_id","id"),
 	CONSTRAINT "decision_items_kind_chk" CHECK ("decision_items"."kind" in ('action_approval', 'knowledge_gap', 'wiki_promote_conflict', 'cross_sector_debate', 'premise_challenged', 'process_ask', 'desk_handoff')),
 	CONSTRAINT "decision_items_status_chk" CHECK ("decision_items"."status" in ('pending', 'resolved', 'dismissed', 'expired', 'canceled')),
-	CONSTRAINT "decision_items_approval_chk" CHECK ("decision_items"."kind" <> 'action_approval' or "decision_items"."approval_id" is not null)
+	CONSTRAINT "decision_items_approval_chk" CHECK ("decision_items"."kind" <> 'action_approval' or "decision_items"."approval_id" is not null),
+	CONSTRAINT "decision_items_process_run_sector_chk" CHECK ("decision_items"."process_run_id" is null or "decision_items"."sector_id" is not null)
 );
 --> statement-breakpoint
 CREATE TABLE "domain_events" (
@@ -122,6 +121,7 @@ CREATE TABLE "process_runs" (
 	"finished_at" timestamp with time zone,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "process_runs_workspace_id_id_uq" UNIQUE("workspace_id","id"),
+	CONSTRAINT "process_runs_workspace_sector_id_uq" UNIQUE("workspace_id","sector_id","id"),
 	CONSTRAINT "process_runs_status_chk" CHECK ("process_runs"."status" in ('queued', 'running', 'waiting', 'paused', 'succeeded', 'failed', 'canceled')),
 	CONSTRAINT "process_runs_mode_chk" CHECK ("process_runs"."mode" in ('live', 'dry_run')),
 	CONSTRAINT "process_runs_trigger_chk" CHECK ("process_runs"."trigger" in ('manual', 'routine', 'event', 'desk', 'coordinator', 'decision'))
@@ -224,18 +224,27 @@ ALTER TABLE "external_bridges" ADD COLUMN "desk_config_json" jsonb DEFAULT '{}':
 ALTER TABLE "gate_decisions" ADD COLUMN "sector_id" text;--> statement-breakpoint
 ALTER TABLE "usage_lines" ADD COLUMN "sector_id" text;--> statement-breakpoint
 ALTER TABLE "routines" ADD COLUMN "sector_id" text;--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_workspace_scope_id_uq" UNIQUE("workspace_id","scope","id");--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_workspace_sector_id_uq" UNIQUE("workspace_id","sector_id","id");--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_workspace_process_id_uq" UNIQUE("workspace_id","process_id","id");--> statement-breakpoint
+ALTER TABLE "runs" ADD CONSTRAINT "runs_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
+ALTER TABLE "db_databases" ADD CONSTRAINT "db_databases_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
+ALTER TABLE "knowledge_pages" ADD CONSTRAINT "knowledge_pages_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
+ALTER TABLE "approvals" ADD CONSTRAINT "approvals_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
 ALTER TABLE "knowledge_watchers" ADD CONSTRAINT "knowledge_watchers_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "knowledge_watchers" ADD CONSTRAINT "knowledge_watchers_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "knowledge_watchers" ADD CONSTRAINT "knowledge_watchers_page_tenant_fk" FOREIGN KEY ("workspace_id","page_id") REFERENCES "public"."knowledge_pages"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "knowledge_watchers" ADD CONSTRAINT "knowledge_watchers_database_tenant_fk" FOREIGN KEY ("workspace_id","database_id") REFERENCES "public"."db_databases"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "decision_items" ADD CONSTRAINT "decision_items_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "decision_items" ADD CONSTRAINT "decision_items_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "decision_items" ADD CONSTRAINT "decision_items_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "decision_items" ADD CONSTRAINT "decision_items_approval_tenant_fk" FOREIGN KEY ("workspace_id","approval_id") REFERENCES "public"."approvals"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "decision_items" ADD CONSTRAINT "decision_items_process_run_tenant_fk" FOREIGN KEY ("workspace_id","process_run_id") REFERENCES "public"."process_runs"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "decision_items" ADD CONSTRAINT "decision_items_process_run_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_run_id") REFERENCES "public"."process_runs"("workspace_id","sector_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "domain_events" ADD CONSTRAINT "domain_events_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "domain_events" ADD CONSTRAINT "domain_events_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "domain_events" ADD CONSTRAINT "domain_events_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_run_steps" ADD CONSTRAINT "process_run_steps_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_run_steps" ADD CONSTRAINT "process_run_steps_run_tenant_fk" FOREIGN KEY ("workspace_id","run_id") REFERENCES "public"."process_runs"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "process_run_steps" ADD CONSTRAINT "process_run_steps_agent_run_tenant_fk" FOREIGN KEY ("workspace_id","agent_run_id") REFERENCES "public"."runs"("workspace_id","id") ON DELETE set null ("agent_run_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "process_run_steps" ADD CONSTRAINT "process_run_steps_decision_tenant_fk" FOREIGN KEY ("workspace_id","decision_item_id") REFERENCES "public"."decision_items"("workspace_id","id") ON DELETE set null ("decision_item_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_runs" ADD CONSTRAINT "process_runs_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_runs" ADD CONSTRAINT "process_runs_process_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_id") REFERENCES "public"."processes"("workspace_id","sector_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_runs" ADD CONSTRAINT "process_runs_version_fk" FOREIGN KEY ("workspace_id","process_id","version") REFERENCES "public"."process_versions"("workspace_id","process_id","n") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -270,19 +279,24 @@ CREATE INDEX "sector_grants_resource_idx" ON "sector_grants" USING btree ("works
 CREATE INDEX "sector_members_user_idx" ON "sector_members" USING btree ("workspace_id","user_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "sectors_slug_uq" ON "sectors" USING btree ("workspace_id","slug") WHERE archived_at is null;--> statement-breakpoint
 CREATE INDEX "sectors_workspace_idx" ON "sectors" USING btree ("workspace_id");--> statement-breakpoint
-ALTER TABLE "memories" ADD CONSTRAINT "memories_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "memories" ADD CONSTRAINT "memories_process_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_id") REFERENCES "public"."processes"("workspace_id","sector_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "runs" ADD CONSTRAINT "runs_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "runs" ADD CONSTRAINT "runs_process_run_tenant_fk" FOREIGN KEY ("workspace_id","process_run_id") REFERENCES "public"."process_runs"("workspace_id","id") ON DELETE set null ("process_run_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_process_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_id") REFERENCES "public"."processes"("workspace_id","sector_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_superseded_scope_fk" FOREIGN KEY ("workspace_id","scope","superseded_by") REFERENCES "public"."memories"("workspace_id","scope","id") ON DELETE set null ("superseded_by") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_superseded_sector_fk" FOREIGN KEY ("workspace_id","sector_id","superseded_by") REFERENCES "public"."memories"("workspace_id","sector_id","id") ON DELETE set null ("superseded_by") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_superseded_process_fk" FOREIGN KEY ("workspace_id","process_id","superseded_by") REFERENCES "public"."memories"("workspace_id","process_id","id") ON DELETE set null ("superseded_by") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "runs" ADD CONSTRAINT "runs_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "runs" ADD CONSTRAINT "runs_process_run_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_run_id") REFERENCES "public"."process_runs"("workspace_id","sector_id","id") ON DELETE set null ("process_run_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "db_databases" ADD CONSTRAINT "db_databases_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "channels" ADD CONSTRAINT "channels_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "knowledge_pages" ADD CONSTRAINT "knowledge_pages_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "knowledge_pages" ADD CONSTRAINT "knowledge_pages_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "approvals" ADD CONSTRAINT "approvals_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_intake_process_fk" FOREIGN KEY ("workspace_id","sector_id","intake_process_id") REFERENCES "public"."processes"("workspace_id","sector_id","id") ON DELETE set null ("intake_process_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_intake_process_tenant_fk" FOREIGN KEY ("workspace_id","intake_process_id") REFERENCES "public"."processes"("workspace_id","id") ON DELETE set null ("intake_process_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "gate_decisions" ADD CONSTRAINT "gate_decisions_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "usage_lines" ADD CONSTRAINT "usage_lines_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "routines" ADD CONSTRAINT "routines_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
-CREATE UNIQUE INDEX "agents_primary_uq" ON "agents" USING btree ("workspace_id") WHERE is_primary and archived_at is null;--> statement-breakpoint
+CREATE UNIQUE INDEX "agents_primary_uq" ON "agents" USING btree ("workspace_id") WHERE is_primary;--> statement-breakpoint
 CREATE UNIQUE INDEX "memories_sector_path_uq" ON "memories" USING btree ("workspace_id","sector_id","path") WHERE scope = 'sector' and archived = false and path is not null;--> statement-breakpoint
 CREATE UNIQUE INDEX "memories_process_path_uq" ON "memories" USING btree ("workspace_id","process_id","path") WHERE scope = 'process' and archived = false and path is not null;--> statement-breakpoint
 CREATE INDEX "memories_sector_idx" ON "memories" USING btree ("workspace_id","sector_id","process_id") WHERE sector_id is not null;--> statement-breakpoint
@@ -292,5 +306,6 @@ CREATE INDEX "knowledge_pages_sector_idx" ON "knowledge_pages" USING btree ("wor
 CREATE INDEX "usage_lines_sector_idx" ON "usage_lines" USING btree ("sector_id","at") WHERE sector_id is not null;--> statement-breakpoint
 CREATE INDEX "routines_sector_idx" ON "routines" USING btree ("workspace_id","sector_id") WHERE sector_id is not null;--> statement-breakpoint
 ALTER TABLE "memories" ADD CONSTRAINT "memories_scope_owner_chk" CHECK (("memories"."scope" in ('agent', 'person', 'workspace') and "memories"."sector_id" is null and "memories"."process_id" is null) or ("memories"."scope" = 'sector' and "memories"."sector_id" is not null and "memories"."process_id" is null and "memories"."agent_id" is null and "memories"."owner_user_id" is null) or ("memories"."scope" = 'process' and "memories"."sector_id" is not null and "memories"."process_id" is not null and "memories"."agent_id" is null and "memories"."owner_user_id" is null));--> statement-breakpoint
+ALTER TABLE "runs" ADD CONSTRAINT "runs_process_run_sector_chk" CHECK ("runs"."process_run_id" is null or "runs"."sector_id" is not null);--> statement-breakpoint
 ALTER TABLE "knowledge_pages" ADD CONSTRAINT "knowledge_pages_doc_kind_chk" CHECK ("knowledge_pages"."doc_kind" in ('doc', 'policy', 'faq_external'));--> statement-breakpoint
 ALTER TABLE "knowledge_pages" ADD CONSTRAINT "knowledge_pages_doc_status_chk" CHECK ("knowledge_pages"."doc_status" in ('draft', 'official', 'archived'));

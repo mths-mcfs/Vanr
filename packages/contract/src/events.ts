@@ -18,6 +18,7 @@ export interface DomainEvent {
   type: string;
   /** The event carries content from outside the workspace (flag A). */
   untrusted: boolean;
+  workspaceId: string;
 }
 
 /** An event to record: `insertDomainEvent` writes it inside the caller's transaction. */

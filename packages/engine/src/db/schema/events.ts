@@ -58,7 +58,7 @@ export const domainEvents = pgTable(
       name: "domain_events_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
-    }).onDelete("set null"),
+    }).onDelete("restrict"),
     uniqueIndex("domain_events_dedupe_uq").on(t.workspaceId, t.dedupeKey).where(sql`dedupe_key is not null`),
     index("domain_events_pending_idx").on(t.availableAt).where(sql`status in ('pending', 'processing')`),
     index("domain_events_type_idx").on(t.workspaceId, t.type, t.occurredAt),

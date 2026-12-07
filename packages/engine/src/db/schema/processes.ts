@@ -23,7 +23,9 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
+import { runs } from "./agents";
 import { createdAt, ts, updatedAt } from "./columns";
+import { decisionItems } from "./control";
 import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
@@ -139,6 +141,7 @@ export const processRuns = pgTable(
   },
   (t) => [
     unique("process_runs_workspace_id_id_uq").on(t.workspaceId, t.id),
+    unique("process_runs_workspace_sector_id_uq").on(t.workspaceId, t.sectorId, t.id),
     foreignKey({
       name: "process_runs_process_sector_fk",
       columns: [t.workspaceId, t.sectorId, t.processId],
@@ -203,6 +206,16 @@ export const processRunSteps = pgTable(
       columns: [t.workspaceId, t.runId],
       foreignColumns: [processRuns.workspaceId, processRuns.id],
     }).onDelete("cascade"),
+    foreignKey({
+      name: "process_run_steps_agent_run_tenant_fk",
+      columns: [t.workspaceId, t.agentRunId],
+      foreignColumns: [runs.workspaceId, runs.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "process_run_steps_decision_tenant_fk",
+      columns: [t.workspaceId, t.decisionItemId],
+      foreignColumns: [decisionItems.workspaceId, decisionItems.id],
+    }).onDelete("set null"),
     uniqueIndex("process_run_steps_attempt_uq").on(t.runId, t.stepId, t.attempt),
     check(
       "process_run_steps_status_chk",
