@@ -59,6 +59,7 @@ const {
   sectorGrants,
   sectorMembers,
   sectors,
+  workspaces,
 } = schema;
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -1507,6 +1508,14 @@ async function requirePrecedentWriter(
   actor: ActorRef,
 ): Promise<void> {
   if (actor.type === "person") {
+    // Lock the workspace row before `members` in the same order as `members.ts#lockedRoles` (`workspaces -> members`):
+    // inserting `memory_versions` takes a FK KEY SHARE on `workspaces`, so taking `members` first deadlocks with
+    // role changes and removals; `no key update` keeps a stream of writes from starving `for("update")`.
+    await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, workspaceId))
+      .for("no key update");
     const [member] = await tx
       .select({ role: members.role })
       .from(members)
@@ -1579,14 +1588,25 @@ export function precedentQueryTokens(query: string): string[] {
   return [...out];
 }
 
-/** The forms a lowercased character takes in text: itself and its upper and lower case (`ß` also as `SS`). */
+/** The forms a lowercased NFKC character takes in text: itself and every Unicode case equivalent. */
 function caseForms(ch: string): string[] {
   const forms = new Set([ch, ch.toUpperCase(), ch.toLowerCase()]);
-  if (ch === "σ" || ch === "ς") for (const f of ["σ", "ς", "Σ"]) forms.add(f);
+  const cp = ch.codePointAt(0) ?? 0;
+  if (ch === "ß") {
+    for (const f of ["ẞ", "ss", "Ss", "sS", "SS"]) forms.add(f);
+  } else if (ch === "σ" || ch === "ς") {
+    for (const f of ["σ", "ς", "Σ"]) forms.add(f);
+  } else if (cp >= 0x1f80 && cp <= 0x1fa7 && (cp & 0x0f) < 8) {
+    forms.add(String.fromCodePoint(cp + 8));
+  } else if (cp === 0x1fb3 || cp === 0x1fc3 || cp === 0x1ff3) {
+    forms.add(String.fromCodePoint(cp + 9));
+  }
   return [...forms];
 }
 
 const REGEX_SPECIAL = /[\\^$.|?*+()[\]{}]/g;
+const CLASS_SPECIAL = /[\\\]^-]/g;
+const escRegex = (s: string) => s.replace(REGEX_SPECIAL, "\\$&");
 
 /**
  * A case-sensitive regular expression that finds `token` in NFKC text in any letter case. Postgres folds case by the
@@ -1594,12 +1614,27 @@ const REGEX_SPECIAL = /[\\^$.|?*+()[\]{}]/g;
  * search answers the same whatever the locale.
  */
 export function anyCasePattern(token: string): string {
-  return [...token]
-    .map((ch) => {
-      const forms = caseForms(ch).map((f) => f.replace(REGEX_SPECIAL, "\\$&"));
-      return forms.length === 1 ? forms[0] : `(?:${forms.join("|")})`;
-    })
-    .join("");
+  const chars = [...token];
+  const out: string[] = [];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i] ?? "";
+    if (ch === "i" && chars[i + 1] === "\u0307") {
+      out.push("(?:İ|[iI]\u0307)");
+      i++;
+      continue;
+    }
+    if (ch === "s" && chars[i + 1] === "s") {
+      out.push("(?:[sS][sS]|ß|ẞ)");
+      i++;
+      continue;
+    }
+    const forms = caseForms(ch);
+    if (forms.length === 1) out.push(escRegex(forms[0] ?? ""));
+    else if (forms.every((f) => [...f].length === 1))
+      out.push(`[${forms.map((f) => f.replace(CLASS_SPECIAL, "\\$&")).join("")}]`);
+    else out.push(`(?:${forms.map(escRegex).join("|")})`);
+  }
+  return out.join("");
 }
 
 const clampLimit = (limit: number | undefined) =>

@@ -142,7 +142,7 @@ type Team = Awaited<ReturnType<typeof team>>;
 
 const call = async (who: Person, workspaceId: string, method: string, path: string, data?: unknown) => {
   const res = await who.browser.json(`/api/v1/workspaces/${workspaceId}${path}`, method, data);
-  return { status: res.status, json: await body(res) };
+  return { status: res.status, json: res.status === 204 ? null : await body(res) };
 };
 
 /** Writes a precedent in its own committed transaction (Leo by default). */
@@ -1073,16 +1073,25 @@ describe("POST takes the process from the query", () => {
   });
 });
 
-/** Composed, decomposed and lowercase forms of one word: the search treats them as one. */
+/** Composed, decomposed and lowercase forms of one word (including `ẞ`/`ß`/`SS` and `İ`): the search treats them as one. */
 async function unicodeSearch(t: Team) {
   const composed = await write(t, { text: "AÇÃO imediata" });
   const decomposed = await write(t, { text: "AÇÃO tardia" });
   const lower = await write(t, { path: "ação.md", text: "regra simples" });
+  const sharpUpper = await write(t, { text: "STRAẞE Nord" });
+  const sharpLower = await write(t, { text: "straße Süd" });
+  const dottedI = await write(t, { text: "İSTANBUL hub" });
   await write(t, { text: "Unrelated" });
   for (const query of ["ação", "AÇÃO", "AÇÃO", "ação"]) {
     expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual(
       [composed, decomposed, lower].sort(),
     );
+  }
+  for (const query of ["straße", "STRAẞE", "STRASSE", "strasse"]) {
+    expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual([sharpLower, sharpUpper].sort());
+  }
+  for (const query of ["İSTANBUL", "i\u0307stanbul"]) {
+    expect((await findAt(t, clock, query)).map((p) => p.id)).toEqual([dottedI]);
   }
   expect((await findAt(t, clock, "IMEDIATA")).map((p) => p.id)).toEqual([composed]);
 }
@@ -1090,8 +1099,10 @@ async function unicodeSearch(t: Team) {
 describe("search folds Unicode", () => {
   test("composed, decomposed, upper and lower case match one another", async () => {
     await unicodeSearch(await team());
-    expect(anyCasePattern("ação")).toBe("(?:a|A)(?:ç|Ç)(?:ã|Ã)(?:o|O)");
+    expect(anyCasePattern("ação")).toBe("[aA][çÇ][ãÃ][oO]");
+    expect(anyCasePattern("straße")).toBe("[sS][tT][rR][aA](?:ß|SS|ẞ|ss|Ss|sS)[eE]");
     expect(precedentQueryTokens("AÇÃO")).toEqual(["ação"]);
+    expect(precedentQueryTokens("STRAẞE")).toEqual(["straße"]);
   });
 });
 
@@ -1216,6 +1227,64 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => 
             and(eq(schema.sectorMembers.sectorId, t.sales), eq(schema.sectorMembers.userId, t.leo.user.id)),
           );
         expect(lead?.role).toBe("member");
+      } finally {
+        await holder.end({ timeout: 5 });
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "real PATCH and DELETE /members routes serialize with precedent writes without deadlocks or starvation",
+    async () => {
+      const t = await team(pg);
+      const p = await write(t, { path: "member-race.md", text: "Initial" });
+      const holder = postgres(url, { max: 1, onnotice: () => {} });
+      try {
+        // Ordered race 1: Ada's PATCH passes requirePrecedentWriter and waits on the store lock while Ana
+        // demotes Ada via the real PATCH /members/:memberId route. No 40P01 deadlock.
+        let writeReq: Promise<{ status: number }> | undefined;
+        let demoteReq: Promise<{ status: number }> | undefined;
+        await holder.begin(async (tx) => {
+          await tx`select pg_advisory_xact_lock(hashtext(${`memory:sector:${t.workspaceId}:${t.sales}`}))`;
+          writeReq = call(t.ada, t.workspaceId, "PATCH", `/memories/${p}`, { text: "Before demote" });
+          await waitForLockWaiters(1);
+          demoteReq = call(t.ana, t.workspaceId, "PATCH", `/members/${t.ada.user.id}`, { role: "member" });
+          await waitForLockWaiters(2);
+        });
+        expect((await writeReq)?.status).toBe(200);
+        expect((await demoteReq)?.status).toBe(204);
+        const afterDemote = await call(t.ada, t.workspaceId, "PATCH", `/memories/${p}`, {
+          text: "After demote",
+        });
+        expect(afterDemote.status).toBe(404);
+
+        // Ordered race 2: Leo's POST create waits on the store lock while Ana removes Leo via DELETE /members/:memberId.
+        let createReq: Promise<{ status: number }> | undefined;
+        let removeReq: Promise<{ status: number }> | undefined;
+        await holder.begin(async (tx) => {
+          await tx`select pg_advisory_xact_lock(hashtext(${`memory:sector:${t.workspaceId}:${t.sales}`}))`;
+          createReq = call(t.leo, t.workspaceId, "POST", `/memories/sectors/${t.sales}`, {
+            text: "Created before removal",
+          });
+          await waitForLockWaiters(1);
+          removeReq = call(t.ana, t.workspaceId, "DELETE", `/members/${t.leo.user.id}`);
+          await waitForLockWaiters(2);
+        });
+        expect((await createReq)?.status).toBe(201);
+        expect((await removeReq)?.status).toBe(204);
+
+        // Contended loop: 4 concurrent PATCHes by a second admin while Ana demotes them via PATCH /members/:memberId.
+        const ada2 = await memberOf(pg, t.workspaceId, "Ada2", email("ada2"), "admin");
+        const results = await Promise.all([
+          ...Array.from({ length: 4 }, (_, i) =>
+            call(ada2, t.workspaceId, "PATCH", `/memories/${p}`, { text: `Concurrent ${i}` }),
+          ),
+          call(t.ana, t.workspaceId, "PATCH", `/members/${ada2.user.id}`, { role: "member" }),
+        ]);
+        const demotion = results[4];
+        expect(demotion?.status).toBe(204);
+        for (const r of results.slice(0, 4)) expect([200, 403, 404]).toContain(r.status);
       } finally {
         await holder.end({ timeout: 5 });
       }
