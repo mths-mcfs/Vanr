@@ -310,19 +310,14 @@ export const memories = pgTable(
       columns: [t.workspaceId, t.sectorId, t.processId],
       foreignColumns: [processes.workspaceId, processes.sectorId, processes.id],
     }).onDelete("restrict"),
-    // The successor is in the same workspace and store (and the same sector or process, when it has one).
-    unique("memories_workspace_scope_id_uq").on(t.workspaceId, t.scope, t.id),
-    unique("memories_workspace_sector_id_uq").on(t.workspaceId, t.sectorId, t.id),
+    // A precedent's successor is in the same workspace, sector, store and process. Legacy rows have no
+    // sector, so these FKs skip them.
+    unique("memories_workspace_sector_scope_id_uq").on(t.workspaceId, t.sectorId, t.scope, t.id),
     unique("memories_workspace_process_id_uq").on(t.workspaceId, t.processId, t.id),
     foreignKey({
-      name: "memories_superseded_scope_fk",
-      columns: [t.workspaceId, t.scope, t.supersededBy],
-      foreignColumns: [t.workspaceId, t.scope, t.id],
-    }).onDelete("set null"),
-    foreignKey({
-      name: "memories_superseded_sector_fk",
-      columns: [t.workspaceId, t.sectorId, t.supersededBy],
-      foreignColumns: [t.workspaceId, t.sectorId, t.id],
+      name: "memories_superseded_sector_scope_fk",
+      columns: [t.workspaceId, t.sectorId, t.scope, t.supersededBy],
+      foreignColumns: [t.workspaceId, t.sectorId, t.scope, t.id],
     }).onDelete("set null"),
     foreignKey({
       name: "memories_superseded_process_fk",

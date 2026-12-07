@@ -224,8 +224,7 @@ ALTER TABLE "external_bridges" ADD COLUMN "desk_config_json" jsonb DEFAULT '{}':
 ALTER TABLE "gate_decisions" ADD COLUMN "sector_id" text;--> statement-breakpoint
 ALTER TABLE "usage_lines" ADD COLUMN "sector_id" text;--> statement-breakpoint
 ALTER TABLE "routines" ADD COLUMN "sector_id" text;--> statement-breakpoint
-ALTER TABLE "memories" ADD CONSTRAINT "memories_workspace_scope_id_uq" UNIQUE("workspace_id","scope","id");--> statement-breakpoint
-ALTER TABLE "memories" ADD CONSTRAINT "memories_workspace_sector_id_uq" UNIQUE("workspace_id","sector_id","id");--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_workspace_sector_scope_id_uq" UNIQUE("workspace_id","sector_id","scope","id");--> statement-breakpoint
 ALTER TABLE "memories" ADD CONSTRAINT "memories_workspace_process_id_uq" UNIQUE("workspace_id","process_id","id");--> statement-breakpoint
 ALTER TABLE "runs" ADD CONSTRAINT "runs_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
 ALTER TABLE "db_databases" ADD CONSTRAINT "db_databases_workspace_id_id_uq" UNIQUE("workspace_id","id");--> statement-breakpoint
@@ -246,7 +245,7 @@ ALTER TABLE "process_run_steps" ADD CONSTRAINT "process_run_steps_run_tenant_fk"
 ALTER TABLE "process_run_steps" ADD CONSTRAINT "process_run_steps_agent_run_tenant_fk" FOREIGN KEY ("workspace_id","agent_run_id") REFERENCES "public"."runs"("workspace_id","id") ON DELETE set null ("agent_run_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_run_steps" ADD CONSTRAINT "process_run_steps_decision_tenant_fk" FOREIGN KEY ("workspace_id","decision_item_id") REFERENCES "public"."decision_items"("workspace_id","id") ON DELETE set null ("decision_item_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_runs" ADD CONSTRAINT "process_runs_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "process_runs" ADD CONSTRAINT "process_runs_process_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_id") REFERENCES "public"."processes"("workspace_id","sector_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "process_runs" ADD CONSTRAINT "process_runs_process_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_id") REFERENCES "public"."processes"("workspace_id","sector_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_runs" ADD CONSTRAINT "process_runs_version_fk" FOREIGN KEY ("workspace_id","process_id","version") REFERENCES "public"."process_versions"("workspace_id","process_id","n") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_versions" ADD CONSTRAINT "process_versions_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "process_versions" ADD CONSTRAINT "process_versions_process_tenant_fk" FOREIGN KEY ("workspace_id","process_id") REFERENCES "public"."processes"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
@@ -281,8 +280,7 @@ CREATE UNIQUE INDEX "sectors_slug_uq" ON "sectors" USING btree ("workspace_id","
 CREATE INDEX "sectors_workspace_idx" ON "sectors" USING btree ("workspace_id");--> statement-breakpoint
 ALTER TABLE "memories" ADD CONSTRAINT "memories_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "memories" ADD CONSTRAINT "memories_process_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_id") REFERENCES "public"."processes"("workspace_id","sector_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "memories" ADD CONSTRAINT "memories_superseded_scope_fk" FOREIGN KEY ("workspace_id","scope","superseded_by") REFERENCES "public"."memories"("workspace_id","scope","id") ON DELETE set null ("superseded_by") ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "memories" ADD CONSTRAINT "memories_superseded_sector_fk" FOREIGN KEY ("workspace_id","sector_id","superseded_by") REFERENCES "public"."memories"("workspace_id","sector_id","id") ON DELETE set null ("superseded_by") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "memories" ADD CONSTRAINT "memories_superseded_sector_scope_fk" FOREIGN KEY ("workspace_id","sector_id","scope","superseded_by") REFERENCES "public"."memories"("workspace_id","sector_id","scope","id") ON DELETE set null ("superseded_by") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "memories" ADD CONSTRAINT "memories_superseded_process_fk" FOREIGN KEY ("workspace_id","process_id","superseded_by") REFERENCES "public"."memories"("workspace_id","process_id","id") ON DELETE set null ("superseded_by") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "runs" ADD CONSTRAINT "runs_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "runs" ADD CONSTRAINT "runs_process_run_sector_fk" FOREIGN KEY ("workspace_id","sector_id","process_run_id") REFERENCES "public"."process_runs"("workspace_id","sector_id","id") ON DELETE set null ("process_run_id") ON UPDATE no action;--> statement-breakpoint

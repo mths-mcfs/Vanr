@@ -142,11 +142,12 @@ export const processRuns = pgTable(
   (t) => [
     unique("process_runs_workspace_id_id_uq").on(t.workspaceId, t.id),
     unique("process_runs_workspace_sector_id_uq").on(t.workspaceId, t.sectorId, t.id),
+    // Runs are history: a process or sector that ran is archived, not deleted.
     foreignKey({
       name: "process_runs_process_sector_fk",
       columns: [t.workspaceId, t.sectorId, t.processId],
       foreignColumns: [processes.workspaceId, processes.sectorId, processes.id],
-    }).onDelete("cascade"),
+    }).onDelete("restrict"),
     foreignKey({
       name: "process_runs_version_fk",
       columns: [t.workspaceId, t.processId, t.version],

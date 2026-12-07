@@ -574,6 +574,8 @@ describe("the migrations", () => {
         insert into memories (id, workspace_id, agent_id, scope, path, text) values
           ('mem_old', 'w1', 'ag1', 'agent', 'notes.md', 'x'), ('mem_old2', 'w1', 'ag1', 'agent', 'more.md', 'y');
         insert into memories (id, workspace_id, scope, path, text) values ('mem_ws', 'w1', 'workspace', 'w.md', 'w');
+        -- Before 0019 nothing kept a successor in its store: this legacy link must survive the upgrade.
+        update memories set archived = true, superseded_by = 'mem_ws' where id = 'mem_old';
         insert into knowledge_pages (id, workspace_id, slug, title, updated_by) values
           ('pg_old', 'w1', 'old', 'Old', '{"type":"person","id":"u1"}');
         insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash) values
@@ -594,8 +596,10 @@ describe("the migrations", () => {
           )
         ).rows,
       ).toEqual([{ sector_id: null, intake_process_id: null, desk_config_json: {} }]);
-      // A legacy item still links to its successor in the same store.
-      await pg.exec("update memories set archived = true, superseded_by = 'mem_old2' where id = 'mem_old'");
+      expect((await pg.query("select superseded_by from memories where id = 'mem_old'")).rows).toEqual([
+        { superseded_by: "mem_ws" },
+      ]);
+      await pg.exec("update memories set superseded_by = 'mem_old2' where id = 'mem_old'");
       await pg.exec(`
         insert into sectors (id, workspace_id, name, slug) values
           ('sec_a', 'w1', 'Sales', 'sales'), ('sec_b', 'w1', 'Finance', 'finance'), ('sec_c', 'w1', 'Desk', 'desk'),
@@ -635,7 +639,15 @@ describe("the migrations", () => {
           ('sec_e', 'w1', 'Events', 'events'), ('sec_p', 'w1', 'Policies', 'policies');
         insert into knowledge_pages (id, workspace_id, slug, title, updated_by, doc_kind, doc_status, sector_id) values
           ('pg_policy', 'w1', 'discounts', 'Discounts', '{"type":"person","id":"u1"}', 'policy', 'official', 'sec_p');
-        insert into domain_events (id, workspace_id, sector_id, type) values ('evt_1', 'w1', 'sec_e', 'base.row_updated');`);
+        insert into domain_events (id, workspace_id, sector_id, type) values ('evt_1', 'w1', 'sec_e', 'base.row_updated');
+        insert into sectors (id, workspace_id, name, slug) values ('sec_r', 'w1', 'Ran', 'ran');
+        insert into processes (id, workspace_id, sector_id, name) values ('proc_r1', 'w1', 'sec_r', 'Done');
+        insert into process_versions (id, workspace_id, process_id, n, spec_json, spec_hash, author) values
+          ('pv_r1', 'w1', 'proc_r1', 1, '{}', 'h', '{"type":"person","id":"u1"}');
+        insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger, status) values
+          ('pr_r', 'w1', 'sec_r', 'proc_r1', 1, 'manual', 'succeeded');
+        insert into process_run_steps (id, workspace_id, run_id, step_id, kind, status) values
+          ('st_r', 'w1', 'pr_r', 's1', 'deterministic_code', 'succeeded');`);
       for (const [constraint, statement] of [
         // One primary agent per workspace, archived or not.
         ["agents_primary_uq", "update agents set is_primary = true where id = 'ag2'"],
@@ -674,20 +686,27 @@ describe("the migrations", () => {
           "memories_sector_tenant_fk",
           "insert into memories (id, workspace_id, scope, sector_id, text) values ('m8', 'w1', 'sector', 'sec_x', 'other workspace')",
         ],
-        // A successor in another store, process, sector or workspace.
+        // A precedent's successor in another store, sector, process or workspace.
         [
-          "memories_superseded_scope_fk",
+          "memories_superseded_sector_scope_fk",
           "update memories set superseded_by = 'mem_ws' where id = 'mem_p1_old'",
+        ],
+        [
+          "memories_superseded_sector_scope_fk",
+          "update memories set superseded_by = 'mem_p1' where id = 'mem_s_old'",
+        ],
+        [
+          "memories_superseded_sector_scope_fk",
+          "update memories set superseded_by = 'mem_sb' where id = 'mem_s_old'",
+        ],
+        [
+          "memories_superseded_sector_scope_fk",
+          "update memories set superseded_by = 'mem_x' where id = 'mem_s_old'",
         ],
         [
           "memories_superseded_process_fk",
           "update memories set superseded_by = 'mem_p2' where id = 'mem_p1_old'",
         ],
-        [
-          "memories_superseded_sector_fk",
-          "update memories set superseded_by = 'mem_sb' where id = 'mem_s_old'",
-        ],
-        ["memories_superseded_scope_fk", "update memories set superseded_by = 'mem_x' where id = 'mem_ws'"],
         // An intake process of another sector of the same workspace, or of another workspace.
         [
           "external_bridges_intake_process_fk",
@@ -747,9 +766,11 @@ describe("the migrations", () => {
           "insert into gate_decisions (id, workspace_id, sector_id, agent_id, tool, effect, decision) values ('gd1', 'w1', 'sec_x', 'ag1', 't', 'K0', 'allow')",
         ],
         // History keeps its owner: a sector or process with precedents, policies or events is archived, not deleted.
-        ["memories_process_sector_fk", "delete from processes where id = 'proc_a1'"],
+        ["memories_process_sector_fk", "delete from processes where id = 'proc_a2'"],
         ["knowledge_pages_sector_tenant_fk", "delete from sectors where id = 'sec_p'"],
         ["domain_events_sector_tenant_fk", "delete from sectors where id = 'sec_e'"],
+        ["process_runs_process_sector_fk", "delete from sectors where id = 'sec_r'"],
+        ["process_runs_process_sector_fk", "delete from processes where id = 'proc_r1'"],
       ] as const) {
         await expect(pg.exec(statement)).rejects.toMatchObject({ constraint });
       }
@@ -786,7 +807,14 @@ describe("the migrations", () => {
       ]);
       // Deleting the workspace still takes everything with it.
       await pg.exec("delete from workspaces where id = 'w1'");
-      for (const table of ["sectors", "memories", "process_runs", "decision_items", "domain_events"])
+      for (const table of [
+        "sectors",
+        "memories",
+        "process_runs",
+        "process_run_steps",
+        "decision_items",
+        "domain_events",
+      ])
         expect((await pg.query(`select 1 from ${table} where workspace_id = 'w1'`)).rows).toHaveLength(0);
     } finally {
       await pg.close();

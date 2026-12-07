@@ -1832,15 +1832,9 @@
     },
     {
       "table": "memories",
-      "name": "memories_superseded_scope_fk",
+      "name": "memories_superseded_sector_scope_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, scope, superseded_by) REFERENCES memories(workspace_id, scope, id) ON DELETE SET NULL (superseded_by)"
-    },
-    {
-      "table": "memories",
-      "name": "memories_superseded_sector_fk",
-      "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id, superseded_by) REFERENCES memories(workspace_id, sector_id, id) ON DELETE SET NULL (superseded_by)"
+      "definition": "FOREIGN KEY (workspace_id, sector_id, scope, superseded_by) REFERENCES memories(workspace_id, sector_id, scope, id) ON DELETE SET NULL (superseded_by)"
     },
     {
       "table": "memories",
@@ -1850,15 +1844,9 @@
     },
     {
       "table": "memories",
-      "name": "memories_workspace_scope_id_uq",
+      "name": "memories_workspace_sector_scope_id_uq",
       "type": "u",
-      "definition": "UNIQUE (workspace_id, scope, id)"
-    },
-    {
-      "table": "memories",
-      "name": "memories_workspace_sector_id_uq",
-      "type": "u",
-      "definition": "UNIQUE (workspace_id, sector_id, id)"
+      "definition": "UNIQUE (workspace_id, sector_id, scope, id)"
     },
     {
       "table": "process_run_steps",
@@ -2002,7 +1990,7 @@
       "table": "process_runs",
       "name": "process_runs_process_sector_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id, process_id) REFERENCES processes(workspace_id, sector_id, id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_id) REFERENCES processes(workspace_id, sector_id, id) ON DELETE RESTRICT"
     },
     {
       "table": "process_runs",
@@ -2597,13 +2585,8 @@
     },
     {
       "table": "memories",
-      "name": "memories_workspace_scope_id_uq",
-      "definition": "CREATE UNIQUE INDEX memories_workspace_scope_id_uq ON public.memories USING btree (workspace_id, scope, id)"
-    },
-    {
-      "table": "memories",
-      "name": "memories_workspace_sector_id_uq",
-      "definition": "CREATE UNIQUE INDEX memories_workspace_sector_id_uq ON public.memories USING btree (workspace_id, sector_id, id)"
+      "name": "memories_workspace_sector_scope_id_uq",
+      "definition": "CREATE UNIQUE INDEX memories_workspace_sector_scope_id_uq ON public.memories USING btree (workspace_id, sector_id, scope, id)"
     },
     {
       "table": "process_run_steps",
