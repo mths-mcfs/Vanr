@@ -6,13 +6,19 @@
 // transaction right after it read the open reservations, with the counter locked, until the second is seen
 // waiting on that lock or past the same read. With VANR_TEST_DROP_LOCKS=1 the double leaves `FOR UPDATE` out,
 // both read an empty sector and both pass: the test then fails with LOCK_OUTCOME_MISMATCH(sector-budget), which
-// proves it catches a missing lock. These run only where VANR_TEST_POSTGRES_URL points to a throwaway Postgres.
+// proves it catches a missing lock. The second forced test does the same for deleting a sector while its first
+// reservation is in flight: the reservation share-locks the sector's row, the delete waits for it and then sees it
+// open (LOCK_OUTCOME_MISMATCH(sector-delete) without the locks). These run only where VANR_TEST_POSTGRES_URL points
+// to a throwaway Postgres.
 import { describe, expect, test } from "bun:test";
 import { type Db, openDb, schema } from "@vanr/engine/db";
 import type { BudgetScope, ModelCall } from "@vanr/engine/usage";
 import { CONTRACT_PRICES } from "@vanr/engine/usage-contract";
 import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
+import { pgCode } from "../src/db-errors";
+import { HttpError } from "../src/http";
+import { deleteSector, sectorBudget } from "../src/sectors";
 import { postgresLedger, reservedMicros } from "../src/usage-ledger";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
@@ -120,6 +126,48 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
       expect(run.bPids).toHaveLength(1);
       expect(run.aPids[0]).not.toBe(run.bPids[0]);
       expect(run.b).toMatchObject({ ok: false, spentUsd: 0, reservedUsd: 6, limitUsd: 10 });
+    });
+  }, 30_000);
+
+  test("cap on, off, spend, on again: the month's spend with the cap off still counts", async () => {
+    await withSector("sbl_toggle", 10, async (db, scope) => {
+      const ledger = postgresLedger(db, CONTRACT_PRICES);
+      await ledger.record(usd(4, scope.id), [scope]);
+      // With the cap off the caller passes no sector scope; the line still carries the sector.
+      await ledger.record(usd(5, scope.id), []);
+      const status = await sectorBudget(db).status({ workspaceId: WS, sectorId: scope.id, at });
+      expect(status).toMatchObject({ spentUsd: 9, remainingUsd: 1 });
+      const late = await ledger.reserve({ workspaceId: WS, scopes: [scope], estimateUsd: 6, at });
+      expect(late).toMatchObject({ ok: false, spentUsd: 9, reservedUsd: 0 });
+    });
+  }, 30_000);
+
+  test("forced: deleting a sector waits on its first reservation in flight, then refuses with sector.in_use", async () => {
+    await withSector("sbl_delete", 10, async (db, scope, admin) => {
+      const [sector] = await db.select().from(schema.sectors).where(eq(schema.sectors.id, scope.id));
+      if (!sector) throw new Error("no sector");
+      const access = { sector, admin: true, manage: true };
+      const run = await forcedPair(
+        admin,
+        "sector-delete",
+        "select",
+        (side, hooks) => {
+          const d = instrumented(db, hooks);
+          if (side === "A")
+            return postgresLedger(d, CONTRACT_PRICES)
+              .reserve({ workspaceId: WS, scopes: [scope], estimateUsd: 6, at })
+              .then((r) => (r.ok ? "reserved" : "refused"));
+          return deleteSector(d, access).then(
+            () => "deleted",
+            (err) => (err instanceof HttpError ? err.code : String(pgCode(err) ?? err)),
+          );
+        },
+        // A holds with the sector's row share-locked; B has passed once it reads the open reservations.
+        { match: 'from "sectors"', bMatch: "usage_reservation_scopes" },
+      );
+      outcome("sector-delete", [run.a, run.b], ["reserved", "sector.in_use"]);
+      const [still] = await db.select().from(schema.sectors).where(eq(schema.sectors.id, scope.id));
+      outcome("sector-delete", still?.id, scope.id);
     });
   }, 30_000);
 });

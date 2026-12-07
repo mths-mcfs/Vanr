@@ -1,11 +1,12 @@
 // Sectors over HTTP: CRUD, the kill switch, members, grants and the month's budget. The rules of who may do what
-// live in sectors.ts; a sector of another workspace answers 404, like one that doesn't exist.
+// live in sectors.ts; a sector of another workspace answers 404, like one that doesn't exist. The cap, the spend and
+// the holds are for whoever may `view_usage` (admins), as with agents: anyone else reads the cap as null.
 import type { SectorInput, SectorPatch, SectorPolicy } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
-import { forbidden, param, readJson, readQuery } from "../http";
+import { param, readJson, readQuery } from "../http";
 import {
   archiveSector,
   createSector,
@@ -17,6 +18,7 @@ import {
   removeSectorMember,
   resumeSector,
   revokeSectorGrant,
+  type SectorRow,
   sectorAccess,
   sectorBudget,
   sectorsOf,
@@ -45,12 +47,18 @@ const description = z.string().max(2000);
 
 const access = (c: Ctx) => sectorAccess(c.get("deps").db, requireMember(c), param(c, "sectorId"));
 
+/** The sector as the caller may see it. */
+const shown = (c: Ctx, row: SectorRow) => ({
+  sector: toSector(row, can(requireMember(c).role, "view_usage")),
+});
+
 export function registerSectors(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/sectors`, async (c) => {
     const me = requireMember(c);
     const { archived } = readQuery(c, z.object({ archived: z.enum(["0", "1"]).optional() }));
     const rows = await sectorsOf(c.get("deps").db, me.workspaceId, { archived: archived === "1" });
-    return c.json({ sectors: rows.map(toSector) });
+    const money = can(me.role, "view_usage");
+    return c.json({ sectors: rows.map((row) => toSector(row, money)) });
   });
 
   app.post(`${WORKSPACE}/sectors`, async (c) => {
@@ -69,12 +77,12 @@ export function registerSectors(app: Hono<AppEnv>) {
     );
     const { db, now } = c.get("deps");
     const row = await createSector(db, { ...input, workspaceId: me.workspaceId, by: me.userId, at: now() });
-    return c.json({ sector: toSector(row) }, 201);
+    return c.json(shown(c, row), 201);
   });
 
   app.get(SECTOR, async (c) => {
     const { sector } = await access(c);
-    return c.json({ sector: toSector(sector) });
+    return c.json(shown(c, sector));
   });
 
   app.patch(SECTOR, async (c) => {
@@ -91,7 +99,7 @@ export function registerSectors(app: Hono<AppEnv>) {
         .strict() satisfies z.ZodType<SectorPatch>,
     );
     const { db, now } = c.get("deps");
-    return c.json({ sector: toSector(await updateSector(db, a, patch, now())) });
+    return c.json(shown(c, await updateSector(db, a, patch, now())));
   });
 
   // Delete only works for a sector with no history (409 `sector.has_history`): archive keeps it.
@@ -104,7 +112,7 @@ export function registerSectors(app: Hono<AppEnv>) {
   app.post(`${SECTOR}/archive`, async (c) => {
     const a = await access(c);
     const { db, now } = c.get("deps");
-    return c.json({ sector: toSector(await archiveSector(db, a, now())) });
+    return c.json(shown(c, await archiveSector(db, a, now())));
   });
 
   app.post(`${SECTOR}/pause`, async (c) => {
@@ -116,22 +124,21 @@ export function registerSectors(app: Hono<AppEnv>) {
     );
     const { db, now } = c.get("deps");
     const row = await pauseSector(db, a, { by: me.userId, reason: reason || null, at: now() });
-    return c.json({ sector: toSector(row) });
+    return c.json(shown(c, row));
   });
 
   app.post(`${SECTOR}/resume`, async (c) => {
     const a = await access(c);
     const { db, now } = c.get("deps");
-    return c.json({ sector: toSector(await resumeSector(db, a, now())) });
+    return c.json(shown(c, await resumeSector(db, a, now())));
   });
 
-  // The month's spend: whoever sees the workspace's usage, and the sector's lead.
+  // The month's spend and holds: whoever sees the workspace's usage.
   app.get(`${SECTOR}/budget`, async (c) => {
     const a = await access(c);
-    const me = requireMember(c);
-    if (!a.manage && !can(me.role, "view_usage")) throw forbidden();
-    const { db, ledger, now } = c.get("deps");
-    const status = await sectorBudget(db, ledger).status({
+    const me = requirePermission(c, "view_usage");
+    const { db, now } = c.get("deps");
+    const status = await sectorBudget(db).status({
       workspaceId: me.workspaceId,
       sectorId: a.sector.id,
       at: now(),

@@ -104,10 +104,11 @@ interface TieredCandidate {
 }
 
 /**
- * The credentials of one service, most specific first. With a sector: the workspace accounts granted to the sector,
- * then the agent's own, then the other workspace accounts. Without one, the sector grants don't count and the order
- * is the one `credentialsFor` keeps: the agent's own, then the workspace's. Other agents' accounts never come in.
- * The caller acts with the first; the rest are there for the audit and the settings page.
+ * The identity one service's action goes out under. With a sector: the workspace accounts granted to the sector, else
+ * the agent's own, else the workspace's. Without one the sector grants don't count: the agent's own, else the
+ * workspace's, as `credentialsFor` picks. Like there, the most specific identity hides the rest even when it can't act
+ * (an account needing a new sign-in): the caller checks whether what comes back can act, and never falls back to a
+ * less specific identity. Other agents' accounts never come in.
  */
 export function rankCredentials<C extends TieredCandidate>(
   candidates: readonly C[],
@@ -121,22 +122,8 @@ export function rankCredentials<C extends TieredCandidate>(
     }
     tiered.push({ ...c, tier: who.sectorId !== null && c.sectorGranted ? "sector" : "workspace" });
   }
-  // A stable sort keeps the caller's order inside a tier.
-  return tiered.sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier]);
-}
-
-/**
- * Whether a credential picked earlier may still act: it is still listed at the same tier and nothing more specific
- * took its place. A revoked sector grant moves the account to the workspace tier, so it fails here; so does a
- * workspace account once the sector or the agent gets one of its own.
- */
-export function stillPreferred(
-  ranked: readonly { id: string; tier: CredentialTier }[],
-  credential: { id: string; tier: CredentialTier },
-): boolean {
-  const best = ranked[0];
-  if (!best || TIER_RANK[best.tier] < TIER_RANK[credential.tier]) return false;
-  return ranked.some((c) => c.id === credential.id && c.tier === credential.tier);
+  const best = Math.min(...tiered.map((c) => TIER_RANK[c.tier]));
+  return tiered.filter((c) => TIER_RANK[c.tier] === best);
 }
 
 /**

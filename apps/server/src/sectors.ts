@@ -4,12 +4,14 @@
 //
 // Who may do what: any workspace member reads; an admin creates, archives, deletes, sets the budget and the
 // policy, and grants resources; a sector lead (or an admin) renames it, pauses and resumes it and manages its
-// members.
+// members. Money (the cap, the spend, the holds) is only for whoever has `view_usage`, as for agents.
 //
 // Deleting: the ledger, the wiki, memories, runs, gate decisions, domain events, decisions and process runs keep
-// their sector (`ON DELETE RESTRICT`), so a sector with any of that history is archived, never deleted. One without
-// history deletes cleanly: its members, grants and processes go with it, and the channels, routines, bases,
-// approvals and desk bridges that pointed at it keep their workspace and lose only the sector.
+// their sector (`ON DELETE RESTRICT`), and so do its processes and a model call in flight, so a sector with any of
+// that is archived, never deleted. One without deletes cleanly: its members and grants go with it, and the
+// channels, routines, bases, approvals and desk bridges that pointed at it keep their workspace and lose only the
+// sector. An archived sector takes no more edits, members or grants; removing a member or revoking a grant still
+// works.
 import type {
   CredentialCandidate,
   Sector,
@@ -27,18 +29,26 @@ import type {
   SectorPolicy,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
-import { rankCredentials, serviceKey, stillPreferred } from "@vanr/engine/action-credential";
+import { rankCredentials, serviceKey } from "@vanr/engine/action-credential";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { slugify } from "@vanr/engine/text";
-import { type BudgetScope, periodKey, type UsageLedger } from "@vanr/engine/usage";
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { type BudgetScope, periodKey } from "@vanr/engine/usage";
+import { and, asc, eq, inArray, isNull, ne, type SQL } from "drizzle-orm";
 import type { WorkspaceMember } from "./context";
 import { pgCode } from "./db-errors";
 import { conflict, forbidden, HttpError, notFound } from "./http";
-import { reservedMicros } from "./usage-ledger";
+import {
+  activeConnections,
+  agentConnections,
+  grantsOf as agentGrantsOf,
+  allowance,
+} from "./integrations/access";
+import { sectorMonth } from "./usage-ledger";
 
 const { sectors, sectorMembers, sectorGrants } = schema;
+
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export type SectorRow = typeof sectors.$inferSelect;
 type GrantRow = typeof sectorGrants.$inferSelect;
@@ -47,11 +57,12 @@ export const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
-export function toSector(row: SectorRow): Sector {
+/** `money`: whoever may `view_usage`; for anyone else the cap reads as null, like an agent's budget. */
+export function toSector(row: SectorRow, money: boolean): Sector {
   return {
     id: row.id,
     archivedAt: iso(row.archivedAt),
-    budgetPerMonthUsd: row.budgetPerMonthUsd,
+    budgetPerMonthUsd: money ? row.budgetPerMonthUsd : null,
     createdAt: row.createdAt.toISOString(),
     description: row.description,
     name: row.name,
@@ -122,11 +133,47 @@ export async function sectorIn(db: Db, workspaceId: string, sectorId: string): P
 const sectorNotFound = () => notFound("Sector not found");
 const archived = () => conflict("sector.archived", "The sector is archived");
 
-/** The row as saved now, when a conditional update changed nothing (someone else got there first). */
-async function current(db: Db, sector: SectorRow): Promise<SectorRow> {
-  const row = await sectorIn(db, sector.workspaceId, sector.id);
-  if (!row) throw sectorNotFound();
-  return row;
+const hasHistory = () =>
+  conflict(
+    "sector.has_history",
+    "This sector has history (spend, runs, processes, pages, memories or decisions): archive it instead",
+  );
+
+/**
+ * Updates the sector only while it is live: the archive check is part of the write, so an archive that committed
+ * after the caller read the sector wins (409). When nothing changed for another reason (`extra`), the row as saved.
+ */
+async function updateLive(
+  db: Db,
+  sector: SectorRow,
+  set: Partial<typeof sectors.$inferInsert>,
+  extra?: SQL,
+): Promise<SectorRow> {
+  const where = and(eq(sectors.id, sector.id), eq(sectors.workspaceId, sector.workspaceId));
+  const [row] = await db
+    .update(sectors)
+    .set(set)
+    .where(and(where, isNull(sectors.archivedAt), extra))
+    .returning();
+  if (row) return row;
+  const now = await sectorIn(db, sector.workspaceId, sector.id);
+  if (!now) throw sectorNotFound();
+  if (now.archivedAt) throw archived();
+  return now;
+}
+
+/** Runs `write` with the sector's row share-locked and live: an archive waits for it, or it sees the archive. */
+async function inLiveSector<T>(db: Db, sector: SectorRow, write: (tx: Tx) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({ archivedAt: sectors.archivedAt })
+      .from(sectors)
+      .where(and(eq(sectors.id, sector.id), eq(sectors.workspaceId, sector.workspaceId)))
+      .for("share");
+    if (!row) throw sectorNotFound();
+    if (row.archivedAt) throw archived();
+    return write(tx);
+  });
 }
 
 /** What the member may do on the sector. */
@@ -199,18 +246,12 @@ export async function updateSector(db: Db, access: SectorAccess, patch: SectorPa
   if (!access.manage) throw forbidden();
   if ((patch.budgetPerMonthUsd !== undefined || patch.policy !== undefined) && !access.admin)
     throw forbidden("Only an admin sets a sector's budget and policy");
-  if (sector.archivedAt) throw archived();
   const set: Partial<typeof sectors.$inferInsert> = { updatedAt: at };
   if (patch.name !== undefined) set.name = patch.name;
   if (patch.description !== undefined) set.description = patch.description;
   if (patch.budgetPerMonthUsd !== undefined) set.budgetPerMonthUsd = patch.budgetPerMonthUsd;
   if (patch.policy !== undefined) set.policy = patch.policy satisfies SectorPolicy;
-  const [row] = await db
-    .update(sectors)
-    .set(set)
-    .where(and(eq(sectors.id, sector.id), eq(sectors.workspaceId, sector.workspaceId)))
-    .returning();
-  return row ?? current(db, sector);
+  return updateLive(db, sector, set);
 }
 
 /** The kill switch. Pausing a paused sector keeps the first pause (its time, author and reason). */
@@ -220,38 +261,26 @@ export async function pauseSector(
   input: { by: string; reason: string | null; at: Date },
 ): Promise<SectorRow> {
   if (!access.manage) throw forbidden();
-  const { sector } = access;
-  if (sector.archivedAt) throw archived();
-  const [row] = await db
-    .update(sectors)
-    .set({
-      status: "paused",
-      pausedAt: input.at,
-      pausedBy: input.by,
-      pausedReason: input.reason,
-      updatedAt: input.at,
-    })
-    .where(
-      and(
-        eq(sectors.id, sector.id),
-        eq(sectors.workspaceId, sector.workspaceId),
-        eq(sectors.status, "active"),
-      ),
-    )
-    .returning();
-  return row ?? current(db, sector);
+  const set = {
+    status: "paused" as const,
+    pausedAt: input.at,
+    pausedBy: input.by,
+    pausedReason: input.reason,
+    updatedAt: input.at,
+  };
+  return updateLive(db, access.sector, set, eq(sectors.status, "active"));
 }
 
 export async function resumeSector(db: Db, access: SectorAccess, at: Date): Promise<SectorRow> {
   if (!access.manage) throw forbidden();
-  const { sector } = access;
-  if (sector.archivedAt) throw archived();
-  const [row] = await db
-    .update(sectors)
-    .set({ status: "active", pausedAt: null, pausedBy: null, pausedReason: null, updatedAt: at })
-    .where(and(eq(sectors.id, sector.id), eq(sectors.workspaceId, sector.workspaceId)))
-    .returning();
-  return row ?? current(db, sector);
+  const set = {
+    status: "active" as const,
+    pausedAt: null,
+    pausedBy: null,
+    pausedReason: null,
+    updatedAt: at,
+  };
+  return updateLive(db, access.sector, set);
 }
 
 /** Archiving always works and keeps the history. Archiving again keeps the first time. */
@@ -266,25 +295,50 @@ export async function archiveSector(db: Db, access: SectorAccess, at: Date): Pro
       and(eq(sectors.id, sector.id), eq(sectors.workspaceId, sector.workspaceId), isNull(sectors.archivedAt)),
     )
     .returning();
-  return row ?? current(db, sector);
+  if (row) return row;
+  const now = await sectorIn(db, sector.workspaceId, sector.id);
+  if (!now) throw sectorNotFound();
+  return now;
 }
 
-/** Deletes a sector with no history; one with history answers 409 and is to be archived instead. */
+/**
+ * Deletes a sector with no history. With the row locked first (the order `reserve` takes it in, `FOR SHARE`), a
+ * reservation either committed and shows here as open, or waits and then finds no sector. An open reservation, even
+ * an expired one (a late settle still writes its lines), answers 409 `sector.in_use`; processes, drafts included,
+ * and any RESTRICT history answer 409 `sector.has_history`.
+ */
 export async function deleteSector(db: Db, access: SectorAccess): Promise<void> {
   if (!access.admin) throw forbidden();
   const { sector } = access;
+  const where = and(eq(sectors.id, sector.id), eq(sectors.workspaceId, sector.workspaceId));
+  const { usageReservations: res, usageReservationScopes: resScopes, processes } = schema;
   try {
-    await db
-      .delete(sectors)
-      .where(and(eq(sectors.id, sector.id), eq(sectors.workspaceId, sector.workspaceId)));
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select({ id: sectors.id }).from(sectors).where(where).for("update");
+      if (!row) throw sectorNotFound();
+      const [open] = await tx
+        .select({ id: res.id })
+        .from(resScopes)
+        .innerJoin(res, eq(res.id, resScopes.reservationId))
+        .where(and(eq(resScopes.scope, `sector:${sector.id}`), eq(res.status, "open")))
+        .limit(1);
+      if (open)
+        throw conflict(
+          "sector.in_use",
+          "A model call of this sector is in flight: archive it or try again later",
+        );
+      const [process] = await tx
+        .select({ id: processes.id })
+        .from(processes)
+        .where(and(eq(processes.workspaceId, sector.workspaceId), eq(processes.sectorId, sector.id)))
+        .limit(1);
+      if (process) throw hasHistory();
+      await tx.delete(sectors).where(where);
+    });
   } catch (err) {
     // RESTRICT (23001) from the history tables; NO ACTION (23503) from any FK a later migration adds.
     const code = pgCode(err);
-    if (code === "23001" || code === "23503")
-      throw conflict(
-        "sector.has_history",
-        "This sector has history (spend, runs, pages, memories or decisions): archive it instead",
-      );
+    if (code === "23001" || code === "23503") throw hasHistory();
     throw err;
   }
 }
@@ -307,25 +361,31 @@ export async function setSectorMember(
 ) {
   if (!access.manage) throw forbidden();
   const { sector } = access;
-  if (sector.archivedAt) throw archived();
-  const [member] = await db
-    .select({ userId: schema.members.userId })
-    .from(schema.members)
-    .where(and(eq(schema.members.workspaceId, sector.workspaceId), eq(schema.members.userId, input.userId)));
-  if (!member) throw notFound("Member not found");
-  const [row] = await db
-    .insert(sectorMembers)
-    .values({
-      workspaceId: sector.workspaceId,
-      sectorId: sector.id,
-      userId: input.userId,
-      role: input.role,
-      createdAt: input.at,
-    })
-    .onConflictDoUpdate({ target: [sectorMembers.sectorId, sectorMembers.userId], set: { role: input.role } })
-    .returning();
-  if (!row) throw new Error("sector member upsert returned nothing");
-  return row;
+  return inLiveSector(db, sector, async (tx) => {
+    const [member] = await tx
+      .select({ userId: schema.members.userId })
+      .from(schema.members)
+      .where(
+        and(eq(schema.members.workspaceId, sector.workspaceId), eq(schema.members.userId, input.userId)),
+      );
+    if (!member) throw notFound("Member not found");
+    const [row] = await tx
+      .insert(sectorMembers)
+      .values({
+        workspaceId: sector.workspaceId,
+        sectorId: sector.id,
+        userId: input.userId,
+        role: input.role,
+        createdAt: input.at,
+      })
+      .onConflictDoUpdate({
+        target: [sectorMembers.sectorId, sectorMembers.userId],
+        set: { role: input.role },
+      })
+      .returning();
+    if (!row) throw new Error("sector member upsert returned nothing");
+    return row;
+  });
 }
 
 export async function removeSectorMember(db: Db, access: SectorAccess, userId: string): Promise<void> {
@@ -364,7 +424,12 @@ export async function grantsOf(db: Db, sector: SectorRow, opts: { revoked?: bool
  * Whether the resource exists in the workspace and can be granted. A connection must be a workspace account (an
  * agent's own account stays the agent's); a runner folder is `<runnerId>:<path>`, one of the runner's folders.
  */
-async function grantable(db: Db, workspaceId: string, kind: SectorGrantKind, id: string): Promise<boolean> {
+async function grantable(
+  db: Db | Tx,
+  workspaceId: string,
+  kind: SectorGrantKind,
+  id: string,
+): Promise<boolean> {
   const one = async (rows: Promise<unknown[]>) => (await rows).length > 0;
   switch (kind) {
     case "agent": {
@@ -382,7 +447,16 @@ async function grantable(db: Db, workspaceId: string, kind: SectorGrantKind, id:
         db
           .select({ id: t.id })
           .from(t)
-          .where(and(eq(t.workspaceId, workspaceId), eq(t.id, id), isNull(t.agentId), isNull(t.revokedAt))),
+          .where(
+            and(
+              eq(t.workspaceId, workspaceId),
+              eq(t.id, id),
+              isNull(t.agentId),
+              isNull(t.revokedAt),
+              // The wiki's own sync account is internal, as on the connectors page.
+              ne(t.connector, "wiki_git"),
+            ),
+          ),
       );
     }
     case "credential": {
@@ -434,25 +508,26 @@ export async function grantToSector(
 ): Promise<GrantRow> {
   if (!access.admin) throw forbidden("Only an admin grants resources to a sector");
   const { sector } = access;
-  if (sector.archivedAt) throw archived();
-  if (!(await grantable(db, sector.workspaceId, input.resourceKind, input.resourceId)))
-    throw notFound("Resource not found");
   try {
-    const [row] = await db
-      .insert(sectorGrants)
-      .values({
-        id: newId("sgr"),
-        workspaceId: sector.workspaceId,
-        sectorId: sector.id,
-        resourceKind: input.resourceKind,
-        resourceId: input.resourceId,
-        mode: input.mode,
-        createdBy: input.by,
-        createdAt: input.at,
-      })
-      .returning();
-    if (!row) throw new Error("sector grant insert returned nothing");
-    return row;
+    return await inLiveSector(db, sector, async (tx) => {
+      if (!(await grantable(tx, sector.workspaceId, input.resourceKind, input.resourceId)))
+        throw notFound("Resource not found");
+      const [row] = await tx
+        .insert(sectorGrants)
+        .values({
+          id: newId("sgr"),
+          workspaceId: sector.workspaceId,
+          sectorId: sector.id,
+          resourceKind: input.resourceKind,
+          resourceId: input.resourceId,
+          mode: input.mode,
+          createdBy: input.by,
+          createdAt: input.at,
+        })
+        .returning();
+      if (!row) throw new Error("sector grant insert returned nothing");
+      return row;
+    });
   } catch (err) {
     if (pgCode(err) === "23505")
       throw conflict("sector.grant_exists", "The sector already has this resource; revoke it first");
@@ -485,38 +560,37 @@ export async function revokeSectorGrant(
 
 // ---- Budget port ----
 
-/** The sector's month in the ledger. The spend comes from the ledger; the open reservations from Postgres. */
-export function sectorBudget(db: Db, ledger: UsageLedger): SectorBudgetPort {
-  const status = async (workspaceId: string, sectorId: string, at: Date): Promise<SectorBudgetStatus> => {
+/**
+ * The sector's month: spend and holds read in one statement (one snapshot, so a settle in between never shows the
+ * same money as neither), compared in whole micros the way `reserve` compares them.
+ */
+export function sectorBudget(db: Db): SectorBudgetPort {
+  const month = async (workspaceId: string, sectorId: string, at: Date) => {
     const sector = await sectorIn(db, workspaceId, sectorId);
     if (!sector) throw sectorNotFound();
-    const scope: BudgetScope = {
-      kind: "sector",
-      id: sector.id,
-      limitUsd: sector.budgetPerMonthUsd ?? 0,
-      period: "month",
-    };
-    const spentUsd = await ledger.spent(scope, at);
-    const reservedUsd = (await reservedMicros(db, scope, at)) / 1_000_000;
-    const limitUsd = sector.budgetPerMonthUsd;
-    return {
-      limitUsd,
+    const { spent, reserved } = await sectorMonth(db, sector.id, at);
+    const limit = sector.budgetPerMonthUsd === null ? null : Math.round(sector.budgetPerMonthUsd * 1_000_000);
+    const status: SectorBudgetStatus = {
+      limitUsd: sector.budgetPerMonthUsd,
       paused: sectorStopped(sector),
-      period: periodKey(scope, at),
-      remainingUsd: limitUsd === null ? null : Math.max(0, limitUsd - spentUsd - reservedUsd),
-      reservedUsd,
+      period: periodKey({ period: "month" }, at),
+      remainingUsd: limit === null ? null : Math.max(0, limit - spent - reserved) / 1_000_000,
+      reservedUsd: reserved / 1_000_000,
       sectorId: sector.id,
-      spentUsd,
+      spentUsd: spent / 1_000_000,
     };
+    return { status, used: spent + reserved, limit };
   };
   return {
-    status: ({ workspaceId, sectorId, at }) => status(workspaceId, sectorId, at),
+    status: async ({ workspaceId, sectorId, at }) => (await month(workspaceId, sectorId, at)).status,
     async check({ workspaceId, sectorId, estimateUsd, at }): Promise<SectorBudgetCheck> {
-      const s = await status(workspaceId, sectorId, at);
-      if (s.paused) return { ok: false, reason: "paused", status: s };
-      if (s.limitUsd !== null && s.spentUsd + s.reservedUsd + estimateUsd > s.limitUsd)
-        return { ok: false, reason: "budget", status: s };
-      return { ok: true, status: s };
+      if (!Number.isFinite(estimateUsd) || estimateUsd < 0)
+        throw new RangeError(`estimateUsd must be a finite number of at least 0 (got ${estimateUsd})`);
+      const { status, used, limit } = await month(workspaceId, sectorId, at);
+      if (status.paused) return { ok: false, reason: "paused", status };
+      if (limit !== null && used + Math.ceil(estimateUsd * 1_000_000) > limit)
+        return { ok: false, reason: "budget", status };
+      return { ok: true, status };
     },
   };
 }
@@ -524,11 +598,16 @@ export function sectorBudget(db: Db, ledger: UsageLedger): SectorBudgetPort {
 // ---- Credential port ----
 
 /**
- * Connector credentials by precedence (P10). With a sector: the workspace accounts granted to it (`use` or `write`),
- * then the agent's own, then the workspace's. Without one: the agent's own, then the workspace's, as before sectors.
- * Strict: a sector of another workspace, a paused or archived one, an agent of another workspace or archived, and
- * an agent the sector was not granted all get no credential, so a continuation queued before any of those changes
- * fails its revalidation.
+ * Connector credentials by precedence (P10), on the connector boundary's own sets (`integrations/access.ts`): the
+ * workspace's accounts without the wiki's internal one, and the agent's own. The identity comes first and hides the
+ * others for the service, as `credentialsFor` does: with a sector, its granted accounts (`use` or `write`), else the
+ * agent's own, else the workspace's; without one, the agent's own, else the workspace's. Then whether it can act: the
+ * account active (one needing a new sign-in hides the others and yields nothing), and a workspace account granted to
+ * the agent (`agent_grants`); without an agent, only a sector's account can act.
+ *
+ * Strict: a sector of another workspace, a paused or archived one, an agent of another workspace or archived, and an
+ * agent the sector was not granted all get none, so a continuation queued before any of those changes fails its
+ * revalidation, which runs the same lookup.
  */
 export function sectorCredentials(db: Db): SectorCredentialPort {
   const candidates = async (input: {
@@ -536,7 +615,7 @@ export function sectorCredentials(db: Db): SectorCredentialPort {
     sectorId: string | null;
     agentId: string | null;
     service: string;
-  }) => {
+  }): Promise<CredentialCandidate[]> => {
     const { workspaceId, sectorId, agentId } = input;
     let granted = new Set<string>();
     if (sectorId !== null) {
@@ -557,6 +636,7 @@ export function sectorCredentials(db: Db): SectorCredentialPort {
       if (agentId !== null && !grants.some((g) => g.kind === "agent" && g.id === agentId)) return [];
       granted = new Set(grants.filter((g) => g.kind === "connection").map((g) => g.id));
     }
+    let allow: ReturnType<typeof allowance> | null = null;
     if (agentId !== null) {
       const t = schema.agents;
       const [agent] = await db
@@ -564,35 +644,26 @@ export function sectorCredentials(db: Db): SectorCredentialPort {
         .from(t)
         .where(and(eq(t.workspaceId, workspaceId), eq(t.id, agentId), isNull(t.archivedAt)));
       if (!agent) return [];
+      allow = allowance(await agentGrantsOf(db, agentId));
     }
-    const c = schema.connections;
-    const rows = await db
-      .select()
-      .from(c)
-      .where(and(eq(c.workspaceId, workspaceId), eq(c.status, "active"), isNull(c.revokedAt)))
-      .orderBy(asc(c.createdAt), asc(c.id));
-    const forService = rows
-      .filter((r) => serviceKey(r) === input.service)
+    const rows = [
+      ...(await activeConnections(db, workspaceId)),
+      ...(agentId === null ? [] : await agentConnections(db, agentId)),
+    ]
+      .filter(
+        (r) => r.workspaceId === workspaceId && r.status !== "pending" && serviceKey(r) === input.service,
+      )
       .map((r) => ({ ...r, sectorGranted: granted.has(r.id) }));
-    return rankCredentials(forService, { agentId, sectorId }).map(
-      (r): CredentialCandidate => ({
-        id: r.id,
-        kind: "connection",
-        label: r.label,
-        owner: r.tier,
-        service: input.service,
-      }),
-    );
+    return rankCredentials(rows, { agentId, sectorId })
+      .filter((r) => r.status === "active" && (r.tier !== "workspace" || !!allow?.connection(r)))
+      .map((r) => ({ id: r.id, kind: "connection", label: r.label, owner: r.tier, service: input.service }));
   };
   return {
     candidates,
     async revalidate({ workspaceId, sectorId, agentId, credential }) {
       if (credential.kind !== "connection") return false;
-      const ranked = await candidates({ workspaceId, sectorId, agentId, service: credential.service });
-      return stillPreferred(
-        ranked.map((r) => ({ id: r.id, tier: r.owner })),
-        { id: credential.id, tier: credential.owner },
-      );
+      const now = await candidates({ workspaceId, sectorId, agentId, service: credential.service });
+      return now.some((c) => c.id === credential.id && c.owner === credential.owner);
     },
   };
 }

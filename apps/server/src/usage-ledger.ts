@@ -19,7 +19,14 @@ import {
 } from "@vanr/engine/usage";
 import { and, eq, gt, gte, lt, sql } from "drizzle-orm";
 
-const { usageLines: lines, usageReservations, usageReservationScopes, budgetCounters, runs } = schema;
+const {
+  usageLines: lines,
+  usageReservations,
+  usageReservationScopes,
+  budgetCounters,
+  runs,
+  sectors,
+} = schema;
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -68,22 +75,16 @@ const scopeKey = (s: Pick<BudgetScope, "kind" | "id">) => `${s.kind}:${s.id}`;
  * any new row goes into it (`settle` locks the counters before recording the rows).
  *   Agent in the month: `runs.cost_usd` (the ledger was born in the middle of the month).
  *   Channel in the month: the channel's ledger rows in the month (spending from before the cap, or from before this code).
- *   Sector in the month: the sector's ledger rows in the month (calls that carried the sector before it had a cap).
  */
 async function legacySpent(tx: Tx, scope: BudgetScope, at: Date): Promise<number> {
-  if (
-    scope.period !== "month" ||
-    (scope.kind !== "agent" && scope.kind !== "channel" && scope.kind !== "sector")
-  )
-    return 0;
+  if (scope.period !== "month" || (scope.kind !== "agent" && scope.kind !== "channel")) return 0;
   const from = periodStart(scope, at) as Date;
   const to = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 1));
-  if (scope.kind === "channel" || scope.kind === "sector") {
-    const column = scope.kind === "channel" ? lines.channelId : lines.sectorId;
+  if (scope.kind === "channel") {
     const [row] = await tx
       .select({ cost: sql<number | string | null>`sum(${lines.costMicros})` })
       .from(lines)
-      .where(and(eq(column, scope.id), gte(lines.at, from), lt(lines.at, to)));
+      .where(and(eq(lines.channelId, scope.id), gte(lines.at, from), lt(lines.at, to)));
     return Number(row?.cost ?? 0) / 1_000_000;
   }
   const [row] = await tx
@@ -121,6 +122,55 @@ export async function workspaceSpent(tx: Tx | Db, scope: BudgetScope, at: Date):
     })
     .from(sql`(select 1) as one`);
   return Number(row?.lines ?? 0) + toMicros(Number(row?.runs ?? 0));
+}
+
+const monthBounds = (at: Date) => ({
+  start: new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1)).toISOString(),
+  end: new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1)).toISOString(),
+});
+
+/**
+ * A sector's spend in the month of `at`, in micros: its ledger rows, whatever scopes their calls went through, so a
+ * month with the cap turned off for a while still counts in full when it comes back. The counter row of
+ * `sector:<id>` is only the lock that makes the sector's reservations and writes go one at a time.
+ */
+async function sectorSpent(tx: Tx | Db, sectorId: string, at: Date): Promise<number> {
+  const { start, end } = monthBounds(at);
+  const [row] = await tx
+    .select({ sum: sql<number | string | null>`sum(${lines.costMicros})` })
+    .from(lines)
+    .where(
+      and(
+        eq(lines.sectorId, sectorId),
+        sql`${lines.at} >= ${start}::timestamptz`,
+        sql`${lines.at} < ${end}::timestamptz`,
+      ),
+    );
+  return Number(row?.sum ?? 0);
+}
+
+/** A sector's month in one statement, so one snapshot: spent and still reserved, in micros. */
+export async function sectorMonth(
+  db: Db,
+  sectorId: string,
+  at: Date,
+): Promise<{ spent: number; reserved: number }> {
+  const { start, end } = monthBounds(at);
+  const scope = `sector:${sectorId}`;
+  const period = periodKey({ period: "month" }, at);
+  const [row] = await db
+    .select({
+      spent: sql<number | string | null>`(
+        select sum(l.cost_micros) from usage_lines l
+        where l.sector_id = ${sectorId} and l.at >= ${start}::timestamptz and l.at < ${end}::timestamptz)`,
+      reserved: sql<number | string | null>`(
+        select sum(r.estimate_micros) from usage_reservation_scopes s
+        join usage_reservations r on r.id = s.reservation_id
+        where s.scope = ${scope} and s.period = ${period} and r.status = 'open'
+          and r.expires_at > ${at.toISOString()}::timestamptz)`,
+    })
+    .from(sql`(select 1) as one`);
+  return { spent: Number(row?.spent ?? 0), reserved: Number(row?.reserved ?? 0) };
 }
 
 /** What the scope's reservations still open at `at` hold in its period, in micros. */
@@ -166,6 +216,42 @@ const byKey = (scopes: readonly BudgetScope[]) =>
   [...scopes].sort((a, b) => (scopeKey(a) < scopeKey(b) ? -1 : 1));
 
 /**
+ * The sector a call's lines carry: the call's own, or the one its sector scope names. Both, and different, is a
+ * caller's bug: the line would count for one sector and the cap hold for another.
+ */
+function lineSector(call: ModelCall, scopes: readonly BudgetScope[]): string | null {
+  const named = [...new Set(scopes.filter((s) => s.kind === "sector").map((s) => s.id))];
+  if (named.length > 1 || (call.sectorId && named.length === 1 && named[0] !== call.sectorId))
+    throw new RangeError(`one call goes to one sector (got ${[call.sectorId, ...named].join(", ")})`);
+  return call.sectorId ?? named[0] ?? null;
+}
+
+/**
+ * The scopes whose counters a write locks: the call's, plus its sector even with the cap off, so a write that
+ * carries the sector waits for a reservation of the sector in flight and the next one sees it.
+ */
+function writeScopes(scopes: readonly BudgetScope[], sectorId: string | null): readonly BudgetScope[] {
+  if (!sectorId || scopes.some((s) => s.kind === "sector")) return scopes;
+  return [...scopes, { kind: "sector", id: sectorId, limitUsd: 0, period: "month" }];
+}
+
+/**
+ * Locks the sectors the reservation names (`FOR SHARE`) before any counter: deleting a sector locks its row first, so
+ * it waits for a reservation in flight and then sees it open. A sector that doesn't exist reserves nothing.
+ */
+async function lockSectors(tx: Tx, workspaceId: string, scopes: readonly BudgetScope[]) {
+  for (const scope of byKey(scopes)) {
+    if (scope.kind !== "sector") continue;
+    const [row] = await tx
+      .select({ id: sectors.id })
+      .from(sectors)
+      .where(and(eq(sectors.id, scope.id), eq(sectors.workspaceId, workspaceId)))
+      .for("share");
+    if (!row) throw new RangeError(`no sector ${scope.id} in workspace ${workspaceId}`);
+  }
+}
+
+/**
  * Locks (and creates, with the seed) the counters before recording the call's rows: the channel's seed
  * reads the ledger, and a counter born after the rows would count the same call twice.
  */
@@ -194,6 +280,7 @@ async function writeLines(
   book: PriceBook,
   call: ModelCall,
   reservation: Reservation | null,
+  sectorId: string | null,
 ): Promise<number> {
   const out = checkedLines(book, call, reservation?.estimateUsd);
   if (out.length === 0) return 0;
@@ -226,7 +313,7 @@ async function writeLines(
         costMicros: toMicros(l.costUsd),
         priceVersion: l.priceVersion,
         at: l.at,
-        sectorId: l.sectorId ?? null,
+        sectorId,
       })),
     )
     .onConflictDoNothing()
@@ -243,9 +330,15 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           throw new RangeError(`limitUsd must be a finite number of at least 0 (got ${limitUsd})`);
       const estimate = Math.ceil(estimateUsd * 1_000_000);
       return db.transaction(async (tx) => {
+        await lockSectors(tx, workspaceId, scopes);
         for (const scope of byKey(scopes)) {
           const counted = await lockCounter(tx, workspaceId, scope, at);
-          const spent = scope.kind === "workspace" ? await workspaceSpent(tx, scope, at) : counted;
+          const spent =
+            scope.kind === "workspace"
+              ? await workspaceSpent(tx, scope, at)
+              : scope.kind === "sector"
+                ? await sectorSpent(tx, scope.id, at)
+                : counted;
           const reserved = await reservedMicros(tx, scope, at);
           if (spent + reserved + estimate > toMicros(scope.limitUsd))
             return {
@@ -289,6 +382,8 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
 
     async settle(reservation, call) {
       const out = checkedLines(book, call, reservation.estimateUsd);
+      const sectorId = lineSector(call, reservation.scopes);
+      const scopes = writeScopes(reservation.scopes, sectorId);
       return db.transaction(async (tx) => {
         const [claimed] = await tx
           .update(usageReservations)
@@ -299,9 +394,9 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
         const cost = out.reduce((sum, l) => sum + toMicros(l.costUsd), 0) / 1_000_000;
         // Already recorded (or released): repeating does not record again.
         if (!claimed) return { costUsd: cost };
-        await lockCounters(tx, reservation.workspaceId, reservation.scopes, call.at);
-        const micros = await writeLines(tx, book, call, reservation);
-        await addSpent(tx, reservation.workspaceId, reservation.scopes, call.at, micros);
+        await lockCounters(tx, reservation.workspaceId, scopes, call.at);
+        const micros = await writeLines(tx, book, call, reservation, sectorId);
+        await addSpent(tx, reservation.workspaceId, scopes, call.at, micros);
         return { costUsd: cost };
       });
     },
@@ -313,11 +408,13 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
         .where(and(eq(usageReservations.id, reservation.id), eq(usageReservations.status, "open")));
     },
 
-    async record(call, scopes) {
+    async record(call, capScopes) {
       checkedLines(book, call);
+      const sectorId = lineSector(call, capScopes);
+      const scopes = writeScopes(capScopes, sectorId);
       return db.transaction(async (tx) => {
         await lockCounters(tx, call.workspaceId, scopes, call.at);
-        const micros = await writeLines(tx, book, call, null);
+        const micros = await writeLines(tx, book, call, null, sectorId);
         await addSpent(tx, call.workspaceId, scopes, call.at, micros);
         return { costUsd: micros / 1_000_000 };
       });
@@ -325,6 +422,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
 
     async spent(scope, at) {
       if (scope.kind === "workspace") return (await workspaceSpent(db, scope, at)) / 1_000_000;
+      if (scope.kind === "sector") return (await sectorSpent(db, scope.id, at)) / 1_000_000;
       const [row] = await db
         .select({ spent: budgetCounters.spentMicros })
         .from(budgetCounters)

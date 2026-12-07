@@ -1,5 +1,6 @@
-// Sectors on PGlite: the routes (who may do what, tenant isolation), the kill switch, delete versus archive, the
-// credential precedence (sector > agent > workspace) and the sector's budget in the ledger.
+// Sectors on PGlite: the routes (who may do what, tenant isolation, who sees money), the kill switch, delete
+// versus archive, writes racing an archive, the credential precedence (sector > agent > workspace) and the
+// sector's budget in the ledger.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -7,11 +8,22 @@ import type { BudgetScope, ModelCall } from "@vanr/engine/usage";
 import { CONTRACT_PRICES } from "@vanr/engine/usage-contract";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { wrapQuery } from "../test/lock-double";
 import type { AppDeps, AppEnv } from "./context";
 import { errorBody, HttpError } from "./http";
 import { createWorkspace, joinWorkspace } from "./members";
 import { registerSectors } from "./routes/sectors";
-import { sectorBudget, sectorCredentials } from "./sectors";
+import {
+  archiveSector,
+  grantToSector,
+  pauseSector,
+  resumeSector,
+  sectorAccess,
+  sectorBudget,
+  sectorCredentials,
+  setSectorMember,
+  updateSector,
+} from "./sectors";
 import { postgresLedger } from "./usage-ledger";
 import { registerWorkspaceScope } from "./workspace-scope";
 
@@ -86,7 +98,12 @@ async function agent(workspaceId: string, handle: string) {
 }
 
 let connections = 0;
-async function connection(workspaceId: string, label: string, agentId: string | null = null) {
+async function connection(
+  workspaceId: string,
+  label: string,
+  agentId: string | null = null,
+  extra: { connector?: string; status?: "active" | "reauth_required" } = {},
+) {
   const id = newId("con");
   await opened.db.insert(schema.connections).values({
     id,
@@ -95,11 +112,21 @@ async function connection(workspaceId: string, label: string, agentId: string | 
     label,
     authKind: "none",
     agentId,
+    ...extra,
     // One millisecond apart: inside a tier the oldest account comes first.
     createdAt: new Date(at.getTime() + ++connections),
   });
   return id;
 }
+
+/** The workspace grants the agent a connection (`agent_grants`), as the connectors page does. */
+async function grantAgent(agentId: string, connectionId: string) {
+  await opened.db
+    .insert(schema.agentGrants)
+    .values({ agentId, workspaceId: ws, connectionId, scope: "connector:*" });
+}
+
+const admin = () => ({ workspaceId: ws, userId: ana.id, role: "owner" as const, handle: "ana" });
 
 describe("sectors: routes and access", () => {
   test("an admin creates a sector; the slug comes from the name and is unique among live sectors", async () => {
@@ -146,13 +173,24 @@ describe("sectors: routes and access", () => {
       budgetPerMonthUsd: 12.5,
       policy: { requireSandbox: true, secretAllowlist: ["GH_TOKEN"] },
     });
-    // The lead sees the month's budget; a plain member doesn't.
-    expect((await call(bia, "GET", `${ws}/sectors/${s.id}/budget`)).json.budget).toMatchObject({
+    expect((await call(ana, "GET", `${ws}/sectors/${s.id}/budget`)).json.budget).toMatchObject({
       limitUsd: 12.5,
       spentUsd: 0,
       period: "2026-12",
     });
-    await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
+  });
+
+  test("money is for view_usage: a lead or member reads the cap as null and can't open the budget", async () => {
+    const s = await sector("Money", { budgetPerMonthUsd: 40 });
+    await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "lead" });
+    const cap = (res: { json: { sector: { budgetPerMonthUsd: number | null } } }) =>
+      res.json.sector.budgetPerMonthUsd;
+    expect(cap(await call(ana, "GET", `${ws}/sectors/${s.id}`))).toBe(40);
+    expect(cap(await call(bia, "GET", `${ws}/sectors/${s.id}`))).toBeNull();
+    expect(cap(await call(bia, "PATCH", `${ws}/sectors/${s.id}`, { name: "Money 2" }))).toBeNull();
+    expect(cap(await call(bia, "POST", `${ws}/sectors/${s.id}/pause`, {}))).toBeNull();
+    const list = await call(bia, "GET", `${ws}/sectors`);
+    expect(list.json.sectors.find((x: { id: string }) => x.id === s.id).budgetPerMonthUsd).toBeNull();
     expect((await call(bia, "GET", `${ws}/sectors/${s.id}/budget`)).status).toBe(403);
   });
 
@@ -162,7 +200,7 @@ describe("sectors: routes and access", () => {
     expect(paused.json.sector).toMatchObject({ status: "paused", pausedReason: "incident" });
     const again = await call(ana, "POST", `${ws}/sectors/${s.id}/pause`, { reason: "second" });
     expect(again.json.sector.pausedReason).toBe("incident");
-    const budget = sectorBudget(opened.db, ledger);
+    const budget = sectorBudget(opened.db);
     const check = await budget.check({ workspaceId: ws, sectorId: s.id, estimateUsd: 1, at });
     expect(check).toMatchObject({ ok: false, reason: "paused" });
     const resumed = await call(ana, "POST", `${ws}/sectors/${s.id}/resume`, {});
@@ -261,6 +299,80 @@ describe("sectors: delete versus archive", () => {
     expect((await call(ana, "POST", `${ws}/sectors`, { name: "Has history" })).status).toBe(201);
     expect((await call(ana, "DELETE", `${ws}/sectors/${s.id}`)).status).toBe(409);
   });
+
+  test("a sector with processes, a draft included, answers 409 on delete", async () => {
+    const s = await sector("Has processes");
+    await opened.db
+      .insert(schema.processes)
+      .values({ id: newId("prc"), workspaceId: ws, sectorId: s.id, name: "Draft" });
+    const del = await call(ana, "DELETE", `${ws}/sectors/${s.id}`);
+    expect(del.status).toBe(409);
+    expect(del.json.error.code).toBe("sector.has_history");
+  });
+
+  test("a model call in flight blocks delete (409 sector.in_use) until it ends", async () => {
+    const s = await sector("In flight", { budgetPerMonthUsd: 10 });
+    const scope: BudgetScope = { kind: "sector", id: s.id, limitUsd: 10, period: "month" };
+    const held = await ledger.reserve({ workspaceId: ws, scopes: [scope], estimateUsd: 6, at });
+    if (!held.ok) throw new Error("refused");
+    const del = await call(ana, "DELETE", `${ws}/sectors/${s.id}`);
+    expect(del.json.error.code).toBe("sector.in_use");
+    // The call still records under its sector.
+    await ledger.settle(held.reservation, modelCall({ sectorId: null, usd: 1 }));
+    expect((await call(ana, "DELETE", `${ws}/sectors/${s.id}`)).json.error.code).toBe("sector.has_history");
+    // A reservation for a sector that isn't there reserves nothing.
+    const fresh = await sector("Gone");
+    expect((await call(ana, "DELETE", `${ws}/sectors/${fresh.id}`)).status).toBe(204);
+    await expect(
+      ledger.reserve({ workspaceId: ws, scopes: [{ ...scope, id: fresh.id }], estimateUsd: 1, at }),
+    ).rejects.toThrow("no sector");
+  });
+});
+
+describe("sectors: a write that read the sector before an archive committed", () => {
+  test("edit, pause, resume, member and grant all answer 409 and change nothing", async () => {
+    const s = await sector("Racing", { budgetPerMonthUsd: 10 });
+    const stale = await sectorAccess(opened.db, admin(), s.id);
+    const paused = await sectorAccess(opened.db, admin(), (await sector("Racing paused")).id);
+    await pauseSector(opened.db, paused, { by: ana.id, reason: "hold", at });
+    const stalePaused = await sectorAccess(opened.db, admin(), paused.sector.id);
+    for (const a of [stale, stalePaused])
+      await archiveSector(opened.db, await sectorAccess(opened.db, admin(), a.sector.id), at);
+    const lia = await agent(ws, "lia-racing");
+    const attempts: (() => Promise<unknown>)[] = [
+      () => updateSector(opened.db, stale, { name: "Renamed", budgetPerMonthUsd: 99 }, at),
+      () => pauseSector(opened.db, stale, { by: ana.id, reason: "late", at }),
+      () => resumeSector(opened.db, stalePaused, at),
+      () => setSectorMember(opened.db, stale, { userId: bia.id, role: "lead", at }),
+      () =>
+        grantToSector(opened.db, stale, {
+          resourceKind: "agent",
+          resourceId: lia,
+          mode: "use",
+          by: ana.id,
+          at,
+        }),
+    ];
+    for (const attempt of attempts)
+      await expect(attempt()).rejects.toMatchObject({ code: "sector.archived" });
+    const [row] = await opened.db.select().from(schema.sectors).where(eq(schema.sectors.id, s.id));
+    expect(row).toMatchObject({
+      name: "Racing",
+      budgetPerMonthUsd: 10,
+      status: "active",
+      pausedReason: null,
+    });
+    const [still] = await opened.db
+      .select()
+      .from(schema.sectors)
+      .where(eq(schema.sectors.id, paused.sector.id));
+    expect(still).toMatchObject({ status: "paused", pausedReason: "hold" });
+    const sideRows = [
+      ...(await opened.db.select().from(schema.sectorMembers).where(eq(schema.sectorMembers.sectorId, s.id))),
+      ...(await opened.db.select().from(schema.sectorGrants).where(eq(schema.sectorGrants.sectorId, s.id))),
+    ];
+    expect(sideRows).toEqual([]);
+  });
 });
 
 describe("sectors: credentials by precedence", () => {
@@ -268,7 +380,7 @@ describe("sectors: credentials by precedence", () => {
     const s = await sector("Credentials");
     const lia = await agent(ws, "lia-creds");
     const plain = await connection(ws, "Shop Linear");
-    const own = await connection(ws, "Lia's Linear", lia);
+    await grantAgent(lia, plain);
     const sales = await connection(ws, "Sales Linear");
     await connection(ws, "Rui's Linear", await agent(ws, "rui-creds"));
     for (const [resourceKind, resourceId] of [
@@ -281,28 +393,72 @@ describe("sectors: credentials by precedence", () => {
       (await port.candidates({ workspaceId: ws, sectorId, agentId, service: "linear" })).map(
         (c) => `${c.owner}:${c.id}`,
       );
-    // Other workspace credentials of the same service may exist from earlier tests: compare only these three.
-    const mine = (list: string[]) => list.filter((x) => [plain, own, sales].some((id) => x.endsWith(id)));
-    expect(mine(await tiers(s.id, lia))).toEqual([`sector:${sales}`, `agent:${own}`, `workspace:${plain}`]);
-    expect((await tiers(s.id, lia))[0]).toBe(`sector:${sales}`);
-    expect((await tiers(null, lia))[0]).toBe(`agent:${own}`);
-    expect(mine(await tiers(null, lia))).toEqual([
-      `agent:${own}`,
-      `workspace:${plain}`,
-      `workspace:${sales}`,
-    ]);
-    // Strict: another workspace, an agent the sector wasn't granted, a paused sector.
+    // The sector's account; without a sector, the workspace account granted to Lia.
+    expect(await tiers(s.id, lia)).toEqual([`sector:${sales}`]);
+    expect(await tiers(null, lia)).toEqual([`workspace:${plain}`]);
+    // Her own account comes in under the sector's and over the workspace's.
+    const own = await connection(ws, "Lia's Linear", lia);
+    expect(await tiers(s.id, lia)).toEqual([`sector:${sales}`]);
+    expect(await tiers(null, lia)).toEqual([`agent:${own}`]);
+    // Strict: another workspace, an agent the sector wasn't granted, an agent of another workspace.
     expect(
       await port.candidates({ workspaceId: other, sectorId: s.id, agentId: lia, service: "linear" }),
     ).toEqual([]);
     expect(await tiers(s.id, await agent(ws, "outsider"))).toEqual([]);
     expect(await tiers(s.id, await agent(other, "foreign"))).toEqual([]);
+    // A sector run with no agent acts only with the sector's account.
+    expect(await tiers(s.id, null)).toEqual([`sector:${sales}`]);
+  });
+
+  test("an own account that needs a new sign-in hides the workspace's: no silent switch of identity", async () => {
+    const lia = await agent(ws, "lia-reauth");
+    const shop = await connection(ws, "Reauth shop", null, { connector: "notion" });
+    await grantAgent(lia, shop);
+    const port = sectorCredentials(opened.db);
+    const notion = { workspaceId: ws, sectorId: null, agentId: lia, service: "notion" };
+    expect((await port.candidates(notion)).map((c) => c.id)).toEqual([shop]);
+    await connection(ws, "Lia's Notion", lia, { connector: "notion", status: "reauth_required" });
+    expect(await port.candidates(notion)).toEqual([]);
+    expect(
+      await port.revalidate({
+        ...notion,
+        credential: { id: shop, kind: "connection", label: "", owner: "workspace", service: "notion" },
+      }),
+    ).toBe(false);
+  });
+
+  test("a workspace account acts only when granted to the agent; the wiki's sync account never", async () => {
+    const lia = await agent(ws, "lia-grant");
+    const github = await connection(ws, "Shop GitHub", null, { connector: "github" });
+    const wiki = await connection(ws, "Wiki sync", null, { connector: "wiki_git" });
+    await grantAgent(lia, wiki);
+    const port = sectorCredentials(opened.db);
+    const who = { workspaceId: ws, sectorId: null, agentId: lia };
+    expect(await port.candidates({ ...who, service: "github" })).toEqual([]);
+    expect(await port.candidates({ ...who, service: "wiki_git" })).toEqual([]);
+    await grantAgent(lia, github);
+    const [picked] = await port.candidates({ ...who, service: "github" });
+    if (!picked) throw new Error("no credential");
+    expect(picked).toMatchObject({ id: github, owner: "workspace" });
+    expect(await port.revalidate({ ...who, credential: picked })).toBe(true);
+    await opened.db
+      .delete(schema.agentGrants)
+      .where(and(eq(schema.agentGrants.agentId, lia), eq(schema.agentGrants.connectionId, github)));
+    expect(await port.revalidate({ ...who, credential: picked })).toBe(false);
+    // Nor can a sector be granted the wiki's account.
+    const s = await sector("Wiki grant");
+    const res = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
+      resourceKind: "connection",
+      resourceId: wiki,
+    });
+    expect(res.status).toBe(404);
   });
 
   test("a revoked sector grant or a paused sector fails a queued continuation's revalidation", async () => {
     const s = await sector("Revocation");
     const lia = await agent(ws, "lia-revoke");
-    const sales = await connection(ws, "Revocation Linear");
+    const sales = await connection(ws, "Revocation Linear", null, { connector: "asana" });
+    await grantAgent(lia, sales);
     await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, { resourceKind: "agent", resourceId: lia });
     const grant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
       resourceKind: "connection",
@@ -310,7 +466,7 @@ describe("sectors: credentials by precedence", () => {
     });
     const port = sectorCredentials(opened.db);
     const who = { workspaceId: ws, sectorId: s.id, agentId: lia };
-    const [picked] = await port.candidates({ ...who, service: "linear" });
+    const [picked] = await port.candidates({ ...who, service: "asana" });
     if (!picked) throw new Error("no credential");
     expect(picked).toMatchObject({ id: sales, owner: "sector", kind: "connection" });
     expect(await port.revalidate({ ...who, credential: picked })).toBe(true);
@@ -322,9 +478,9 @@ describe("sectors: credentials by precedence", () => {
 
     await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${grant.json.grant.id}`);
     expect(await port.revalidate({ ...who, credential: picked })).toBe(false);
-    // The account is still there as a workspace account, but no longer the sector's.
-    const after = await port.candidates({ ...who, service: "linear" });
-    expect(after.find((c) => c.id === sales)?.owner).toBe("workspace");
+    // The account is still there, granted to Lia, but as the workspace's, not the sector's.
+    const after = await port.candidates({ ...who, service: "asana" });
+    expect(after.map((c) => `${c.owner}:${c.id}`)).toEqual([`workspace:${sales}`]);
   });
 });
 
@@ -355,13 +511,13 @@ describe("sectors: the budget in the ledger", () => {
 
   test("the sector's month cap: reserve refuses past it, settle and the status add up", async () => {
     const s = await sector("Capped", { budgetPerMonthUsd: 10 });
-    // Spend carried before the counter existed seeds it; last month's doesn't count.
+    // Spend that carried the sector counts whatever scopes it went through; last month's doesn't.
     await ledger.record(modelCall({ sectorId: s.id, usd: 3 }), []);
     await ledger.record(modelCall({ sectorId: s.id, usd: 5, when: new Date("2026-11-20T00:00:00Z") }), []);
     const scope: BudgetScope = { kind: "sector", id: s.id, limitUsd: 10, period: "month" };
     const first = await ledger.reserve({ workspaceId: ws, scopes: [scope], estimateUsd: 6, at });
     if (!first.ok) throw new Error("first reservation refused");
-    const budget = sectorBudget(opened.db, ledger);
+    const budget = sectorBudget(opened.db);
     expect(await budget.status({ workspaceId: ws, sectorId: s.id, at })).toEqual({
       limitUsd: 10,
       paused: false,
@@ -385,9 +541,73 @@ describe("sectors: the budget in the ledger", () => {
     });
   });
 
+  test("cap on, off, spend, on again: the spend made with the cap off still counts", async () => {
+    const s = await sector("Toggled", { budgetPerMonthUsd: 10 });
+    const scope: BudgetScope = { kind: "sector", id: s.id, limitUsd: 10, period: "month" };
+    await ledger.record(modelCall({ sectorId: s.id, usd: 4 }), [scope]);
+    await call(ana, "PATCH", `${ws}/sectors/${s.id}`, { budgetPerMonthUsd: null });
+    await ledger.record(modelCall({ sectorId: s.id, usd: 5 }), []);
+    await call(ana, "PATCH", `${ws}/sectors/${s.id}`, { budgetPerMonthUsd: 10 });
+    const status = await sectorBudget(opened.db).status({ workspaceId: ws, sectorId: s.id, at });
+    expect(status).toMatchObject({ spentUsd: 9, remainingUsd: 1 });
+    expect(await ledger.reserve({ workspaceId: ws, scopes: [scope], estimateUsd: 6, at })).toMatchObject({
+      ok: false,
+      spentUsd: 9,
+    });
+  });
+
+  test("a call that names two sectors is a bug, refused before it writes", async () => {
+    const [a, b] = [await sector("One"), await sector("Two")];
+    const scope: BudgetScope = { kind: "sector", id: b.id, limitUsd: 10, period: "month" };
+    await expect(ledger.record(modelCall({ sectorId: a.id, usd: 1 }), [scope])).rejects.toThrow("one sector");
+  });
+
+  test("the check compares whole micros: $0.10 spent + $0.20 fits a $0.30 cap, as reserve agrees", async () => {
+    const s = await sector("Cents", { budgetPerMonthUsd: 0.3 });
+    await ledger.record(modelCall({ sectorId: s.id, usd: 0.1 }), []);
+    const check = await sectorBudget(opened.db).check({
+      workspaceId: ws,
+      sectorId: s.id,
+      estimateUsd: 0.2,
+      at,
+    });
+    expect(check).toMatchObject({ ok: true, status: { spentUsd: 0.1, remainingUsd: 0.2 } });
+    const scope: BudgetScope = { kind: "sector", id: s.id, limitUsd: 0.3, period: "month" };
+    expect((await ledger.reserve({ workspaceId: ws, scopes: [scope], estimateUsd: 0.2, at })).ok).toBe(true);
+    expect(
+      (await sectorBudget(opened.db).check({ workspaceId: ws, sectorId: s.id, estimateUsd: 0.000001, at }))
+        .ok,
+    ).toBe(false);
+  });
+
+  test("the check reads spend and holds in one snapshot: a settle right after the read can't hide both", async () => {
+    const s = await sector("Snapshot", { budgetPerMonthUsd: 10 });
+    const scope: BudgetScope = { kind: "sector", id: s.id, limitUsd: 10, period: "month" };
+    const held = await ledger.reserve({ workspaceId: ws, scopes: [scope], estimateUsd: 10, at });
+    if (!held.ok) throw new Error("refused");
+    // The settle lands right after the check's first read of the ledger.
+    let settled = false;
+    const db = new Proxy(opened.db, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (prop !== "select") return typeof value === "function" ? value.bind(target) : value;
+        return (...args: unknown[]) =>
+          wrapQuery(value.apply(target, args), async (q) => {
+            if (settled || !q.toSQL().sql.includes("usage_")) return;
+            settled = true;
+            await ledger.settle(held.reservation, modelCall({ sectorId: s.id, usd: 10 }));
+          });
+      },
+    });
+    const check = await sectorBudget(db).check({ workspaceId: ws, sectorId: s.id, estimateUsd: 10, at });
+    expect(settled).toBe(true);
+    expect(check).toMatchObject({ ok: false, reason: "budget" });
+    expect(check.status.spentUsd + check.status.reservedUsd).toBe(10);
+  });
+
   test("a sector without a cap reports no limit and never refuses on budget", async () => {
     const s = await sector("Uncapped");
-    const budget = sectorBudget(opened.db, ledger);
+    const budget = sectorBudget(opened.db);
     expect(await budget.check({ workspaceId: ws, sectorId: s.id, estimateUsd: 9_000, at })).toMatchObject({
       ok: true,
       status: { limitUsd: null, remainingUsd: null },
