@@ -25,7 +25,7 @@ import {
   type ViewConfig,
   viewConfigSchema,
 } from "@vanr/engine/bases/view";
-import { type Db, schema } from "@vanr/engine/db";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { evaluateRow, planFormulas, resultTypeOf, rewritePropRefs } from "@vanr/engine/formula";
 import { newId, randomId } from "@vanr/engine/ids";
 import {
@@ -632,6 +632,50 @@ async function rowTotal(tx: Tx, tableId: string): Promise<number> {
   return Number(r?.n ?? 0);
 }
 
+// ---------- domain events ----------
+//
+// Every row write records its domain event in its own transaction (`base.row_created`, `base.row_updated`,
+// `base.row_deleted`; an import records one `base.rows_imported`), so the event exists exactly when the write
+// committed. The event carries ids, the version and which properties changed, never the values: whoever handles
+// it reads the row again. It carries the sector of the database that owns the source (null: the workspace's).
+
+type RowEventType = "base.row_created" | "base.row_updated" | "base.row_deleted";
+
+async function sectorOf(tx: Tx, table: TableRow): Promise<string | null> {
+  const [d] = await tx
+    .select({ sectorId: dbDatabases.sectorId })
+    .from(dbDatabases)
+    .where(eq(dbDatabases.id, table.databaseId));
+  return d?.sectorId ?? null;
+}
+
+async function rowEvents(
+  tx: Tx,
+  table: TableRow,
+  type: RowEventType,
+  rows: readonly { row: Pick<RowRow, "id" | "version">; props?: string[] }[],
+  actor: ActorRef,
+) {
+  if (!rows.length) return;
+  const sectorId = await sectorOf(tx, table);
+  for (const { row, props } of rows)
+    await insertDomainEvent(tx, {
+      workspaceId: table.workspaceId,
+      sectorId,
+      type,
+      subjectKind: "base_row",
+      subjectId: row.id,
+      actor,
+      payload: {
+        databaseId: table.databaseId,
+        tableId: table.id,
+        version: row.version,
+        ...(props ? { props } : {}),
+      },
+      dedupeKey: type === "base.row_deleted" ? `${type}:${row.id}` : `${type}:${row.id}@${row.version}`,
+    });
+}
+
 function checkBody(body: string | undefined | null) {
   if (body && body.length > MAX_BODY) throw bad("base.body_too_long", "Body too long");
 }
@@ -667,6 +711,7 @@ async function createRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx
     })
     .returning();
   await noteChanged(tx, table, [id]);
+  await rowEvents(tx, table, "base.row_created", [{ row: created as RowRow }], w.actor);
   return created as RowRow;
 }
 
@@ -746,6 +791,17 @@ async function updateRowTx(
     .where(eq(dbRows.id, current.id))
     .returning();
   await noteChanged(tx, fresh, [current.id]);
+  const changed = Object.keys(props).filter(
+    (k) => JSON.stringify(props[k]) !== JSON.stringify(current.props[k]),
+  );
+  for (const k of Object.keys(current.props)) if (!(k in props)) changed.push(k);
+  await rowEvents(
+    tx,
+    fresh,
+    "base.row_updated",
+    [{ row: saved as RowRow, props: [...new Set(changed)].sort() }],
+    w.actor,
+  );
   return { row: saved as RowRow, before: current };
 }
 
@@ -768,7 +824,7 @@ export async function updateRow(
 }
 
 /** Deletes rows inside the caller's transaction and takes them out of the search in the same commit. */
-async function deleteRowsTx(tx: Tx, table: TableRow, rowIds: string[]): Promise<RowRow[]> {
+async function deleteRowsTx(tx: Tx, table: TableRow, rowIds: string[], actor: ActorRef): Promise<RowRow[]> {
   if (!rowIds.length) return [];
   const gone = await tx
     .delete(dbRows)
@@ -784,12 +840,19 @@ async function deleteRowsTx(tx: Tx, table: TableRow, rowIds: string[]): Promise<
     table,
     gone.map((r) => r.id),
   );
+  await rowEvents(
+    tx,
+    table,
+    "base.row_deleted",
+    gone.map((row) => ({ row })),
+    actor,
+  );
   return gone;
 }
 
 export async function deleteRows(deps: AppDeps, table: TableRow, rowIds: string[], actor: ActorRef) {
   if (!rowIds.length) return [];
-  const gone = await writeTx(deps.db, async (tx) => deleteRowsTx(tx, table, rowIds));
+  const gone = await writeTx(deps.db, async (tx) => deleteRowsTx(tx, table, rowIds, actor));
   publishRows(deps, table.workspaceId, table, { deleted: gone.map((r) => r.id), by: actor });
   await settleLinks(deps, true);
   return gone;
@@ -861,6 +924,16 @@ async function insertRowsTx(
     table,
     inserted.map((r) => r.id),
   );
+  // One event for the whole import: an import of thousands of rows is one thing that happened.
+  await insertDomainEvent(tx, {
+    workspaceId: table.workspaceId,
+    sectorId: await sectorOf(tx, table),
+    type: "base.rows_imported",
+    subjectKind: "base_table",
+    subjectId: table.id,
+    actor: w.actor,
+    payload: { databaseId: table.databaseId, tableId: table.id, count: inserted.length },
+  });
   return inserted;
 }
 
@@ -899,7 +972,7 @@ export async function rewriteRows(
         return row;
       },
       remove: async (rowIds) => {
-        const rows = await deleteRowsTx(tx, fresh, rowIds);
+        const rows = await deleteRowsTx(tx, fresh, rowIds, actor);
         gone.push(...rows.map((r) => r.id));
         return rows;
       },

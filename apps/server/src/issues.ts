@@ -1,7 +1,7 @@
 // The workspace's issues: a short number per workspace, a board with columns by stage, acceptance criteria,
 // a timeline (comments and events) and notices for whoever is assigned or opened the issue.
 import type { ActorRef, Issue, IssueActivity, IssueColumn, IssueRef, IssueStage, Role } from "@vanr/contract";
-import { type Db, schema } from "@vanr/engine/db";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, max, ne, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -13,6 +13,7 @@ import {
   readableChannelsSql,
 } from "./channels";
 import type { AppDeps } from "./context";
+import { type BusEvent, deliverNow, type Subscriber } from "./events/bus";
 import { HttpError, notFound } from "./http";
 import { patchFields } from "./issue-fields";
 import { latestSessions, seesSessionSpend } from "./issue-sessions";
@@ -571,6 +572,29 @@ const eventValues = (at: Date, input: TimelineEvent): TimelineValues => ({
   createdAt: at,
 });
 
+/**
+ * Records a domain event of the issue in the transaction that changes it (`issue.created`, `issue.updated`,
+ * `issue.commented`): it exists exactly when the change committed. Issues belong to no sector.
+ */
+function issueEvent(
+  tx: Tx,
+  row: IssueRow,
+  by: ActorRef,
+  type: "issue.created" | "issue.updated" | "issue.commented",
+  payload: Record<string, unknown>,
+  dedupeKey: string | null = null,
+) {
+  return insertDomainEvent(tx, {
+    workspaceId: row.workspaceId,
+    type,
+    subjectKind: "issue",
+    subjectId: row.id,
+    actor: by,
+    payload: { number: row.number, ...payload },
+    dedupeKey,
+  });
+}
+
 /** An event on the timeline: a translatable key and its variables, with the English text as the fallback. */
 export async function logEvent(deps: AppDeps, input: TimelineEvent) {
   await deps.db.insert(issueTimeline).values(eventValues(deps.now(), input));
@@ -785,6 +809,7 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
     : cols.find((c) => c.stage === "todo");
   if (!column) throw notFound("Column not found");
   const at = deps.now();
+  let eventId: string | null = null;
   const row = await db.transaction(async (tx) => {
     await lockBoard(tx, input.workspaceId);
     const [top] = await tx
@@ -836,32 +861,66 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
         text: "created the issue",
       }),
     );
+    eventId = await issueEvent(
+      tx,
+      inserted,
+      input.author,
+      "issue.created",
+      {
+        title: inserted.title,
+        description: inserted.description,
+        labels: inserted.labels,
+        channelId: inserted.channelId,
+      },
+      `issue.created:${inserted.id}`,
+    );
     return inserted;
   });
   if (row.assignee) await notifyAssigned(deps, row, input.author);
   await publishIssue(deps, row.id);
   await reindex(deps, { kind: "issue", id: row.id });
-  await issueCreated(deps, row, input.author);
+  // The routines hear of it now; the event bus delivers it to everyone else, and retries this if it fails.
+  // The issue already exists, so a failure here is logged and doesn't fail its creation.
+  if (eventId)
+    await deliverNow(deps.db, eventId, [issueRoutines(deps)]).catch((err) =>
+      log.error("routine.issue_event_failed", { issueId: row.id, err }),
+    );
   return row;
 }
 
+const createdPayload = z.object({
+  number: z.number(),
+  title: z.string(),
+  description: z.string(),
+  labels: z.array(z.string()),
+  channelId: z.string().nullable(),
+});
+
 /**
- * Tells the routines subscribed to `issue.created`, once the issue is saved (never inside the transaction that
- * could still undo it). Only an issue a person opened fires: one an agent opened doesn't (an agent that opens
- * issues from a routine would feed itself forever). The issue's id is the event's id, so a routine runs once
- * per issue. The issue already exists, so a failure here is logged and doesn't fail its creation. The facts are
- * what a trigger's filter looks at: who opened it, its labels and its text.
+ * Tells the routines subscribed to `issue.created`, from the event the creation committed. Only an issue a
+ * person opened fires: one an agent opened doesn't (an agent that opens issues from a routine would feed itself
+ * forever). The issue's id is the routine event's id, so a routine runs once per issue however many times the
+ * event is delivered. The issue's channel keeps a private one's text among the people who read it
+ * (`fireRoutineEvent`). The facts are what a trigger's filter looks at: who opened it, its labels and its text.
  */
-async function issueCreated(deps: AppDeps, row: IssueRow, by: ActorRef) {
-  if (by.type !== "person") return;
-  await fireRoutineEvent(deps, {
-    workspaceId: row.workspaceId,
-    event: "issue.created",
-    eventId: row.id,
-    channelId: row.channelId,
-    context: `Issue #${row.number}: ${row.title}\n\n${row.description}`.trim(),
-    facts: { author: by, labels: row.labels, text: `${row.title}\n${row.description}` },
-  }).catch((err) => log.error("routine.issue_event_failed", { issueId: row.id, err }));
+export function issueRoutines(deps: AppDeps): Subscriber {
+  return {
+    name: "routines.issue_created",
+    types: ["issue.created"],
+    async handle(event: BusEvent) {
+      const by = event.actor;
+      if (by?.type !== "person" || !event.subjectId) return;
+      const issue = createdPayload.parse(event.payload);
+      await fireRoutineEvent(deps, {
+        workspaceId: event.workspaceId,
+        event: "issue.created",
+        eventId: event.subjectId,
+        channelId: issue.channelId,
+        context: `Issue #${issue.number}: ${issue.title}\n\n${issue.description}`.trim(),
+        facts: { author: by, labels: issue.labels, text: `${issue.title}\n${issue.description}` },
+      });
+    },
+  };
 }
 
 /**
@@ -902,6 +961,9 @@ export async function setCriterion(
         vars: { text: crit.text },
       }),
     );
+    await issueEvent(tx, updated, by, "issue.updated", {
+      changes: [done ? "criterion_done" : "criterion_undone"],
+    });
     return updated;
   });
   await publishIssue(deps, row.id);
@@ -956,6 +1018,7 @@ export async function setCriteria(
         vars: { count: next.length },
       }),
     );
+    await issueEvent(tx, updated, by, "issue.updated", { changes: ["criteria"] });
     return updated;
   });
   await publishIssue(deps, row.id);
@@ -985,6 +1048,7 @@ export async function addComment(
       .returning();
     if (!inserted) throw new Error("comment insert returned nothing");
     await tx.update(issues).set({ updatedAt: at }).where(eq(issues.id, row.id));
+    await issueEvent(tx, row, by, "issue.commented", { activityId: inserted.id });
     return inserted;
   });
   // The comment is saved: a failed notice is logged, not answered as a failure the client would retry (and
@@ -1241,7 +1305,13 @@ export async function updateIssue(
           ? "accepted the triage suggestion"
           : "dismissed the triage suggestion",
       );
-    if (events.length > 0) await tx.insert(issueTimeline).values(events);
+    if (events.length > 0) {
+      await tx.insert(issueTimeline).values(events);
+      await issueEvent(tx, next, by, "issue.updated", {
+        changes: [...new Set(events.map((e) => e.event))],
+        ...(moved ? { stage: moved } : {}),
+      });
+    }
     if (within) await within(tx, next, current);
     return { before: current, updated: next, progress: moved };
   });
