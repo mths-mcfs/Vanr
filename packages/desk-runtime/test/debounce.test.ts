@@ -306,6 +306,36 @@ describe("the debounce queue", () => {
     expect(queue.push("c", msg("b"))).toBe(false);
   });
 
+  test("closing from onError stops a retry the failed save already scheduled", async () => {
+    const { clock, advance } = manualClock();
+    const hold = Promise.withResolvers<void>();
+    const runs: string[][] = [];
+    let closed = false;
+    const queue: DebounceQueue<Msg> = new DebounceQueue<Msg>({
+      quietMs: 10,
+      maxWaitMs: 80,
+      clock,
+      run: async (batch) => {
+        runs.push(batch.items.map((i) => i.id));
+        if (!queue.fence(batch) || closed) return;
+        await hold.promise;
+        throw new Error("save rejected");
+      },
+      onError: () => {
+        closed = true;
+        queue.close();
+      },
+    });
+    queue.push("c", msg("a"));
+    await advance(10);
+    queue.push("c", msg("b"));
+    await advance(10);
+    hold.resolve();
+    await queue.idle();
+    expect(runs).toEqual([["a"]]);
+    expect(queue.pending("c")).toEqual([]);
+  });
+
   test("a callback that throws before returning its promise goes to onError like a rejection", async () => {
     const { clock, advance } = manualClock();
     const errors: unknown[] = [];

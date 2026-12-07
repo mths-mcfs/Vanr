@@ -160,7 +160,8 @@ export class DebounceQueue<T extends { id: string }> {
 
   /**
    * Stops every timer and aborts every unfenced turn; pending messages are dropped. A fenced save already
-   * running finishes, but nothing runs again after it, whatever its outcome.
+   * running finishes, but nothing runs again after it, whatever its outcome, and a turn scheduled but not
+   * started yet never starts.
    */
   close(): void {
     this.closed = true;
@@ -212,7 +213,8 @@ export class DebounceQueue<T extends { id: string }> {
     const running: Running<T> = { batch, controller, committed, done: Promise.resolve() };
     lane.running = running;
     running.done = Promise.resolve()
-      .then(() => this.options.run(batch))
+      // A turn that `close` beat to its start (from `onError`, say) never starts: it ends empty.
+      .then(() => (this.closed ? undefined : this.options.run(batch)))
       .then(
         () => {
           // Finished current with nothing to say: the batch is answered all the same.
