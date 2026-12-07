@@ -7,6 +7,7 @@ function browserWithOneSession(timeout = 60_000) {
   const b = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
   const agent = { id: "agt_0000000012345678", handle: "lia" };
   const session = {
+    agent,
     lock: Promise.resolve(),
     policy: { driver: "agent" },
     pages: [{ sessionId: "s" }],

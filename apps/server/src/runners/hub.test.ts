@@ -2,7 +2,13 @@
 // the test plays the runner, reading the `request` frames and answering through the hub.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { getEventListeners } from "node:events";
-import { INTERACTIVE_TERMINAL_FEATURE, MAX_INFLIGHT } from "@vanr/engine/runner-protocol";
+import {
+  INTERACTIVE_TERMINAL_FEATURE,
+  MAX_INFLIGHT,
+  SECTOR_SCOPE_FEATURE,
+  STAGING_OVERLAY_FEATURE,
+  VALIDATE_RUN_FEATURE,
+} from "@vanr/engine/runner-protocol";
 import {
   RunnerCallError,
   RunnerHub,
@@ -11,6 +17,7 @@ import {
   TERMINAL_INPUT_BURST,
   TERMINAL_LEASE_MS,
 } from "./hub";
+import type { AuthorizedSectorScope } from "./sector-scope";
 
 let hub = new RunnerHub();
 const sockets = new Map<string, RunnerSocket>();
@@ -806,5 +813,72 @@ describe("runner hub", () => {
     await call;
     r.ws.close();
     await r.closed;
+  });
+});
+
+// A runner that lacks a capability would drop the sector scope (it does not know the field) or the op: the request
+// never goes out to it.
+describe("sector scope and capabilities over wire v2", () => {
+  const sector = {
+    frame: { workspaceId: "w1", sectorId: "sec_a", secretAllowlist: ["API"], folders: ["/srv/shared"] },
+  } as AuthorizedSectorScope;
+  const lia = { id: "a1", handle: "lia" };
+
+  test("a runner without the capabilities gets no sector request, no validation and no staging", async () => {
+    const r = await runner("old-runner");
+    try {
+      const refused = [
+        failure(hub.call("old-runner", "exec", { command: "ls" }, { agent: lia, sector })),
+        failure(hub.call("old-runner", "validate.run", { argv: ["true"] }, { agent: lia })),
+        failure(hub.call("old-runner", "staging.promote", { stagingId: "staging-abcdef" }, { agent: lia })),
+      ];
+      for (const out of await Promise.all(refused)) expect(out.code).toBe("not_allowed");
+      await Bun.sleep(20);
+      expect(r.frames).toEqual([]);
+    } finally {
+      r.ws.close();
+    }
+  });
+
+  test("a sector request goes out with the scope the server authorized and the caller's idempotency key", async () => {
+    const r = await runner("new-runner", [
+      SECTOR_SCOPE_FEATURE,
+      VALIDATE_RUN_FEATURE,
+      STAGING_OVERLAY_FEATURE,
+    ]);
+    try {
+      const call = hub.call(
+        "new-runner",
+        "staging.promote",
+        { stagingId: "staging-abcdef" },
+        { agent: lia, sector, idempotencyKey: "process_run_1:step_2" },
+      );
+      const [request] = await r.until(1);
+      expect(request).toMatchObject({
+        op: "staging.promote",
+        agent: lia,
+        scope: sector.frame,
+        idempotencyKey: "process_run_1:step_2",
+        args: { stagingId: "staging-abcdef" },
+      });
+      hub.onResult(socketOf("new-runner"), {
+        id: request?.id as string,
+        ok: true,
+        data: { status: "promoted" },
+      });
+      expect(await call).toEqual({ status: "promoted" });
+      // A sector request with no agent is refused here, before it goes out.
+      expect(await failure(hub.call("new-runner", "exec", { command: "ls" }, { sector }))).toMatchObject({
+        code: "bad_request",
+      });
+      // Without a sector, nothing of one goes on the frame.
+      const plain = hub.call("new-runner", "exec", { command: "ls" }, { agent: lia });
+      const frames = await r.until(2);
+      expect(frames[1]).not.toHaveProperty("scope");
+      hub.onResult(socketOf("new-runner"), { id: frames[1]?.id as string, ok: true, data: {} });
+      await plain;
+    } finally {
+      r.ws.close();
+    }
   });
 });

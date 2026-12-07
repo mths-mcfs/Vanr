@@ -7,12 +7,14 @@ import { newId } from "@vanr/engine/ids";
 import {
   type AgentRef,
   CODE_MODE_FEATURE,
+  featureFor,
   type HarnessEvent,
   INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
   type OpArgs,
   type RunnerErrorCode,
   type RunnerOp,
+  SECTOR_SCOPE_FEATURE,
   type ServerFrame,
   TERMINAL_COLS_MAX,
   TERMINAL_COLS_MIN,
@@ -23,6 +25,7 @@ import {
 } from "@vanr/engine/runner-protocol";
 import type { ServerWebSocket } from "bun";
 import { log } from "../logger";
+import type { AuthorizedSectorScope } from "./sector-scope";
 
 export interface RunnerSocketData {
   kind: "runner";
@@ -179,6 +182,19 @@ interface CallOptions {
   authorized?: () => boolean;
   /** Binds an `exec` request to its workspace/run/attempt so interactive terminal input can route to it. */
   terminal?: TerminalBinding;
+  /** The sector the request runs for, as `authorizeSectorScope` checked it; only a runner with the feature gets it. */
+  sector?: AuthorizedSectorScope;
+  /** A key the caller keeps across retries (its own durable step): the runner answers a repeat with the first result. */
+  idempotencyKey?: string;
+}
+
+/**
+ * The capabilities a request needs from the runner. A runner without them would drop the sector (it does not know
+ * the field) or the op, so the request never goes out: it fails closed until the runner updates itself.
+ */
+function missingFeature(has: (feature: string) => boolean, op: RunnerOp, opts: CallOptions): string | null {
+  const needed = [featureFor(op), opts.sector ? SECTOR_SCOPE_FEATURE : null];
+  return needed.find((f): f is string => f !== null && !has(f)) ?? null;
 }
 
 export class RunnerHub {
@@ -374,6 +390,14 @@ export class RunnerHub {
     // A request whose caller already gave up never goes out.
     if (opts.signal?.aborted) throw canceled();
     if (!this.isOnline(runnerId)) throw new RunnerCallError("offline", "The runner is offline");
+    const missing = missingFeature((f) => this.has(runnerId, f), op, opts);
+    if (missing)
+      throw new RunnerCallError(
+        "not_allowed",
+        `This runner's version cannot do this yet (${missing}); it updates itself when it can`,
+      );
+    if (opts.sector && !opts.agent)
+      throw new RunnerCallError("bad_request", "A sector request needs an agent");
     const authorized = opts.authorized ?? this.authorization(runnerId, opts.agent?.id);
     const release = await this.slot(runnerId, opts.agent?.id ?? null, opts.signal);
     const id = newId("rq");
@@ -404,6 +428,13 @@ export class RunnerHub {
         if (!socket) {
           clearTimeout(timer);
           reject(new RunnerCallError("offline", "The runner is offline"));
+          return;
+        }
+        // The runner may have reconnected as an older version while the call waited for its slot.
+        const gone = missingFeature((f) => this.has(runnerId, f), op, opts);
+        if (gone) {
+          clearTimeout(timer);
+          reject(new RunnerCallError("not_allowed", `This runner's version cannot do this yet (${gone})`));
           return;
         }
         this.pending.set(id, {
@@ -450,6 +481,8 @@ export class RunnerHub {
           agent: opts.agent ?? null,
           stream: !!opts.onOutput,
           args: args as Record<string, unknown>,
+          ...(opts.sector ? { scope: opts.sector.frame } : {}),
+          ...(opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
         });
         if (!sent) {
           clearTimeout(timer);

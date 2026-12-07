@@ -18,9 +18,8 @@ import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import type { RunnerSandbox } from "@vanr/contract";
-import type { AgentRef } from "@vanr/engine/runner-protocol";
 import { PRODUCT } from "@vanr/product";
-import { inside, protectedUnder, RunnerError } from "./access";
+import { agentDir, inside, type Principal, protectedUnder, RunnerError } from "./access";
 import { which } from "./jobs";
 
 export type NetworkMode = "off" | "allowlist" | "open";
@@ -359,18 +358,11 @@ export const personalCliDir = (executor: "claude_code" | "codex", ctx: PolicyCon
   ctx.cliDirs?.[executor] ?? join(ctx.home, CLI_STATE[executor].dir);
 
 /**
- * The agent's own state of a CLI, in the runner folder: one per agent and CLI, so one agent neither reads
- * nor resumes another's sessions, and none of them sees the person's.
+ * The agent's own state of a CLI, in the runner folder: one per agent, sector and CLI, so one agent neither
+ * reads nor resumes another's sessions (nor its own from another sector), and none of them sees the person's.
  */
-export function agentCliStateDir(ctx: PolicyContext, agent: AgentRef, executor: "claude_code" | "codex") {
-  if ([agent.handle, agent.id].some((v) => !/^[a-zA-Z0-9_-]+$/.test(v)))
-    throw new RunnerError("bad_request", "Invalid agent identity");
-  return join(
-    resolve(ctx.runnerHome),
-    "cli",
-    `${agent.handle}-${agent.id.slice(-8)}`,
-    CLI_STATE[executor].folder,
-  );
+export function agentCliStateDir(ctx: PolicyContext, agent: Principal, executor: "claude_code" | "codex") {
+  return join(resolve(ctx.runnerHome), "cli", agentDir(agent), CLI_STATE[executor].folder);
 }
 
 /** Live sessions per login link: the link goes away with the last one. */
@@ -442,7 +434,7 @@ export function agentCli(
   executor: "claude_code" | "codex",
   ctx: PolicyContext,
   bin: string | null,
-  agent: AgentRef,
+  agent: Principal,
   ownCwd: string | null,
   /** Without the sandbox (turned off by the person) the CLI runs as before, in the person's folder. */
   sandboxOn: boolean,

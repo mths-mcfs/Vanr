@@ -156,7 +156,7 @@ test("every frame the runner sends passes the engine schema, and the runner acce
       chrome,
       home: join(dir, "browser-home"),
       access: {} as Access,
-      secrets: { values: async () => [] } as unknown as SecretStore,
+      secrets: { values: async () => [], known: async () => [] } as unknown as SecretStore,
     }),
     log: (l) => logs.push(l),
     backoffBaseMs: 10,

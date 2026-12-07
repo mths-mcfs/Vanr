@@ -17,6 +17,7 @@ import {
   CODE_MODE_FEATURE,
   connectUrl,
   HEARTBEAT_MS,
+  IDEMPOTENT_OPS,
   INTERACTIVE_TERMINAL_FEATURE,
   JOB_DENY_FEATURE,
   MAX_INFLIGHT,
@@ -26,12 +27,15 @@ import {
   type RunnerError as RunnerErrorBody,
   type RunnerFrame,
   type RunnerOp,
+  SECTOR_SCOPE_FEATURE,
   type ServerFrame,
+  STAGING_OVERLAY_FEATURE,
   serverFrame,
+  VALIDATE_RUN_FEATURE,
 } from "@vanr/engine/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
 import { z } from "zod";
-import { Access, RunnerError } from "./access";
+import { Access, type Principal, RunnerError, scopeKey } from "./access";
 import type { BrowserDriver } from "./browser";
 import { CdpBrowser, type CdpBrowserOptions, sentHook } from "./cdp";
 import { BROWSER_NO_SANDBOX_ENV, findChrome } from "./chrome";
@@ -47,6 +51,7 @@ import {
 import { Harnesses } from "./harness";
 import { Jobs, which } from "./jobs";
 import { McpBridge, type ToolOutcome } from "./mcp";
+import { OpLedger } from "./op-ledger";
 import {
   codeEvalOp,
   codeModeOp,
@@ -56,6 +61,12 @@ import {
   type OpContext,
   ptyAvailable,
   readOp,
+  stagingCreateOp,
+  stagingDiffOp,
+  stagingDiscardOp,
+  stagingPromoteOp,
+  stagingWriteOp,
+  validateRunOp,
   writeOp,
 } from "./ops";
 import {
@@ -70,6 +81,7 @@ import {
 import { type CommandSandbox, defaultPolicyContext, openSandbox, type PolicyContext } from "./sandbox";
 import { maskSecrets, SecretStore } from "./secrets";
 import { runningBundle, UpdateError, update } from "./update";
+import { openValidator, type Validator } from "./validate-run";
 
 export type ExitReason = "stopped" | "updated" | RejectReason;
 
@@ -109,11 +121,55 @@ export interface RunnerClientOptions {
   version?: string;
   /** Advertise opt-in `codeMode: true` local Code Mode capability (default true on 0.3.0). */
   codeMode?: boolean;
+  /** For tests: the `validate.run` sandbox; without it, opens this environment's on first use. */
+  validator?: Validator;
 }
 
 /** What every runner of this version does beyond the protocol; browser, codeMode and PTY depend on config/host. */
-const FEATURES = [JOB_DENY_FEATURE, CODE_EVAL_FEATURE];
-const featuresOf = (hasBrowser: boolean, codeMode = true) => [
+const FEATURES = [
+  JOB_DENY_FEATURE,
+  CODE_EVAL_FEATURE,
+  SECTOR_SCOPE_FEATURE,
+  VALIDATE_RUN_FEATURE,
+  STAGING_OVERLAY_FEATURE,
+];
+
+/**
+ * The ops a sector request may carry. The rest (the harness, which has no sector state yet, and `access.reduce`,
+ * which is the environment's) refuse a sector rather than run outside it.
+ */
+const SECTOR_OPS: ReadonlySet<string> = new Set<RunnerOp>([
+  "exec",
+  "code.eval",
+  "code.mode",
+  "read",
+  "write",
+  "list",
+  "job.start",
+  "job.status",
+  "job.cancel",
+  "job.output",
+  "secret.prepare",
+  "secret.store",
+  "secret.list",
+  "secret.remove",
+  "browser.open",
+  "browser.act",
+  "browser.inspect",
+  "browser.close",
+  "browser.policy",
+  "live_view.start",
+  "live_view.stop",
+  "live_view.input",
+  "validate.run",
+  "staging.create",
+  "staging.write",
+  "staging.diff",
+  "staging.promote",
+  "staging.discard",
+]);
+const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
+export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
   ...(hasBrowser ? [BROWSER_GUARD_FEATURE] : []),
   ...FEATURES,
   ...(codeMode ? [CODE_MODE_FEATURE] : []),
@@ -207,6 +263,8 @@ export class RunnerClient {
   }
   private updating = false;
   private lastUpdateTry = 0;
+  private readonly ledger: OpLedger;
+  private validator: Promise<Validator> | null = null;
 
   constructor(private readonly opts: RunnerClientOptions) {
     const cfg = readConfig(opts.home);
@@ -217,6 +275,8 @@ export class RunnerClient {
       this.exit = r;
     });
     this.access = new Access(() => this.config);
+    this.ledger = new OpLedger(join(opts.home, "ops"));
+    if (opts.validator) this.validator = Promise.resolve(opts.validator);
     this.secrets = new SecretStore(opts.home, (line) => this.log(line));
     this.policy = defaultPolicyContext(opts.home);
     // Until the sandbox opens, nothing runs: the off one rejects `wrap` and the `unavailable` state does too.
@@ -633,6 +693,20 @@ export class RunnerClient {
     const parsed = schema.safeParse(frame.args);
     if (!parsed.success)
       return this.fail(id, { code: "bad_request", message: parsed.error.issues[0]?.message ?? "" });
+    if (frame.idempotencyKey && !IDEMPOTENT.has(op))
+      return this.fail(id, { code: "bad_request", message: `${op} takes no idempotency key` });
+    // A sector request runs only as what the server authorized: an agent of this runner's workspace, in an op
+    // that keeps the sector's partition.
+    const { scope } = frame;
+    if (scope) {
+      if (!frame.agent)
+        return this.fail(id, { code: "bad_request", message: "A sector request needs an agent" });
+      if (!SECTOR_OPS.has(op))
+        return this.fail(id, { code: "not_allowed", message: `${op} does not run for a sector yet` });
+      if (scope.workspaceId !== this.config.workspaceId)
+        return this.fail(id, { code: "not_allowed", message: "This environment is not in that workspace" });
+    }
+    const principal: Principal | null = frame.agent && scope ? { ...frame.agent, scope } : frame.agent;
     const controller = new AbortController();
     this.inflight.set(id, controller);
     // The agent's secrets, for every frame this request sends.
@@ -683,7 +757,7 @@ export class RunnerClient {
       secrets: this.secrets,
       sandbox: this.sandbox,
       policy: this.policy,
-      agent: frame.agent,
+      agent: principal,
       signal: controller.signal,
       ...(frame.stream
         ? {
@@ -725,7 +799,13 @@ export class RunnerClient {
               },
               callTool: (name, input) => this.callTool(id, name, input, masks),
             })
-          : await this.run(op as RunnerOp, parsed.data, ctx, masks);
+          : frame.idempotencyKey && principal
+            ? await this.ledger.once(
+                { scope: scopeKey(scope), agentId: principal.id, op, key: frame.idempotencyKey },
+                parsed.data,
+                () => this.run(op as RunnerOp, parsed.data, ctx, masks),
+              )
+            : await this.run(op as RunnerOp, parsed.data, ctx, masks);
       if (controller.signal.aborted) return;
       flush();
       // The op's effects that only count once the server has the result (the browser's new numbers).
@@ -772,7 +852,7 @@ export class RunnerClient {
     this.send({ type: "cli.changed", cli });
   }
 
-  private needAgent(agent: AgentRef | null): AgentRef {
+  private needAgent<A extends AgentRef>(agent: A | null): A {
     if (!agent) throw new RunnerError("bad_request", "This op needs an agent");
     return agent;
   }
@@ -795,11 +875,11 @@ export class RunnerClient {
       case "job.start":
         return this.jobs.start(this.needAgent(ctx.agent), args, ctx.signal);
       case "job.status":
-        return this.jobs.status(args.jobId);
+        return this.jobs.status(args.jobId, ctx.agent?.scope);
       case "job.cancel":
-        return this.jobs.cancel(args.jobId);
+        return this.jobs.cancel(args.jobId, ctx.agent?.scope);
       case "job.output":
-        return this.jobs.output(args.jobId, args.tail);
+        return this.jobs.output(args.jobId, args.tail, ctx.agent?.scope);
       case "secret.prepare":
         this.needAgent(ctx.agent);
         return this.secrets.prepare(args.requestId, ctx.signal);
@@ -813,6 +893,25 @@ export class RunnerClient {
         return { access: this.reduceAccess(args) };
       case "harness.turn":
         throw new RunnerError("bad_request", "harness.turn is handled before run()");
+      case "validate.run":
+        return validateRunOp(ctx, args, {
+          home: this.opts.home,
+          validator: () => {
+            this.validator ??= openValidator();
+            return this.validator;
+          },
+          masks: [...masks, ...(this.allMasks() ?? [])],
+        });
+      case "staging.create":
+        return stagingCreateOp(ctx, args, this.opts.home);
+      case "staging.write":
+        return stagingWriteOp(ctx, args, this.opts.home);
+      case "staging.diff":
+        return stagingDiffOp(ctx, args, this.opts.home, [...masks, ...(this.allMasks() ?? [])]);
+      case "staging.promote":
+        return stagingPromoteOp(ctx, args, this.opts.home);
+      case "staging.discard":
+        return stagingDiscardOp(ctx, args, this.opts.home);
       case "browser.open":
       case "browser.act":
       case "browser.inspect":

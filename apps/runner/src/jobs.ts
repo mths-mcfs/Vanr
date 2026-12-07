@@ -16,14 +16,14 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative } from "node:path";
 import {
-  type AgentRef,
   JOB_STATUSES,
   type JobSnapshot,
   type JobUsage,
   type NetworkPolicyFrame,
+  sectorScope,
 } from "@vanr/engine/runner-protocol";
 import { z } from "zod";
-import { type Access, inside, RunnerError } from "./access";
+import { type Access, inside, type Principal, RunnerError, scopeKey } from "./access";
 import { type CliWatch, noPlanEnv } from "./cli";
 import { ensureDir, writePrivate } from "./config";
 import { maybe } from "./lines";
@@ -60,7 +60,8 @@ export type JobEvent =
   | { type: "job.done"; job: JobSnapshot };
 
 interface JournalEntry extends JobSnapshot {
-  agent: AgentRef;
+  /** With the sector the job started for: only requests of that sector reach it. */
+  agent: Principal;
   executor: "claude_code" | "codex" | "shell";
   delivered: boolean;
 }
@@ -90,7 +91,7 @@ const journalFile = z.array(
       .optional(),
     diff: z.string().nullable().optional(),
     blocked: z.array(z.string()).default([]),
-    agent: z.object({ id: z.string(), handle: z.string() }),
+    agent: z.object({ id: z.string(), handle: z.string(), scope: sectorScope.optional() }),
     executor: z.enum(["claude_code", "codex", "shell"]),
     delivered: z.boolean(),
   }),
@@ -682,6 +683,8 @@ export class Jobs {
   private readonly running = new Map<string, { kill: () => void }>();
   /** Jobs between the checks of `start` and their process: they hold their id and a slot. */
   private readonly starting = new Set<string>();
+  /** The scope of each job still preparing (it has no journal entry yet). */
+  private readonly startingScope = new Map<string, string>();
   /** Jobs canceled while they were still preparing. */
   private readonly canceledStarts = new Set<string>();
   /** The secrets of each running job, for what is sent while it runs. */
@@ -775,22 +778,30 @@ export class Jobs {
     }
   }
 
-  status(jobId: string): JobSnapshot {
+  /** A job of another scope (another sector, or outside one) is as missing as one that never existed. */
+  private ownedBy(jobId: string, scope: Principal["scope"]): boolean {
+    const own = this.startingScope.get(jobId) ?? this.journal.find((x) => x.jobId === jobId)?.agent;
+    const key = typeof own === "string" ? own : own ? scopeKey(own.scope) : null;
+    return key === null || key === scopeKey(scope);
+  }
+
+  status(jobId: string, scope?: Principal["scope"]): JobSnapshot {
     const t = this.journal.find((x) => x.jobId === jobId);
-    if (!t) throw new RunnerError("not_found", "No such job");
+    if (!t || !this.ownedBy(jobId, scope)) throw new RunnerError("not_found", "No such job");
     return this.view(t);
   }
 
-  output(jobId: string, tail = 50): { lines: string[]; truncated: boolean } {
+  output(jobId: string, tail = 50, scope?: Principal["scope"]): { lines: string[]; truncated: boolean } {
     const path = join(this.dir, jobId, "output.log");
-    if (!this.journal.some((t) => t.jobId === jobId) || !existsSync(path))
+    if (!this.journal.some((t) => t.jobId === jobId) || !existsSync(path) || !this.ownedBy(jobId, scope))
       throw new RunnerError("not_found", "No such job");
     const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
     const n = Math.min(Math.max(tail, 1), 200);
     return { lines: lines.slice(-n), truncated: lines.length > n };
   }
 
-  cancel(jobId: string): { canceled: boolean } {
+  cancel(jobId: string, scope?: Principal["scope"]): { canceled: boolean } {
+    if (!this.ownedBy(jobId, scope)) return { canceled: false };
     const r = this.running.get(jobId);
     if (r) {
       r.kill();
@@ -805,7 +816,7 @@ export class Jobs {
   }
 
   async start(
-    agent: AgentRef,
+    agent: Principal,
     args: JobStartArgs,
     signal?: AbortSignal,
   ): Promise<{ jobId: string; startedAt: string; cwd: string }> {
@@ -821,16 +832,18 @@ export class Jobs {
     // The id and the slot are taken here, before the first await: a second start with the same id, or one
     // past the cap, arriving while this one prepares, is rejected above instead of running the job twice.
     this.starting.add(args.jobId);
+    this.startingScope.set(args.jobId, scopeKey(agent.scope));
     try {
       return await this.launch(agent, args, signal);
     } finally {
       this.starting.delete(args.jobId);
+      this.startingScope.delete(args.jobId);
       this.canceledStarts.delete(args.jobId);
     }
   }
 
   private async launch(
-    agent: AgentRef,
+    agent: Principal,
     args: JobStartArgs,
     signal?: AbortSignal,
   ): Promise<{ jobId: string; startedAt: string; cwd: string }> {
@@ -880,6 +893,8 @@ export class Jobs {
       runnerInner: { read: [], write: cli?.innerWrite ?? [] },
       domains: [...domainsFor(network), ...(args.executor === "shell" ? [] : CLI_DOMAINS[args.executor])],
       network,
+      // A sector job runs in the live sandbox, even where the person turned it off.
+      requireSandbox: !!agent.scope,
     }).catch((err) => {
       cli?.release();
       dropSnapshot();

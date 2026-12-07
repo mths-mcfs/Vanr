@@ -13,9 +13,8 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
-  type AgentRef,
   type ApprovalPolicyFrame,
   type CodeEvalResult,
   type CodeModeResult,
@@ -23,14 +22,26 @@ import {
   type ListResult,
   type NetworkPolicyFrame,
   type ReadResult,
+  type StagingManifestEntry,
+  type StagingPromoteResult,
   TERMINAL_COLS_MAX,
   TERMINAL_COLS_MIN,
   TERMINAL_ROWS_MAX,
   TERMINAL_ROWS_MIN,
   type TerminalState,
+  type ValidateRunResult,
 } from "@vanr/engine/runner-protocol";
 import { plainTerminal } from "@vanr/engine/terminal";
-import { type Access, inside, protectedPath, RunnerError, real, WALK_MAX } from "./access";
+import {
+  type Access,
+  agentDir,
+  inside,
+  type Principal,
+  protectedPath,
+  RunnerError,
+  real,
+  WALK_MAX,
+} from "./access";
 import { cliEnv, noPlanEnv } from "./cli";
 import { evaluate } from "./code-eval";
 import { type CodeModeExtraOptions, runCodeMode } from "./code-mode";
@@ -43,6 +54,8 @@ import {
   type Wrapped,
 } from "./sandbox";
 import { maskBytesPrefix, maskSecrets, type SecretStore, StreamMasker } from "./secrets";
+import { StagingWorkspace } from "./staging";
+import type { ValidateAssertion, Validator } from "./validate-run";
 
 const OUTPUT_MAX = 2_000_000;
 const STREAM_EVERY_MS = 100;
@@ -60,7 +73,8 @@ export interface OpContext {
   secrets: SecretStore;
   sandbox: CommandSandbox;
   policy: PolicyContext;
-  agent: AgentRef | null;
+  /** With `scope`: a sector request (see `Principal`). */
+  agent: Principal | null;
   signal: AbortSignal;
   /** A chunk of streamed output (only when the server asked for it). */
   onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
@@ -226,6 +240,8 @@ export async function execOp(
   },
 ): Promise<ExecResult> {
   ctx.access.requireTool("commands");
+  // Every sector command runs in the live sandbox, even where the person turned it off.
+  const requireSandbox = args.requireSandbox === true || !!ctx.agent?.scope;
   const root = ctx.access.agentRoot(ctx.agent);
   const extraReadable = (args.extraReadable ?? []).map((p) => real(p));
   let cwd = root;
@@ -239,7 +255,7 @@ export async function execOp(
   const network = args.network ?? NO_NETWORK;
   const folders = [root, ...ctx.access.foldersFor(ctx.agent)];
   const win = process.platform === "win32";
-  if (win && args.requireSandbox) {
+  if (win && requireSandbox) {
     throw new RunnerError("sandbox_not_ready", "Live OS sandbox is not available on Windows");
   }
   const wrapped = win
@@ -254,7 +270,7 @@ export async function execOp(
         domains: domainsFor(network),
         network,
         signal: ctx.signal,
-        requireSandbox: args.requireSandbox,
+        requireSandbox,
       });
   const secrets = ctx.agent
     ? await ctx.secrets.materialize(ctx.agent, root, ctx.signal).catch((err) => {
@@ -651,4 +667,152 @@ export async function listOp(ctx: OpContext, args: { path: string }): Promise<Li
     });
   }
   return { path: args.path, entries, truncated: names.length > entries.length + hidden.size };
+}
+
+// ---- validate.run and staging ----
+
+const DIFF_MAX = 200_000;
+
+function needAgent(ctx: Pick<OpContext, "agent">): Principal {
+  if (!ctx.agent) throw new RunnerError("bad_request", "This op needs an agent");
+  return ctx.agent;
+}
+
+/** The folder a validation or a staging works on: the agent's own, or `path`, one of its folders. */
+function workFolder(ctx: OpContext, path?: string): string {
+  const dir = path ? ctx.access.resolve(ctx.agent, path) : ctx.access.agentRoot(ctx.agent);
+  if (!existsSync(dir)) throw new RunnerError("not_found", `${path} does not exist`);
+  if (!statSync(dir).isDirectory()) throw new RunnerError("bad_request", `${path} is not a folder`);
+  return dir;
+}
+
+export async function validateRunOp(
+  ctx: OpContext,
+  args: {
+    argv: string[];
+    path?: string;
+    env?: Record<string, string>;
+    assertions?: ValidateAssertion[];
+    timeoutSeconds?: number;
+  },
+  run: { home: string; validator: () => Promise<Validator>; masks: [string, string][] },
+): Promise<ValidateRunResult> {
+  ctx.access.requireTool("commands");
+  const agent = needAgent(ctx);
+  const root = workFolder(ctx, args.path);
+  const validator = await run.validator();
+  const r = await validator.run({
+    root,
+    argv: args.argv,
+    // Outside every work folder, and one per agent and sector.
+    workDir: join(run.home, "validate", agentDir(agent)),
+    secretPaths: ctx.secrets.secretFiles(agent, ctx.access.agentRoot(agent)),
+    secretMasks: run.masks,
+    env: args.env,
+    assertions: args.assertions,
+    timeoutMs: (args.timeoutSeconds ?? 120) * 1000,
+    signal: ctx.signal,
+  });
+  const { sha256, files, bytes, intact, excluded } = r.snapshot;
+  return {
+    ...r,
+    assertions: r.assertions.map((a) => ({ kind: a.kind, passed: a.passed })),
+    snapshot: { sha256, files, bytes, intact, excluded: excluded.length },
+  };
+}
+
+/** The agent's stagings for this scope, in the runner folder: another sector's id finds nothing here. */
+const stagingsOf = (home: string, agent: Principal) => join(home, "staging", agentDir(agent));
+
+export function stagingCreateOp(
+  ctx: OpContext,
+  args: { path?: string },
+  home: string,
+): { stagingId: string } {
+  ctx.access.requireActive();
+  const agent = needAgent(ctx);
+  const target = workFolder(ctx, args.path);
+  const staging = StagingWorkspace.create({ target, parent: stagingsOf(home, agent) });
+  return { stagingId: basename(staging.dir) };
+}
+
+/** Opens one of the agent's stagings; its folder must still be one the agent may use. */
+function openStaging(ctx: OpContext, home: string, stagingId: string): StagingWorkspace {
+  const staging = StagingWorkspace.open(join(stagingsOf(home, needAgent(ctx)), stagingId));
+  ctx.access.resolve(ctx.agent, staging.target);
+  return staging;
+}
+
+/**
+ * The same checks as `write` for the live path a staged file lands on: inside the agent's folders, not one of
+ * its secret files, not a path that runs outside the sandbox (git hooks, shell rc, tool config).
+ */
+function stageable(ctx: OpContext, staging: StagingWorkspace, rel: string): void {
+  const lexical = join(staging.target, rel);
+  if (!inside(lexical, staging.target))
+    throw new RunnerError("outside_work_dir", `${rel} leaves the staging's folder`);
+  const live = ctx.access.resolve(ctx.agent, lexical);
+  blockedSecretFile(ctx, live);
+  const folders = ctx.access.foldersFor(ctx.agent);
+  const escalation = protectedPath(lexical, folders) ?? protectedPath(live, folders);
+  if (escalation)
+    throw new RunnerError("not_allowed", `${rel} is protected (${escalation}); agents cannot write it`);
+}
+
+export function stagingWriteOp(
+  ctx: OpContext,
+  args: { stagingId: string; path: string; content: string | null; encoding: "utf8" | "base64" },
+  home: string,
+): { path: string; staged: true } {
+  ctx.access.requireActive();
+  const staging = openStaging(ctx, home, args.stagingId);
+  stageable(ctx, staging, args.path);
+  if (ctx.signal.aborted) throw new RunnerError("canceled", "Canceled");
+  if (args.content === null) staging.remove(args.path);
+  else staging.write(args.path, Buffer.from(args.content, args.encoding));
+  return { path: args.path, staged: true };
+}
+
+export function stagingDiffOp(
+  ctx: OpContext,
+  args: { stagingId: string },
+  home: string,
+  masks: [string, string][],
+): { manifest: StagingManifestEntry[]; diff: string; truncated: boolean } {
+  ctx.access.requireActive();
+  const staging = openStaging(ctx, home, args.stagingId);
+  const diff = staging.diff(masks);
+  return {
+    manifest: staging.manifest(masks),
+    diff: diff.slice(0, DIFF_MAX),
+    truncated: diff.length > DIFF_MAX,
+  };
+}
+
+/**
+ * Finishes a promote the runner was stopped in the middle of; when that undid it (or there was none), promotes.
+ * Every staged path is checked again first: the work folder may have changed since it was staged.
+ */
+export function stagingPromoteOp(
+  ctx: OpContext,
+  args: { stagingId: string },
+  home: string,
+): StagingPromoteResult {
+  ctx.access.requireActive();
+  const staging = openStaging(ctx, home, args.stagingId);
+  const recovered = staging.recover();
+  if (recovered && recovered.status !== "rolled_back") return recovered;
+  for (const entry of staging.manifest()) stageable(ctx, staging, entry.path);
+  if (ctx.signal.aborted) throw new RunnerError("canceled", "Canceled");
+  return staging.promote({ signal: ctx.signal });
+}
+
+export function stagingDiscardOp(
+  ctx: OpContext,
+  args: { stagingId: string },
+  home: string,
+): { discarded: true } {
+  ctx.access.requireActive();
+  openStaging(ctx, home, args.stagingId).discard();
+  return { discarded: true };
 }

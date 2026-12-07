@@ -3,6 +3,12 @@
 // using the key the server sends in `welcome`. The key only exists in the runner's memory while
 // it is connected, and the server never sees the values (only the sealed box, which it does not open).
 // A file secret becomes a file only while a command runs, and goes away at the end.
+//
+// A sector request has a vault of its own per `(workspaceId, sectorId)`, whose entries are sealed with the sector
+// in the authenticated data: an entry copied between vaults (between two sectors, or from the agent's vault outside
+// a sector) does not open. Nothing moves between vaults: a secret the agent had before sectors is stored again for
+// the sector, through `secret.prepare` and `secret.store` with the sector's scope (re-provisioning, never
+// re-sealing). A sector request opens only the entries its allowlist names; the masks still cover every vault.
 import {
   closeSync,
   constants,
@@ -30,9 +36,9 @@ import {
   type SealedBox,
 } from "@vanr/contract";
 import { secretBrowserBinding } from "@vanr/engine/browser-policy";
-import type { AgentRef, StoredSecretInfo } from "@vanr/engine/runner-protocol";
+import type { AgentRef, SectorScope, StoredSecretInfo } from "@vanr/engine/runner-protocol";
 import { z } from "zod";
-import { RunnerError } from "./access";
+import { agentDir, type Principal, RunnerError } from "./access";
 import { reservedSecretName } from "./cli";
 import { ensureDir, writePrivate } from "./config";
 
@@ -305,11 +311,11 @@ export class SecretStore {
     return this.key;
   }
 
-  private dirOf(agent: AgentRef) {
-    return join(this.home, "secrets", `${agent.handle}-${agent.id.slice(-8)}`);
+  private dirOf(agent: Principal) {
+    return join(this.home, "secrets", agentDir(agent));
   }
 
-  private storePath(agent: AgentRef) {
+  private storePath(agent: Principal) {
     return join(this.dirOf(agent), "store.json");
   }
 
@@ -337,7 +343,7 @@ export class SecretStore {
     return dec.decode(plain);
   }
 
-  private read(agent: AgentRef): StoreFile {
+  private read(agent: Principal): StoreFile {
     const path = this.storePath(agent);
     if (!existsSync(path)) return { v: 1, entries: [] };
     const parsed = storeFile.safeParse(JSON.parse(readFileSync(path, "utf8")));
@@ -345,13 +351,16 @@ export class SecretStore {
     return parsed.data;
   }
 
-  private write(agent: AgentRef, file: StoreFile) {
+  private write(agent: Principal, file: StoreFile) {
     ensureDir(this.dirOf(agent));
     writePrivate(this.storePath(agent), `${JSON.stringify(file)}\n`);
   }
 
-  private aad(agent: AgentRef, name: string, browser?: SecretBrowserBinding | null) {
-    const base = `${this.runnerId}|${agent.id}|${name}`;
+  private aad(agent: Principal, name: string, browser?: SecretBrowserBinding | null) {
+    const { scope } = agent;
+    const base = scope
+      ? `sector|${scope.workspaceId}|${scope.sectorId}|${this.runnerId}|${agent.id}|${name}`
+      : `${this.runnerId}|${agent.id}|${name}`;
     return browser ? `${base}|${JSON.stringify([browser.sites, browser.field])}` : base;
   }
 
@@ -367,7 +376,7 @@ export class SecretStore {
 
   /** Opens the browser's box and stores the value encrypted with the server's key. */
   async store(
-    agent: AgentRef,
+    agent: Principal,
     input: {
       requestId: string;
       workspaceId: string;
@@ -381,6 +390,8 @@ export class SecretStore {
     // An API key as a variable secret would make Claude Code/Codex bill the API instead of the plan.
     if (input.target === "env" && reservedSecretName(input.name))
       throw new RunnerError("bad_request", `${input.name} is reserved in this environment`);
+    if (agent.scope && agent.scope.workspaceId !== input.workspaceId)
+      throw new RunnerError("not_allowed", "This secret is for another workspace than the sector's");
     const path = this.pendingPath(input.requestId);
     if (!existsSync(path))
       throw new RunnerError("not_found", "This request expired in this environment; ask again");
@@ -414,7 +425,7 @@ export class SecretStore {
     return { stored: true };
   }
 
-  list(agent: AgentRef): StoredSecretInfo[] {
+  list(agent: Principal): StoredSecretInfo[] {
     return this.read(agent).entries.map((e) => ({
       name: e.name,
       target: e.target === "env" ? "env" : "file",
@@ -422,7 +433,7 @@ export class SecretStore {
     }));
   }
 
-  remove(agent: AgentRef, name: string): { removed: boolean } {
+  remove(agent: Principal, name: string): { removed: boolean } {
     const file = this.read(agent);
     const next = file.entries.filter((e) => e.name !== name);
     if (next.length === file.entries.length) return { removed: false };
@@ -430,8 +441,19 @@ export class SecretStore {
     return { removed: true };
   }
 
-  /** Opened values for a command: environment variables and files (path relative to the agent's folder). */
-  async values(agent: AgentRef): Promise<SecretValue[]> {
+  /**
+   * The values a request may use (a command's variables and files, the browser's typing): in a sector, only the
+   * entries its allowlist names, none when the list is empty.
+   */
+  async values(agent: Principal): Promise<SecretValue[]> {
+    const all = await this.known(agent);
+    if (!agent.scope) return all;
+    const allowed = new Set(agent.scope.secretAllowlist);
+    return all.filter((v) => allowed.has(v.name));
+  }
+
+  /** Every opened value of the agent's vault for this scope, used or not: what the masks of its output hide. */
+  async known(agent: Principal): Promise<SecretValue[]> {
     const out: SecretValue[] = [];
     for (const e of this.read(agent).entries) {
       out.push({
@@ -444,11 +466,27 @@ export class SecretStore {
     return out;
   }
 
-  /** The command's environment and the secret files created for it (they go away with `release`). */
-  /** The masks of what goes to the server, without writing any secret file; none while locked. */
+  /**
+   * The masks of what goes to the server, without writing any secret file; none while locked. They cover the
+   * agent's vault outside a sector and every sector vault it has, whatever scope the request has.
+   */
   async masks(agent: AgentRef): Promise<[string, string][]> {
     if (!this.key) return [];
-    return masksOf(await this.values(agent));
+    const values = await this.known({ id: agent.id, handle: agent.handle });
+    for (const scope of this.sectorsOf(agent)) values.push(...(await this.known({ ...agent, scope })));
+    return masksOf(values);
+  }
+
+  /** The sectors that have a vault for the agent, read from the folders (`secrets/.sectors/<ws>/<sector>/<agent>`). */
+  private sectorsOf(agent: AgentRef): SectorScope[] {
+    const own = agentDir({ id: agent.id, handle: agent.handle });
+    const base = join(this.home, "secrets", ".sectors");
+    const out: SectorScope[] = [];
+    for (const workspaceId of listDir(base))
+      for (const sectorId of listDir(join(base, workspaceId)))
+        if (existsSync(join(base, workspaceId, sectorId, own, "store.json")))
+          out.push({ workspaceId, sectorId, secretAllowlist: [], folders: [] });
+    return out;
   }
 
   /**
@@ -481,7 +519,7 @@ export class SecretStore {
    * release removes a file the other still uses), since knowing would take state shared on disk.
    */
   async materialize(
-    agent: AgentRef,
+    agent: Principal,
     givenRoot: string,
     signal?: AbortSignal,
   ): Promise<{ env: Record<string, string>; masks: [string, string][]; release: () => void }> {
@@ -640,7 +678,7 @@ export class SecretStore {
   }
 
   /** Paths of the agent's secret files (the agent neither reads nor writes them through the ops). */
-  secretFiles(agent: AgentRef, root: string): string[] {
+  secretFiles(agent: Principal, root: string): string[] {
     return this.read(agent)
       .entries.filter((e) => e.target.startsWith("file:"))
       .map((e) => join(root, e.target.slice("file:".length)));
@@ -1484,4 +1522,13 @@ export function browserMasker(values: readonly SecretValue[]): BrowserMasker {
     return again === decoded ? out : again;
   };
   return { text, url };
+}
+
+/** The names in a folder that are valid scope ids; none when it is missing. */
+function listDir(dir: string): string[] {
+  try {
+    return readdirSync(dir).filter((n) => /^[A-Za-z0-9_-]{1,64}$/.test(n));
+  } catch {
+    return [];
+  }
 }

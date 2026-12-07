@@ -33,6 +33,7 @@ const secrets = {
   secretFiles: () => [secretFile],
   masks: async () => [],
   values: async () => [],
+  known: async () => [],
 } as unknown as SecretStore;
 
 /** A browser with one agent session whose CDP connection records every command it gets. */

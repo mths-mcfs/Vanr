@@ -33,7 +33,7 @@ beforeAll(() => {
     chrome: chrome ?? "",
     home,
     access: {} as Access,
-    secrets: { values: async () => [] } as unknown as SecretStore,
+    secrets: { values: async () => [], known: async () => [] } as unknown as SecretStore,
     noSandbox: true,
     resolve: (h) => sites.resolve(h),
     insecureTls: true,

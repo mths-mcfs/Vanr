@@ -9,7 +9,20 @@ import {
   type StoredSecretInfo,
 } from "@vanr/engine/runner-protocol";
 import type { Jobs } from "./jobs";
-import type { codeEvalOp, codeModeOp, execOp, listOp, readOp, writeOp } from "./ops";
+import type {
+  codeEvalOp,
+  codeModeOp,
+  execOp,
+  listOp,
+  readOp,
+  stagingCreateOp,
+  stagingDiffOp,
+  stagingDiscardOp,
+  stagingPromoteOp,
+  stagingWriteOp,
+  validateRunOp,
+  writeOp,
+} from "./ops";
 import { PROTOCOL_KEYS } from "./outbound";
 import type { SecretStore } from "./secrets";
 
@@ -45,6 +58,12 @@ type OpResults = {
   "live_view.stop": { streaming: boolean };
   "browser.policy": { applied: boolean | number };
   "live_view.input": { applied: number };
+  "validate.run": Awaited<ReturnType<typeof validateRunOp>>;
+  "staging.create": ReturnType<typeof stagingCreateOp>;
+  "staging.write": ReturnType<typeof stagingWriteOp>;
+  "staging.diff": ReturnType<typeof stagingDiffOp>;
+  "staging.promote": ReturnType<typeof stagingPromoteOp>;
+  "staging.discard": ReturnType<typeof stagingDiscardOp>;
 };
 
 type IsAny<T> = 0 extends 1 & T ? true : false;

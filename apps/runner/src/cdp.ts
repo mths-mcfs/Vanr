@@ -16,7 +16,6 @@ import {
   siteAccess,
 } from "@vanr/engine/browser-policy";
 import type {
-  AgentRef,
   BlockedLoad,
   BrowserActResult,
   BrowserInspectResult,
@@ -25,7 +24,7 @@ import type {
   RunnerOp,
 } from "@vanr/engine/runner-protocol";
 import { z } from "zod";
-import { type Access, RunnerError } from "./access";
+import { type Access, agentDir, type Principal, RunnerError, scopeKey } from "./access";
 import type { BrowserDriver } from "./browser";
 import { Cdp, CdpTimeout, sleep, within } from "./cdp-connection";
 import { ensureDir } from "./config";
@@ -227,7 +226,7 @@ let readSeq = 0;
 let groupSeq = 0;
 
 interface Session {
-  agent: AgentRef;
+  agent: Principal;
   proc: ChildProcess;
   cdp: Cdp;
   pages: Page[];
@@ -509,6 +508,12 @@ const CDP_EVENTS = {
 
 const personDriving = () => new RunnerError("person_driving", "A person has control of this browser");
 
+/** The agent's browser is open in another scope (a sector, or outside one): this request does not touch it. */
+function sameScope(open: Principal, asked: Principal) {
+  if (scopeKey(open.scope) !== scopeKey(asked.scope))
+    throw new RunnerError("not_allowed", "Your browser is open for another sector; close it there first");
+}
+
 export interface CdpBrowserOptions {
   chrome: string;
   home: string;
@@ -542,12 +547,17 @@ export class CdpBrowser implements BrowserDriver {
 
   async handle(
     op: RunnerOp,
-    agent: AgentRef,
+    agent: Principal,
     args: unknown,
     send: (frame: RunnerFrame) => boolean,
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (signal?.aborted) throw canceled();
+    // One browser per agent, bound to the scope that opened it: a request from another sector (or from outside
+    // one) neither drives it nor reads it. Only a person's close reaches it from anywhere.
+    const open = this.sessions.get(agent.id);
+    const personClose = op === "browser.close" && (args as OpArgs<"browser.close">).driver !== "agent";
+    if (open && !personClose) sameScope(open.agent, agent);
     switch (op) {
       case "browser.close": {
         // The agent does not close a browser a person took over; the person (without `driver`) closes it.
@@ -694,7 +704,7 @@ export class CdpBrowser implements BrowserDriver {
    * collapsed by the page text) and, from a sensitive site, only the origin of the URL.
    */
   private async forAgent(s: Session, r: BrowserActResult): Promise<BrowserActResult> {
-    const mask = browserMasker(await this.opts.secrets.values(s.agent).catch(() => []));
+    const mask = browserMasker(await this.opts.secrets.known(s.agent).catch(() => []));
     const url = (u: string) => mask.url(forModel(u));
     return {
       ...r,
@@ -746,13 +756,14 @@ export class CdpBrowser implements BrowserDriver {
   // The agent opens the page and someone starts watching at the same time: both operations arrive
   // before Chrome finishes starting and need the same session.
   private async session(
-    agent: AgentRef,
+    agent: Principal,
     send: (frame: RunnerFrame) => boolean,
     policy: BrowserPolicy,
   ): Promise<Session> {
     if (this.closing) throw canceled();
     const live = this.sessions.get(agent.id);
     if (live && !live.cdp.closed) {
+      sameScope(live.agent, agent);
       live.send = send;
       return live;
     }
@@ -763,16 +774,17 @@ export class CdpBrowser implements BrowserDriver {
     }
     const s = await start;
     if (this.closing) throw canceled();
+    sameScope(s.agent, agent);
     s.send = send;
     return s;
   }
 
   private async launch(
-    agent: AgentRef,
+    agent: Principal,
     send: (frame: RunnerFrame) => boolean,
     policy: BrowserPolicy,
   ): Promise<Session> {
-    const profile = join(this.opts.home, "browser", `${agent.handle}-${agent.id.slice(-8)}`);
+    const profile = join(this.opts.home, "browser", agentDir(agent));
     ensureDir(profile);
     // The proxy reads the session policy on each connection; before the session exists, the one that asked for Chrome.
     let ref: Session | null = null;
@@ -2120,7 +2132,7 @@ export class CdpBrowser implements BrowserDriver {
     const d = await this.describe(s, a.action, t);
     const site = t?.doc.parent ? rootOf(t.doc).site : siteAccess(policy, d.url);
     const readable = actionAllowed(site, "read").ok;
-    const mask = browserMasker(await this.opts.secrets.values(s.agent).catch(() => []));
+    const mask = browserMasker(await this.opts.secrets.known(s.agent).catch(() => []));
     const url = (u: string) => mask.url(forModel(u));
     const el = readable ? d.element : null;
     return {
@@ -2418,7 +2430,7 @@ export class CdpBrowser implements BrowserDriver {
   }
 
   /** Mouse and keyboard of whoever took over control (the server only relays from whoever has control). */
-  private async input(agent: AgentRef, args: OpArgs<"live_view.input">) {
+  private async input(agent: Principal, args: OpArgs<"live_view.input">) {
     const s = this.sessions.get(agent.id);
     if (!s) throw new RunnerError("browser_not_running", "The browser is not open");
     // Input that arrives after the person hands back (or before the server says they took over)
