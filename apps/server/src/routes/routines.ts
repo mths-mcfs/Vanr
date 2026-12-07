@@ -27,7 +27,7 @@ import type {
   RuleInfo,
   ScheduleParse,
 } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { isTimezone, nextRuns, validateRule } from "@vanr/engine/recurrence";
 import { describeRule, parseRulePhrase, parseSchedulePhrase, upcoming } from "@vanr/engine/recurrence-text";
@@ -42,12 +42,12 @@ import { estimateRoutine, recentRoutineCosts } from "../estimates";
 import { errorBody, forbidden, HttpError, notFound, param, readJson } from "../http";
 import { mailAccountById, mailboxesOf } from "../integrations/mail";
 import {
-  canEditRoutine,
   canSeeRoutine,
   checkRule,
   contentOf,
   DEFAULT_POLICY,
   draftOf,
+  editsRoutine,
   FIRE_DATA_CHARS,
   fireData,
   hasWebhook,
@@ -327,13 +327,19 @@ async function checkSectorMove(
   to: string | null | undefined,
 ) {
   if (to === undefined || to === from) return;
-  if (from) await requireRoutineSector(deps.db, me, from);
+  // An archived sector can still be left (its routines would otherwise be stuck there), never joined.
+  if (from) await requireRoutineSector(deps.db, me, from, { allowArchived: true });
   if (to) await requireRoutineSector(deps.db, me, to);
 }
 
-/** Only whoever created the routine or an admin changes it. */
-function requireEditor(me: WorkspaceMember, row: RoutineRow) {
-  if (!canEditRoutine(me, row)) throw forbidden("Only who created the routine or an admin can change it");
+/** Only an admin, the sector's lead (for a routine in a sector) or else whoever created the routine changes it. */
+async function requireEditor(db: Db, me: WorkspaceMember, row: RoutineRow) {
+  if (await editsRoutine(db, me, row)) return;
+  throw forbidden(
+    row.sectorId
+      ? "Only the sector's lead or an admin can change this routine"
+      : "Only who created the routine or an admin can change it",
+  );
 }
 
 /** The routine, if the person may see it (otherwise 404, the same as one that doesn't exist). */
@@ -341,7 +347,7 @@ async function routineOf(c: Ctx, me: WorkspaceMember, opts: { edit?: boolean } =
   const deps = c.get("deps");
   const row = await routineById(deps.db, me.workspaceId, param(c, "routineId"));
   if (!(await canSeeRoutine(deps, me, row))) throw notFound("Routine not found");
-  if (opts.edit) requireEditor(me, row);
+  if (opts.edit) await requireEditor(deps.db, me, row);
   return row;
 }
 
@@ -408,7 +414,7 @@ async function lockedEdit(
       .where(and(eq(routines.id, param(c, "routineId")), eq(routines.workspaceId, me.workspaceId)))
       .for("no key update");
     if (!row || !(await canSeeRoutine(scoped, me, row))) throw notFound("Routine not found");
-    requireEditor(me, row);
+    await requireEditor(tx, me, row);
     if (opened.draft) await requireReadableDraft(scoped, me, row);
     if (opened.version !== undefined && opened.version !== row.version) throw changed();
     if (opened.draftRevision !== undefined && (draftOf(row)?.revision ?? null) !== opened.draftRevision)
@@ -759,7 +765,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
       const scoped = { ...deps, db: tx };
       const [locked] = await tx.select().from(routines).where(eq(routines.id, row.id)).for("no key update");
       if (!locked || !(await canSeeRoutine(scoped, me, locked))) throw notFound("Routine not found");
-      requireEditor(me, locked);
+      await requireEditor(tx, me, locked);
       if (!runsAt(locked, at))
         throw new HttpError(400, "routine.skip_not_run", "The routine does not run at that time");
       if (input.skip) await skipRun(scoped, locked, at, c.get("user")?.name ?? me.handle);
@@ -775,6 +781,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await routineOf(c, me);
     // A test run runs the draft, with the tester's example: only whoever may change the routine sees it.
+    const edits = await editsRoutine(deps.db, me, row);
     const rows = await deps.db
       .select()
       .from(routineExecutions)
@@ -784,7 +791,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
           // A "skip this one" marked for later joins the history when its time comes.
           lte(routineExecutions.at, deps.now()),
           visibleRunsSql(deps.db, me),
-          canEditRoutine(me, row) ? undefined : ne(routineExecutions.trigger, "test"),
+          edits ? undefined : ne(routineExecutions.trigger, "test"),
         ),
       )
       .orderBy(desc(routineExecutions.at))

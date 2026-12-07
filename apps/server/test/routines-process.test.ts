@@ -2,6 +2,7 @@
 // each kind of fire, a routine's sector (who may set it, and its pause stopping every run) and the domain event
 // subscriber (`handleDomainEventForRoutines`): filters, at-least-once delivery, recursion and provenance.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { DBOS } from "@dbos-inc/dbos-sdk";
 import type {
   DomainEvent,
   ProcessLaunchInput,
@@ -13,8 +14,10 @@ import type {
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
+import postgres from "postgres";
 import type { AgentRow } from "../src/agents";
 import type { AppDeps } from "../src/context";
+import { canUseDurable } from "../src/durable";
 import {
   bindRoutineProcessLaunch,
   DEFAULT_POLICY,
@@ -29,6 +32,7 @@ import {
   processTargetSchema,
   type RoutineRow,
   readPath,
+  registerFire,
   requireRoutineProcess,
   type StoredTarget,
   startRoutineRun,
@@ -37,10 +41,14 @@ import {
 import type { RunningServer } from "../src/server";
 import { signWebhook } from "../src/webhook-signature";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { forcedPair, instrumented, outcome } from "./lock-double";
+import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { call, seedAgent, ws } from "./route-calls";
-import { memberOf, type Person, seedWorkspace } from "./seed";
+import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 const {
+  boardColumns,
+  issues,
   routines,
   routineExecutions,
   sectors,
@@ -67,25 +75,31 @@ let foreignProcess: string;
 let n = 0;
 const email = (who: string) => `${who}${++n}@routines-process.test`;
 
-async function seedSector(workspace: string, name: string): Promise<string> {
+async function seedSector(workspace: string, name: string, on = server): Promise<string> {
   const id = newId("sec");
-  await server.deps.db.insert(sectors).values({ id, workspaceId: workspace, name, slug: `${name}-${++n}` });
+  await on.deps.db.insert(sectors).values({ id, workspaceId: workspace, name, slug: `${name}-${++n}` });
   return id;
 }
 
-async function seedProcess(workspace: string, sectorId: string, name: string): Promise<string> {
+async function seedProcess(
+  workspace: string,
+  sectorId: string,
+  name: string,
+  on = server,
+  by = ana,
+): Promise<string> {
   const id = newId("proc");
-  await server.deps.db
+  await on.deps.db
     .insert(processes)
     .values({ id, workspaceId: workspace, sectorId, name, status: "active", version: 1 });
-  await server.deps.db.insert(processVersions).values({
+  await on.deps.db.insert(processVersions).values({
     id: newId("pver"),
     workspaceId: workspace,
     processId: id,
     n: 1,
     spec: {},
     specHash: "0",
-    author: { type: "person", id: ana.user.id },
+    author: { type: "person", id: by.user.id },
   });
   return id;
 }
@@ -114,7 +128,31 @@ afterEach(async () => {
     .update(sectors)
     .set({ status: "active", pausedAt: null, archivedAt: null })
     .where(eq(sectors.workspaceId, workspaceId));
+  await deps.db.delete(sectorMembers).where(eq(sectorMembers.workspaceId, workspaceId));
 });
+
+/** Puts a person in a sector with `role`, or takes them out of it (`null`). */
+async function inSector(who: Person, sectorId: string, role: "lead" | "member" | null) {
+  await deps.db
+    .delete(sectorMembers)
+    .where(and(eq(sectorMembers.sectorId, sectorId), eq(sectorMembers.userId, who.user.id)));
+  if (role) await deps.db.insert(sectorMembers).values({ workspaceId, sectorId, userId: who.user.id, role });
+}
+
+/** A signed delivery to a routine's webhook. */
+function postHook(hookId: string | null, secret: string, id: string, body: string) {
+  const ts = Math.floor(Date.now() / 1000);
+  return fetch(`${server.url}/api/v1/hooks/routines/${hookId}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "webhook-id": id,
+      "webhook-timestamp": String(ts),
+      "webhook-signature": signWebhook(secret, id, ts, body),
+    },
+    body,
+  });
+}
 
 /** A launch port that records each launch and answers with `answer` (a new run per dedupe key by default). */
 function motor(answer?: (input: ProcessLaunchInput) => ProcessLaunchResult | Promise<ProcessLaunchResult>) {
@@ -320,7 +358,7 @@ describe("process target", () => {
       channelId: null,
       runId: null,
     });
-    expect(run?.summaryVars).toMatchObject({ processId: quote, version: 1, missing: "none" });
+    expect(run?.summaryVars).toMatchObject({ processId: quote, processVersion: 1, missing: "none" });
     expect(typeof run?.summaryVars?.processRunId).toBe("string");
   });
 
@@ -538,11 +576,11 @@ describe("sector", () => {
         (await call(ana, "PATCH", `${base()}/${his.body.id}`, { sectorId: finance })).body.sectorId,
       ).toBe(finance);
       expect((await call(beto, "PATCH", `${base()}/${his.body.id}`, { sectorId: null })).status).toBe(403);
-      // An edit that doesn't touch the sector needs no say over it.
+      // Created by him, but now in a sector he doesn't lead: he no longer changes it at all (A2).
       expect(
         (await call(beto, "PATCH", `${base()}/${his.body.id}`, { prompt: "Monthly report" })).status,
-      ).toBe(200);
-      expect((await routineRow(his.body.id)).sectorId).toBe(finance);
+      ).toBe(403);
+      expect(await routineRow(his.body.id)).toMatchObject({ sectorId: finance, prompt: "Weekly report" });
     } finally {
       await deps.db.delete(sectorMembers).where(eq(sectorMembers.userId, beto.user.id));
     }
@@ -773,6 +811,9 @@ describe("domain events", () => {
   test("a routine whose creator left the workspace hears nothing", async () => {
     motor();
     const dora = await memberOf(server, workspaceId, "Dora", email("dora"));
+    await deps.db
+      .insert(sectorMembers)
+      .values({ workspaceId, sectorId: sales, userId: dora.user.id, role: "member" });
     const hers = await processRoutine({ triggers: [onEvent()], createdBy: dora.user.id });
     const fired = async () =>
       (await handleDomainEventForRoutines(deps, domainEvent(), { deferStart: true })).map((r) => r.routineId);
@@ -788,4 +829,435 @@ describe("domain events", () => {
     await processRoutine({ triggers: [{ kind: "event", event: "issue.created" }] });
     expect(await handleDomainEventForRoutines(deps, domainEvent({ type: "issue.created" }))).toEqual([]);
   });
+});
+
+describe("who may run and change a sector's routine (A2, A3)", () => {
+  const base = () => `${ws(workspaceId)}/routines`;
+
+  test("a lead demoted or taken out of the sector no longer launches its processes, not even with the webhook secret", async () => {
+    const { calls } = motor();
+    await inSector(beto, sales, "lead");
+    const his = await processRoutine({ triggers: [{ kind: "webhook" }], createdBy: beto.user.id });
+    const { secret } = (await call(ana, "POST", `${base()}/${his.id}/webhook-secret`)).body;
+    const hookId = (await routineRow(his.id)).hookId;
+    // Still the lead: it runs.
+    expect((await postHook(hookId, secret, "m1", "{}")).status).toBe(202);
+    await deps.runtime.settle();
+    expect(calls).toHaveLength(1);
+    // Demoted to a plain member: the secret he holds launches nothing.
+    await inSector(beto, sales, "member");
+    expect((await postHook(hookId, secret, "m2", "{}")).status).toBe(202);
+    await deps.runtime.settle();
+    // Out of the sector: neither does a manual run.
+    await inSector(beto, sales, null);
+    expect((await fireRoutine(deps, his.id, { trigger: "manual" })).run).toMatchObject({
+      status: "failed",
+      reason: "sector_authority_lost",
+    });
+    expect(calls).toHaveLength(1);
+    const runs = await executionsOf(his.id);
+    expect(runs.map((r) => [r.status, r.reason])).toEqual([
+      ["ok", null],
+      ["failed", "sector_authority_lost"],
+      ["failed", "sector_authority_lost"],
+    ]);
+    // Lead again, it runs again; an admin's routine never needed the sector role.
+    await inSector(beto, sales, "lead");
+    expect((await fireRoutine(deps, his.id, { trigger: "manual" })).run).toMatchObject({ status: "ok" });
+    const anas = await processRoutine({ triggers: [{ kind: "webhook" }] });
+    expect((await fireRoutine(deps, anas.id, { trigger: "manual" })).run).toMatchObject({ status: "ok" });
+  });
+
+  test("only an admin or the sector's lead changes a sector routine; a demoted creator gets 403 everywhere", async () => {
+    const carl = await memberOf(server, workspaceId, "Carl", email("carl"));
+    await inSector(beto, sales, "lead");
+    await inSector(carl, sales, "lead");
+    const made = await call(beto, "POST", base(), {
+      agentId: agent.id,
+      prompt: "Weekly report",
+      target: { kind: "file" },
+      trigger: { kind: "webhook" },
+      sectorId: sales,
+    });
+    expect(made.status).toBe(201);
+    const path = `${base()}/${made.body.id}`;
+    // Another lead of the sector, not the creator, may change it.
+    expect((await call(carl, "PATCH", path, { prompt: "By the other lead" })).status).toBe(200);
+    // A test run while he leads it: he sees it in the history.
+    expect((await call(beto, "POST", `${path}/test`, {})).status).toBe(200);
+    await deps.runtime.settle();
+    const triggers = async () =>
+      ((await call(beto, "GET", `${path}/runs`)).body.runs as { trigger: string }[]).map((r) => r.trigger);
+    expect(await triggers()).toContain("test");
+    await inSector(beto, sales, "member");
+    expect((await call(beto, "PATCH", path, { prompt: "Mine again" })).status).toBe(403);
+    expect((await call(beto, "PUT", `${path}/draft`, { prompt: "Draft" })).status).toBe(403);
+    expect((await call(beto, "POST", `${path}/run`, {})).status).toBe(403);
+    expect((await call(beto, "POST", `${path}/test`, {})).status).toBe(403);
+    expect((await call(beto, "POST", `${path}/webhook-secret`)).status).toBe(403);
+    expect((await call(beto, "DELETE", path)).status).toBe(403);
+    // He still sees the routine (a file's is the workspace's), but no longer its test runs.
+    expect(await triggers()).not.toContain("test");
+    expect(await routineRow(made.body.id)).toMatchObject({ prompt: "By the other lead" });
+    expect((await call(ana, "DELETE", path)).status).toBe(204);
+  });
+
+  test("a creator who no longer reads the sector doesn't see its process routine or its runs", async () => {
+    await inSector(beto, sales, "lead");
+    const his = await processRoutine({ triggers: [{ kind: "webhook" }], createdBy: beto.user.id });
+    const listed = async () =>
+      ((await call(beto, "GET", base())).body.routines as { id: string }[]).map((r) => r.id);
+    expect(await listed()).toContain(his.id);
+    await inSector(beto, sales, null);
+    expect(await listed()).not.toContain(his.id);
+    expect((await call(beto, "GET", `${base()}/${his.id}/runs`)).status).toBe(404);
+  });
+
+  test("a process archived or moved to another sector, or a routine moved, fails at run time without a retry", async () => {
+    const { calls } = motor();
+    // A process of its own: another test's run pins `quote` to sales.
+    const contract = await seedProcess(workspaceId, sales, "Contract");
+    const row = await processRoutine({
+      target: processTarget({}, contract),
+      triggers: [{ kind: "webhook" }],
+    });
+    const fire = async () => (await fireRoutine(deps, row.id, { trigger: "manual" })).run;
+    await deps.db.update(processes).set({ status: "archived" }).where(eq(processes.id, contract));
+    expect(await fire()).toMatchObject({ status: "failed", reason: "process_not_found" });
+    await deps.db
+      .update(processes)
+      .set({ status: "active", sectorId: finance })
+      .where(eq(processes.id, contract));
+    expect(await fire()).toMatchObject({ status: "failed", reason: "process_sector_mismatch" });
+    await deps.db.update(processes).set({ sectorId: sales }).where(eq(processes.id, contract));
+    // The routine moved (as a draft saved before a move would test it) while its target stayed on sales's process.
+    await deps.db.update(routines).set({ sectorId: finance }).where(eq(routines.id, row.id));
+    expect(await fire()).toMatchObject({ status: "failed", reason: "process_sector_mismatch" });
+    expect(calls).toHaveLength(0);
+    // None of them retries.
+    expect((await executionsOf(row.id)).map((r) => r.trigger)).toEqual(["manual", "manual", "manual"]);
+  });
+});
+
+describe("what a launch carries (S3, S4, S5)", () => {
+  test("a retried schedule maps the first attempt's scheduledFor and firedAt", async () => {
+    let attempt = 0;
+    const { calls } = motor((input) => {
+      if (++attempt === 1) throw new Error("connection reset");
+      return {
+        ok: true,
+        duplicate: false,
+        run: { id: newId("prun"), processId: input.processId, sectorId: sales, status: "queued", version: 1 },
+      };
+    });
+    const row = await processRoutine({
+      target: processTarget({ when: "scheduledFor", fired: "firedAt", how: "trigger" }),
+      triggers: [{ kind: "schedule", rule: { freq: "hourly", timezone: "UTC" } }],
+    });
+    await deps.db
+      .update(routines)
+      .set({ nextFireAt: new Date(deps.now().getTime() - 1_000) })
+      .where(eq(routines.id, row.id));
+    await dueRoutines(deps);
+    await deps.runtime.settle();
+    const retry = (await executionsOf(row.id)).find((r) => r.trigger === "retry");
+    if (!retry) throw new Error("no retry");
+    expect(retry.scheduledFor).toBeNull();
+    expect(await startRoutineRun(deps, retry)).toMatchObject({ status: "ok" });
+    expect(calls).toHaveLength(2);
+    expect(typeof calls[0]?.input.when).toBe("string");
+    expect(calls[0]?.input.how).toBe("schedule");
+    expect(calls[1]?.input).toEqual(calls[0]?.input ?? {});
+  });
+
+  test("a test run keeps the routine's tested version, shows processVersion, and its sample can't claim an event id", async () => {
+    const { calls } = motor((input) => ({
+      ok: true,
+      duplicate: false,
+      run: { id: newId("prun"), processId: input.processId, sectorId: sales, status: "queued", version: 7 },
+    }));
+    const row = await processRoutine({ triggers: [onEvent()] });
+    const res = await call(ana, "POST", `${ws(workspaceId)}/routines/${row.id}/test`, {
+      sample: JSON.stringify({ event: { id: "dev_forged", payload: { rowId: "row_sample" } } }),
+    });
+    expect(res.status).toBe(200);
+    await deps.runtime.settle();
+    expect(calls[0]).toMatchObject({ mode: "dry_run", input: { rowId: "row_sample" }, sourceEventId: null });
+    const [run] = await executionsOf(row.id);
+    expect(run?.summaryVars).toMatchObject({ version: row.version, processVersion: 7 });
+    const runs = (await call(ana, "GET", `${ws(workspaceId)}/routines/${row.id}/runs`)).body.runs;
+    expect(runs[0].summaryVars).toMatchObject({ processId: quote, processVersion: 7 });
+    expect(runs[0].summaryVars.version).toBeUndefined();
+  });
+
+  test("a replay of an event's run still carries the event's id", async () => {
+    const { calls } = motor();
+    const row = await processRoutine({ triggers: [onEvent()] });
+    const event = domainEvent();
+    await handleDomainEventForRoutines(deps, event);
+    await deps.runtime.settle();
+    const [source] = await executionsOf(row.id);
+    const replay = await call(
+      ana,
+      "POST",
+      `${ws(workspaceId)}/routines/${row.id}/runs/${source?.id}/replay`,
+      {},
+    );
+    expect(replay.status).toBe(200);
+    await deps.runtime.settle();
+    expect(calls.map((c) => c.sourceEventId)).toEqual([event.id, event.id]);
+  });
+});
+
+describe("events and sectors (A1, A4)", () => {
+  const conversationRoutine = (createdBy: Person, opts: { sectorId?: string | null; event?: string } = {}) =>
+    insertRoutine(deps, {
+      workspaceId,
+      content: {
+        name: "Tell me",
+        prompt: "Tell me about it",
+        agentId: agent.id,
+        target: { kind: "conversation" },
+        triggers: [onEvent(opts.event)],
+        policy: DEFAULT_POLICY,
+      },
+      active: true,
+      createdBy: createdBy.user.id,
+      author: { type: "person", id: createdBy.user.id },
+      sectorId: opts.sectorId ?? null,
+    });
+
+  test("a creator taken out of the sector stops hearing its events, and a run already queued fails", async () => {
+    await inSector(beto, sales, "lead");
+    const his = await conversationRoutine(beto, { sectorId: sales });
+    const fired = async () =>
+      (await handleDomainEventForRoutines(deps, domainEvent(), { deferStart: true })).map((r) => r.routineId);
+    const [queued] = await handleDomainEventForRoutines(deps, domainEvent(), { deferStart: true });
+    expect(queued?.routineId).toBe(his.id);
+    expect((queued?.payload as { sectorId?: string } | null)?.sectorId).toBe(sales);
+    await inSector(beto, sales, null);
+    expect(await fired()).toEqual([]);
+    // A workspace event (no sector) doesn't reach his sales routine either.
+    expect(
+      (await handleDomainEventForRoutines(deps, domainEvent({ sectorId: null }), { deferStart: true }))
+        .length,
+    ).toBe(0);
+    if (!queued) throw new Error("no fire");
+    expect(await startRoutineRun(deps, queued)).toMatchObject({ status: "failed", reason: "sector_context" });
+    // No retry.
+    expect(await executionsOf(his.id)).toHaveLength(1);
+  });
+
+  test("a private channel's issue activity reaches only routines whose creator reads the channel", async () => {
+    const deals = await seedChannel(server, workspaceId, {
+      name: "deals",
+      visibility: "private",
+      members: [ana],
+    });
+    const columnId = newId("col");
+    await deps.db
+      .insert(boardColumns)
+      .values({ id: columnId, workspaceId, name: "To do", stage: "todo", position: 0 });
+    const issueId = newId("iss");
+    await deps.db.insert(issues).values({
+      id: issueId,
+      workspaceId,
+      number: 99,
+      title: "Secret deal",
+      columnId,
+      channelId: deals,
+      createdBy: { type: "person", id: ana.user.id },
+    });
+    const hers = await conversationRoutine(ana, { event: "issue.commented" });
+    await conversationRoutine(beto, { event: "issue.commented" });
+    // B3's payload: no channel, only the issue's ids.
+    const event = domainEvent({
+      type: "issue.commented",
+      sectorId: null,
+      subjectKind: "issue",
+      subjectId: issueId,
+      payload: { issueId, number: 99, activityId: "act_1" },
+    });
+    const fired = await handleDomainEventForRoutines(deps, event, { deferStart: true });
+    expect(fired.map((r) => r.routineId)).toEqual([hers.id]);
+    expect(fired[0]?.payload?.channelId).toBe(deals);
+  });
+});
+
+describe("an archived sector (S6)", () => {
+  const base = () => `${ws(workspaceId)}/routines`;
+  const fields = () => ({
+    agentId: agent.id,
+    prompt: "Weekly report",
+    target: { kind: "file" },
+    trigger: { kind: "webhook" },
+    sectorId: sales,
+  });
+
+  test("its routines can still be taken out or moved to an active sector, never into it", async () => {
+    await inSector(beto, sales, "lead");
+    const out = (await call(ana, "POST", base(), fields())).body.id;
+    const moved = (await call(ana, "POST", base(), fields())).body.id;
+    const his = (await call(beto, "POST", base(), fields())).body.id;
+    const stays = (await call(ana, "POST", base(), fields())).body.id;
+    await deps.db.update(sectors).set({ archivedAt: new Date() }).where(eq(sectors.id, sales));
+    expect((await call(ana, "PATCH", `${base()}/${out}`, { sectorId: null })).body.sectorId).toBeNull();
+    expect((await call(ana, "PATCH", `${base()}/${moved}`, { sectorId: finance })).body.sectorId).toBe(
+      finance,
+    );
+    // The archived sector's lead takes his out too.
+    expect((await call(beto, "PATCH", `${base()}/${his}`, { sectorId: null })).status).toBe(200);
+    // Into it, or a copy kept in it: still not found.
+    expect((await call(ana, "PATCH", `${base()}/${out}`, { sectorId: sales })).status).toBe(404);
+    expect((await call(ana, "POST", `${base()}/${stays}/duplicate`, {})).status).toBe(404);
+    expect((await call(ana, "POST", base(), fields())).status).toBe(404);
+  });
+});
+
+const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+let childWorkflow: ((id: string) => Promise<string>) | null = null;
+
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("process routines on Postgres with DBOS (S7)"), () => {
+  let pg: RunningServer;
+  let admin: postgres.Sql;
+  let pgWorkspace = "";
+  let pgAna: Person;
+  let pgAgent: AgentRow;
+  let pgSales = "";
+  let pgQuote = "";
+
+  beforeAll(async () => {
+    // Registered before DBOS launches, as every workflow is: the motor's own process run stands in.
+    childWorkflow ??= DBOS.registerWorkflow(async (id: string) => id, {
+      name: "routines_process_test_child",
+    });
+    const url = await testDatabaseUrl("rtn_proc");
+    pg = await startTestServer({ env: { DATABASE_URL: url }, engine: "dbos" });
+    admin = postgres(url, { max: 1, onnotice: () => {} });
+    pgAna = await signedIn(pg, "Ana", "ana@routines-process-pg.test");
+    ({ workspaceId: pgWorkspace } = await seedWorkspace(pg, pgAna, "Process routines"));
+    pgAgent = await seedAgent(pg, pgWorkspace, pgAna, "rita");
+    pgSales = await seedSector(pgWorkspace, "sales", pg);
+    pgQuote = await seedProcess(pgWorkspace, pgSales, "Quote", pg, pgAna);
+  }, 2 * SERVER_TEST_MS);
+  afterAll(async () => {
+    await pg?.stop();
+    await admin?.end({ timeout: 5 });
+  }, SERVER_TEST_MS);
+
+  const pgRoutine = (triggers: RoutineTrigger[]) =>
+    insertRoutine(pg.deps, {
+      workspaceId: pgWorkspace,
+      content: {
+        name: "Quote every lead",
+        prompt: "Start the quote",
+        agentId: pgAgent.id,
+        target: processTarget({ rowId: "event.payload.rowId" }, pgQuote),
+        triggers,
+        policy: DEFAULT_POLICY,
+      },
+      active: true,
+      createdBy: pgAna.user.id,
+      author: { type: "person", id: pgAna.user.id },
+      sectorId: pgSales,
+    });
+
+  const recording = (launch?: (input: ProcessLaunchInput) => Promise<void>) => {
+    const calls: ProcessLaunchInput[] = [];
+    bindRoutineProcessLaunch(pg.deps, {
+      async launch(input) {
+        calls.push(input);
+        await launch?.(input);
+        return {
+          ok: true,
+          duplicate: false,
+          run: {
+            id: newId("prun"),
+            processId: input.processId,
+            sectorId: pgSales,
+            status: "queued",
+            version: 1,
+          },
+        };
+      },
+    });
+    return calls;
+  };
+
+  const pgExecutions = (routineId: string) =>
+    pg.deps.db.select().from(routineExecutions).where(eq(routineExecutions.routineId, routineId));
+
+  test("the motor starts a DBOS workflow from the routine's workflow, outside its steps", async () => {
+    expect(canUseDurable(pg.deps)).toBe(true);
+    const started: string[] = [];
+    const calls = recording(async (input) => {
+      const child = childWorkflow;
+      if (!child) throw new Error("child workflow not registered");
+      const id = `proc-test:${input.dedupeKey}`;
+      const handle = await DBOS.startWorkflow(child, { workflowID: id })(id);
+      started.push(await handle.getResult());
+    });
+    const row = await pgRoutine([{ kind: "webhook" }]);
+    const { run } = await fireRoutine(pg.deps, row.id, { trigger: "manual" });
+    expect(run).toMatchObject({ status: "ok", summaryKey: "routines.run.process" });
+    expect(calls).toHaveLength(1);
+    expect(started).toEqual([`proc-test:routine_exec:${run?.id}`]);
+  }, 120_000);
+
+  test("12 deliveries of one event at once fire the routine once", async () => {
+    const calls = recording();
+    const row = await pgRoutine([onEvent()]);
+    const event = domainEvent({
+      workspaceId: pgWorkspace,
+      sectorId: pgSales,
+      actor: { type: "person", id: pgAna.user.id },
+    });
+    const fired = await Promise.all(
+      Array.from({ length: 12 }, () => handleDomainEventForRoutines(pg.deps, event)),
+    );
+    await pg.deps.runtime.settle();
+    expect(fired.flat()).toHaveLength(1);
+    expect(await pgExecutions(row.id)).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+  }, 120_000);
+
+  test("forced: a run waits on the sector's row and sees the pause that committed while it started", async () => {
+    const calls = recording();
+    const row = await pgRoutine([{ kind: "webhook" }]);
+    const reg = await registerFire(pg.deps, row.id, { trigger: "manual", key: "manual:forced" });
+    if (reg.duplicate) throw new Error("duplicate fire");
+    const fired = reg.run;
+    const run = await forcedPair(
+      admin,
+      "routine-sector-pause",
+      "update",
+      (side, hooks) => {
+        const d: AppDeps = { ...pg.deps, db: instrumented(pg.deps.db, hooks) };
+        // A: the sector's pause, held after its UPDATE. B: the run recorded before it.
+        return side === "A"
+          ? d.db
+              .transaction(async (tx) => {
+                await tx
+                  .update(sectors)
+                  .set({ status: "paused", pausedAt: new Date() })
+                  .where(eq(sectors.id, pgSales));
+              })
+              .then(() => "paused")
+          : startRoutineRun(d, fired).then((r) => r.status);
+      },
+      { bKind: "select", bMatch: '"sectors"' },
+    );
+    expect(run.aPids).not.toEqual(run.bPids);
+    await pg.deps.runtime.settle();
+    const [execution] = await pg.deps.db
+      .select()
+      .from(routineExecutions)
+      .where(eq(routineExecutions.id, fired.id));
+    await pg.deps.db.update(sectors).set({ status: "active", pausedAt: null }).where(eq(sectors.id, pgSales));
+    outcome(
+      "routine-sector-pause",
+      { status: execution?.status, reason: execution?.reason, launches: calls.length },
+      { status: "skipped", reason: "sector_paused", launches: 0 },
+    );
+  }, 120_000);
 });
