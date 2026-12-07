@@ -2,7 +2,9 @@
 // official page that contradicts the draft without a [[link]] and without a single word in common: only the
 // search's vector leg (pgvector, HNSW) can bring it, and a lexical-only search proves it doesn't. The embedder
 // is a deterministic stand-in behind the local endpoint: words of the same concept land on the same axis, so
-// "refunds ... days ... purchase" sits next to "reimbursed ... week ... orders". Also on Postgres: owners
+// "refunds ... days ... purchase" sits next to "reimbursed ... week ... orders". Pages still waiting for their
+// embedding never push out what the search found, and under a cloud embedder (Voyage, the same stand-in) a
+// restricted draft is never sent and restricted pages are never waited for. Also on Postgres: owners
 // overriding blocked promotions of pages that link each other at the same time (no deadlock), the writer's
 // rollback and post-commit callback inside a caller's transaction, concurrent watcher checks firing
 // `knowledge.premise_challenged` once, and the external FAQ's stable hash.
@@ -48,12 +50,15 @@ function conceptVector(text: string): number[] {
 
 /** While true, the embedder answers 503 (configured and down). */
 let embedderDown = false;
+/** The URL of every embedding request, in order. */
+const embedCalls: string[] = [];
 
 /** The local embedding endpoint (OpenAI's shape) answered in process; anything else has no network. */
 const embeddings: typeof fetch = Object.assign(
   async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     if (!url.endsWith("/embeddings")) throw new Error(`no network in tests: ${url}`);
+    embedCalls.push(url);
     if (embedderDown) return new Response("down", { status: 503 });
     const { input: texts } = JSON.parse(String(init?.body)) as { input: string[] };
     return Response.json({
@@ -67,20 +72,53 @@ const embeddings: typeof fetch = Object.assign(
 let n = 0;
 const email = (who: string) => `${who}${++n}@wiki-pgvector.test`;
 
-async function boot() {
+/** A server on its own database; `cloud`: Voyage (answered by the same stand-in) instead of the local embedder. */
+async function boot(opts: { cloud?: boolean } = {}) {
   const url = await testDatabaseUrl("wikivec");
   const server = await startTestServer({
-    env: {
-      DATABASE_URL: url,
-      SEARCH_EMBEDDER: "local",
-      LOCAL_EMBEDDING_URL: "http://127.0.0.1:9/v1",
-      LOCAL_EMBEDDING_MODEL: "concepts",
-    },
+    env: opts.cloud
+      ? { DATABASE_URL: url, SEARCH_EMBEDDER: "voyage", VOYAGE_API_KEY: "test" }
+      : {
+          DATABASE_URL: url,
+          SEARCH_EMBEDDER: "local",
+          LOCAL_EMBEDDING_URL: "http://127.0.0.1:9/v1",
+          LOCAL_EMBEDDING_MODEL: "concepts",
+        },
     fetchExternal: embeddings,
   });
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId } = await seedWorkspace(server, ana, "Vector wiki");
-  return { server, ana, workspaceId };
+  const W = `/api/v1/workspaces/${workspaceId}/wiki`;
+  const make = async (title: string, body: string) =>
+    (await call(ana, "POST", `${W}/pages`, { title, body })).body.slug as string;
+  const official = (slug: string) =>
+    server.deps.db
+      .update(schema.knowledgePages)
+      .set({ docStatus: "official" })
+      .where(and(eq(schema.knowledgePages.workspaceId, workspaceId), eq(schema.knowledgePages.slug, slug)));
+  /** Restricts the page to its creator; restricting gives it a new slug, returned. */
+  const hide = async (slug: string) => {
+    const r = await call(ana, "PUT", `${W}/pages/${slug}/access`, {
+      access: { kind: "private", userIds: [], agentIds: [] },
+    });
+    expect(r.status).toBe(200);
+    return r.body.slug as string;
+  };
+  return { server, ana, workspaceId, W, make, official, hide };
+}
+
+/** The embed states of a page's chunks. */
+async function embedStates(
+  server: Awaited<ReturnType<typeof boot>>["server"],
+  viewer: { workspaceId: string; userId: string },
+  slug: string,
+) {
+  const page = await pageBySlug(server.deps.db, viewer, slug);
+  const rows = await server.deps.db
+    .select({ state: schema.searchChunks.embedState })
+    .from(schema.searchChunks)
+    .where(eq(schema.searchChunks.sourceId, page.id));
+  return [...new Set(rows.map((r) => r.state))];
 }
 
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with pgvector"), () => {
@@ -422,6 +460,110 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       expect([again.body.outcome, again.body.report.contradictions.length]).toEqual(["conflicts", 1]);
     } finally {
       deps.testModelFor = original;
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("official pages waiting for their embedding never push out the neighbor the search found", async () => {
+    const { server, ana, W, make, official } = await boot();
+    try {
+      const neighbor = await make(
+        "Money-back guarantee",
+        "Customers get reimbursed for returned orders during two fortnight windows. `[[reply:Conflicting periods]]`",
+      );
+      await official(neighbor);
+      while ((await server.deps.search.embedPending()) > 0);
+      // Five official pages still in the embedding queue: compared after the search's own neighbor.
+      for (let i = 0; i < 5; i++)
+        await official(await make(`Office plants ${i}`, "Water the ficus every monday."));
+      const draft = await make("Refund deadline", "Refunds accepted within 7 days of purchase only.");
+      const P = `${W}/pages/${draft}/promote`;
+      const blocked = await call(ana, "POST", P, { parentVersion: 1 });
+      expect(blocked.body.outcome).toBe("conflicts");
+      expect(blocked.body.report.contradictions.map((c: { page: { slug: string } }) => c.page.slug)).toEqual([
+        neighbor,
+      ]);
+      expect([blocked.body.report.modelChecked, blocked.body.report.uncheckedNeighbors]).toEqual([true, 0]);
+      // A sixth one past the cap is unsearched: the review is incomplete.
+      await official(await make("Office plants 5", "Water the ficus every monday."));
+      const again = await call(ana, "POST", P, { parentVersion: 1 });
+      expect([again.body.outcome, again.body.report.contradictions.length]).toEqual(["conflicts", 1]);
+      expect(again.body.report.modelChecked).toBe(false);
+      expect(again.body.report.uncheckedNeighbors).toBeGreaterThanOrEqual(1);
+    } finally {
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("with a cloud embedder, restricted official pages it never embeds don't block a draft", async () => {
+    const { server, ana, workspaceId, W, make, official, hide } = await boot({ cloud: true });
+    try {
+      for (let i = 0; i < 6; i++) {
+        const slug = await hide(await make(`Payroll ${i}`, "Salaries close each fifth business morning."));
+        await official(slug);
+        expect(await embedStates(server, { workspaceId, userId: ana.user.id }, slug)).toEqual(["none"]);
+      }
+      const policy = await make(
+        "Money-back guarantee",
+        "Customers get reimbursed for returned orders during two fortnight windows.",
+      );
+      await official(policy);
+      while ((await server.deps.search.embedPending()) > 0);
+      const unrelated = await make("Office plants", "Water ficus plants every monday.");
+      const clean = await call(ana, "POST", `${W}/pages/${unrelated}/promote`, { parentVersion: 1 });
+      expect([clean.body.outcome, clean.body.exception]).toEqual(["promoted", false]);
+      expect([clean.body.report.modelChecked, clean.body.report.uncheckedNeighbors]).toEqual([true, 0]);
+      const draft = await make(
+        "Refund deadline",
+        "Refunds accepted within 7 days of purchase only. `[[reply:Conflicting periods]]`",
+      );
+      const blocked = await call(ana, "POST", `${W}/pages/${draft}/promote`, { parentVersion: 1 });
+      expect(blocked.body.outcome).toBe("conflicts");
+      expect(
+        blocked.body.report.contradictions.map((c: { page: { slug: string } }) => c.page.slug),
+      ).toContain(policy);
+    } finally {
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("a restricted draft never goes to a cloud embedder: the official pages its words miss stay unsearched", async () => {
+    const { server, ana, workspaceId, W, make, official, hide } = await boot({ cloud: true });
+    try {
+      const viewer = { workspaceId, userId: ana.user.id };
+      const draft = await hide(
+        await make("Refund deadline", "Refunds accepted within 7 days of purchase only."),
+      );
+      const check = async () =>
+        checkWikiPromotion(server.deps, await pageBySlug(server.deps.db, viewer, draft), viewer, {
+          model: () => server.deps.runtime.providerForWorkspace(workspaceId),
+        });
+      // No other official page: nothing left unsearched.
+      embedCalls.length = 0;
+      const alone = await check();
+      expect([embedCalls.length, alone.modelChecked, alone.uncheckedNeighbors]).toEqual([0, true, 0]);
+      // An official page without a word in common: only the vector leg, skipped here, could have found it.
+      const policy = await make(
+        "Money-back guarantee",
+        "Customers get reimbursed for returned orders during two fortnight windows.",
+      );
+      await official(policy);
+      while ((await server.deps.search.embedPending()) > 0);
+      embedCalls.length = 0;
+      const missed = await check();
+      expect([embedCalls.length, missed.modelChecked, missed.uncheckedNeighbors]).toEqual([0, false, 1]);
+      const version = (await pageBySlug(server.deps.db, viewer, draft)).version;
+      const P = `${W}/pages/${draft}/promote`;
+      const blocked = await call(ana, "POST", P, { parentVersion: version });
+      expect([blocked.body.outcome, blocked.body.report.uncheckedNeighbors]).toEqual(["conflicts", 1]);
+      const forced = await call(ana, "POST", P, {
+        parentVersion: version,
+        resolution: "override",
+        reason: "known",
+      });
+      expect([forced.body.outcome, forced.body.exception]).toEqual(["promoted", true]);
+      expect(embedCalls.length).toBe(0);
+    } finally {
       await server.stop();
     }
   }, 60_000);

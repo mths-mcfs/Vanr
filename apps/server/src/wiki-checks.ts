@@ -20,7 +20,7 @@
 import { createHash } from "node:crypto";
 import type { WikiCheckFinding, WikiCheckReport, WikiDocKind, WikiPolicySpec } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { embedderStorageKey } from "@vanr/engine/embeddings";
+import { type Embedder, embedderStorageKey } from "@vanr/engine/embeddings";
 import { utilityModel } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
@@ -487,10 +487,8 @@ export async function officialSnapshot(db: Db, page: WikiRow, viewer: WikiViewer
     .digest("hex");
 }
 
-/** The query's embedding, recorded in the ledger like the search's own (null: no vector leg here). */
-async function queryVector(deps: AppDeps, workspaceId: string, words: string) {
-  const embedder = embedderFor(deps.config, deps.fetchExternal);
-  if (!embedder || !(await deps.search.vectorOn())) return null;
+/** The query's embedding, recorded in the ledger like the search's own. */
+async function queryVector(deps: AppDeps, embedder: Embedder, workspaceId: string, words: string) {
   const { vectors, tokens } = await embedder.embed([words], "query");
   await deps.ledger.record(
     {
@@ -537,21 +535,34 @@ async function neighborsOf(
     .orderBy(sql`max(ts_rank_cd(${searchChunks.tsv}, ${tsq}, 32)) desc`, searchChunks.sourceId)
     .limit(PROMOTION_NEIGHBORS);
   const legs = [lexical.map((r) => r.id)];
+  const embedder = embedderFor(deps.config, deps.fetchExternal);
+  // A cloud embedder sees public text only (the index's rule): it embeds no restricted page, and a restricted
+  // draft is never sent to it, so its vector leg is skipped like a failed one.
+  const publicOnly = embedder && !embedder.isLocal ? isNull(knowledgePages.access) : undefined;
   // Official pages still waiting for their embedding (one promoted a moment ago) can't be found by vector:
-  // they are compared directly, ahead of the others; past the cap they count as unsearched.
+  // they are compared directly, after the search's own; past the cap they count as unsearched.
   let pending: string[] = [];
   let vectorFailed = false;
   try {
-    const v = await queryVector(deps, page.workspaceId, words);
-    if (v) {
-      const embedded = sql`exists (select 1 from ${searchChunks} where ${searchChunks.workspaceId} = ${page.workspaceId} and ${searchChunks.sourceKind} = 'wiki' and ${searchChunks.sourceId} = ${knowledgePages.id} and embedding is not null and embedding_model = ${v.key})`;
+    const vectorOn = !!embedder && (await deps.search.vectorOn());
+    if (vectorOn && publicOnly && page.access !== null) vectorFailed = true;
+    else if (vectorOn && embedder) {
+      const v = await queryVector(deps, embedder, page.workspaceId, words);
+      const chunk = (cond: SQL) =>
+        sql`exists (select 1 from ${searchChunks} where ${searchChunks.workspaceId} = ${page.workspaceId} and ${searchChunks.sourceKind} = 'wiki' and ${searchChunks.sourceId} = ${knowledgePages.id} and ${cond})`;
+      const embedded = chunk(sql`embedding is not null and embedding_model = ${v.key}`);
+      // Chunks the index marked `none` (never embedded) wait for nothing, unless others are queued.
+      const queued = chunk(sql`embed_state in ('pending', 'working')`);
+      const never = chunk(sql`embed_state = 'none'`);
       pending = (
         await deps.db
           .select({ id: knowledgePages.id })
           .from(knowledgePages)
-          .where(and(meetsSql(page, viewer), sql`not ${embedded}`))
+          .where(
+            and(meetsSql(page, viewer), publicOnly, sql`not ${embedded} and (${queued} or not ${never})`),
+          )
           .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
-          .limit(PROMOTION_NEIGHBORS + 1)
+          .limit(PROMOTION_NEIGHBORS * 2 + 1)
       ).map((r) => r.id);
       const near = await deps.db.execute(sql`
         select ${searchChunks.sourceId} as id from ${searchChunks}
@@ -569,7 +580,9 @@ async function neighborsOf(
   for (const leg of legs)
     for (const [i, id] of leg.entries()) score.set(id, (score.get(id) ?? 0) + 1 / (61 + i));
   const ranked = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
-  const order = [...new Set([...pending.slice(0, PROMOTION_NEIGHBORS), ...ranked])];
+  const searchTop = ranked.slice(0, PROMOTION_NEIGHBORS);
+  const pendingExtra = pending.filter((id) => !searchTop.includes(id));
+  const order = [...searchTop, ...pendingExtra.slice(0, PROMOTION_NEIGHBORS)];
   const found = order.length
     ? await deps.db
         .select()
@@ -577,16 +590,17 @@ async function neighborsOf(
         .where(and(inArray(knowledgePages.id, order), meetsSql(page, viewer)))
     : [];
   const byId = new Map(found.map((r) => [r.id, r]));
-  const rows = order.flatMap((id) => byId.get(id) ?? []).slice(0, PROMOTION_NEIGHBORS);
-  let unsearched = Math.max(0, pending.length - PROMOTION_NEIGHBORS);
-  // A vector search that failed (an embedder that is configured and down) leaves every official page it
-  // could have found unsearched, unless the words already brought it.
+  const rows = order.flatMap((id) => byId.get(id) ?? []);
+  let unsearched = Math.max(0, pendingExtra.length - PROMOTION_NEIGHBORS);
+  // A vector search that failed (an embedder that is configured and down) or was skipped leaves every
+  // official page it could have found unsearched, unless the words already brought it.
   if (vectorFailed) {
     const [eligible] = await deps.db
       .select({ n: count() })
       .from(knowledgePages)
-      .where(meetsSql(page, viewer));
-    unsearched = Math.max(unsearched, Number(eligible?.n ?? 0) - rows.length);
+      .where(and(meetsSql(page, viewer), publicOnly));
+    const brought = rows.filter((r) => !publicOnly || r.access === null).length;
+    unsearched = Math.max(unsearched, Number(eligible?.n ?? 0) - brought);
   }
   return { rows, unsearched };
 }
