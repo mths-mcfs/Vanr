@@ -474,6 +474,57 @@ describe("staging, round 2", () => {
     expect(w2.recover()).toBeNull();
   });
 
+  test("a commit record whose fsync failed is never recovered as a commit, rolled back whole or in part", () => {
+    for (const [cutFails, partial] of [
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true],
+    ] as [boolean, boolean][]) {
+      const { target, ws } = setup();
+      stageAll(ws);
+      const real = { write: fs.writeSync, fsync: fs.fsyncSync, cut: fs.ftruncateSync };
+      let armed = false;
+      let failCut = false;
+      const spies = [
+        spyOn(fs, "writeSync").mockImplementation(((fd: number, buf: Uint8Array, ...rest: never[]) => {
+          if (!partial && Buffer.from(buf).includes('"t":"end"')) throw new Error("EIO on end");
+          if (Buffer.from(buf).includes('"t":"commit"')) armed = true;
+          return (real.write as (...a: unknown[]) => number)(fd, buf, ...rest);
+        }) as typeof fs.writeSync),
+        spyOn(fs, "fsyncSync").mockImplementation(((fd: number) => {
+          if (!armed) return real.fsync(fd);
+          armed = false;
+          failCut = cutFails;
+          if (partial) fs.appendFileSync(join(target, "a.txt"), "USER\n");
+          throw new Error("EIO on fsync");
+        }) as typeof fs.fsyncSync),
+        spyOn(fs, "ftruncateSync").mockImplementation(((fd: number, len?: number) => {
+          if (!failCut) return real.cut(fd, len);
+          failCut = false;
+          throw new Error("EIO on truncate");
+        }) as typeof fs.ftruncateSync),
+      ];
+      let r: ReturnType<StagingWorkspace["promote"]>;
+      try {
+        r = ws.promote();
+      } finally {
+        for (const s of spies) s.mockRestore();
+      }
+      const expected = partial ? { ...ORIGINAL, a: "a2\nUSER\n" } : ORIGINAL;
+      expect([r.status, untouched(target)]).toEqual([
+        partial ? "rolled_back_partial" : "rolled_back",
+        expected,
+      ]);
+      expect(records(ws).some((x) => x.t === "commit")).toBe(cutFails);
+      const again = StagingWorkspace.open(ws.dir).recover();
+      expect([again?.status, untouched(target)]).toEqual([
+        partial ? "rolled_back_partial" : "rolled_back",
+        expected,
+      ]);
+    }
+  });
+
   test("an unterminated last record is not a record, for reading and for appending alike", () => {
     const { target, ws } = setup();
     stageAll(ws);
@@ -562,6 +613,58 @@ describe("staging, round 2", () => {
     expect(readdirSync(ws.dir).filter((f) => f.startsWith("lock"))).toEqual([]);
     ws.discard();
     expect(existsSync(ws.dir)).toBe(false);
+  });
+
+  test("a dead lock is reaped only while it is the same file; a live lock is never moved", () => {
+    const { ws } = setup();
+    stageAll(ws);
+    const lock = join(ws.dir, "lock");
+    const locks = () => readdirSync(ws.dir).filter((f) => f.startsWith("lock"));
+    const real = { link: fs.linkSync, unlink: fs.unlinkSync };
+
+    // A dead reaper and a dead lock: both are cleared.
+    writeFileSync(join(ws.dir, "lock.reap"), "999999999:reaper");
+    writeFileSync(lock, "999999999:dead");
+    expect(ws.recover()).toBeNull();
+
+    // Someone else removes the dead lock first: its ENOENT is not an error.
+    writeFileSync(lock, "999999999:dead");
+    let raced = false;
+    const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(((path: fs.PathLike) => {
+      if (!raced && String(path) === lock) {
+        raced = true;
+        real.unlink(path);
+      }
+      return real.unlink(path);
+    }) as typeof fs.unlinkSync);
+    try {
+      expect(ws.recover()).toBeNull();
+    } finally {
+      unlinkSpy.mockRestore();
+    }
+    expect([raced, locks()]).toEqual([true, []]);
+
+    // A live holder takes the lock while the dead one is being reaped: it keeps it, a third waits.
+    writeFileSync(lock, "999999999:dead");
+    let taken = false;
+    const linkSpy = spyOn(fs, "linkSync").mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+      if (!taken && String(to).endsWith("lock.reap")) {
+        taken = true;
+        fs.rmSync(lock);
+        writeFileSync(lock, `${process.pid}:liveA`);
+      }
+      return real.link(from, to);
+    }) as typeof fs.linkSync);
+    try {
+      expect(() => ws.recover()).toThrow("busy");
+    } finally {
+      linkSpy.mockRestore();
+    }
+    expect(() => StagingWorkspace.open(ws.dir).promote()).toThrow("busy");
+    expect([taken, locks(), readFileSync(lock, "utf8")]).toEqual([true, ["lock"], `${process.pid}:liveA`]);
+    fs.rmSync(lock);
+    expect(ws.promote().status).toBe("promoted");
+    expect(locks()).toEqual([]);
   });
 
   test("two handles on one staging see each other's changes", () => {

@@ -488,7 +488,12 @@ export class StagingWorkspace {
         });
       }
       const paths = begin.changes.map((c) => c.path);
-      if (records.some((r) => r.t === "commit")) {
+      // A commit that a rollback followed (its record failed after it reached the disk) is not one.
+      const commit = records.findIndex((r) => r.t === "commit");
+      const rolledBack = records
+        .slice(commit + 1)
+        .some((r) => r.t === "undo" || (r.t === "end" && r.status !== "promoted"));
+      if (commit >= 0 && !rolledBack) {
         this.finish(started, begin.txn);
         journal.tryAppend({ t: "end", status: "promoted" });
         return { status: "promoted", promoted: paths, rolledBack: [], conflicts: [] };
@@ -523,36 +528,44 @@ export class StagingWorkspace {
   }
 
   /**
-   * Runs `fn` holding the staging's lock: a file with the holder's pid, linked into place whole. A lock whose
-   * process is gone (killed in the middle) is moved aside and checked to be the one read before it is dropped;
-   * one held by a live process, this one included, refuses the call.
+   * Runs `fn` holding the staging's lock: a file with the holder's pid, linked into place whole. One held by a
+   * live process, this one included, refuses the call. A lock whose process is gone is removed only by the holder
+   * of `lock.reap` (taken the same way), and only while it is still that same file: a live lock is never touched.
    */
   private locked<T>(fn: () => T): T {
     const lock = join(this.dir, "lock");
+    const reap = join(this.dir, "lock.reap");
     const nonce = randomBytes(8).toString("hex");
     const mine = join(this.dir, `lock.${process.pid}.${nonce}.tmp`);
     const id = writeDurable(mine, Buffer.from(`${process.pid}:${nonce}`), 0o600);
     const busy = () =>
       new RunnerError("not_allowed", "The staging is busy with another promote, recover or discard");
+    const drop = (path: string, gone: FileId) => {
+      try {
+        if (isId(lst(path), gone)) unlinkSync(path);
+      } catch (err) {
+        if (errnoOf(err) !== "ENOENT") throw err;
+      }
+    };
     try {
       for (let attempt = 0; !linkNoClobber(mine, lock); attempt++) {
         if (attempt > 2) throw busy();
-        const held = lst(lock);
-        let holder = 0;
-        try {
-          holder = Number(readFileSync(lock, "utf8").split(":")[0]);
-        } catch {
+        const dead = holderOf(lock);
+        if (dead?.alive) throw busy();
+        if (!dead) continue;
+        if (!linkNoClobber(mine, reap)) {
+          const reaper = holderOf(reap);
+          if (reaper?.alive) throw busy();
+          if (reaper) drop(reap, reaper.id);
           continue;
         }
-        if (holder && alive(holder)) throw busy();
-        const stale = join(this.dir, `lock.stale.${nonce}`);
-        if (!held || !isId(lst(lock), idOf(held))) continue;
-        renameSync(lock, stale);
-        if (!isId(lst(stale), idOf(held))) {
-          if (linkNoClobber(stale, lock)) unlinkSync(stale);
-          throw busy();
+        try {
+          const now = holderOf(lock);
+          if (now?.alive) throw busy();
+          if (now?.id.dev === dead.id.dev && now.id.ino === dead.id.ino) drop(lock, dead.id);
+        } finally {
+          drop(reap, id);
         }
-        unlinkSync(stale);
       }
     } finally {
       unlinkSync(mine);
@@ -919,6 +932,23 @@ function restoreAside(aside: string, leaf: string): boolean {
   return true;
 }
 
+/** Who wrote the lock file at `path`, read through one descriptor; `null` when nothing is there. */
+function holderOf(path: string): { id: FileId; alive: boolean } | null {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (err) {
+    if (errnoOf(err) === "ENOENT") return null;
+    throw err;
+  }
+  try {
+    const pid = Number(readFileSync(fd, "utf8").split(":")[0]);
+    return { id: idOf(fstatSync(fd, { bigint: true })), alive: pid > 0 && alive(pid) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -978,8 +1008,17 @@ class Journal {
       const text = readFileSync(fd);
       const keep = text.lastIndexOf(10) + 1;
       if (keep !== text.byteLength) ftruncateSync(fd, keep);
-      writeAll(fd, Buffer.from(`${JSON.stringify(record)}\n`), keep);
-      fsyncSync(fd);
+      try {
+        writeAll(fd, Buffer.from(`${JSON.stringify(record)}\n`), keep);
+        fsyncSync(fd);
+      } catch (err) {
+        // A record the caller is told failed must not be read back later (a `commit` after its rollback).
+        try {
+          ftruncateSync(fd, keep);
+          fsyncSync(fd);
+        } catch {}
+        throw err;
+      }
     } finally {
       closeSync(fd);
     }

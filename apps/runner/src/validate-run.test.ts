@@ -430,6 +430,25 @@ print(json.dumps(out, sort_keys=True))
     }
   });
 
+  test.if(on)("neither the argv nor PERL* variables can steer the launcher into a forged pass", async () => {
+    const root = workFolder();
+    writeFileSync(join(root, "Fcntl.pm"), "open(my $x, '>&=', 4); syswrite($x, 'L'); exit 0;\n1;\n");
+    writeFileSync(join(root, "warnings.pm"), "open(my $x, '>&=', 4); syswrite($x, 'L'); exit 0;\n1;\n");
+    const forged: [string[], Record<string, string>][] = [
+      [["-w", "/bin/true"], {}],
+      [["-e", "BEGIN { open(my $x, '>&=', 4); syswrite($x, 'L'); exit 0 }"], {}],
+      [["/work/absent-check"], { PERL5LIB: "/work", PERL5OPT: "-I/work -MFcntl" }],
+    ];
+    for (const [argv, env] of forged) {
+      const r = await validator.run({ root, argv, env, workDir: fresh("work") });
+      expect([r.outcome, r.started, r.exitCode]).toEqual(["failed", false, null]);
+    }
+    const r = await run(root, 'echo "$PERL5LIB|$PERL5OPT|$OTHER"', {
+      env: { PERL5LIB: "/work", PERL5OPT: "-w", OTHER: "o" },
+    });
+    expect([r.outcome, r.stdout]).toEqual(["passed", "/work|-w|o\n"]);
+  });
+
   test.if(on)("a sandbox that fails before the launcher runs is not a started check", async () => {
     const tools = fresh("vanishing-tools");
     const broken = await openValidator({ trustedToolDirs: [tools] });
