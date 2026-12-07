@@ -140,6 +140,12 @@ const WRITES: Record<string, How> = {
   },
   "agent-memory.ts writeInstructions: update(agents)": { locked: "agent row FOR UPDATE, archived refused" },
   "agent-memory.ts memoryPrompt: update(memories)": { books: "use counters of the memories a run read" },
+  "agents.ts dropArchivedPrincipal: update(agents)": {
+    ends: "clears isPrimary on an already-archived agent",
+  },
+  "agents.ts takePrincipal: update(agents)": {
+    locked: "under lockPrincipal; clears other holders and sets isPrimary only when archived_at IS NULL",
+  },
   "control.ts archiveAgent: update(agents)": { locked: "the archive itself, agent row FOR UPDATE" },
   "memory-consolidation.ts applyConsolidation: update(memories)": { locked: "lockActiveAgent first" },
   "integrations/access.ts replaceGrants: delete(agentGrants)": {
