@@ -40,42 +40,78 @@ const matchFields = z.record(
 const MAX_JSON_DEPTH = 32;
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+type Copied = { copy: JsonValue; height: number };
 
 /**
- * A fresh copy of plain JSON data: finite numbers, dense arrays and plain objects, no cycle, at most
- * `MAX_JSON_DEPTH` levels. Anything else gives `undefined`. The depth cap bounds the recursion, so a deep value
- * is refused instead of overflowing the call stack. An object shared by two branches is copied into each; only
- * one that contains itself is a cycle.
+ * A fresh copy of plain JSON data: finite numbers, dense arrays and plain objects, no cycle, each object at most
+ * `MAX_JSON_DEPTH` levels below `depth`. Anything else gives `undefined`. The cap bounds the recursion, so a deep
+ * value is refused instead of overflowing the call stack. An object reached twice is copied once and the copy is
+ * shared, with its height checked against the cap where each reference sits. Fields are copied as own data
+ * properties, so a `"__proto__"` key stays a field.
  */
-function copyJson(value: unknown, depth = 0, path = new Set<object>()): JsonValue | undefined {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
-  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
-  if (typeof value !== "object" || depth >= MAX_JSON_DEPTH || path.has(value)) return undefined;
+function copyJson(
+  value: unknown,
+  depth: number,
+  active: Set<object>,
+  done: Map<object, Copied>,
+): Copied | undefined {
+  if (value === null || typeof value === "string" || typeof value === "boolean")
+    return { copy: value, height: 0 };
+  if (typeof value === "number") return Number.isFinite(value) ? { copy: value, height: 0 } : undefined;
+  if (typeof value !== "object" || active.has(value)) return undefined;
+  const known = done.get(value);
+  if (known) return depth + known.height <= MAX_JSON_DEPTH ? known : undefined;
   const proto = Object.getPrototypeOf(value);
-  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return undefined;
-  path.add(value);
-  const keys = Array.isArray(value) ? Array.from(value.keys(), String) : Object.keys(value);
-  const entries: [string, JsonValue][] = [];
-  for (const key of keys) {
-    const child = Object.hasOwn(value, key)
-      ? copyJson((value as Record<string, unknown>)[key], depth + 1, path)
-      : undefined;
-    if (child === undefined) return undefined;
-    entries.push([key, child]);
+  if (depth >= MAX_JSON_DEPTH || (!Array.isArray(value) && proto !== Object.prototype && proto !== null))
+    return undefined;
+  active.add(value);
+  let height = 0;
+  let copy: JsonValue;
+  if (Array.isArray(value)) {
+    const items: JsonValue[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const child = Object.hasOwn(value, i) ? copyJson(value[i], depth + 1, active, done) : undefined;
+      if (child === undefined) return undefined;
+      items.push(child.copy);
+      height = Math.max(height, child.height);
+    }
+    copy = items;
+  } else {
+    const fields: { [key: string]: JsonValue } = {};
+    for (const key of Object.keys(value)) {
+      const child = copyJson((value as Record<string, unknown>)[key], depth + 1, active, done);
+      if (child === undefined) return undefined;
+      Object.defineProperty(fields, key, {
+        value: child.copy,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      height = Math.max(height, child.height);
+    }
+    copy = fields;
   }
-  path.delete(value);
-  return Array.isArray(value) ? entries.map(([, child]) => child) : Object.fromEntries(entries);
+  active.delete(value);
+  const result = { copy, height: height + 1 };
+  done.set(value, result);
+  return result;
 }
-const jsonValue = z.unknown().transform((value, ctx): JsonValue => {
-  const copy = copyJson(value);
-  if (copy !== undefined) return copy;
+/** A JSON object whose keys have 1 to 64 characters. The object itself sits above its fields' `MAX_JSON_DEPTH` levels. */
+const payload = z.unknown().transform((value, ctx): { [key: string]: JsonValue } => {
+  const copy = copyJson(value, -1, new Set(), new Map())?.copy;
+  if (
+    typeof copy === "object" &&
+    copy !== null &&
+    !Array.isArray(copy) &&
+    Object.keys(copy).every((key) => key.length >= 1 && key.length <= 64)
+  )
+    return copy;
   ctx.addIssue({
     code: "custom",
-    message: `Expected plain JSON with no cycle, no hole and at most ${MAX_JSON_DEPTH} levels`,
+    message: `Expected a plain JSON object with keys of 1 to 64 characters, no cycle, no hole and at most ${MAX_JSON_DEPTH} levels`,
   });
   return z.NEVER;
 });
-const payload = z.record(z.string().min(1).max(64), jsonValue);
 const timeoutMs = z.number().int().positive().max(MAX_WAIT_MS);
 
 const caps = z.strictObject({

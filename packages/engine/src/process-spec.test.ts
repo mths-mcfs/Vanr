@@ -244,6 +244,84 @@ describe("process spec validation", () => {
       });
   });
 
+  /** `input` as the payload of the discount's apply step alone: the payload a validation and a Flow edit accept. */
+  const acceptedPayloads = (input: unknown) => {
+    const apply = discount.steps.find((s) => s.id === "apply");
+    if (apply?.kind !== "mutate_workspace") throw new Error("missing apply step");
+    const step = { ...apply, config: { ...apply.config, input } } as FlowGraph["nodes"][number]["step"];
+    const validated = validateProcessSpec({ ...discount, entry: "apply", steps: [step], edges: [] });
+    const flowed = applyFlowEditToSpec(discount, { nodes: [{ id: "apply", entry: true, step }], edges: [] });
+    if (!validated.ok || flowed.issues.length > 0) throw new Error("expected the payload to be accepted");
+    return [validated.spec, flowed.spec].map((spec) => {
+      const config = spec.steps[0]?.config;
+      return config && "input" in config ? config.input : undefined;
+    });
+  };
+
+  test("a payload array is read by index: a shadowed `keys` is fine, and a hole stops the walk at once", () => {
+    const array = Object.defineProperty([1, 2], "keys", { value: null });
+    expect(acceptedPayloads({ array })).toEqual([{ array: [1, 2] }, { array: [1, 2] }]);
+    let reads = 0;
+    const huge = new Proxy(Array(2_000_000), {
+      get: (target, key) => {
+        reads++;
+        return Reflect.get(target, key);
+      },
+    });
+    const withInput = (input: unknown) => ({
+      ...discount,
+      steps: discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
+    });
+    expect(codes(withInput({ huge }))).toEqual(["schema"]);
+    expect(reads).toBeLessThan(10);
+  });
+
+  test("a payload object shared many times is copied once, and its depth counts wherever it sits", () => {
+    const leaf = { amount: 10 };
+    let value: object = leaf;
+    for (let i = 0; i < 18; i++) value = { left: value, right: value };
+    for (const payload of acceptedPayloads({ value })) {
+      const seen = new Set<object>();
+      const pending: unknown[] = [payload];
+      for (let next = pending.pop(); next !== undefined; next = pending.pop())
+        if (typeof next === "object" && next !== null && !seen.has(next)) {
+          seen.add(next);
+          pending.push(...Object.values(next));
+        }
+      expect(seen.size).toBe(20);
+      leaf.amount = 11;
+      expect(JSON.stringify(payload)).not.toContain("11");
+    }
+    const deep = JSON.parse(`${"[".repeat(30)}0${"]".repeat(30)}`);
+    expect(acceptedPayloads({ a: deep, b: [[deep]] })).toHaveLength(2);
+    const withInput = (input: unknown) => ({
+      ...discount,
+      steps: discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
+    });
+    expect(codes(withInput({ a: deep, b: [[[deep]]] }))).toEqual(["schema"]);
+  });
+
+  test("a payload keeps a `__proto__` key as a field at every level, through every view", () => {
+    const text = '{"__proto__":{"tag":"keep"},"nested":{"__proto__":{"tag":"keep"}}}';
+    const input = JSON.parse(text);
+    for (const payload of acceptedPayloads(input)) {
+      expect(JSON.stringify(payload)).toBe(text);
+      expect(Object.getPrototypeOf(payload)).toBe(Object.prototype);
+    }
+    const spec = {
+      ...discount,
+      steps: discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
+    };
+    const validated = validateProcessSpec(spec);
+    if (!validated.ok) throw new Error("expected a valid spec");
+    const coded = applyCodeEditToSpec(discount, specToCodeStub(validated.spec));
+    expect(coded.issues).toEqual([]);
+    expect(specToCodeStub(coded.spec)).toBe(specToCodeStub(validated.spec));
+    const apply = coded.spec.steps.find((s) => s.id === "apply");
+    expect(JSON.stringify(apply?.config && "input" in apply.config ? apply.config.input : null)).toBe(text);
+    expect(({} as { tag?: string }).tag).toBeUndefined();
+  });
+
   test("two branches with different labels may join the same step; the same labelled edge twice may not", () => {
     const review = {
       id: "review",
