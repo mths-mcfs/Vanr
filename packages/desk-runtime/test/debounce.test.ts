@@ -220,6 +220,9 @@ describe("the debounce queue", () => {
     o.release();
     await o.queue.idle();
     expect(o.errors).toEqual(["commit ack lost"]);
+    expect(o.runs.map((r) => r.ids)).toEqual([["a"]]);
+    o.queue.retry("conv");
+    await o.queue.idle();
     expect(o.runs.map((r) => r.ids)).toEqual([["a"], ["a"], ["b"]]);
     expect([...o.saved.values()]).toEqual([["a"], ["b"]]);
     expect([...o.saved.keys()]).toEqual([
@@ -244,6 +247,69 @@ describe("the debounce queue", () => {
       { at: 10, ids: ["a"] },
       { at: 95, ids: ["b", "c"] },
     ]);
+  });
+
+  test("a save that keeps failing waits for retry instead of retrying itself, even with newer messages due", async () => {
+    const { clock, advance } = manualClock();
+    const hold = Promise.withResolvers<void>();
+    const runs: string[][] = [];
+    const queue: DebounceQueue<Msg> = new DebounceQueue<Msg>({
+      quietMs: 10,
+      maxWaitMs: 80,
+      clock,
+      run: async (batch) => {
+        if (!queue.fence(batch)) throw new Error("unexpected fence failure");
+        runs.push(batch.items.map((i) => i.id));
+        if (runs.length === 1) await hold.promise;
+        // Capped so a self-retrying queue fails the assertions below instead of starving the event loop.
+        if (runs.length < 20) throw new Error("save unavailable");
+      },
+    });
+    queue.push("c", msg("a"));
+    await advance(10);
+    queue.push("c", msg("b"));
+    await advance(10);
+    const timer = new Promise<string>((resolve) => setTimeout(() => resolve("fired"), 50));
+    hold.resolve();
+    await queue.idle();
+    expect(runs).toEqual([["a"]]);
+    expect(await timer).toBe("fired");
+    queue.retry("c");
+    await queue.idle();
+    expect(runs).toEqual([["a"], ["a"]]);
+    queue.retry("c");
+    await queue.idle();
+    expect(runs).toEqual([["a"], ["a"], ["a"]]);
+    expect(queue.pending("c").map((i) => i.id)).toEqual(["a", "b"]);
+  });
+
+  test("a fenced save that fails after close is not restored or retried", async () => {
+    const started = Promise.withResolvers<void>();
+    const save = Promise.withResolvers<void>();
+    const saved: string[] = [];
+    let attempts = 0;
+    const queue: DebounceQueue<Msg> = new DebounceQueue<Msg>({
+      quietMs: 1,
+      maxWaitMs: 5,
+      async run(batch) {
+        if (!queue.fence(batch)) throw new Error("unexpected fence failure");
+        if (++attempts === 1) {
+          started.resolve();
+          await save.promise;
+          throw new Error("save unavailable");
+        }
+        saved.push(...batch.items.map((i) => i.id));
+      },
+      onError: (_err, batch) => queue.retry(batch.key),
+    });
+    queue.push("c", msg("a"));
+    await started.promise;
+    queue.close();
+    save.resolve();
+    await queue.idle();
+    expect({ attempts, savedAfterClose: saved }).toEqual({ attempts: 1, savedAfterClose: [] });
+    expect(queue.pending("c")).toEqual([]);
+    expect(queue.push("c", msg("b"))).toBe(false);
   });
 
   test("a callback that throws before returning its promise goes to onError like a rejection", async () => {

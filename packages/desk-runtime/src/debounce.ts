@@ -3,7 +3,8 @@
 // go into the next batch. A turn persists nothing until `fence` accepts its batch: the fence passes only
 // for the current generation, and from then on the batch is frozen. Newer messages queue for the next
 // batch, with their own deadline. A fenced turn that fails runs again as the same batch, under the same
-// key, before anything newer; an unfenced one leaves its messages queued.
+// key, before anything newer; an unfenced one leaves its messages queued. Either way the lane waits for
+// `retry` or the next message's deadline, so a failure never retries itself.
 import { createHash } from "node:crypto";
 
 export interface DebounceClock {
@@ -41,7 +42,10 @@ export interface DebounceOptions<T> {
   /** Longest a pending message waits for its turn to start, however long the burst. */
   maxWaitMs: number;
   run(batch: DebounceBatch<T>): Promise<void>;
-  /** A turn that failed while still current; its messages stay pending (a superseded turn's failure is dropped). */
+  /**
+   * A turn that failed while still current; its messages stay pending (a superseded turn's failure is
+   * dropped). Called once the lane is settled, so it may `retry` right away.
+   */
   onError?(err: unknown, batch: DebounceBatch<T>): void;
   clock?: DebounceClock;
 }
@@ -58,7 +62,7 @@ interface Lane<T> {
   queued: { item: T; at: number }[];
   timer: unknown;
   running: Running<T> | null;
-  /** The timer fired during a turn: start the next one as soon as it ends. */
+  /** The timer fired during a turn: start the next one as soon as it ends without failing. */
   due: boolean;
   /** A fenced batch whose turn failed, waiting to run again as is. */
   failed: DebounceBatch<T> | null;
@@ -75,13 +79,15 @@ export class DebounceQueue<T extends { id: string }> {
   /** Outlives idle lanes, so a conversation's generations only grow within this process. */
   private readonly generations = new Map<string, number>();
   private readonly clock: DebounceClock;
+  private closed = false;
 
   constructor(private readonly options: DebounceOptions<T>) {
     this.clock = options.clock ?? systemClock;
   }
 
-  /** Queues a message; false when the same id is already waiting or being answered. */
+  /** Queues a message; false when the same id is already waiting or being answered, or after `close`. */
   push(key: string, item: T): boolean {
+    if (this.closed) return false;
     let lane = this.lanes.get(key);
     if (!lane) {
       lane = { queued: [], timer: null, running: null, due: false, failed: null };
@@ -151,8 +157,12 @@ export class DebounceQueue<T extends { id: string }> {
     }
   }
 
-  /** Stops every timer and aborts every unfenced turn; pending messages are dropped. */
+  /**
+   * Stops every timer and aborts every unfenced turn; pending messages are dropped. A fenced save already
+   * running finishes, but nothing runs again after it, whatever its outcome.
+   */
   close(): void {
+    this.closed = true;
     for (const [key, lane] of this.lanes) {
       if (lane.timer !== null) this.clock.clearTimeout(lane.timer);
       lane.timer = null;
@@ -166,7 +176,7 @@ export class DebounceQueue<T extends { id: string }> {
 
   private start(key: string): void {
     const lane = this.lanes.get(key);
-    if (!lane) return;
+    if (!lane || this.closed) return;
     if (lane.running) {
       lane.due = true;
       return;
@@ -208,17 +218,24 @@ export class DebounceQueue<T extends { id: string }> {
         () => {
           // Finished current with nothing to say: the batch is answered all the same.
           if (!running.committed && !controller.signal.aborted) this.dequeue(lane, batch.items);
+          this.settle(lane, batch.key, true);
         },
         (err: unknown) => {
-          if (running.committed) lane.failed = batch;
-          if (!controller.signal.aborted) this.options.onError?.(err, batch);
+          if (running.committed && !this.closed) lane.failed = batch;
+          // A superseded turn did not fail: the newer batch goes on.
+          const superseded = controller.signal.aborted;
+          this.settle(lane, batch.key, superseded);
+          if (!superseded) this.options.onError?.(err, batch);
         },
-      )
-      .finally(() => {
-        lane.running = null;
-        if (lane.due) this.start(batch.key);
-        else if (!lane.queued.length && lane.timer === null && !lane.failed) this.lanes.delete(batch.key);
-      });
+      );
+  }
+
+  /** Ends the lane's turn and starts the next one when it is due and this one did not fail. */
+  private settle(lane: Lane<T>, key: string, goOn: boolean): void {
+    lane.running = null;
+    if (!goOn) lane.due = false;
+    if (lane.due) this.start(key);
+    else if (!lane.queued.length && lane.timer === null && !lane.failed) this.lanes.delete(key);
   }
 
   private unanswered(lane: Lane<T>): T[] {

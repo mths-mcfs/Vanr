@@ -2,102 +2,85 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { SyntaxKind } from "typescript/unstable/ast";
-import { createScanner } from "typescript/unstable/ast/scanner";
+import { isStringLiteral } from "typescript/unstable/ast/is";
+import { API } from "typescript/unstable/async";
+import { createVirtualFileSystem } from "typescript/unstable/fs";
 
 const root = resolve(import.meta.dir, "..");
 const src = join(root, "src");
 
 /**
- * Every module specifier, read with TypeScript's own lexer so comments and string contents never count:
- * the string after `from` (imports, `import type`, re-exports), after `import` (side-effect imports) and
- * after `import(` (dynamic imports and `import("...").Type` references).
+ * Every module specifier of each source, as TypeScript's parser collects them for module resolution:
+ * imports, `import type`, re-exports, side-effect imports, `import()` calls and `import("...").Type`.
  */
-function specifiersIn(source: string): string[] {
-  const scanner = createScanner(true, undefined, source);
-  const found: string[] = [];
-  // For each open brace: whether it opened a template substitution, whose `}` resumes the template.
-  const braces: boolean[] = [];
-  let prev = SyntaxKind.Unknown;
-  let beforePrev = SyntaxKind.Unknown;
-  for (let token = scanner.scan(); token !== SyntaxKind.EndOfFile; token = scanner.scan()) {
-    if (token === SyntaxKind.TemplateHead) braces.push(true);
-    else if (token === SyntaxKind.OpenBraceToken) braces.push(false);
-    else if (token === SyntaxKind.CloseBraceToken && braces.pop()) {
-      token = scanner.reScanTemplateToken(false);
-      if (token === SyntaxKind.TemplateMiddle) braces.push(true);
-    }
-    const afterImport =
-      prev === SyntaxKind.FromKeyword ||
-      prev === SyntaxKind.ImportKeyword ||
-      (prev === SyntaxKind.OpenParenToken && beforePrev === SyntaxKind.ImportKeyword);
-    if (token === SyntaxKind.StringLiteral && afterImport) found.push(scanner.getTokenValue());
-    beforePrev = prev;
-    prev = token;
+async function specifiersOf(sources: readonly string[]): Promise<string[][]> {
+  const config = "/p/tsconfig.json";
+  const names = sources.map((_, i) => `/p/${i}.ts`);
+  const tsconfig = { compilerOptions: { noLib: true, noResolve: true, types: [] }, files: names };
+  const files = Object.fromEntries(names.map((name, i) => [name, sources[i] ?? ""]));
+  const api = new API({
+    fs: createVirtualFileSystem({ ...files, [config]: JSON.stringify(tsconfig) }),
+  });
+  try {
+    const project = (await api.updateSnapshot({ openProject: config })).getProject(config);
+    return await Promise.all(
+      names.map(async (name) => {
+        const file = await project?.program.getSourceFile(name);
+        if (!file) throw new Error(`TypeScript did not parse ${name}`);
+        return file.imports.filter(isStringLiteral).map((s) => s.text);
+      }),
+    );
+  } finally {
+    await api.close();
   }
-  return found;
 }
 
-const importsOf = (file: string) => specifiersIn(readFileSync(file, "utf8"));
-
 describe("the package boundary", () => {
-  test("the scanner sees type-only, re-exported, side-effect and dynamic specifiers", () => {
-    expect(
-      specifiersIn(`
-        import type { Db } from "@vanr/engine/db";
-        export type T = import("@vanr/engine/db").Db;
-        export { x } from "../../apps/server/src/runtime/runtime";
-        import "@vanr/runner";
-        const m = await import("apps/runner/src/jobs");
-        import * as D from "@vanr/engine/db";
-      `),
-    ).toEqual([
-      "@vanr/engine/db",
-      "@vanr/engine/db",
+  test("the parser sees type-only, re-exported, side-effect and dynamic specifiers", async () => {
+    const [found] = await specifiersOf([
+      `import type { Db } from "@vanr/engine/db";
+       export type T = import("@vanr/engine/db").Db;
+       export { x } from "../../apps/server/src/runtime/runtime";
+       import "@vanr/runner";
+       const m = await import("apps/runner/src/jobs");`,
+    ]);
+    expect(found?.sort()).toEqual([
       "../../apps/server/src/runtime/runtime",
+      "@vanr/engine/db",
+      "@vanr/engine/db",
       "@vanr/runner",
       "apps/runner/src/jobs",
-      "@vanr/engine/db",
     ]);
   });
 
-  test("comments can neither hide a specifier nor invent one", () => {
-    expect(specifiersIn('import type { Db } from /* DB types */ "@vanr/engine/db";')).toEqual([
-      "@vanr/engine/db",
-    ]);
-    expect(specifiersIn('export type Queried = import(/* DB types */ "@vanr/engine/db").Db;')).toEqual([
-      "@vanr/engine/db",
-    ]);
+  test("comments, strings and regular expressions can neither hide a specifier nor invent one", async () => {
     expect(
-      specifiersIn('// import type { Db } from "@vanr/engine/db";\nexport type Local = string;'),
-    ).toEqual([]);
-    const nested = `const s = \`from "@vanr/server" \${\`import "x"\`} done\`; import "./ok";`;
-    expect(specifiersIn(nested)).toEqual(["./ok"]);
+      await specifiersOf([
+        'import type { Db } from /* DB types */ "@vanr/engine/db";',
+        'export type Queried = import(/* DB types */ "@vanr/engine/db").Db;',
+        '// import type { Db } from "@vanr/engine/db";\nexport type Local = string;',
+        `export const text = \`\${/[{]/.source}\`;\nimport type { Db } from "@vanr/engine/db";`,
+        `const s = \`from "@vanr/server" \${\`import "x"\`} done\`;`,
+      ]),
+    ).toEqual([["@vanr/engine/db"], ["@vanr/engine/db"], [], ["@vanr/engine/db"], []]);
   });
 
   const files = readdirSync(src, { recursive: true, encoding: "utf8" })
     .filter((f) => f.endsWith(".ts"))
     .map((f) => join(src, f));
 
-  test("every source imports only zod, node built-ins, exact engine model subpaths, and its own files", () => {
+  test("every source imports only zod, node built-ins, exact engine model subpaths, and its own files", async () => {
     expect(files.length).toBeGreaterThan(0);
     const allowed = (spec: string) =>
       spec === "zod" ||
       spec.startsWith("node:") ||
       /^@vanr\/engine\/models\/[a-z-]+$/.test(spec) ||
       /^\.\/[a-z-]+$/.test(spec);
-    const offending = files.flatMap((f) =>
-      importsOf(f)
-        .filter((s) => !allowed(s))
-        .map((s) => `${f}: ${s}`),
+    const specifiers = await specifiersOf(files.map((f) => readFileSync(f, "utf8")));
+    const offending = files.flatMap((f, i) =>
+      (specifiers[i] ?? []).filter((s) => !allowed(s)).map((s) => `${f}: ${s}`),
     );
     expect(offending).toEqual([]);
-  });
-
-  test("no source names the server or the runner, however it is spelled", () => {
-    for (const f of files)
-      for (const spec of importsOf(f))
-        expect(spec).not.toMatch(/apps\/(server|runner)|@vanr\/(server|runner)/);
   });
 
   test("the manifest depends only on the engine and zod", () => {
