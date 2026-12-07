@@ -219,6 +219,80 @@ describe.skipIf(!TEST_POSTGRES_URL)(
       });
     }, 60_000);
 
+    test("a member renaming to the chosen handle mid-accept: the email and the link accept take the next one", async () => {
+      await withServer("handle_rename", async (server) => {
+        const ana = await signedIn(server, "Ana", "ana@rename.test");
+        const bia = await signedIn(server, "Bia", "bia@rename.test");
+        const got: Record<string, unknown> = {};
+        for (const route of ["email", "link"] as const) {
+          const { workspaceId } = await createWorkspace(server.deps.db, {
+            name: route,
+            context: "",
+            user: ana.user,
+          });
+          await joinWorkspace(server.deps.db, {
+            workspaceId,
+            userId: bia.user.id,
+            name: "Bia",
+            role: "member",
+          });
+          const [sam] = await server.deps.db
+            .insert(schema.users)
+            .values({ id: `sam_${route}`, name: "Sam", email: `sam_${route}@rename.test` })
+            .returning();
+          if (!sam) throw new Error("no user");
+          const res =
+            route === "email"
+              ? await ana.browser.json(`/api/v1/workspaces/${workspaceId}/invitations`, "POST", {
+                  email: sam.email,
+                  role: "member",
+                })
+              : await ana.browser.json(`/api/v1/workspaces/${workspaceId}/invite-links`, "POST", {});
+          expect(res.status).toBe(201);
+          const token = (await body(res)).url.split("/invite/")[1];
+          const errors: (string | null)[] = [];
+          let renamed = false;
+          // Bia takes "sam" on another connection right after the accept read the handles, before its insert.
+          const db = instrumented(server.deps.db, {
+            pids: new Set(),
+            nested: true,
+            after: {
+              kind: "select",
+              match: 'from "agents"',
+              run: async () => {
+                await server.deps.db
+                  .update(schema.members)
+                  .set({ handle: "sam" })
+                  .where(
+                    and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, bia.user.id)),
+                  );
+                renamed = true;
+              },
+            },
+          });
+          const app = new Hono<AppEnv>();
+          app.onError((err, c) => {
+            errors.push(pgCode(err));
+            return c.json({}, 500);
+          });
+          app.use("*", async (c, next) => {
+            c.set("user", sam);
+            c.set("deps", { ...server.deps, db });
+            await next();
+          });
+          registerInvitations(app);
+          const accepted = await app.request(`/api/v1/invitations/${token}/accept`, { method: "POST" });
+          const [joined] = await server.deps.db
+            .select({ handle: schema.members.handle })
+            .from(schema.members)
+            .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, sam.id)));
+          got[route] = { renamed, status: accepted.status, errors, handle: joined?.handle ?? null };
+        }
+        const want = { renamed: true, status: 200, errors: [], handle: "sam-2" };
+        expect(got).toEqual({ email: want, link: want });
+      });
+    }, 60_000);
+
     test("forced: the second invitation of one email waits on the invitee's lock, so one stays pending", async () => {
       await withServer("inv", async (server, admin) => {
         const ana = await signedIn(server, "Ana", "ana@forced.test");

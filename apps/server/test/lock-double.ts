@@ -20,6 +20,8 @@ export interface Hooks {
   after?: { kind: "select" | "update"; match?: string; run: () => Promise<void> };
   /** Runs before the first query of `kind` is sent (the second transaction says it is about to read). */
   before?: { kind: "select"; run: () => void };
+  /** Also instrument the savepoints (nested transactions) opened inside, such as joinWorkspace's under a route's. */
+  nested?: boolean;
   pids: Set<number>;
 }
 
@@ -83,19 +85,23 @@ export function instrumented(db: Db, hooks: Hooks): Db {
               }
             });
           };
-          const proxied = new Proxy(tx, {
-            get(t, p) {
-              const value = Reflect.get(t, p, t);
-              if (p === "execute" && DROP_LOCKS)
-                return (q: Any) =>
-                  // The invitee's advisory lock is the only execute of the invitation routes.
-                  sqlText(q).includes("pg_advisory_xact_lock") ? Promise.resolve([]) : value.call(t, q);
-              if (p === "select" || p === "update")
-                return (...args: unknown[]) => tap(p)(value.apply(t, args));
-              return typeof value === "function" ? value.bind(t) : value;
-            },
-          });
-          return fn(proxied);
+          const wrap = (inner: Any): Any =>
+            new Proxy(inner, {
+              get(t, p) {
+                const value = Reflect.get(t, p, t);
+                if (p === "transaction" && hooks.nested)
+                  return (nested: (tx: Any) => Promise<unknown>) =>
+                    value.call(t, (s: Any) => nested(wrap(s)));
+                if (p === "execute" && DROP_LOCKS)
+                  return (q: Any) =>
+                    // The invitee's advisory lock is the only execute of the invitation routes.
+                    sqlText(q).includes("pg_advisory_xact_lock") ? Promise.resolve([]) : value.call(t, q);
+                if (p === "select" || p === "update")
+                  return (...args: unknown[]) => tap(p)(value.apply(t, args));
+                return typeof value === "function" ? value.bind(t) : value;
+              },
+            });
+          return fn(wrap(tx));
         });
     },
   });

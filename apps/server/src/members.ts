@@ -34,8 +34,9 @@ export async function takenHandles(db: Db, workspaceId: string): Promise<Set<str
 /**
  * Adds the person to the workspace with a free handle and to #general. Idempotent: an existing member keeps
  * their role. It locks the workspace row first, like role changes and removals (`lockedRoles`): admissions run
- * one at a time, so two accepts can't take the same handle, and a check that read the members under a share
- * lock on the workspace (an approval's owner, decisions/service.ts) still holds when it commits.
+ * one at a time, and a check that read the members under a share lock on the workspace (an approval's owner,
+ * decisions/service.ts) still holds when it commits. A member renaming themselves takes no such lock, so a
+ * handle claimed since the read is skipped and the next one tried, in the same transaction.
  */
 export async function joinWorkspace(
   db: Db,
@@ -52,17 +53,24 @@ export async function joinWorkspace(
       .from(members)
       .where(and(eq(members.workspaceId, input.workspaceId), eq(members.userId, input.userId)));
     if (existing) return { joined: false };
-    const handle = uniqueHandle(handleFrom(input.name), await takenHandles(tx, input.workspaceId));
-    await tx
-      .insert(members)
-      .values({ workspaceId: input.workspaceId, userId: input.userId, role: input.role, handle });
-    if (workspace?.general) {
-      await tx
-        .insert(channelMemberships)
-        .values({ channelId: workspace.general, memberType: "person", memberId: input.userId })
-        .onConflictDoNothing();
+    const base = handleFrom(input.name);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const handle = uniqueHandle(base, await takenHandles(tx, input.workspaceId));
+      const [inserted] = await tx
+        .insert(members)
+        .values({ workspaceId: input.workspaceId, userId: input.userId, role: input.role, handle })
+        .onConflictDoNothing({ target: [members.workspaceId, members.handle] })
+        .returning({ userId: members.userId });
+      if (!inserted) continue;
+      if (workspace?.general) {
+        await tx
+          .insert(channelMemberships)
+          .values({ channelId: workspace.general, memberType: "person", memberId: input.userId })
+          .onConflictDoNothing();
+      }
+      return { joined: true };
     }
-    return { joined: true };
+    throw conflict("member.handle_taken", "No free handle was found; try joining again");
   });
 }
 
