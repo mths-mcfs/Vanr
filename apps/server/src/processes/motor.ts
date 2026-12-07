@@ -37,9 +37,10 @@
 //   decision resolved before the wait or lost in a fork still moves the run.
 // - Effects go through the gate (effects.ts): K3, a deny, a destination the sector may not reach, a workspace `ask`
 //   rule or the rule of two stop at a person, as a `process_ask` decision whose approval is checked against the
-//   payload hash before the effect runs. The class is the stricter of the server's and the spec's; the run's risk
-//   carries A (outside content started it), B (it read a Base or ran an agent) and C (it acted outside). Official
-//   policies scoped to the tool (`appliesTo`) are checked there too.
+//   payload hash before the effect runs. The class is the strictest of the server's, the spec's and a sensitive
+//   name's K3; the run's risk carries A (outside content started it or a step read from outside), B (it read a Base
+//   or ran an agent) and C (it acted outside). Official policies scoped to the tool (`appliesTo`) are checked there
+//   too.
 // - Its domain events carry `processRunId` (and the routine that launched it), so routines don't fire on what a
 //   process they started did. A dry run emits none.
 import { DBOS } from "@dbos-inc/dbos-sdk";
@@ -58,7 +59,7 @@ import type {
 } from "@vanr/contract";
 import type { BusinessCIOutcome } from "@vanr/engine/business-ci";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { gate, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
+import { type GateCall, gate, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { type ProcessSpec, type ProcessStep, validateProcessSpec } from "@vanr/engine/process-spec";
 import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
@@ -88,7 +89,6 @@ import {
   type EffectContext,
   effectCall,
   evaluateTemplate,
-  factsOf,
   gatedEffects,
   hasEdgeFor,
   isAffirmative,
@@ -255,14 +255,17 @@ export interface ProcessExecutors {
 
 /** What the server decides about an effect besides the spec. Each answer can only make the gate stricter. */
 export interface EffectPolicyPort {
-  /** The server's class of a connector action (the connection's tool access); null: the default classifier. */
+  /**
+   * The server's class of a connector action (the connection's tool access); null: the default classifier. It can call
+   * a read K0, never less than the spec's class or the K3 of a name that sends, pays or deletes.
+   */
   classify?(input: {
     workspaceId: string;
     sectorId: string;
     service: string;
     action: string;
   }): Promise<EffectClass | null>;
-  /** Whether the sector may reach the connector's destination. Default: it holds a live grant of that service. */
+  /** Whether the sector may reach the connector's destination. Only on top of a live `use`/`write` grant of it. */
   destinationAllowed?(input: {
     workspaceId: string;
     sectorId: string;
@@ -364,6 +367,9 @@ export function redactSecrets(text: string): string {
       /\b((?:x-)?api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|password|passwd|authorization|auth)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi,
       "$1$2[redacted]",
     )
+    .replace(/([?&](?:key|api[_-]?key|access[_-]?token|token|sig|signature)=)[^\s&#"']+/gi, "$1[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]")
+    .replace(/\bwhsec_[A-Za-z0-9+/=_-]+/g, "[redacted]")
     .replace(
       /\b(?:(?:sk|pk|rk|ghp|gho|ghs|ghu|xox[abprs])[-_][A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]{10,}|AKIA[A-Z0-9]{12,})/g,
       "[redacted]",
@@ -767,7 +773,10 @@ export async function toolPoliciesFor(
   return policies.filter((p) => tools.some((t) => appliesToTool(p, t)));
 }
 
-/** The connector services the sector holds a live grant for: the destinations its runs may reach. */
+/**
+ * The connector services the sector holds a live grant to act with (`use` or `write`, as `sectorCredentials` reads
+ * them): the destinations its runs may reach. A `read` grant reaches nothing.
+ */
 export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]> {
   const rows = await db
     .select({ connector: connections.connector })
@@ -781,6 +790,7 @@ export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]
         eq(sectorGrants.workspaceId, scope.workspaceId),
         eq(sectorGrants.sectorId, scope.sectorId),
         eq(sectorGrants.resourceKind, "connection"),
+        inArray(sectorGrants.mode, ["use", "write"]),
         isNull(sectorGrants.revokedAt),
         isNull(connections.revokedAt),
       ),
@@ -790,7 +800,9 @@ export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]
 
 /**
  * Whether outside content started the run, from what the run row keeps: a desk run, an untrusted source event, or a
- * routine fired by a webhook or an email (or whose fire carried outside text). It never changes for a run.
+ * routine fired by a webhook or an email (or whose fire carried outside text). It never changes for a run. A source
+ * event or a routine fire that is gone (its routine was deleted while the run waited) can't vouch for the run: it
+ * counts as outside content.
  */
 export async function provenanceOf(db: Db | Tx, run: RunRow): Promise<Provenance> {
   if (run.trigger === "desk") return { untrusted: true, source: "desk" };
@@ -799,27 +811,43 @@ export async function provenanceOf(db: Db | Tx, run: RunRow): Promise<Provenance
       .select({ untrusted: domainEvents.untrusted, source: domainEvents.source, type: domainEvents.type })
       .from(domainEvents)
       .where(and(eq(domainEvents.workspaceId, run.workspaceId), eq(domainEvents.id, run.sourceEventId)));
-    if (event?.untrusted) return { untrusted: true, source: event.source ?? `event ${event.type}` };
+    if (!event) return { untrusted: true, source: "a deleted event" };
+    if (event.untrusted) return { untrusted: true, source: event.source ?? `event ${event.type}` };
   }
   if (run.routineExecutionId) {
     const [fire] = await db
       .select({ trigger: routineExecutions.trigger, payload: routineExecutions.payload })
       .from(routineExecutions)
       .where(eq(routineExecutions.id, run.routineExecutionId));
-    if (fire?.trigger === "webhook" || fire?.trigger === "email")
+    if (!fire) return { untrusted: true, source: "a deleted routine" };
+    if (fire.trigger === "webhook" || fire.trigger === "email")
       return { untrusted: true, source: `routine ${fire.trigger}` };
-    if (fire?.payload?.untrusted) return { untrusted: true, source: fire.payload.untrusted };
+    if (fire.payload?.untrusted) return { untrusted: true, source: fire.payload.untrusted };
   }
   return { untrusted: false, source: null };
 }
 
-/** The run's risk before `stepId`: its provenance and what the steps that succeeded did. */
-async function riskBefore(db: Db, run: RunRow, spec: ProcessSpec, latest: Map<string, StepRow>) {
+/**
+ * The run's risk before `stepId`: its provenance and what the steps that succeeded did, each connector call with the
+ * class the gate gave it (a K0 read raised A and never C).
+ */
+async function riskBefore(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  spec: ProcessSpec,
+  latest: Map<string, StepRow>,
+) {
   const done = [...latest.values()]
     .filter((r) => r.status === "succeeded")
     .map((r) => stepOf(spec, r.stepId))
     .filter((s): s is ProcessStep => s !== null);
-  return riskOf({ trigger: run.trigger, ...(await provenanceOf(db, run)) }, done);
+  const classes = new Map<string, EffectClass | null>();
+  for (const s of done)
+    if (s.kind === "connector_action") classes.set(s.id, await serverClassOf(cfg, run, s));
+  return riskOf({ trigger: run.trigger, ...(await provenanceOf(deps.db, run)) }, done, (s) => ({
+    serverEffect: classes.get(s.id) ?? null,
+  }));
 }
 
 // ---- Waits ----
@@ -885,7 +913,15 @@ async function openWait(deps: AppDeps, run: RunRow, spec: ProcessSpec, step: Pro
       .onConflictDoNothing();
     await tx
       .update(processRuns)
-      .set({ status: "waiting", wait, waitUntil: until, startedAt: run.startedAt ?? at, updatedAt: at })
+      .set({
+        status: "waiting",
+        wait,
+        waitUntil: until,
+        error: null,
+        errorCode: null,
+        startedAt: run.startedAt ?? at,
+        updatedAt: at,
+      })
       .where(and(eq(processRuns.id, run.id), notInArray(processRuns.status, [...TERMINAL])));
   });
 }
@@ -1060,11 +1096,18 @@ async function timeoutWait(tx: Tx, deps: AppDeps, run: RunRow, spec: ProcessSpec
     );
 }
 
-async function failStepIn(tx: Tx, deps: AppDeps, run: RunRow, row: StepRow, err: unknown) {
+async function failStepIn(
+  tx: Tx,
+  deps: AppDeps,
+  run: RunRow,
+  row: StepRow,
+  err: unknown,
+  from: StepRow["status"][] = ["pending", "running", "waiting"],
+) {
   const at = deps.now();
   const code = err instanceof StepError ? err.code : "process.step_error";
   const retryable = err instanceof StepError ? err.retryable : true;
-  await tx
+  const [failed] = await tx
     .update(processRunSteps)
     .set({
       status: "failed",
@@ -1072,17 +1115,17 @@ async function failStepIn(tx: Tx, deps: AppDeps, run: RunRow, row: StepRow, err:
       output: { errorCode: code, retryable },
       finishedAt: at,
     })
-    .where(
-      and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, ["pending", "running", "waiting"])),
-    );
+    .where(and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, from)))
+    .returning({ id: processRunSteps.id });
+  if (!failed) return;
   await tx
     .update(processRuns)
     .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
     .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
 }
 
-const failStep = (deps: AppDeps, run: RunRow, row: StepRow, err: unknown) =>
-  deps.db.transaction((tx) => failStepIn(tx, deps, run, row, err));
+const failStep = (deps: AppDeps, run: RunRow, row: StepRow, err: unknown, from?: StepRow["status"][]) =>
+  deps.db.transaction((tx) => failStepIn(tx, deps, run, row, err, from));
 
 // ---- exec ----
 
@@ -1112,7 +1155,7 @@ export async function stepExecute(
     return "paused";
   }
   const latest = await latestSteps(db, run);
-  const ctxData = contextOf(step, run.input, outputsOf(latest));
+  const ctxData = contextOf(spec, step, run.input, outputsOf(latest));
   const at = deps.now();
   await db
     .insert(processRunSteps)
@@ -1138,7 +1181,7 @@ export async function stepExecute(
 
   const controller = new AbortController();
   const limit = step.caps?.timeoutMs ?? spec.caps?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
-  const risk = await riskBefore(db, run, spec, latest);
+  const risk = await riskBefore(deps, cfg, run, spec, latest);
   const provenance = await provenanceOf(db, run);
   const ctx: StepContext = {
     workspaceId: run.workspaceId,
@@ -1172,7 +1215,8 @@ export async function stepExecute(
     return "done";
   } catch (err) {
     if (!(err instanceof StepError)) log.warn("process.step_failed", { runId, stepId, attempt, err });
-    await failStep(deps, run, row, err);
+    // An attempt that already handed its step to a person (`waiting`) keeps it: a late timeout doesn't fail it.
+    await failStep(deps, run, row, err, ["pending", "running"]);
     return "failed";
   } finally {
     if (timer) clearTimeout(timer);
@@ -1327,7 +1371,27 @@ const effectKeyOf = (run: RunRow, step: ProcessStep) => `process:${run.id}:${ste
 
 type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>;
 
-/** The server's view of an effect: its class, whether the sector may reach the destination, a workspace rule. */
+/** The port's class of a connector action; `effectCall` keeps it from going under the spec's or a sensitive K3. */
+async function serverClassOf(
+  cfg: MotorConfig,
+  run: RunRow,
+  step: Extract<ProcessStep, { kind: "connector_action" }>,
+): Promise<EffectClass | null> {
+  const { service, action } = step.config;
+  return (
+    (await cfg.effects?.classify?.({
+      workspaceId: run.workspaceId,
+      sectorId: run.sectorId,
+      service,
+      action,
+    })) ?? null
+  );
+}
+
+/**
+ * The server's view of an effect: its class, whether the sector may reach the destination, a workspace rule. The
+ * port only narrows the destination: the sector's grant is needed either way.
+ */
 async function effectContextFor(
   deps: AppDeps,
   cfg: MotorConfig,
@@ -1342,18 +1406,22 @@ async function effectContextFor(
       : `workspace.${step.config.target}.${step.config.operation}`;
   const policy = (await port?.approval?.({ ...where, tool })) ?? null;
   if (step.kind !== "connector_action") return { destinationAllowed: true, policy };
-  const { service, action } = step.config;
-  const serverEffect = (await port?.classify?.({ ...where, service, action })) ?? null;
-  const destinationAllowed = port?.destinationAllowed
-    ? await port.destinationAllowed({ ...where, service, input: step.config.input ?? {} })
-    : (await allowedServicesFor(deps.db, where)).includes(service);
+  const { service } = step.config;
+  const serverEffect = await serverClassOf(cfg, run, step);
+  const granted = (await allowedServicesFor(deps.db, where)).includes(service);
+  const destinationAllowed =
+    granted &&
+    (port?.destinationAllowed
+      ? await port.destinationAllowed({ ...where, service, input: step.config.input ?? {} })
+      : true);
   return { serverEffect, destinationAllowed, policy };
 }
 
 /**
  * The gate on an effect: the official policies scoped to its tool first (a block fails the step, a gap asks a
  * person), then the effect gate on the run's risk: allow goes on; deny fails; ask turns the step into a
- * `process_ask` approval and the run waits. Returns true when the effect may run now.
+ * `process_ask` approval and the run waits. Returns the call as the gate saw it when the effect may run now, null
+ * while it waits. An attempt that timed out meanwhile opens no approval: its row is no longer `running`.
  */
 async function gateEffect(
   deps: AppDeps,
@@ -1363,7 +1431,7 @@ async function gateEffect(
   row: StepRow,
   ctx: StepContext,
   risk: RiskTracker,
-): Promise<boolean> {
+): Promise<GateCall | null> {
   let call = effectCall(step, await effectContextFor(deps, cfg, run, step));
   const policies = await toolPoliciesFor(
     deps.db,
@@ -1374,7 +1442,7 @@ async function gateEffect(
   if (policies.length > 0) {
     const verdict = policyVerdict({
       calls: [call],
-      facts: factsOf(ctx, [call.input as Record<string, unknown>]),
+      ctx,
       policies,
       risk,
     });
@@ -1386,7 +1454,7 @@ async function gateEffect(
     if (verdict.outcome !== "approved") call = { ...call, policy: "ask" };
   }
   const decision = gate(risk, call);
-  if (decision.kind === "allow") return true;
+  if (decision.kind === "allow") return call;
   if (decision.kind === "deny")
     throw new StepError("process.effect_denied", `The effect gate denies this action: ${decision.reason}`);
   if (row.decisionItemId) {
@@ -1396,15 +1464,23 @@ async function gateEffect(
       d.resolution?.choice === "approve" &&
       d.payload.payloadHash === decision.payloadHash
     )
-      return true;
-    if (d?.status === "pending") return false;
+      return call;
+    if (d?.status === "pending") return null;
     throw new StepError("process.effect_rejected", "A person did not approve the action");
   }
   const at = deps.now();
   const destination = call.destination.kind === "external" ? call.destination.target : call.destination.kind;
+  if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
   await deps.db.transaction(async (tx) => {
     // A run canceled meanwhile opens no approval.
     if (!(await lockLiveRun(tx, run.id))) throw new StepError("process.run_ended", "The run ended");
+    // Nor does an attempt whose time ran out: its row already failed, and the next attempt asks instead.
+    const [mine] = await tx
+      .update(processRunSteps)
+      .set({ status: "waiting" })
+      .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "running")))
+      .returning({ id: processRunSteps.id });
+    if (!mine) throw new StepError("process.step_timeout", "The step ran past its limit", true);
     const { row: item } = await enqueueDecision(tx, {
       ...fromProcessAsk({
         workspaceId: run.workspaceId,
@@ -1430,10 +1506,7 @@ async function gateEffect(
         preview: decision.preview,
       },
     });
-    await tx
-      .update(processRunSteps)
-      .set({ status: "waiting", decisionItemId: item.id })
-      .where(eq(processRunSteps.id, row.id));
+    await tx.update(processRunSteps).set({ decisionItemId: item.id }).where(eq(processRunSteps.id, row.id));
     await tx
       .update(processRuns)
       .set({
@@ -1444,7 +1517,7 @@ async function gateEffect(
       })
       .where(and(eq(processRuns.id, run.id), notInArray(processRuns.status, [...TERMINAL])));
   });
-  return false;
+  return null;
 }
 
 type KeyOutput = { content: string; isError: boolean };
@@ -1486,7 +1559,8 @@ async function connectorEffect(
 ): Promise<KindResult> {
   const port = cfg.executors.connector;
   if (!port) throw missing("connector runner");
-  if (!(await gateEffect(deps, cfg, run, step, row, ctx, risk))) return "waiting";
+  const call = await gateEffect(deps, cfg, run, step, row, ctx, risk);
+  if (!call) return "waiting";
   const { db } = deps;
   const key = effectKeyOf(run, step);
   const tool = `${step.config.service}.${step.config.action}`;
@@ -1513,7 +1587,7 @@ async function connectorEffect(
       ...ctx,
       service: step.config.service,
       action: step.config.action,
-      effect: step.config.effect,
+      effect: call.effect,
       input: step.config.input ?? {},
       idempotencyKey: key,
     });

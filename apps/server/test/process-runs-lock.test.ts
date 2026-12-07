@@ -81,6 +81,18 @@ async function seed(db: Db, tag: string): Promise<World> {
   const { workspaceId: ws } = await createWorkspace(db, { name: "Ops", context: "", user });
   const sector = newId("sec");
   await db.insert(schema.sectors).values({ id: sector, workspaceId: ws, name: "Finance", slug: "finance" });
+  // The sector may reach Slack: these tests are about durability, not the allowlist.
+  const conn = newId("conn");
+  await db
+    .insert(schema.connections)
+    .values({ id: conn, workspaceId: ws, connector: "slack", label: "slack", authKind: "none" });
+  await db.insert(schema.sectorGrants).values({
+    id: newId("sgr"),
+    workspaceId: ws,
+    sectorId: sector,
+    resourceKind: "connection",
+    resourceId: conn,
+  });
   return { db, ws, sector, me: { workspaceId: ws, userId: user.id, role: "owner", handle: "ana" } };
 }
 
@@ -284,13 +296,7 @@ async function durableServer(
   url: string,
   opts: Omit<ProcessMotorOptions, "budget">,
 ): Promise<Omit<Durable, "w">> {
-  // Every outside destination is allowed here: these tests are about durability, not the allowlist.
-  const motor = new ProcessMotor(getDurableDeps, {
-    budget,
-    sweepEveryMs: 0,
-    effects: { destinationAllowed: async () => true },
-    ...opts,
-  });
+  const motor = new ProcessMotor(getDurableDeps, { budget, sweepEveryMs: 0, ...opts });
   motor.register();
   const server = await startTestServer({ env: { DATABASE_URL: url }, engine: "dbos" });
   await motor.start();

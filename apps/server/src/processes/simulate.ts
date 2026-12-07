@@ -6,8 +6,10 @@
 //   carries the outcome the source produced (a verdict, a choice, `timeout`) or has no label and the source went the
 //   main way. Out of a check or a person's decision (`business_ci`, `debate_check`, `wait_decision`) the main way is
 //   only a yes (`approved`, `approve`); a `timeout` never takes an unlabeled edge. A step none of whose incoming
-//   edges were taken is skipped, and so are the steps that only it leads to.
-// - The step's context: the run's input plus the outputs of the steps it declares it reads.
+//   edges were taken is skipped, and so are the steps that only it leads to. After a check's no, whatever its yes
+//   edges lead to is skipped too, even when another edge reaches it, unless the edge the no took leads there.
+// - The step's context: the run's input plus the outputs of the steps it declares it reads (a `business_ci` step
+//   that declares none reads every step before it).
 // - The default `deterministic_code` evaluator: the source is a JSON template, parsed and never run. A string
 //   `"$.input.amount"` reads the context, and an object with one `$`-operator (`{"$gt": [a, b]}`) computes a value.
 //   Every evaluation counts against a fixed budget, and every value it reads or builds against a byte budget, so a
@@ -102,16 +104,56 @@ export function followsUnlabeled(kind: ProcessStep["kind"] | undefined, outcome:
 export const checkRouted = (spec: ProcessSpec, step: ProcessStep, outcome: string | null) =>
   !isCheck(step) || isAffirmative(outcome) || (outcome !== null && hasEdgeFor(spec, step.id, outcome));
 
+/** `from` and every step after it. */
+function reach(spec: ProcessSpec, from: readonly string[]): Set<string> {
+  const seen = new Set<string>();
+  const queue = [...from];
+  while (queue.length > 0) {
+    const id = queue.shift() as string;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    for (const e of spec.edges) if (e.from === id) queue.push(e.to);
+  }
+  return seen;
+}
+
+/**
+ * The steps a check's no closes: everything its untaken yes edges lead to, unless the edge it did take leads there
+ * too. A second way in (`prep → send` beside `ask → send`, or `ci → mid → send` beside `prep → send`) can't run what
+ * the check refused, while a join after the branch the no took still runs.
+ */
+function refused(spec: ProcessSpec, known: ReadonlyMap<string, StepState>): Set<string> {
+  const out = new Set<string>();
+  for (const step of spec.steps) {
+    const s = known.get(step.id);
+    if (!isCheck(step) || s?.status !== "succeeded" || isAffirmative(s.outcome)) continue;
+    const from = spec.edges.filter((e) => e.from === step.id);
+    const yes = from.filter((e) => e.when === undefined || isAffirmative(e.when)).map((e) => e.to);
+    const kept = reach(
+      spec,
+      from.filter((e) => e.when !== undefined && e.when === s.outcome).map((e) => e.to),
+    );
+    for (const id of reach(spec, yes)) if (!kept.has(id)) out.add(id);
+  }
+  return out;
+}
+
 /** Picks the next step of a valid spec. Settled steps keep their state; the caller records the skips. */
 export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>): WalkResult {
   const kindOf = new Map(spec.steps.map((s) => [s.id, s.kind]));
   const known = new Map(states);
+  const closed = refused(spec, known);
   const skipped: string[] = [];
   let ready: ProcessStep | null = null;
   for (const step of topoOrder(spec)) {
     if (known.has(step.id)) continue;
     if (step.id === spec.entry) {
       ready ??= step;
+      continue;
+    }
+    if (closed.has(step.id)) {
+      skipped.push(step.id);
+      known.set(step.id, { status: "skipped", outcome: null });
       continue;
     }
     const incoming = spec.edges.filter((e) => e.to === step.id);
@@ -142,14 +184,36 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
 export const hasEdgeFor = (spec: ProcessSpec, stepId: string, outcome: string) =>
   spec.edges.some((e) => e.from === stepId && e.when === outcome);
 
-/** The data a step reads: the run's input and the outputs of the steps its context names. */
+/** The steps that lead to `stepId`, nearest last (walk order), so a nearer step's number wins in `factsOf`. */
+function upstreamOf(spec: ProcessSpec, stepId: string): string[] {
+  const seen = new Set<string>();
+  const queue = [stepId];
+  while (queue.length > 0) {
+    const id = queue.shift() as string;
+    for (const e of spec.edges)
+      if (e.to === id && !seen.has(e.from)) {
+        seen.add(e.from);
+        queue.push(e.from);
+      }
+  }
+  return topoOrder(spec)
+    .filter((s) => seen.has(s.id))
+    .map((s) => s.id);
+}
+
+/**
+ * The data a step reads: the run's input and the outputs of the steps its context names. A `business_ci` step that
+ * names none reads every step before it, so its rules see the numbers the run computed, not only its input.
+ */
 export function contextOf(
+  spec: ProcessSpec,
   step: ProcessStep,
   input: Record<string, unknown>,
   outputs: ReadonlyMap<string, Record<string, unknown>>,
 ): { input: Record<string, unknown>; steps: Record<string, Record<string, unknown>> } {
   const steps: Record<string, Record<string, unknown>> = {};
-  for (const id of step.context?.steps ?? []) {
+  const reads = step.context?.steps ?? (step.kind === "business_ci" ? upstreamOf(spec, step.id) : []);
+  for (const id of reads) {
     const out = outputs.get(id);
     if (out)
       Object.defineProperty(steps, id, { value: out, enumerable: true, writable: true, configurable: true });
@@ -371,6 +435,8 @@ export interface EffectContext {
 
 const SECRET_KEY = /(pass(word)?|secret|token|api[_-]?key|auth|credential|cookie|session|private[_-]?key)/i;
 const PREVIEW_CHARS = 2_000;
+/** What a cut list or object says about the part the card leaves out. */
+const more = (n: number) => `+${n} more`;
 
 /** The input as an approver reads it: secrets hidden, long text cut, the whole bounded. */
 export function inputSummary(input: Record<string, unknown>): string {
@@ -378,13 +444,25 @@ export function inputSummary(input: Record<string, unknown>): string {
   const clean = (v: unknown, depth: number): unknown => {
     if (--nodes < 0) return "…";
     if (typeof v === "string") return v.length > 300 ? `${v.slice(0, 300)}…` : v;
-    if (Array.isArray(v)) return depth > 3 ? "[…]" : v.slice(0, 20).map((i) => clean(i, depth + 1));
+    if (Array.isArray(v)) {
+      if (depth > 3) return "[…]";
+      const shown = v.slice(0, 20).map((i) => clean(i, depth + 1));
+      return v.length > 20 ? [...shown, more(v.length - 20)] : shown;
+    }
     if (v && typeof v === "object") {
       if (depth > 3) return "{…}";
       const out: Record<string, unknown> = {};
-      for (const [k, i] of Object.entries(v).slice(0, 30))
+      const entries = Object.entries(v);
+      for (const [k, i] of entries.slice(0, 30))
         Object.defineProperty(out, k, {
           value: SECRET_KEY.test(k) ? "[redacted]" : clean(i, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      if (entries.length > 30)
+        Object.defineProperty(out, "…", {
+          value: more(entries.length - 30),
           enumerable: true,
           writable: true,
           configurable: true,
@@ -404,8 +482,12 @@ function recipientsOf(input: Record<string, unknown>): string[] {
     const v = input[k];
     for (const r of Array.isArray(v) ? v : [v]) if (typeof r === "string" && r) out.push(r.slice(0, 200));
   }
-  return out.slice(0, 20);
+  return out.length > 20 ? [...out.slice(0, 20), more(out.length - 20)] : out;
 }
+
+type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>;
+const isEffect = (s: ProcessStep): s is EffectStep =>
+  s.kind === "connector_action" || s.kind === "mutate_workspace";
 
 /** A connector call or a workspace write as the effect gate sees it, with what the approver is shown. */
 export function effectCall(
@@ -425,7 +507,9 @@ export function effectCall(
     const { service, action, effect: declared } = step.config;
     const input = step.config.input ?? {};
     const tool = `${service}.${action}`;
-    const effect = stricter(declared, ec.serverEffect ?? classifyConnectorAction(service, action));
+    // The server's class may call a read K0, but never goes under the spec's class or a sensitive name's K3.
+    const server = ec.serverEffect ?? classifyConnectorAction(service, action);
+    const effect = stricter(stricter(declared, server), SENSITIVE_TOOL.test(tool) ? "K3" : "K0");
     // A read from outside brings untrusted content in (flag A); anything else acts outside.
     if (effect === "K0")
       return {
@@ -476,11 +560,14 @@ export interface Provenance {
 export function riskOf(
   run: { trigger: string } & Partial<Provenance>,
   done: readonly ProcessStep[] = [],
+  /** What the server knew about each effect that ran (its class), as the gate saw it then. */
+  contextFor: (step: EffectStep) => EffectContext = () => ({}),
 ): RiskTracker {
   const risk = new RiskTracker();
   if (run.untrusted || run.trigger === "desk")
     risk.raise({ flag: "A", source: run.source ?? run.trigger } satisfies RiskReason);
-  for (const step of done) raiseAfter(risk, step);
+  for (const step of done)
+    raiseAfter(risk, step, isEffect(step) ? effectCall(step, contextFor(step)) : undefined);
   return risk;
 }
 
@@ -529,10 +616,6 @@ export function factsOf(
   return facts;
 }
 
-type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>;
-const isEffect = (s: ProcessStep): s is EffectStep =>
-  s.kind === "connector_action" || s.kind === "mutate_workspace";
-
 /** The effect steps a `business_ci` step gates: what its yes leads to (unlabeled or approved edges) and after. */
 export function gatedEffects(spec: ProcessSpec, stepId: string): EffectStep[] {
   const byId = new Map(spec.steps.map((s) => [s.id, s]));
@@ -557,10 +640,15 @@ const redact = (f: BusinessCIFinding, restricted: ReadonlySet<string>): CiFindin
     ? { outcome: f.outcome, message: RESTRICTED_FINDING, policyId: null, ruleId: null }
     : { outcome: f.outcome, message: f.message, policyId: f.policyId, ruleId: f.ruleId };
 
-/** The deterministic stage of `policies` on each call; the worst outcome wins, restricted pages' findings hidden. */
+type FactScope = Parameters<typeof factsOf>[0];
+
+/**
+ * The deterministic stage of `policies` on each call, each read with its own input's numbers over the context's
+ * (`factsOf(ctx, [call.input])`); the worst outcome wins, restricted pages' findings hidden.
+ */
 export function policyVerdict(input: {
   calls: readonly GateCall[];
-  facts: Readonly<Record<string, number>>;
+  ctx: FactScope;
   policies: readonly ScopedPolicy[];
   risk: RunRisk;
 }): { outcome: BusinessCIOutcome; findings: CiFinding[]; semanticPending: boolean } {
@@ -570,9 +658,11 @@ export function policyVerdict(input: {
   const seen = new Set<string>();
   let semanticPending = false;
   for (const call of input.calls) {
+    const own =
+      typeof call.input === "object" && call.input !== null ? [call.input as Record<string, unknown>] : [];
     const v = evaluateDeterministicPolicies({
       run: input.risk,
-      action: { ...call, facts: input.facts },
+      action: { ...call, facts: factsOf(input.ctx, own) },
       policies: input.policies,
     });
     outcomes.push(v.outcome);
@@ -630,7 +720,7 @@ export function businessCiVerdict(
   if (usable.length > 0 || findings.length === 0) {
     const verdict = policyVerdict({
       calls: calls.length > 0 ? calls : [noEffect(step)],
-      facts: factsOf(ctx),
+      ctx,
       policies: usable,
       risk,
     });
@@ -711,7 +801,7 @@ export function simulateProcess(sim: SimulationInput): Simulation {
     }
     if (!next.ready) break;
     const step = next.ready;
-    const ctx = contextOf(step, input, outputs);
+    const ctx = contextOf(spec, step, input, outputs);
     let output: Record<string, unknown> = {};
     let error: string | null = null;
     try {
@@ -786,7 +876,7 @@ function simulateStep(
       if (visible.length > 0) {
         const v = policyVerdict({
           calls: [call],
-          facts: factsOf(ctx, [call.input as Record<string, unknown>]),
+          ctx,
           policies: visible,
           risk,
         });

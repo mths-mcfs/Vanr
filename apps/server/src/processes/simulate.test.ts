@@ -2,7 +2,7 @@
 // bounds, and `wouldDo` with the effect gate's decision for each write.
 import { describe, expect, test } from "bun:test";
 import { type ProcessSpec, validateProcessSpec } from "@vanr/engine/process-spec";
-import { evaluateTemplate, simulateProcess, TemplateError, walk } from "./simulate";
+import { effectCall, evaluateTemplate, inputSummary, simulateProcess, TemplateError, walk } from "./simulate";
 
 function valid(spec: unknown): ProcessSpec {
   const r = validateProcessSpec(spec);
@@ -315,5 +315,220 @@ describe("the walk and the evaluator", () => {
     expect(() => evaluateTemplate("return process.exit(1)", {})).toThrow(TemplateError);
     const wide = JSON.stringify({ xs: Array.from({ length: 20_000 }, () => 1) });
     expect(() => evaluateTemplate(wide, {})).toThrow("computes too much");
+  });
+});
+
+// ---- Round 3 regressions ----
+
+const spec = (entry: string, steps: unknown[], edges: unknown[]) =>
+  valid({ version: 1, name: "P", triggers: [{ kind: "manual" }], entry, steps, edges });
+const code = (id: string, out: unknown) => ({
+  id,
+  title: id,
+  kind: "deterministic_code",
+  config: { source: JSON.stringify(out) },
+});
+const discount = {
+  id: "pg_discount",
+  spec: {
+    version: 1,
+    rules: [
+      {
+        kind: "compare",
+        id: "cap",
+        left: { fact: "discount_pct" },
+        op: "<=",
+        right: { value: 10 },
+        message: "Discounts up to 10%",
+      },
+    ],
+  },
+};
+const statuses = (sim: ReturnType<typeof simulateProcess>) =>
+  Object.fromEntries(sim.steps.map((s) => [s.stepId, s.status]));
+
+describe("Business CI reads the action it gates (A15)", () => {
+  const gated = (pct: number) =>
+    spec(
+      "ci",
+      [
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Discount", policyPageIds: ["pg_discount"] },
+        },
+        {
+          id: "disc",
+          title: "Apply",
+          kind: "connector_action",
+          config: {
+            service: "hubspot",
+            action: "apply_discount",
+            effect: "K2",
+            input: { discount_pct: pct },
+          },
+        },
+      ],
+      [{ from: "ci", to: "disc" }],
+    );
+
+  test("the action's 50 is blocked whatever the input says; its 5 passes with no input", () => {
+    const high = simulateProcess({ spec: gated(50), input: { discount_pct: 5 }, policies: [discount] });
+    expect(high.status).toBe("failed");
+    expect(high.steps.find((s) => s.stepId === "ci")?.outcome).toBe("blocked");
+    expect(high.wouldDo).toEqual([]);
+    const low = simulateProcess({ spec: gated(5), input: {}, policies: [discount] });
+    expect(low.steps.find((s) => s.stepId === "ci")?.outcome).toBe("approved");
+    expect(low.wouldDo.map((w) => w.tool)).toEqual(["hubspot.apply_discount"]);
+  });
+
+  test("a check that names no step still reads the steps before it over the input", () => {
+    const s = spec(
+      "calc",
+      [
+        code("calc", { amount: 5000 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_cap"] },
+        },
+        code("after", { ok: true }),
+      ],
+      [
+        { from: "calc", to: "ci" },
+        { from: "ci", to: "after" },
+      ],
+    );
+    const sim = simulateProcess({ spec: s, input: { amount: 1 }, policies: [policy] });
+    expect(sim.status).toBe("failed");
+    expect(sim.steps.find((x) => x.stepId === "ci")?.outcome).toBe("blocked");
+  });
+});
+
+describe("a no closes its yes path, whatever other edge reaches it (A16)", () => {
+  const post = (id: string) => ({
+    id,
+    title: id,
+    kind: "connector_action",
+    config: { service: "slack", action: "post", effect: "K2" },
+  });
+
+  test("a reject never sends through prep → send", () => {
+    const s = spec(
+      "prep",
+      [
+        code("prep", { ok: true }),
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Send?", timeoutMs: 60_000 } },
+        post("send"),
+        code("notify", { sorry: true }),
+      ],
+      [
+        { from: "prep", to: "ask" },
+        { from: "prep", to: "send" },
+        { from: "ask", to: "send" },
+        { from: "ask", to: "notify", when: "reject" },
+      ],
+    );
+    const no = simulateProcess({
+      spec: s,
+      input: {},
+      answers: { ask: "reject" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(no)).toEqual({
+      prep: "succeeded",
+      ask: "succeeded",
+      notify: "succeeded",
+      send: "skipped",
+    });
+    expect(no.wouldDo).toEqual([]);
+    const yes = simulateProcess({ spec: s, input: {}, allowedServices: ["slack"] });
+    expect(statuses(yes)).toMatchObject({ send: "succeeded", notify: "skipped" });
+  });
+
+  test("a blocked check never sends through ci → mid → send beside prep → send", () => {
+    const s = spec(
+      "prep",
+      [
+        code("prep", { amount: 500 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_cap"] },
+        },
+        code("mid", { ok: true }),
+        post("send"),
+        code("stop", { held: true }),
+      ],
+      [
+        { from: "prep", to: "ci" },
+        { from: "ci", to: "mid" },
+        { from: "mid", to: "send" },
+        { from: "prep", to: "send" },
+        { from: "ci", to: "stop", when: "blocked" },
+      ],
+    );
+    const sim = simulateProcess({ spec: s, input: {}, policies: [policy], allowedServices: ["slack"] });
+    expect(statuses(sim)).toEqual({
+      prep: "succeeded",
+      ci: "succeeded",
+      stop: "succeeded",
+      mid: "skipped",
+      send: "skipped",
+    });
+    expect(sim.wouldDo).toEqual([]);
+  });
+
+  test("a join after the branch the no took still runs", () => {
+    const s = spec(
+      "ask",
+      [
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Go?", timeoutMs: 60_000 } },
+        code("yes", { y: 1 }),
+        code("no", { n: 1 }),
+        code("end", { done: true }),
+      ],
+      [
+        { from: "ask", to: "yes" },
+        { from: "ask", to: "no", when: "reject" },
+        { from: "yes", to: "end" },
+        { from: "no", to: "end" },
+      ],
+    );
+    const sim = simulateProcess({ spec: s, input: {}, answers: { ask: "reject" } });
+    expect(statuses(sim)).toEqual({ ask: "succeeded", no: "succeeded", yes: "skipped", end: "succeeded" });
+  });
+});
+
+describe("the approval card and the server's class (A19, A21)", () => {
+  test("a cut list, object or recipient list says how much it left out", () => {
+    const many = Array.from({ length: 23 }, (_, i) => `u${i}@x.com`);
+    const wide = Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`k${i}`, i]));
+    expect(inputSummary({ list: many })).toContain('"+3 more"');
+    expect(inputSummary(wide)).toContain('"+3 more"');
+    const call = effectCall({
+      id: "m",
+      title: "Mail",
+      kind: "connector_action",
+      config: { service: "gmail", action: "send", effect: "K3", input: { to: many } },
+    });
+    const recipients = (call.preview as { recipients: string[] }).recipients;
+    expect(recipients).toHaveLength(21);
+    expect(recipients.at(-1)).toBe("+3 more");
+  });
+
+  test("a K0 from the server keeps a sensitive name at K3 and never goes under the spec", () => {
+    const step = (service: string, action: string, effect: "K0" | "K2") => ({
+      id: "s",
+      title: "S",
+      kind: "connector_action" as const,
+      config: { service, action, effect },
+    });
+    expect(effectCall(step("bank", "transfer", "K0"), { serverEffect: "K0" }).effect).toBe("K3");
+    expect(effectCall(step("crm", "update", "K2"), { serverEffect: "K0" }).effect).toBe("K2");
+    expect(effectCall(step("gmail", "list", "K0"), { serverEffect: "K0" }).effect).toBe("K0");
   });
 });

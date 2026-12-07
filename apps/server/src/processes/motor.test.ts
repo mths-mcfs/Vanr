@@ -1425,3 +1425,378 @@ describe("waits: expiry, the kill switch before a wait (G5, G6)", () => {
     expect(items).toEqual([]);
   });
 });
+
+// ---- Round 3 regressions ----
+
+async function decisionOfStep(runId: string, stepId: string) {
+  const [step] = (await stepsOf(runId)).filter((s) => s.stepId === stepId && s.decisionItemId);
+  const [item] = await deps.db
+    .select()
+    .from(decisionItems)
+    .where(eq(decisionItems.id, step?.decisionItemId ?? ""));
+  return item;
+}
+
+describe("Business CI reads the action it gates and the steps before it (A15)", () => {
+  const discountSpec = (pct: number) => ({
+    entry: "ci",
+    steps: [
+      {
+        id: "ci",
+        title: "CI",
+        kind: "business_ci" as const,
+        config: { action: "Discount", policyPageIds: ["pg_discount"] },
+      },
+      {
+        id: "disc",
+        title: "Apply the discount",
+        kind: "connector_action" as const,
+        config: {
+          service: "hubspot",
+          action: "apply_discount",
+          effect: "K2" as const,
+          input: { discount_pct: pct },
+        },
+      },
+    ],
+    edges: [{ from: "ci", to: "disc" }],
+  });
+
+  test("the action's 50 is blocked even when the input says 5; the action's 5 passes with no input", async () => {
+    await policyPage("pg_discount", {
+      version: 1,
+      rules: [
+        {
+          kind: "compare",
+          id: "cap",
+          left: { fact: "discount_pct" },
+          op: "<=",
+          right: { value: 10 },
+          message: "Discounts up to 10%",
+        },
+      ],
+    });
+    const high = await published(discountSpec(50));
+    const id = runId(await launch(high, { input: { discount_pct: 5 } }));
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).errorCode).toBe("business_ci.blocked");
+    expect(calls).toEqual([]);
+    const low = await published(discountSpec(5));
+    const id2 = runId(await launch(low));
+    // The check passes; the ungranted HubSpot destination then waits for a person.
+    await until(async () => (await runOf(id2)).wait?.kind === "decision");
+    const [ci] = (await stepsOf(id2)).filter((s) => s.stepId === "ci");
+    expect(ci?.output?.outcome).toBe("approved");
+    await motor.cancel({ id: id2, workspaceId: ws }, null);
+  });
+
+  test("a check that names no step reads a prior step's 5000 over the input's 1", async () => {
+    const pid = await published({
+      entry: "calc",
+      steps: [
+        code("calc", { amount: 5000 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_refunds"] },
+        },
+        post(),
+      ],
+      edges: [
+        { from: "calc", to: "ci" },
+        { from: "ci", to: "mail" },
+      ],
+    });
+    const id = runId(await launch(pid, { input: { amount: 1 } }));
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).errorCode).toBe("business_ci.blocked");
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("a no closes its yes path in a live run, whatever other edge reaches it (A16)", () => {
+  test("a reject never sends through prep → send", async () => {
+    const pid = await published({
+      entry: "prep",
+      steps: [
+        code("prep", { ok: true }),
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Send?", timeoutMs: 60_000 } },
+        post("send"),
+        code("notify", { sorry: true }),
+      ],
+      edges: [
+        { from: "prep", to: "ask" },
+        { from: "prep", to: "send" },
+        { from: "ask", to: "send" },
+        { from: "ask", to: "notify", when: "reject" },
+      ],
+    });
+    const id = runId(await launch(pid));
+    await resolveWait(id, "resolved", "reject");
+    await until(async () => (await runOf(id)).status === "succeeded");
+    const steps = Object.fromEntries((await stepsOf(id)).map((s) => [s.stepId, s.status]));
+    expect(steps).toEqual({ prep: "succeeded", ask: "succeeded", notify: "succeeded", send: "skipped" });
+    expect(calls).toEqual([]);
+  });
+
+  test("a blocked check never sends through ci → mid → send beside prep → send", async () => {
+    const pid = await published({
+      entry: "prep",
+      steps: [
+        code("prep", { amount: 500 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_refunds"] },
+        },
+        code("mid", { ok: true }),
+        post("send"),
+        code("stop", { held: true }),
+      ],
+      edges: [
+        { from: "prep", to: "ci" },
+        { from: "ci", to: "mid" },
+        { from: "mid", to: "send" },
+        { from: "prep", to: "send" },
+        { from: "ci", to: "stop", when: "blocked" },
+      ],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "succeeded");
+    const steps = Object.fromEntries((await stepsOf(id)).map((s) => [s.stepId, s.status]));
+    expect(steps).toEqual({
+      prep: "succeeded",
+      ci: "succeeded",
+      stop: "succeeded",
+      mid: "skipped",
+      send: "skipped",
+    });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("provenance and grants fail closed (A17, A18)", () => {
+  test("deleting the webhook routine while its run waits keeps flag A: the post stops on the rule of two", async () => {
+    const routineId = newId("rtn");
+    await deps.db.insert(schema.routines).values({
+      id: routineId,
+      workspaceId: ws,
+      name: "Hook",
+      prompt: "p",
+      agentId,
+      target: {},
+      trigger: { kind: "webhook" },
+      createdBy: ana.id,
+    });
+    const fire = newId("rex");
+    await deps.db
+      .insert(schema.routineExecutions)
+      .values({ id: fire, routineId, at: new Date(), status: "running", trigger: "webhook" });
+    const pid = await published({
+      entry: "ask",
+      steps: [
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Go?", timeoutMs: 60_000 } },
+        { id: "read", title: "Read", kind: "query_base", config: { baseId: "base_orders" } },
+        post(),
+      ],
+      edges: [
+        { from: "ask", to: "read" },
+        { from: "read", to: "mail" },
+      ],
+    });
+    const id = runId(await launch(pid, { trigger: "routine", routineId, routineExecutionId: fire }));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    await deps.db.delete(schema.routines).where(eq(schema.routines.id, routineId));
+    await resolveWait(id, "resolved", "approve");
+    await until(
+      async () => (await runOf(id)).wait?.kind === "decision" && (await runOf(id)).wait?.stepId === "mail",
+    );
+    const item = await decisionOfStep(id, "mail");
+    expect(item?.payload.reason).toBe("rule_of_two");
+    expect(item?.payload.flags).toEqual(["A", "B", "C"]);
+    expect(calls).toEqual(["query:base_orders"]);
+    await motor.cancel({ id, workspaceId: ws }, null);
+  });
+
+  test("a read-only grant is no destination for a write: the K2 update asks", async () => {
+    await deps.db
+      .insert(schema.connections)
+      .values({ id: "conn_crm", workspaceId: ws, connector: "crm", label: "crm", authKind: "none" });
+    await deps.db.insert(schema.sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId: ws,
+      sectorId: sector,
+      resourceKind: "connection",
+      resourceId: "conn_crm",
+      mode: "read",
+    });
+    const pid = await published({
+      entry: "upd",
+      steps: [{ ...post("upd"), config: { service: "crm", action: "update_contact", effect: "K2" } }],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    expect((await decisionOfStep(id, "upd"))?.payload.reason).toBe("destination_not_allowed");
+    expect(calls).toEqual([]);
+    await motor.cancel({ id, workspaceId: ws }, null);
+  });
+});
+
+describe("the effects port only makes the gate stricter (G9, A20, A21, G11)", () => {
+  const seen: { tool: string; effect: string; flags: string[] }[] = [];
+  const strictPort = async () => {
+    seen.length = 0;
+    await swapMotor({
+      executors: {
+        ...executors,
+        connector: {
+          async execute(ctx) {
+            seen.push({
+              tool: `${ctx.service}.${ctx.action}`,
+              effect: ctx.effect,
+              flags: [...ctx.risk.flags],
+            });
+            return { output: { sent: true } };
+          },
+        },
+      },
+      effects: {
+        classify: async ({ service, action }) =>
+          `${service}.${action}` === "gmail.list" || `${service}.${action}` === "bank.transfer" ? "K0" : null,
+        destinationAllowed: async () => true,
+      },
+    });
+  };
+
+  test("a server-K0 outside read raises A, so a Base read and a post stop on the rule of two", async () => {
+    await strictPort();
+    const pid = await published({
+      entry: "list",
+      steps: [
+        { ...post("list"), config: { service: "gmail", action: "list", effect: "K0" } },
+        { id: "read", title: "Read", kind: "query_base", config: { baseId: "base_orders" } },
+        post(),
+      ],
+      edges: [
+        { from: "list", to: "read" },
+        { from: "read", to: "mail" },
+      ],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    const item = await decisionOfStep(id, "mail");
+    expect(item?.payload.reason).toBe("rule_of_two");
+    expect(item?.payload.flags).toEqual(["A", "B", "C"]);
+    expect(seen).toEqual([{ tool: "gmail.list", effect: "K0", flags: [] }]);
+    await motor.cancel({ id, workspaceId: ws }, null);
+  });
+
+  test("a server K0 keeps a transfer at K3, and the connector gets the gate's class once approved", async () => {
+    await strictPort();
+    await deps.db
+      .insert(schema.connections)
+      .values({ id: "conn_bank", workspaceId: ws, connector: "bank", label: "bank", authKind: "none" });
+    await deps.db.insert(schema.sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId: ws,
+      sectorId: sector,
+      resourceKind: "connection",
+      resourceId: "conn_bank",
+    });
+    const pid = await published({
+      entry: "pay",
+      steps: [{ ...post("pay"), config: { service: "bank", action: "transfer", effect: "K0" } }],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    const item = await decisionOfStep(id, "pay");
+    expect(item?.effect).toBe("K3");
+    expect(item?.payload.reason).toBe("irreversible");
+    expect(seen).toEqual([]);
+    await resolveWait(id, "resolved", "approve");
+    await until(async () => (await runOf(id)).status === "succeeded");
+    expect(seen.map((s) => s.effect)).toEqual(["K3"]);
+  });
+
+  test("a port that allows an ungranted destination still asks", async () => {
+    await strictPort();
+    const pid = await published({
+      entry: "post",
+      steps: [{ ...post("post"), config: { service: "teams", action: "post", effect: "K2" } }],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    expect((await decisionOfStep(id, "post"))?.payload.reason).toBe("destination_not_allowed");
+    expect(seen).toEqual([]);
+    await motor.cancel({ id, workspaceId: ws }, null);
+  });
+
+  test("a run resumed into a decision wait no longer shows the pause's error", async () => {
+    const pid = await published({
+      entry: "w",
+      steps: [
+        { id: "w", title: "W", kind: "wait_event", config: { event: "issue.created", timeoutMs: 60_000 } },
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Go?", timeoutMs: 60_000 } },
+      ],
+      edges: [{ from: "w", to: "ask" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    await deps.db.update(processes).set({ status: "paused" }).where(eq(processes.id, pid));
+    await motor.wake(id, "event", { eventType: "issue.created", payload: {} });
+    await until(async () => (await runOf(id)).status === "paused");
+    await deps.db.update(processes).set({ status: "active" }).where(eq(processes.id, pid));
+    await motor.resume({ id, workspaceId: ws });
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    const run = await runOf(id);
+    expect([run.status, run.error, run.errorCode]).toEqual(["waiting", null, null]);
+    await motor.cancel({ id, workspaceId: ws }, null);
+  });
+});
+
+describe("a timeout while the gate asks opens one decision (G10)", () => {
+  test("the timed-out attempt stays failed and opens nothing; the next attempt asks once", async () => {
+    let asked = 0;
+    await swapMotor({
+      effects: {
+        approval: async () => {
+          asked++;
+          if (asked === 1) await Bun.sleep(400);
+          return "ask";
+        },
+      },
+    });
+    const pid = await published({
+      entry: "mail",
+      steps: [{ ...post(), caps: { timeoutMs: 200, maxAttempts: 2 } }],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "decision", 10_000);
+    // The first attempt's port answers after its timeout and after the second attempt asked.
+    await until(async () => asked >= 2);
+    await Bun.sleep(500);
+    const items = await deps.db.select().from(decisionItems).where(eq(decisionItems.processRunId, id));
+    expect(items.map((i) => i.status)).toEqual(["pending"]);
+    const steps = (await stepsOf(id)).sort((a, b) => a.attempt - b.attempt);
+    expect(steps.map((s) => [s.attempt, s.status])).toEqual([
+      [1, "failed"],
+      [2, "waiting"],
+    ]);
+    expect(steps[1]?.decisionItemId).toBe(items[0]?.id ?? "");
+    expect(calls).toEqual([]);
+    await motor.cancel({ id, workspaceId: ws }, null);
+  });
+});
+
+test("redactSecrets hides a ?key= query, a bare JWT and a webhook secret (A13)", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+  expect(redactSecrets(`GET https://x.com/v1?key=AIzaSyA123&q=1 token ${jwt} whsec_abcDEF123456`)).toBe(
+    "GET https://x.com/v1?key=[redacted]&q=1 token [redacted] [redacted]",
+  );
+});
