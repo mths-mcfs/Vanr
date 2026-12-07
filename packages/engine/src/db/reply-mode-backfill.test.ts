@@ -32,23 +32,15 @@ test("the backfill turns the legacy auto answer into the auto mode, and a new me
     before(dir);
     const db = drizzle({ client, schema });
     await migrate(db, { migrationsFolder: dir });
-    const { workspaces, agents, channels, channelMemberships } = schema;
-    await db.insert(workspaces).values({ id: "w", name: "Garage" });
-    await db.insert(agents).values(
-      ["lia", "rui"].map((handle) => ({
-        id: handle,
-        workspaceId: "w",
-        name: handle,
-        handle,
-        model: "claude-haiku-5-5",
-        ownerUserId: "u",
-        appearance: { color: "blue" as const, eyes: "dot" as const, adornment: "none" as const },
-      })),
-    );
-    await db.insert(channels).values([
-      { id: "general", workspaceId: "w", name: "general" },
-      { id: "dm", workspaceId: "w", name: "dm", kind: "dm", visibility: "private", dmKey: "lia:u" },
-    ]);
+    const { channels, channelMemberships } = schema;
+    // Plain SQL: today's schema has columns these tables only gain in later migrations.
+    await client.exec(`
+      insert into workspaces (id, name) values ('w', 'Garage');
+      insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values
+        ('lia', 'w', 'lia', 'lia', 'claude-haiku-5-5', 'u', '{"color":"blue","eyes":"dot","adornment":"none"}'),
+        ('rui', 'w', 'rui', 'rui', 'claude-haiku-5-5', 'u', '{"color":"blue","eyes":"dot","adornment":"none"}');
+      insert into channels (id, workspace_id, name) values ('general', 'w', 'general');
+      insert into channels (id, workspace_id, name, kind, visibility, dm_key) values ('dm', 'w', 'dm', 'dm', 'private', 'lia:u');`);
     await db.insert(channelMemberships).values([
       // Answering every message in #general, and in its DM (the DM always wrote the old flag on).
       { channelId: "general", memberType: "agent", memberId: "lia", autoAnswer: true },
