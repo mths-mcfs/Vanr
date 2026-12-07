@@ -501,6 +501,168 @@ describe("a no closes its yes path, whatever other edge reaches it (A16)", () =>
     const sim = simulateProcess({ spec: s, input: {}, answers: { ask: "reject" } });
     expect(statuses(sim)).toEqual({ ask: "succeeded", no: "succeeded", yes: "skipped", end: "succeeded" });
   });
+
+  test("a custom-labeled yes edge still blocks a second bypass path when rejected (A22)", () => {
+    const s = spec(
+      "prep",
+      [
+        code("prep", { ok: true }),
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Ship?", timeoutMs: 60_000 } },
+        post("send"),
+        code("notify", { notified: true }),
+      ],
+      [
+        { from: "prep", to: "ask" },
+        { from: "prep", to: "send" },
+        { from: "ask", to: "send", when: "send" },
+        { from: "ask", to: "notify", when: "reject" },
+      ],
+    );
+    const rejected = simulateProcess({
+      spec: s,
+      input: {},
+      answers: { ask: "reject" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(rejected)).toEqual({
+      prep: "succeeded",
+      ask: "succeeded",
+      notify: "succeeded",
+      send: "skipped",
+    });
+    expect(rejected.wouldDo).toEqual([]);
+
+    const sent = simulateProcess({
+      spec: s,
+      input: {},
+      answers: { ask: "send" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(sent)).toEqual({
+      prep: "succeeded",
+      ask: "succeeded",
+      send: "succeeded",
+      notify: "skipped",
+    });
+    expect(sent.wouldDo).toHaveLength(1);
+  });
+
+  test("an unexecuted reject-branch escalation cannot let a bypass path send, while an executed escalation can (A22)", () => {
+    const s = spec(
+      "prep",
+      [
+        code("prep", { ok: true }),
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Go?", timeoutMs: 60_000 } },
+        {
+          id: "triage",
+          title: "Triage",
+          kind: "wait_decision",
+          config: { question: "Escalate?", timeoutMs: 60_000 },
+        },
+        {
+          id: "boss",
+          title: "Boss",
+          kind: "wait_decision",
+          config: { question: "Override?", timeoutMs: 60_000 },
+        },
+        code("drop_log", { dropped: true }),
+        post("send"),
+      ],
+      [
+        { from: "prep", to: "ask" },
+        { from: "prep", to: "send" },
+        { from: "ask", to: "send" },
+        { from: "ask", to: "triage", when: "reject" },
+        { from: "triage", to: "boss", when: "escalate" },
+        { from: "triage", to: "drop_log", when: "drop" },
+        { from: "boss", to: "send" },
+      ],
+    );
+    const dropped = simulateProcess({
+      spec: s,
+      input: {},
+      answers: { ask: "reject", triage: "drop" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(dropped)).toEqual({
+      prep: "succeeded",
+      ask: "succeeded",
+      triage: "succeeded",
+      drop_log: "succeeded",
+      boss: "skipped",
+      send: "skipped",
+    });
+    expect(dropped.wouldDo).toEqual([]);
+
+    const escalated = simulateProcess({
+      spec: s,
+      input: {},
+      answers: { ask: "reject", triage: "escalate", boss: "approve" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(escalated)).toEqual({
+      prep: "succeeded",
+      ask: "succeeded",
+      triage: "succeeded",
+      drop_log: "skipped",
+      boss: "succeeded",
+      send: "succeeded",
+    });
+    expect(escalated.wouldDo).toHaveLength(1);
+  });
+
+  test("a non-numeric action field shadows launch input instead of falling back to it (A23)", () => {
+    const policy = {
+      id: "pg_cap",
+      spec: {
+        version: 1,
+        rules: [
+          {
+            kind: "compare",
+            id: "max-discount",
+            left: { fact: "discount_pct" },
+            op: "<=",
+            right: { value: 10 },
+            message: "Max 10%",
+          },
+        ],
+      },
+    };
+    for (const badValue of ["50", null]) {
+      const s = spec(
+        "ci",
+        [
+          {
+            id: "ci",
+            title: "Check",
+            kind: "business_ci",
+            config: { action: "Discount", policyPageIds: ["pg_cap"] },
+          },
+          {
+            id: "apply",
+            title: "Apply",
+            kind: "connector_action",
+            config: {
+              service: "hubspot",
+              action: "apply_discount",
+              effect: "K2",
+              input: { discount_pct: badValue },
+            },
+          },
+        ],
+        [{ from: "ci", to: "apply" }],
+      );
+      const sim = simulateProcess({
+        spec: s,
+        input: { discount_pct: 5 },
+        policies: [policy],
+        allowedServices: ["hubspot"],
+      });
+      expect(sim.status).toBe("failed");
+      expect(sim.steps.find((st) => st.stepId === "ci")?.output).toMatchObject({ outcome: "gap_evidence" });
+      expect(sim.wouldDo).toEqual([]);
+    }
+  });
 });
 
 describe("the approval card and the server's class (A19, A21)", () => {

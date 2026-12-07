@@ -118,47 +118,33 @@ function reach(spec: ProcessSpec, from: readonly string[]): Set<string> {
 }
 
 /**
- * The steps a check's no closes: everything its untaken yes edges lead to, unless the edge it did take leads there
- * too. A second way in (`prep → send` beside `ask → send`, or `ci → mid → send` beside `prep → send`) can't run what
- * the check refused, while a join after the branch the no took still runs.
+ * Checks whose settled outcome wasn't affirmative: any step reachable from an untaken edge out of one of these
+ * checks can only run if a taken edge reaches it from that check's own executed branch, never through an
+ * unrelated second path (`prep → send` beside `ask → send`, custom-labeled yes edges, or a reject branch whose
+ * escalation never fired).
  */
-function refused(spec: ProcessSpec, known: ReadonlyMap<string, StepState>): Set<string> {
-  const out = new Set<string>();
-  for (const step of spec.steps) {
+function activeRefusals(spec: ProcessSpec, known: ReadonlyMap<string, StepState>) {
+  return spec.steps.flatMap((step) => {
     const s = known.get(step.id);
-    if (!isCheck(step) || s?.status !== "succeeded" || isAffirmative(s.outcome)) continue;
-    const from = spec.edges.filter((e) => e.from === step.id);
-    const yes = from.filter((e) => e.when === undefined || isAffirmative(e.when)).map((e) => e.to);
-    const kept = reach(
-      spec,
-      from.filter((e) => e.when !== undefined && e.when === s.outcome).map((e) => e.to),
-    );
-    for (const id of reach(spec, yes)) if (!kept.has(id)) out.add(id);
-  }
-  return out;
+    if (!isCheck(step) || s?.status !== "succeeded" || isAffirmative(s.outcome)) return [];
+    const untaken = spec.edges
+      .filter((e) => e.from === step.id && (e.when === undefined || e.when !== s.outcome))
+      .map((e) => e.to);
+    return [{ gated: reach(spec, untaken), branch: new Set([step.id]) }];
+  });
 }
 
 /** Picks the next step of a valid spec. Settled steps keep their state; the caller records the skips. */
 export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>): WalkResult {
   const kindOf = new Map(spec.steps.map((s) => [s.id, s.kind]));
   const known = new Map(states);
-  const closed = refused(spec, known);
+  const nos = activeRefusals(spec, known);
   const skipped: string[] = [];
   let ready: ProcessStep | null = null;
   for (const step of topoOrder(spec)) {
-    if (known.has(step.id)) continue;
-    if (step.id === spec.entry) {
-      ready ??= step;
-      continue;
-    }
-    if (closed.has(step.id)) {
-      skipped.push(step.id);
-      known.set(step.id, { status: "skipped", outcome: null });
-      continue;
-    }
     const incoming = spec.edges.filter((e) => e.to === step.id);
     let undecided = false;
-    let taken = false;
+    const takenFrom: string[] = [];
     for (const e of incoming) {
       const from = known.get(e.from);
       if (!settled(from)) {
@@ -167,10 +153,24 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
       }
       if (from?.status !== "succeeded") continue;
       if (e.when === undefined ? followsUnlabeled(kindOf.get(e.from), from.outcome) : e.when === from.outcome)
-        taken = true;
+        takenFrom.push(e.from);
+    }
+    const existing = known.get(step.id);
+    if (existing) {
+      if (existing.status === "succeeded") {
+        for (const n of nos) if (takenFrom.some((f) => n.branch.has(f))) n.branch.add(step.id);
+      }
+      continue;
+    }
+    if (step.id === spec.entry) {
+      ready ??= step;
+      continue;
     }
     if (undecided) continue;
-    if (taken) ready ??= step;
+    const allowed =
+      takenFrom.length > 0 &&
+      nos.every((n) => !n.gated.has(step.id) || takenFrom.some((f) => n.branch.has(f)));
+    if (allowed) ready ??= step;
     else {
       skipped.push(step.id);
       known.set(step.id, { status: "skipped", outcome: null });
@@ -607,8 +607,11 @@ export function factsOf(
 ) {
   const facts: Record<string, number> = {};
   const take = (o: Record<string, unknown>) => {
-    for (const [k, v] of Object.entries(o))
-      if (typeof v === "number" && Number.isFinite(v) && /^[a-z][a-z0-9_.]{0,63}$/.test(k)) facts[k] = v;
+    for (const [k, v] of Object.entries(o)) {
+      if (!/^[a-z][a-z0-9_.]{0,63}$/.test(k)) continue;
+      if (typeof v === "number" && Number.isFinite(v)) facts[k] = v;
+      else delete facts[k];
+    }
   };
   take(ctx.input);
   for (const out of Object.values(ctx.steps)) take(out);
