@@ -1,10 +1,13 @@
 // The workspace's Principal Agent (`agents.is_primary`): naming one on create or edit, handing the role over, the
 // archive giving it up, and an archived agent that still holds the flag not blocking the next one (the unique index
-// covers archived rows too). Only whoever configures the workspace and manages its agents moves the role. On a real
-// Postgres, hand-overs at once all succeed and leave exactly one Principal Agent.
+// covers archived rows too). Only whoever configures the workspace and manages its agents moves the role, and an owner
+// without the admin role can't change who talks to the Principal Agent or where it answers. On a real Postgres,
+// hand-overs at once all succeed and leave exactly one Principal Agent, and an archive racing them never leaves an
+// archived agent holding the role.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
+import { archiveAgent } from "../src/control";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
@@ -22,6 +25,7 @@ function api(server: RunningServer, who: Person, workspaceId: string) {
       who.browser.json(base, "POST", { name: handle, handle, role: "assistant", ...more }),
     patch: (id: string, input: Record<string, unknown>) => who.browser.json(`${base}/${id}`, "PATCH", input),
     archive: (id: string) => who.browser.json(`${base}/${id}`, "DELETE"),
+    channels: (id: string) => who.browser.json(`${base}/${id}/channels`, "PUT", { channels: [] }),
     get: (id: string) => who.browser.json(`${base}/${id}`, "GET"),
     primaries: async () =>
       (
@@ -29,6 +33,19 @@ function api(server: RunningServer, who: Person, workspaceId: string) {
           .select({ id: agents.id })
           .from(agents)
           .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true)))
+      ).map((r) => r.id),
+    archivedHolders: async () =>
+      (
+        await server.deps.db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.workspaceId, workspaceId),
+              eq(agents.isPrimary, true),
+              isNotNull(agents.archivedAt),
+            ),
+          )
       ).map((r) => r.id),
   };
 }
@@ -111,6 +128,52 @@ describe("the Principal Agent", () => {
   );
 
   test(
+    "attack: an owner without the admin role can't change who talks to the Principal Agent or where it answers",
+    async () => {
+      const { ana, beto, as } = await team();
+      const avatar = { color: "red", eyes: "dots", adornment: "none" };
+      const everyone = { mode: "everyone", userIds: [] };
+      const max = await created(await as(ana).create("max", { ownerUserId: beto.user.id, isPrimary: true }));
+      const bia = await created(await as(ana).create("bia", { ownerUserId: beto.user.id }));
+      expect((await as(beto).patch(max, { audience: { mode: "owner", userIds: [] } })).status).toBe(403);
+      expect((await as(beto).channels(max)).status).toBe(403);
+      expect((await as(beto).patch(max, { appearance: avatar })).status).toBe(200);
+      // His other agent stays his to set up; an admin still sets up the Principal Agent.
+      expect((await as(beto).patch(bia, { audience: everyone })).status).toBe(200);
+      expect((await as(beto).channels(bia)).status).toBe(200);
+      expect((await as(ana).patch(max, { audience: everyone })).status).toBe(200);
+      expect((await as(ana).channels(max)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the archive gives the role up in its own transaction: a failure after it and a repeated archive keep none",
+    async () => {
+      const { ana, workspaceId, as } = await team();
+      const a = as(ana);
+      const lia = await created(await a.create("lia", { isPrimary: true }));
+      // Everything after the archive's transaction fails: the flag went with the archive anyway.
+      const broken = {
+        ...server.deps,
+        runtime: {
+          ...server.deps.runtime,
+          activeRuns: () => {
+            throw new Error("after the commit");
+          },
+        },
+      };
+      await expect(archiveAgent(broken, workspaceId, lia, ana.user.id)).rejects.toThrow("after the commit");
+      expect(await a.primaries()).toEqual([]);
+      // An archived agent that still holds the flag gives it up when archived again.
+      await server.deps.db.update(agents).set({ isPrimary: true }).where(eq(agents.id, lia));
+      expect((await a.archive(lia)).status).toBe(204);
+      expect(await a.archivedHolders()).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an agent without its own budget or key is created and edited; it runs on the workspace's",
     async () => {
       const { ana, as } = await team();
@@ -175,6 +238,29 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the Principal Agent on Postgres"
         ...Array(7).fill(201),
       ]);
       expect(await a.primaries()).toHaveLength(1);
+    },
+    2 * SERVER_TEST_MS,
+  );
+
+  test(
+    "archives racing hand-overs and creations never leave an archived agent holding the role",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId } = await seedWorkspace(server, ana, "Bakery");
+      const a = api(server, ana, workspaceId);
+      for (let round = 0; round < 6; round++) {
+        const holder = await created(await a.create(`h${round}`, { isPrimary: true }));
+        const next = await created(await a.create(`n${round}`));
+        const results = await Promise.all([
+          a.archive(holder),
+          a.patch(holder, { isPrimary: true }),
+          a.patch(next, { isPrimary: true }),
+          a.create(`c${round}`, { isPrimary: true }),
+        ]);
+        for (const r of results) expect(r.status).toBeLessThan(500);
+        expect(await a.archivedHolders()).toEqual([]);
+        expect((await a.primaries()).length).toBeLessThanOrEqual(1);
+      }
     },
     2 * SERVER_TEST_MS,
   );

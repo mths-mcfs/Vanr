@@ -13,7 +13,7 @@ import {
 import { type Db, schema } from "@vanr/engine/db";
 import { findModel } from "@vanr/engine/models/catalog";
 import type { BudgetScope } from "@vanr/engine/usage";
-import { and, count, eq, gte, inArray, isNotNull, isNull, ne, notInArray, or, sql, sum } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNull, ne, notInArray, or, sql, sum } from "drizzle-orm";
 import type { Hono } from "hono";
 import { readableChannelsSql } from "./channels";
 import type { AppEnv, WorkspaceMember } from "./context";
@@ -214,21 +214,6 @@ export async function takePrincipal(tx: Db, workspaceId: string, agentId: string
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), isNull(agents.archivedAt)))
     .returning({ id: agents.id });
   if (!taken) throw conflict("agent.archived", "This agent was archived");
-}
-
-/** An archived agent is no one's Principal Agent: the archive takes the flag off, so the workspace has none. */
-export async function dropArchivedPrincipal(db: Db, workspaceId: string, agentId: string) {
-  await db
-    .update(agents)
-    .set({ isPrimary: false })
-    .where(
-      and(
-        eq(agents.workspaceId, workspaceId),
-        eq(agents.id, agentId),
-        eq(agents.isPrimary, true),
-        isNotNull(agents.archivedAt),
-      ),
-    );
 }
 
 /**

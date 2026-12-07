@@ -45,7 +45,6 @@ import {
   agentChannels,
   agentInWorkspace,
   channelViewer,
-  dropArchivedPrincipal,
   lockPrincipal,
   monthStart,
   namesPrincipal,
@@ -537,10 +536,12 @@ export function registerAgents(app: Hono<AppEnv>) {
     requireActiveAgent(row);
     const input = await readJson(c, updateInput);
     // Whoever manages agents changes everything. The owner without that role only touches the appearance and
-    // who may talk to the agent: name, instructions, model, key and budget stay with the workspace.
+    // who may talk to the agent: name, instructions, model, key and budget stay with the workspace. Who may talk to
+    // the Principal Agent is the workspace's too: it acts across every sector.
     if (!can(me.role, "manage_agents")) {
       const restricted = Object.entries(input).filter(
-        ([key, value]) => value !== undefined && key !== "appearance" && key !== "audience",
+        ([key, value]) =>
+          value !== undefined && key !== "appearance" && (key !== "audience" || row.isPrimary),
       );
       if (restricted.length > 0) throw forbidden();
     }
@@ -610,12 +611,10 @@ export function registerAgents(app: Hono<AppEnv>) {
   });
 
   // Archive: the agent leaves the lists, its runs stop and what they wait on closes; its @ stays reserved. An
-  // archived Principal Agent gives the role up: the workspace has none until someone names another.
+  // archived Principal Agent gives the role up (`archiveAgent`).
   app.delete(`${WORKSPACE}/agents/:agentId`, async (c) => {
     const me = requirePermission(c, "manage_agents");
-    const deps = c.get("deps");
-    await archiveAgent(deps, me.workspaceId, param(c, "agentId"), me.userId);
-    await dropArchivedPrincipal(deps.db, me.workspaceId, param(c, "agentId"));
+    await archiveAgent(c.get("deps"), me.workspaceId, param(c, "agentId"), me.userId);
     return c.body(null, 204);
   });
 
@@ -633,6 +632,8 @@ export function registerAgents(app: Hono<AppEnv>) {
     const row = await agentInWorkspace(db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, row);
     requireActiveAgent(row);
+    // Where the Principal Agent answers is the workspace's to decide, not its owner's.
+    if (row.isPrimary && !can(me.role, "manage_agents")) throw forbidden();
     const input = await readJson(
       c,
       z.object({
