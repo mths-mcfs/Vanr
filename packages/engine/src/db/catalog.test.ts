@@ -615,10 +615,14 @@ describe("the migrations", () => {
           ('pr_a', 'w1', 'sec_a', 'proc_a1', 1, 'manual'), ('pr_b', 'w1', 'sec_b', 'proc_b1', 1, 'manual');
         insert into runs (id, workspace_id, agent_id, model) values ('run_x', 'w2', 'agx', 'm');
         insert into runs (id, workspace_id, agent_id, model, sector_id, process_run_id) values
-          ('run_a', 'w1', 'ag1', 'm', 'sec_a', 'pr_a');
+          ('run_a', 'w1', 'ag1', 'm', 'sec_a', 'pr_a'), ('run_b', 'w1', 'ag2', 'm', 'sec_b', 'pr_b');
         insert into decision_items (id, workspace_id, kind, title) values ('di_x', 'w2', 'process_ask', 'Elsewhere');
+        insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k1', 'w1', 'process_ask', 'K', 'k');
         insert into decision_items (id, workspace_id, sector_id, process_run_id, kind, title) values
-          ('di_a', 'w1', 'sec_a', 'pr_a', 'process_ask', 'Discount?');
+          ('di_a', 'w1', 'sec_a', 'pr_a', 'process_ask', 'Discount?'), ('di_b', 'w1', 'sec_b', 'pr_b', 'process_ask', 'Refund?');
+        insert into usage_lines (id, workspace_id, sector_id, source, model, at) values ('ul_a', 'w1', 'sec_a', 'message', 'm', now());
+        insert into gate_decisions (id, workspace_id, sector_id, agent_id, tool, effect, decision) values
+          ('gd_a', 'w1', 'sec_a', 'ag1', 't', 'K0', 'allow');
         insert into process_run_steps (id, workspace_id, run_id, step_id, kind, agent_run_id, decision_item_id) values
           ('st_a', 'w1', 'pr_a', 's1', 'agent_task', 'run_a', 'di_a');
         update agents set is_primary = true where id = 'ag1';
@@ -725,14 +729,27 @@ describe("the migrations", () => {
           "process_runs_version_fk",
           "insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger) values ('pr1', 'w1', 'sec_a', 'proc_a2', 1, 'manual')",
         ],
-        // A step's agent run and decision are in the step's workspace.
+        // A step's agent run and decision belong to the step's own process run, in its workspace.
         [
           "process_run_steps_agent_run_tenant_fk",
           "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, agent_run_id) values ('st1', 'w1', 'pr_a', 's2', 'agent_task', 'run_x')",
         ],
         [
+          "process_run_steps_agent_run_tenant_fk",
+          "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, agent_run_id) values ('st3', 'w1', 'pr_a', 's4', 'agent_task', 'run_b')",
+        ],
+        [
           "process_run_steps_decision_tenant_fk",
           "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, decision_item_id) values ('st2', 'w1', 'pr_a', 's3', 'wait_decision', 'di_x')",
+        ],
+        [
+          "process_run_steps_decision_tenant_fk",
+          "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, decision_item_id) values ('st4', 'w1', 'pr_a', 's5', 'wait_decision', 'di_b')",
+        ],
+        // One pending item per key.
+        [
+          "decision_items_dedupe_uq",
+          "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k2', 'w1', 'process_ask', 'K', 'k')",
         ],
         // A run or an item linked to a process run is in that run's sector.
         [
@@ -778,6 +795,26 @@ describe("the migrations", () => {
       expect(
         (await pg.query("select count(*)::int as n from memories where sector_id = 'sec_a'")).rows,
       ).toEqual([{ n: 5 }]);
+      // Once the item is settled, the key can queue a new one.
+      await pg.exec("update decision_items set status = 'resolved' where id = 'di_k1'");
+      await pg.exec(
+        "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k2', 'w1', 'process_ask', 'K', 'k')",
+      );
+      await expect(
+        pg.exec(
+          "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k3', 'w1', 'process_ask', 'K', 'k')",
+        ),
+      ).rejects.toMatchObject({ constraint: "decision_items_dedupe_uq" });
+      // Deleting a step's decision or agent run clears only that link: the step keeps its run.
+      await pg.exec("delete from decision_items where id = 'di_a'");
+      await pg.exec("delete from runs where id = 'run_a'");
+      expect(
+        (
+          await pg.query(
+            "select workspace_id, run_id, agent_run_id, decision_item_id from process_run_steps where id = 'st_a'",
+          )
+        ).rows,
+      ).toEqual([{ workspace_id: "w1", run_id: "pr_a", agent_run_id: null, decision_item_id: null }]);
       // Handing the primary role over: clear the archived one's flag first.
       await pg.exec("update agents set archived_at = now() where id = 'ag1'");
       await expect(pg.exec("update agents set is_primary = true where id = 'ag2'")).rejects.toMatchObject({
@@ -805,16 +842,41 @@ describe("the migrations", () => {
         { id: "eb_2", workspace_id: "w1", sector_id: null, intake_process_id: null },
         { id: "eb_old", workspace_id: "w1", sector_id: null, intake_process_id: null },
       ]);
-      // Deleting the workspace still takes everything with it.
-      await pg.exec("delete from workspaces where id = 'w1'");
-      for (const table of [
-        "sectors",
-        "memories",
-        "process_runs",
-        "process_run_steps",
+      // Deleting the workspace still takes everything with it, whatever order its cascades fire in. Postgres fires
+      // them by trigger name, which follows the constraint's OID; recreating the history tables' links makes them
+      // fire after the sectors' and processes' (a dump and restore can do the same). The restrict checks wait for
+      // the end of the statement, when the history rows are already gone.
+      const history = [
         "decision_items",
         "domain_events",
-      ])
+        "process_runs",
+        "memories",
+        "runs",
+        "knowledge_pages",
+        "gate_decisions",
+        "usage_lines",
+      ];
+      for (const table of history) {
+        const fk = `${table}_workspace_id_workspaces_id_fk`;
+        const { rows } = await pg.query<{ def: string }>(
+          "select pg_get_constraintdef(oid) as def from pg_constraint where conname = $1",
+          [fk],
+        );
+        await pg.exec(
+          `alter table ${table} drop constraint ${fk}; alter table ${table} add constraint ${fk} ${rows[0]?.def}`,
+        );
+      }
+      const fired = (
+        await pg.query<{ table: string }>(
+          `select c.conrelid::regclass::text as table from pg_trigger t join pg_constraint c on c.oid = t.tgconstraint
+           where t.tgrelid = 'workspaces'::regclass and t.tgfoid = '"RI_FKey_cascade_del"'::regproc order by t.tgname`,
+        )
+      ).rows.map((r) => r.table);
+      expect(Math.min(...history.map((t) => fired.indexOf(t)))).toBeGreaterThan(
+        Math.max(fired.indexOf("sectors"), fired.indexOf("processes")),
+      );
+      await pg.exec("delete from workspaces where id = 'w1'");
+      for (const table of ["sectors", "processes", "process_run_steps", ...history])
         expect((await pg.query(`select 1 from ${table} where workspace_id = 'w1'`)).rows).toHaveLength(0);
     } finally {
       await pg.close();

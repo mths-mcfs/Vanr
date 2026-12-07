@@ -160,6 +160,8 @@ export const decisionItems = pgTable(
   },
   (t) => [
     unique("decision_items_workspace_id_id_uq").on(t.workspaceId, t.id),
+    // Target of a process step's link: the step's run must be the item's run.
+    unique("decision_items_workspace_run_id_uq").on(t.workspaceId, t.processRunId, t.id),
     foreignKey({
       name: "decision_items_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
@@ -176,7 +178,9 @@ export const decisionItems = pgTable(
       columns: [t.workspaceId, t.sectorId, t.processRunId],
       foreignColumns: [processRuns.workspaceId, processRuns.sectorId, processRuns.id],
     }).onDelete("cascade"),
-    uniqueIndex("decision_items_dedupe_uq").on(t.workspaceId, t.dedupeKey).where(sql`dedupe_key is not null`),
+    uniqueIndex("decision_items_dedupe_uq")
+      .on(t.workspaceId, t.dedupeKey)
+      .where(sql`dedupe_key is not null and status = 'pending'`),
     uniqueIndex("decision_items_approval_uq").on(t.approvalId).where(sql`approval_id is not null`),
     index("decision_items_queue_idx").on(t.workspaceId, t.status, t.createdAt),
     index("decision_items_sector_idx")

@@ -1538,6 +1538,12 @@
     },
     {
       "table": "decision_items",
+      "name": "decision_items_workspace_run_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, process_run_id, id)"
+    },
+    {
+      "table": "decision_items",
       "name": "decision_items_workspace_id_not_null",
       "type": "n",
       "definition": "NOT NULL workspace_id"
@@ -1852,7 +1858,7 @@
       "table": "process_run_steps",
       "name": "process_run_steps_agent_run_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, agent_run_id) REFERENCES runs(workspace_id, id) ON DELETE SET NULL (agent_run_id)"
+      "definition": "FOREIGN KEY (workspace_id, run_id, agent_run_id) REFERENCES runs(workspace_id, process_run_id, id) ON DELETE SET NULL (agent_run_id)"
     },
     {
       "table": "process_run_steps",
@@ -1876,7 +1882,7 @@
       "table": "process_run_steps",
       "name": "process_run_steps_decision_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, decision_item_id) REFERENCES decision_items(workspace_id, id) ON DELETE SET NULL (decision_item_id)"
+      "definition": "FOREIGN KEY (workspace_id, run_id, decision_item_id) REFERENCES decision_items(workspace_id, process_run_id, id) ON DELETE SET NULL (decision_item_id)"
     },
     {
       "table": "process_run_steps",
@@ -2251,6 +2257,12 @@
       "definition": "UNIQUE (workspace_id, id)"
     },
     {
+      "table": "runs",
+      "name": "runs_workspace_process_run_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, process_run_id, id)"
+    },
+    {
       "table": "sector_grants",
       "name": "sector_grants_created_at_not_null",
       "type": "n",
@@ -2491,7 +2503,7 @@
     {
       "table": "decision_items",
       "name": "decision_items_dedupe_uq",
-      "definition": "CREATE UNIQUE INDEX decision_items_dedupe_uq ON public.decision_items USING btree (workspace_id, dedupe_key) WHERE (dedupe_key IS NOT NULL)"
+      "definition": "CREATE UNIQUE INDEX decision_items_dedupe_uq ON public.decision_items USING btree (workspace_id, dedupe_key) WHERE ((dedupe_key IS NOT NULL) AND (status = 'pending'::text))"
     },
     {
       "table": "decision_items",
@@ -2517,6 +2529,11 @@
       "table": "decision_items",
       "name": "decision_items_workspace_id_id_uq",
       "definition": "CREATE UNIQUE INDEX decision_items_workspace_id_id_uq ON public.decision_items USING btree (workspace_id, id)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_run_id_uq",
+      "definition": "CREATE UNIQUE INDEX decision_items_workspace_run_id_uq ON public.decision_items USING btree (workspace_id, process_run_id, id)"
     },
     {
       "table": "domain_events",
@@ -2682,6 +2699,11 @@
       "table": "runs",
       "name": "runs_workspace_id_id_uq",
       "definition": "CREATE UNIQUE INDEX runs_workspace_id_id_uq ON public.runs USING btree (workspace_id, id)"
+    },
+    {
+      "table": "runs",
+      "name": "runs_workspace_process_run_id_uq",
+      "definition": "CREATE UNIQUE INDEX runs_workspace_process_run_id_uq ON public.runs USING btree (workspace_id, process_run_id, id)"
     },
     {
       "table": "sector_grants",

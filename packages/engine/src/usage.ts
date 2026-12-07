@@ -41,7 +41,10 @@ export interface ModelCall {
   runId: string | null;
   channelId?: string | null;
   assignmentId?: string | null;
-  /** Sector the call was for: its line counts toward the sector's spend. */
+  /**
+   * Sector the call was for, written on its ledger line. Like `agentId` and `channelId`, it picks no budget:
+   * a sector's cap holds only when the caller passes a `sector` scope in `scopes`.
+   */
   sectorId?: string | null;
   source: UsageSource;
   model: string;

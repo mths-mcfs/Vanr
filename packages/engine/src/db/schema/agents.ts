@@ -157,6 +157,8 @@ export const runs = pgTable(
       .where(sql`status in ('queued','running','paused_for_input','paused_for_approval')`),
     index("runs_process_run_idx").on(t.processRunId).where(sql`process_run_id is not null`),
     unique("runs_workspace_id_id_uq").on(t.workspaceId, t.id),
+    // Target of a process step's link: the step's run must have started this agent run.
+    unique("runs_workspace_process_run_id_uq").on(t.workspaceId, t.processRunId, t.id),
     foreignKey({
       name: "runs_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],

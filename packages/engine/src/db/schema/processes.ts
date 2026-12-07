@@ -207,15 +207,16 @@ export const processRunSteps = pgTable(
       columns: [t.workspaceId, t.runId],
       foreignColumns: [processRuns.workspaceId, processRuns.id],
     }).onDelete("cascade"),
+    // A step's agent run and decision belong to the step's own process run.
     foreignKey({
       name: "process_run_steps_agent_run_tenant_fk",
-      columns: [t.workspaceId, t.agentRunId],
-      foreignColumns: [runs.workspaceId, runs.id],
+      columns: [t.workspaceId, t.runId, t.agentRunId],
+      foreignColumns: [runs.workspaceId, runs.processRunId, runs.id],
     }).onDelete("set null"),
     foreignKey({
       name: "process_run_steps_decision_tenant_fk",
-      columns: [t.workspaceId, t.decisionItemId],
-      foreignColumns: [decisionItems.workspaceId, decisionItems.id],
+      columns: [t.workspaceId, t.runId, t.decisionItemId],
+      foreignColumns: [decisionItems.workspaceId, decisionItems.processRunId, decisionItems.id],
     }).onDelete("set null"),
     uniqueIndex("process_run_steps_attempt_uq").on(t.runId, t.stepId, t.attempt),
     check(
