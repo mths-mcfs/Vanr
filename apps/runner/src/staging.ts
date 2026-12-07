@@ -152,6 +152,16 @@ const loadBase = (b: StoredBase): Base =>
 const storeBase = (b: Base): StoredBase =>
   b.kind === "absent" ? b : { kind: "file", revision: store(b.revision), backup: b.backup };
 
+function readMeta(dir: string): Meta {
+  try {
+    return JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as Meta;
+  } catch {
+    throw new RunnerError("not_found", "No staging there");
+  }
+}
+
+const trackedOf = (meta: Meta) => new Map(Object.entries(meta.tracked).map(([p, b]) => [p, loadBase(b)]));
+
 const idOf = (st: { dev: bigint; ino: bigint }): FileId => ({ dev: String(st.dev), ino: String(st.ino) });
 const isId = (st: { dev: bigint; ino: bigint } | undefined, id: FileId | null) =>
   !!st && !!id && String(st.dev) === id.dev && String(st.ino) === id.ino;
@@ -316,14 +326,13 @@ export class StagingWorkspace {
 
   /** Opens a staging folder again (after a restart). */
   static open(dir: string): StagingWorkspace {
-    let meta: Meta;
-    try {
-      meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as Meta;
-    } catch {
-      throw new RunnerError("not_found", "No staging there");
-    }
-    const tracked = new Map(Object.entries(meta.tracked).map(([p, b]) => [p, loadBase(b)]));
-    return new StagingWorkspace(dir, meta.target, tracked);
+    const meta = readMeta(dir);
+    return new StagingWorkspace(dir, meta.target, trackedOf(meta));
+  }
+
+  /** Another handle on the same staging may have staged since: the meta on disk is the truth. */
+  private reload(): void {
+    this.tracked = trackedOf(readMeta(this.dir));
   }
 
   /** The staged tree: an agent may edit the files here directly. */
@@ -380,6 +389,7 @@ export class StagingWorkspace {
 
   /** What `promote` would change, by path. */
   manifest(masks: [string, string][] = []): ManifestEntry[] {
+    this.reload();
     const { changes } = this.changes();
     return changes.map((c) => ({
       path: maskSecrets(c.path, masks),
@@ -392,6 +402,7 @@ export class StagingWorkspace {
 
   /** Unified diff of every change; secrets are masked in the contents before they are split into lines. */
   diff(masks: [string, string][] = []): string {
+    this.reload();
     const { changes } = this.changes();
     return changes
       .map((c) => {
@@ -425,27 +436,29 @@ export class StagingWorkspace {
       const started: Started[] = [];
       for (const [index, change] of changes.entries()) {
         const cause = this.step(index, change, txn, journal, started, { ...opts, of: changes.length });
-        if (cause) {
-          const undone = this.rollback(started, txn, journal);
-          const status: PromoteResult["status"] = undone.failed.length
-            ? "rolled_back_partial"
-            : cause.reason === "interrupted" || cause.reason === "io_error"
-              ? "rolled_back"
-              : "conflicted";
-          journal.tryAppend({ t: "end", status });
-          return {
-            status,
-            promoted: [],
-            rolledBack: undone.rolledBack,
-            conflicts: [cause, ...undone.failed],
-          };
-        }
+        if (cause) return this.abort(cause, started, txn, journal);
       }
-      journal.append({ t: "commit" });
+      try {
+        journal.append({ t: "commit" });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return this.abort({ path: "", phase: "commit", reason: "io_error", message }, started, txn, journal);
+      }
       this.finish(started, txn);
-      journal.append({ t: "end", status: "promoted" });
+      journal.tryAppend({ t: "end", status: "promoted" });
       return { status: "promoted", promoted: changes.map((c) => c.path), rolledBack: [], conflicts: [] };
     });
+  }
+
+  private abort(cause: PromoteConflict, started: Started[], txn: string, journal: Journal): PromoteResult {
+    const undone = this.rollback(started, txn, journal);
+    const status: PromoteResult["status"] = undone.failed.length
+      ? "rolled_back_partial"
+      : cause.reason === "interrupted" || cause.reason === "io_error"
+        ? "rolled_back"
+        : "conflicted";
+    journal.tryAppend({ t: "end", status });
+    return { status, promoted: [], rolledBack: undone.rolledBack, conflicts: [cause, ...undone.failed] };
   }
 
   /**
@@ -477,7 +490,7 @@ export class StagingWorkspace {
       const paths = begin.changes.map((c) => c.path);
       if (records.some((r) => r.t === "commit")) {
         this.finish(started, begin.txn);
-        journal.append({ t: "end", status: "promoted" });
+        journal.tryAppend({ t: "end", status: "promoted" });
         return { status: "promoted", promoted: paths, rolledBack: [], conflicts: [] };
       }
       const undone = new Set(records.flatMap((r) => (r.t === "undo" ? [r.i] : [])));
@@ -500,43 +513,55 @@ export class StagingWorkspace {
 
   /** Deletes the staging folder. Refused while a promote is unfinished. */
   discard(): void {
+    const gone = `${this.dir}.discarded-${randomBytes(8).toString("hex")}`;
     this.locked(() => {
       if (this.unfinished())
         throw new RunnerError("not_allowed", "A promote was interrupted: recover it first");
+      renameSync(this.dir, gone);
     });
-    forceRemoveTree(this.dir);
+    forceRemoveTree(gone);
   }
 
   /**
-   * Runs `fn` holding the staging's lock file. A lock whose process is gone (killed in the middle) is taken
-   * over; one held by a live process, this one included, refuses the call.
+   * Runs `fn` holding the staging's lock: a file with the holder's pid, linked into place whole. A lock whose
+   * process is gone (killed in the middle) is moved aside and checked to be the one read before it is dropped;
+   * one held by a live process, this one included, refuses the call.
    */
   private locked<T>(fn: () => T): T {
     const lock = join(this.dir, "lock");
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    const nonce = randomBytes(8).toString("hex");
+    const mine = join(this.dir, `lock.${process.pid}.${nonce}.tmp`);
+    const id = writeDurable(mine, Buffer.from(`${process.pid}:${nonce}`), 0o600);
+    const busy = () =>
+      new RunnerError("not_allowed", "The staging is busy with another promote, recover or discard");
+    try {
+      for (let attempt = 0; !linkNoClobber(mine, lock); attempt++) {
+        if (attempt > 2) throw busy();
+        const held = lst(lock);
+        let holder = 0;
         try {
-          writeAll(fd, Buffer.from(String(process.pid)));
-        } finally {
-          closeSync(fd);
+          holder = Number(readFileSync(lock, "utf8").split(":")[0]);
+        } catch {
+          continue;
         }
-        break;
-      } catch (err) {
-        if (errnoOf(err) !== "EEXIST" || attempt > 0) throw err;
-        const holder = Number(readFileSync(lock, "utf8"));
-        if (holder && alive(holder))
-          throw new RunnerError(
-            "not_allowed",
-            "The staging is busy with another promote, recover or discard",
-          );
-        unlinkSync(lock);
+        if (holder && alive(holder)) throw busy();
+        const stale = join(this.dir, `lock.stale.${nonce}`);
+        if (!held || !isId(lst(lock), idOf(held))) continue;
+        renameSync(lock, stale);
+        if (!isId(lst(stale), idOf(held))) {
+          if (linkNoClobber(stale, lock)) unlinkSync(stale);
+          throw busy();
+        }
+        unlinkSync(stale);
       }
+    } finally {
+      unlinkSync(mine);
     }
     try {
+      this.reload();
       return fn();
     } finally {
-      unlinkSync(lock);
+      if (isId(lst(lock), id)) unlinkSync(lock);
     }
   }
 
@@ -561,7 +586,7 @@ export class StagingWorkspace {
       this.tracked.set(path, { kind: "absent" });
     } else {
       const { bytes, revision } = readRegular(this.target, path);
-      const backup = `${this.tracked.size}`;
+      const backup = randomBytes(8).toString("hex");
       writeDurable(join(this.dir, "base", backup), bytes, 0o600);
       fsyncDir(join(this.dir, "base"));
       const dest = join(this.filesRoot, path);
@@ -695,14 +720,13 @@ export class StagingWorkspace {
 
   /** Commits one change; `started` gets it before anything of it is written. */
   private apply(index: number, c: Change, txn: string, journal: Journal, started: Started[]): void {
-    const entry: Started = { index, path: c.path, base: c.base, tmp: null, wrote: wroteOf(c), dirs: [] };
+    const dirs = c.staged && c.base.kind === "absent" ? missingDirs(this.target, c.path) : [];
+    const entry: Started = { index, path: c.path, base: c.base, tmp: null, wrote: wroteOf(c), dirs };
     started.push(entry);
-    if (c.staged && c.base.kind === "absent") {
-      entry.dirs = missingDirs(this.target, c.path);
-      if (entry.dirs.length) {
-        journal.append({ t: "dirs", i: index, dirs: entry.dirs });
-        ensureParentDirsSafe(this.target, join(this.target, c.path), c.path);
-      }
+    if (dirs.length) {
+      journal.append({ t: "dirs", i: index, dirs });
+      ensureParentDirsSafe(this.target, join(this.target, c.path), c.path);
+      for (const d of dirs) fsyncDir(dirname(d));
     }
     const names = scratchNames(txn, index);
     try {
@@ -776,7 +800,13 @@ export class StagingWorkspace {
     const names = scratchNames(txn, s.index);
     const base = s.base.kind === "file" ? idOf(s.base.revision) : null;
     let did = false;
-    const parentGone = !lst(dirname(join(this.target, s.path)));
+    let parentGone: boolean;
+    try {
+      parentGone = !lst(dirname(join(this.target, s.path)))?.isDirectory();
+    } catch (err) {
+      if (errnoOf(err) !== "ENOTDIR") throw err;
+      parentGone = true;
+    }
     if (!parentGone)
       inParent(this.target, s.path, (anchor) => {
         const leaf = join(anchor, basename(s.path));
@@ -785,7 +815,7 @@ export class StagingWorkspace {
         if (s.tmp) unlinkIf(join(anchor, names.tmp), s.tmp);
         else if (lst(join(anchor, names.tmp))?.isFile()) unlinkSync(join(anchor, names.tmp));
         const stray = lst(back);
-        if (stray && isId(stray, s.tmp)) unlinkSync(back);
+        if (stray && isId(stray, s.tmp) && holds(back, s.wrote)) unlinkSync(back);
         else if (stray && !lst(leaf) && linkNoClobber(back, leaf)) unlinkSync(back);
 
         const live = lst(leaf);
@@ -810,8 +840,16 @@ export class StagingWorkspace {
         }
         if (lst(leaf))
           throw new Conflict("appeared", `${s.path} appeared during the rollback; left as it is`);
-        if (!isId(lst(aside), base))
+        const kept = lst(aside);
+        if (!kept)
           throw new Conflict("missing", `${s.path} and its original are both gone; nothing to put back`);
+        if (!isId(kept, base)) {
+          restoreAside(aside, leaf);
+          throw new Conflict(
+            "modified",
+            `${s.path} was changed by someone else during the promote; left as it is`,
+          );
+        }
         if (!linkNoClobber(aside, leaf))
           throw new Conflict("appeared", `${s.path} appeared during the rollback; left as it is`);
         unlinkSync(aside);
@@ -845,6 +883,10 @@ const scratchNames = (txn: string, index: number) => ({
 
 /** Moves the file at `leaf` aside, keeping it there only when it is exactly `base`. */
 function moveAside(leaf: string, aside: string, base: FileRevision, rel: string): void {
+  const st = lst(leaf);
+  if (!st) throw new Conflict("missing", `${rel} was removed from the work folder during the promote`, true);
+  if (!st.isFile() || !isId(st, idOf(base)))
+    throw new Conflict("modified", `${rel} changed in the work folder during the promote`, true);
   try {
     renameSync(leaf, aside);
   } catch (err) {
@@ -859,9 +901,22 @@ function moveAside(leaf: string, aside: string, base: FileRevision, rel: string)
     moved = null;
   }
   if (moved && revisionsEqual(moved, base)) return;
-  const back = linkNoClobber(aside, leaf);
-  if (back) unlinkSync(aside);
+  const back = restoreAside(aside, leaf);
   throw new Conflict("modified", `${rel} changed in the work folder during the promote`, back);
+}
+
+/** Puts what was moved aside back at `leaf`, never over something that appeared there: a file by `link(2)`,
+ * anything else by `rename(2)` while `leaf` is empty. */
+function restoreAside(aside: string, leaf: string): boolean {
+  const kind = lst(aside);
+  if (kind?.isFile()) {
+    if (!linkNoClobber(aside, leaf)) return false;
+    unlinkSync(aside);
+    return true;
+  }
+  if (!kind || lst(leaf)) return false;
+  renameSync(aside, leaf);
+  return true;
 }
 
 const alive = (pid: number) => {
@@ -947,7 +1002,9 @@ class Journal {
       if (errnoOf(err) === "ENOENT") return [];
       throw err;
     }
-    return text.split("\n").flatMap((line) => {
+    const lines = text.split("\n");
+    lines.pop();
+    return lines.flatMap((line) => {
       try {
         return line ? [JSON.parse(line) as JournalRecord] : [];
       } catch {

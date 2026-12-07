@@ -102,8 +102,6 @@ export interface ValidateRunResult {
 
 interface Engine {
   status: ValidatorStatus;
-  /** Lines the engine itself writes to stderr when it fails before the check runs. */
-  startFailure: string;
   command(run: RunDirs, argv: string[], env: Record<string, string>, toolDirs: string[]): Spawnable;
 }
 
@@ -118,7 +116,18 @@ export interface Spawnable {
   args: string[];
   /** Opened just before the spawn, as fd 3 of the child. */
   fd3?: string;
+  cwd?: string;
 }
+
+const PERL = "/usr/bin/perl";
+/**
+ * Runs inside the sandbox and starts the check. It writes `L` on fd 4, marks fd 4 close-on-exec and execs the
+ * check: a check that started never holds fd 4, so only the launcher can write there; a failed exec adds `F` and
+ * the errno. No `L` means the sandbox itself never got that far.
+ */
+const LAUNCHER =
+  'use Fcntl; open(my $s, ">&=", 4) or exit 125; syswrite($s, "L"); fcntl($s, F_SETFD, FD_CLOEXEC); ' +
+  '{ no warnings; exec { $ARGV[0] } @ARGV; } syswrite($s, "F" . ($! + 0)); exit 127;';
 
 /**
  * Opens the validator of this environment: `unavailable` when no sandbox can start here. `trustedToolDirs` are
@@ -213,7 +222,7 @@ export class Validator {
       } catch {
         intact = false;
       }
-      const started = !(run.exitCode === 1 && stderr.startsWith(this.engine.startFailure));
+      const started = run.launch === "L";
       const exitCode = started ? run.exitCode : null;
       const wanted = input.assertions ?? [];
       const checks = wanted.some((a) => a.kind === "exit_code")
@@ -270,18 +279,17 @@ function cleanEnv(given: Record<string, string>, masks: [string, string][]): Rec
 function pickEngine(opts: { bwrapPath?: string | null }): Engine {
   const unavailable = (reason: string): Engine => ({
     status: { state: "unavailable", engine: null, reason },
-    startFailure: "",
     command: () => {
       throw new RunnerError("sandbox_not_ready", reason);
     },
   });
+  if (!existsSync(PERL)) return unavailable(`${PERL} is missing: it starts the check inside the sandbox`);
   if (process.platform === "linux") {
     const bwrap = opts.bwrapPath ?? process.env[BWRAP_ENV] ?? which("bwrap");
     if (!bwrap) return unavailable("Install bubblewrap (bwrap) to validate in a sandbox");
     if (!SECCOMP_ARCH[process.arch]) return unavailable(`No Unix-socket filter for ${process.arch}`);
     return {
       status: { state: "on", engine: "bubblewrap", reason: null },
-      startFailure: "bwrap: ",
       command: bwrapCommand(bwrap),
     };
   }
@@ -289,7 +297,6 @@ function pickEngine(opts: { bwrapPath?: string | null }): Engine {
     if (!existsSync(SANDBOX_EXEC)) return unavailable("sandbox-exec is missing");
     return {
       status: { state: "on", engine: "seatbelt", reason: null },
-      startFailure: SEATBELT_START_FAILURE,
       command: seatbeltCommand,
     };
   }
@@ -358,11 +365,10 @@ const bwrapCommand =
       ...env,
     };
     for (const [k, v] of Object.entries(vars)) args.push("--setenv", k, v);
-    return { file: bwrap, args: [...args, "--", ...argv], fd3: dirs.seccomp };
+    return { file: bwrap, args: [...args, "--", PERL, "-e", LAUNCHER, ...argv], fd3: dirs.seccomp };
   };
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
-const SEATBELT_START_FAILURE = "vanr-validate: ";
 
 const sbString = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
@@ -374,7 +380,16 @@ function seatbeltCommand(
 ): Spawnable {
   const snapshot = realpathSync(dirs.snapshot);
   const scratch = realpathSync(dirs.scratch);
-  const readable = ["/usr", "/bin", "/sbin", "/System", "/Library/Apple", "/private/var/db/dyld", "/dev"];
+  const readable = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library/Apple",
+    "/Library/Perl",
+    "/private/var/db/dyld",
+    "/dev",
+  ];
   const profile = [
     "(version 1)",
     "(deny default)",
@@ -399,17 +414,18 @@ function seatbeltCommand(
       "/usr/bin/env",
       "-i",
       ...Object.entries(vars).map(([k, v]) => `${k}=${v}`),
-      "/bin/sh",
-      "-c",
-      `cd "$1" && shift && command -v "$1" >/dev/null 2>&1 || { echo "${SEATBELT_START_FAILURE}cannot start $1" >&2; exit 1; }; exec "$@"`,
-      "sh",
-      snapshot,
+      PERL,
+      "-e",
+      LAUNCHER,
       ...argv,
     ],
+    cwd: snapshot,
   };
 }
 
 export interface Ran {
+  /** What the launcher wrote on fd 4. */
+  launch: string;
   exitCode: number | null;
   signal: string | null;
   stdout: string;
@@ -432,8 +448,9 @@ export async function execute(
   try {
     return await new Promise<Ran>((done, fail) => {
       const child = spawn(cmd.file, cmd.args, {
-        stdio: fd3 === null ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", fd3],
+        stdio: ["ignore", "pipe", "pipe", fd3 ?? "ignore", "pipe"],
         env: {},
+        ...(cmd.cwd ? { cwd: cmd.cwd } : {}),
         detached: true,
       });
       let ended: Ran["ended"] = "exit";
@@ -447,6 +464,12 @@ export async function execute(
       };
       child.stdout?.setEncoding("utf8").on("data", collect("stdout"));
       child.stderr?.setEncoding("utf8").on("data", collect("stderr"));
+      let launch = "";
+      const status = child.stdio[4] as NodeJS.ReadableStream | null;
+      status?.setEncoding("utf8");
+      status?.on("data", (s: string) => {
+        launch = (launch + s).slice(0, 16);
+      });
       const killGroup = () => {
         try {
           if (child.pid) process.kill(-child.pid, "SIGKILL");
@@ -468,7 +491,8 @@ export async function execute(
         opts.signal?.removeEventListener("abort", onAbort);
         child.stdout?.destroy();
         child.stderr?.destroy();
-        done({ exitCode: code, signal, ...out, truncated, ended });
+        (status as { destroy?: () => void } | null)?.destroy?.();
+        done({ launch, exitCode: code, signal, ...out, truncated, ended });
       };
       child.on("error", (err) => {
         if (settled) return;
@@ -555,10 +579,10 @@ export function takeSnapshot(
   const masks = opts.secretMasks;
   const secrets = new Set<string>();
   for (const p of opts.secretPaths) {
-    const abs = isAbsolute(p) ? resolve(p) : join(root, p);
-    secrets.add(abs);
+    const raw = isAbsolute(p) ? p : `${root}/${p}`;
+    secrets.add(resolve(raw));
     try {
-      secrets.add(real(abs));
+      secrets.add(real(raw));
     } catch {
       // A broken link at the target: the walk sees the link itself, which never leaves the root.
     }

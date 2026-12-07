@@ -152,6 +152,17 @@ describe("snapshot", () => {
     expect(snap.excluded).toEqual([{ path: "broken", reason: "symlink_unresolved" }]);
   });
 
+  test("a secret path through a folder link and `..` is resolved by the filesystem, not by its text", () => {
+    const root = fresh("secret-dotdot");
+    mkdirSync(join(root, "sub/deep"), { recursive: true });
+    writeFileSync(join(root, "sub/secret.key"), "k");
+    symlinkSync("sub/deep", join(root, "link"));
+    const dest = join(fresh("snap"), "s");
+    const snap = takeSnapshot(root, dest, { secretPaths: [`${root}/link/../secret.key`], secretMasks: [] });
+    expect(snap.excluded).toContainEqual({ path: "sub/secret.key", reason: "secret_path" });
+    expect(existsSync(join(dest, "sub/secret.key"))).toBe(false);
+  });
+
   test("a secret given by its absolute path through a linked root is still left out", () => {
     const root = workFolder();
     const link = join(fresh("alias"), "ws");
@@ -401,12 +412,14 @@ print(json.dumps(out, sort_keys=True))
   test.if(on)("a check that never started cannot pass, whatever exit code it expects", async () => {
     const root = workFolder();
     writeFileSync(join(root, "bad.sh"), "#!/nonexistent/interpreter\n", { mode: 0o755 });
-    for (const argv of [["/work/absent-check"], ["/work/bad.sh"]]) {
+    writeFileSync(join(root, "noexec.sh"), "echo hi\n", { mode: 0o400 });
+    mkdirSync(join(root, "sub"));
+    for (const argv of [["/work/absent-check"], ["./bad.sh"], ["./noexec.sh"], ["./sub"], ["cd"]]) {
       const r = await validator.run({
         root,
         argv,
         workDir: fresh("work"),
-        assertions: [{ kind: "exit_code", equals: 1 }],
+        assertions: [{ kind: "exit_code", equals: 127 }],
       });
       expect([r.outcome, r.started, r.exitCode, r.assertions[0]?.passed]).toEqual([
         "failed",
@@ -416,6 +429,29 @@ print(json.dumps(out, sort_keys=True))
       ]);
     }
   });
+
+  test.if(on)("a sandbox that fails before the launcher runs is not a started check", async () => {
+    const tools = fresh("vanishing-tools");
+    const broken = await openValidator({ trustedToolDirs: [tools] });
+    forceRemoveTree(tools);
+    const r = await broken.run({
+      root: workFolder(),
+      argv: ["true"],
+      workDir: fresh("work"),
+      assertions: [{ kind: "exit_code", equals: 1 }],
+    });
+    expect([r.outcome, r.started, r.exitCode]).toEqual(["failed", false, null]);
+  });
+
+  test.if(on)(
+    "a check that started and prints what the engine would print is still the check's",
+    async () => {
+      const r = await run(workFolder(), "echo 'bwrap: fake' >&2; exit 1", {
+        assertions: [{ kind: "exit_code", equals: 1 }],
+      });
+      expect([r.outcome, r.started, r.exitCode, r.stderr]).toEqual(["passed", true, 1, "bwrap: fake\n"]);
+    },
+  );
 
   test.if(on)("a snapshot changed during the run fails the check even when the check passed", async () => {
     const workDir = fresh("work");

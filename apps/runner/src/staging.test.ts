@@ -434,3 +434,145 @@ describe("staging under faults", () => {
     ]);
   });
 });
+
+const failWrite = (marker: string) => {
+  const real = fs.writeSync;
+  return spyOn(fs, "writeSync").mockImplementation(((fd: number, buf: Uint8Array, ...rest: never[]) => {
+    if (Buffer.from(buf).includes(marker)) throw new Error(`EIO on ${marker}`);
+    return (real as (...a: unknown[]) => number)(fd, buf, ...rest);
+  }) as typeof fs.writeSync);
+};
+const txnOf = (ws: StagingWorkspace) => (records(ws)[0] as unknown as { txn: string }).txn;
+const PROMOTED = { a: "a2\n", b: "b2\n", c: "c2\n", old: null, added: "added\n" };
+
+describe("staging, round 2", () => {
+  test("a failed commit record rolls the promote back; a failed end record does not undo it", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    const spy = failWrite('"t":"commit"');
+    let r: ReturnType<StagingWorkspace["promote"]>;
+    try {
+      r = ws.promote();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(r.status).toBe("rolled_back");
+    expect(untouched(target)).toEqual(ORIGINAL);
+    expect(scratchLeft(target)).toEqual([]);
+
+    const { target: t2, ws: w2 } = setup();
+    stageAll(w2);
+    const endSpy = failWrite('"t":"end"');
+    try {
+      expect(w2.promote().status).toBe("promoted");
+    } finally {
+      endSpy.mockRestore();
+    }
+    expect(untouched(t2)).toEqual(PROMOTED);
+    expect(scratchLeft(t2)).toEqual([]);
+    expect(w2.recover()?.status).toBe("promoted");
+    expect(w2.recover()).toBeNull();
+  });
+
+  test("an unterminated last record is not a record, for reading and for appending alike", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    crashAfter(ws, "a.txt");
+    fs.appendFileSync(journalOf(ws), '{"t":"intent","i":1,"tmp":null}');
+    writeFileSync(join(target, "b.new"), "user\n");
+    renameSync(join(target, "b.new"), join(target, "b.txt"));
+    const r = StagingWorkspace.open(ws.dir).recover();
+    expect(r?.status).toBe("rolled_back");
+    expect(StagingWorkspace.open(ws.dir).recover()).toBeNull();
+    expect(untouched(target)).toEqual({ ...ORIGINAL, b: "user\n" });
+    expect(scratchLeft(target)).toEqual([]);
+  });
+
+  test("a crash mid-rollback that left an in-place edit of the runner's file aside gives the edit back", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    crashAfter(ws, "a.txt");
+    fs.appendFileSync(join(target, "a.txt"), "USER IN-PLACE EDIT\n");
+    renameSync(join(target, "a.txt"), join(target, `.vanr-staging-${txnOf(ws)}-0.back`));
+    const r = StagingWorkspace.open(ws.dir).recover();
+    expect(r?.status).toBe("rolled_back_partial");
+    expect(r?.conflicts.map((c) => [c.path, c.phase])).toContainEqual(["a.txt", "rollback"]);
+    expect(live(target, "a.txt")).toBe("a2\nUSER IN-PLACE EDIT\n");
+  });
+
+  test("a folder that replaces a file mid-promote is never moved: conflicted, folder intact", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    const r = ws.promote({
+      progress: (step) => {
+        if (step.path !== "b.txt") return;
+        fs.rmSync(join(target, "c.txt"));
+        mkdirSync(join(target, "c.txt"));
+        writeFileSync(join(target, "c.txt/important.txt"), "keep me");
+      },
+    });
+    expect(r.status).toBe("conflicted");
+    expect(r.conflicts.map((c) => [c.path, c.phase, c.reason])).toEqual([["c.txt", "commit", "modified"]]);
+    expect(live(target, "c.txt/important.txt")).toBe("keep me");
+    expect([live(target, "a.txt"), live(target, "b.txt")]).toEqual(["a1\n", "b1\n"]);
+    expect(scratchLeft(target)).toEqual([]);
+  });
+
+  test("a file at an addition's parent mid-promote is a clean conflict", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    const r = ws.promote({
+      progress: (step) => {
+        if (step.path === "a.txt") writeFileSync(join(target, "new"), "a file");
+      },
+    });
+    expect(r.status).toBe("conflicted");
+    expect(r.conflicts.map((c) => [c.path, c.phase, c.reason])).toEqual([
+      ["new/dir/added.txt", "commit", "invalid_file"],
+    ]);
+    expect(untouched(target)).toMatchObject({ a: "a1\n", b: "b1\n", c: "c1\n" });
+  });
+
+  test("the lock: a dead or empty holder is taken over, a live one refuses, discard waits for it", () => {
+    const { target, ws } = setup();
+    stageAll(ws);
+    writeFileSync(join(ws.dir, "lock"), "999999999:x");
+    expect(ws.manifest().length).toBe(5);
+    writeFileSync(join(ws.dir, "lock"), "");
+    expect(ws.recover()).toBeNull();
+    writeFileSync(join(ws.dir, "lock"), `${process.pid}:other`);
+    expect(() => ws.recover()).toThrow("busy");
+    expect(readFileSync(join(ws.dir, "lock"), "utf8")).toBe(`${process.pid}:other`);
+    fs.rmSync(join(ws.dir, "lock"));
+
+    let refused = "";
+    const r = ws.promote({
+      progress: (step) => {
+        if (step.path !== "a.txt") return;
+        try {
+          StagingWorkspace.open(ws.dir).discard();
+        } catch (err) {
+          refused = (err as Error).message;
+        }
+      },
+    });
+    expect(refused).toContain("busy");
+    expect(r.status).toBe("promoted");
+    expect(untouched(target)).toEqual(PROMOTED);
+    expect(readdirSync(ws.dir).filter((f) => f.startsWith("lock"))).toEqual([]);
+    ws.discard();
+    expect(existsSync(ws.dir)).toBe(false);
+  });
+
+  test("two handles on one staging see each other's changes", () => {
+    const { target, ws } = setup();
+    ws.write("a.txt", "a2\n");
+    const reopened = StagingWorkspace.open(ws.dir);
+    ws.remove("src/old.txt");
+    ws.stage("b.txt");
+    reopened.stage("c.txt");
+    const r = reopened.promote();
+    expect(r).toMatchObject({ status: "promoted", promoted: ["a.txt", "src/old.txt"] });
+    expect(untouched(target)).toMatchObject({ a: "a2\n", old: null });
+  });
+});
