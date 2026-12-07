@@ -2844,15 +2844,30 @@
 
   .work-graph--editable .work-graph__edit-controls .work-graph__toolbar {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     max-width: 100%;
   }
 
   .work-graph--editable .work-graph__palette {
     display: flex;
-    flex: 1 1 auto;
+    flex: 1 1 10rem;
     gap: var(--vr-space-1);
+    max-width: 100%;
     min-width: 0;
     overflow-x: auto;
+  }
+
+  .work-graph--editable .work-graph__palette > button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .work-graph--editable .work-graph__actions {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--vr-space-1);
   }
 
   .work-graph--editable .work-graph__start {
@@ -2921,6 +2936,17 @@
   outline: var(--vr-ring) solid var(--vr-focus);
   outline-offset: 2px;
   border-radius: var(--vr-radius-2);
+}
+
+.work-graph--editable .react-flow:focus:not(:focus-visible) {
+  outline: none;
+}
+
+@media (max-width: 520px) {
+  .work-graph--editable .react-flow__panel.top.work-graph__edit-controls {
+    top: 3rem;
+    max-width: calc(100% - 1.875rem);
+  }
 }
 
 .work-graph .react-flow__handle.work-graph__handle {

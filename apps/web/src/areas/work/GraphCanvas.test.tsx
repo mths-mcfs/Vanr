@@ -1299,6 +1299,91 @@ describe("GraphCanvas editable mode", () => {
     });
   });
 
+  test("Ctrl+Z immediately after keyboard Delete restores a deleted node or edge (S15)", async () => {
+    const editor = await openEditor({
+      ...twoSteps(),
+      edges: [{ id: "e1", source: "a", target: "b" }],
+    });
+    editor.node("a").focus();
+    await editor.user.keyboard("{Enter}{Delete}");
+    expect(editor.last()?.nodes.map((node) => node.id)).toEqual(["b"]);
+    expect(editor.changes.length).toBe(1);
+
+    await editor.user.keyboard("{Control>}z{/Control}");
+    expect(editor.changes.length).toBe(2);
+    expect(editor.last()?.nodes.map((node) => node.id)).toEqual(["a", "b"]);
+    expect(editor.last()?.edges).toEqual([{ id: "e1", source: "a", target: "b" }]);
+
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const edge = svg.appendChild(document.createElementNS("http://www.w3.org/2000/svg", "g"));
+    edge.setAttribute("class", "react-flow__edge");
+    edge.setAttribute("data-id", "e1");
+    edge.setAttribute("tabindex", "0");
+    editor.region.querySelector(".react-flow")?.append(svg);
+    edge.focus();
+    await editor.user.keyboard("{Enter}{Delete}");
+    expect(editor.last()?.edges).toEqual([]);
+    expect(editor.changes.length).toBe(3);
+
+    await editor.user.keyboard("{Control>}z{/Control}");
+    expect(editor.changes.length).toBe(4);
+    expect(editor.last()?.edges).toEqual([{ id: "e1", source: "a", target: "b" }]);
+  });
+
+  test("a drag or connection begun before an outside reload cannot mutate the replacement graph (S14)", async () => {
+    const editor = await openEditor({ ...twoSteps(), revision: 1 });
+    const mouse = (target: EventTarget, type: string, x: number, y: number) => {
+      const event = new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+        button: 0,
+        buttons: 1,
+      });
+      Object.defineProperty(event, "view", { value: window });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+    };
+
+    mouse(editor.node("b"), "mousedown", 10, 10);
+    mouse(window, "mousemove", 20, 20);
+    mouse(window, "mousemove", 80, 50);
+    await editor.replace({
+      nodes: [
+        { id: "a", data: { title: "Reloaded A" }, position: { x: 40, y: 80 } },
+        { id: "b", data: { title: "Reloaded B" }, position: { x: 510, y: 260 } },
+      ],
+      edges: [],
+      revision: 2,
+    });
+    mouse(window, "mouseup", 80, 50);
+    expect(editor.changes).toEqual([]);
+    expect(screen.getByRole("button", { name: "Undo" }).hasAttribute("disabled")).toBe(true);
+    expect(editor.node("b").style.transform).toBe("translate(510px,260px)");
+
+    await editor.user.click(editor.handle("a", "source-right"));
+    await editor.replace({
+      nodes: [
+        { id: "a", data: { title: "Reloaded A2" }, position: { x: 40, y: 80 } },
+        { id: "b", data: { title: "Reloaded B2" }, position: { x: 510, y: 260 } },
+      ],
+      edges: [],
+      revision: 3,
+    });
+    await editor.user.click(editor.handle("b", "target-left"));
+    expect(editor.changes).toEqual([]);
+
+    // Fresh gesture on the replacement graph still works cleanly.
+    await editor.user.click(editor.handle("a", "source-right"));
+    await editor.user.click(editor.handle("b", "target-left"));
+    expect(editor.changes.length).toBe(1);
+    expect(editor.last()?.edges).toEqual([
+      { id: "edge-1", source: "a", target: "b", sourceSide: "right", targetSide: "left" },
+    ]);
+  });
+
   test("BigInt node data renders read-only and editable without throwing", async () => {
     await act(async () =>
       render(

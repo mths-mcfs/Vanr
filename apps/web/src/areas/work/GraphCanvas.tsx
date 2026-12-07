@@ -19,12 +19,13 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  useReactFlowStoreApi,
   type XYPosition,
 } from "@xyflow/react";
 import "@xyflow/react/dist/base.css";
 import { AgentSigil, Avatar, Button, Chip } from "@vanr/ui";
 import { ExternalLink, Maximize2, Minus, Plus, Redo2, Trash2, Undo2, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import "../../styles/work.css";
 
@@ -556,33 +557,35 @@ function EditToolbar({
             ))}
           </div>
         )}
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={config.labels.undo}
-          disabled={!canUndo}
-          onClick={onUndo}
-        >
-          <Undo2 size={14} aria-hidden="true" />
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={config.labels.redo}
-          disabled={!canRedo}
-          onClick={onRedo}
-        >
-          <Redo2 size={14} aria-hidden="true" />
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={config.labels.remove}
-          disabled={!canRemove}
-          onClick={onRemove}
-        >
-          <Trash2 size={14} aria-hidden="true" />
-        </Button>
+        <div className="work-graph__actions">
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={config.labels.undo}
+            disabled={!canUndo}
+            onClick={onUndo}
+          >
+            <Undo2 size={14} aria-hidden="true" />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={config.labels.redo}
+            disabled={!canRedo}
+            onClick={onRedo}
+          >
+            <Redo2 size={14} aria-hidden="true" />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={config.labels.remove}
+            disabled={!canRemove}
+            onClick={onRemove}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+          </Button>
+        </div>
       </div>
     </Panel>
   );
@@ -607,7 +610,8 @@ function GraphCanvasInner({
     future: GraphSnapshot[];
     emitted: GraphSnapshot | null;
     seen: Pick<GraphCanvasProps, "nodes" | "edges" | "revision">;
-  }>({ past: [], future: [], emitted: null, seen: { nodes, edges, revision } });
+    generation: number;
+  }>({ past: [], future: [], emitted: null, seen: { nodes, edges, revision }, generation: 0 });
   const seen = history.seen;
   if (
     editable !== undefined &&
@@ -618,10 +622,31 @@ function GraphCanvasInner({
     setHistory(
       echo
         ? { ...history, seen: { nodes, edges, revision } }
-        : { past: [], future: [], emitted: null, seen: { nodes, edges, revision } },
+        : {
+            past: [],
+            future: [],
+            emitted: null,
+            seen: { nodes, edges, revision },
+            generation: history.generation + 1,
+          },
     );
   }
   const graphRef = useRef<HTMLDivElement>(null);
+  const generationRef = useRef(history.generation);
+  const dragGenRef = useRef<number | null>(null);
+  const connectGenRef = useRef<number | null>(null);
+  const storeApi = useReactFlowStoreApi();
+
+  useLayoutEffect(() => {
+    generationRef.current = history.generation;
+  }, [history.generation]);
+
+  useEffect(() => {
+    if (history.generation === 0) return;
+    const state = storeApi.optionsStore.getState();
+    state.cancelConnection();
+    state.updateConnectionClickStart(null);
+  }, [history.generation, storeApi]);
 
   const isEditable = editable !== undefined;
   const flowNodes = useMemo(() => {
@@ -635,8 +660,8 @@ function GraphCanvasInner({
   }, [nodes, edges, layout, direction, isEditable]);
   const flowEdges = useMemo(() => buildFlowEdges(edges, layout, direction), [edges, layout, direction]);
 
-  const [moved, setMoved] = useState({ from: flowNodes, at: NO_MOVES });
-  const moves = moved.from === flowNodes ? moved.at : NO_MOVES;
+  const [moved, setMoved] = useState({ from: flowNodes, generation: 0, at: NO_MOVES });
+  const moves = moved.from === flowNodes && moved.generation === history.generation ? moved.at : NO_MOVES;
   const [measured, setMeasured] = useState<Record<string, Node["measured"]>>({});
 
   const shownNodes = useMemo(
@@ -739,7 +764,7 @@ function GraphCanvasInner({
   };
 
   const emit = (next: GraphSnapshot, past: GraphSnapshot[], future: GraphSnapshot[]) => {
-    setHistory({ past, future, emitted: next, seen: history.seen });
+    setHistory({ ...history, past, future, emitted: next });
     editable?.onGraphChange(next.nodes, next.edges);
   };
 
@@ -752,7 +777,11 @@ function GraphCanvasInner({
     commit(before, { nodes: [...before.nodes, node], edges: before.edges });
   };
 
+  const connectStale = () =>
+    connectGenRef.current !== null && connectGenRef.current !== generationRef.current;
+
   const linkable = ({ source, target }: { source: string; target: string }) =>
+    !connectStale() &&
     nodes.some((node) => node.id === source) &&
     nodes.some((node) => node.id === target) &&
     canConnect(edges, source, target);
@@ -777,6 +806,15 @@ function GraphCanvasInner({
     if (sizes.length > 0) setMeasured((known) => ({ ...known, ...Object.fromEntries(sizes) }));
     const positions = changes.getByType("position");
     if (positions.length === 0) return;
+    const ending = positions.some((change) => change.dragging === false);
+    const currentGen = generationRef.current;
+    if (dragGenRef.current !== null && dragGenRef.current !== currentGen) {
+      if (ending) dragGenRef.current = null;
+      setMoved({ from: flowNodes, generation: currentGen, at: new Map() });
+      return;
+    }
+    if (dragGenRef.current === null && positions.some((change) => change.dragging === true))
+      dragGenRef.current = currentGen;
     const before = current();
     const canonical = new Map(before.nodes.map((node) => [node.id, node.position]));
     const at = new Map(moves);
@@ -791,7 +829,8 @@ function GraphCanvasInner({
       const from = canonical.get(id);
       if (from?.x !== position.x || from?.y !== position.y) settled.set(id, position);
     }
-    setMoved({ from: flowNodes, at });
+    if (ending) dragGenRef.current = null;
+    setMoved({ from: flowNodes, generation: history.generation, at });
     if (settled.size === 0) return;
     commit(before, {
       nodes: before.nodes.map((node) => ({ ...node, position: settled.get(node.id) ?? node.position })),
@@ -801,14 +840,19 @@ function GraphCanvasInner({
 
   const removeSelection = () => {
     const before = current();
+    const focusCanvas = () => {
+      graphRef.current?.querySelector<HTMLElement>(".react-flow")?.focus({ preventScroll: true });
+    };
     if (selectedNode !== null) {
       const id = selectedNode.id;
+      focusCanvas();
       setSelectedId(null);
       commit(before, {
         nodes: before.nodes.filter((node) => node.id !== id),
         edges: before.edges.filter((edge) => edge.source !== id && edge.target !== id),
       });
     } else if (selectedEdge !== null) {
+      focusCanvas();
       setSelectedEdgeId(null);
       commit(before, {
         nodes: before.nodes,
@@ -877,9 +921,28 @@ function GraphCanvasInner({
             setSelectedEdgeId(null);
           }}
           {...(isEditable && {
+            tabIndex: -1,
             deleteKeyCode: null,
             onNodesChange: moveNodes,
+            onNodeDragStart: () => {
+              dragGenRef.current = generationRef.current;
+            },
+            onNodeDragStop: () => {
+              dragGenRef.current = null;
+            },
             onConnect: connect,
+            onConnectStart: () => {
+              connectGenRef.current = generationRef.current;
+            },
+            onConnectEnd: () => {
+              connectGenRef.current = null;
+            },
+            onClickConnectStart: () => {
+              connectGenRef.current = generationRef.current;
+            },
+            onClickConnectEnd: () => {
+              connectGenRef.current = null;
+            },
             isValidConnection: linkable,
             onEdgeClick: (_, edge) => {
               setSelectedId(null);
