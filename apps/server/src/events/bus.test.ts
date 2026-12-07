@@ -218,6 +218,27 @@ describe("retries", () => {
     expect(flaky.got.map((e) => e.attempt)).toEqual([3]);
   });
 
+  test("a subscriber that outlives its lease and fails doesn't keep a healthy one from running", async () => {
+    // One attempt per tick.
+    const bus = new DomainEventBus(db, { leaseMs: 200, maxAttempts: 2, batch: 1 });
+    bus.subscribe({
+      name: "slow",
+      async handle() {
+        await Bun.sleep(300);
+        throw new Error("too slow");
+      },
+    });
+    const healthy = recorder("healthy");
+    bus.subscribe(healthy.sub);
+    const id = await emit();
+    // The slow one runs out the lease, so the healthy one isn't started; the next attempt starts with it.
+    expect(await bus.tick()).toBe(0);
+    expect(healthy.got).toEqual([]);
+    expect(await bus.tick()).toBe(0);
+    expect(healthy.got).toHaveLength(1);
+    expect(await rowOf(id)).toMatchObject({ status: "dead", attempts: 2, deliveredTo: ["healthy"] });
+  });
+
   test("the backoff doubles up to its cap", () => {
     const opts = { baseBackoffMs: 1_000, maxBackoffMs: 5_000 };
     expect([1, 2, 3, 4, 5].map((n) => backoffMs(n, opts))).toEqual([1_000, 2_000, 4_000, 5_000, 5_000]);

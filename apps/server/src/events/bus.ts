@@ -209,8 +209,11 @@ async function deliver(
   }
   const event = toBusEvent(row);
   const errors: string[] = [];
-  for (const sub of subs) {
-    if (row.deliveredTo.includes(sub.name) || !takes(sub, event)) continue;
+  const pending = subs.filter((sub) => !row.deliveredTo.includes(sub.name) && takes(sub, event));
+  // Each attempt starts one subscriber further along: one that outlives the lease can't keep the ones after it
+  // from ever running.
+  const start = pending.length > 0 ? (Math.max(1, row.attempts) - 1) % pending.length : 0;
+  for (const sub of [...pending.slice(start), ...pending.slice(0, start)]) {
     // Still ours and within the lease, renewed for this subscriber: otherwise another bus has it.
     if (!(await fenced(db, row, token, { availableAt: after(opts.leaseMs) }, true))) return "lost";
     try {
@@ -441,7 +444,8 @@ export function workflowFromPayload(event: Pick<BusEvent, "payload">): string | 
  * (`wake:<event id>`) makes that second send a no-op. The run can fork onto a new workflow between the lookup
  * and the send, leaving the message in the canceled one's inbox: after each send the relay looks again and
  * sends to the new workflow too, until the one it sent to is still the one waiting. A run that keeps changing
- * fails the delivery, and the bus retries it.
+ * fails the delivery, and the bus retries it. A fork after the relay's last lookup still misses the message:
+ * the process motor (PR-B4) reads the committed decision when its workflow starts or resumes.
  */
 export function decisionWakeRelay(target: WakeTarget): Subscriber {
   return {
