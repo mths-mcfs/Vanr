@@ -68,16 +68,22 @@ const scopeKey = (s: Pick<BudgetScope, "kind" | "id">) => `${s.kind}:${s.id}`;
  * any new row goes into it (`settle` locks the counters before recording the rows).
  *   Agent in the month: `runs.cost_usd` (the ledger was born in the middle of the month).
  *   Channel in the month: the channel's ledger rows in the month (spending from before the cap, or from before this code).
+ *   Sector in the month: the sector's ledger rows in the month (calls that carried the sector before it had a cap).
  */
 async function legacySpent(tx: Tx, scope: BudgetScope, at: Date): Promise<number> {
-  if (scope.period !== "month" || (scope.kind !== "agent" && scope.kind !== "channel")) return 0;
+  if (
+    scope.period !== "month" ||
+    (scope.kind !== "agent" && scope.kind !== "channel" && scope.kind !== "sector")
+  )
+    return 0;
   const from = periodStart(scope, at) as Date;
   const to = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 1));
-  if (scope.kind === "channel") {
+  if (scope.kind === "channel" || scope.kind === "sector") {
+    const column = scope.kind === "channel" ? lines.channelId : lines.sectorId;
     const [row] = await tx
       .select({ cost: sql<number | string | null>`sum(${lines.costMicros})` })
       .from(lines)
-      .where(and(eq(lines.channelId, scope.id), gte(lines.at, from), lt(lines.at, to)));
+      .where(and(eq(column, scope.id), gte(lines.at, from), lt(lines.at, to)));
     return Number(row?.cost ?? 0) / 1_000_000;
   }
   const [row] = await tx
@@ -115,6 +121,27 @@ export async function workspaceSpent(tx: Tx | Db, scope: BudgetScope, at: Date):
     })
     .from(sql`(select 1) as one`);
   return Number(row?.lines ?? 0) + toMicros(Number(row?.runs ?? 0));
+}
+
+/** What the scope's reservations still open at `at` hold in its period, in micros. */
+export async function reservedMicros(
+  tx: Tx | Db,
+  scope: Pick<BudgetScope, "kind" | "id" | "period">,
+  at: Date,
+): Promise<number> {
+  const [open] = await tx
+    .select({ sum: sql<number | string | null>`sum(${usageReservations.estimateMicros})` })
+    .from(usageReservationScopes)
+    .innerJoin(usageReservations, eq(usageReservations.id, usageReservationScopes.reservationId))
+    .where(
+      and(
+        eq(usageReservationScopes.scope, scopeKey(scope)),
+        eq(usageReservationScopes.period, periodKey(scope, at)),
+        eq(usageReservations.status, "open"),
+        gt(usageReservations.expiresAt, at),
+      ),
+    );
+  return Number(open?.sum ?? 0);
 }
 
 /** Counter of the scope in the period, locked until the end of the transaction; born with the legacy spending. */
@@ -199,6 +226,7 @@ async function writeLines(
         costMicros: toMicros(l.costUsd),
         priceVersion: l.priceVersion,
         at: l.at,
+        sectorId: l.sectorId ?? null,
       })),
     )
     .onConflictDoNothing()
@@ -218,19 +246,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
         for (const scope of byKey(scopes)) {
           const counted = await lockCounter(tx, workspaceId, scope, at);
           const spent = scope.kind === "workspace" ? await workspaceSpent(tx, scope, at) : counted;
-          const [open] = await tx
-            .select({ sum: sql<number | string | null>`sum(${usageReservations.estimateMicros})` })
-            .from(usageReservationScopes)
-            .innerJoin(usageReservations, eq(usageReservations.id, usageReservationScopes.reservationId))
-            .where(
-              and(
-                eq(usageReservationScopes.scope, scopeKey(scope)),
-                eq(usageReservationScopes.period, periodKey(scope, at)),
-                eq(usageReservations.status, "open"),
-                gt(usageReservations.expiresAt, at),
-              ),
-            );
-          const reserved = Number(open?.sum ?? 0);
+          const reserved = await reservedMicros(tx, scope, at);
           if (spent + reserved + estimate > toMicros(scope.limitUsd))
             return {
               ok: false as const,
