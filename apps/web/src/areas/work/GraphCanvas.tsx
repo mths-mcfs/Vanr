@@ -631,8 +631,10 @@ function GraphCanvasInner({
           },
     );
   }
+  const isEditable = editable !== undefined;
   const graphRef = useRef<HTMLDivElement>(null);
   const generationRef = useRef(history.generation);
+  const pressGenRef = useRef<number | null>(null);
   const dragGenRef = useRef<number | null>(null);
   const connectGenRef = useRef<number | null>(null);
   const storeApi = useReactFlowStoreApi();
@@ -642,13 +644,30 @@ function GraphCanvasInner({
   }, [history.generation]);
 
   useEffect(() => {
+    if (!isEditable) return;
+    const view = graphRef.current?.ownerDocument.defaultView ?? window;
+    const clearPress = () => {
+      pressGenRef.current = null;
+    };
+    view.addEventListener("pointerup", clearPress);
+    view.addEventListener("pointercancel", clearPress);
+    view.addEventListener("mouseup", clearPress);
+    view.addEventListener("blur", clearPress);
+    return () => {
+      view.removeEventListener("pointerup", clearPress);
+      view.removeEventListener("pointercancel", clearPress);
+      view.removeEventListener("mouseup", clearPress);
+      view.removeEventListener("blur", clearPress);
+    };
+  }, [isEditable]);
+
+  useEffect(() => {
     if (history.generation === 0) return;
     const state = storeApi.optionsStore.getState();
     state.cancelConnection();
     state.updateConnectionClickStart(null);
   }, [history.generation, storeApi]);
 
-  const isEditable = editable !== undefined;
   const flowNodes = useMemo(() => {
     if (layout === "preserved") return layoutPreserved(nodes);
     const laid = layoutWithDagre(nodes, edges, direction);
@@ -808,13 +827,13 @@ function GraphCanvasInner({
     if (positions.length === 0) return;
     const ending = positions.some((change) => change.dragging === false);
     const currentGen = generationRef.current;
+    if (dragGenRef.current === null && positions.some((change) => change.dragging === true))
+      dragGenRef.current = pressGenRef.current ?? currentGen;
     if (dragGenRef.current !== null && dragGenRef.current !== currentGen) {
       if (ending) dragGenRef.current = null;
       setMoved({ from: flowNodes, generation: currentGen, at: new Map() });
       return;
     }
-    if (dragGenRef.current === null && positions.some((change) => change.dragging === true))
-      dragGenRef.current = currentGen;
     const before = current();
     const canonical = new Map(before.nodes.map((node) => [node.id, node.position]));
     const at = new Map(moves);
@@ -895,7 +914,19 @@ function GraphCanvasInner({
     .join(" ");
 
   return (
-    <div ref={graphRef} className={graphClass} data-testid="graph-canvas">
+    <div
+      ref={graphRef}
+      className={graphClass}
+      data-testid="graph-canvas"
+      {...(isEditable && {
+        onPointerDownCapture: () => {
+          pressGenRef.current = generationRef.current;
+        },
+        onMouseDownCapture: () => {
+          pressGenRef.current ??= generationRef.current;
+        },
+      })}
+    >
       <section className="work-graph__frame" aria-label={ariaLabel} data-grain="off">
         <ReactFlow
           nodes={shownNodes}
@@ -925,14 +956,14 @@ function GraphCanvasInner({
             deleteKeyCode: null,
             onNodesChange: moveNodes,
             onNodeDragStart: () => {
-              dragGenRef.current = generationRef.current;
+              dragGenRef.current = pressGenRef.current ?? generationRef.current;
             },
             onNodeDragStop: () => {
               dragGenRef.current = null;
             },
             onConnect: connect,
             onConnectStart: () => {
-              connectGenRef.current = generationRef.current;
+              connectGenRef.current = pressGenRef.current ?? generationRef.current;
             },
             onConnectEnd: () => {
               connectGenRef.current = null;

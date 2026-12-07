@@ -1363,6 +1363,23 @@ describe("GraphCanvas editable mode", () => {
     expect(screen.getByRole("button", { name: "Undo" }).hasAttribute("disabled")).toBe(true);
     expect(editor.node("b").style.transform).toBe("translate(510px,260px)");
 
+    // Pointer pressed before reload whose first movement crosses drag threshold AFTER reload.
+    mouse(editor.node("b"), "mousedown", 10, 10);
+    await editor.replace({
+      nodes: [
+        { id: "a", data: { title: "Reloaded A1" }, position: { x: 40, y: 80 } },
+        { id: "b", data: { title: "Reloaded B1" }, position: { x: 420, y: 180 } },
+      ],
+      edges: [],
+      revision: 3,
+    });
+    mouse(window, "mousemove", 20, 20);
+    mouse(window, "mousemove", 90, 60);
+    await act(async () => {});
+    mouse(window, "mouseup", 90, 60);
+    expect(editor.changes).toEqual([]);
+    expect(editor.node("b").style.transform).toBe("translate(420px,180px)");
+
     await editor.user.click(editor.handle("a", "source-right"));
     await editor.replace({
       nodes: [
@@ -1370,7 +1387,7 @@ describe("GraphCanvas editable mode", () => {
         { id: "b", data: { title: "Reloaded B2" }, position: { x: 510, y: 260 } },
       ],
       edges: [],
-      revision: 3,
+      revision: 4,
     });
     await editor.user.click(editor.handle("b", "target-left"));
     expect(editor.changes).toEqual([]);
