@@ -5,6 +5,7 @@ import {
   type ChannelRule,
   credentialsFor,
   effectiveLevel,
+  rankCredentials,
   serviceKey,
 } from "./action-credential";
 
@@ -104,6 +105,46 @@ describe("action credential: which credential applies to the agent", () => {
     expect(serviceKey({ connector: "linear", custom: false, serverUrl: "https://mcp.linear.app" })).toBe(
       "linear",
     );
+  });
+});
+
+describe("action credential: sector > agent > workspace", () => {
+  // One service (linear): a workspace account granted to the sector, the agent's own, a plain workspace account
+  // and another agent's own.
+  const linear = [
+    { id: "ws_plain", agentId: null, sectorGranted: false },
+    { id: "rui_own", agentId: "ag_rui", sectorGranted: false },
+    { id: "lia_own", agentId: "ag_lia", sectorGranted: false },
+    { id: "ws_sales", agentId: null, sectorGranted: true },
+  ];
+  const ids = (list: { id: string; tier: string }[]) => list.map((c) => `${c.tier}:${c.id}`);
+  const without = (...gone: string[]) => linear.filter((c) => !gone.includes(c.id));
+
+  test("with a sector, the sector's account hides the agent's own, which hides the workspace's", () => {
+    const lia = { agentId: "ag_lia", sectorId: "sec_sales" };
+    expect(ids(rankCredentials(linear, lia))).toEqual(["sector:ws_sales"]);
+    expect(ids(rankCredentials(without("ws_sales"), lia))).toEqual(["agent:lia_own"]);
+    expect(ids(rankCredentials(without("ws_sales", "lia_own"), lia))).toEqual(["workspace:ws_plain"]);
+  });
+
+  test("without a sector the grant is ignored: the same pick as credentialsFor", () => {
+    for (const agentId of ["ag_lia", "ag_rui", "ag_new"]) {
+      const keyed = linear.map((c) => ({ ...c, key: "linear" }));
+      expect(rankCredentials(linear, { agentId, sectorId: null }).map((c) => c.id)).toEqual(
+        credentialsFor(keyed, agentId).map((c) => c.id),
+      );
+    }
+  });
+
+  test("another agent's own account never shows up; with no agent, only the workspace's tiers", () => {
+    for (const sectorId of ["sec_sales", null])
+      expect(rankCredentials(linear, { agentId: "ag_lia", sectorId }).some((c) => c.id === "rui_own")).toBe(
+        false,
+      );
+    expect(ids(rankCredentials(linear, { agentId: null, sectorId: "sec_sales" }))).toEqual([
+      "sector:ws_sales",
+    ]);
+    expect(rankCredentials([], { agentId: "ag_lia", sectorId: null })).toEqual([]);
   });
 });
 

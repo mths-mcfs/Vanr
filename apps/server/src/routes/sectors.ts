@@ -1,0 +1,208 @@
+// Sectors over HTTP: CRUD, the kill switch, members, grants and the month's budget. The rules of who may do what
+// live in sectors.ts; a sector of another workspace answers 404, like one that doesn't exist. The cap, the spend and
+// the holds are for whoever may `view_usage` (admins), as with agents: anyone else reads the cap as null.
+import type { SectorInput, SectorPatch, SectorPolicy } from "@vanr/contract";
+import { can } from "@vanr/contract";
+import type { Hono } from "hono";
+import { z } from "zod";
+import type { AppEnv, Ctx } from "../context";
+import { param, readJson, readQuery } from "../http";
+import {
+  archiveSector,
+  createSector,
+  deleteSector,
+  grantsOf,
+  grantToSector,
+  membersOf,
+  pauseSector,
+  removeSectorMember,
+  resumeSector,
+  revokeSectorGrant,
+  type SectorRow,
+  sectorAccess,
+  sectorBudget,
+  sectorsOf,
+  setSectorMember,
+  toSector,
+  toSectorGrant,
+  toSectorMember,
+  updateSector,
+} from "../sectors";
+import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
+
+const SECTOR = `${WORKSPACE}/sectors/:sectorId`;
+
+/** A monthly cap: a finite amount of at least 0, or null for none. */
+const budget = z.number().finite().min(0).max(1_000_000).nullable();
+
+const policy = z
+  .object({
+    requireSandbox: z.boolean().optional(),
+    secretAllowlist: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
+  })
+  .strict() satisfies z.ZodType<SectorPolicy>;
+
+const name = z.string().trim().min(1).max(80);
+const description = z.string().max(2000);
+
+const access = (c: Ctx) => sectorAccess(c.get("deps").db, requireMember(c), param(c, "sectorId"));
+
+/** The sector as the caller may see it. */
+const shown = (c: Ctx, row: SectorRow) => ({
+  sector: toSector(row, can(requireMember(c).role, "view_usage")),
+});
+
+export function registerSectors(app: Hono<AppEnv>) {
+  app.get(`${WORKSPACE}/sectors`, async (c) => {
+    const me = requireMember(c);
+    const { archived } = readQuery(c, z.object({ archived: z.enum(["0", "1"]).optional() }));
+    const rows = await sectorsOf(c.get("deps").db, me.workspaceId, { archived: archived === "1" });
+    const money = can(me.role, "view_usage");
+    return c.json({ sectors: rows.map((row) => toSector(row, money)) });
+  });
+
+  app.post(`${WORKSPACE}/sectors`, async (c) => {
+    const me = requirePermission(c, "configure");
+    const input = await readJson(
+      c,
+      z
+        .object({
+          name,
+          slug: z.string().optional(),
+          description: description.optional(),
+          budgetPerMonthUsd: budget.optional(),
+          policy: policy.optional(),
+        })
+        .strict() satisfies z.ZodType<SectorInput>,
+    );
+    const { db, now } = c.get("deps");
+    const row = await createSector(db, { ...input, workspaceId: me.workspaceId, by: me.userId, at: now() });
+    return c.json(shown(c, row), 201);
+  });
+
+  app.get(SECTOR, async (c) => {
+    const { sector } = await access(c);
+    return c.json(shown(c, sector));
+  });
+
+  app.patch(SECTOR, async (c) => {
+    const a = await access(c);
+    const patch = await readJson(
+      c,
+      z
+        .object({
+          name: name.optional(),
+          description: description.optional(),
+          budgetPerMonthUsd: budget.optional(),
+          policy: policy.optional(),
+        })
+        .strict() satisfies z.ZodType<SectorPatch>,
+    );
+    const { db, now } = c.get("deps");
+    return c.json(shown(c, await updateSector(db, a, patch, now())));
+  });
+
+  // Delete only works for a sector with no history (409 `sector.has_history`): archive keeps it.
+  app.delete(SECTOR, async (c) => {
+    const a = await access(c);
+    await deleteSector(c.get("deps").db, a);
+    return c.body(null, 204);
+  });
+
+  app.post(`${SECTOR}/archive`, async (c) => {
+    const a = await access(c);
+    const { db, now } = c.get("deps");
+    return c.json(shown(c, await archiveSector(db, a, now())));
+  });
+
+  app.post(`${SECTOR}/pause`, async (c) => {
+    const a = await access(c);
+    const me = requireMember(c);
+    const { reason } = await readJson(
+      c,
+      z.object({ reason: z.string().trim().max(500).nullable().optional() }).strict(),
+    );
+    const { db, now } = c.get("deps");
+    const row = await pauseSector(db, a, { by: me.userId, reason: reason || null, at: now() });
+    return c.json(shown(c, row));
+  });
+
+  app.post(`${SECTOR}/resume`, async (c) => {
+    const a = await access(c);
+    const { db, now } = c.get("deps");
+    return c.json(shown(c, await resumeSector(db, a, now())));
+  });
+
+  // The month's spend and holds: whoever sees the workspace's usage.
+  app.get(`${SECTOR}/budget`, async (c) => {
+    const a = await access(c);
+    const me = requirePermission(c, "view_usage");
+    const { db, now } = c.get("deps");
+    const status = await sectorBudget(db).status({
+      workspaceId: me.workspaceId,
+      sectorId: a.sector.id,
+      at: now(),
+    });
+    return c.json({ budget: status });
+  });
+
+  app.get(`${SECTOR}/members`, async (c) => {
+    const { sector } = await access(c);
+    return c.json({ members: (await membersOf(c.get("deps").db, sector)).map(toSectorMember) });
+  });
+
+  app.put(`${SECTOR}/members/:userId`, async (c) => {
+    const a = await access(c);
+    const { role } = await readJson(c, z.object({ role: z.enum(["lead", "member"]) }).strict());
+    const { db, now } = c.get("deps");
+    const row = await setSectorMember(db, a, { userId: param(c, "userId"), role, at: now() });
+    return c.json({ member: toSectorMember(row) });
+  });
+
+  app.delete(`${SECTOR}/members/:userId`, async (c) => {
+    const a = await access(c);
+    await removeSectorMember(c.get("deps").db, a, param(c, "userId"));
+    return c.body(null, 204);
+  });
+
+  app.get(`${SECTOR}/grants`, async (c) => {
+    const { sector } = await access(c);
+    const { revoked } = readQuery(c, z.object({ revoked: z.enum(["0", "1"]).optional() }));
+    const rows = await grantsOf(c.get("deps").db, sector, { revoked: revoked === "1" });
+    return c.json({ grants: rows.map(toSectorGrant) });
+  });
+
+  app.post(`${SECTOR}/grants`, async (c) => {
+    const a = await access(c);
+    const me = requireMember(c);
+    const input = await readJson(
+      c,
+      z
+        .object({
+          resourceKind: z.enum([
+            "agent",
+            "connection",
+            "credential",
+            "database",
+            "mail_connection",
+            "runner",
+            "runner_folder",
+          ]),
+          resourceId: z.string().min(1).max(1024),
+          mode: z.enum(["read", "use", "write"]).default("use"),
+        })
+        .strict(),
+    );
+    const { db, now } = c.get("deps");
+    const row = await grantToSector(db, a, { ...input, by: me.userId, at: now() });
+    return c.json({ grant: toSectorGrant(row) }, 201);
+  });
+
+  app.delete(`${SECTOR}/grants/:grantId`, async (c) => {
+    const a = await access(c);
+    const me = requireMember(c);
+    const { db, now } = c.get("deps");
+    const row = await revokeSectorGrant(db, a, { grantId: param(c, "grantId"), by: me.userId, at: now() });
+    return c.json({ grant: toSectorGrant(row) });
+  });
+}

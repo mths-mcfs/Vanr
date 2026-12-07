@@ -107,6 +107,8 @@ export interface Reservation {
   estimateUsd: number;
   at: Date;
   expiresAt: Date;
+  /** Sector the call is for, capped or not; its line carries it when the reservation settles. */
+  sectorId?: string | null;
 }
 
 export type ReserveResult =
@@ -114,12 +116,16 @@ export type ReserveResult =
   | { ok: false; scope: BudgetScope; spentUsd: number; reservedUsd: number; limitUsd: number };
 
 export interface UsageLedger {
-  /** Reserves `estimateUsd` in every scope, or in none. Rejects if any would cross its limit. */
+  /**
+   * Reserves `estimateUsd` in every scope, or in none. Rejects if any would cross its limit. With `sectorId` (or a
+   * `sector` scope) the Postgres ledger holds the call against the sector's cap and pause as saved now.
+   */
   reserve(req: {
     workspaceId: string;
     scopes: readonly BudgetScope[];
     estimateUsd: number;
     at: Date;
+    sectorId?: string | null;
   }): Promise<ReserveResult>;
   /** Writes the call to the ledger at its real cost and frees the reservation. Calling twice writes once. */
   settle(reservation: Reservation, call: ModelCall): Promise<{ costUsd: number }>;
@@ -372,7 +378,7 @@ export function memoryLedger(book: PriceBook): UsageLedger & { lines: UsageLine[
   return {
     lines,
     // No await between reading and reserving: on the event loop that is already atomic.
-    async reserve({ workspaceId, scopes, estimateUsd, at }) {
+    async reserve({ workspaceId, scopes, estimateUsd, at, sectorId }) {
       for (const scope of scopes) {
         const spentUsd = spentIn(scope, at);
         const reservedUsd = reservedIn(scope, at);
@@ -386,6 +392,7 @@ export function memoryLedger(book: PriceBook): UsageLedger & { lines: UsageLine[
         estimateUsd,
         at,
         expiresAt: new Date(at.getTime() + RESERVATION_TTL_MS),
+        sectorId: sectorId ?? null,
       };
       open.set(reservation.id, reservation);
       return { ok: true, reservation };

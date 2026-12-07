@@ -1,7 +1,8 @@
 // Action credential. Whoever acts outside Vanr is always the agent, with a credential that is its own or
-// the workspace's. The requester's credential never gets in, except the environment plan, which belongs to
-// the person who paired the runner and only serves them (the server's runner plans). The requester is
-// kept only in the audit trail.
+// the workspace's; in a sector's work, a workspace account granted to the sector comes first. The
+// requester's credential never gets in, except the environment plan, which belongs to the person who
+// paired the runner and only serves them (the server's runner plans). The requester is kept only in the
+// audit trail.
 //
 // Permission in two levels: the workspace gives the agent a level for each connection (`agent_grants`:
 // read or write); a channel only restricts that level for what the agent does in that channel (off, read
@@ -86,6 +87,43 @@ export function credentialsFor<C extends CredentialCandidate>(
 ): C[] {
   const own = new Set(candidates.filter((c) => c.agentId === agentId).map((c) => c.key));
   return candidates.filter((c) => (c.agentId === null ? !own.has(c.key) : c.agentId === agentId));
+}
+
+/** Whose credential a sector-aware lookup returns, most specific first. */
+export type CredentialTier = "sector" | "agent" | "workspace";
+
+const TIER_RANK: Record<CredentialTier, number> = { sector: 0, agent: 1, workspace: 2 };
+
+/** A connection as the sector-aware lookup sees it. */
+interface TieredCandidate {
+  id: string;
+  /** Owner when it is an agent's own account; null when it belongs to the workspace. */
+  agentId: string | null;
+  /** The acting sector holds an active grant on it. Only a workspace account can be a sector's. */
+  sectorGranted: boolean;
+}
+
+/**
+ * The identity one service's action goes out under. With a sector: the workspace accounts granted to the sector, else
+ * the agent's own, else the workspace's. Without one the sector grants don't count: the agent's own, else the
+ * workspace's, as `credentialsFor` picks. Like there, the most specific identity hides the rest even when it can't act
+ * (an account needing a new sign-in): the caller checks whether what comes back can act, and never falls back to a
+ * less specific identity. Other agents' accounts never come in.
+ */
+export function rankCredentials<C extends TieredCandidate>(
+  candidates: readonly C[],
+  who: { agentId: string | null; sectorId: string | null },
+): (C & { tier: CredentialTier })[] {
+  const tiered: (C & { tier: CredentialTier })[] = [];
+  for (const c of candidates) {
+    if (c.agentId !== null) {
+      if (who.agentId !== null && c.agentId === who.agentId) tiered.push({ ...c, tier: "agent" });
+      continue;
+    }
+    tiered.push({ ...c, tier: who.sectorId !== null && c.sectorGranted ? "sector" : "workspace" });
+  }
+  const best = Math.min(...tiered.map((c) => TIER_RANK[c.tier]));
+  return tiered.filter((c) => TIER_RANK[c.tier] === best);
 }
 
 /**
