@@ -139,6 +139,7 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
   const kindOf = new Map(spec.steps.map((s) => [s.id, s.kind]));
   const known = new Map(states);
   const nos = activeRefusals(spec, known);
+  const refusedPath = new Set<string>();
   const skipped: string[] = [];
   let ready: ProcessStep | null = null;
   for (const step of topoOrder(spec)) {
@@ -159,6 +160,10 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
     if (existing) {
       if (existing.status === "succeeded") {
         for (const n of nos) if (takenFrom.some((f) => n.branch.has(f))) n.branch.add(step.id);
+      } else if (existing.status === "skipped") {
+        if (takenFrom.length > 0) for (const id of reach(spec, [step.id])) refusedPath.add(id);
+        if (isCheck(step) && refusedPath.has(step.id))
+          nos.push({ gated: reach(spec, [step.id]), branch: new Set() });
       }
       continue;
     }
@@ -167,13 +172,22 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
       continue;
     }
     if (undecided) continue;
+    // Refusals hold back side effects and leaf agent steps, never checks or steps feeding a check; if a refused
+    // effect prevents a downstream check from running, that skipped check also holds everything behind it.
+    const acts =
+      isEffect(step) ||
+      (step.kind === "agent_task" &&
+        ![...reach(spec, [step.id])].some((id) => CHECKS.has(kindOf.get(id) as ProcessStep["kind"])));
     const allowed =
       takenFrom.length > 0 &&
-      nos.every((n) => !n.gated.has(step.id) || takenFrom.some((f) => n.branch.has(f)));
+      (!acts || nos.every((n) => !n.gated.has(step.id) || takenFrom.some((f) => n.branch.has(f))));
     if (allowed) ready ??= step;
     else {
       skipped.push(step.id);
       known.set(step.id, { status: "skipped", outcome: null });
+      if (takenFrom.length > 0) for (const id of reach(spec, [step.id])) refusedPath.add(id);
+      if (isCheck(step) && refusedPath.has(step.id))
+        nos.push({ gated: reach(spec, [step.id]), branch: new Set() });
     }
   }
   const complete = spec.steps.every((s) => settled(known.get(s.id)));

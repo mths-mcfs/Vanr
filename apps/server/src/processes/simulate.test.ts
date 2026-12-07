@@ -663,6 +663,145 @@ describe("a no closes its yes path, whatever other edge reaches it (A16)", () =>
       expect(sim.wouldDo).toEqual([]);
     }
   });
+
+  test("another check reached by a taken edge still runs and its reject blocks the effect (A25)", () => {
+    const s = spec(
+      "amount",
+      [
+        code("amount", { outcome: "$.input.tier" }),
+        {
+          id: "manager",
+          title: "Manager",
+          kind: "wait_decision",
+          config: { question: "Ship?", timeoutMs: 60_000 },
+        },
+        {
+          id: "finance",
+          title: "Finance",
+          kind: "wait_decision",
+          config: { question: "Budget?", timeoutMs: 60_000 },
+        },
+        code("dropped", { dropped: true }),
+        post("send"),
+      ],
+      [
+        { from: "amount", to: "manager" },
+        { from: "amount", to: "finance", when: "high" },
+        { from: "manager", to: "send", when: "ship" },
+        { from: "manager", to: "finance", when: "escalate" },
+        { from: "finance", to: "send" },
+        { from: "finance", to: "dropped", when: "reject" },
+      ],
+    );
+    const rejected = simulateProcess({
+      spec: s,
+      input: { tier: "high" },
+      answers: { manager: "ship", finance: "reject" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(rejected)).toEqual({
+      amount: "succeeded",
+      manager: "succeeded",
+      finance: "succeeded",
+      dropped: "succeeded",
+      send: "skipped",
+    });
+    expect(rejected.wouldDo).toEqual([]);
+
+    const approved = simulateProcess({
+      spec: s,
+      input: { tier: "high" },
+      answers: { manager: "ship", finance: "approve" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(approved)).toEqual({
+      amount: "succeeded",
+      manager: "succeeded",
+      finance: "succeeded",
+      dropped: "skipped",
+      send: "succeeded",
+    });
+    expect(approved.wouldDo).toHaveLength(1);
+
+    const low = simulateProcess({
+      spec: s,
+      input: { tier: "low" },
+      answers: { manager: "ship" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(low)).toEqual({
+      amount: "succeeded",
+      manager: "succeeded",
+      finance: "skipped",
+      dropped: "skipped",
+      send: "succeeded",
+    });
+    expect(low.wouldDo).toHaveLength(1);
+  });
+
+  test("an effect refused before a downstream check holds effects behind that skipped check too (A25)", () => {
+    const s = spec(
+      "amount",
+      [
+        code("amount", { outcome: "$.input.tier" }),
+        {
+          id: "manager",
+          title: "Manager",
+          kind: "wait_decision",
+          config: { question: "Ship?", timeoutMs: 60_000 },
+        },
+        post("pre_notify"),
+        {
+          id: "finance",
+          title: "Finance",
+          kind: "wait_decision",
+          config: { question: "Budget?", timeoutMs: 60_000 },
+        },
+        code("dropped", { dropped: true }),
+        post("send"),
+      ],
+      [
+        { from: "amount", to: "manager" },
+        { from: "amount", to: "pre_notify", when: "high" },
+        { from: "manager", to: "send", when: "ship" },
+        { from: "manager", to: "pre_notify", when: "escalate" },
+        { from: "pre_notify", to: "finance" },
+        { from: "finance", to: "send" },
+        { from: "finance", to: "dropped", when: "reject" },
+      ],
+    );
+    const high = simulateProcess({
+      spec: s,
+      input: { tier: "high" },
+      answers: { manager: "ship" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(high)).toEqual({
+      amount: "succeeded",
+      manager: "succeeded",
+      pre_notify: "skipped",
+      finance: "skipped",
+      dropped: "skipped",
+      send: "skipped",
+    });
+    expect(high.wouldDo).toEqual([]);
+
+    const low = simulateProcess({
+      spec: s,
+      input: { tier: "low" },
+      answers: { manager: "ship" },
+      allowedServices: ["slack"],
+    });
+    expect(statuses(low)).toEqual({
+      amount: "succeeded",
+      manager: "succeeded",
+      pre_notify: "skipped",
+      finance: "skipped",
+      dropped: "skipped",
+      send: "succeeded",
+    });
+    expect(low.wouldDo).toHaveLength(1);
+  });
 });
 
 describe("the approval card and the server's class (A19, A21)", () => {
