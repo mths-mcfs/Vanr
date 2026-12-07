@@ -1,0 +1,129 @@
+// The decision queue: list, read, resolve and dismiss items, and the knowledge coverage of a sector.
+//
+// Who sees and who resolves is decided in decisions/service.ts. An approval's item resolves through the
+// approval's own path (owner authority, payload hash, waking the run).
+import { can, type DecisionItem, type KnowledgeCoverage } from "@vanr/contract";
+import type { Hono } from "hono";
+import { z } from "zod";
+import type { AppEnv } from "../context";
+import { coverageFor } from "../decisions/coverage";
+import {
+  type DecisionPorts,
+  getDecision,
+  listDecisions,
+  resolveDecision,
+  seesSector,
+} from "../decisions/service";
+import { forbidden, param, readJson, readQuery } from "../http";
+import { requireMember, WORKSPACE } from "../workspace-scope";
+
+const KINDS = [
+  "action_approval",
+  "cross_sector_debate",
+  "desk_handoff",
+  "knowledge_gap",
+  "premise_challenged",
+  "process_ask",
+  "wiki_promote_conflict",
+] as const;
+
+const id = z.string().trim().min(1).max(64);
+
+const listQuery = z.object({
+  status: z.enum(["open", "closed"]).optional(),
+  sectorId: id.optional(),
+  kind: z.enum(KINDS).optional(),
+});
+
+const coverageQuery = z.object({
+  window: z.enum(["7d", "30d"]).default("7d"),
+  sectorId: id.optional(),
+});
+
+const resolveBody = z
+  .object({
+    choice: z.string().trim().min(1).max(200),
+    note: z.string().trim().max(2000).optional(),
+    payloadHash: z.string().trim().min(1).max(128).optional(),
+    wiki: z
+      .object({
+        pageId: id.nullable(),
+        title: z.string().trim().min(1).max(300),
+        body: z.string().max(200_000),
+        docKind: z.enum(["doc", "faq_external", "policy"]).optional(),
+        version: z.number().int().min(0).optional(),
+      })
+      .strict()
+      .optional(),
+    precedent: z
+      .object({
+        text: z.string().trim().min(1).max(4000),
+        kind: z.enum(["decision", "fact", "lesson", "preference"]).default("decision"),
+        path: z.string().trim().max(300).nullable().optional(),
+        supersedes: id.nullable().optional(),
+        scope: z.enum(["sector", "process"]).default("sector"),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+const dismissBody = z.object({ note: z.string().trim().max(2000).optional() }).strict();
+
+/** The server binds the wiki's and memory's writers (`ports`) when it mounts these routes. */
+export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
+  app.get(`${WORKSPACE}/decisions`, async (c) => {
+    const me = requireMember(c);
+    const filter = readQuery(c, listQuery);
+    return c.json({ decisions: await listDecisions(c.get("deps").db, me, filter) } satisfies {
+      decisions: DecisionItem[];
+    });
+  });
+
+  // Before `/decisions/:decisionId`, which would take "coverage" for an id.
+  app.get(`${WORKSPACE}/decisions/coverage`, async (c) => {
+    const me = requireMember(c);
+    const { db, now } = c.get("deps");
+    const { window, sectorId } = readQuery(c, coverageQuery);
+    // A sector's numbers: its members and whoever sees the workspace's usage. The whole workspace's: the latter.
+    const allowed = sectorId ? await seesSector(db, me, sectorId) : false;
+    if (!allowed && !can(me.role, "view_usage")) throw forbidden();
+    const out = await coverageFor(db).coverage({
+      workspaceId: me.workspaceId,
+      sectorId: sectorId ?? null,
+      window,
+      at: now(),
+    });
+    return c.json(out satisfies KnowledgeCoverage);
+  });
+
+  app.get(`${WORKSPACE}/decisions/:decisionId`, async (c) => {
+    const me = requireMember(c);
+    return c.json((await getDecision(c.get("deps").db, me, param(c, "decisionId"))) satisfies DecisionItem);
+  });
+
+  app.post(`${WORKSPACE}/decisions/:decisionId/resolve`, async (c) => {
+    const me = requireMember(c);
+    const body = await readJson(c, resolveBody);
+    const item = await resolveDecision(c.get("deps"), ports, me, param(c, "decisionId"), {
+      outcome: "resolved",
+      choice: body.choice,
+      note: body.note ?? null,
+      ...(body.payloadHash ? { payloadHash: body.payloadHash } : {}),
+      ...(body.wiki ? { wiki: body.wiki } : {}),
+      ...(body.precedent ? { precedent: body.precedent } : {}),
+    });
+    return c.json(item satisfies DecisionItem);
+  });
+
+  app.post(`${WORKSPACE}/decisions/:decisionId/dismiss`, async (c) => {
+    const me = requireMember(c);
+    const body = await readJson(c, dismissBody);
+    const item = await resolveDecision(c.get("deps"), ports, me, param(c, "decisionId"), {
+      outcome: "dismissed",
+      choice: "dismiss",
+      note: body.note ?? null,
+    });
+    return c.json(item satisfies DecisionItem);
+  });
+}
