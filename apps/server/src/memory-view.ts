@@ -73,6 +73,8 @@ function memoryOf(row: MemoryRow): Memory {
     id: row.id,
     agentId: row.agentId,
     scope: row.scope,
+    sectorId: row.sectorId,
+    processId: row.processId,
     path: row.path,
     sha256: contentSha256(row.text),
     text: row.text,
@@ -172,6 +174,9 @@ function matchingConflict(
     if (target.ownerUserId !== review.ownerUserId) return null;
   } else if (review.scope === "agent") {
     if (target.agentId !== review.agentId) return null;
+  } else if (review.scope !== "workspace") {
+    // A review has no sector or process to match a precedent against: it never shows one.
+    return null;
   }
   return conflictingOf(target);
 }

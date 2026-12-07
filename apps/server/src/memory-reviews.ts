@@ -5,7 +5,7 @@ import { can, type MemoryReviewResolution } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
-import { and, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import {
   type Author,
   changeMemory,
@@ -49,14 +49,21 @@ async function reviewChannel(db: Db, row: MemoryReviewRow): Promise<string | nul
   return run?.channelId ?? run?.sourceChannelId ?? null;
 }
 
+/** The scopes a review can hold. Precedent writes never queue one: their writer checks who writes up front. */
+const REVIEW_SCOPES = ["agent", "person", "workspace"] as const;
+const isReviewScope = (scope: string): scope is MemoryReviewRow["scope"] =>
+  (REVIEW_SCOPES as readonly string[]).includes(scope);
+
 /**
  * Who decides (strict D5-2 audience scoping):
  * - `person`: ONLY `ownerUserId` (hidden with 404 from everyone else, including admins).
  * - `workspace`: ONLY workspace admins (`manage_agents`) who can read the source channel if any.
  * - `agent`: agent editors (admins or the agent's owner) who can read the channel the run wrote from.
+ * - any other scope (a `sector` or `process` row the table has no owner columns for): nobody, and it stays hidden.
  */
 export async function canDecideReview(db: Db, me: WorkspaceMember, row: MemoryReviewRow): Promise<boolean> {
   if (row.workspaceId !== me.workspaceId) return false;
+  if (!isReviewScope(row.scope)) return false;
   if (row.scope === "person") return row.ownerUserId === me.userId;
   if (row.scope === "workspace") {
     if (!can(me.role, "manage_agents")) return false;
@@ -90,7 +97,7 @@ export async function reviewsFor(
         eq(memoryReviews.workspaceId, me.workspaceId),
         eq(memoryReviews.status, "pending"),
         agentId ? eq(memoryReviews.agentId, agentId) : undefined,
-        opts.includeWorkspace ? undefined : ne(memoryReviews.scope, "workspace"),
+        inArray(memoryReviews.scope, opts.includeWorkspace ? [...REVIEW_SCOPES] : ["agent", "person"]),
       ),
     )
     .orderBy(desc(memoryReviews.createdAt))
@@ -107,8 +114,9 @@ async function reviewFor(db: Db, me: WorkspaceMember, id: string): Promise<Memor
     .where(and(eq(memoryReviews.id, id), eq(memoryReviews.workspaceId, me.workspaceId)));
   if (!row) throw notFound("Review not found");
   if (!(await canDecideReview(db, me, row))) {
-    // A person-store review doesn't even show for anyone else, nor one from a channel the person doesn't read.
-    if (row.scope === "person") throw notFound("Review not found");
+    // A person-store review doesn't even show for anyone else, nor one from a channel the person doesn't read, nor
+    // one of a scope no review can hold.
+    if (row.scope === "person" || !isReviewScope(row.scope)) throw notFound("Review not found");
     const channelId = await reviewChannel(db, row);
     if (
       channelId &&
@@ -139,7 +147,8 @@ function storeOfReview(row: MemoryReviewRow): Store {
   if (row.scope === "person")
     return { scope: "person", workspaceId: row.workspaceId, userId: row.ownerUserId ?? "" };
   if (row.scope === "workspace") return { scope: "workspace", workspaceId: row.workspaceId };
-  return { scope: "agent", workspaceId: row.workspaceId, agentId: row.agentId };
+  if (row.scope === "agent") return { scope: "agent", workspaceId: row.workspaceId, agentId: row.agentId };
+  throw notFound("Review not found");
 }
 
 function isFromUntrusted(row: MemoryReviewRow): boolean {
