@@ -2837,6 +2837,69 @@
     line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
   }
+
+  .work-graph--editable .work-graph__edit-controls {
+    max-width: calc(100% - 10rem);
+  }
+
+  .work-graph--editable .work-graph__edit-controls .work-graph__toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    max-width: 100%;
+  }
+
+  .work-graph--editable .work-graph__palette {
+    display: flex;
+    flex: 1 1 10rem;
+    gap: var(--vr-space-1);
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: auto;
+  }
+
+  .work-graph--editable .work-graph__palette > button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .work-graph--editable .work-graph__actions {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .work-graph--editable .work-graph__start {
+    position: absolute;
+    inset: 0;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--vr-space-3);
+    pointer-events: none;
+  }
+
+  .work-graph--editable .work-graph__start-title {
+    margin: 0 0 var(--vr-space-3);
+    padding: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-graph--editable .work-graph__start-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--vr-space-2);
+    pointer-events: auto;
+  }
 }
 
 /* Outside @layer vanr.app: overrides @layer xyflow shipped by @xyflow/react/dist/base.css with 100% #193 tokens. */
@@ -2875,6 +2938,17 @@
   border-radius: var(--vr-radius-2);
 }
 
+.work-graph--editable .react-flow:focus:not(:focus-visible) {
+  outline: none;
+}
+
+@media (max-width: 520px) {
+  .work-graph--editable .react-flow__panel.top.work-graph__edit-controls {
+    top: 3rem;
+    max-width: calc(100% - 1.875rem);
+  }
+}
+
 .work-graph .react-flow__handle.work-graph__handle {
   width: 6px;
   height: 6px;
@@ -2882,6 +2956,41 @@
   border-radius: var(--vr-radius-pill);
   background-color: var(--vr-line-control);
   opacity: 0;
+}
+
+.work-graph--editable .react-flow__node {
+  cursor: grab;
+}
+
+.work-graph--editable .react-flow__node.dragging {
+  cursor: grabbing;
+}
+
+.work-graph--editable .react-flow__handle.work-graph__handle.connectable {
+  width: 14px;
+  height: 14px;
+  background-color: var(--vr-accent);
+  cursor: crosshair;
+  opacity: 0.45;
+}
+
+.work-graph--editable .react-flow__handle-right.target.work-graph__handle,
+.work-graph--editable .react-flow__handle-left.source.work-graph__handle {
+  top: 25%;
+}
+
+.work-graph--editable .react-flow__handle-bottom.target.work-graph__handle,
+.work-graph--editable .react-flow__handle-top.source.work-graph__handle {
+  left: 25%;
+}
+
+.work-graph--editable .react-flow__node:hover .react-flow__handle.work-graph__handle.connectable,
+.work-graph--editable .react-flow__node:focus-visible .react-flow__handle.work-graph__handle.connectable,
+.work-graph--editable .react-flow__node.selected .react-flow__handle.work-graph__handle.connectable,
+.work-graph--editable .react-flow__handle.work-graph__handle.connectingfrom,
+.work-graph--editable .react-flow__handle.work-graph__handle.connectingto,
+.work-graph--editable .react-flow__handle.work-graph__handle.clickconnecting {
+  opacity: 1;
 }
 
 .work-graph .react-flow__edge-text {
