@@ -11,6 +11,7 @@ import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { errorBody, HttpError, param, readJson, readQuery } from "../http";
 import * as desk from "../integrations/desk-bridges";
+import { deskConfigBody, deskPersonaBody } from "../integrations/desk-compiler";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
 const s = (max: number, min = 1) => z.string().trim().min(min).max(max);
@@ -36,6 +37,12 @@ const bridgeBase = {
   allowlist: z.array(s(160)).max(desk.MAX_ALLOWLIST_ENTRIES),
   autoReplyEnabled: z.boolean(),
   enabled: z.boolean(),
+  // Binding: the sector the bridge answers for (null = unbound, auto-reply paused), its intake process, how it
+  // presents itself and what its runtime may read. The service checks each against the workspace.
+  sectorId: s(80).nullable(),
+  intakeProcessId: s(80).nullable(),
+  outboundPersona: deskPersonaBody.nullable(),
+  deskConfig: deskConfigBody,
 };
 const createBridgeBody = z
   .object({
