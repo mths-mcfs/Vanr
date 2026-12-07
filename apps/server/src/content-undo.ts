@@ -337,14 +337,18 @@ async function swapEvent(deps: AppDeps, row: ActionRow, actorUserId: string, dir
     .where(eq(calendarEntries.id, event.id))
     .returning();
   if (!restored) throw gone("The event no longer exists");
-  await recordChange(deps, {
-    workspaceId: event.workspaceId,
-    entryId: event.id,
-    actor: person(actorUserId),
-    kind: direction === "undo" ? "undone" : "updated",
-    before: event,
-    after: restored,
-  });
+  await recordChange(
+    deps,
+    {
+      workspaceId: event.workspaceId,
+      entryId: event.id,
+      actor: person(actorUserId),
+      kind: direction === "undo" ? "undone" : "updated",
+      before: event,
+      after: restored,
+    },
+    { emit: true },
+  );
   return async (committed: AppDeps) => publishEvent(committed, restored);
 }
 

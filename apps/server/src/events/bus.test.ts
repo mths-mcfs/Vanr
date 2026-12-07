@@ -13,6 +13,7 @@ import { body, SERVER_TEST_MS, settle, signedIn, startTestServer } from "../../t
 import { seedAgent } from "../../test/route-calls";
 import { type Person, seedWorkspace } from "../../test/seed";
 import { createDatabase, createRow, deleteRows, updateRow } from "../bases/write";
+import { recordChange } from "../calendar";
 import type { AppDeps } from "../context";
 import { addComment, createIssue, issueRoutines, updateIssue } from "../issues";
 import type { RunningServer } from "../server";
@@ -188,7 +189,7 @@ describe("retries", () => {
       status: "pending",
       attempts: 1,
       deliveredTo: ["ok"],
-      lastError: "boom 1",
+      lastError: "flaky: boom 1",
       claimedBy: null,
     });
     // Not due before its backoff: about a minute away.
@@ -201,7 +202,7 @@ describe("retries", () => {
     await due(id);
     expect(await bus.tick()).toBe(0);
     row = await rowOf(id);
-    expect(row).toMatchObject({ status: "pending", attempts: 2, lastError: "boom 2" });
+    expect(row).toMatchObject({ status: "pending", attempts: 2, lastError: "flaky: boom 2" });
     // The second backoff doubles the first.
     expect(row.availableAt.getTime() - Date.now()).toBeGreaterThan(110_000);
 
@@ -238,7 +239,7 @@ describe("retries", () => {
       await bus.tick();
     }
     expect(calls).toBe(3);
-    expect(await rowOf(id)).toMatchObject({ status: "dead", attempts: 3, lastError: "always" });
+    expect(await rowOf(id)).toMatchObject({ status: "dead", attempts: 3, lastError: "broken: always" });
   });
 });
 
@@ -309,7 +310,7 @@ describe("crashes", () => {
       status: "pending",
       attempts: 2,
       deliveredTo: [],
-      lastError: "fresh failed",
+      lastError: "s: fresh failed",
     });
   });
 
@@ -337,7 +338,7 @@ describe("crashes", () => {
 });
 
 describe("decision wake relay (P7)", () => {
-  /** DBOS's mailbox: `send` delivers once per idempotency key. */
+  /** DBOS 5.3's mailbox: `send` delivers once per destination and idempotency key. */
   function mailbox() {
     const keys = new Set<string>();
     const delivered: { workflowId: string; message: unknown; topic: string }[] = [];
@@ -345,8 +346,8 @@ describe("decision wake relay (P7)", () => {
     const target: WakeTarget = {
       async send(workflowId, message, topic, key) {
         calls.push(key);
-        if (keys.has(key)) return;
-        keys.add(key);
+        if (keys.has(`${workflowId} ${key}`)) return;
+        keys.add(`${workflowId} ${key}`);
         delivered.push({ workflowId, message, topic });
       },
       async workflowFor(event) {
@@ -408,6 +409,65 @@ describe("decision wake relay (P7)", () => {
       attempts: 2,
       deliveredTo: ["process.decision_wake"],
     });
+  });
+
+  test("a run forked between the lookup and the send gets the wake on its new workflow before the ack", async () => {
+    const box = mailbox();
+    let current = "proc:run_1";
+    const statusAtSend: Record<string, string> = {};
+    let id = "";
+    const bus = new DomainEventBus(db);
+    bus.subscribe(
+      decisionWakeRelay({
+        async send(workflowId, message, topic, key) {
+          statusAtSend[workflowId] = (await rowOf(id)).status;
+          await box.target.send(workflowId, message, topic, key);
+          // The run forks onto a new version while the first send is on its way.
+          if (workflowId === "proc:run_1") current = "proc:run_1:f1";
+        },
+        workflowFor: async () => current,
+      }),
+    );
+    id = await emit({ type: DECISION_RESOLVED, payload: { runId: "run_1" } });
+    expect(await bus.tick()).toBe(1);
+    expect(box.delivered.map((d) => d.workflowId)).toEqual(["proc:run_1", "proc:run_1:f1"]);
+    expect(statusAtSend).toEqual({ "proc:run_1": "processing", "proc:run_1:f1": "processing" });
+    expect((await rowOf(id)).status).toBe("delivered");
+  });
+
+  test("a run that keeps forking fails the wake, for the bus to retry", async () => {
+    let n = 0;
+    const bus = new DomainEventBus(db, { baseBackoffMs: 60_000 });
+    bus.subscribe(decisionWakeRelay({ send: async () => {}, workflowFor: async () => `proc:run_1:f${n++}` }));
+    const id = await emit({ type: DECISION_RESOLVED, payload: { runId: "run_1" } });
+    expect(await bus.tick()).toBe(0);
+    expect(await rowOf(id)).toMatchObject({ status: "pending", attempts: 1, deliveredTo: [] });
+  });
+
+  test("a failing subscriber ahead of the relay doesn't hold the wake back", async () => {
+    const box = mailbox();
+    const bus = new DomainEventBus(db, { baseBackoffMs: 60_000 });
+    bus.subscribe({
+      name: "audit",
+      types: ["*"],
+      async handle() {
+        throw new Error("audit down");
+      },
+    });
+    bus.subscribe(decisionWakeRelay(box.target));
+    const id = await emit({ type: DECISION_RESOLVED, payload: { runId: "run_1" } });
+    expect(await bus.tick()).toBe(0);
+    expect(box.delivered.map((d) => d.workflowId)).toEqual(["proc:run_1"]);
+    expect(await rowOf(id)).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      deliveredTo: ["process.decision_wake"],
+      lastError: "audit: audit down",
+    });
+    // The retry runs only the subscriber that failed.
+    await due(id);
+    await bus.tick();
+    expect(box.calls).toHaveLength(1);
   });
 
   test("a decision with no workflow waiting any more settles without a send", async () => {
@@ -473,12 +533,29 @@ describe("the producer's own delivery", () => {
       status: "pending",
       attempts: 0,
       deliveredTo: [],
-      lastError: "not now",
+      lastError: "mine: not now",
     });
     fail = false;
     const bus = new DomainEventBus(db);
     bus.subscribe(sub);
     expect(await bus.tick()).toBe(1);
+  });
+
+  test("leaves a row in its backoff alone", async () => {
+    const id = await emit();
+    const bus = new DomainEventBus(db, { baseBackoffMs: 60_000 });
+    bus.subscribe({
+      name: "mine",
+      async handle() {
+        throw new Error("down");
+      },
+    });
+    await bus.tick();
+    const before = await rowOf(id);
+    const mine = recorder("mine");
+    expect(await deliverNow(db, id, [mine.sub])).toBe(false);
+    expect(mine.got).toEqual([]);
+    expect((await rowOf(id)).availableAt).toEqual(before.availableAt);
   });
 
   test("does nothing to a row the bus holds", async () => {
@@ -602,6 +679,23 @@ describe("the producers", () => {
         status: "pending",
         deliveredTo: ["routines.issue_created"],
       });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "issues: an edit with no timeline entry still records issue.updated (a reorder, a linked pull request)",
+    async () => {
+      const issue = await createIssue(deps, { workspaceId, title: "Reorder me", author: person(ana) });
+      const moved = await updateIssue(deps, issue, { boardPosition: 25 }, person(ana));
+      expect(moved.boardPosition).not.toBe(issue.boardPosition);
+      await updateIssue(deps, moved, { pullRequests: ["https://github.com/acme/app/pull/7"] }, person(ana));
+      const events = await eventsOf(issue.id);
+      expect(events.map((e) => [e.type, e.payload.changes ?? null])).toEqual([
+        ["issue.created", null],
+        ["issue.updated", ["boardPosition"]],
+        ["issue.updated", ["pullRequests"]],
+      ]);
     },
     SERVER_TEST_MS,
   );
@@ -735,6 +829,36 @@ describe("the producers", () => {
         .where(eq(schema.calendarEntryChanges.entryId, id))
         .orderBy(schema.calendarEntryChanges.at, schema.calendarEntryChanges.id);
       expect(events.map((e) => e.payload.changeId).sort()).toEqual(changes.map((c) => c.id).sort());
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "calendar: a history entry without the opt-in (Google sync's) records no domain event",
+    async () => {
+      const res = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/calendar/events`, "POST", {
+        title: "From Google",
+        start: "2026-12-09T12:00:00.000Z",
+        end: "2026-12-09T13:00:00.000Z",
+      });
+      const id = ((await body(res)) as { id: string }).id;
+      const [row] = await deps.db
+        .select()
+        .from(schema.calendarEntries)
+        .where(eq(schema.calendarEntries.id, id));
+      if (!row) throw new Error("no event");
+      await deps.db.transaction((tx) =>
+        recordChange(
+          { ...deps, db: tx },
+          { workspaceId, entryId: id, actor: person(ana), kind: "updated", before: row, after: row },
+        ),
+      );
+      const history = await deps.db
+        .select({ id: schema.calendarEntryChanges.id })
+        .from(schema.calendarEntryChanges)
+        .where(eq(schema.calendarEntryChanges.entryId, id));
+      expect(history).toHaveLength(2);
+      expect((await eventsOf(id)).map((e) => e.type)).toEqual(["calendar.event_created"]);
     },
     SERVER_TEST_MS,
   );

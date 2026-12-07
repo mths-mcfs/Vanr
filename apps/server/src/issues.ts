@@ -595,6 +595,13 @@ function issueEvent(
   });
 }
 
+/** The columns an edit changed, by name (`boardPosition`, `pullRequests`), without the edit's own timestamp. */
+function changedFields(before: IssueRow, after: IssueRow): string[] {
+  return (Object.keys(after) as (keyof IssueRow)[])
+    .filter((k) => k !== "updatedAt" && JSON.stringify(after[k]) !== JSON.stringify(before[k]))
+    .sort();
+}
+
 /** An event on the timeline: a translatable key and its variables, with the English text as the fallback. */
 export async function logEvent(deps: AppDeps, input: TimelineEvent) {
   await deps.db.insert(issueTimeline).values(eventValues(deps.now(), input));
@@ -1305,13 +1312,12 @@ export async function updateIssue(
           ? "accepted the triage suggestion"
           : "dismissed the triage suggestion",
       );
-    if (events.length > 0) {
-      await tx.insert(issueTimeline).values(events);
-      await issueEvent(tx, next, by, "issue.updated", {
-        changes: [...new Set(events.map((e) => e.event))],
-        ...(moved ? { stage: moved } : {}),
-      });
-    }
+    if (events.length > 0) await tx.insert(issueTimeline).values(events);
+    // What the edit changed on the saved row, whether or not it went into the timeline (a reorder in the
+    // column, a pull request linked by an agent).
+    const changes = changedFields(current, next);
+    if (changes.length > 0)
+      await issueEvent(tx, next, by, "issue.updated", { changes, ...(moved ? { stage: moved } : {}) });
     if (within) await within(tx, next, current);
     return { before: current, updated: next, progress: moved };
   });

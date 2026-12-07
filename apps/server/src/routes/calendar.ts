@@ -241,14 +241,18 @@ async function recordChanges(deps: AppDeps, actor: ActorRef, changes: Change[]) 
   for (const c of changes) {
     const row = c.after ?? c.before;
     if (row)
-      await recordChange(deps, {
-        workspaceId: row.workspaceId,
-        entryId: row.id,
-        actor,
-        kind: c.kind,
-        before: c.before,
-        after: c.after,
-      });
+      await recordChange(
+        deps,
+        {
+          workspaceId: row.workspaceId,
+          entryId: row.id,
+          actor,
+          kind: c.kind,
+          before: c.before,
+          after: c.after,
+        },
+        { emit: true },
+      );
   }
 }
 

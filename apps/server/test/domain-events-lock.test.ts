@@ -20,7 +20,7 @@ import {
   type WakeTarget,
   workflowFromPayload,
 } from "../src/events/bus";
-import { forcedPair, instrumented, outcome } from "./lock-double";
+import { forcedPair, gate, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -164,14 +164,60 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the domain event outbox on Postg
   );
 
   test(
+    "a worker whose lease ran out mid-batch starts nothing on a row another worker delivered",
+    async () => {
+      const first = await emit({ dedupeKey: "stale:1" });
+      const second = await emit({ dedupeKey: "stale:2" });
+      const visits: { worker: string; id: string; status: string }[] = [];
+      const statusOf = async (id: string) => (await statuses([id]))[0] ?? "gone";
+      const held = gate();
+      const resume = gate();
+      const subscriber = (worker: string, pause: boolean): Subscriber => ({
+        name: "visit",
+        async handle(e) {
+          visits.push({ worker, id: e.id, status: await statusOf(e.id) });
+          if (pause && e.id === first) {
+            held.open();
+            await resume.opened;
+          }
+        },
+      });
+      const stale = new DomainEventBus(db, { workerId: "stale", batch: 2 });
+      stale.subscribe(subscriber("stale", true));
+      const staleTick = stale.tick();
+      try {
+        await held.opened;
+        // The stale worker's handler outlives its lease; the fresh worker takes both rows and delivers them.
+        await due(first);
+        await due(second);
+        const fresh = new DomainEventBus(db, { workerId: "fresh", batch: 2 });
+        fresh.subscribe(subscriber("fresh", false));
+        expect(await fresh.tick()).toBe(2);
+      } finally {
+        resume.open();
+      }
+      expect(await staleTick).toBe(0);
+      expect(visits.filter((v) => v.status !== "processing")).toEqual([]);
+      expect(visits.map((v) => `${v.worker}:${v.id === first ? 1 : 2}`)).toEqual([
+        "stale:1",
+        "fresh:1",
+        "fresh:2",
+      ]);
+      expect(await statuses([first, second])).toEqual(["delivered", "delivered"]);
+    },
+    TEST_MS,
+  );
+
+  test(
     "a crash between a decision wake and its acknowledgement wakes the process once after the lease (P7)",
     async () => {
       const keys = new Set<string>();
       const sent: unknown[] = [];
       const dbos: WakeTarget = {
+        // DBOS 5.3 keeps one message per destination and idempotency key.
         async send(workflowId, message, _topic, key) {
-          if (keys.has(key)) return;
-          keys.add(key);
+          if (keys.has(`${workflowId} ${key}`)) return;
+          keys.add(`${workflowId} ${key}`);
           sent.push({ workflowId, message });
         },
         workflowFor: async (e) => workflowFromPayload(e),
@@ -237,7 +283,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the domain event outbox on Postg
       await due(id);
       await bus.tick();
       const [last] = await db.select().from(domainEvents).where(eq(domainEvents.id, id));
-      expect(last).toMatchObject({ status: "dead", attempts: 2, lastError: "nope" });
+      expect(last).toMatchObject({ status: "dead", attempts: 2, lastError: "broken: nope" });
     },
     TEST_MS,
   );

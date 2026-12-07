@@ -270,10 +270,12 @@ const CHANGE_EVENT = {
 } as const satisfies Record<CalendarEventChange["kind"], string>;
 
 /**
- * Records a change in the event's history and its domain event. Every write of an event calls it with
- * `deps.db` set to the write's transaction, so both commit (or roll back) with the change. The domain event
- * carries ids and the kind only: whoever handles it reads the event again, as its reader may see it. The
- * calendar belongs to no sector.
+ * Records a change in the event's history; with `emit`, also its domain event. Every write of an event calls it
+ * with `deps.db` set to the write's transaction, so both commit (or roll back) with the change. Only a change
+ * made in Vanr (a person in the calendar, an agent's tool, an undo) emits: a Google Calendar sync records its
+ * history without one, since what it brings came from outside and the event stream would take it as the
+ * workspace's own. The domain event carries ids and the kind only: whoever handles it reads the event again,
+ * as its reader may see it. The calendar belongs to no sector.
  */
 export async function recordChange(
   deps: AppDeps,
@@ -286,6 +288,7 @@ export async function recordChange(
     after?: EventRow | null;
     actionId?: string | null;
   },
+  opts: { emit?: boolean } = {},
 ) {
   const id = newId("ech");
   await deps.db.insert(calendarEntryChanges).values({
@@ -299,6 +302,7 @@ export async function recordChange(
     actionId: input.actionId ?? null,
     at: deps.now(),
   });
+  if (!opts.emit) return;
   const row = input.after ?? input.before;
   await insertDomainEvent(deps.db, {
     workspaceId: input.workspaceId,

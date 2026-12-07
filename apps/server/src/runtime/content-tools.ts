@@ -1233,6 +1233,7 @@ const updateEvent = defineStored({
           after: saved,
           actionId,
         },
+        { emit: true },
       );
       return saved;
     });
