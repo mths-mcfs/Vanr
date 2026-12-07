@@ -12,7 +12,7 @@ import { compileExternalFaqPackage, wikiTxWriter } from "../src/wiki-official";
 import { checkWatchersForDatabase } from "../src/wiki-watchers";
 import { basesApi } from "./bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
-import { call } from "./route-calls";
+import { call, seedAgent } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { wikiApi } from "./wiki-api";
 
@@ -58,6 +58,14 @@ const events = (workspaceId: string, type: string) =>
     .where(and(eq(schema.domainEvents.workspaceId, workspaceId), eq(schema.domainEvents.type, type)));
 
 const rowOf = (workspaceId: string, slug: string) => pageBySlug(db(), { workspaceId, system: true }, slug);
+
+/** A promotion, again while the official pages changed under it (the retryable 409). */
+async function promoteRetrying(who: Person, path: string, payload: object) {
+  for (let i = 0; ; i++) {
+    const r = await call(who, "POST", path, payload);
+    if (r.body?.error?.code !== "wiki.official.changed" || i === 5) return r;
+  }
+}
 
 /** Makes a page official without the check (the fixture of a page that already went through it). */
 async function official(workspaceId: string, slug: string) {
@@ -107,7 +115,7 @@ describe("document fields", () => {
     expect(sneak.status).toBe(400);
   });
 
-  test("every version and every change of status records wiki.page_updated with ids only", async () => {
+  test("every version, a change of document fields included, records wiki.page_updated with ids only", async () => {
     const { workspaceId, ana } = await team();
     const wiki = wikiApi(ana.browser);
     const page = await wiki.createWikiPage(workspaceId, { title: "Secret plan", body: "zebra" });
@@ -122,7 +130,7 @@ describe("document fields", () => {
     expect(rows.map((r) => [r.payload.action, r.payload.version, r.dedupeKey])).toEqual([
       ["created", 1, `wiki.page_updated:${rows[0]?.subjectId}:v1`],
       ["updated", 2, `wiki.page_updated:${rows[0]?.subjectId}:v2`],
-      ["doc_changed", 2, null],
+      ["updated", 3, `wiki.page_updated:${rows[0]?.subjectId}:v3`],
     ]);
     expect(JSON.stringify(rows.map((r) => r.payload))).not.toContain("Secret");
     expect(JSON.stringify(rows.map((r) => r.payload))).not.toContain("zebra");
@@ -295,23 +303,15 @@ describe("promotion", () => {
       sectorId: ops,
       body: "Returns close after 20 days. [[Window A]] [[Gone B]]",
     });
+    // Promotions of a workspace commit one at a time: the second sees the first's official page and is told to
+    // check again (409, retryable), never a deadlock nor a 500.
     const override = { parentVersion: 1, resolution: "override", reason: "known gap" };
-    for (let round = 0; round < 3; round++) {
-      const [ra, rb] = await Promise.all([
-        call(ana, "POST", `${W(workspaceId)}/pages/${a.slug}/promote`, override),
-        call(beto, "POST", `${W(workspaceId)}/pages/${b.body.slug}/promote`, override),
-      ]);
-      expect([ra.status, rb.status]).toEqual([200, 200]);
-      expect([ra.body.exception, rb.body.exception]).toEqual([true, true]);
-      for (const [who, slug] of [
-        [ana, a.slug],
-        [beto, b.body.slug],
-      ] as const)
-        await call(who, "PATCH", `${W(workspaceId)}/pages/${slug}/meta`, {
-          parentVersion: 1,
-          docStatus: "draft",
-        });
-    }
+    const [ra, rb] = await Promise.all([
+      promoteRetrying(ana, `${W(workspaceId)}/pages/${a.slug}/promote`, override),
+      promoteRetrying(beto, `${W(workspaceId)}/pages/${b.body.slug}/promote`, override),
+    ]);
+    expect([ra.body.outcome, rb.body.outcome]).toEqual(["promoted", "promoted"]);
+    expect([ra.body.exception, rb.body.exception]).toEqual([true, true]);
   });
 });
 
@@ -568,5 +568,214 @@ describe("knowledge watchers", () => {
     expect(mismatch.body.sectorId).toBe(sales);
     const ops = await sector(workspaceId, "Ops");
     expect((await watch(ana, { sectorId: ops })).body.error.code).toBe("wiki.watcher.sector");
+  });
+});
+
+describe("review round 2", () => {
+  /** Runs `body` with some of the server's deps swapped, and puts them back. */
+  async function swapped<T>(
+    patch: Partial<typeof server.deps.runtime> & object,
+    test: boolean,
+    body: () => Promise<T>,
+  ) {
+    const deps = server.deps as { testModelFor: typeof server.deps.testModelFor };
+    const runtime = server.deps.runtime as unknown as Record<string, unknown>;
+    const saved = {
+      testModelFor: deps.testModelFor,
+      ...Object.fromEntries(Object.keys(patch).map((k) => [k, runtime[k]])),
+    };
+    Object.assign(runtime, patch);
+    if (!test) deps.testModelFor = async () => () => false;
+    try {
+      return await body();
+    } finally {
+      deps.testModelFor = saved.testModelFor;
+      for (const k of Object.keys(patch)) runtime[k] = saved[k as keyof typeof saved];
+    }
+  }
+
+  test("an unchecked neighbor blocks: no credential, no budget, a failed answer; only an override promotes", async () => {
+    const { workspaceId, ana } = await team();
+    const wiki = wikiApi(ana.browser);
+    await wiki.createWikiPage(workspaceId, {
+      title: "Refund rule",
+      body: "Refunds within 30 days. `[[reply:NONE]]`",
+    });
+    await official(workspaceId, "refund-rule");
+    const failing = {
+      kind: "anthropic",
+      keySource: "workspace",
+      // biome-ignore lint/correctness/useYield: a stream that fails before its first event
+      async *stream() {
+        throw new Error("model down");
+      },
+    };
+    const cases: [string, Record<string, unknown>, boolean][] = [
+      ["no credential", { providerForWorkspace: async () => ({ error: "no_credential" }) }, true],
+      ["a failed answer", { providerForWorkspace: async () => failing }, true],
+      ["no budget", {}, false],
+    ];
+    await db()
+      .update(schema.workspaces)
+      .set({ agentBudgetDefaultUsd: 0 })
+      .where(eq(schema.workspaces.id, workspaceId));
+    for (const [name, patch, test] of cases) {
+      const draft = await wiki.createWikiPage(workspaceId, {
+        title: `Refunds ${name}`,
+        body: "Refunds within 7 days.",
+      });
+      const P = `${W(workspaceId)}/pages/${draft.slug}/promote`;
+      await swapped(patch, test, async () => {
+        const blocked = await call(ana, "POST", P, { parentVersion: 1 });
+        expect([name, blocked.body.outcome, blocked.body.report.uncheckedNeighbors]).toEqual([
+          name,
+          "conflicts",
+          1,
+        ]);
+        expect(blocked.body.report.modelChecked).toBe(false);
+        const forced = await call(ana, "POST", P, { parentVersion: 1, resolution: "override", reason: name });
+        expect([name, forced.body.outcome, forced.body.exception]).toEqual([name, "promoted", true]);
+      });
+      await db()
+        .update(schema.knowledgePages)
+        .set({ docStatus: "draft" })
+        .where(eq(schema.knowledgePages.slug, draft.slug));
+    }
+    const overrides = await events(workspaceId, "wiki.promotion_overridden");
+    expect(overrides.map((e) => e.payload.uncheckedNeighbors)).toEqual([1, 1, 1]);
+  });
+
+  test("propose never promotes; a proposal batch is all or nothing", async () => {
+    const { workspaceId, ana } = await team();
+    const wiki = wikiApi(ana.browser);
+    const clean = await wiki.createWikiPage(workspaceId, { title: "Clean", body: "Nothing to compare." });
+    const none = await call(ana, "POST", `${W(workspaceId)}/pages/${clean.slug}/promote`, {
+      parentVersion: 1,
+      resolution: "propose",
+    });
+    expect([none.status, none.body.error.code]).toEqual([409, "wiki.official.no_conflicts"]);
+    expect((await rowOf(workspaceId, clean.slug)).docStatus).toBe("draft");
+
+    for (const title of ["Refund one", "Refund two"]) {
+      await wiki.createWikiPage(workspaceId, {
+        title,
+        body: `Refunds within 30 days. \`[[reply:${title} disagrees]]\``,
+      });
+      await official(workspaceId, title.toLowerCase().replace(" ", "-"));
+    }
+    const draft = await wiki.createWikiPage(workspaceId, {
+      title: "Refund window",
+      body: "Refunds within 7 days.",
+    });
+    const bad = await call(ana, "POST", `${W(workspaceId)}/pages/${draft.slug}/promote`, {
+      parentVersion: 1,
+      resolution: "propose",
+      proposals: [
+        { slug: "refund-one", note: "", edits: [{ oldStr: "30 days", newStr: "7 days" }] },
+        { slug: "refund-two", note: "", edits: [{ oldStr: "not in the page", newStr: "x" }] },
+      ],
+    });
+    expect([bad.status, bad.body.error.code]).toEqual([400, "wiki.proposal.invalid"]);
+    for (const slug of ["refund-one", "refund-two"])
+      expect((await wiki.listWikiPageAnnotations(workspaceId, slug)).proposals).toEqual([]);
+  });
+
+  test("document fields are a version: a change after the governor read it is 409; a refused patch writes nothing", async () => {
+    const { workspaceId, ana, beto, caio } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: beto, role: "member" }]);
+    const made = await call(beto, "POST", `${W(workspaceId)}/pages`, {
+      title: "Discounts",
+      body: "Ask first.",
+      docKind: "policy",
+      sectorId: sales,
+      policySpec: { discountMaxPct: 10 },
+    });
+    const P = `${W(workspaceId)}/pages/${made.body.slug}`;
+    const read = await call(ana, "POST", `${P}/promotion/check`, {});
+    expect(read.body.document).toEqual({
+      docKind: "policy",
+      sectorId: sales,
+      policySpec: { discountMaxPct: 10 },
+    });
+    // Caio isn't in Sales: he can't take the page out of it.
+    expect((await call(caio, "PATCH", `${P}/meta`, { parentVersion: 1, sectorId: null })).status).toBe(403);
+    // Beto raises the limit and turns it into a customer FAQ after Ana read version 1.
+    const swap = await call(beto, "PATCH", `${P}/meta`, {
+      parentVersion: 1,
+      docKind: "faq_external",
+      policySpec: { discountMaxPct: 90 },
+    });
+    expect(swap.body.version).toBe(2);
+    const stale = await call(ana, "POST", `${P}/promote`, { parentVersion: 1 });
+    expect([stale.status, stale.body.error.code]).toEqual([409, "wiki.stale_draft"]);
+    // A doc-only patch on a stale version, and tags with a bad sector: nothing is written.
+    const old = await call(beto, "PATCH", `${P}/meta`, { parentVersion: 1, docKind: "doc" });
+    expect([old.status, old.body.error.code]).toEqual([409, "wiki.stale_draft"]);
+    const half = await call(beto, "PATCH", `${P}/meta`, {
+      parentVersion: 2,
+      tags: ["red"],
+      sectorId: "sec_missing",
+    });
+    expect([half.status, half.body.error.code]).toEqual([400, "wiki.sector"]);
+    const row = await rowOf(workspaceId, made.body.slug);
+    expect([row.version, row.tags, row.docKind]).toEqual([2, [], "faq_external"]);
+  });
+
+  test("an official page's audience and trash are its governor's, not its creator's", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const page = await wikiApi(beto.browser).createWikiPage(workspaceId, { title: "Answers", body: "Hi." });
+    await call(ana, "POST", `${W(workspaceId)}/pages/${page.slug}/promote`, { parentVersion: 1 });
+    const P = `${W(workspaceId)}/pages/${page.slug}`;
+    const hide = { access: { kind: "private", userIds: [], agentIds: [] } };
+    expect((await call(beto, "GET", P)).body.accessEditable).toBe(false);
+    expect((await call(beto, "PUT", `${P}/access`, hide)).body.error.code).toBe("wiki.official.governor");
+    expect((await call(beto, "DELETE", P)).body.error.code).toBe("wiki.official.governor");
+    expect((await call(ana, "PUT", `${P}/access`, hide)).status).toBe(200);
+  });
+
+  test("the writer answers 404 to an agent that doesn't read the page, whatever version it sends", async () => {
+    const { workspaceId, ana } = await team();
+    const secret = await wikiApi(ana.browser).createWikiPage(workspaceId, { title: "Board", body: "x" });
+    await wikiApi(ana.browser).setWikiPageAccess(workspaceId, secret.slug, {
+      kind: "private",
+      userIds: [],
+      agentIds: [],
+    });
+    const row = (
+      await db().select().from(schema.knowledgePages).where(eq(schema.knowledgePages.title, "Board"))
+    )[0];
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    await expect(
+      db().transaction((tx) =>
+        wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          pageId: row?.id ?? "",
+          title: "Board",
+          body: "y",
+          version: 999,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  test("setting an active watcher active again keeps its break: no new event", async () => {
+    const { workspaceId, ana } = await team();
+    const base = await basesApi(ana.browser).create(workspaceId, { title: "Empty" });
+    const made = await call(ana, "POST", `${W(workspaceId)}/watchers`, {
+      name: "Has rows",
+      databaseId: base.id,
+      query: { agg: "count" },
+      assertion: { op: "gte", value: 1 },
+    });
+    expect(made.body.fireCount).toBe(1);
+    for (let i = 0; i < 2; i++) {
+      const again = await call(ana, "PATCH", `${W(workspaceId)}/watchers/${made.body.id}`, {
+        status: "active",
+        assertion: { value: 1, op: "gte" },
+      });
+      expect(again.body.fireCount).toBe(1);
+    }
+    expect((await events(workspaceId, "knowledge.premise_challenged")).length).toBe(1);
   });
 });

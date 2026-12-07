@@ -33,7 +33,15 @@ import { accessView, canReadPage, readablePagesSql, type WikiAccess, type WikiVi
 import { logChange } from "./wiki-changes";
 import { checkLinks, inboundFor, namesOf, reresolveLinks, syncLinks } from "./wiki-links";
 
-const { knowledgePages, pageRevisions, wikiPageViews, wikiPageDocs, wikiPropSchemas, members } = schema;
+const {
+  knowledgePages,
+  pageRevisions,
+  wikiPageViews,
+  wikiPageDocs,
+  wikiPropSchemas,
+  members,
+  sectorMembers,
+} = schema;
 export type WikiRow = typeof knowledgePages.$inferSelect;
 export type Author = ActorRef & { actingFor?: string };
 
@@ -677,7 +685,7 @@ export interface DocFields {
 export async function recordPageUpdated(
   tx: Tx,
   page: WikiRow,
-  action: "created" | "updated" | "doc_changed" | "promoted",
+  action: "created" | "updated" | "promoted",
   actor: ActorRef,
   extra: Record<string, unknown> = {},
 ) {
@@ -867,6 +875,54 @@ export const memberLock = {
 };
 
 const roleIn = (tx: Tx, workspaceId: string, userId: string) => memberLock.role(tx, workspaceId, userId);
+
+/** The person's role in the sector (null: not in it), held until the write that reads it ends (`lock`). */
+export async function sectorRole(db: Db, workspaceId: string, userId: string, sectorId: string, lock = true) {
+  const q = db
+    .select({ role: sectorMembers.role })
+    .from(sectorMembers)
+    .where(
+      and(
+        eq(sectorMembers.workspaceId, workspaceId),
+        eq(sectorMembers.sectorId, sectorId),
+        eq(sectorMembers.userId, userId),
+      ),
+    );
+  const [m] = lock ? await q.for("share") : await q;
+  return m?.role ?? null;
+}
+
+/** Whether a person with `role` governs official pages of `sectorId`: an admin, or the sector's lead. */
+async function governsWith(
+  db: Db,
+  workspaceId: string,
+  userId: string,
+  role: WorkspaceMember["role"] | null,
+  sectorId: string | null,
+  lock = true,
+) {
+  if (!role) return false;
+  if (can(role, "configure")) return true;
+  return !!sectorId && (await sectorRole(db, workspaceId, userId, sectorId, lock)) === "lead";
+}
+
+/**
+ * Whether `who` governs the official pages of `sectorId` (null: the workspace's), by the roles read in `tx`: a
+ * workspace admin, or the sector's lead. Never an agent: making a rule official is a person's decision.
+ */
+export async function governs(tx: Tx, workspaceId: string, who: ActorRef, sectorId: string | null) {
+  if (who.type !== "person") return false;
+  return governsWith(tx, workspaceId, who.id, await roleIn(tx, workspaceId, who.id), sectorId);
+}
+
+export const governorOnly = (sectorId: string | null) =>
+  new HttpError(
+    403,
+    "wiki.official.governor",
+    sectorId
+      ? "Only the sector's lead or an admin can change its official pages"
+      : "Only an admin can change the workspace's official pages",
+  );
 
 /** Whether `who` may write a locked page, decided with the role read in `tx`: only a person who is an admin. */
 export async function bypassesLock(tx: Tx, workspaceId: string, who: ActorRef): Promise<boolean> {
@@ -1159,6 +1215,9 @@ export async function canManageAccess(db: Db, row: WikiRow, me: WorkspaceMember 
   if (!me || row.deletedAt) return false;
   if (can(me.role, "configure")) return true;
   if (row.locked) return false;
+  // An official page's audience is its governor's: who created it doesn't hide or open it alone.
+  if (row.docStatus === "official")
+    return governsWith(db, row.workspaceId, me.userId, me.role, row.sectorId, false);
   return createdBy(await firstAuthor(db, row.id), me.userId);
 }
 
@@ -1169,6 +1228,10 @@ export const accessManagerOnly = (userId: string) => async (tx: Tx, page: WikiRo
   await requireReader(tx, page, { type: "person", id: userId });
   if (can(role, "configure")) return;
   if (page.locked) throw pageLocked();
+  if (page.docStatus === "official") {
+    if (await governsWith(tx, page.workspaceId, userId, role, page.sectorId)) return;
+    throw governorOnly(page.sectorId);
+  }
   if (!createdBy(await firstAuthor(tx, page.id), userId))
     throw new HttpError(
       403,
@@ -1182,6 +1245,10 @@ async function deleterCheck(db: Db | Tx, row: WikiRow, userId: string, role: Wor
   if (!role) throw forbidden("You are not a member of this workspace any more");
   const admin = can(role, "configure");
   if (row.locked && !admin) throw pageLocked();
+  if (row.docStatus === "official") {
+    if (await governsWith(db, row.workspaceId, userId, role, row.sectorId)) return;
+    throw governorOnly(row.sectorId);
+  }
   const first = await firstAuthor(db, row.id);
   if (!admin && !(first?.type === "person" && first.id === userId))
     throw forbidden("Only who created the page or an admin can delete it");

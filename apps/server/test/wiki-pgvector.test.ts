@@ -99,6 +99,9 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
           .where(
             and(eq(schema.knowledgePages.workspaceId, workspaceId), eq(schema.knowledgePages.slug, slug)),
           );
+      // 45 drafts with the draft's own words never push the official page out: only official pages are searched.
+      for (let i = 0; i < 45; i++)
+        await page(`Refund deadline copy ${i}`, "Refunds accepted within 7 days of purchase only.");
       while ((await server.deps.search.embedPending()) > 0);
       const draft = await page("Refund deadline", "Refunds accepted within 7 days of purchase only.");
       const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, draft);
@@ -161,10 +164,18 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
           await make(`Right ${i}`, `[[Left ${i}]] [[Missing right ${i}]]`),
         ]);
       const override = { parentVersion: 1, resolution: "override", reason: "known" };
+      // Promotions of one workspace commit one at a time; one that saw other official pages is told to check
+      // again (409 `wiki.official.changed`), and retries.
+      const promote = async (slug: string) => {
+        for (let i = 0; ; i++) {
+          const r = await call(ana, "POST", `${W}/pages/${slug}/promote`, override);
+          if (r.body?.error?.code !== "wiki.official.changed" || i === 10) return r;
+        }
+      };
       const results = await Promise.all(
         pairs.flatMap(([l, r]) => [
-          call(ana, "POST", `${W}/pages/${l}/promote`, override),
-          call(ana, "POST", `${W}/pages/${r}/promote`, override),
+          promote(l),
+          promote(r),
           // A save of each page's neighbor races the promotion: it may win (409 stale) but never deadlocks.
           call(ana, "PUT", `${W}/pages/${l}`, { body: `[[Right]] edited`, parentVersion: 1 }),
         ]),
@@ -285,6 +296,85 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       ]);
       expect(one.text).toBe("## Shipping\n\nTwo days.");
       expect(two.hash).toBe(one.hash);
+    } finally {
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("two contradictory drafts promoted at once: one commits, the other is told to check again and finds it", async () => {
+    const { server, ana, workspaceId } = await boot();
+    const deps = server.deps as { testModelFor: typeof server.deps.testModelFor };
+    const original = deps.testModelFor;
+    try {
+      const W = `/api/v1/workspaces/${workspaceId}/wiki`;
+      const make = async (title: string, body: string) =>
+        (await call(ana, "POST", `${W}/pages`, { title, body })).body.slug as string;
+      const a = await make("Returns A", "Returns close after 10 days. `[[reply:A and B disagree]]`");
+      const b = await make("Returns B", "Returns close after 20 days.");
+      // Both checks finish (no official page yet) before either commits.
+      let arrived = 0;
+      let release!: () => void;
+      const both = new Promise<void>((r) => {
+        release = r;
+      });
+      deps.testModelFor = async (ws) => {
+        if (++arrived === 2) release();
+        await both;
+        return original(ws);
+      };
+      const [ra, rb] = await Promise.all([
+        call(ana, "POST", `${W}/pages/${a}/promote`, { parentVersion: 1 }),
+        call(ana, "POST", `${W}/pages/${b}/promote`, { parentVersion: 1 }),
+      ]);
+      deps.testModelFor = original;
+      const outcomes = [ra, rb].map((r) => r.body.outcome ?? r.body.error.code).sort();
+      expect(outcomes).toEqual(["promoted", "wiki.official.changed"]);
+      const loser = ra.body.outcome === "promoted" ? b : a;
+      const again = await call(ana, "POST", `${W}/pages/${loser}/promote`, { parentVersion: 1 });
+      expect(again.body.outcome).toBe("conflicts");
+      expect(again.body.report.contradictions.length).toBe(1);
+    } finally {
+      deps.testModelFor = original;
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("two proposal batches over the same pages in opposite orders: both commit, no deadlock", async () => {
+    const { server, ana, workspaceId } = await boot();
+    try {
+      const W = `/api/v1/workspaces/${workspaceId}/wiki`;
+      const make = async (title: string, body: string) =>
+        (await call(ana, "POST", `${W}/pages`, { title, body })).body.slug as string;
+      const one = await make("Refund one", "Refunds within 30 days. `[[reply:one disagrees]]`");
+      const two = await make("Refund two", "Refunds within 30 days. `[[reply:two disagrees]]`");
+      for (const slug of [one, two])
+        await server.deps.db
+          .update(schema.knowledgePages)
+          .set({ docStatus: "official" })
+          .where(eq(schema.knowledgePages.slug, slug));
+      const drafts = [
+        await make("Refund A", "Refunds within 7 days."),
+        await make("Refund B", "Refunds within 7 days."),
+      ];
+      const edit = (slug: string) => ({ slug, note: "", edits: [{ oldStr: "30 days", newStr: "7 days" }] });
+      const [x, y] = await Promise.all([
+        call(ana, "POST", `${W}/pages/${drafts[0]}/promote`, {
+          parentVersion: 1,
+          resolution: "propose",
+          proposals: [edit(one), edit(two)],
+        }),
+        call(ana, "POST", `${W}/pages/${drafts[1]}/promote`, {
+          parentVersion: 1,
+          resolution: "propose",
+          proposals: [edit(two), edit(one)],
+        }),
+      ]);
+      expect([x.body.outcome, y.body.outcome]).toEqual(["proposed", "proposed"]);
+      const open = await server.deps.db
+        .select()
+        .from(schema.pageAnnotations)
+        .where(eq(schema.pageAnnotations.kind, "proposal"));
+      expect(open.length).toBe(4);
     } finally {
       await server.stop();
     }

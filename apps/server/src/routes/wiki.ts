@@ -85,9 +85,9 @@ import { linkingPages, panelOf, planRenames, viewerEdges } from "../wiki-links";
 import {
   checkNewDoc,
   compileExternalFaqPackage,
+  patchMeta,
   promotePage,
   requireGovernorOf,
-  setDocFields,
 } from "../wiki-official";
 import { attachmentsOf, exportVault, importVault, unzipVault } from "../wiki-vault";
 import {
@@ -390,34 +390,24 @@ export function registerWiki(app: Hono<AppEnv>) {
         })
         .strict(),
     );
-    let current = row;
-    if (input.props || input.altTitles || input.tags) {
-      const props = input.props
-        ? writeProps((await propSchemaOf(deps.db, me.workspaceId)).defs, row.props, input.props)
-        : undefined;
-      current = await savePage(deps, {
-        row: current,
-        author: me$(me),
-        canBypassLock: isAdmin(me),
-        parentVersion: input.parentVersion,
-        props,
-        aliases: input.altTitles,
-        tags: input.tags,
-        note: "meta",
-      });
-    }
-    // How an agent changes the page is not a version: whoever may edit the page picks it. It goes after the
-    // versioned fields, so a stale `parentVersion` (409) leaves the mode as it was.
-    if (input.agentEdits && input.agentEdits !== current.agentEdits)
-      current = await patchPage(deps, current, { agentEdits: input.agentEdits }, unlockedFor(me$(me)));
-    // The document fields aren't a version either; official only through the promotion.
-    const doc = {
-      docKind: input.docKind,
-      docStatus: input.docStatus,
-      sectorId: input.sectorId,
-      policySpec: input.policySpec,
-    };
-    if (Object.values(doc).some((v) => v !== undefined)) current = await setDocFields(deps, current, me, doc);
+    const props = input.props
+      ? writeProps((await propSchemaOf(deps.db, me.workspaceId)).defs, row.props, input.props)
+      : undefined;
+    // One transaction over the version the person read: a refused part (a stale version, a sector) writes
+    // nothing. The agents' edit mode is not a version; the document fields are (official only by promotion).
+    const current = await patchMeta(deps, row, me, {
+      parentVersion: input.parentVersion,
+      props,
+      aliases: input.altTitles,
+      tags: input.tags,
+      agentEdits: input.agentEdits,
+      doc: {
+        docKind: input.docKind,
+        docStatus: input.docStatus,
+        sectorId: input.sectorId,
+        policySpec: input.policySpec,
+      },
+    });
     return c.json(await pageView(c, me, current.slug));
   });
 

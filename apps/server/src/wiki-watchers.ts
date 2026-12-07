@@ -70,6 +70,18 @@ export function holds(value: number, a: WatcherAssertion): boolean {
   }
 }
 
+/** JSON with its keys sorted (jsonb doesn't keep the order they were written in). */
+function canon(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canon).join(",")}]`;
+  if (v && typeof v === "object")
+    return `{${Object.entries(v)
+      .filter(([, x]) => x !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([k, x]) => `${JSON.stringify(k)}:${canon(x)}`)
+      .join(",")}}`;
+  return JSON.stringify(v);
+}
+
 export function toWatcher(row: WatcherRow): KnowledgeWatcher {
   return {
     id: row.id,
@@ -250,8 +262,12 @@ export async function updateWatcher(
     const row = await visibleWatcher(tx, me, id, true);
     await requireManager(tx, row, me);
     if (patch.query) await tableOf(tx, row.workspaceId, row.databaseId, patch.query.tableId);
-    // A new condition starts armed: the next check fires if it is already broken.
-    const rearm = patch.query !== undefined || patch.assertion !== undefined || patch.status === "active";
+    // A new condition starts armed: the next check fires if it is already broken. The same condition (or an
+    // active watcher set active again) keeps the break it already reported.
+    const rearm =
+      (patch.query !== undefined && canon(patch.query) !== canon(row.query)) ||
+      (patch.assertion !== undefined && canon(patch.assertion) !== canon(row.assertion)) ||
+      (patch.status === "active" && row.status !== "active");
     const [updated] = await tx
       .update(knowledgeWatchers)
       .set({

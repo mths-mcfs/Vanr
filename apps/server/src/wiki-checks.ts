@@ -12,26 +12,32 @@
 // that land together check once.
 //
 // Promoting a page to `official` runs its own check on that page alone (`checkWikiPromotion`), as the
-// promoter reads the wiki: its broken links, the processes and bases it touches, and the official pages the
-// search finds closest to it (words and vectors, so a page that says the opposite without a single [[link]]
-// still shows), each asked against the draft by the same model and budget as the pairs above.
-import type { WikiCheckFinding, WikiCheckReport, WikiDocKind } from "@vanr/contract";
+// promoter reads the wiki: its broken links, the processes and bases it touches, and the official pages
+// closest to it (words and pgvector, searched among the official pages it may meet only, so a page that says
+// the opposite without a single [[link]] still shows however many drafts say the same), each asked against the
+// draft by the same model and budget as the pairs above. A neighbor left unasked (no model, no budget, a
+// failed answer) blocks like a contradiction.
+import { createHash } from "node:crypto";
+import type { WikiCheckFinding, WikiCheckReport, WikiDocKind, WikiPolicySpec } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import { embedderStorageKey } from "@vanr/engine/embeddings";
 import { utilityModel } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
-import { and, asc, eq, inArray, isNull, lt, ne, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, ne, or, type SQL, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { AppDeps } from "./context";
 import { HttpError } from "./http";
 import { log } from "./logger";
+import { embedderFor, rowsOf } from "./search-index";
 import type { WikiRow } from "./wiki";
 import { readablePagesSql, type WikiViewer } from "./wiki-access";
 import { targetsFor } from "./wiki-links";
 import { onWorkspaceBudget } from "./workspace-spend";
 
-const { wikiChecks, pageLinks, knowledgePages, processes, knowledgeWatchers, dbDatabases } = schema;
+const { wikiChecks, pageLinks, knowledgePages, processes, knowledgeWatchers, dbDatabases, searchChunks } =
+  schema;
 
 export const CHECK_MODEL = "claude-haiku-5-5";
 /** How often a daily tick would check a workspace's wiki (no tick runs it yet). */
@@ -354,8 +360,6 @@ function storedFindings(raw: readonly unknown[]): Stored[] {
 
 /** Official pages the promotion asks the model about: the closest ones the search finds. */
 export const PROMOTION_NEIGHBORS = 5;
-/** Search hits read to find them (a page has several chunks, and most hits are drafts or the page itself). */
-const NEIGHBOR_HITS = 40;
 /** Words of the page that make the search's query. */
 const QUERY_WORDS = 48;
 /** Processes and bases a report lists. */
@@ -367,6 +371,8 @@ type PageRef = { slug: string; title: string };
 export interface PromotionReport {
   pageId: string;
   version: number;
+  /** What the governor approves: the page's document fields at `version`. */
+  document: { docKind: WikiDocKind; sectorId: string | null; policySpec: WikiPolicySpec | null };
   /** Links of the page that lead nowhere for the promoter: they block the promotion. */
   brokenLinks: { target: string; state: "missing" | "trashed" }[];
   /** Official pages the model found saying the opposite: they block the promotion. */
@@ -377,8 +383,12 @@ export interface PromotionReport {
   impactedProcesses: { id: string; name: string; sectorId: string; status: string }[];
   /** Bases whose rows watch a premise of the page, or that sit inside it. */
   impactedBases: { id: string; title: string }[];
-  /** A model answered the neighbors (false: no model, so `contradictions` is empty). */
+  /** A model answered every neighbor. */
   modelChecked: boolean;
+  /** Neighbors no model answered (no model, the budget, a failed answer): they block the promotion. */
+  uncheckedNeighbors: number;
+  /** The official pages the check compared against (ids and versions): the promotion commits only over them. */
+  officialSnapshot: string;
   /** The month's budget stopped the questions before every neighbor was asked. */
   outOfBudget: boolean;
   testModel: boolean;
@@ -386,7 +396,7 @@ export interface PromotionReport {
 
 /** Whether the report keeps a page from becoming official without an override. */
 export const blocksPromotion = (r: PromotionReport) =>
-  r.brokenLinks.length > 0 || r.contradictions.length > 0;
+  r.brokenLinks.length > 0 || r.contradictions.length > 0 || r.uncheckedNeighbors > 0;
 
 /** The page's words as a search query: letters and digits only, so nothing in the text becomes an operator. */
 export function neighborQuery(title: string, body: string): string {
@@ -443,35 +453,104 @@ async function brokenLinksOf(
   return out;
 }
 
-/** The official pages closest to the page, among the ones the viewer reads, in the search's order. */
+/**
+ * The official pages `page` meets, as `viewer` reads them: a sector page meets its sector's and the
+ * workspace's; a workspace page meets every sector's.
+ */
+function meetsSql(page: WikiRow, viewer: WikiViewer): SQL {
+  return and(
+    eq(knowledgePages.workspaceId, page.workspaceId),
+    isNull(knowledgePages.deletedAt),
+    eq(knowledgePages.docStatus, "official"),
+    ne(knowledgePages.id, page.id),
+    readablePagesSql(viewer),
+    page.sectorId
+      ? or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, page.sectorId))
+      : undefined,
+  ) as SQL;
+}
+
+/** The ids and versions of the official pages `page` meets, as one hash. */
+export async function officialSnapshot(db: Db, page: WikiRow, viewer: WikiViewer): Promise<string> {
+  const rows = await db
+    .select({ id: knowledgePages.id, version: knowledgePages.version })
+    .from(knowledgePages)
+    .where(meetsSql(page, viewer))
+    .orderBy(asc(knowledgePages.id));
+  return createHash("sha256")
+    .update(rows.map((r) => `${r.id}@${r.version}`).join(","))
+    .digest("hex");
+}
+
+/** The query's embedding, recorded in the ledger like the search's own (null: no vector leg here). */
+async function queryVector(deps: AppDeps, workspaceId: string, words: string) {
+  const embedder = embedderFor(deps.config, deps.fetchExternal);
+  if (!embedder || !(await deps.search.vectorOn())) return null;
+  const { vectors, tokens } = await embedder.embed([words], "query");
+  await deps.ledger.record(
+    {
+      workspaceId,
+      agentId: null,
+      userId: null,
+      runId: null,
+      source: "embedding",
+      model: embedder.model,
+      ...(embedder.isLocal ? { keySource: "plan" as const } : {}),
+      usage: { inputTokens: tokens, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+      at: deps.now(),
+    },
+    [],
+  );
+  return { literal: `[${(vectors[0] ?? []).join(",")}]`, key: embedderStorageKey(embedder) };
+}
+
+/**
+ * The official pages closest to the page: a lexical leg (any of its words) and, with pgvector and an
+ * embedder, a vector leg, both searched among the pages it meets only (`meetsSql` inside the query, before
+ * the limit, so no number of drafts pushes an official page out), fused by rank (RRF).
+ */
 async function neighborsOf(deps: AppDeps, page: WikiRow, viewer: WikiViewer): Promise<WikiRow[]> {
-  const query = neighborQuery(page.title, page.body);
-  if (!query) return [];
-  const hits = await deps.search.search(viewer, query, {
-    kinds: ["wiki"],
-    match: "any",
-    limit: NEIGHBOR_HITS,
-  });
-  const order = [...new Set(hits.map((h) => h.source.id).filter((id) => id !== page.id))];
+  const words = neighborQuery(page.title, page.body);
+  if (!words) return [];
+  const meets = sql`exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${searchChunks.sourceId} and ${meetsSql(page, viewer)})`;
+  const chunks = and(
+    eq(searchChunks.workspaceId, page.workspaceId),
+    eq(searchChunks.sourceKind, "wiki"),
+    meets,
+  );
+  const any = words.split(" ").join(" | ");
+  const tsq = sql`(to_tsquery('portuguese', ${any}) || to_tsquery('simple', ${any}))`;
+  const lexical = await deps.db
+    .select({ id: searchChunks.sourceId })
+    .from(searchChunks)
+    .where(and(chunks, sql`${searchChunks.tsv} @@ ${tsq}`))
+    .groupBy(searchChunks.sourceId)
+    .orderBy(sql`max(ts_rank_cd(${searchChunks.tsv}, ${tsq}, 32)) desc`, searchChunks.sourceId)
+    .limit(PROMOTION_NEIGHBORS);
+  const legs = [lexical.map((r) => r.id)];
+  try {
+    const v = await queryVector(deps, page.workspaceId, words);
+    if (v) {
+      const near = await deps.db.execute(sql`
+        select ${searchChunks.sourceId} as id from ${searchChunks}
+        where ${chunks} and embedding is not null and embedding_model = ${v.key}
+        group by ${searchChunks.sourceId}
+        order by min(embedding <=> ${v.literal}::halfvec), ${searchChunks.sourceId}
+        limit ${PROMOTION_NEIGHBORS}`);
+      legs.push(rowsOf(near).map((r) => String(r.id)));
+    }
+  } catch (err) {
+    log.warn("wiki.promotion_embed_failed", { workspaceId: page.workspaceId, err });
+  }
+  const score = new Map<string, number>();
+  for (const leg of legs)
+    for (const [i, id] of leg.entries()) score.set(id, (score.get(id) ?? 0) + 1 / (61 + i));
+  const order = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
   if (!order.length) return [];
-  // Read again from the pages: the hit may be stale, and only official pages the viewer reads count. A
-  // sector page meets its sector's and the workspace's; a workspace page meets every sector's.
   const rows = await deps.db
     .select()
     .from(knowledgePages)
-    .where(
-      and(
-        eq(knowledgePages.workspaceId, page.workspaceId),
-        inArray(knowledgePages.id, order),
-        isNull(knowledgePages.deletedAt),
-        eq(knowledgePages.docStatus, "official"),
-        ne(knowledgePages.id, page.id),
-        readablePagesSql(viewer),
-        page.sectorId
-          ? or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, page.sectorId))
-          : undefined,
-      ),
-    );
+    .where(and(inArray(knowledgePages.id, order), meetsSql(page, viewer)));
   const byId = new Map(rows.map((r) => [r.id, r]));
   return order.flatMap((id) => byId.get(id) ?? []).slice(0, PROMOTION_NEIGHBORS);
 }
@@ -525,6 +604,8 @@ export async function checkWikiPromotion(
   viewer: WikiViewer,
   opts: { model: () => Promise<ModelProvider | { error: string }> },
 ): Promise<PromotionReport> {
+  // Taken first: an official page that lands after it changes the snapshot, and the promotion checks again.
+  const snapshot = await officialSnapshot(deps.db, page, viewer);
   const [brokenLinks, neighbors, impacted, lookup] = await Promise.all([
     brokenLinksOf(deps.db, page, viewer),
     neighborsOf(deps, page, viewer),
@@ -535,22 +616,27 @@ export async function checkWikiPromotion(
   const model: CheckModel | null = "error" in lookup ? null : { provider: lookup, test };
   const contradictions: PromotionReport["contradictions"] = [];
   let outOfBudget = false;
+  let answered = 0;
   if (model)
     for (const n of neighbors) {
       const res = await askPair(deps, page.workspaceId, model, page, n).catch((err) => {
         log.warn("wiki.promotion_pair_failed", { workspaceId: page.workspaceId, err });
-        return "skipped" as const;
+        return "failed" as const;
       });
       if (res === "out_of_budget") {
         outOfBudget = true;
         break;
       }
+      if (res === "failed") continue;
+      // "skipped": the test model, asked only the pairs made for it, answers the others with no contradiction.
+      answered++;
       if (res !== "skipped" && res.summary)
         contradictions.push({ page: { slug: n.slug, title: n.title }, summary: res.summary });
     }
   return {
     pageId: page.id,
     version: page.version,
+    document: { docKind: page.docKind, sectorId: page.sectorId, policySpec: page.policySpec ?? null },
     brokenLinks,
     contradictions,
     neighbors: neighbors.map((n) => ({
@@ -560,7 +646,9 @@ export async function checkWikiPromotion(
       sectorId: n.sectorId,
     })),
     ...impacted,
-    modelChecked: !!model,
+    modelChecked: neighbors.length === answered,
+    uncheckedNeighbors: neighbors.length - answered,
+    officialSnapshot: snapshot,
     outOfBudget,
     testModel: model?.test ?? false,
   };

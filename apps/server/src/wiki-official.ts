@@ -4,10 +4,11 @@
 //
 // A draft stays as free as any page. Making a page official, archiving it, or changing the document fields of a
 // page that isn't a draft is the governor's: a workspace admin, or the lead of the page's sector. Putting a page
-// in a sector takes being in that sector. A promotion never waits on someone else: the owner sees the report
-// and cancels, promotes with an exception (recorded as `wiki.promotion_overridden`) or opens proposals on the
-// pages in conflict and keeps the draft until they are decided. Each write locks one page, so two owners
-// promoting pages that contradict each other both get through.
+// in a sector (or taking it out) takes being in that sector. A change of kind, sector or limits is a new
+// version, so a promotion of the version the governor read never carries a change made after. A promotion
+// never waits on someone else: the owner sees the report and cancels, promotes with an exception (recorded as
+// `wiki.promotion_overridden`) or opens proposals on the pages in conflict and keeps the draft. Promotions of
+// one workspace commit one at a time and only over the official pages their check saw.
 import { createHash } from "node:crypto";
 import type {
   ActorRef,
@@ -18,7 +19,9 @@ import type {
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
-import { and, eq, isNull, or } from "drizzle-orm";
+import { newId } from "@vanr/engine/ids";
+import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { forbidden, HttpError, notFound } from "./http";
 import {
@@ -26,6 +29,8 @@ import {
   bypassesLock,
   checkVersion,
   type DocFields,
+  governorOnly,
+  governs,
   insertPage,
   livePage,
   MAX_BODY,
@@ -36,6 +41,7 @@ import {
   rejectNul,
   requireReader,
   requireWriter,
+  sectorRole,
   type Tx,
   viewerOf,
   type WikiRow,
@@ -43,10 +49,11 @@ import {
   writeVersion,
 } from "./wiki";
 import { canReadPage, viewerOfActor } from "./wiki-access";
-import { createProposal } from "./wiki-annotations";
-import { blocksPromotion, checkWikiPromotion, type PromotionReport } from "./wiki-checks";
+import { MAX_HUNKS } from "./wiki-annotations";
+import { logChange } from "./wiki-changes";
+import { blocksPromotion, checkWikiPromotion, officialSnapshot, type PromotionReport } from "./wiki-checks";
 
-const { sectors, sectorMembers, agents, knowledgePages } = schema;
+const { sectors, agents, knowledgePages, pageAnnotations } = schema;
 
 /** The largest policy spec a page keeps (it is read on every Business CI check). */
 export const MAX_POLICY_SPEC_BYTES = 32 * 1024;
@@ -61,43 +68,10 @@ export async function requireSector(tx: Tx, workspaceId: string, sectorId: strin
   if (!row) throw new HttpError(400, "wiki.sector", "Pick an active sector of this workspace");
 }
 
-/** The person's role in the sector, read in `tx` (null: not in it). */
-async function sectorRole(tx: Tx, workspaceId: string, userId: string, sectorId: string) {
-  const [m] = await tx
-    .select({ role: sectorMembers.role })
-    .from(sectorMembers)
-    .where(
-      and(
-        eq(sectorMembers.workspaceId, workspaceId),
-        eq(sectorMembers.sectorId, sectorId),
-        eq(sectorMembers.userId, userId),
-      ),
-    )
-    .for("share");
-  return m?.role ?? null;
-}
-
-/**
- * Whether `who` governs the official pages of `sectorId` (null: the workspace's), by the roles read in `tx`: a
- * workspace admin, or the sector's lead. Never an agent: making a rule official is a person's decision.
- */
-export async function governs(tx: Tx, workspaceId: string, who: ActorRef, sectorId: string | null) {
-  if (who.type !== "person") return false;
-  const role = await memberLock.role(tx, workspaceId, who.id);
-  if (!role) return false;
-  if (can(role, "configure")) return true;
-  return !!sectorId && (await sectorRole(tx, workspaceId, who.id, sectorId)) === "lead";
-}
+export { governs };
 
 async function requireGovernor(tx: Tx, workspaceId: string, who: ActorRef, sectorId: string | null) {
-  if (!(await governs(tx, workspaceId, who, sectorId)))
-    throw new HttpError(
-      403,
-      "wiki.official.governor",
-      sectorId
-        ? "Only the sector's lead or an admin can change its official pages"
-        : "Only an admin can change the workspace's official pages",
-    );
+  if (!(await governs(tx, workspaceId, who, sectorId))) throw governorOnly(sectorId);
 }
 
 /** The route's check that `me` governs the page's official status (before the promotion's check is paid). */
@@ -107,10 +81,9 @@ export async function requireGovernorOf(deps: AppDeps, row: WikiRow, me: Workspa
   );
 }
 
-/** A page goes into a sector only by someone in it (or an admin): nobody plants pages in another team. */
-async function requireSectorMember(tx: Tx, workspaceId: string, who: ActorRef, sectorId: string) {
-  await requireSector(tx, workspaceId, sectorId);
-  if (who.type !== "person") throw forbidden("Only a person can put a page in a sector");
+/** A page goes into or out of a sector only by someone in it (or an admin): no team moves another's pages. */
+async function requireInSector(tx: Tx, workspaceId: string, who: ActorRef, sectorId: string) {
+  if (who.type !== "person") throw forbidden("Only a person can move a page between sectors");
   const role = await memberLock.role(tx, workspaceId, who.id);
   if (role && can(role, "configure")) return;
   if (!(await sectorRole(tx, workspaceId, who.id, sectorId)))
@@ -152,8 +125,11 @@ async function checkDocChange(
     after.sectorId !== before.sectorId ||
     after.status !== before.status;
   if (!touched) return;
-  if (after.sectorId && after.sectorId !== before.sectorId)
-    await requireSectorMember(tx, workspaceId, who, after.sectorId);
+  if (after.sectorId !== before.sectorId) {
+    if (after.sectorId) await requireSector(tx, workspaceId, after.sectorId);
+    for (const id of [before.sectorId, after.sectorId])
+      if (id) await requireInSector(tx, workspaceId, who, id);
+  }
   if (before.status !== "draft") await requireGovernor(tx, workspaceId, who, before.sectorId);
   if (after.status !== "draft") await requireGovernor(tx, workspaceId, who, after.sectorId);
 }
@@ -163,39 +139,75 @@ export const checkNewDoc = (tx: Tx, workspaceId: string, doc: DocFields, who: Ac
   checkDocChange(tx, workspaceId, null, doc, who);
 
 /**
- * Changes a page's document fields without a new version (the kind, the sector, a policy's limits, or the
- * status back to draft or to the archive). Official only through `promotePage`, which runs the check.
+ * The meta PATCH in one transaction over the page locked at `parentVersion`: properties, alternate titles,
+ * tags and the document fields are one new version (a change of kind, sector or limits included), and the
+ * agents' edit mode rides along. Anything refused leaves the whole patch unwritten. Official only through
+ * `promotePage`, which runs the check.
  */
-export async function setDocFields(deps: AppDeps, row: WikiRow, me: WorkspaceMember, doc: DocFields) {
+export async function patchMeta(
+  deps: AppDeps,
+  row: WikiRow,
+  me: WorkspaceMember,
+  input: {
+    parentVersion: number;
+    props?: WikiRow["props"];
+    aliases?: string[];
+    tags?: string[];
+    agentEdits?: WikiRow["agentEdits"];
+    doc: DocFields;
+  },
+): Promise<WikiRow> {
+  const { doc } = input;
   if (doc.docStatus === "official")
     throw new HttpError(400, "wiki.official.promote", "Promote the page to make it official");
   const who: ActorRef = { type: "person", id: me.userId };
-  return writeTx(deps.db, async (tx) => {
-    const page = await livePage(tx, row.id);
-    await requireWriter(tx, page.workspaceId, who);
-    await requireReader(tx, page, who);
-    if (page.locked && !(await bypassesLock(tx, page.workspaceId, who))) throw pageLocked();
-    await checkDocChange(tx, page.workspaceId, page, doc, who);
-    const same =
-      (doc.docKind ?? page.docKind) === page.docKind &&
-      (doc.docStatus ?? page.docStatus) === page.docStatus &&
-      (doc.sectorId === undefined || doc.sectorId === page.sectorId) &&
-      (doc.policySpec === undefined || JSON.stringify(doc.policySpec) === JSON.stringify(page.policySpec));
-    if (same) return page;
-    const [updated] = await tx
-      .update(knowledgePages)
-      .set({
-        ...(doc.docKind !== undefined ? { docKind: doc.docKind } : {}),
-        ...(doc.docStatus !== undefined ? { docStatus: doc.docStatus } : {}),
-        ...(doc.sectorId !== undefined ? { sectorId: doc.sectorId } : {}),
-        ...(doc.policySpec !== undefined ? { policySpec: doc.policySpec } : {}),
-      })
-      .where(eq(knowledgePages.id, page.id))
-      .returning();
-    if (!updated) throw notFound("Page not found");
-    await recordPageUpdated(tx, updated, "doc_changed", who);
-    return updated;
+  const version = { author: who, canBypassLock: can(me.role, "configure"), note: "meta" };
+  checkVersion({ ...version, aliases: input.aliases, tags: input.tags, props: input.props, doc }, row);
+  const docChanged =
+    (doc.docKind !== undefined && doc.docKind !== row.docKind) ||
+    (doc.docStatus !== undefined && doc.docStatus !== row.docStatus) ||
+    (doc.sectorId !== undefined && doc.sectorId !== row.sectorId) ||
+    (doc.policySpec !== undefined && JSON.stringify(doc.policySpec) !== JSON.stringify(row.policySpec));
+  const versioned = !!(input.props || input.aliases || input.tags || docChanged);
+  const result = await writeTx(deps.db, async (tx) => {
+    let page = await livePage(tx, row.id);
+    if (page.version !== input.parentVersion)
+      throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
+        currentVersion: page.version,
+      });
+    if (versioned) {
+      const saved = await writeVersion(
+        tx,
+        page.id,
+        input.parentVersion,
+        {
+          ...version,
+          props: input.props,
+          aliases: input.aliases,
+          tags: input.tags,
+          doc,
+          inTx: (t, p) => checkDocChange(t, p.workspaceId, p, doc, who),
+        },
+        deps.now(),
+      );
+      page = saved.row;
+    }
+    if (input.agentEdits && input.agentEdits !== page.agentEdits) {
+      await requireWriter(tx, page.workspaceId, who);
+      await requireReader(tx, page, who);
+      if (page.locked && !(await bypassesLock(tx, page.workspaceId, who))) throw pageLocked();
+      const [updated] = await tx
+        .update(knowledgePages)
+        .set({ agentEdits: input.agentEdits })
+        .where(eq(knowledgePages.id, page.id))
+        .returning();
+      if (!updated) throw notFound("Page not found");
+      page = updated;
+    }
+    return page;
   });
+  if (versioned) await afterWrite(deps, result, "api");
+  return result;
 }
 
 /** A proposal opened on a page in conflict: what to change there, checked like an agent's proposal. */
@@ -242,16 +254,24 @@ export async function promotePage(
   const report = await checkWikiPromotion(deps, row, viewerOf(me), {
     model: () => deps.runtime.providerForWorkspace(row.workspaceId),
   });
-  const blocked = blocksPromotion(report);
-  if (blocked && input.resolution === "propose") {
+  // Proposals never promote: with no page in conflict left there is nothing to propose to.
+  if (input.resolution === "propose") {
+    if (!report.contradictions.length)
+      throw new HttpError(409, "wiki.official.no_conflicts", "No page contradicts this one any more");
     const proposals = await openProposals(deps, me, report, input.proposals ?? []);
     return { outcome: "proposed", report, proposals };
   }
+  const blocked = blocksPromotion(report);
   if (blocked && input.resolution !== "override") return { outcome: "conflicts", report };
   const reason = input.reason?.trim() ?? "";
   if (blocked && !reason)
     throw new HttpError(400, "wiki.official.reason", "Say why the page is promoted over its conflicts");
   const page = await writeTx(deps.db, async (tx) => {
+    // One promotion of the workspace at a time, so the official pages it compares against are the committed
+    // ones: a draft promoted meanwhile changes them, and this one has to be checked again.
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`wiki-promote:${row.workspaceId}`}, 0))`,
+    );
     const locked = await livePage(tx, row.id);
     await requireWriter(tx, locked.workspaceId, who);
     await requireReader(tx, locked, who);
@@ -265,6 +285,10 @@ export async function promotePage(
       throw new HttpError(409, "wiki.official.already", "The page is already official");
     if ((locked.sectorId ?? null) !== (row.sectorId ?? null))
       throw new HttpError(409, "wiki.official.moved", "The page changed sector; check it again");
+    if ((await officialSnapshot(tx, locked, viewerOf(me))) !== report.officialSnapshot)
+      throw new HttpError(409, "wiki.official.changed", "The official pages changed; check the page again", {
+        retry: true,
+      });
     const [updated] = await tx
       .update(knowledgePages)
       .set({ docStatus: "official" })
@@ -286,6 +310,7 @@ export async function promotePage(
           reason: reason.slice(0, 1000),
           brokenLinks: report.brokenLinks.length,
           contradictions: report.contradictions.length,
+          uncheckedNeighbors: report.uncheckedNeighbors,
         },
       });
     return updated;
@@ -295,7 +320,8 @@ export async function promotePage(
 
 /**
  * The owner's proposals on the pages the report found in conflict (and only those: the endpoint is not a way
- * to open proposals anywhere). Every target is read as the owner reads it before any proposal is written.
+ * to open proposals anywhere), in one transaction: the target pages are locked in id order (two batches over
+ * the same pages never deadlock), each change must hold on the text there, and one that doesn't writes none.
  */
 async function openProposals(
   deps: AppDeps,
@@ -312,20 +338,51 @@ async function openProposals(
       throw new HttpError(400, "wiki.official.proposals", "A proposal goes to a page in conflict", {
         slug: p.slug,
       });
+    if (p.edits.length > MAX_HUNKS) throw new HttpError(400, "wiki.proposal.invalid", "Too many changes");
     targets.push({ page: await pageBySlug(deps.db, viewerOf(me), p.slug), p });
   }
-  const out: { slug: string; id: string }[] = [];
-  for (const { page, p } of targets) {
-    const { row } = await createProposal(deps, {
-      page,
-      author: { type: "person", id: me.userId },
-      parentVersion: page.version,
-      edits: p.edits,
-      note: p.note,
-    });
-    out.push({ slug: page.slug, id: row.id });
-  }
-  return out;
+  targets.sort((a, b) => (a.page.id < b.page.id ? -1 : a.page.id > b.page.id ? 1 : 0));
+  const author: ActorRef = { type: "person", id: me.userId };
+  const at = deps.now();
+  return writeTx(deps.db, async (tx) => {
+    await requireWriter(tx, me.workspaceId, author);
+    const out: { slug: string; id: string }[] = [];
+    for (const { page, p } of targets) {
+      const locked = await livePage(tx, page.id);
+      await requireReader(tx, locked, author);
+      if (locked.locked) throw pageLocked();
+      for (const [index, edit] of p.edits.entries()) {
+        const res = applyEdits(locked.body, [edit]);
+        if (!res.ok) throw new HttpError(400, "wiki.proposal.invalid", editFailureMessage({ ...res, index }));
+      }
+      const growth = p.edits.reduce((n, e) => n + Math.max(0, e.newStr.length - e.oldStr.length), 0);
+      if (locked.body.length + growth > MAX_BODY)
+        throw new HttpError(400, "wiki.too_large", `The page would pass ${MAX_BODY} characters`);
+      const id = newId("ann");
+      await tx.insert(pageAnnotations).values({
+        id,
+        workspaceId: locked.workspaceId,
+        pageId: locked.id,
+        kind: "proposal",
+        author,
+        body: p.note,
+        hunks: p.edits.map((e, i) => ({ id: `h${i + 1}`, ...e, status: "pending" as const })),
+        parentVersion: locked.version,
+        status: "pending",
+        createdAt: at,
+        updatedAt: at,
+      });
+      await logChange(tx, {
+        page: locked,
+        action: "proposal",
+        author,
+        at,
+        detail: `${p.edits.length} changes`,
+      });
+      out.push({ slug: locked.slug, id });
+    }
+    return out;
+  });
 }
 
 /** An agent writes a page directly only where the page lets agents edit and the agent reads it. */
@@ -378,6 +435,9 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
       } else {
         const current = await livePage(tx, input.pageId);
         if (current.workspaceId !== input.workspaceId) throw notFound("Page not found");
+        // Before the lock and the version: an agent that doesn't read the page learns nothing about it.
+        if (input.actor.type === "agent")
+          await requireAgentWriter(tx, input.workspaceId, input.actor.id, current);
         checkVersion({ ...version, title: input.title }, current);
         const saved = await writeVersion(
           tx,
@@ -387,11 +447,7 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
             ...version,
             title: input.title,
             doc,
-            inTx: async (t, page) => {
-              if (input.actor.type === "agent")
-                await requireAgentWriter(t, page.workspaceId, input.actor.id, page);
-              await checkDocChange(t, page.workspaceId, page, doc, input.actor);
-            },
+            inTx: (t, page) => checkDocChange(t, page.workspaceId, page, doc, input.actor),
           },
           at,
         );
