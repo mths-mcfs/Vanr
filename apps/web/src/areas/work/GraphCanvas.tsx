@@ -325,6 +325,20 @@ function nextNodePosition(nodes: readonly Node[], direction: GraphDirection): XY
     : { x: last.position.x, y: extent(last) + 64 };
 }
 
+/** Structural equality that ignores key order and treats an undefined value as an absent key. */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b) || (Array.isArray(a) && a.length !== (b as unknown[]).length)) {
+    return false;
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = (of: Record<string, unknown>) => Object.keys(of).filter((key) => of[key] !== undefined);
+  const leftKeys = keys(left);
+  return leftKeys.length === keys(right).length && leftKeys.every((key) => sameValue(left[key], right[key]));
+}
+
 function isTextEntry(target: EventTarget): boolean {
   return (
     target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"))
@@ -547,18 +561,18 @@ function GraphCanvasInner({
   const t = useMessages("work");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
-  const graphKey = useMemo(() => JSON.stringify({ nodes, edges }), [nodes, edges]);
   const [history, setHistory] = useState<{
     past: GraphSnapshot[];
     future: GraphSnapshot[];
-    emitted: string;
-    seen: string;
-  }>({ past: [], future: [], emitted: graphKey, seen: graphKey });
-  if (history.seen !== graphKey) {
+    emitted: GraphSnapshot | null;
+    seen: { nodes: readonly GraphNodeInput[]; edges: readonly GraphEdgeInput[] };
+  }>({ past: [], future: [], emitted: null, seen: { nodes, edges } });
+  if (editable !== undefined && (history.seen.nodes !== nodes || history.seen.edges !== edges)) {
+    const echo = history.emitted !== null && sameValue(history.emitted, { nodes, edges });
     setHistory(
-      graphKey === history.emitted
-        ? { ...history, seen: graphKey }
-        : { past: [], future: [], emitted: graphKey, seen: graphKey },
+      echo
+        ? { ...history, seen: { nodes, edges } }
+        : { past: [], future: [], emitted: null, seen: { nodes, edges } },
     );
   }
   const graphRef = useRef<HTMLDivElement>(null);
@@ -679,7 +693,7 @@ function GraphCanvasInner({
   };
 
   const emit = (next: GraphSnapshot, past: GraphSnapshot[], future: GraphSnapshot[]) => {
-    setHistory({ past, future, emitted: JSON.stringify(next), seen: history.seen });
+    setHistory({ past, future, emitted: next, seen: history.seen });
     editable?.onGraphChange(next.nodes, next.edges);
   };
 

@@ -1193,4 +1193,44 @@ describe("GraphCanvas editable mode", () => {
     }
     expect(editor.changes).toEqual([]);
   });
+
+  test("an echo with reordered keys keeps the history, and a real outside change still clears it", async () => {
+    const editor = await openEditor(twoSteps());
+    await editor.user.click(screen.getByRole("button", { name: "Agent task" }));
+    const added = editor.last() ?? { nodes: [], edges: [] };
+    await editor.replace({
+      nodes: added.nodes.map(({ position, data, id }) => ({ position, data, id })),
+      edges: [],
+    });
+    await editor.user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(editor.last()?.nodes.map((node) => node.id)).toEqual(["a", "b"]);
+
+    await editor.replace({ nodes: [{ id: "a", data: { title: "Renamed outside" } }], edges: [] });
+    expect(screen.getByRole("button", { name: "Undo" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Redo" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  test("BigInt node data renders read-only and editable without throwing", async () => {
+    await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <GraphCanvas
+            ariaLabel="Saved canvas"
+            layout="preserved"
+            nodes={[{ id: "a", data: { title: "Left", count: 1n }, position: { x: 40, y: 60 } }]}
+            edges={[]}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const region = await screen.findByRole("region", { name: "Saved canvas" });
+    expect(region.querySelector<HTMLElement>(".react-flow__node")?.style.transform).toBe(
+      "translate(40px,60px)",
+    );
+
+    const editor = await openEditor({ nodes: [{ id: "a", data: { title: "Draft", count: 1n } }], edges: [] });
+    await editor.user.click(screen.getByRole("button", { name: "Wait" }));
+    await editor.user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(editor.last()?.nodes.map((node) => [node.id, node.data.count])).toEqual([["a", 1n]]);
+  });
 });
