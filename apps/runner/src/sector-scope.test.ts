@@ -439,6 +439,17 @@ test("an idempotency key returns the first success, on disk, and refuses other a
   expect(await ledger.once(failing, {}, live(), run)).toEqual({ n: 4 });
 });
 
+test("a fresh runner home whose ops folder does not exist yet persists keyed answers", async () => {
+  const opsDir = join(fresh("home"), "ops");
+  const ledger = new OpLedger(opsDir);
+  const at = { scope: "workspace_1/sec_a", agentId: agent.id, op: "staging.create", key: "fresh_home_01" };
+  let runs = 0;
+  const run = async () => ({ stagingId: `stg_${++runs}` });
+  expect(await ledger.once(at, { base: "a" }, live(), run)).toEqual({ stagingId: "stg_1" });
+  expect(await new OpLedger(opsDir).once(at, { base: "a" }, live(), run)).toEqual({ stagingId: "stg_1" });
+  expect(runs).toBe(1);
+});
+
 test("an answer older than the retention runs again, without a restart", async () => {
   const home = fresh("ledger");
   let now = Date.now();

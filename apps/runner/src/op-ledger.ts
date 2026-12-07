@@ -130,6 +130,7 @@ export class OpLedger {
       };
       const data = await run({ signal: own, key: at.key, resumed, mutating });
       if (own.aborted || isCanceled(data)) return data;
+      if (!existsSync(this.dir)) ensureDir(this.dir);
       writePrivate(path, JSON.stringify({ op: at.op, args: argsHash, done: true, data }));
       return data;
     });
