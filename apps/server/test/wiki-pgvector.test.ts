@@ -20,7 +20,7 @@ import { basesApi } from "./bases-api";
 import { signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { call } from "./route-calls";
-import { seedWorkspace } from "./seed";
+import { seedChannel, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 
@@ -87,7 +87,7 @@ async function boot(opts: { cloud?: boolean } = {}) {
     fetchExternal: embeddings,
   });
   const ana = await signedIn(server, "Ana", email("ana"));
-  const { workspaceId } = await seedWorkspace(server, ana, "Vector wiki");
+  const { workspaceId, general } = await seedWorkspace(server, ana, "Vector wiki");
   const W = `/api/v1/workspaces/${workspaceId}/wiki`;
   const make = async (title: string, body: string) =>
     (await call(ana, "POST", `${W}/pages`, { title, body })).body.slug as string;
@@ -104,7 +104,15 @@ async function boot(opts: { cloud?: boolean } = {}) {
     expect(r.status).toBe(200);
     return r.body.slug as string;
   };
-  return { server, ana, workspaceId, W, make, official, hide };
+  /** Scopes the page to a channel; scoping gives it a new slug, returned. */
+  const inChannel = async (slug: string, channelId: string) => {
+    const r = await call(ana, "PUT", `${W}/pages/${slug}/access`, {
+      access: { kind: "channel", channelId },
+    });
+    expect(r.status).toBe(200);
+    return r.body.slug as string;
+  };
+  return { server, ana, workspaceId, general, W, make, official, hide, inChannel };
 }
 
 /** The embed states of a page's chunks. */
@@ -563,6 +571,171 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       });
       expect([forced.body.outcome, forced.body.exception]).toEqual(["promoted", true]);
       expect(embedCalls.length).toBe(0);
+    } finally {
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("with a cloud embedder, public-channel pages follow the index's canEmbed rule while private-channel pages stay isolated", async () => {
+    const { server, ana, workspaceId, general, W, make, official, hide, inChannel } = await boot({
+      cloud: true,
+    });
+    try {
+      const viewer = { workspaceId, userId: ana.user.id };
+      const secretCh = await seedChannel(server, workspaceId, {
+        name: "secret-board",
+        visibility: "private",
+        members: [ana],
+      });
+      // Private-channel official page is never embedded by cloud and never blocks unrelated promotions.
+      const secretPolicy = await inChannel(
+        await make("Secret board memo", "Salaries close each fifth business morning."),
+        secretCh,
+      );
+      await official(secretPolicy);
+      expect(await embedStates(server, viewer, secretPolicy)).toEqual(["none"]);
+
+      // Public-channel official page IS embedded by cloud: queued -> compared directly.
+      const pubPolicy = await inChannel(
+        await make(
+          "Money-back guarantee",
+          "Customers get reimbursed for returned orders during two fortnight windows. `[[reply:Conflicting periods]]`",
+        ),
+        general,
+      );
+      await official(pubPolicy);
+      expect(await embedStates(server, viewer, pubPolicy)).toEqual(["pending"]);
+
+      const wsDraft = await make("Refund deadline", "Refunds accepted within 7 days of purchase only.");
+      const queuedRes = await call(ana, "POST", `${W}/pages/${wsDraft}/promote`, { parentVersion: 1 });
+      expect([
+        queuedRes.body.outcome,
+        queuedRes.body.report.modelChecked,
+        queuedRes.body.report.uncheckedNeighbors,
+        queuedRes.body.report.contradictions.length,
+      ]).toEqual(["conflicts", true, 0, 1]);
+
+      // Embed the public-channel official page, then simulate embedder 503 -> unsearched = 1, not 0.
+      while ((await server.deps.search.embedPending()) > 0);
+      embedderDown = true;
+      const downRes = await call(ana, "POST", `${W}/pages/${wsDraft}/promote`, { parentVersion: 1 });
+      embedderDown = false;
+      expect([
+        downRes.body.outcome,
+        downRes.body.report.modelChecked,
+        downRes.body.report.uncheckedNeighbors,
+      ]).toEqual(["conflicts", false, 1]);
+
+      // Private draft against embedded public-channel official -> 0 cloud calls, 1 unchecked.
+      const privDraft = await hide(
+        await make("Private refunds", "Refunds accepted within 7 days of purchase only."),
+      );
+      const privVer = (await pageBySlug(server.deps.db, viewer, privDraft)).version;
+      embedCalls.length = 0;
+      const privRes = await call(ana, "POST", `${W}/pages/${privDraft}/promote`, {
+        parentVersion: privVer,
+      });
+      expect([
+        embedCalls.length,
+        privRes.body.outcome,
+        privRes.body.report.modelChecked,
+        privRes.body.report.uncheckedNeighbors,
+      ]).toEqual([0, "conflicts", false, 1]);
+
+      // Private-channel draft -> 0 cloud calls, 1 unchecked.
+      const secretDraft = await inChannel(
+        await make("Secret refunds", "Refunds accepted within 7 days of purchase only."),
+        secretCh,
+      );
+      const secretVer = (await pageBySlug(server.deps.db, viewer, secretDraft)).version;
+      embedCalls.length = 0;
+      const secretRes = await call(ana, "POST", `${W}/pages/${secretDraft}/promote`, {
+        parentVersion: secretVer,
+      });
+      expect([
+        embedCalls.length,
+        secretRes.body.outcome,
+        secretRes.body.report.modelChecked,
+        secretRes.body.report.uncheckedNeighbors,
+      ]).toEqual([0, "conflicts", false, 1]);
+
+      // Public-channel draft -> vector search runs and finds the unlinked contradiction directly.
+      const pubDraft = await inChannel(
+        await make("Channel refunds", "Refunds accepted within 7 days of purchase only."),
+        general,
+      );
+      const pubVer = (await pageBySlug(server.deps.db, viewer, pubDraft)).version;
+      embedCalls.length = 0;
+      const pubRes = await call(ana, "POST", `${W}/pages/${pubDraft}/promote`, { parentVersion: pubVer });
+      expect(embedCalls.length).toBe(1);
+      expect([
+        pubRes.body.outcome,
+        pubRes.body.report.modelChecked,
+        pubRes.body.report.uncheckedNeighbors,
+        pubRes.body.report.contradictions.length,
+      ]).toEqual(["conflicts", true, 0, 1]);
+    } finally {
+      embedderDown = false;
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("a short draft with no searchable terms counts eligible official pages as unsearched instead of passing", async () => {
+    const { server, ana, workspaceId, W, make, official, hide } = await boot({ cloud: true });
+    try {
+      const viewer = { workspaceId, userId: ana.user.id };
+      const shortPriv = await hide(await make("退款", "禁止。"));
+      const privVer = (await pageBySlug(server.deps.db, viewer, shortPriv)).version;
+
+      // With no official pages, the empty-query draft has nothing to miss.
+      embedCalls.length = 0;
+      const alone = await checkWikiPromotion(
+        server.deps,
+        await pageBySlug(server.deps.db, viewer, shortPriv),
+        viewer,
+        { model: () => server.deps.runtime.providerForWorkspace(workspaceId) },
+      );
+      expect([embedCalls.length, alone.modelChecked, alone.uncheckedNeighbors]).toEqual([0, true, 0]);
+
+      // With an embedded public official policy, both private and public short drafts are blocked until override.
+      const policy = await make(
+        "Money-back guarantee",
+        "Customers get reimbursed for returned orders during two fortnight windows.",
+      );
+      await official(policy);
+      while ((await server.deps.search.embedPending()) > 0);
+
+      embedCalls.length = 0;
+      const blockedPriv = await call(ana, "POST", `${W}/pages/${shortPriv}/promote`, {
+        parentVersion: privVer,
+      });
+      expect([
+        embedCalls.length,
+        blockedPriv.body.outcome,
+        blockedPriv.body.report.modelChecked,
+        blockedPriv.body.report.uncheckedNeighbors,
+      ]).toEqual([0, "conflicts", false, 1]);
+
+      const forcedPriv = await call(ana, "POST", `${W}/pages/${shortPriv}/promote`, {
+        parentVersion: privVer,
+        resolution: "override",
+        reason: "short cjk policy reviewed manually",
+      });
+      expect([embedCalls.length, forcedPriv.body.outcome, forcedPriv.body.exception]).toEqual([
+        0,
+        "promoted",
+        true,
+      ]);
+
+      const shortPub = await make("退货", "禁止。");
+      embedCalls.length = 0;
+      const blockedPub = await call(ana, "POST", `${W}/pages/${shortPub}/promote`, { parentVersion: 1 });
+      expect([
+        embedCalls.length,
+        blockedPub.body.outcome,
+        blockedPub.body.report.modelChecked,
+        blockedPub.body.report.uncheckedNeighbors,
+      ]).toEqual([0, "conflicts", false, 1]);
     } finally {
       await server.stop();
     }

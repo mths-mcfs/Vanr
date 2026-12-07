@@ -24,13 +24,27 @@ import { type Embedder, embedderStorageKey } from "@vanr/engine/embeddings";
 import { utilityModel } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
-import { and, asc, count, desc, eq, inArray, isNull, lt, ne, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  lt,
+  ne,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { AppDeps } from "./context";
 import { HttpError } from "./http";
 import { log } from "./logger";
-import { embedderFor, rowsOf } from "./search-index";
+import { dbAccess, embedderFor, rowsOf } from "./search-index";
 import type { WikiRow } from "./wiki";
 import { readablePagesSql, type WikiViewer } from "./wiki-access";
 import { targetsFor } from "./wiki-links";
@@ -517,8 +531,33 @@ async function neighborsOf(
   page: WikiRow,
   viewer: WikiViewer,
 ): Promise<{ rows: WikiRow[]; unsearched: number }> {
+  const embedder = embedderFor(deps.config, deps.fetchExternal);
+  const access = dbAccess(deps.db);
+  // A cloud embedder sees workspace and public-channel text only (the index's `canEmbed` rule): it never
+  // embeds private or private-channel pages, and a non-embeddable draft is never sent to it, so its vector
+  // leg is skipped like a failed one.
+  const cloudOnly = !!embedder && !embedder.isLocal;
+  const embeddableSql = cloudOnly
+    ? or(
+        isNull(knowledgePages.access),
+        and(
+          sql`${knowledgePages.access}->>'kind' = 'channel'`,
+          access.publicChannelSql
+            ? access.publicChannelSql(sql`(${knowledgePages.access}->>'channelId')`)
+            : sql`false`,
+        ),
+      )
+    : undefined;
   const words = neighborQuery(page.title, page.body);
-  if (!words) return { rows: [], unsearched: 0 };
+  // When no searchable term remains (for instance short CJK text), neither search leg can run: count every
+  // eligible official page as unsearched rather than letting the draft pass unchecked.
+  if (!words) {
+    const [eligible] = await deps.db
+      .select({ n: count() })
+      .from(knowledgePages)
+      .where(and(meetsSql(page, viewer), embeddableSql));
+    return { rows: [], unsearched: Number(eligible?.n ?? 0) };
+  }
   const meets = sql`exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${searchChunks.sourceId} and ${meetsSql(page, viewer)})`;
   const chunks = and(
     eq(searchChunks.workspaceId, page.workspaceId),
@@ -535,17 +574,17 @@ async function neighborsOf(
     .orderBy(sql`max(ts_rank_cd(${searchChunks.tsv}, ${tsq}, 32)) desc`, searchChunks.sourceId)
     .limit(PROMOTION_NEIGHBORS);
   const legs = [lexical.map((r) => r.id)];
-  const embedder = embedderFor(deps.config, deps.fetchExternal);
-  // A cloud embedder sees public text only (the index's rule): it embeds no restricted page, and a restricted
-  // draft is never sent to it, so its vector leg is skipped like a failed one.
-  const publicOnly = embedder && !embedder.isLocal ? isNull(knowledgePages.access) : undefined;
+  const draftEmbeddable =
+    !cloudOnly ||
+    page.access === null ||
+    (page.access.kind === "channel" && (await access.isPublicChannel(page.access.channelId)));
   // Official pages still waiting for their embedding (one promoted a moment ago) can't be found by vector:
   // they are compared directly, after the search's own; past the cap they count as unsearched.
   let pending: string[] = [];
   let vectorFailed = false;
   try {
     const vectorOn = !!embedder && (await deps.search.vectorOn());
-    if (vectorOn && publicOnly && page.access !== null) vectorFailed = true;
+    if (vectorOn && !draftEmbeddable) vectorFailed = true;
     else if (vectorOn && embedder) {
       const v = await queryVector(deps, embedder, page.workspaceId, words);
       const chunk = (cond: SQL) =>
@@ -559,7 +598,7 @@ async function neighborsOf(
           .select({ id: knowledgePages.id })
           .from(knowledgePages)
           .where(
-            and(meetsSql(page, viewer), publicOnly, sql`not ${embedded} and (${queued} or not ${never})`),
+            and(meetsSql(page, viewer), embeddableSql, sql`not ${embedded} and (${queued} or not ${never})`),
           )
           .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
           .limit(PROMOTION_NEIGHBORS * 2 + 1)
@@ -598,9 +637,19 @@ async function neighborsOf(
     const [eligible] = await deps.db
       .select({ n: count() })
       .from(knowledgePages)
-      .where(and(meetsSql(page, viewer), publicOnly));
-    const brought = rows.filter((r) => !publicOnly || r.access === null).length;
-    unsearched = Math.max(unsearched, Number(eligible?.n ?? 0) - brought);
+      .where(
+        and(
+          meetsSql(page, viewer),
+          embeddableSql,
+          rows.length
+            ? notInArray(
+                knowledgePages.id,
+                rows.map((r) => r.id),
+              )
+            : undefined,
+        ),
+      );
+    unsearched = Math.max(unsearched, Number(eligible?.n ?? 0));
   }
   return { rows, unsearched };
 }
