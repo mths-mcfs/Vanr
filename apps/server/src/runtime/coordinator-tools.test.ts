@@ -617,27 +617,62 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
   );
 
   test(
-    "attack: a run holding untrusted content and sensitive access asks a person before starting a process",
+    "attack: a tainted run asks only when the requester owns the agent, and refuses before the gate otherwise",
     async () => {
       const w = await world();
-      const { call } = await w.session(w.beto);
-      const asked: string[] = [];
-      const out = await call(
+      const tainted = () =>
+        new RiskTracker([
+          { flag: "A", source: "web page" },
+          { flag: "B", source: "secret" },
+        ]);
+      // Ana owns Lia, so asking in her own DM routes the approval only to herself.
+      const ana = await w.session(w.ana);
+      const askedOwner: string[] = [];
+      const ownerOut = await ana.call(
         "trigger_sector_process",
         { sector: "sales", process: "Follow up" },
+        {
+          risk: tainted(),
+          async requestApproval(req) {
+            askedOwner.push(req.tool);
+            return { id: "apr_1", decision: "rejected", reason: null, byName: "Ana" };
+          },
+        },
+      );
+      expect(askedOwner).toEqual(["trigger_sector_process"]);
+      expect(ownerOut.isError).toBe(true);
+      expect(w.fake.launches).toEqual([]);
+
+      // Beto does not own Lia (and vice versa if a plain member owns Lia while an admin asks): refuse before the gate
+      // so the agent's owner never receives another person's DM input or stored approval result (even for K0 reads).
+      const beto = await w.session(w.beto);
+      const askedOther: string[] = [];
+      const denyAsk = async (req: { tool: string }) => {
+        askedOther.push(req.tool);
+        return { id: "apr_2", decision: "approved" as const, reason: null, byName: "Ana" };
+      };
+      const startDenied = await beto.call(
+        "trigger_sector_process",
+        { sector: "sales", process: "Follow up", input: { salary: 18500 } },
+        { risk: tainted(), requestApproval: denyAsk },
+      );
+      expect(startDenied.isError).toBe(true);
+      expect(startDenied.content).toContain("outside content and used a secret");
+      const readDenied = await beto.call(
+        "list_sectors_status",
+        {},
         {
           risk: new RiskTracker([
             { flag: "A", source: "web page" },
             { flag: "B", source: "secret" },
+            { flag: "C", source: "write" },
           ]),
-          async requestApproval(req) {
-            asked.push(req.tool);
-            return { id: "apr_1", decision: "rejected", reason: null, byName: "Beto" };
-          },
+          requestApproval: denyAsk,
         },
       );
-      expect(asked).toEqual(["trigger_sector_process"]);
-      expect(out.isError).toBe(true);
+      expect(readDenied.isError).toBe(true);
+      expect(readDenied.content).toContain("outside content and used a secret");
+      expect(askedOther).toEqual([]);
       expect(w.fake.launches).toEqual([]);
     },
     SERVER_TEST_MS,
