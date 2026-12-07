@@ -1,0 +1,125 @@
+// A sector's monthly cap under concurrent reservations on a real Postgres. What keeps two reservations from
+// spending the same room is the sector counter's row lock (`budget_counters`, `FOR UPDATE`): the second
+// reservation waits for the first to commit before it adds up the spend and the open reservations.
+//
+// The "forced" test doesn't count on the scheduler: the database double (lock-double.ts) holds the first
+// transaction right after it read the open reservations, with the counter locked, until the second is seen
+// waiting on that lock or past the same read. With VANR_TEST_DROP_LOCKS=1 the double leaves `FOR UPDATE` out,
+// both read an empty sector and both pass: the test then fails with LOCK_OUTCOME_MISMATCH(sector-budget), which
+// proves it catches a missing lock. These run only where VANR_TEST_POSTGRES_URL points to a throwaway Postgres.
+import { describe, expect, test } from "bun:test";
+import { type Db, openDb, schema } from "@vanr/engine/db";
+import type { BudgetScope, ModelCall } from "@vanr/engine/usage";
+import { CONTRACT_PRICES } from "@vanr/engine/usage-contract";
+import { and, eq, sql } from "drizzle-orm";
+import postgres from "postgres";
+import { postgresLedger, reservedMicros } from "../src/usage-ledger";
+import { forcedPair, instrumented, outcome } from "./lock-double";
+import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+
+const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+
+const at = new Date("2026-12-07T12:00:00Z");
+const WS = "ws_sector_lock";
+
+/** A database of its own with one workspace and one sector capped at `limitUsd`. */
+async function withSector(
+  prefix: string,
+  limitUsd: number,
+  run: (db: Db, scope: BudgetScope, admin: postgres.Sql) => Promise<void>,
+) {
+  const url = await testDatabaseUrl(prefix);
+  const opened = await openDb({ kind: "postgres", url });
+  const admin = postgres(url, { max: 1, onnotice: () => {} });
+  try {
+    const sectorId = `sec_${prefix}`;
+    await opened.db.insert(schema.workspaces).values({ id: WS, name: "Workspace" });
+    await opened.db
+      .insert(schema.sectors)
+      .values({ id: sectorId, workspaceId: WS, name: "Sales", slug: "sales", budgetPerMonthUsd: limitUsd });
+    await run(opened.db, { kind: "sector", id: sectorId, limitUsd, period: "month" }, admin);
+  } finally {
+    await admin.end({ timeout: 5 });
+    await opened.close();
+  }
+}
+
+const usd = (n: number, sectorId: string): ModelCall => ({
+  workspaceId: WS,
+  agentId: null,
+  userId: null,
+  runId: null,
+  sectorId,
+  source: "chat",
+  model: "m",
+  usage: { inputTokens: n * 1_000_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+  at,
+});
+
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () => {
+  test("20 reservations of $1 at once under a $10 cap: 10 pass, and the counter matches the ledger", async () => {
+    await withSector("sbl_par", 10, async (db, scope) => {
+      const ledger = postgresLedger(db, CONTRACT_PRICES);
+      // The counter is born inside the race: the first reservations create it together.
+      const results = await Promise.all(
+        Array.from({ length: 20 }, () =>
+          ledger.reserve({ workspaceId: WS, scopes: [scope], estimateUsd: 1, at }),
+        ),
+      );
+      const passed = results.flatMap((r) => (r.ok ? [r.reservation] : []));
+      expect(passed).toHaveLength(10);
+      expect(await reservedMicros(db, scope, at)).toBe(10_000_000);
+      await Promise.all(passed.map((r) => ledger.settle(r, usd(1, scope.id))));
+      const [lines] = await db
+        .select({ sum: sql<string>`sum(${schema.usageLines.costMicros})` })
+        .from(schema.usageLines)
+        .where(eq(schema.usageLines.sectorId, scope.id));
+      const [counter] = await db
+        .select({ spent: schema.budgetCounters.spentMicros })
+        .from(schema.budgetCounters)
+        .where(
+          and(
+            eq(schema.budgetCounters.scope, `sector:${scope.id}`),
+            eq(schema.budgetCounters.period, "2026-12"),
+          ),
+        );
+      expect(Number(lines?.sum)).toBe(10_000_000);
+      expect(counter?.spent).toBe(10_000_000);
+      expect(await reservedMicros(db, scope, at)).toBe(0);
+      const more = await ledger.reserve({ workspaceId: WS, scopes: [scope], estimateUsd: 0.01, at });
+      expect(more).toMatchObject({ ok: false, spentUsd: 10, reservedUsd: 0 });
+    });
+  }, 30_000);
+
+  test("forced: a second sector reservation waits on the counter's lock, so $6 + $6 under $10 passes once", async () => {
+    await withSector("sbl_forced", 10, async (db, scope, admin) => {
+      // The month's counter exists already: the lock to wait on is its row.
+      await db.insert(schema.budgetCounters).values({
+        scope: `sector:${scope.id}`,
+        period: "2026-12",
+        workspaceId: WS,
+        spentMicros: 0,
+      });
+      const run = await forcedPair(
+        admin,
+        "sector-budget",
+        "select",
+        (_side, hooks) =>
+          postgresLedger(instrumented(db, hooks), CONTRACT_PRICES).reserve({
+            workspaceId: WS,
+            scopes: [scope],
+            estimateUsd: 6,
+            at,
+          }),
+        // A holds right after reading the open reservations, with the counter locked and nothing reserved yet.
+        { match: "usage_reservation_scopes" },
+      );
+      outcome("sector-budget", [run.a.ok, run.b.ok], [true, false]);
+      outcome("sector-budget", await reservedMicros(db, scope, at), 6_000_000);
+      expect(run.aPids).toHaveLength(1);
+      expect(run.bPids).toHaveLength(1);
+      expect(run.aPids[0]).not.toBe(run.bPids[0]);
+      expect(run.b).toMatchObject({ ok: false, spentUsd: 0, reservedUsd: 6, limitUsd: 10 });
+    });
+  }, 30_000);
+});
