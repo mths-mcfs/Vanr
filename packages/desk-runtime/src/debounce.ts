@@ -3,8 +3,9 @@
 // go into the next batch. A turn persists nothing until `fence` accepts its batch: the fence passes only
 // for the current generation, and from then on the batch is frozen. Newer messages queue for the next
 // batch, with their own deadline. A fenced turn that fails runs again as the same batch, under the same
-// key, before anything newer; an unfenced one leaves its messages queued. Either way the lane waits for
-// `retry` or the next message's deadline, so a failure never retries itself.
+// key, before anything newer; an unfenced one leaves its messages queued. A deadline that passed during
+// the failed turn buys one more run; after that the lane waits for `retry` or the next deadline, so a
+// failure never retries itself in a loop.
 import { createHash } from "node:crypto";
 
 export interface DebounceClock {
@@ -62,7 +63,7 @@ interface Lane<T> {
   queued: { item: T; at: number }[];
   timer: unknown;
   running: Running<T> | null;
-  /** The timer fired during a turn: start the next one as soon as it ends without failing. */
+  /** The timer fired during a turn: start one more as soon as it ends, even if it failed. */
   due: boolean;
   /** A fenced batch whose turn failed, waiting to run again as is. */
   failed: DebounceBatch<T> | null;
@@ -186,8 +187,6 @@ export class DebounceQueue<T extends { id: string }> {
     if (lane.failed) {
       const batch = { ...lane.failed, signal: controller.signal };
       lane.failed = null;
-      // Queued messages whose timer already fired go right after the retry.
-      lane.due = lane.timer === null && lane.queued.length > 0;
       this.run(lane, batch, controller, true);
       return;
     }
@@ -230,11 +229,14 @@ export class DebounceQueue<T extends { id: string }> {
       );
   }
 
-  /** Ends the lane's turn and starts the next one when it is due and this one did not fail. */
-  private settle(lane: Lane<T>, key: string, goOn: boolean): void {
+  /**
+   * Ends the lane's turn. After a success, queued messages whose timer already fired go next; after a
+   * failure, only a deadline that passed during this turn starts another, once.
+   */
+  private settle(lane: Lane<T>, key: string, ok: boolean): void {
     lane.running = null;
-    if (!goOn) lane.due = false;
-    if (lane.due) this.start(key);
+    const ready = lane.timer === null && lane.queued.length > 0;
+    if (lane.due || (ok && ready)) this.start(key);
     else if (!lane.queued.length && lane.timer === null && !lane.failed) this.lanes.delete(key);
   }
 

@@ -220,9 +220,6 @@ describe("the debounce queue", () => {
     o.release();
     await o.queue.idle();
     expect(o.errors).toEqual(["commit ack lost"]);
-    expect(o.runs.map((r) => r.ids)).toEqual([["a"]]);
-    o.queue.retry("conv");
-    await o.queue.idle();
     expect(o.runs.map((r) => r.ids)).toEqual([["a"], ["a"], ["b"]]);
     expect([...o.saved.values()]).toEqual([["a"], ["b"]]);
     expect([...o.saved.keys()]).toEqual([
@@ -249,7 +246,7 @@ describe("the debounce queue", () => {
     ]);
   });
 
-  test("a save that keeps failing waits for retry instead of retrying itself, even with newer messages due", async () => {
+  test("a save that keeps failing retries once for a passed deadline, then waits for retry", async () => {
     const { clock, advance } = manualClock();
     const hold = Promise.withResolvers<void>();
     const runs: string[][] = [];
@@ -272,11 +269,8 @@ describe("the debounce queue", () => {
     const timer = new Promise<string>((resolve) => setTimeout(() => resolve("fired"), 50));
     hold.resolve();
     await queue.idle();
-    expect(runs).toEqual([["a"]]);
-    expect(await timer).toBe("fired");
-    queue.retry("c");
-    await queue.idle();
     expect(runs).toEqual([["a"], ["a"]]);
+    expect(await timer).toBe("fired");
     queue.retry("c");
     await queue.idle();
     expect(runs).toEqual([["a"], ["a"], ["a"]]);
