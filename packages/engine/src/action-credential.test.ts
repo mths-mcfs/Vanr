@@ -5,7 +5,9 @@ import {
   type ChannelRule,
   credentialsFor,
   effectiveLevel,
+  rankCredentials,
   serviceKey,
+  stillPreferred,
 } from "./action-credential";
 
 describe("action credential: level by workspace and channel", () => {
@@ -104,6 +106,68 @@ describe("action credential: which credential applies to the agent", () => {
     expect(serviceKey({ connector: "linear", custom: false, serverUrl: "https://mcp.linear.app" })).toBe(
       "linear",
     );
+  });
+});
+
+describe("action credential: sector > agent > workspace", () => {
+  // One service (linear): a workspace account granted to the sector, the agent's own, a plain workspace account
+  // and another agent's own.
+  const linear = [
+    { id: "ws_plain", agentId: null, sectorGranted: false },
+    { id: "rui_own", agentId: "ag_rui", sectorGranted: false },
+    { id: "lia_own", agentId: "ag_lia", sectorGranted: false },
+    { id: "ws_sales", agentId: null, sectorGranted: true },
+  ];
+  const ids = (list: { id: string; tier: string }[]) => list.map((c) => `${c.tier}:${c.id}`);
+
+  test("with a sector, all three exist: the sector's first, then the agent's own, then the workspace's", () => {
+    expect(ids(rankCredentials(linear, { agentId: "ag_lia", sectorId: "sec_sales" }))).toEqual([
+      "sector:ws_sales",
+      "agent:lia_own",
+      "workspace:ws_plain",
+    ]);
+  });
+
+  test("without a sector the grant is ignored and the agent's own comes first, as before", () => {
+    const ranked = rankCredentials(linear, { agentId: "ag_lia", sectorId: null });
+    expect(ids(ranked)).toEqual(["agent:lia_own", "workspace:ws_plain", "workspace:ws_sales"]);
+    // Same first pick as credentialsFor, the conversational path.
+    const keyed = linear.map((c) => ({ ...c, key: "linear" }));
+    expect(credentialsFor(keyed, "ag_lia").map((c) => c.id)).toEqual(ranked.slice(0, 1).map((c) => c.id));
+  });
+
+  test("another agent's own account never shows up, with or without a sector", () => {
+    for (const sectorId of ["sec_sales", null])
+      expect(rankCredentials(linear, { agentId: "ag_lia", sectorId }).some((c) => c.id === "rui_own")).toBe(
+        false,
+      );
+    expect(ids(rankCredentials(linear, { agentId: null, sectorId: "sec_sales" }))).toEqual([
+      "sector:ws_sales",
+      "workspace:ws_plain",
+    ]);
+  });
+
+  test("a revoked sector grant fails the queued continuation that used it", () => {
+    const before = rankCredentials(linear, { agentId: "ag_lia", sectorId: "sec_sales" });
+    const used = before[0];
+    if (!used) throw new Error("no credential");
+    expect(stillPreferred(before, used)).toBe(true);
+    const revoked = linear.map((c) => ({ ...c, sectorGranted: false }));
+    const after = rankCredentials(revoked, { agentId: "ag_lia", sectorId: "sec_sales" });
+    // The account is still the workspace's, but not the sector's anymore.
+    expect(after.some((c) => c.id === used.id)).toBe(true);
+    expect(stillPreferred(after, used)).toBe(false);
+  });
+
+  test("a workspace account stops acting once something more specific shows up", () => {
+    const plain = linear.filter((c) => c.id === "ws_plain");
+    const before = rankCredentials(plain, { agentId: "ag_lia", sectorId: "sec_sales" });
+    const used = before[0];
+    if (!used) throw new Error("no credential");
+    expect(stillPreferred(rankCredentials(linear, { agentId: "ag_lia", sectorId: "sec_sales" }), used)).toBe(
+      false,
+    );
+    expect(stillPreferred([], used)).toBe(false);
   });
 });
 

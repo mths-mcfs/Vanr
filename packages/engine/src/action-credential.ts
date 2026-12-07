@@ -1,7 +1,8 @@
 // Action credential. Whoever acts outside Vanr is always the agent, with a credential that is its own or
-// the workspace's. The requester's credential never gets in, except the environment plan, which belongs to
-// the person who paired the runner and only serves them (the server's runner plans). The requester is
-// kept only in the audit trail.
+// the workspace's; in a sector's work, a workspace account granted to the sector comes first. The
+// requester's credential never gets in, except the environment plan, which belongs to the person who
+// paired the runner and only serves them (the server's runner plans). The requester is kept only in the
+// audit trail.
 //
 // Permission in two levels: the workspace gives the agent a level for each connection (`agent_grants`:
 // read or write); a channel only restricts that level for what the agent does in that channel (off, read
@@ -86,6 +87,56 @@ export function credentialsFor<C extends CredentialCandidate>(
 ): C[] {
   const own = new Set(candidates.filter((c) => c.agentId === agentId).map((c) => c.key));
   return candidates.filter((c) => (c.agentId === null ? !own.has(c.key) : c.agentId === agentId));
+}
+
+/** Whose credential a sector-aware lookup returns, most specific first. */
+export type CredentialTier = "sector" | "agent" | "workspace";
+
+const TIER_RANK: Record<CredentialTier, number> = { sector: 0, agent: 1, workspace: 2 };
+
+/** A connection as the sector-aware lookup sees it. */
+interface TieredCandidate {
+  id: string;
+  /** Owner when it is an agent's own account; null when it belongs to the workspace. */
+  agentId: string | null;
+  /** The acting sector holds an active grant on it. Only a workspace account can be a sector's. */
+  sectorGranted: boolean;
+}
+
+/**
+ * The credentials of one service, most specific first. With a sector: the workspace accounts granted to the sector,
+ * then the agent's own, then the other workspace accounts. Without one, the sector grants don't count and the order
+ * is the one `credentialsFor` keeps: the agent's own, then the workspace's. Other agents' accounts never come in.
+ * The caller acts with the first; the rest are there for the audit and the settings page.
+ */
+export function rankCredentials<C extends TieredCandidate>(
+  candidates: readonly C[],
+  who: { agentId: string | null; sectorId: string | null },
+): (C & { tier: CredentialTier })[] {
+  const tiered: (C & { tier: CredentialTier })[] = [];
+  for (const c of candidates) {
+    if (c.agentId !== null) {
+      if (who.agentId !== null && c.agentId === who.agentId) tiered.push({ ...c, tier: "agent" });
+      continue;
+    }
+    tiered.push({ ...c, tier: who.sectorId !== null && c.sectorGranted ? "sector" : "workspace" });
+  }
+  // A stable sort keeps the caller's order inside a tier.
+  return tiered.sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier]);
+}
+
+/**
+ * Whether a credential picked earlier may still act: it is still listed at the same tier and nothing more specific
+ * took its place. A revoked sector grant moves the account to the workspace tier, so it fails here; so does a
+ * workspace account once the sector or the agent gets one of its own.
+ */
+export function stillPreferred(
+  ranked: readonly { id: string; tier: CredentialTier }[],
+  credential: { id: string; tier: CredentialTier },
+): boolean {
+  const best = ranked[0];
+  if (!best || TIER_RANK[best.tier] < TIER_RANK[credential.tier]) return false;
+  return ranked.some((c) => c.id === credential.id && c.tier === credential.tier);
 }
 
 /**
