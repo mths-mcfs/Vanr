@@ -38,6 +38,7 @@ const bia = { id: "u_bia", name: "Bia" };
 const caio = { id: "u_caio", name: "Caio" };
 let ws = "";
 let other = "";
+const recheckedUsers: { workspaceId: string; userId: string }[] = [];
 
 beforeAll(async () => {
   opened = await openDb({ kind: "pglite", dataDir: null });
@@ -47,7 +48,12 @@ beforeAll(async () => {
   other = (await createWorkspace(db, { name: "Other", context: "", user: caio })).workspaceId;
   await joinWorkspace(db, { workspaceId: ws, userId: bia.id, name: bia.name, role: "member" });
   ledger = postgresLedger(db, CONTRACT_PRICES);
-  const deps = { db, now: () => at, ledger } as unknown as AppDeps;
+  const wikiLive = {
+    recheckUser: async (workspaceId: string, userId: string) => {
+      recheckedUsers.push({ workspaceId, userId });
+    },
+  };
+  const deps = { db, now: () => at, ledger, wikiLive } as unknown as AppDeps;
   app = new Hono<AppEnv>();
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(errorBody(err.code, err.message, err.params), err.status);
@@ -210,14 +216,22 @@ describe("sectors: routes and access", () => {
 
   test("members: only people of the sector's workspace join", async () => {
     const s = await sector("People");
+    recheckedUsers.length = 0;
     expect(
       (await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${caio.id}`, { role: "member" })).status,
     ).toBe(404);
+    expect(recheckedUsers).toEqual([]);
     await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
+    expect(recheckedUsers).toEqual([{ workspaceId: ws, userId: bia.id }]);
     const list = await call(bia, "GET", `${ws}/sectors/${s.id}/members`);
     expect(list.json.members.map((m: { userId: string }) => m.userId)).toEqual([bia.id]);
     expect((await call(ana, "DELETE", `${ws}/sectors/${s.id}/members/${bia.id}`)).status).toBe(204);
+    expect(recheckedUsers).toEqual([
+      { workspaceId: ws, userId: bia.id },
+      { workspaceId: ws, userId: bia.id },
+    ]);
     expect((await call(ana, "DELETE", `${ws}/sectors/${s.id}/members/${bia.id}`)).status).toBe(404);
+    expect(recheckedUsers).toHaveLength(2);
   });
 
   test("grants: a workspace resource only, once while active, revoked by an admin", async () => {
