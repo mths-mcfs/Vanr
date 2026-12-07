@@ -35,6 +35,7 @@ export function KillSwitchToggle({
     <span className={cx("vr-killswitch-field", className)} data-disabled={props.disabled || undefined}>
       <SwitchPrimitive.Root
         {...props}
+        asChild={false}
         id={controlId}
         aria-labelledby={labelId}
         checked={!paused}

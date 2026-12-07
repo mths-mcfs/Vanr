@@ -238,14 +238,15 @@ if (process.env.VANR_DOM_TEST !== "1") {
     expect(word()).toBe("Running");
   });
 
-  test("a disabled kill switch stays a native button and ignores clicks", async () => {
+  test("a disabled kill switch stays a native button and ignores clicks, even spread an asChild", async () => {
     const changes: boolean[] = [];
+    const fromWrapper = { asChild: true, disabled: true };
     await act(() =>
       root.render(
         <KillSwitchToggle
+          {...fromWrapper}
           label="Finance"
           paused={false}
-          disabled
           onPausedChange={(next) => changes.push(next)}
           stateLabels={{ running: "Running", paused: "Paused" }}
         />,
