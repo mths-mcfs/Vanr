@@ -8,7 +8,7 @@ import type {
   CalendarProposal,
   RecurrenceRule,
 } from "@vanr/contract";
-import { type Db, schema } from "@vanr/engine/db";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { localParts, occurrences, zonedTime } from "@vanr/engine/recurrence";
 import { and, desc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
@@ -261,6 +261,22 @@ export function eventSnapshot(row: EventRow): Partial<CalendarEvent> {
   };
 }
 
+/** The domain event of each kind of change (`calendar.event_created`...). */
+const CHANGE_EVENT = {
+  created: "calendar.event_created",
+  updated: "calendar.event_updated",
+  deleted: "calendar.event_deleted",
+  undone: "calendar.event_undone",
+} as const satisfies Record<CalendarEventChange["kind"], string>;
+
+/**
+ * Records a change in the event's history; with `emit`, also its domain event. Every write of an event calls it
+ * with `deps.db` set to the write's transaction, so both commit (or roll back) with the change. Only a change
+ * made in Vanr (a person in the calendar, an agent's tool, an undo) emits: a Google Calendar sync records its
+ * history without one, since what it brings came from outside and the event stream would take it as the
+ * workspace's own. The domain event carries ids and the kind only: whoever handles it reads the event again,
+ * as its reader may see it. The calendar belongs to no sector.
+ */
 export async function recordChange(
   deps: AppDeps,
   input: {
@@ -272,9 +288,11 @@ export async function recordChange(
     after?: EventRow | null;
     actionId?: string | null;
   },
+  opts: { emit?: boolean } = {},
 ) {
+  const id = newId("ech");
   await deps.db.insert(calendarEntryChanges).values({
-    id: newId("ech"),
+    id,
     workspaceId: input.workspaceId,
     entryId: input.entryId,
     actor: input.actor,
@@ -283,6 +301,21 @@ export async function recordChange(
     after: input.after ? eventSnapshot(input.after) : null,
     actionId: input.actionId ?? null,
     at: deps.now(),
+  });
+  if (!opts.emit) return;
+  const row = input.after ?? input.before;
+  await insertDomainEvent(deps.db, {
+    workspaceId: input.workspaceId,
+    type: CHANGE_EVENT[input.kind],
+    subjectKind: "calendar_event",
+    subjectId: input.entryId,
+    actor: input.actor,
+    payload: {
+      changeId: id,
+      seriesId: row ? (ruleOf(row) ? row.id : row.seriesId) : null,
+      actionId: input.actionId ?? null,
+    },
+    dedupeKey: `calendar.change:${id}`,
   });
 }
 
