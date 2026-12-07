@@ -5,6 +5,7 @@ import {
   boolean,
   check,
   doublePrecision,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -15,6 +16,8 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { createdAt, ts, updatedAt } from "./columns";
+import { processes, processRuns } from "./processes";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 const workspace = () =>
@@ -60,6 +63,8 @@ export const agents = pgTable(
     budgetPerMonthUsd: doublePrecision("budget_per_month_usd"),
     /** Last budget warning sent ("warning:2026-10"), so it is not repeated within the month. */
     budgetNotice: text("budget_notice"),
+    /** The workspace's Principal Agent, which coordinates across sectors: at most one active per workspace. */
+    isPrimary: boolean("is_primary").notNull().default(false),
     createdBy: text("created_by"),
     archivedAt: ts("archived_at"),
     createdAt: createdAt(),
@@ -69,6 +74,7 @@ export const agents = pgTable(
     uniqueIndex("agents_handle_uq").on(t.workspaceId, t.handle),
     unique("agents_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("agents_workspace_idx").on(t.workspaceId),
+    uniqueIndex("agents_primary_uq").on(t.workspaceId).where(sql`is_primary and archived_at is null`),
   ],
 );
 
@@ -130,6 +136,10 @@ export const runs = pgTable(
     finalMessageId: text("final_message_id"),
     /** Dry-run simulated writes (`RoutineMode.simulate`) persisted atomically with terminal run status for crash recovery. */
     wouldDo: jsonb("would_do").$type<{ tool: string; title: string; effect: string; decision: string }[]>(),
+    /** Sector the run works for (its budget, grants and pause apply). */
+    sectorId: text("sector_id"),
+    /** Process run whose step started this run. */
+    processRunId: text("process_run_id"),
     inputTokens: integer("input_tokens").notNull().default(0),
     cachedTokens: integer("cached_tokens").notNull().default(0),
     outputTokens: integer("output_tokens").notNull().default(0),
@@ -144,6 +154,17 @@ export const runs = pgTable(
     index("runs_active_idx")
       .on(t.channelId)
       .where(sql`status in ('queued','running','paused_for_input','paused_for_approval')`),
+    index("runs_process_run_idx").on(t.processRunId).where(sql`process_run_id is not null`),
+    foreignKey({
+      name: "runs_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "runs_process_run_tenant_fk",
+      columns: [t.workspaceId, t.processRunId],
+      foreignColumns: [processRuns.workspaceId, processRuns.id],
+    }).onDelete("set null"),
   ],
 );
 
@@ -193,9 +214,10 @@ export interface MemoryOrigin {
 }
 
 /**
- * Memory item: a short memory or a memory file. Three stores: the agent's (`scope = agent`, `agentId`), a
- * person's (`person`, `ownerUserId`; `agentId` is the agent that wrote it) and the workspace's
- * (`workspace`, no agent; only people write, agents read). `path` is the path inside the store
+ * Memory item: a short memory or a memory file. Three stores the model sees: the agent's (`scope = agent`,
+ * `agentId`), a person's (`person`, `ownerUserId`; `agentId` is the agent that wrote it) and the workspace's
+ * (`workspace`, no agent; only people write, agents read). Two precedent stores: a sector's (`sector`,
+ * `sectorId`) and a process's (`process`, `sectorId` and `processId`). `path` is the path inside the store
  * (`clients/acme.md`); without it the item is a short memory from `remember`. Every change becomes an
  * immutable row in `memory_versions`.
  */
@@ -206,9 +228,13 @@ export const memories = pgTable(
     workspaceId: workspace(),
     /** Owner in the agent store; author in a person's store; null in the workspace store. */
     agentId: text("agent_id").references(() => agents.id, { onDelete: "cascade" }),
-    scope: text("scope", { enum: ["agent", "person", "workspace"] })
+    scope: text("scope", { enum: ["agent", "person", "workspace", "sector", "process"] })
       .notNull()
       .default("agent"),
+    /** Owner of a `sector` store, and the sector of a `process` store. */
+    sectorId: text("sector_id"),
+    /** Owner of a `process` store. */
+    processId: text("process_id"),
     /** Owner of a `person` store. */
     ownerUserId: text("owner_user_id"),
     path: text("path"),
@@ -262,6 +288,27 @@ export const memories = pgTable(
     uniqueIndex("memories_workspace_path_uq")
       .on(t.workspaceId, t.path)
       .where(sql`scope = 'workspace' and archived = false and path is not null`),
+    uniqueIndex("memories_sector_path_uq")
+      .on(t.workspaceId, t.sectorId, t.path)
+      .where(sql`scope = 'sector' and archived = false and path is not null`),
+    uniqueIndex("memories_process_path_uq")
+      .on(t.workspaceId, t.processId, t.path)
+      .where(sql`scope = 'process' and archived = false and path is not null`),
+    index("memories_sector_idx").on(t.workspaceId, t.sectorId, t.processId).where(sql`sector_id is not null`),
+    foreignKey({
+      name: "memories_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "memories_process_sector_fk",
+      columns: [t.workspaceId, t.sectorId, t.processId],
+      foreignColumns: [processes.workspaceId, processes.sectorId, processes.id],
+    }).onDelete("cascade"),
+    check(
+      "memories_scope_owner_chk",
+      sql`(${t.scope} in ('agent', 'person', 'workspace') and ${t.sectorId} is null and ${t.processId} is null) or (${t.scope} = 'sector' and ${t.sectorId} is not null and ${t.processId} is null and ${t.agentId} is null and ${t.ownerUserId} is null) or (${t.scope} = 'process' and ${t.sectorId} is not null and ${t.processId} is not null and ${t.agentId} is null and ${t.ownerUserId} is null)`,
+    ),
     check(
       "memories_valid_window_chk",
       sql`${t.validUntil} is null or ${t.validFrom} is null or ${t.validUntil} > ${t.validFrom} or (${t.archived} = true and ${t.validUntil} = ${t.validFrom})`,

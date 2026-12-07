@@ -73,6 +73,8 @@ export interface Approval {
   result: { ok: boolean; text: string } | null;
   runId: string | null;
   scope: string;
+  /** Sector of the run that asked. */
+  sectorId?: string | null;
   status: ApprovalStatus;
   threadId: string | null;
   title: string;

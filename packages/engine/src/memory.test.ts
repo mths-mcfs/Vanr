@@ -4,6 +4,7 @@ import {
   contentSha256,
   detectMemoryContradiction,
   isUnder,
+  isVirtualMemoryScope,
   MemoryPathError,
   memoryWriteNeedsReview,
   normalizeMemorySubject,
@@ -30,6 +31,16 @@ describe("memory tool paths", () => {
       path: "clientes/Ação (BR).md",
     });
     expect(virtualPath("person", "a/b.md")).toBe("/memories/you/a/b.md");
+  });
+
+  test("sector and process precedents are stored memories with no folder in the tree", () => {
+    expect(isVirtualMemoryScope("agent")).toBe(true);
+    expect(isVirtualMemoryScope("sector")).toBe(false);
+    expect(isVirtualMemoryScope("process")).toBe(false);
+    expect(() => virtualPath("sector", "rules.md")).toThrow(MemoryPathError);
+    expect(() => virtualPath("process", "")).toThrow(MemoryPathError);
+    expect(() => parseMemoryPath("/memories/sector/rules.md")).toThrow(MemoryPathError);
+    expect(() => parseMemoryPath("/memories/process/x.md")).toThrow(MemoryPathError);
   });
 
   // Attack: leaving the agent's store to read or write another one, or outside /memories.

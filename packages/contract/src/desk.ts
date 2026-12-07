@@ -48,6 +48,34 @@ export interface DeskUntrustedMeta {
   isGroup?: boolean;
 }
 
+/** How the channel presents itself to customers, whatever agent or person writes the reply. */
+export interface DeskOutboundPersona {
+  name: string;
+  signature?: string | null;
+  tone?: string | null;
+}
+
+/** A Base the channel's runtime may read: only these views and columns. */
+export interface DeskBaseGrant {
+  columns: string[];
+  databaseId: string;
+  viewIds: string[];
+}
+
+/**
+ * What the bridge's customer-service runtime may see and do. It reads only what is granted here, never the
+ * workspace's internal tools.
+ */
+export interface DeskConfig {
+  bases?: DeskBaseGrant[];
+  /** Offer free/busy slots of these calendars (never event details). */
+  calendarAvailability?: { calendarIds: string[] } | null;
+  /** Wait this long after a customer message for more before replying. */
+  debounceMs?: number;
+  /** Desk tools the runtime may call. */
+  tools?: string[];
+}
+
 export interface DeskBridge {
   id: string;
   platform: DeskPlatform;
@@ -60,6 +88,12 @@ export interface DeskBridge {
   allowlist: string[];
   autoReplyEnabled: boolean;
   enabled: boolean;
+  /** Sector the bridge answers for; null = unbound, and auto-reply stays paused. */
+  sectorId?: string | null;
+  /** Process a new conversation may start (one of the sector's). */
+  intakeProcessId?: string | null;
+  outboundPersona?: DeskOutboundPersona | null;
+  deskConfig?: DeskConfig;
   destinationEpoch: number;
   version: number;
   webhookUrl: string;
@@ -97,6 +131,10 @@ export interface DeskBridgeInputFields {
   allowlist?: string[];
   autoReplyEnabled?: boolean;
   enabled?: boolean;
+  sectorId?: string | null;
+  intakeProcessId?: string | null;
+  outboundPersona?: DeskOutboundPersona | null;
+  deskConfig?: DeskConfig;
 }
 
 export interface UpdateDeskBridgeInput extends DeskBridgeInputFields {

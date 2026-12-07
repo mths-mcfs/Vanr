@@ -16,6 +16,8 @@ import { agents } from "./agents";
 import { users } from "./auth";
 import { createdAt, ts, updatedAt } from "./columns";
 import { mailConnections } from "./integrations";
+import { processes } from "./processes";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 const wsCol = () =>
@@ -68,12 +70,36 @@ export const externalBridges = pgTable(
     allowlistJson: jsonb("allowlist_json").$type<string[]>().notNull().default([]),
     mailCursorJson: jsonb("mail_cursor_json").$type<Record<string, unknown> | null>(),
     enabled: boolean("enabled").notNull().default(true),
+    /** Sector the bridge answers for. Without one the bridge is unbound: auto-reply stays paused. */
+    sectorId: text("sector_id"),
+    /** Process a new conversation may start; it must belong to the bridge's sector. */
+    intakeProcessId: text("intake_process_id"),
+    outboundPersona: jsonb("outbound_persona_json").$type<T.DeskOutboundPersona | null>(),
+    deskConfig: jsonb("desk_config_json").$type<T.DeskConfig>().notNull().default({}),
     createdBy: text("created_by"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (t) => [
     unique("external_bridges_workspace_id_id_uq").on(t.workspaceId, t.id),
+    // These FKs null only their own columns (the migration writes the column lists): deleting a sector or a
+    // process keeps the bridge and its workspace. The intake process must be one of the bridge's sector's; with
+    // no sector, it must at least be the workspace's.
+    foreignKey({
+      name: "external_bridges_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "external_bridges_intake_process_fk",
+      columns: [t.workspaceId, t.sectorId, t.intakeProcessId],
+      foreignColumns: [processes.workspaceId, processes.sectorId, processes.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "external_bridges_intake_process_tenant_fk",
+      columns: [t.workspaceId, t.intakeProcessId],
+      foreignColumns: [processes.workspaceId, processes.id],
+    }).onDelete("set null"),
     check(
       "external_bridges_platform_chk",
       sql`${t.platform} in ('whatsapp', 'instagram', 'facebook', 'email')`,

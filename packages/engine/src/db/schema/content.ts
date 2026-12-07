@@ -1,6 +1,7 @@
 // Workspace content: files (with versions and trash), wiki and debates.
 
 import type {
+  ActorRef,
   DebateCalibration,
   DebateClaim,
   DebateDestination,
@@ -8,21 +9,30 @@ import type {
   DebateRole,
   DebateStyle,
   DebateVeto,
+  KnowledgeWatcherStatus,
+  WikiDocKind,
+  WikiDocStatus,
+  WikiPolicySpec,
 } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
   doublePrecision,
+  foreignKey,
   index,
   integer,
   jsonb,
   pgTable,
   primaryKey,
   text,
+  unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
+import { dbDatabases } from "./bases";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { Props } from "./json";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 export interface Actor {
@@ -198,6 +208,20 @@ export const knowledgePages = pgTable(
     agentEdits: text("agent_edits", { enum: ["direct", "propose"] })
       .notNull()
       .default("direct"),
+    /** `policy`: a rule Business CI checks actions against; `faq_external`: compiled for customer channels. */
+    docKind: text("doc_kind", { enum: ["doc", "policy", "faq_external"] })
+      .$type<WikiDocKind>()
+      .notNull()
+      .default("doc"),
+    /** Promoting a draft to `official` runs the wiki CI. */
+    docStatus: text("doc_status", { enum: ["draft", "official", "archived"] })
+      .$type<WikiDocStatus>()
+      .notNull()
+      .default("draft"),
+    /** Sector the page belongs to; null = global to the workspace. */
+    sectorId: text("sector_id"),
+    /** Machine-checkable limits of a `policy` page. */
+    policySpec: jsonb("policy_spec_json").$type<WikiPolicySpec>(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
     /** In the trash: hidden from lists, links and search; deleted for good at `expungeAt`. */
@@ -207,8 +231,18 @@ export const knowledgePages = pgTable(
   },
   (t) => [
     uniqueIndex("knowledge_pages_slug_uq").on(t.workspaceId, t.slug),
+    unique("knowledge_pages_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("knowledge_pages_workspace_idx").on(t.workspaceId),
     index("knowledge_pages_purge_idx").on(t.expungeAt).where(sql`deleted_at is not null`),
+    index("knowledge_pages_doc_idx").on(t.workspaceId, t.docKind, t.docStatus),
+    index("knowledge_pages_sector_idx").on(t.workspaceId, t.sectorId).where(sql`sector_id is not null`),
+    foreignKey({
+      name: "knowledge_pages_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+    check("knowledge_pages_doc_kind_chk", sql`${t.docKind} in ('doc', 'policy', 'faq_external')`),
+    check("knowledge_pages_doc_status_chk", sql`${t.docStatus} in ('draft', 'official', 'archived')`),
   ],
 );
 
@@ -378,6 +412,55 @@ export const wikiChecks = pgTable("wiki_checks", {
   testModel: boolean("test_model").notNull().default(false),
   ranAt: ts("ran_at").notNull(),
 });
+
+/**
+ * Watches a premise of the wiki against live data: a Base query and the condition it must keep. When the
+ * condition breaks, the watcher emits `knowledge.premise_challenged`.
+ */
+export const knowledgeWatchers = pgTable(
+  "knowledge_watchers",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    sectorId: text("sector_id"),
+    /** The page whose premise is watched. */
+    pageId: text("page_id"),
+    databaseId: text("database_id").notNull(),
+    name: text("name").notNull(),
+    query: jsonb("query_json").$type<Record<string, unknown>>().notNull(),
+    assertion: jsonb("assertion_json").$type<Record<string, unknown>>().notNull(),
+    status: text("status", { enum: ["active", "paused", "archived"] })
+      .$type<KnowledgeWatcherStatus>()
+      .notNull()
+      .default("active"),
+    lastCheckedAt: ts("last_checked_at"),
+    lastValue: jsonb("last_value_json").$type<unknown>(),
+    lastFiredAt: ts("last_fired_at"),
+    fireCount: integer("fire_count").notNull().default(0),
+    createdBy: jsonb("created_by").$type<ActorRef>().notNull(),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "knowledge_watchers_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "knowledge_watchers_page_tenant_fk",
+      columns: [t.workspaceId, t.pageId],
+      foreignColumns: [knowledgePages.workspaceId, knowledgePages.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "knowledge_watchers_database_tenant_fk",
+      columns: [t.workspaceId, t.databaseId],
+      foreignColumns: [dbDatabases.workspaceId, dbDatabases.id],
+    }).onDelete("cascade"),
+    index("knowledge_watchers_active_idx").on(t.workspaceId, t.databaseId).where(sql`status = 'active'`),
+    check("knowledge_watchers_status_chk", sql`${t.status} in ('active', 'paused', 'archived')`),
+  ],
+);
 
 /** Reads per reader (agent or person): how many and when the last one was. */
 export const wikiPageViews = pgTable(

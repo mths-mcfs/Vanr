@@ -59,10 +59,14 @@ export const usageLines = pgTable(
     costMicros: micros("cost_micros"),
     priceVersion: text("price_version"),
     at: ts("at").notNull(),
+    /** Sector the call was for (no FK: the ledger outlives the sector). */
+    sectorId: text("sector_id"),
     createdAt: createdAt(),
   },
   (t) => [
     index("usage_lines_workspace_idx").on(t.workspaceId, t.at),
+    // Seed for the sector counter.
+    index("usage_lines_sector_idx").on(t.sectorId, t.at).where(sql`sector_id is not null`),
     index("usage_lines_agent_idx").on(t.agentId, t.at),
     index("usage_lines_run_idx").on(t.runId),
     // Seed for the channel counter (the month's spend before the counter existed).
@@ -142,6 +146,7 @@ export const gateDecisions = pgTable(
     /** Who resolved the request without a person: an "always allow" rule or the model reviewer. */
     by: text("by", { enum: ["rule", "reviewer"] }),
     ruleId: text("rule_id"),
+    sectorId: text("sector_id"),
     createdAt: createdAt(),
   },
   (t) => [

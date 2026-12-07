@@ -155,6 +155,12 @@ export type {
   SiteRule,
 } from "./browser.ts";
 export type {
+  BusinessCiFinding,
+  BusinessCiOutcome,
+  BusinessCiStage,
+  BusinessCiVerdict,
+} from "./business-ci.ts";
+export type {
   CalendarEvent,
   CalendarEventChange,
   CalendarEventInput,
@@ -246,16 +252,26 @@ export type {
   DebateVoteBody,
 } from "./debates.ts";
 export type {
+  CoverageWindow,
+  DecisionItem,
+  DecisionKind,
+  DecisionResolution,
+  DecisionStatus,
+  KnowledgeCoverage,
+} from "./decisions.ts";
+export type {
   CreateDeskBridgeInput,
   CreateDeskDraftInput,
   CreateDeskMessageInput,
   DeskAttachment,
   DeskAutoReplyOverride,
+  DeskBaseGrant,
   DeskBridge,
   DeskBridgeCreated,
   DeskBridgeSecretRotated,
   DeskBridgeTestResult,
   DeskBridgeUpdated,
+  DeskConfig,
   DeskConversation,
   DeskConversationStatus,
   DeskDeliveryStatus,
@@ -264,6 +280,7 @@ export type {
   DeskMessageDirection,
   DeskMessagePage,
   DeskMessagesQuery,
+  DeskOutboundPersona,
   DeskPlatform,
   DeskProvider,
   DeskSenderType,
@@ -277,6 +294,7 @@ export {
   DESK_PLATFORMS,
   DESK_PROVIDERS,
 } from "./desk.ts";
+export type { DomainEvent, DomainEventInput, DomainEventStatus } from "./events.ts";
 export type {
   ExtractStatus,
   File,
@@ -409,9 +427,45 @@ export type {
 } from "./notifications.ts";
 export { can, PERMISSIONS } from "./permissions.ts";
 export type {
+  CompiledFaqPackage,
+  CoveragePort,
+  CredentialCandidate,
+  CredentialOwner,
+  FaqCompilerPort,
+  MemoryTxWriterPort,
+  Precedent,
+  PrecedentPort,
+  PrecedentWrite,
+  ProcessLaunchInput,
+  ProcessLaunchPort,
+  ProcessLaunchResult,
+  ProcessRunRef,
+  SectorBudgetCheck,
+  SectorBudgetPort,
+  SectorBudgetStatus,
+  SectorCredentialPort,
+  TxWrite,
+  WikiTxPageWrite,
+  WikiTxWriterPort,
+} from "./ports.ts";
+export type {
+  Process,
+  ProcessRun,
+  ProcessRunMode,
+  ProcessRunStatus,
+  ProcessRunStep,
+  ProcessRunStepStatus,
+  ProcessRunTrigger,
+  ProcessSpecDocument,
+  ProcessStatus,
+  ProcessVersion,
+  ProcessWait,
+} from "./processes.ts";
+export type {
   DescribeRuleBody,
   ParseRuleBody,
   ParseScheduleBody,
+  ProcessRoutineTarget,
   RecurrenceRule,
   Routine,
   RoutineContent,
@@ -488,6 +542,18 @@ export {
 } from "./secret-box.ts";
 export type { AgentSecret, SecretBox, SecretBrowserBinding, SecretRequest, SecretTarget } from "./secrets.ts";
 export type {
+  Sector,
+  SectorGrant,
+  SectorGrantKind,
+  SectorGrantMode,
+  SectorInput,
+  SectorMember,
+  SectorMemberRole,
+  SectorPatch,
+  SectorPolicy,
+  SectorStatus,
+} from "./sectors.ts";
+export type {
   Skill,
   SkillDetail,
   SkillDraft,
@@ -497,6 +563,8 @@ export type {
   SkillPatch,
 } from "./skills.ts";
 export type {
+  KnowledgeWatcher,
+  KnowledgeWatcherStatus,
   WikiAccess,
   WikiAccessInput,
   WikiAnchor,
@@ -512,6 +580,8 @@ export type {
   WikiDecisionInput,
   WikiDiff,
   WikiDiffLine,
+  WikiDocKind,
+  WikiDocStatus,
   WikiDraft,
   WikiGitConfig,
   WikiGitConfigInput,
@@ -527,6 +597,7 @@ export type {
   WikiPageProvenance,
   WikiPageSummary,
   WikiPanel,
+  WikiPolicySpec,
   WikiPropDef,
   WikiProposal,
   WikiProvenanceBlock,

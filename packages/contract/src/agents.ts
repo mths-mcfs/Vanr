@@ -67,6 +67,8 @@ export interface Agent {
   handle: string;
   harness: AgentHarnessRef;
   instructions: string;
+  /** The workspace's Principal Agent, which coordinates across sectors. */
+  isPrimary?: boolean;
   model: string;
   name: string;
   ownerUserId: string;

@@ -5,6 +5,7 @@ import { sql } from "drizzle-orm";
 import {
   boolean,
   doublePrecision,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -17,6 +18,7 @@ import { agents } from "./agents";
 import { users } from "./auth";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { Actor } from "./content";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 const workspace = () =>
@@ -295,6 +297,8 @@ export const routines = pgTable(
     version: integer("version").notNull().default(1),
     /** An edit not published yet: a test run can run it; publishing makes it a new version. */
     draft: jsonb("draft").$type<Record<string, unknown>>(),
+    /** Sector the routine runs for: its pause stops the routine. */
+    sectorId: text("sector_id"),
     createdBy: text("created_by").notNull(),
     createdAt: createdAt(),
   },
@@ -302,6 +306,12 @@ export const routines = pgTable(
     index("routines_workspace_idx").on(t.workspaceId),
     index("routines_due_idx").on(t.nextFireAt).where(sql`active`),
     uniqueIndex("routines_hook_uq").on(t.hookId),
+    index("routines_sector_idx").on(t.workspaceId, t.sectorId).where(sql`sector_id is not null`),
+    foreignKey({
+      name: "routines_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
   ],
 );
 

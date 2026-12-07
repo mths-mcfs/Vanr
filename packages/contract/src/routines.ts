@@ -61,6 +61,17 @@ export type RoutineTarget =
   | { kind: "conversation" };
 
 /**
+ * A routine that starts a process run. Not part of `RoutineTarget` yet: the union widens together with every
+ * caller that switches on it.
+ */
+export interface ProcessRoutineTarget {
+  /** Run input built from the fire: input field to a path in the fire's payload (`event.payload.rowId`). */
+  inputMapping: Record<string, string>;
+  kind: "process";
+  processId: string;
+}
+
+/**
  * `pending`: registered, waiting its turn; `queued`: waiting for the previous one to finish or for the
  * retry time; `running`: running. The rest are final.
  */
@@ -149,6 +160,8 @@ export interface Routine {
   prompt: string;
   recentFires: { at: string; status: RoutineRunStatus }[];
   running: boolean;
+  /** Sector the routine runs for: its pause stops the routine. */
+  sectorId?: string | null;
   target: RoutineTarget;
   /** The first trigger (the same as `triggers[0]`). */
   trigger: RoutineTrigger;

@@ -5,10 +5,11 @@
 
 import type { BasePropDef, BaseViewConfig } from "@vanr/contract";
 import { sql } from "drizzle-orm";
-import { index, integer, jsonb, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
+import { foreignKey, index, integer, jsonb, pgTable, text, unique, uniqueIndex } from "drizzle-orm/pg-core";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { Actor } from "./content";
 import type { Props } from "./json";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 const workspace = () =>
@@ -31,6 +32,8 @@ export const dbDatabases = pgTable(
     pageId: text("page_id"),
     /** File table the database was migrated from, so it is not migrated twice. */
     sourceFileId: text("source_file_id"),
+    /** Sector that owns the database; null = the workspace's. */
+    sectorId: text("sector_id"),
     createdBy: jsonb("created_by").$type<Actor>().notNull(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -38,6 +41,12 @@ export const dbDatabases = pgTable(
   (t) => [
     index("db_databases_workspace_idx").on(t.workspaceId, t.updatedAt),
     uniqueIndex("db_databases_file_uq").on(t.workspaceId, t.sourceFileId),
+    unique("db_databases_workspace_id_id_uq").on(t.workspaceId, t.id),
+    foreignKey({
+      name: "db_databases_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
   ],
 );
 

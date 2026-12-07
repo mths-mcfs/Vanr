@@ -1,8 +1,22 @@
-// Control over agent actions: approvals, proposals, questions and undoable actions.
+// Control over agent actions: approvals, proposals, questions, undoable actions and the decision queue.
+import type { ActorRef, DecisionKind, DecisionResolution, DecisionStatus, EffectClass } from "@vanr/contract";
 import { sql } from "drizzle-orm";
-import { boolean, index, integer, jsonb, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
+import {
+  boolean,
+  check,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
 import { agents } from "./agents";
-import { createdAt, ts } from "./columns";
+import { createdAt, ts, updatedAt } from "./columns";
+import { processRuns } from "./processes";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 const workspace = () =>
@@ -82,10 +96,100 @@ export const approvals = pgTable(
       .$type<{ at: string; text: string; code?: string; params?: Record<string, string> }[]>()
       .notNull()
       .default([]),
+    /** Sector of the run that asked. */
+    sectorId: text("sector_id"),
   },
   (t) => [
     index("approvals_workspace_idx").on(t.workspaceId, t.createdAt),
     index("approvals_pending_idx").on(t.expiresAt).where(sql`status = 'pending'`),
+    unique("approvals_workspace_id_id_uq").on(t.workspaceId, t.id),
+    foreignKey({
+      name: "approvals_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+  ],
+);
+
+/**
+ * One item of the decision queue: everything that waits for a person, whatever produced it. An
+ * `action_approval` points at its approval, which keeps deciding the effect (owner authority, payload hash,
+ * waking the run); the item only lists it.
+ */
+export const decisionItems = pgTable(
+  "decision_items",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    sectorId: text("sector_id"),
+    processRunId: text("process_run_id"),
+    kind: text("kind", {
+      enum: [
+        "action_approval",
+        "knowledge_gap",
+        "wiki_promote_conflict",
+        "cross_sector_debate",
+        "premise_challenged",
+        "process_ask",
+        "desk_handoff",
+      ],
+    })
+      .$type<DecisionKind>()
+      .notNull(),
+    status: text("status", { enum: ["pending", "resolved", "dismissed", "expired", "canceled"] })
+      .$type<DecisionStatus>()
+      .notNull()
+      .default("pending"),
+    title: text("title").notNull(),
+    summary: text("summary").notNull().default(""),
+    effect: text("effect", { enum: ["K0", "K1", "K2", "K3"] }).$type<EffectClass>(),
+    /** What the item is about: an approval, a page, a debate, a watcher, a desk conversation. */
+    subjectKind: text("subject_kind"),
+    subjectId: text("subject_id"),
+    approvalId: text("approval_id"),
+    payload: jsonb("payload_json").$type<Record<string, unknown>>().notNull().default({}),
+    resolution: jsonb("resolution_json").$type<DecisionResolution>(),
+    resolvedBy: text("resolved_by"),
+    resolvedAt: ts("resolved_at"),
+    /** One open item per key in the workspace: a producer that retries does not queue it twice. */
+    dedupeKey: text("dedupe_key"),
+    dueAt: ts("due_at"),
+    createdBy: jsonb("created_by").$type<ActorRef>(),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "decision_items_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "decision_items_approval_tenant_fk",
+      columns: [t.workspaceId, t.approvalId],
+      foreignColumns: [approvals.workspaceId, approvals.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "decision_items_process_run_tenant_fk",
+      columns: [t.workspaceId, t.processRunId],
+      foreignColumns: [processRuns.workspaceId, processRuns.id],
+    }).onDelete("cascade"),
+    uniqueIndex("decision_items_dedupe_uq").on(t.workspaceId, t.dedupeKey).where(sql`dedupe_key is not null`),
+    uniqueIndex("decision_items_approval_uq").on(t.approvalId).where(sql`approval_id is not null`),
+    index("decision_items_queue_idx").on(t.workspaceId, t.status, t.createdAt),
+    index("decision_items_sector_idx")
+      .on(t.workspaceId, t.sectorId, t.status)
+      .where(sql`sector_id is not null`),
+    index("decision_items_run_idx").on(t.processRunId).where(sql`process_run_id is not null`),
+    check(
+      "decision_items_kind_chk",
+      sql`${t.kind} in ('action_approval', 'knowledge_gap', 'wiki_promote_conflict', 'cross_sector_debate', 'premise_challenged', 'process_ask', 'desk_handoff')`,
+    ),
+    check(
+      "decision_items_status_chk",
+      sql`${t.status} in ('pending', 'resolved', 'dismissed', 'expired', 'canceled')`,
+    ),
+    check("decision_items_approval_chk", sql`${t.kind} <> 'action_approval' or ${t.approvalId} is not null`),
   ],
 );
 

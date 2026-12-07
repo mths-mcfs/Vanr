@@ -57,8 +57,11 @@ export interface ConflictingMemory {
   validUntil: string | null;
 }
 
-/** Memory store: the agent's, the person's (only they see it) or the workspace's (the agent only reads). */
-export type MemoryScope = "agent" | "person" | "workspace";
+/**
+ * Memory store: the agent's, the person's (only they see it) or the workspace's (the agent only reads); or the
+ * precedents of a sector or of one of its processes.
+ */
+export type MemoryScope = "agent" | "person" | "process" | "sector" | "workspace";
 
 export interface MemoryOrigin {
   at: string;
@@ -86,8 +89,12 @@ export interface Memory {
   /** File in the store (`clients/acme.md`); null for short notes saved by `remember`. */
   path: string | null;
   pinned: boolean;
+  /** Owner of a `process` store. */
+  processId?: string | null;
   replaces: string | null;
   scope: MemoryScope;
+  /** Owner of a `sector` store, and the sector of a `process` store. */
+  sectorId?: string | null;
   /** SHA-256 of the text: send it back in `updateMemory` so you do not overwrite someone else's change. */
   sha256: string;
   source: string | null;
