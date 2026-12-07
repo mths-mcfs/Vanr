@@ -176,6 +176,12 @@ export async function setDocFields(deps: AppDeps, row: WikiRow, me: WorkspaceMem
     await requireReader(tx, page, who);
     if (page.locked && !(await bypassesLock(tx, page.workspaceId, who))) throw pageLocked();
     await checkDocChange(tx, page.workspaceId, page, doc, who);
+    const same =
+      (doc.docKind ?? page.docKind) === page.docKind &&
+      (doc.docStatus ?? page.docStatus) === page.docStatus &&
+      (doc.sectorId === undefined || doc.sectorId === page.sectorId) &&
+      (doc.policySpec === undefined || JSON.stringify(doc.policySpec) === JSON.stringify(page.policySpec));
+    if (same) return page;
     const [updated] = await tx
       .update(knowledgePages)
       .set({

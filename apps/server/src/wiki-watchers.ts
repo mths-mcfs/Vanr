@@ -21,7 +21,7 @@ import { aggregateRows } from "./bases/query";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { forbidden, HttpError, notFound } from "./http";
 import { log } from "./logger";
-import { memberLock, pageBySlug, type Tx, viewerOf, type WikiRow, writeTx } from "./wiki";
+import { memberLock, pageBySlug, snapshot, type Tx, viewerOf, type WikiRow, writeTx } from "./wiki";
 import { canReadPage, type WikiViewer } from "./wiki-access";
 import { governs, requireSector } from "./wiki-official";
 
@@ -173,8 +173,9 @@ async function requireManager(tx: Tx, row: WatcherRow, me: WorkspaceMember) {
 async function readsWatcher(tx: Tx, viewer: WikiViewer, row: WatcherRow): Promise<boolean> {
   try {
     await readableDatabase(tx, viewer, row.databaseId);
-  } catch {
-    return false;
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) return false;
+    throw err;
   }
   if (!row.pageId) return true;
   const [page] = await tx.select().from(knowledgePages).where(eq(knowledgePages.id, row.pageId));
@@ -264,7 +265,8 @@ export async function updateWatcher(
       .where(eq(knowledgeWatchers.id, row.id))
       .returning();
     if (!updated) throw notFound("Watcher not found");
-    return updated;
+    // A new condition is checked at once, like a new watcher: a query that doesn't fit the table is a 400 here.
+    return rearm ? (await checkLocked(tx, updated, at)).row : updated;
   });
 }
 
@@ -282,7 +284,7 @@ export async function listWatchers(
   me: WorkspaceMember,
   filter: { pageSlug?: string; databaseId?: string } = {},
 ): Promise<WatcherRow[]> {
-  return writeTx(deps.db, async (tx) => {
+  return snapshot(deps.db, async (tx) => {
     const page = filter.pageSlug ? await pageBySlug(tx, viewerOf(me), filter.pageSlug) : null;
     const rows = await tx
       .select()
