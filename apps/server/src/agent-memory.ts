@@ -1582,7 +1582,8 @@ export const foldPrecedentText = (text: string): string =>
     .split("ı")
     .map((part) => part.toLowerCase().toUpperCase().toLowerCase())
     .join("ı")
-    .normalize("NFKC");
+    .normalize("NFKC")
+    .replaceAll("ς", "σ");
 
 /** The words a precedent search matches: NFKC full-case-folded, distinct, at least 2 characters, at most 16. */
 export function precedentQueryTokens(query: string): string[] {

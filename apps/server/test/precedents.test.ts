@@ -1092,6 +1092,8 @@ async function unicodeSearch(t: Team) {
   const cyrHistoric = await write(t, { text: "ᲀход three" });
   const dialytikaLower = await write(t, { text: "Μαΐου" });
   const dialytikaUpper = await write(t, { text: "ΜΑΪ́ΟΥ" });
+  const sigmaWord = await write(t, { text: "κόσμος" });
+  const sigmaPath = await write(t, { path: "κός.md", text: "greek stem" });
   const dottedI = await write(t, { text: "İSTANBUL hub" });
   const dotlessI = await write(t, { text: "sıkı kural" });
   await write(t, { text: "Unrelated" });
@@ -1122,6 +1124,9 @@ async function unicodeSearch(t: Team) {
     expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual(
       [dialytikaLower, dialytikaUpper].sort(),
     );
+  }
+  for (const query of ["ΚΌΣ", "κός", "κόσ"]) {
+    expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual([sigmaWord, sigmaPath].sort());
   }
   for (const query of ["İSTANBUL", "i\u0307stanbul"]) {
     expect((await findAt(t, clock, query)).map((p) => p.id)).toEqual([dottedI]);
