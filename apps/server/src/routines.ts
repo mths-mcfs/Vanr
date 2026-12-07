@@ -76,7 +76,6 @@ import { notify } from "./notifications";
 import { readableRuns } from "./run-access";
 import { PERSONAL_PLAN_TEXT, withPlanOwner } from "./runners/plans";
 import type { RunLimits } from "./runtime/runtime";
-import { ToolInputError } from "./runtime/tools";
 
 const {
   routines,
@@ -3406,9 +3405,12 @@ export async function saveRoutine(
   author: ActorRef,
 ): Promise<RoutineRow> {
   // An agent's tool can't tell who in the sector asked (or whether anyone did): a sector's routine changes over HTTP.
-  // Throw `ToolInputError` so the runtime reports a clean tool error to the agent instead of failing the run as internal.
-  if (row.sectorId && author.type === "agent")
+  // Load `ToolInputError` lazily to avoid a `content-undo -> routines -> runtime/tools -> control -> content-undo`
+  // module cycle while still reporting a clean tool error instead of failing the run as internal.
+  if (row.sectorId && author.type === "agent") {
+    const { ToolInputError } = await import("./runtime/tools");
     throw new ToolInputError("Sector routines cannot be modified by an agent tool");
+  }
   const now = deps.now();
   const before = contentOf(row);
   const { content } = edit;
