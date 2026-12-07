@@ -10,22 +10,28 @@
 //
 // Running it: the route ("run now", at most once a minute); a daily tick per workspace is not on yet. Either way `checkWorkspace` claims the workspace's turn in one statement first, so two runs
 // that land together check once.
-import type { WikiCheckFinding, WikiCheckReport } from "@vanr/contract";
+//
+// Promoting a page to `official` runs its own check on that page alone (`checkWikiPromotion`), as the
+// promoter reads the wiki: its broken links, the processes and bases it touches, and the official pages the
+// search finds closest to it (words and vectors, so a page that says the opposite without a single [[link]]
+// still shows), each asked against the draft by the same model and budget as the pairs above.
+import type { WikiCheckFinding, WikiCheckReport, WikiDocKind } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { utilityModel } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
-import { and, asc, eq, isNull, lt } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, ne, or } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { AppDeps } from "./context";
 import { HttpError } from "./http";
 import { log } from "./logger";
+import type { WikiRow } from "./wiki";
 import { readablePagesSql, type WikiViewer } from "./wiki-access";
 import { targetsFor } from "./wiki-links";
 import { onWorkspaceBudget } from "./workspace-spend";
 
-const { wikiChecks, pageLinks, knowledgePages } = schema;
+const { wikiChecks, pageLinks, knowledgePages, processes, knowledgeWatchers, dbDatabases } = schema;
 
 export const CHECK_MODEL = "claude-haiku-5-5";
 /** How often a daily tick would check a workspace's wiki (no tick runs it yet). */
@@ -344,4 +350,218 @@ function storedFindings(raw: readonly unknown[]): Stored[] {
     const parsed = storedFinding.safeParse(f);
     return parsed.success ? [parsed.data] : [];
   });
+}
+
+/** Official pages the promotion asks the model about: the closest ones the search finds. */
+export const PROMOTION_NEIGHBORS = 5;
+/** Search hits read to find them (a page has several chunks, and most hits are drafts or the page itself). */
+const NEIGHBOR_HITS = 40;
+/** Words of the page that make the search's query. */
+const QUERY_WORDS = 48;
+/** Processes and bases a report lists. */
+const MAX_IMPACTED = 50;
+
+type PageRef = { slug: string; title: string };
+
+/** What promoting a page would run into, as the promoter reads the wiki. Nothing here names a page they can't read. */
+export interface PromotionReport {
+  pageId: string;
+  version: number;
+  /** Links of the page that lead nowhere for the promoter: they block the promotion. */
+  brokenLinks: { target: string; state: "missing" | "trashed" }[];
+  /** Official pages the model found saying the opposite: they block the promotion. */
+  contradictions: { page: PageRef; summary: string }[];
+  /** The official pages the search found closest, asked or not. */
+  neighbors: (PageRef & { docKind: WikiDocKind; sectorId: string | null })[];
+  /** Processes the page governs: its sector's, or every sector's for a workspace policy. */
+  impactedProcesses: { id: string; name: string; sectorId: string; status: string }[];
+  /** Bases whose rows watch a premise of the page, or that sit inside it. */
+  impactedBases: { id: string; title: string }[];
+  /** A model answered the neighbors (false: no model, so `contradictions` is empty). */
+  modelChecked: boolean;
+  /** The month's budget stopped the questions before every neighbor was asked. */
+  outOfBudget: boolean;
+  testModel: boolean;
+}
+
+/** Whether the report keeps a page from becoming official without an override. */
+export const blocksPromotion = (r: PromotionReport) =>
+  r.brokenLinks.length > 0 || r.contradictions.length > 0;
+
+/** The page's words as a search query: letters and digits only, so nothing in the text becomes an operator. */
+export function neighborQuery(title: string, body: string): string {
+  const words = new Set<string>();
+  for (const w of `${title} ${body.slice(0, 4000)}`.match(/[\p{L}\p{N}]+/gu) ?? []) {
+    if (w.length < 3) continue;
+    words.add(w.toLowerCase());
+    if (words.size === QUERY_WORDS) break;
+  }
+  return [...words].join(" ");
+}
+
+/** The page's own links that lead nowhere for the viewer (the panel's rule): missing or in the trash. */
+async function brokenLinksOf(
+  db: Db,
+  page: WikiRow,
+  viewer: WikiViewer,
+): Promise<PromotionReport["brokenLinks"]> {
+  const links = await db
+    .select({
+      sourceId: pageLinks.sourceId,
+      ordinal: pageLinks.ordinal,
+      targetId: pageLinks.targetId,
+      targetText: pageLinks.targetText,
+    })
+    .from(pageLinks)
+    .where(and(eq(pageLinks.sourceId, page.id), eq(pageLinks.embed, false)))
+    .orderBy(asc(pageLinks.ordinal));
+  if (!links.length) return [];
+  const resolved = await targetsFor(db, viewer, links);
+  const ids = [...new Set(resolved.filter((id): id is string => !!id))];
+  const trashed = new Set(
+    ids.length
+      ? (
+          await db
+            .select({ id: knowledgePages.id, deletedAt: knowledgePages.deletedAt })
+            .from(knowledgePages)
+            .where(inArray(knowledgePages.id, ids))
+        )
+          .filter((p) => p.deletedAt)
+          .map((p) => p.id)
+      : [],
+  );
+  const out: PromotionReport["brokenLinks"] = [];
+  const seen = new Set<string>();
+  for (const [i, l] of links.entries()) {
+    const to = resolved[i];
+    if (to && !trashed.has(to)) continue;
+    const key = l.targetText.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ target: l.targetText, state: to ? "trashed" : "missing" });
+  }
+  return out;
+}
+
+/** The official pages closest to the page, among the ones the viewer reads, in the search's order. */
+async function neighborsOf(deps: AppDeps, page: WikiRow, viewer: WikiViewer): Promise<WikiRow[]> {
+  const query = neighborQuery(page.title, page.body);
+  if (!query) return [];
+  const hits = await deps.search.search(viewer, query, {
+    kinds: ["wiki"],
+    match: "any",
+    limit: NEIGHBOR_HITS,
+  });
+  const order = [...new Set(hits.map((h) => h.source.id).filter((id) => id !== page.id))];
+  if (!order.length) return [];
+  // Read again from the pages: the hit may be stale, and only official pages the viewer reads count. A
+  // sector page meets its sector's and the workspace's; a workspace page meets every sector's.
+  const rows = await deps.db
+    .select()
+    .from(knowledgePages)
+    .where(
+      and(
+        eq(knowledgePages.workspaceId, page.workspaceId),
+        inArray(knowledgePages.id, order),
+        isNull(knowledgePages.deletedAt),
+        eq(knowledgePages.docStatus, "official"),
+        ne(knowledgePages.id, page.id),
+        readablePagesSql(viewer),
+        page.sectorId
+          ? or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, page.sectorId))
+          : undefined,
+      ),
+    );
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return order.flatMap((id) => byId.get(id) ?? []).slice(0, PROMOTION_NEIGHBORS);
+}
+
+async function impactedOf(db: Db, page: WikiRow) {
+  const governed = page.sectorId
+    ? eq(processes.sectorId, page.sectorId)
+    : page.docKind === "policy"
+      ? undefined
+      : null;
+  const impactedProcesses =
+    governed === null
+      ? []
+      : await db
+          .select({
+            id: processes.id,
+            name: processes.name,
+            sectorId: processes.sectorId,
+            status: processes.status,
+          })
+          .from(processes)
+          .where(and(eq(processes.workspaceId, page.workspaceId), ne(processes.status, "archived"), governed))
+          .orderBy(asc(processes.name), asc(processes.id))
+          .limit(MAX_IMPACTED);
+  const watched = await db
+    .selectDistinct({ id: dbDatabases.id, title: dbDatabases.title })
+    .from(dbDatabases)
+    .leftJoin(
+      knowledgeWatchers,
+      and(eq(knowledgeWatchers.databaseId, dbDatabases.id), ne(knowledgeWatchers.status, "archived")),
+    )
+    .where(
+      and(
+        eq(dbDatabases.workspaceId, page.workspaceId),
+        or(eq(knowledgeWatchers.pageId, page.id), eq(dbDatabases.pageId, page.id)),
+      ),
+    )
+    .orderBy(asc(dbDatabases.title), asc(dbDatabases.id))
+    .limit(MAX_IMPACTED);
+  return { impactedProcesses, impactedBases: watched };
+}
+
+/**
+ * The promotion check of `page` (its text as saved now), as `viewer` reads the wiki. The deterministic
+ * part (links, processes, bases) needs no model; the neighbors are asked only with one, on the workspace's
+ * month budget. It writes nothing: the promotion decides with the report.
+ */
+export async function checkWikiPromotion(
+  deps: AppDeps,
+  page: WikiRow,
+  viewer: WikiViewer,
+  opts: { model: () => Promise<ModelProvider | { error: string }> },
+): Promise<PromotionReport> {
+  const [brokenLinks, neighbors, impacted, lookup] = await Promise.all([
+    brokenLinksOf(deps.db, page, viewer),
+    neighborsOf(deps, page, viewer),
+    impactedOf(deps.db, page),
+    opts.model(),
+  ]);
+  const test = (await deps.testModelFor(page.workspaceId))({ credentialId: null, harnessKind: "model" });
+  const model: CheckModel | null = "error" in lookup ? null : { provider: lookup, test };
+  const contradictions: PromotionReport["contradictions"] = [];
+  let outOfBudget = false;
+  if (model)
+    for (const n of neighbors) {
+      const res = await askPair(deps, page.workspaceId, model, page, n).catch((err) => {
+        log.warn("wiki.promotion_pair_failed", { workspaceId: page.workspaceId, err });
+        return "skipped" as const;
+      });
+      if (res === "out_of_budget") {
+        outOfBudget = true;
+        break;
+      }
+      if (res !== "skipped" && res.summary)
+        contradictions.push({ page: { slug: n.slug, title: n.title }, summary: res.summary });
+    }
+  return {
+    pageId: page.id,
+    version: page.version,
+    brokenLinks,
+    contradictions,
+    neighbors: neighbors.map((n) => ({
+      slug: n.slug,
+      title: n.title,
+      docKind: n.docKind,
+      sectorId: n.sectorId,
+    })),
+    ...impacted,
+    modelChecked: !!model,
+    outOfBudget,
+    testModel: model?.test ?? false,
+  };
 }
