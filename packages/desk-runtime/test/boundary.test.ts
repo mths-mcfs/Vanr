@@ -2,16 +2,40 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { SyntaxKind } from "typescript/unstable/ast";
+import { createScanner } from "typescript/unstable/ast/scanner";
 
 const root = resolve(import.meta.dir, "..");
 const src = join(root, "src");
-// Every module specifier in the source text, type-only ones included: `import`, `import type`,
-// `export ... from`, side-effect imports, `import("...")` calls and `import("...").Type` references.
-const SPECIFIER =
-  /\bfrom\s*["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)|\bimport\s+["']([^"']+)["']/g;
 
+/**
+ * Every module specifier, read with TypeScript's own lexer so comments and string contents never count:
+ * the string after `from` (imports, `import type`, re-exports), after `import` (side-effect imports) and
+ * after `import(` (dynamic imports and `import("...").Type` references).
+ */
 function specifiersIn(source: string): string[] {
-  return [...source.matchAll(SPECIFIER)].map((m) => (m[1] ?? m[2] ?? m[3]) as string);
+  const scanner = createScanner(true, undefined, source);
+  const found: string[] = [];
+  // For each open brace: whether it opened a template substitution, whose `}` resumes the template.
+  const braces: boolean[] = [];
+  let prev = SyntaxKind.Unknown;
+  let beforePrev = SyntaxKind.Unknown;
+  for (let token = scanner.scan(); token !== SyntaxKind.EndOfFile; token = scanner.scan()) {
+    if (token === SyntaxKind.TemplateHead) braces.push(true);
+    else if (token === SyntaxKind.OpenBraceToken) braces.push(false);
+    else if (token === SyntaxKind.CloseBraceToken && braces.pop()) {
+      token = scanner.reScanTemplateToken(false);
+      if (token === SyntaxKind.TemplateMiddle) braces.push(true);
+    }
+    const afterImport =
+      prev === SyntaxKind.FromKeyword ||
+      prev === SyntaxKind.ImportKeyword ||
+      (prev === SyntaxKind.OpenParenToken && beforePrev === SyntaxKind.ImportKeyword);
+    if (token === SyntaxKind.StringLiteral && afterImport) found.push(scanner.getTokenValue());
+    beforePrev = prev;
+    prev = token;
+  }
+  return found;
 }
 
 const importsOf = (file: string) => specifiersIn(readFileSync(file, "utf8"));
@@ -35,6 +59,20 @@ describe("the package boundary", () => {
       "apps/runner/src/jobs",
       "@vanr/engine/db",
     ]);
+  });
+
+  test("comments can neither hide a specifier nor invent one", () => {
+    expect(specifiersIn('import type { Db } from /* DB types */ "@vanr/engine/db";')).toEqual([
+      "@vanr/engine/db",
+    ]);
+    expect(specifiersIn('export type Queried = import(/* DB types */ "@vanr/engine/db").Db;')).toEqual([
+      "@vanr/engine/db",
+    ]);
+    expect(
+      specifiersIn('// import type { Db } from "@vanr/engine/db";\nexport type Local = string;'),
+    ).toEqual([]);
+    const nested = `const s = \`from "@vanr/server" \${\`import "x"\`} done\`; import "./ok";`;
+    expect(specifiersIn(nested)).toEqual(["./ok"]);
   });
 
   const files = readdirSync(src, { recursive: true, encoding: "utf8" })

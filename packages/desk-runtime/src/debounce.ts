@@ -1,8 +1,9 @@
 // Coalesces a burst of inbound messages per conversation into one turn. Every arrival bumps the
 // conversation's generation; an arrival while a turn is generating aborts that turn, and its messages
 // go into the next batch. A turn persists nothing until `fence` accepts its batch: the fence passes only
-// for the current generation. The batch counts as answered only when its turn resolves; a turn that
-// fails, before or after the fence, leaves its messages pending for `retry` or the next arrival.
+// for the current generation, and from then on the batch is frozen. Newer messages queue for the next
+// batch, with their own deadline. A fenced turn that fails runs again as the same batch, under the same
+// key, before anything newer; an unfenced one leaves its messages queued.
 import { createHash } from "node:crypto";
 
 export interface DebounceClock {
@@ -53,13 +54,14 @@ interface Running<T> {
 }
 
 interface Lane<T> {
-  pending: T[];
-  /** When the oldest pending message arrived. */
-  firstAt: number | null;
+  /** Messages not in a fenced batch yet, in arrival order. */
+  queued: { item: T; at: number }[];
   timer: unknown;
   running: Running<T> | null;
   /** The timer fired during a turn: start the next one as soon as it ends. */
   due: boolean;
+  /** A fenced batch whose turn failed, waiting to run again as is. */
+  failed: DebounceBatch<T> | null;
 }
 
 /** The same conversation and message ids give the same key, in any order and across restarts. */
@@ -78,24 +80,24 @@ export class DebounceQueue<T extends { id: string }> {
     this.clock = options.clock ?? systemClock;
   }
 
-  /** Queues a message; false when the same id is already waiting. */
+  /** Queues a message; false when the same id is already waiting or being answered. */
   push(key: string, item: T): boolean {
     let lane = this.lanes.get(key);
     if (!lane) {
-      lane = { pending: [], firstAt: null, timer: null, running: null, due: false };
+      lane = { queued: [], timer: null, running: null, due: false, failed: null };
       this.lanes.set(key, lane);
     }
-    if (lane.pending.some((p) => p.id === item.id)) return false;
-    lane.pending.push(item);
-    this.generations.set(key, this.generation(key) + 1);
+    if (this.unanswered(lane).some((p) => p.id === item.id)) return false;
     const now = this.clock.now();
-    lane.firstAt ??= now;
+    lane.queued.push({ item, at: now });
+    this.generations.set(key, this.generation(key) + 1);
     const running = lane.running;
     if (running && !running.committed)
       running.controller.abort(new StaleGenerationError(key, running.batch.generation));
     if (lane.timer !== null) this.clock.clearTimeout(lane.timer);
     lane.due = false;
-    const delay = Math.max(0, Math.min(this.options.quietMs, lane.firstAt + this.options.maxWaitMs - now));
+    const oldest = lane.queued[0]?.at ?? now;
+    const delay = Math.max(0, Math.min(this.options.quietMs, oldest + this.options.maxWaitMs - now));
     lane.timer = this.clock.setTimeout(() => {
       if (lane.timer === null) return;
       lane.timer = null;
@@ -115,6 +117,7 @@ export class DebounceQueue<T extends { id: string }> {
     if (running.committed) return true;
     if (batch.signal.aborted || batch.generation !== this.generation(batch.key)) return false;
     running.committed = true;
+    this.dequeue(lane, batch.items);
     return true;
   }
 
@@ -122,17 +125,21 @@ export class DebounceQueue<T extends { id: string }> {
     return this.generations.get(key) ?? 0;
   }
 
-  /** Starts a turn now for the messages a failed turn left pending. */
+  /** Runs again the batch a failed turn left: the fenced one as it was, or else the queued messages. */
   retry(key: string): void {
     const lane = this.lanes.get(key);
-    if (!lane?.pending.length) return;
-    if (lane.timer !== null) this.clock.clearTimeout(lane.timer);
-    lane.timer = null;
+    if (!lane || (!lane.failed && !lane.queued.length)) return;
+    if (!lane.failed && lane.timer !== null) {
+      this.clock.clearTimeout(lane.timer);
+      lane.timer = null;
+    }
     this.start(key);
   }
 
+  /** Messages not answered yet: a fenced batch being saved or waiting to retry, then the queued ones. */
   pending(key: string): readonly T[] {
-    return this.lanes.get(key)?.pending ?? [];
+    const lane = this.lanes.get(key);
+    return lane ? this.unanswered(lane) : [];
   }
 
   /** Resolves when no turn is running and none is waiting on a turn that is running. */
@@ -149,7 +156,8 @@ export class DebounceQueue<T extends { id: string }> {
     for (const [key, lane] of this.lanes) {
       if (lane.timer !== null) this.clock.clearTimeout(lane.timer);
       lane.timer = null;
-      lane.pending = [];
+      lane.queued = [];
+      lane.failed = null;
       lane.due = false;
       if (lane.running && !lane.running.committed)
         lane.running.controller.abort(new StaleGenerationError(key, lane.running.batch.generation));
@@ -164,12 +172,20 @@ export class DebounceQueue<T extends { id: string }> {
       return;
     }
     lane.due = false;
-    if (!lane.pending.length) {
+    const controller = new AbortController();
+    if (lane.failed) {
+      const batch = { ...lane.failed, signal: controller.signal };
+      lane.failed = null;
+      // Queued messages whose timer already fired go right after the retry.
+      lane.due = lane.timer === null && lane.queued.length > 0;
+      this.run(lane, batch, controller, true);
+      return;
+    }
+    if (!lane.queued.length) {
       if (lane.timer === null) this.lanes.delete(key);
       return;
     }
-    const items = [...lane.pending];
-    const controller = new AbortController();
+    const items = lane.queued.map((q) => q.item);
     const batch: DebounceBatch<T> = {
       key,
       generation: this.generation(key),
@@ -180,29 +196,38 @@ export class DebounceQueue<T extends { id: string }> {
       items,
       signal: controller.signal,
     };
-    const running: Running<T> = { batch, controller, committed: false, done: Promise.resolve() };
+    this.run(lane, batch, controller, false);
+  }
+
+  private run(lane: Lane<T>, batch: DebounceBatch<T>, controller: AbortController, committed: boolean): void {
+    const running: Running<T> = { batch, controller, committed, done: Promise.resolve() };
     lane.running = running;
     running.done = Promise.resolve()
       .then(() => this.options.run(batch))
       .then(
         () => {
-          // Fenced and persisted, or finished current with nothing to say: the batch is answered.
-          if (running.committed || !controller.signal.aborted) this.consume(lane, items);
+          // Finished current with nothing to say: the batch is answered all the same.
+          if (!running.committed && !controller.signal.aborted) this.dequeue(lane, batch.items);
         },
         (err: unknown) => {
+          if (running.committed) lane.failed = batch;
           if (!controller.signal.aborted) this.options.onError?.(err, batch);
         },
       )
       .finally(() => {
         lane.running = null;
-        if (lane.due) this.start(key);
-        else if (!lane.pending.length && lane.timer === null) this.lanes.delete(key);
+        if (lane.due) this.start(batch.key);
+        else if (!lane.queued.length && lane.timer === null && !lane.failed) this.lanes.delete(batch.key);
       });
   }
 
-  private consume(lane: Lane<T>, items: readonly T[]): void {
+  private unanswered(lane: Lane<T>): T[] {
+    const fenced = lane.failed ?? (lane.running?.committed ? lane.running.batch : null);
+    return [...(fenced?.items ?? []), ...lane.queued.map((q) => q.item)];
+  }
+
+  private dequeue(lane: Lane<T>, items: readonly T[]): void {
     const done = new Set(items.map((i) => i.id));
-    lane.pending = lane.pending.filter((p) => !done.has(p.id));
-    if (!lane.pending.length) lane.firstAt = null;
+    lane.queued = lane.queued.filter((q) => !done.has(q.item.id));
   }
 }

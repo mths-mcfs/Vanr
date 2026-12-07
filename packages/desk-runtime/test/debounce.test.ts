@@ -185,6 +185,67 @@ describe("the debounce queue", () => {
     expect(queue.pending("conv")).toEqual([]);
   });
 
+  /** Sol's probe: `a` fences at 10 and its save holds; `b` arrives during the save. */
+  function overlap(saveFails: boolean) {
+    const { clock, advance } = manualClock();
+    const runs: { at: number; ids: string[] }[] = [];
+    const saved = new Map<string, string[]>();
+    const errors: string[] = [];
+    const hold = Promise.withResolvers<void>();
+    const queue: DebounceQueue<Msg> = new DebounceQueue<Msg>({
+      quietMs: 10,
+      maxWaitMs: 80,
+      clock,
+      run: async (batch) => {
+        const ids = batch.items.map((i) => i.id);
+        runs.push({ at: clock.now(), ids });
+        if (!queue.fence(batch)) return;
+        if (!saved.has(batch.batchIdempotencyKey)) saved.set(batch.batchIdempotencyKey, ids);
+        if (runs.length > 1) return;
+        await hold.promise;
+        if (saveFails) throw new Error("commit ack lost");
+      },
+      onError: (err) => errors.push((err as Error).message),
+    });
+    return { queue, advance, runs, saved, errors, release: hold.resolve };
+  }
+
+  test("a fenced save that fails retries as the same batch and key; a newer message gets its own batch", async () => {
+    const o = overlap(true);
+    o.queue.push("conv", msg("a"));
+    await o.advance(10);
+    o.queue.push("conv", msg("b"));
+    await o.advance(10);
+    expect(o.queue.pending("conv").map((i) => i.id)).toEqual(["a", "b"]);
+    o.release();
+    await o.queue.idle();
+    expect(o.errors).toEqual(["commit ack lost"]);
+    expect(o.runs.map((r) => r.ids)).toEqual([["a"], ["a"], ["b"]]);
+    expect([...o.saved.values()]).toEqual([["a"], ["b"]]);
+    expect([...o.saved.keys()]).toEqual([
+      batchIdempotencyKey("conv", ["a"]),
+      batchIdempotencyKey("conv", ["b"]),
+    ]);
+    expect(o.queue.pending("conv")).toEqual([]);
+  });
+
+  test("messages arriving while a fenced batch saves get their own deadline", async () => {
+    const o = overlap(false);
+    o.queue.push("conv", msg("a"));
+    await o.advance(79);
+    o.queue.push("conv", msg("b"));
+    o.release();
+    await o.queue.idle();
+    await o.advance(6);
+    o.queue.push("conv", msg("c"));
+    await o.advance(15);
+    await o.queue.idle();
+    expect(o.runs).toEqual([
+      { at: 10, ids: ["a"] },
+      { at: 95, ids: ["b", "c"] },
+    ]);
+  });
+
   test("a callback that throws before returning its promise goes to onError like a rejection", async () => {
     const { clock, advance } = manualClock();
     const errors: unknown[] = [];
