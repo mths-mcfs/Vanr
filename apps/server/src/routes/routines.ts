@@ -73,6 +73,7 @@ import {
   sectorStop,
   skipRun,
   startRoutineRun,
+  stopsRoutine,
   targetSchema,
   toRoutine,
   toRoutines,
@@ -332,22 +333,31 @@ async function checkSectorMove(
   if (to) await requireRoutineSector(deps.db, me, to);
 }
 
-/** Only an admin, the sector's lead (for a routine in a sector) or else whoever created the routine changes it. */
+/** Only an admin, or whoever created the routine (still leading its sector, for a routine in one), changes it. */
 async function requireEditor(db: Db, me: WorkspaceMember, row: RoutineRow) {
   if (await editsRoutine(db, me, row)) return;
   throw forbidden(
     row.sectorId
-      ? "Only the sector's lead or an admin can change this routine"
+      ? "Only who created the routine, while leading its sector, or an admin can change it"
       : "Only who created the routine or an admin can change it",
   );
 }
 
+/** Turning it off and deleting it: also its creator always, and any lead of its sector (`stopsRoutine`). */
+async function requireStopper(db: Db, me: WorkspaceMember, row: RoutineRow) {
+  if (await stopsRoutine(db, me, row)) return;
+  throw forbidden("Only who created the routine, its sector's lead or an admin can stop it");
+}
+
+type Authorize = (db: Db, me: WorkspaceMember, row: RoutineRow) => Promise<void>;
+
 /** The routine, if the person may see it (otherwise 404, the same as one that doesn't exist). */
-async function routineOf(c: Ctx, me: WorkspaceMember, opts: { edit?: boolean } = {}) {
+async function routineOf(c: Ctx, me: WorkspaceMember, opts: { edit?: boolean; authorize?: Authorize } = {}) {
   const deps = c.get("deps");
   const row = await routineById(deps.db, me.workspaceId, param(c, "routineId"));
   if (!(await canSeeRoutine(deps, me, row))) throw notFound("Routine not found");
-  if (opts.edit) await requireEditor(deps.db, me, row);
+  const authorize = opts.authorize ?? (opts.edit ? requireEditor : null);
+  if (authorize) await authorize(deps.db, me, row);
   return row;
 }
 
@@ -402,10 +412,12 @@ async function lockedEdit(
     me: WorkspaceMember,
     kept: (content: StoredContent) => StoredContent,
   ) => Promise<RoutineRow>,
+  /** Who may make this edit: whoever changes the routine, unless it only turns it off (`requireStopper`). */
+  authorize: Authorize = requireEditor,
 ) {
   const me = requireMember(c);
   const deps = c.get("deps");
-  await routineOf(c, me, { edit: true });
+  await routineOf(c, me, { authorize });
   const updated = await deps.db.transaction(async (tx) => {
     const scoped = { ...deps, db: tx };
     const [row] = await tx
@@ -414,7 +426,7 @@ async function lockedEdit(
       .where(and(eq(routines.id, param(c, "routineId")), eq(routines.workspaceId, me.workspaceId)))
       .for("no key update");
     if (!row || !(await canSeeRoutine(scoped, me, row))) throw notFound("Routine not found");
-    await requireEditor(tx, me, row);
+    await authorize(tx, me, row);
     if (opened.draft) await requireReadableDraft(scoped, me, row);
     if (opened.version !== undefined && opened.version !== row.version) throw changed();
     if (opened.draftRevision !== undefined && (draftOf(row)?.revision ?? null) !== opened.draftRevision)
@@ -529,30 +541,38 @@ export function registerRoutines(app: Hono<AppEnv>) {
   // draft stays, unless the screen publishes from the draft it opened (`draftRevision`): then it goes in the same
   // locked write, not in a second request a save could slip into.
   app.patch(`${WORKSPACE}/routines/:routineId`, async (c) => {
-    const { version, draftRevision, active, sectorId, ...fields } = await readJson(c, routinePatch);
+    const patch = await readJson(c, routinePatch);
+    const { version, draftRevision, active, sectorId, ...fields } = patch;
     const draft = draftRevision !== undefined;
     // Publishing the draft it opened needs the version it opened (none: 0, which never matches), and starts from it.
     const opened = { version: draft ? (version ?? 0) : version, draftRevision, draft };
-    return lockedEdit(c, opened, async (scoped, row, me, kept) => {
-      await checkSectorMove(scoped, me, row.sectorId, sectorId);
-      const content = kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields));
-      const edit = { content, active: active ?? row.active, paused: active === false, sectorId };
-      if (draft) return publish(scoped, row, me, { ...edit, clearDraft: true });
-      // The screen sends the triggers on every publication: only different triggers start the series again (the
-      // `count` and a "once" that already ran stay as they were).
-      const sent = triggersFrom(fields);
-      const restart = !!sent && !sameTriggers(content.triggers, triggersOf(row));
-      if (fields.agentId || fields.target || sent || fields.policy || sectorId !== undefined)
-        await checkInput(
-          scoped,
-          me,
-          content,
-          row.createdBy,
-          row,
-          sectorId === undefined ? row.sectorId : sectorId,
-        );
-      return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
-    });
+    // Only turning it off, and nothing else: whoever may stop it (A8), not only whoever changes it.
+    const pauseOnly = active === false && Object.keys(patch).every((k) => k === "active");
+    return lockedEdit(
+      c,
+      opened,
+      async (scoped, row, me, kept) => {
+        await checkSectorMove(scoped, me, row.sectorId, sectorId);
+        const content = kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields));
+        const edit = { content, active: active ?? row.active, paused: active === false, sectorId };
+        if (draft) return publish(scoped, row, me, { ...edit, clearDraft: true });
+        // The screen sends the triggers on every publication: only different triggers start the series again (the
+        // `count` and a "once" that already ran stay as they were).
+        const sent = triggersFrom(fields);
+        const restart = !!sent && !sameTriggers(content.triggers, triggersOf(row));
+        if (fields.agentId || fields.target || sent || fields.policy || sectorId !== undefined)
+          await checkInput(
+            scoped,
+            me,
+            content,
+            row.createdBy,
+            row,
+            sectorId === undefined ? row.sectorId : sectorId,
+          );
+        return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
+      },
+      pauseOnly ? requireStopper : requireEditor,
+    );
   });
 
   // Two partial saves at once both stay. A screen that keeps a draft published over sends the current version,
@@ -701,7 +721,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
   app.delete(`${WORKSPACE}/routines/:routineId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await routineOf(c, me, { edit: true });
+    const row = await routineOf(c, me, { authorize: requireStopper });
     await deps.db.delete(routines).where(eq(routines.id, row.id));
     return c.body(null, 204);
   });
@@ -805,8 +825,11 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const row = await routineOf(c, me);
     const { name } = await readJson(c, duplicateBody);
     const content = contentOf(row);
-    // The copy stays in the sector: whoever duplicates it must manage that sector.
-    if (row.sectorId) await requireRoutineSector(deps.db, me, row.sectorId);
+    // The copy stays in the sector: whoever duplicates it must manage that sector, and change the routine (A7).
+    if (row.sectorId) {
+      await requireRoutineSector(deps.db, me, row.sectorId);
+      await requireEditor(deps.db, me, row);
+    }
     // A "once" already past doesn't count in the check: the copy starts paused and needs a new time to turn on.
     await checkInput(
       deps,

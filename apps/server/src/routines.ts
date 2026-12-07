@@ -532,15 +532,16 @@ export function draftOf(row: Pick<RoutineRow, "draft">): StoredDraft | null {
 }
 
 /**
- * Who changes the routine (and sees its draft and its test runs), among those who see it: an admin; for a routine in
- * a sector, the sector's lead (`leadsSector`, which `editsRoutine` reads), whoever created the routine; otherwise its
- * creator. A creator demoted or taken out of the sector no longer operates its routines.
+ * Who changes, runs and holds the secret of the routine (and sees its draft and its test runs), among those who see
+ * it: an admin, or its creator, who for a routine in a sector must still lead it (`leadsSector`, which
+ * `editsRoutine` reads). It runs as its creator, so another lead never puts their text in the creator's name, and a
+ * creator demoted or taken out of the sector no longer operates it.
  */
 export const canEditRoutine = (
   me: WorkspaceMember,
   row: Pick<RoutineRow, "createdBy" | "sectorId">,
   leadsSector = false,
-) => can(me.role, "configure") || (row.sectorId ? leadsSector : row.createdBy === me.userId);
+) => can(me.role, "configure") || (row.createdBy === me.userId && (!row.sectorId || leadsSector));
 
 /** `canEditRoutine`, with whether the person leads the routine's sector read from the database. */
 export async function editsRoutine(
@@ -548,8 +549,22 @@ export async function editsRoutine(
   me: WorkspaceMember,
   row: Pick<RoutineRow, "createdBy" | "sectorId">,
 ): Promise<boolean> {
-  if (can(me.role, "configure") || !row.sectorId) return canEditRoutine(me, row);
+  if (can(me.role, "configure") || !row.sectorId || row.createdBy !== me.userId)
+    return canEditRoutine(me, row);
   return canEditRoutine(me, row, (await sectorRole(db, me.workspaceId, row.sectorId, me.userId)) === "lead");
+}
+
+/**
+ * Who stops the routine (turns it off or deletes it), among those who see it: whoever changes it, its creator
+ * always (demoted or out of the sector, they can still stop what runs in their name), and any lead of its sector.
+ */
+export async function stopsRoutine(
+  db: Db,
+  me: WorkspaceMember,
+  row: Pick<RoutineRow, "createdBy" | "sectorId">,
+): Promise<boolean> {
+  if (can(me.role, "configure") || row.createdBy === me.userId) return true;
+  return !!row.sectorId && (await sectorRole(db, me.workspaceId, row.sectorId, me.userId)) === "lead";
 }
 
 /**
@@ -2005,9 +2020,9 @@ async function originOf(deps: AppDeps, run: ExecutionRow): Promise<Origin> {
 }
 
 /**
- * Whoever starts a routine's process runs may still do so: a member of the workspace, and for a routine in a sector
- * an admin or the sector's lead (who may scope a routine to it). A creator demoted or taken out of the sector keeps
- * no way to launch its processes, not even through a webhook secret they already hold.
+ * Whoever a routine runs as (its creator, or the tester of a process's dry run) may still run it: a member of the
+ * workspace, and for a routine in a sector an admin or the sector's lead (who may scope a routine to it). A creator
+ * demoted or taken out of the sector keeps no way to run it, not even through a webhook secret they already hold.
  */
 async function launchAuthority(
   db: Db,
@@ -2021,6 +2036,15 @@ async function launchAuthority(
     ? null
     : "sector_authority_lost";
 }
+
+const authorityFailure = (authority: "creator_gone" | "sector_authority_lost"): Outcome =>
+  authority === "creator_gone"
+    ? fail("routines.run.creator_gone", "Who runs this routine left the workspace", "creator_gone")
+    : fail(
+        "routines.run.sector_authority_lost",
+        "Who runs this routine no longer leads its sector",
+        "sector_authority_lost",
+      );
 
 /**
  * Checks and builds the process launch; `sendLaunch` sends it. A test run starts a dry run (its writes become
@@ -2046,14 +2070,7 @@ async function prepareLaunch(
   const test = run.trigger === "test";
   const startedBy = test ? testerOf(row, run.summaryVars) : row.createdBy;
   const authority = await launchAuthority(deps.db, row, startedBy);
-  if (authority === "creator_gone")
-    return fail("routines.run.creator_gone", "Who runs this routine left the workspace", "creator_gone");
-  if (authority === "sector_authority_lost")
-    return fail(
-      "routines.run.sector_authority_lost",
-      "Who runs this routine no longer leads its sector",
-      "sector_authority_lost",
-    );
+  if (authority) return authorityFailure(authority);
   const [process] = await deps.db
     .select({ sectorId: processes.sectorId, status: processes.status })
     .from(processes)
@@ -2301,6 +2318,12 @@ async function execute(
       "sector_context",
     );
   if (target.kind === "process") return prepareLaunch(deps, row, run, target, context);
+  // A sector's routine runs as its creator only while they still hold the sector, whatever fired it (a held webhook
+  // secret, a schedule set before they were demoted).
+  if (row.sectorId) {
+    const authority = await launchAuthority(db, row, row.createdBy);
+    if (authority) return authorityFailure(authority);
+  }
   const prompt = context
     ? `${row.prompt}${CONTEXT_SEPARATOR}${context.text.slice(0, ROUTINE_CONTEXT_CHARS)}`
     : row.prompt;
@@ -3243,19 +3266,22 @@ async function contextReaches(db: Db, row: RoutineRow, channelId: string): Promi
 }
 
 /**
- * Who sees it and its runs: whoever created it (for a routine in a sector, while they still read the sector); and
- * everyone who reads the target channel or sees the workspace's Drive and debates. A routine that answers in its
- * creator's DM with the agent (`dm`, `conversation`) is the creator's alone. Configuring the workspace doesn't open
+ * Who sees it and its runs: whoever created it (one that starts a sector's process, while they still read the
+ * sector; any other stays theirs to see and stop); and everyone who reads the target channel or sees the
+ * workspace's Drive and debates. A routine that answers in its creator's DM with the agent (`dm`, `conversation`)
+ * is the creator's alone. Configuring the workspace doesn't open
  * another person's DM or a private channel one doesn't read. A routine that starts a process is seen by whoever
  * reads its sector's work (its members, and the admins).
  */
 export async function canSeeRoutine(deps: AppDeps, me: WorkspaceMember, row: RoutineRow): Promise<boolean> {
+  const target = storedTargetOf(row);
   if (
     row.createdBy === me.userId &&
-    (!row.sectorId || (await readsSector(deps.db, me.workspaceId, me.userId, row.sectorId)))
+    (!row.sectorId ||
+      target.kind !== "process" ||
+      (await readsSector(deps.db, me.workspaceId, me.userId, row.sectorId)))
   )
     return true;
-  const target = storedTargetOf(row);
   if (target.kind === "process")
     return (
       can(me.role, "configure") ||
@@ -3378,6 +3404,9 @@ export async function saveRoutine(
   edit: RoutineEdit,
   author: ActorRef,
 ): Promise<RoutineRow> {
+  // An agent's tool can't tell who in the sector asked (or whether anyone did): a sector's routine changes over HTTP.
+  if (row.sectorId && author.type === "agent")
+    throw forbidden("Sector routines cannot be modified by an agent tool");
   const now = deps.now();
   const before = contentOf(row);
   const { content } = edit;
