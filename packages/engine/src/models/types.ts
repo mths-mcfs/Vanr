@@ -102,6 +102,11 @@ export interface ModelRequest {
    * the API's server tool. The pair has to be in `ADVISOR_PAIRS`.
    */
   advisor?: AdvisorSpec;
+  /**
+   * How long the cached prefix (tools + system) lives: `1h` for a prefix reused across gaps longer than 5
+   * minutes (a channel's FAQ), at twice the write price. Absent, the provider's short default.
+   */
+  cacheTtl?: "5m" | "1h";
 }
 
 export interface AdvisorSpec {

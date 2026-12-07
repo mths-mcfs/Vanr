@@ -380,8 +380,24 @@ class StreamAssembler {
   /** The finished message: its blocks as they go back to the API, and its usage. */
   finish(): { blocks: Block[]; usage: Usage } {
     if (this.phase !== "stopped") throw malformed("the stream ended before message_stop");
-    const usage = this.iterations == null ? this.usage : { ...this.usage, iterations: this.iterations };
-    return { blocks: this.blocks, usage: usageOf(usage) };
+    return { blocks: this.blocks, usage: usageOf(this.rawUsage()) };
+  }
+
+  /**
+   * What the API reported so far for a message cut short (an abort, a dropped stream): billed all the
+   * same. Undefined before `message_start` or when the counts do not validate.
+   */
+  seenUsage(): Usage | undefined {
+    if (this.phase === "before") return undefined;
+    try {
+      return usageOf(this.rawUsage());
+    } catch {
+      return undefined;
+    }
+  }
+
+  private rawUsage(): Record<string, unknown> {
+    return this.iterations == null ? this.usage : { ...this.usage, iterations: this.iterations };
   }
 
   private inMessage(type: string) {
@@ -469,7 +485,19 @@ function mapError(err: unknown, usage?: Usage): unknown {
       ? new ModelError("overloaded", err.message, usage)
       : new ModelError("network", err.message, usage);
   }
-  return err;
+  // An abort the SDK did not wrap: still a failure that cost something.
+  return usage ? new ModelError("network", err instanceof Error ? err.message : String(err), usage) : err;
+}
+
+/** The call's usage as ledger iterations, each carrying the call's speed, region and tier. */
+function paidIterations(usage: Usage): UsageIteration[] {
+  const iterations = usage.iterations?.length ? usage.iterations : [{ ...usage, type: "message" }];
+  return iterations.map((it) => ({
+    speed: usage.speed,
+    inferenceGeo: usage.inferenceGeo,
+    serviceTier: usage.serviceTier,
+    ...it,
+  }));
 }
 
 /** The tool definition as it goes over the wire. */
@@ -522,8 +550,15 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
         stream: true,
         model: req.model,
         max_tokens: req.maxTokens,
-        // Tools come before the system prompt: the cache point on the system prompt covers both.
-        system: [{ type: "text", text: req.system, cache_control: { type: "ephemeral" } }],
+        // Tools come before the system prompt: the cache point on the system prompt covers both. A 1 h
+        // prefix may precede the 5 min tail below; the API refuses only the reverse order.
+        system: [
+          {
+            type: "text",
+            text: req.system,
+            cache_control: req.cacheTtl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" },
+          },
+        ],
         tools,
         messages: req.messages.map(toParam),
         // And the conversation history, on the last block.
@@ -534,6 +569,7 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
       for (let attempt = 0; ; attempt++) {
         const assembler = new StreamAssembler();
         let streamed = false;
+        let counted = false;
         try {
           // The raw event stream: the SDK's accumulator would merge events before they could be checked.
           const stream = await client.messages.create(params, options);
@@ -546,15 +582,8 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
             }
           }
           const { blocks, usage } = assembler.finish();
-          const iterations = usage.iterations?.length ? usage.iterations : [{ ...usage, type: "message" }];
-          paid.push(
-            ...iterations.map((it) => ({
-              speed: usage.speed,
-              inferenceGeo: usage.inferenceGeo,
-              serviceTier: usage.serviceTier,
-              ...it,
-            })),
-          );
+          paid.push(...paidIterations(usage));
+          counted = true;
           billedUsage = attempt ? { ...usage, iterations: [...paid] } : usage;
           if (assembler.toolInputError) throw assembler.toolInputError;
           const stop = stopOf(assembler.endedWith);
@@ -566,18 +595,25 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
           yield { type: "turn", content, raw: blocks, stop, usage: billedUsage };
           return;
         } catch (err) {
+          // An attempt cut before its end still bills what its stream already reported.
+          const seen = counted ? undefined : assembler.seenUsage();
+          const spent = seen
+            ? paid.length
+              ? { ...seen, iterations: [...paid, ...paidIterations(seen)] }
+              : seen
+            : billedUsage;
           if (req.signal.aborted || err instanceof ModelError || err instanceof Anthropic.APIError)
-            throw mapError(err, billedUsage);
+            throw mapError(err, spent);
           // With eager_input_streaming, an input that does not parse as JSON rejects the turn. Retries a
           // few times, only if nothing was shown yet (otherwise the streamed text would come out twice).
           if (err instanceof ToolInputJsonError) {
             if (!streamed && attempt < JSON_RETRIES) continue;
-            throw new ModelError("invalid_tool_input", err.message, billedUsage);
+            throw new ModelError("invalid_tool_input", err.message, spent);
           }
           // The SDK could not read the stream itself (an event that is not JSON): a malformed response.
           if (err instanceof Anthropic.AnthropicError)
-            throw new ModelError("invalid_response", err.message, billedUsage);
-          throw new ModelError("network", err instanceof Error ? err.message : String(err), billedUsage);
+            throw new ModelError("invalid_response", err.message, spent);
+          throw new ModelError("network", err instanceof Error ? err.message : String(err), spent);
         }
       }
     },
