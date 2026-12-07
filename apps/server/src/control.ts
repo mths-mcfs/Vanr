@@ -26,6 +26,7 @@ import {
   storeWhere,
   writeInstructions,
 } from "./agent-memory";
+import { lockPrincipal } from "./agents";
 import { cancelJobs } from "./assignments/engine";
 import { BASE_UNDOERS } from "./bases/undo";
 import { canSeeEvent } from "./calendar";
@@ -486,13 +487,19 @@ export function toQuestion(row: QuestionRow): AgentQuestion {
 export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: string, actorUserId: string) {
   const at = deps.now();
   const closed = await deps.db.transaction(async (tx) => {
+    // The Principal Agent role first, then the row: the order of a hand-over (`takePrincipal`), so they never deadlock.
+    await lockPrincipal(tx, workspaceId);
     const [row] = await tx
-      .select({ archivedAt: agents.archivedAt })
+      .select({ archivedAt: agents.archivedAt, isPrimary: agents.isPrimary })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.workspaceId, workspaceId)))
       .for("update");
     if (!row) throw notFound("Agent not found");
-    if (!row.archivedAt) await tx.update(agents).set({ archivedAt: at }).where(eq(agents.id, agentId));
+    // An archived agent is no one's Principal Agent: the archive gives the role up in its own transaction (again on
+    // a repeated archive), so the workspace has none until someone names another.
+    if (!row.archivedAt)
+      await tx.update(agents).set({ archivedAt: at, isPrimary: false }).where(eq(agents.id, agentId));
+    else if (row.isPrimary) await tx.update(agents).set({ isPrimary: false }).where(eq(agents.id, agentId));
     const entry = trailEntry(at, "canceled", "The agent was archived");
     const canceled = await tx
       .update(approvals)

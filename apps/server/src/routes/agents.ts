@@ -45,12 +45,15 @@ import {
   agentChannels,
   agentInWorkspace,
   channelViewer,
+  lockPrincipal,
   monthStart,
+  namesPrincipal,
   outsideAnonymousDebate,
   requireActiveAgent,
   requireAgentEditor,
   requireCredential,
   seesSpend,
+  takePrincipal,
   toAgent,
   toAgentDetail,
 } from "../agents";
@@ -230,6 +233,7 @@ const createInput = z
     appearance: appearance.optional(),
     channelIds: z.array(z.string().min(1).max(64)).max(100).optional(),
     advisor: advisor.optional(),
+    isPrimary: z.boolean().optional(),
   })
   .strict();
 
@@ -245,6 +249,7 @@ const updateInput = z
     budgetPerMonthUsd: agentFields.budgetPerMonthUsd,
     appearance: agentFields.appearance,
     advisor: agentFields.advisor,
+    isPrimary: z.boolean(),
     instructionsReason: z.string().trim().max(500),
   })
   .partial()
@@ -425,6 +430,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     const me = requirePermission(c, "manage_agents");
     const { db, now } = c.get("deps");
     const input = await readJson(c, createInput);
+    if (input.isPrimary && !namesPrincipal(me)) throw forbidden();
     if ((await takenHandles(db, me.workspaceId)).has(input.handle)) {
       throw conflict("agent.handle_taken", "That @ is already in use", { handle: input.handle });
     }
@@ -437,6 +443,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     try {
       row = await withKeysHeld(c.get("deps"), me.workspaceId, async (held) => {
         const { tx } = held;
+        if (input.isPrimary) await lockPrincipal(tx, me.workspaceId);
         await requireCredential(tx, me.workspaceId, input.credentialId);
         const model =
           input.model ??
@@ -489,7 +496,9 @@ export function registerAgents(app: Hono<AppEnv>) {
             .insert(skillGrants)
             .values(autoGranted.map((s) => ({ agentId: id, skillId: s.id, enabled: true })));
         }
-        return created;
+        if (!created || !input.isPrimary) return created;
+        await takePrincipal(tx, me.workspaceId, id);
+        return { ...created, isPrimary: true };
       });
     } catch (err) {
       // Two creations with the same @ at once: the unique index decides.
@@ -527,13 +536,16 @@ export function registerAgents(app: Hono<AppEnv>) {
     requireActiveAgent(row);
     const input = await readJson(c, updateInput);
     // Whoever manages agents changes everything. The owner without that role only touches the appearance and
-    // who may talk to the agent: name, instructions, model, key and budget stay with the workspace.
+    // who may talk to the agent: name, instructions, model, key and budget stay with the workspace. Who may talk to
+    // the Principal Agent is the workspace's too: it acts across every sector.
     if (!can(me.role, "manage_agents")) {
       const restricted = Object.entries(input).filter(
-        ([key, value]) => value !== undefined && key !== "appearance" && key !== "audience",
+        ([key, value]) =>
+          value !== undefined && key !== "appearance" && (key !== "audience" || row.isPrimary),
       );
       if (restricted.length > 0) throw forbidden();
     }
+    if (input.isPrimary !== undefined && !namesPrincipal(me)) throw forbidden();
     await requireMemberIds(db, me.workspaceId, [
       ...(input.ownerUserId ? [input.ownerUserId] : []),
       ...(input.audience?.userIds ?? []),
@@ -546,6 +558,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     // All or nothing: no run starts on the new model with the old budget, and a refused edit leaves nothing behind.
     const updated = await withKeysHeld(deps, me.workspaceId, async (held) => {
       const { tx } = held;
+      if (input.isPrimary !== undefined) await lockPrincipal(tx, me.workspaceId);
       await requireCredential(tx, me.workspaceId, input.credentialId);
       if (model !== row.model || credentialId !== row.credentialId)
         await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model, held);
@@ -572,12 +585,15 @@ export function registerAgents(app: Hono<AppEnv>) {
             ? { budgetPerMonthUsd: input.budgetPerMonthUsd, budgetNotice: null }
             : {}),
           ...(input.appearance !== undefined ? { appearance: input.appearance } : {}),
+          ...(input.isPrimary === false ? { isPrimary: false } : {}),
           updatedAt: now(),
         })
         .where(binds ? samePair(row) : eq(agents.id, row.id))
         .returning();
       if (!saved) throw binds ? pairChanged() : notFound("Agent not found");
-      return saved;
+      if (!input.isPrimary) return saved;
+      await takePrincipal(tx, me.workspaceId, saved.id);
+      return { ...saved, isPrimary: true };
     });
     // Who may talk to the agent changed: whoever no longer may stops watching its browser now.
     if (input.audience !== undefined || input.ownerUserId !== undefined) await recheckLiveViews(deps);
@@ -594,7 +610,8 @@ export function registerAgents(app: Hono<AppEnv>) {
     );
   });
 
-  // Archive: the agent leaves the lists, its runs stop and what they wait on closes; its @ stays reserved.
+  // Archive: the agent leaves the lists, its runs stop and what they wait on closes; its @ stays reserved. An
+  // archived Principal Agent gives the role up (`archiveAgent`).
   app.delete(`${WORKSPACE}/agents/:agentId`, async (c) => {
     const me = requirePermission(c, "manage_agents");
     await archiveAgent(c.get("deps"), me.workspaceId, param(c, "agentId"), me.userId);
@@ -615,6 +632,8 @@ export function registerAgents(app: Hono<AppEnv>) {
     const row = await agentInWorkspace(db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, row);
     requireActiveAgent(row);
+    // Where the Principal Agent answers is the workspace's to decide, not its owner's.
+    if (row.isPrimary && !can(me.role, "manage_agents")) throw forbidden();
     const input = await readJson(
       c,
       z.object({
