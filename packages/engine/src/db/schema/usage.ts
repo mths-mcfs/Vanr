@@ -8,6 +8,7 @@ import { sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -18,6 +19,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { createdAt, ts } from "./columns";
 import type { CredentialRef } from "./json";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 const workspace = () =>
@@ -59,10 +61,19 @@ export const usageLines = pgTable(
     costMicros: micros("cost_micros"),
     priceVersion: text("price_version"),
     at: ts("at").notNull(),
+    /** Sector the call was for. The ledger keeps it: a sector with spend is archived, not deleted. */
+    sectorId: text("sector_id"),
     createdAt: createdAt(),
   },
   (t) => [
     index("usage_lines_workspace_idx").on(t.workspaceId, t.at),
+    // Seed for the sector counter.
+    index("usage_lines_sector_idx").on(t.sectorId, t.at).where(sql`sector_id is not null`),
+    foreignKey({
+      name: "usage_lines_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("restrict"),
     index("usage_lines_agent_idx").on(t.agentId, t.at),
     index("usage_lines_run_idx").on(t.runId),
     // Seed for the channel counter (the month's spend before the counter existed).
@@ -142,11 +153,17 @@ export const gateDecisions = pgTable(
     /** Who resolved the request without a person: an "always allow" rule or the model reviewer. */
     by: text("by", { enum: ["rule", "reviewer"] }),
     ruleId: text("rule_id"),
+    sectorId: text("sector_id"),
     createdAt: createdAt(),
   },
   (t) => [
     index("gate_decisions_workspace_idx").on(t.workspaceId, t.createdAt),
     index("gate_decisions_approval_idx").on(t.approvalId),
     index("gate_decisions_reviewer_idx").on(t.agentId, t.createdAt).where(sql`by = 'reviewer'`),
+    foreignKey({
+      name: "gate_decisions_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("restrict"),
   ],
 );

@@ -41,6 +41,11 @@ export interface ModelCall {
   runId: string | null;
   channelId?: string | null;
   assignmentId?: string | null;
+  /**
+   * Sector the call was for, carried on the generated `UsageLine`. Like `agentId` and `channelId`, it picks
+   * no budget: a sector's cap holds only when the caller passes a `sector` scope in `scopes`.
+   */
+  sectorId?: string | null;
   source: UsageSource;
   model: string;
   usage: Usage;
@@ -78,7 +83,15 @@ export interface UsageLine extends Omit<ModelCall, "usage"> {
  * agent drafts) by the whole month's spend.
  */
 export interface BudgetScope {
-  kind: "agent" | "channel" | "assignment" | "routine_run" | "debate" | "workspace" | "issue_session";
+  kind:
+    | "agent"
+    | "channel"
+    | "assignment"
+    | "routine_run"
+    | "debate"
+    | "workspace"
+    | "issue_session"
+    | "sector";
   id: string;
   limitUsd: number;
   period: "month" | "total";

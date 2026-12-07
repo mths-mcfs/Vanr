@@ -5,12 +5,16 @@
 //   /memories/agent/…      the agent's (read and write)
 //   /memories/you/…        the person who started the run (read and write; only they see it on screen)
 //   /memories/workspace/…  the workspace's (read only; changes by proposal or by an admin)
+// Sector and process precedents are stored memories too, but the model never sees them as a folder.
 import type { MemoryScope } from "@vanr/contract";
 import type { RiskTracker, RunRisk } from "./effects";
 
+/** The stores the memory tool shows as folders. */
+export type VirtualMemoryScope = Extract<MemoryScope, "agent" | "person" | "workspace">;
+
 export const MEMORY_ROOT = "/memories";
 const STORE_DIRS = { agent: "agent", person: "you", workspace: "workspace" } as const satisfies Record<
-  MemoryScope,
+  VirtualMemoryScope,
   string
 >;
 
@@ -28,7 +32,7 @@ export type MemoryPath =
   /** `/memories` (`view` only). */
   | { kind: "root" }
   /** A store's folder or a folder inside it (empty `path` = the store's root). */
-  | { kind: "store"; scope: MemoryScope; path: string };
+  | { kind: "store"; scope: VirtualMemoryScope; path: string };
 
 export class MemoryPathError extends Error {}
 
@@ -48,7 +52,7 @@ export function parseMemoryPath(raw: string): MemoryPath {
     throw new MemoryPathError(`The path ${raw} must be inside ${MEMORY_ROOT}`);
   const parts = trimmed.slice(MEMORY_ROOT.length + 1).split("/");
   const [dir, ...rest] = parts;
-  const scope = (Object.keys(STORE_DIRS) as MemoryScope[]).find((s) => STORE_DIRS[s] === dir);
+  const scope = (Object.keys(STORE_DIRS) as VirtualMemoryScope[]).find((s) => STORE_DIRS[s] === dir);
   if (!scope)
     throw new MemoryPathError(
       `The path ${raw} must start with ${MEMORY_ROOT}/agent, ${MEMORY_ROOT}/you or ${MEMORY_ROOT}/workspace`,
@@ -61,9 +65,14 @@ export function parseMemoryPath(raw: string): MemoryPath {
   return { kind: "store", scope, path: rest.join("/") };
 }
 
-/** Path the model sees for a store item. */
-export const virtualPath = (scope: MemoryScope, path: string) =>
-  path ? `${MEMORY_ROOT}/${STORE_DIRS[scope]}/${path}` : `${MEMORY_ROOT}/${STORE_DIRS[scope]}`;
+export const isVirtualMemoryScope = (scope: MemoryScope): scope is VirtualMemoryScope => scope in STORE_DIRS;
+
+/** Path the model sees for a store item. Sector and process stores have none: asking for one throws. */
+export function virtualPath(scope: MemoryScope, path: string): string {
+  if (!isVirtualMemoryScope(scope))
+    throw new MemoryPathError(`The ${scope} store has no path in ${MEMORY_ROOT}`);
+  return path ? `${MEMORY_ROOT}/${STORE_DIRS[scope]}/${path}` : `${MEMORY_ROOT}/${STORE_DIRS[scope]}`;
+}
 
 /** Short note from `remember` (no file): shows in the tree as `remembered/<id>.md`. */
 export const rememberedPath = (id: string) => `remembered/${id}.md`;

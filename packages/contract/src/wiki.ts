@@ -2,10 +2,41 @@
 
 import type { ActorRef } from "./common.ts";
 
+/** `policy`: a rule Business CI checks actions against; `faq_external`: compiled for customer channels. */
+export type WikiDocKind = "doc" | "faq_external" | "policy";
+
+/** Promoting a draft to `official` runs the wiki CI. */
+export type WikiDocStatus = "archived" | "draft" | "official";
+
+/** Machine-checkable limits of a `policy` page (`{ "discountMaxPct": 15 }`). */
+export type WikiPolicySpec = Record<string, unknown>;
+
+export type KnowledgeWatcherStatus = "active" | "archived" | "paused";
+
+/** Watches a premise of the wiki against a Base query; a broken condition raises `knowledge.premise_challenged`. */
+export interface KnowledgeWatcher {
+  id: string;
+  assertion: Record<string, unknown>;
+  createdAt: string;
+  createdBy: ActorRef;
+  databaseId: string;
+  fireCount: number;
+  lastCheckedAt: string | null;
+  lastFiredAt: string | null;
+  name: string;
+  pageId: string | null;
+  query: Record<string, unknown>;
+  sectorId: string | null;
+  status: KnowledgeWatcherStatus;
+  updatedAt: string;
+}
+
 export interface WikiPageSummary {
   /** How an agent changes the page: directly or through a proposal a person reviews. */
   agentEdits: "direct" | "propose";
   altTitles: string[];
+  docKind?: WikiDocKind;
+  docStatus?: WikiDocStatus;
   excerpt: string;
   folder: string;
   locked: boolean;
@@ -14,6 +45,8 @@ export interface WikiPageSummary {
   props: Record<string, unknown>;
   /** Only some people, agents or a channel's readers read it (the padlock in the tree). */
   restricted: boolean;
+  /** Sector the page belongs to; null = global to the workspace. */
+  sectorId?: string | null;
   slug: string;
   sourceType: "obsidian" | null;
   tags: string[];

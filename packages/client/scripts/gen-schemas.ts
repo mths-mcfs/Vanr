@@ -34,7 +34,8 @@ interface Decl {
   bases: string[];
 }
 
-const SKIP = new Set(["index.ts", "permissions.ts"]);
+// `ports.ts` holds in-process service interfaces (methods), never a wire type.
+const SKIP = new Set(["index.ts", "permissions.ts", "ports.ts"]);
 /**
  * Optional fields of these types read an unknown value as absent (`s.lenient`): the server may store or
  * send a value a client release doesn't know yet, and one agent's look must not break a whole list.

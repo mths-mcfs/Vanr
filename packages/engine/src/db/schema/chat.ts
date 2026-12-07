@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
   boolean,
   doublePrecision,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -11,6 +12,7 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { createdAt, ts } from "./columns";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 export const channels = pgTable(
@@ -37,8 +39,15 @@ export const channels = pgTable(
     budgetPerMonthUsd: doublePrecision("budget_per_month_usd"),
     /** Last channel spend warning (`75:2026-10`, `90:…`, `exhausted:…`): one of each per month. */
     budgetNotice: text("budget_notice"),
+    /** Sector the channel belongs to (its exception chat). */
+    sectorId: text("sector_id"),
   },
   (t) => [
+    foreignKey({
+      name: "channels_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
     // An archived channel lets go of its name: a new one may take it, and restoring it then asks for another.
     uniqueIndex("channels_name_uq")
       .on(t.workspaceId, t.name)

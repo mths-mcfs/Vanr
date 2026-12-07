@@ -308,4 +308,20 @@ describe("estimate before the call", () => {
     expect(ok.length).toBe(Math.floor(1 / est));
     expect(ok.length * est).toBeLessThanOrEqual(1);
   });
+
+  test("a sector's cap holds on its own: another sector's spend does not count toward it", async () => {
+    const ledger = memoryLedger(PRICES);
+    const sales = { kind: "sector" as const, id: "sec_sales", limitUsd: 1, period: "month" as const };
+    const finance = { kind: "sector" as const, id: "sec_finance", limitUsd: 1, period: "month" as const };
+    const first = await ledger.reserve({ workspaceId: "o", scopes: [sales], estimateUsd: 0.75, at });
+    expect(first.ok).toBe(true);
+    expect(await ledger.reserve({ workspaceId: "o", scopes: [sales], estimateUsd: 0.5, at })).toMatchObject({
+      ok: false,
+      scope: sales,
+      reservedUsd: 0.75,
+    });
+    expect((await ledger.reserve({ workspaceId: "o", scopes: [finance], estimateUsd: 0.5, at })).ok).toBe(
+      true,
+    );
+  });
 });

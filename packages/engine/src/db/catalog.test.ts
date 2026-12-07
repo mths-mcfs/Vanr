@@ -22,6 +22,7 @@ import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.j
 import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
 import memoryBitemporalAndArchives from "./fixtures/catalog-memory-bitemporal-and-archives.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
+import postBotsCore from "./fixtures/catalog-post-bots-core.json";
 import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
 import secureRunnerP1 from "./fixtures/catalog-secure-runner-p1.json";
@@ -105,6 +106,7 @@ const additions: Partial<Catalog>[] = [
   memoryBitemporalAndArchives,
   atendimentoBridges,
   durableHardening,
+  postBotsCore,
 ];
 
 const sections = [
@@ -545,6 +547,337 @@ describe("the migrations", () => {
           would_do: [{ tool: "create_issue", title: "Open", effect: "K1", decision: "allow" }],
         },
       ]);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0019 adds sectors and processes additively, keeps tenants and sectors apart, and keeps history on delete", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+          "--> statement-breakpoint",
+        ))
+          if (st.trim()) await pg.exec(st);
+      };
+      const target = tags.find((t) => t.startsWith("0019_")) ?? "";
+      expect(target).toStartWith("0019_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values
+          ('ag1', 'w1', 'Lia', 'lia', 'm', 'u1', '{}'), ('ag2', 'w1', 'Max', 'max', 'm', 'u1', '{}'),
+          ('agx', 'w2', 'Rui', 'rui', 'm', 'u2', '{}');
+        insert into memories (id, workspace_id, agent_id, scope, path, text) values
+          ('mem_old', 'w1', 'ag1', 'agent', 'notes.md', 'x'), ('mem_old2', 'w1', 'ag1', 'agent', 'more.md', 'y');
+        insert into memories (id, workspace_id, scope, path, text) values ('mem_ws', 'w1', 'workspace', 'w.md', 'w');
+        -- Before 0019 nothing kept a successor in its store: this legacy link must survive the upgrade.
+        update memories set archived = true, superseded_by = 'mem_ws' where id = 'mem_old';
+        insert into knowledge_pages (id, workspace_id, slug, title, updated_by) values
+          ('pg_old', 'w1', 'old', 'Old', '{"type":"person","id":"u1"}');
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash) values
+          ('eb_old', 'w1', 'whatsapp', 'uazapi', 'Old', 's', 'h');`);
+      await run(target);
+      // Rows from before 0019 keep working with the new columns at their defaults.
+      expect((await pg.query("select is_primary from agents where id = 'ag1'")).rows).toEqual([
+        { is_primary: false },
+      ]);
+      expect(
+        (await pg.query("select doc_kind, doc_status, sector_id from knowledge_pages where id = 'pg_old'"))
+          .rows,
+      ).toEqual([{ doc_kind: "doc", doc_status: "draft", sector_id: null }]);
+      expect(
+        (
+          await pg.query(
+            "select sector_id, intake_process_id, desk_config_json from external_bridges where id = 'eb_old'",
+          )
+        ).rows,
+      ).toEqual([{ sector_id: null, intake_process_id: null, desk_config_json: {} }]);
+      expect((await pg.query("select superseded_by from memories where id = 'mem_old'")).rows).toEqual([
+        { superseded_by: "mem_ws" },
+      ]);
+      await pg.exec("update memories set superseded_by = 'mem_old2' where id = 'mem_old'");
+      await pg.exec(`
+        insert into sectors (id, workspace_id, name, slug) values
+          ('sec_a', 'w1', 'Sales', 'sales'), ('sec_b', 'w1', 'Finance', 'finance'), ('sec_c', 'w1', 'Desk', 'desk'),
+          ('sec_x', 'w2', 'Other', 'other');
+        insert into processes (id, workspace_id, sector_id, name) values
+          ('proc_a1', 'w1', 'sec_a', 'Quote'), ('proc_a2', 'w1', 'sec_a', 'Follow-up'),
+          ('proc_b1', 'w1', 'sec_b', 'Invoice'), ('proc_c1', 'w1', 'sec_c', 'Intake'),
+          ('proc_c2', 'w1', 'sec_c', 'Triage'), ('proc_x1', 'w2', 'sec_x', 'Elsewhere');
+        insert into process_versions (id, workspace_id, process_id, n, spec_json, spec_hash, author) values
+          ('pv_a1', 'w1', 'proc_a1', 1, '{}', 'h', '{"type":"person","id":"u1"}'),
+          ('pv_b1', 'w1', 'proc_b1', 1, '{}', 'h', '{"type":"person","id":"u1"}');
+        insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger) values
+          ('pr_a', 'w1', 'sec_a', 'proc_a1', 1, 'manual'), ('pr_b', 'w1', 'sec_b', 'proc_b1', 1, 'manual');
+        insert into runs (id, workspace_id, agent_id, model) values ('run_x', 'w2', 'agx', 'm');
+        insert into runs (id, workspace_id, agent_id, model, sector_id, process_run_id) values
+          ('run_a', 'w1', 'ag1', 'm', 'sec_a', 'pr_a'), ('run_b', 'w1', 'ag2', 'm', 'sec_b', 'pr_b');
+        insert into decision_items (id, workspace_id, kind, title) values ('di_x', 'w2', 'process_ask', 'Elsewhere');
+        insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k1', 'w1', 'process_ask', 'K', 'k');
+        insert into decision_items (id, workspace_id, sector_id, process_run_id, kind, title) values
+          ('di_a', 'w1', 'sec_a', 'pr_a', 'process_ask', 'Discount?'), ('di_b', 'w1', 'sec_b', 'pr_b', 'process_ask', 'Refund?');
+        insert into usage_lines (id, workspace_id, sector_id, source, model, at) values ('ul_a', 'w1', 'sec_a', 'message', 'm', now());
+        insert into gate_decisions (id, workspace_id, sector_id, agent_id, tool, effect, decision) values
+          ('gd_a', 'w1', 'sec_a', 'ag1', 't', 'K0', 'allow');
+        insert into process_run_steps (id, workspace_id, run_id, step_id, kind, agent_run_id, decision_item_id) values
+          ('st_a', 'w1', 'pr_a', 's1', 'agent_task', 'run_a', 'di_a');
+        update agents set is_primary = true where id = 'ag1';
+        update external_bridges set sector_id = 'sec_c', intake_process_id = 'proc_c1' where id = 'eb_old';
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, sector_id, intake_process_id) values
+          ('eb_2', 'w1', 'whatsapp', 'uazapi', 'Two', 's', 'h2', 'sec_c', 'proc_c2');
+        insert into memories (id, workspace_id, scope, sector_id, process_id, path, text) values
+          ('mem_s', 'w1', 'sector', 'sec_a', null, 'rules.md', 'sector rule'),
+          ('mem_sb', 'w1', 'sector', 'sec_b', null, 'rules.md', 'other sector rule'),
+          ('mem_p1', 'w1', 'process', 'sec_a', 'proc_a1', 'precedent.md', 'a1'),
+          ('mem_p2', 'w1', 'process', 'sec_a', 'proc_a2', 'precedent.md', 'a2');
+        insert into memories (id, workspace_id, scope, sector_id, process_id, path, text, archived) values
+          ('mem_p1_old', 'w1', 'process', 'sec_a', 'proc_a1', 'precedent.md', 'old', true),
+          ('mem_s_old', 'w1', 'sector', 'sec_a', null, 'rules.md', 'old rule', true);
+        insert into memories (id, workspace_id, scope, path, text) values ('mem_x', 'w2', 'workspace', 'x.md', 'x');
+        update memories set superseded_by = 'mem_p1' where id = 'mem_p1_old';
+        insert into sectors (id, workspace_id, name, slug) values
+          ('sec_e', 'w1', 'Events', 'events'), ('sec_p', 'w1', 'Policies', 'policies');
+        insert into knowledge_pages (id, workspace_id, slug, title, updated_by, doc_kind, doc_status, sector_id) values
+          ('pg_policy', 'w1', 'discounts', 'Discounts', '{"type":"person","id":"u1"}', 'policy', 'official', 'sec_p');
+        insert into domain_events (id, workspace_id, sector_id, type) values ('evt_1', 'w1', 'sec_e', 'base.row_updated');
+        insert into sectors (id, workspace_id, name, slug) values ('sec_r', 'w1', 'Ran', 'ran');
+        insert into processes (id, workspace_id, sector_id, name) values ('proc_r1', 'w1', 'sec_r', 'Done');
+        insert into process_versions (id, workspace_id, process_id, n, spec_json, spec_hash, author) values
+          ('pv_r1', 'w1', 'proc_r1', 1, '{}', 'h', '{"type":"person","id":"u1"}');
+        insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger, status) values
+          ('pr_r', 'w1', 'sec_r', 'proc_r1', 1, 'manual', 'succeeded');
+        insert into process_run_steps (id, workspace_id, run_id, step_id, kind, status) values
+          ('st_r', 'w1', 'pr_r', 's1', 'deterministic_code', 'succeeded');`);
+      for (const [constraint, statement] of [
+        // One primary agent per workspace, archived or not.
+        ["agents_primary_uq", "update agents set is_primary = true where id = 'ag2'"],
+        // A duplicate active path in one process, or in one sector.
+        [
+          "memories_process_path_uq",
+          "insert into memories (id, workspace_id, scope, sector_id, process_id, path, text) values ('m1', 'w1', 'process', 'sec_a', 'proc_a1', 'precedent.md', 'dup')",
+        ],
+        [
+          "memories_sector_path_uq",
+          "insert into memories (id, workspace_id, scope, sector_id, path, text) values ('m2', 'w1', 'sector', 'sec_a', 'rules.md', 'dup')",
+        ],
+        // The owner columns must match the scope.
+        [
+          "memories_scope_owner_chk",
+          "insert into memories (id, workspace_id, scope, sector_id, text) values ('m3', 'w1', 'process', 'sec_a', 'no process')",
+        ],
+        [
+          "memories_scope_owner_chk",
+          "insert into memories (id, workspace_id, agent_id, scope, sector_id, text) values ('m4', 'w1', 'ag1', 'agent', 'sec_a', 'agent in a sector')",
+        ],
+        [
+          "memories_scope_owner_chk",
+          "insert into memories (id, workspace_id, agent_id, scope, sector_id, text) values ('m5', 'w1', 'ag1', 'sector', 'sec_a', 'sector with an agent')",
+        ],
+        [
+          "memories_scope_owner_chk",
+          "insert into memories (id, workspace_id, scope, text) values ('m6', 'w1', 'nowhere', 'unknown scope')",
+        ],
+        // A process of another sector, or a sector of another workspace.
+        [
+          "memories_process_sector_fk",
+          "insert into memories (id, workspace_id, scope, sector_id, process_id, text) values ('m7', 'w1', 'process', 'sec_b', 'proc_a1', 'wrong sector')",
+        ],
+        [
+          "memories_sector_tenant_fk",
+          "insert into memories (id, workspace_id, scope, sector_id, text) values ('m8', 'w1', 'sector', 'sec_x', 'other workspace')",
+        ],
+        // A precedent's successor in another store, sector, process or workspace.
+        [
+          "memories_superseded_sector_scope_fk",
+          "update memories set superseded_by = 'mem_ws' where id = 'mem_p1_old'",
+        ],
+        [
+          "memories_superseded_sector_scope_fk",
+          "update memories set superseded_by = 'mem_p1' where id = 'mem_s_old'",
+        ],
+        [
+          "memories_superseded_sector_scope_fk",
+          "update memories set superseded_by = 'mem_sb' where id = 'mem_s_old'",
+        ],
+        [
+          "memories_superseded_sector_scope_fk",
+          "update memories set superseded_by = 'mem_x' where id = 'mem_s_old'",
+        ],
+        [
+          "memories_superseded_process_fk",
+          "update memories set superseded_by = 'mem_p2' where id = 'mem_p1_old'",
+        ],
+        // An intake process of another sector of the same workspace, or of another workspace.
+        [
+          "external_bridges_intake_process_fk",
+          "update external_bridges set intake_process_id = 'proc_b1' where id = 'eb_2'",
+        ],
+        [
+          "external_bridges_intake_process_tenant_fk",
+          "update external_bridges set sector_id = null, intake_process_id = 'proc_x1' where id = 'eb_2'",
+        ],
+        [
+          "external_bridges_sector_tenant_fk",
+          "update external_bridges set sector_id = 'sec_x' where id = 'eb_2'",
+        ],
+        // A process run starts from a published version of its process, in the process's sector.
+        [
+          "process_runs_version_fk",
+          "insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger) values ('pr1', 'w1', 'sec_a', 'proc_a2', 1, 'manual')",
+        ],
+        // A step's agent run and decision belong to the step's own process run, in its workspace.
+        [
+          "process_run_steps_agent_run_tenant_fk",
+          "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, agent_run_id) values ('st1', 'w1', 'pr_a', 's2', 'agent_task', 'run_x')",
+        ],
+        [
+          "process_run_steps_agent_run_tenant_fk",
+          "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, agent_run_id) values ('st3', 'w1', 'pr_a', 's4', 'agent_task', 'run_b')",
+        ],
+        [
+          "process_run_steps_decision_tenant_fk",
+          "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, decision_item_id) values ('st2', 'w1', 'pr_a', 's3', 'wait_decision', 'di_x')",
+        ],
+        [
+          "process_run_steps_decision_tenant_fk",
+          "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, decision_item_id) values ('st4', 'w1', 'pr_a', 's5', 'wait_decision', 'di_b')",
+        ],
+        // One pending item per key.
+        [
+          "decision_items_dedupe_uq",
+          "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k2', 'w1', 'process_ask', 'K', 'k')",
+        ],
+        // A run or an item linked to a process run is in that run's sector.
+        [
+          "runs_process_run_sector_fk",
+          "insert into runs (id, workspace_id, agent_id, model, sector_id, process_run_id) values ('r1', 'w1', 'ag2', 'm', 'sec_a', 'pr_b')",
+        ],
+        [
+          "runs_process_run_sector_chk",
+          "insert into runs (id, workspace_id, agent_id, model, process_run_id) values ('r2', 'w1', 'ag2', 'm', 'pr_b')",
+        ],
+        [
+          "decision_items_process_run_sector_fk",
+          "insert into decision_items (id, workspace_id, sector_id, process_run_id, kind, title) values ('d1', 'w1', 'sec_a', 'pr_b', 'process_ask', 'T')",
+        ],
+        [
+          "decision_items_process_run_sector_chk",
+          "insert into decision_items (id, workspace_id, process_run_id, kind, title) values ('d2', 'w1', 'pr_b', 'process_ask', 'T')",
+        ],
+        // An approval item needs its approval.
+        [
+          "decision_items_approval_chk",
+          "insert into decision_items (id, workspace_id, kind, title) values ('d3', 'w1', 'action_approval', 'Send')",
+        ],
+        // Spend and gate decisions stay in their own workspace's sectors.
+        [
+          "usage_lines_sector_tenant_fk",
+          "insert into usage_lines (id, workspace_id, sector_id, source, model, at) values ('ul1', 'w1', 'sec_x', 'message', 'm', now())",
+        ],
+        [
+          "gate_decisions_sector_tenant_fk",
+          "insert into gate_decisions (id, workspace_id, sector_id, agent_id, tool, effect, decision) values ('gd1', 'w1', 'sec_x', 'ag1', 't', 'K0', 'allow')",
+        ],
+        // History keeps its owner: a sector or process with precedents, policies or events is archived, not deleted.
+        ["memories_process_sector_fk", "delete from processes where id = 'proc_a2'"],
+        ["knowledge_pages_sector_tenant_fk", "delete from sectors where id = 'sec_p'"],
+        ["domain_events_sector_tenant_fk", "delete from sectors where id = 'sec_e'"],
+        ["process_runs_process_sector_fk", "delete from sectors where id = 'sec_r'"],
+        ["process_runs_process_sector_fk", "delete from processes where id = 'proc_r1'"],
+      ] as const) {
+        await expect(pg.exec(statement)).rejects.toMatchObject({ constraint });
+      }
+      await expect(pg.exec("delete from sectors where id = 'sec_a'")).rejects.toThrow();
+      expect(
+        (await pg.query("select count(*)::int as n from memories where sector_id = 'sec_a'")).rows,
+      ).toEqual([{ n: 5 }]);
+      // Once the item is settled, the key can queue a new one.
+      await pg.exec("update decision_items set status = 'resolved' where id = 'di_k1'");
+      await pg.exec(
+        "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k2', 'w1', 'process_ask', 'K', 'k')",
+      );
+      await expect(
+        pg.exec(
+          "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k3', 'w1', 'process_ask', 'K', 'k')",
+        ),
+      ).rejects.toMatchObject({ constraint: "decision_items_dedupe_uq" });
+      // Deleting a step's decision or agent run clears only that link: the step keeps its run.
+      await pg.exec("delete from decision_items where id = 'di_a'");
+      await pg.exec("delete from runs where id = 'run_a'");
+      expect(
+        (
+          await pg.query(
+            "select workspace_id, run_id, agent_run_id, decision_item_id from process_run_steps where id = 'st_a'",
+          )
+        ).rows,
+      ).toEqual([{ workspace_id: "w1", run_id: "pr_a", agent_run_id: null, decision_item_id: null }]);
+      // Handing the primary role over: clear the archived one's flag first.
+      await pg.exec("update agents set archived_at = now() where id = 'ag1'");
+      await expect(pg.exec("update agents set is_primary = true where id = 'ag2'")).rejects.toMatchObject({
+        constraint: "agents_primary_uq",
+      });
+      await pg.exec("update agents set is_primary = false where id = 'ag1'");
+      await pg.exec("update agents set is_primary = true where id = 'ag2'");
+      // Deleting a process clears only the bridge's intake; deleting a sector clears only the bridge's sector.
+      await pg.exec("delete from processes where id = 'proc_c2'");
+      expect(
+        (
+          await pg.query(
+            "select workspace_id, sector_id, intake_process_id from external_bridges where id = 'eb_2'",
+          )
+        ).rows,
+      ).toEqual([{ workspace_id: "w1", sector_id: "sec_c", intake_process_id: null }]);
+      await pg.exec("delete from sectors where id = 'sec_c'");
+      expect(
+        (
+          await pg.query(
+            "select id, workspace_id, sector_id, intake_process_id from external_bridges where workspace_id = 'w1' order by id",
+          )
+        ).rows,
+      ).toEqual([
+        { id: "eb_2", workspace_id: "w1", sector_id: null, intake_process_id: null },
+        { id: "eb_old", workspace_id: "w1", sector_id: null, intake_process_id: null },
+      ]);
+      // Deleting the workspace still takes everything with it, whatever order its cascades fire in. Postgres fires
+      // them by trigger name, which follows the constraint's OID; recreating the history tables' links makes them
+      // fire after the sectors' and processes' (a dump and restore can do the same). The restrict checks wait for
+      // the end of the statement, when the history rows are already gone.
+      const history = [
+        "decision_items",
+        "domain_events",
+        "process_runs",
+        "memories",
+        "runs",
+        "knowledge_pages",
+        "gate_decisions",
+        "usage_lines",
+      ];
+      for (const table of history) {
+        const fk = `${table}_workspace_id_workspaces_id_fk`;
+        const { rows } = await pg.query<{ def: string }>(
+          "select pg_get_constraintdef(oid) as def from pg_constraint where conname = $1",
+          [fk],
+        );
+        await pg.exec(
+          `alter table ${table} drop constraint ${fk}; alter table ${table} add constraint ${fk} ${rows[0]?.def}`,
+        );
+      }
+      const fired = (
+        await pg.query<{ table: string }>(
+          `select c.conrelid::regclass::text as table from pg_trigger t join pg_constraint c on c.oid = t.tgconstraint
+           where t.tgrelid = 'workspaces'::regclass and t.tgfoid = '"RI_FKey_cascade_del"'::regproc order by t.tgname`,
+        )
+      ).rows.map((r) => r.table);
+      expect(Math.min(...history.map((t) => fired.indexOf(t)))).toBeGreaterThan(
+        Math.max(fired.indexOf("sectors"), fired.indexOf("processes")),
+      );
+      await pg.exec("delete from workspaces where id = 'w1'");
+      for (const table of ["sectors", "processes", "process_run_steps", ...history])
+        expect((await pg.query(`select 1 from ${table} where workspace_id = 'w1'`)).rows).toHaveLength(0);
     } finally {
       await pg.close();
     }

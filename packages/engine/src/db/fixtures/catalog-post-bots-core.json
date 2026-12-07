@@ -1,0 +1,2759 @@
+{
+  "tables": [
+    "decision_items",
+    "domain_events",
+    "knowledge_watchers",
+    "process_run_steps",
+    "process_runs",
+    "process_versions",
+    "processes",
+    "sector_grants",
+    "sector_members",
+    "sectors"
+  ],
+  "columns": [
+    {
+      "table": "agents",
+      "name": "is_primary",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "approvals",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "channels",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "db_databases",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "approval_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "created_by",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "dedupe_key",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "due_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "effect",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "payload_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "process_run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "resolution_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "resolved_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "resolved_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'pending'::text",
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "subject_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "subject_kind",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "summary",
+      "type": "text",
+      "notNull": true,
+      "default": "''::text",
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "title",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "decision_items",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "actor",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "attempts",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "available_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "claimed_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "claimed_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "dedupe_key",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "delivered_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "delivered_to",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "last_error",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "occurred_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "payload_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "source",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'pending'::text",
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "subject_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "subject_kind",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "type",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "untrusted",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "domain_events",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_bridges",
+      "name": "desk_config_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "external_bridges",
+      "name": "intake_process_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_bridges",
+      "name": "outbound_persona_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_bridges",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "gate_decisions",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "doc_kind",
+      "type": "text",
+      "notNull": true,
+      "default": "'doc'::text",
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "doc_status",
+      "type": "text",
+      "notNull": true,
+      "default": "'draft'::text",
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "policy_spec_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "assertion_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "created_by",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "database_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "fire_count",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "last_checked_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "last_fired_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "last_value_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "page_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "query_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'active'::text",
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memories",
+      "name": "process_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "memories",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "agent_run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "attempt",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "cost_usd",
+      "type": "double precision",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "decision_item_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "effect_key",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "error",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "finished_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "input_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "output_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "run_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "started_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'pending'::text",
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "step_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_run_steps",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "cost_usd",
+      "type": "double precision",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "dedupe_key",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "error",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "error_code",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "finished_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "input_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "mode",
+      "type": "text",
+      "notNull": true,
+      "default": "'live'::text",
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "output_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "process_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "routine_execution_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "routine_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "source_event_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "started_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "started_by",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'queued'::text",
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "trigger",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "version",
+      "type": "integer",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "wait_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "wait_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "workflow_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_runs",
+      "name": "would_do",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "author",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "n",
+      "type": "integer",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "note",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "process_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "restored_from",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "spec_hash",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "spec_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_versions",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "created_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "description",
+      "type": "text",
+      "notNull": true,
+      "default": "''::text",
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "draft_spec_json",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "paused_reason",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'draft'::text",
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "version",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "processes",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routines",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "runs",
+      "name": "process_run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "runs",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "created_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "mode",
+      "type": "text",
+      "notNull": true,
+      "default": "'use'::text",
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "resource_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "resource_kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "revoked_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "revoked_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_members",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "sector_members",
+      "name": "role",
+      "type": "text",
+      "notNull": true,
+      "default": "'member'::text",
+      "collation": null
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_members",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_members",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "archived_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "budget_notice",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "budget_per_month_usd",
+      "type": "double precision",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "created_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "description",
+      "type": "text",
+      "notNull": true,
+      "default": "''::text",
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "paused_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "paused_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "paused_reason",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "policy_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "slug",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'active'::text",
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "usage_lines",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "agents",
+      "name": "agents_is_primary_not_null",
+      "type": "n",
+      "definition": "NOT NULL is_primary"
+    },
+    {
+      "table": "approvals",
+      "name": "approvals_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "approvals",
+      "name": "approvals_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "channels",
+      "name": "channels_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "db_databases",
+      "name": "db_databases_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "db_databases",
+      "name": "db_databases_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_approval_chk",
+      "type": "c",
+      "definition": "CHECK (((kind <> 'action_approval'::text) OR (approval_id IS NOT NULL)))"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_approval_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, approval_id) REFERENCES approvals(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((kind = ANY (ARRAY['action_approval'::text, 'knowledge_gap'::text, 'wiki_promote_conflict'::text, 'cross_sector_debate'::text, 'premise_challenged'::text, 'process_ask'::text, 'desk_handoff'::text])))"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL kind"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_payload_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL payload_json"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_process_run_sector_chk",
+      "type": "c",
+      "definition": "CHECK (((process_run_id IS NULL) OR (sector_id IS NOT NULL)))"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_process_run_sector_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_run_id) REFERENCES process_runs(workspace_id, sector_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'resolved'::text, 'dismissed'::text, 'expired'::text, 'canceled'::text])))"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_summary_not_null",
+      "type": "n",
+      "definition": "NOT NULL summary"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_title_not_null",
+      "type": "n",
+      "definition": "NOT NULL title"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_run_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, process_run_id, id)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_attempts_not_null",
+      "type": "n",
+      "definition": "NOT NULL attempts"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_available_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL available_at"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_delivered_to_not_null",
+      "type": "n",
+      "definition": "NOT NULL delivered_to"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_occurred_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL occurred_at"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_payload_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL payload_json"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'delivered'::text, 'dead'::text])))"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_type_not_null",
+      "type": "n",
+      "definition": "NOT NULL type"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_untrusted_not_null",
+      "type": "n",
+      "definition": "NOT NULL untrusted"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "external_bridges",
+      "name": "external_bridges_desk_config_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL desk_config_json"
+    },
+    {
+      "table": "external_bridges",
+      "name": "external_bridges_intake_process_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, intake_process_id) REFERENCES processes(workspace_id, sector_id, id) ON DELETE SET NULL (intake_process_id)"
+    },
+    {
+      "table": "external_bridges",
+      "name": "external_bridges_intake_process_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, intake_process_id) REFERENCES processes(workspace_id, id) ON DELETE SET NULL (intake_process_id)"
+    },
+    {
+      "table": "external_bridges",
+      "name": "external_bridges_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "gate_decisions",
+      "name": "gate_decisions_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_doc_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((doc_kind = ANY (ARRAY['doc'::text, 'policy'::text, 'faq_external'::text])))"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_doc_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL doc_kind"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_doc_status_chk",
+      "type": "c",
+      "definition": "CHECK ((doc_status = ANY (ARRAY['draft'::text, 'official'::text, 'archived'::text])))"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_doc_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL doc_status"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_assertion_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL assertion_json"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_created_by_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_by"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_database_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL database_id"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_database_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, database_id) REFERENCES db_databases(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_fire_count_not_null",
+      "type": "n",
+      "definition": "NOT NULL fire_count"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_page_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, page_id) REFERENCES knowledge_pages(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_query_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL query_json"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'archived'::text])))"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "memories",
+      "name": "memories_process_sector_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_id) REFERENCES processes(workspace_id, sector_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "memories",
+      "name": "memories_scope_owner_chk",
+      "type": "c",
+      "definition": "CHECK ((((scope = ANY (ARRAY['agent'::text, 'person'::text, 'workspace'::text])) AND (sector_id IS NULL) AND (process_id IS NULL)) OR ((scope = 'sector'::text) AND (sector_id IS NOT NULL) AND (process_id IS NULL) AND (agent_id IS NULL) AND (owner_user_id IS NULL)) OR ((scope = 'process'::text) AND (sector_id IS NOT NULL) AND (process_id IS NOT NULL) AND (agent_id IS NULL) AND (owner_user_id IS NULL))))"
+    },
+    {
+      "table": "memories",
+      "name": "memories_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "memories",
+      "name": "memories_superseded_process_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, process_id, superseded_by) REFERENCES memories(workspace_id, process_id, id) ON DELETE SET NULL (superseded_by)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_superseded_sector_scope_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, scope, superseded_by) REFERENCES memories(workspace_id, sector_id, scope, id) ON DELETE SET NULL (superseded_by)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_process_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, process_id, id)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_sector_scope_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, sector_id, scope, id)"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_agent_run_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, run_id, agent_run_id) REFERENCES runs(workspace_id, process_run_id, id) ON DELETE SET NULL (agent_run_id)"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_attempt_not_null",
+      "type": "n",
+      "definition": "NOT NULL attempt"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_cost_usd_not_null",
+      "type": "n",
+      "definition": "NOT NULL cost_usd"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_decision_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, run_id, decision_item_id) REFERENCES decision_items(workspace_id, process_run_id, id) ON DELETE SET NULL (decision_item_id)"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL kind"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_run_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL run_id"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_run_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, run_id) REFERENCES process_runs(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'running'::text, 'waiting'::text, 'succeeded'::text, 'failed'::text, 'skipped'::text, 'canceled'::text])))"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_step_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL step_id"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_cost_usd_not_null",
+      "type": "n",
+      "definition": "NOT NULL cost_usd"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_input_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL input_json"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_mode_chk",
+      "type": "c",
+      "definition": "CHECK ((mode = ANY (ARRAY['live'::text, 'dry_run'::text])))"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_mode_not_null",
+      "type": "n",
+      "definition": "NOT NULL mode"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_process_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL process_id"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_process_sector_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_id) REFERENCES processes(workspace_id, sector_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_sector_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL sector_id"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'waiting'::text, 'paused'::text, 'succeeded'::text, 'failed'::text, 'canceled'::text])))"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_trigger_chk",
+      "type": "c",
+      "definition": "CHECK ((trigger = ANY (ARRAY['manual'::text, 'routine'::text, 'event'::text, 'desk'::text, 'coordinator'::text, 'decision'::text])))"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_trigger_not_null",
+      "type": "n",
+      "definition": "NOT NULL trigger"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_version_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, process_id, version) REFERENCES process_versions(workspace_id, process_id, n)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_version_not_null",
+      "type": "n",
+      "definition": "NOT NULL version"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_workspace_sector_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, sector_id, id)"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_author_not_null",
+      "type": "n",
+      "definition": "NOT NULL author"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_n_not_null",
+      "type": "n",
+      "definition": "NOT NULL n"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_process_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL process_id"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_process_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, process_id) REFERENCES processes(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_spec_hash_not_null",
+      "type": "n",
+      "definition": "NOT NULL spec_hash"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_spec_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL spec_json"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_workspace_process_n_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, process_id, n)"
+    },
+    {
+      "table": "processes",
+      "name": "processes_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "processes",
+      "name": "processes_description_not_null",
+      "type": "n",
+      "definition": "NOT NULL description"
+    },
+    {
+      "table": "processes",
+      "name": "processes_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "processes",
+      "name": "processes_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "processes",
+      "name": "processes_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "processes",
+      "name": "processes_sector_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL sector_id"
+    },
+    {
+      "table": "processes",
+      "name": "processes_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "processes",
+      "name": "processes_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['draft'::text, 'active'::text, 'paused'::text, 'archived'::text])))"
+    },
+    {
+      "table": "processes",
+      "name": "processes_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "processes",
+      "name": "processes_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "processes",
+      "name": "processes_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "processes",
+      "name": "processes_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "processes",
+      "name": "processes_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "processes",
+      "name": "processes_workspace_sector_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, sector_id, id)"
+    },
+    {
+      "table": "routines",
+      "name": "routines_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "runs",
+      "name": "runs_process_run_sector_chk",
+      "type": "c",
+      "definition": "CHECK (((process_run_id IS NULL) OR (sector_id IS NOT NULL)))"
+    },
+    {
+      "table": "runs",
+      "name": "runs_process_run_sector_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_run_id) REFERENCES process_runs(workspace_id, sector_id, id) ON DELETE SET NULL (process_run_id)"
+    },
+    {
+      "table": "runs",
+      "name": "runs_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "runs",
+      "name": "runs_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "runs",
+      "name": "runs_workspace_process_run_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, process_run_id, id)"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((resource_kind = ANY (ARRAY['agent'::text, 'connection'::text, 'credential'::text, 'database'::text, 'mail_connection'::text, 'runner'::text, 'runner_folder'::text])))"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_mode_chk",
+      "type": "c",
+      "definition": "CHECK ((mode = ANY (ARRAY['read'::text, 'use'::text, 'write'::text])))"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_mode_not_null",
+      "type": "n",
+      "definition": "NOT NULL mode"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_resource_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL resource_id"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_resource_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL resource_kind"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_sector_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL sector_id"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_member_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, user_id) REFERENCES members(workspace_id, user_id) ON DELETE CASCADE"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_role_chk",
+      "type": "c",
+      "definition": "CHECK ((role = ANY (ARRAY['lead'::text, 'member'::text])))"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_role_not_null",
+      "type": "n",
+      "definition": "NOT NULL role"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_sector_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL sector_id"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_sector_id_user_id_pk",
+      "type": "p",
+      "definition": "PRIMARY KEY (sector_id, user_id)"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_description_not_null",
+      "type": "n",
+      "definition": "NOT NULL description"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_policy_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL policy_json"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_slug_not_null",
+      "type": "n",
+      "definition": "NOT NULL slug"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text])))"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "usage_lines",
+      "name": "usage_lines_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "agents",
+      "name": "agents_primary_uq",
+      "definition": "CREATE UNIQUE INDEX agents_primary_uq ON public.agents USING btree (workspace_id) WHERE is_primary"
+    },
+    {
+      "table": "approvals",
+      "name": "approvals_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX approvals_workspace_id_id_uq ON public.approvals USING btree (workspace_id, id)"
+    },
+    {
+      "table": "db_databases",
+      "name": "db_databases_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX db_databases_workspace_id_id_uq ON public.db_databases USING btree (workspace_id, id)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_approval_uq",
+      "definition": "CREATE UNIQUE INDEX decision_items_approval_uq ON public.decision_items USING btree (approval_id) WHERE (approval_id IS NOT NULL)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_dedupe_uq",
+      "definition": "CREATE UNIQUE INDEX decision_items_dedupe_uq ON public.decision_items USING btree (workspace_id, dedupe_key) WHERE ((dedupe_key IS NOT NULL) AND (status = 'pending'::text))"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_pkey",
+      "definition": "CREATE UNIQUE INDEX decision_items_pkey ON public.decision_items USING btree (id)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_queue_idx",
+      "definition": "CREATE INDEX decision_items_queue_idx ON public.decision_items USING btree (workspace_id, status, created_at)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_run_idx",
+      "definition": "CREATE INDEX decision_items_run_idx ON public.decision_items USING btree (process_run_id) WHERE (process_run_id IS NOT NULL)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_sector_idx",
+      "definition": "CREATE INDEX decision_items_sector_idx ON public.decision_items USING btree (workspace_id, sector_id, status) WHERE (sector_id IS NOT NULL)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX decision_items_workspace_id_id_uq ON public.decision_items USING btree (workspace_id, id)"
+    },
+    {
+      "table": "decision_items",
+      "name": "decision_items_workspace_run_id_uq",
+      "definition": "CREATE UNIQUE INDEX decision_items_workspace_run_id_uq ON public.decision_items USING btree (workspace_id, process_run_id, id)"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_dedupe_uq",
+      "definition": "CREATE UNIQUE INDEX domain_events_dedupe_uq ON public.domain_events USING btree (workspace_id, dedupe_key) WHERE (dedupe_key IS NOT NULL)"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_pending_idx",
+      "definition": "CREATE INDEX domain_events_pending_idx ON public.domain_events USING btree (available_at) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text]))"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_pkey",
+      "definition": "CREATE UNIQUE INDEX domain_events_pkey ON public.domain_events USING btree (id)"
+    },
+    {
+      "table": "domain_events",
+      "name": "domain_events_type_idx",
+      "definition": "CREATE INDEX domain_events_type_idx ON public.domain_events USING btree (workspace_id, type, occurred_at)"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_doc_idx",
+      "definition": "CREATE INDEX knowledge_pages_doc_idx ON public.knowledge_pages USING btree (workspace_id, doc_kind, doc_status)"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_sector_idx",
+      "definition": "CREATE INDEX knowledge_pages_sector_idx ON public.knowledge_pages USING btree (workspace_id, sector_id) WHERE (sector_id IS NOT NULL)"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX knowledge_pages_workspace_id_id_uq ON public.knowledge_pages USING btree (workspace_id, id)"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_active_idx",
+      "definition": "CREATE INDEX knowledge_watchers_active_idx ON public.knowledge_watchers USING btree (workspace_id, database_id) WHERE (status = 'active'::text)"
+    },
+    {
+      "table": "knowledge_watchers",
+      "name": "knowledge_watchers_pkey",
+      "definition": "CREATE UNIQUE INDEX knowledge_watchers_pkey ON public.knowledge_watchers USING btree (id)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_process_path_uq",
+      "definition": "CREATE UNIQUE INDEX memories_process_path_uq ON public.memories USING btree (workspace_id, process_id, path) WHERE ((scope = 'process'::text) AND (archived = false) AND (path IS NOT NULL))"
+    },
+    {
+      "table": "memories",
+      "name": "memories_sector_idx",
+      "definition": "CREATE INDEX memories_sector_idx ON public.memories USING btree (workspace_id, sector_id, process_id) WHERE (sector_id IS NOT NULL)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_sector_path_uq",
+      "definition": "CREATE UNIQUE INDEX memories_sector_path_uq ON public.memories USING btree (workspace_id, sector_id, path) WHERE ((scope = 'sector'::text) AND (archived = false) AND (path IS NOT NULL))"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_process_id_uq",
+      "definition": "CREATE UNIQUE INDEX memories_workspace_process_id_uq ON public.memories USING btree (workspace_id, process_id, id)"
+    },
+    {
+      "table": "memories",
+      "name": "memories_workspace_sector_scope_id_uq",
+      "definition": "CREATE UNIQUE INDEX memories_workspace_sector_scope_id_uq ON public.memories USING btree (workspace_id, sector_id, scope, id)"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_attempt_uq",
+      "definition": "CREATE UNIQUE INDEX process_run_steps_attempt_uq ON public.process_run_steps USING btree (run_id, step_id, attempt)"
+    },
+    {
+      "table": "process_run_steps",
+      "name": "process_run_steps_pkey",
+      "definition": "CREATE UNIQUE INDEX process_run_steps_pkey ON public.process_run_steps USING btree (id)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_active_idx",
+      "definition": "CREATE INDEX process_runs_active_idx ON public.process_runs USING btree (status, updated_at) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text, 'waiting'::text]))"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_dedupe_uq",
+      "definition": "CREATE UNIQUE INDEX process_runs_dedupe_uq ON public.process_runs USING btree (process_id, dedupe_key) WHERE (dedupe_key IS NOT NULL)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_pkey",
+      "definition": "CREATE UNIQUE INDEX process_runs_pkey ON public.process_runs USING btree (id)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_process_idx",
+      "definition": "CREATE INDEX process_runs_process_idx ON public.process_runs USING btree (process_id, created_at)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_sector_status_idx",
+      "definition": "CREATE INDEX process_runs_sector_status_idx ON public.process_runs USING btree (workspace_id, sector_id, status)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_wait_idx",
+      "definition": "CREATE INDEX process_runs_wait_idx ON public.process_runs USING btree (wait_until) WHERE ((status = 'waiting'::text) AND (wait_until IS NOT NULL))"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX process_runs_workspace_id_id_uq ON public.process_runs USING btree (workspace_id, id)"
+    },
+    {
+      "table": "process_runs",
+      "name": "process_runs_workspace_sector_id_uq",
+      "definition": "CREATE UNIQUE INDEX process_runs_workspace_sector_id_uq ON public.process_runs USING btree (workspace_id, sector_id, id)"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_pkey",
+      "definition": "CREATE UNIQUE INDEX process_versions_pkey ON public.process_versions USING btree (id)"
+    },
+    {
+      "table": "process_versions",
+      "name": "process_versions_workspace_process_n_uq",
+      "definition": "CREATE UNIQUE INDEX process_versions_workspace_process_n_uq ON public.process_versions USING btree (workspace_id, process_id, n)"
+    },
+    {
+      "table": "processes",
+      "name": "processes_pkey",
+      "definition": "CREATE UNIQUE INDEX processes_pkey ON public.processes USING btree (id)"
+    },
+    {
+      "table": "processes",
+      "name": "processes_sector_idx",
+      "definition": "CREATE INDEX processes_sector_idx ON public.processes USING btree (workspace_id, sector_id)"
+    },
+    {
+      "table": "processes",
+      "name": "processes_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX processes_workspace_id_id_uq ON public.processes USING btree (workspace_id, id)"
+    },
+    {
+      "table": "processes",
+      "name": "processes_workspace_sector_id_uq",
+      "definition": "CREATE UNIQUE INDEX processes_workspace_sector_id_uq ON public.processes USING btree (workspace_id, sector_id, id)"
+    },
+    {
+      "table": "routines",
+      "name": "routines_sector_idx",
+      "definition": "CREATE INDEX routines_sector_idx ON public.routines USING btree (workspace_id, sector_id) WHERE (sector_id IS NOT NULL)"
+    },
+    {
+      "table": "runs",
+      "name": "runs_process_run_idx",
+      "definition": "CREATE INDEX runs_process_run_idx ON public.runs USING btree (process_run_id) WHERE (process_run_id IS NOT NULL)"
+    },
+    {
+      "table": "runs",
+      "name": "runs_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX runs_workspace_id_id_uq ON public.runs USING btree (workspace_id, id)"
+    },
+    {
+      "table": "runs",
+      "name": "runs_workspace_process_run_id_uq",
+      "definition": "CREATE UNIQUE INDEX runs_workspace_process_run_id_uq ON public.runs USING btree (workspace_id, process_run_id, id)"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_active_uq",
+      "definition": "CREATE UNIQUE INDEX sector_grants_active_uq ON public.sector_grants USING btree (sector_id, resource_kind, resource_id) WHERE (revoked_at IS NULL)"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_pkey",
+      "definition": "CREATE UNIQUE INDEX sector_grants_pkey ON public.sector_grants USING btree (id)"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_resource_idx",
+      "definition": "CREATE INDEX sector_grants_resource_idx ON public.sector_grants USING btree (workspace_id, resource_kind, resource_id)"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_sector_id_user_id_pk",
+      "definition": "CREATE UNIQUE INDEX sector_members_sector_id_user_id_pk ON public.sector_members USING btree (sector_id, user_id)"
+    },
+    {
+      "table": "sector_members",
+      "name": "sector_members_user_idx",
+      "definition": "CREATE INDEX sector_members_user_idx ON public.sector_members USING btree (workspace_id, user_id)"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_pkey",
+      "definition": "CREATE UNIQUE INDEX sectors_pkey ON public.sectors USING btree (id)"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_slug_uq",
+      "definition": "CREATE UNIQUE INDEX sectors_slug_uq ON public.sectors USING btree (workspace_id, slug) WHERE (archived_at IS NULL)"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX sectors_workspace_id_id_uq ON public.sectors USING btree (workspace_id, id)"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_workspace_idx",
+      "definition": "CREATE INDEX sectors_workspace_idx ON public.sectors USING btree (workspace_id)"
+    },
+    {
+      "table": "usage_lines",
+      "name": "usage_lines_sector_idx",
+      "definition": "CREATE INDEX usage_lines_sector_idx ON public.usage_lines USING btree (sector_id, at) WHERE (sector_id IS NOT NULL)"
+    }
+  ]
+}

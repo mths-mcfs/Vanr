@@ -10,6 +10,7 @@ import postgres from "postgres";
 import { lockDataDir } from "./lock";
 import * as schema from "./schema";
 
+export { insertDomainEvent } from "./events";
 export { schema };
 export type Schema = typeof schema;
 export type Db = PgDatabase<PgQueryResultHKT, Schema>;
