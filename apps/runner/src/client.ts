@@ -51,7 +51,7 @@ import {
 import { Harnesses } from "./harness";
 import { Jobs, which } from "./jobs";
 import { McpBridge, type ToolOutcome } from "./mcp";
-import { OpLedger } from "./op-ledger";
+import { type LedgerRun, OpLedger } from "./op-ledger";
 import {
   codeEvalOp,
   codeModeOp,
@@ -805,13 +805,7 @@ export class RunnerClient {
                 parsed.data,
                 controller.signal,
                 (shared) =>
-                  this.run(
-                    op as RunnerOp,
-                    parsed.data,
-                    { ...ctx, signal: shared.signal },
-                    masks,
-                    shared.resumed,
-                  ),
+                  this.run(op as RunnerOp, parsed.data, { ...ctx, signal: shared.signal }, masks, shared),
               )
             : await this.run(op as RunnerOp, parsed.data, ctx, masks);
       if (controller.signal.aborted) return;
@@ -871,7 +865,7 @@ export class RunnerClient {
     args: any,
     ctx: OpContext,
     masks: Masks,
-    resumed = false,
+    keyed?: LedgerRun,
   ): Promise<unknown> {
     switch (op) {
       case "exec":
@@ -929,9 +923,9 @@ export class RunnerClient {
       case "staging.diff":
         return stagingDiffOp(ctx, args, this.opts.home, [...masks, ...(this.allMasks() ?? [])]);
       case "staging.promote":
-        return stagingPromoteOp(ctx, args, this.opts.home, resumed);
+        return stagingPromoteOp(ctx, args, this.opts.home, keyed);
       case "staging.discard":
-        return stagingDiscardOp(ctx, args, this.opts.home, resumed);
+        return stagingDiscardOp(ctx, args, this.opts.home, keyed);
       case "browser.open":
       case "browser.act":
       case "browser.inspect":

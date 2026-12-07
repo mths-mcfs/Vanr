@@ -1,12 +1,14 @@
 // Answers of the requests that carry an idempotency key (`IDEMPOTENT_OPS`), kept on disk: a retry after a dropped
 // connection, a server restart or a runner restart gets the first success instead of running the op again.
 //
-// The request's identity (op, key, arguments) is written before the op runs. A retry that finds it without an
-// answer (the runner stopped, or the answer could not be written, after the op may have changed the disk) runs
-// with `resumed`, and the op answers from what it left on disk (a staging's commit journal, its missing folder).
-// A failure, and a run every caller gave up on, leave no answer, so a retry runs again. The same key arriving
-// while the first request still runs shares it: the run stops only once every caller has gone. A key used again
-// with other arguments is refused. Entries go away a week after they were written.
+// An op that changes the disk calls `mutating()` right before it does, after its own checks: that writes the
+// request's identity (op, key, arguments). A retry that finds it without an answer (the runner stopped, or the
+// answer could not be written, after the op may have changed the disk) runs with `resumed`, and the op answers
+// from what it left on disk (a staging's commit journal begun under this key, its missing folder). A failure
+// before `mutating()` leaves nothing, so its retry runs as new. A failure, and a run every caller gave up on,
+// leave no answer. The same key arriving while the first request still runs shares it: the run stops only once
+// every caller has gone, and a retry arriving while such a run stops waits for it to end, then runs anew. A key
+// used again with other arguments is refused. Entries go away a week after they were written.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -33,16 +35,36 @@ export interface LedgerKey {
   key: string;
 }
 
-/** What the op gets: its own signal (aborted once every caller gave up) and whether an earlier run may have begun. */
+/**
+ * What the op gets: its own signal (aborted once every caller gave up), the request's key, whether an earlier
+ * run of it may have changed the disk, and `mutating()` to call right before it changes the disk itself.
+ */
 export interface LedgerRun {
   signal: AbortSignal;
+  key: string;
   resumed: boolean;
+  mutating(): void;
 }
 
 interface Shared {
   args: string;
   done: Promise<unknown>;
+  /** Every caller left: the run is stopping and takes no one new. */
+  readonly stopping: boolean;
   join(signal: AbortSignal): Promise<unknown>;
+}
+
+/** Waits for a stopping run to end, or for this caller to leave. */
+function ended(run: Promise<unknown>, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const leave = () => reject(canceled());
+    signal.addEventListener("abort", leave, { once: true });
+    const settle = () => {
+      signal.removeEventListener("abort", leave);
+      resolve();
+    };
+    run.then(settle, settle);
+  });
 }
 
 const canceled = () => new RunnerError("canceled", "Canceled");
@@ -84,7 +106,11 @@ export class OpLedger {
     const argsHash = sha(JSON.stringify(args));
     const reused = () =>
       new RunnerError("bad_request", "This idempotency key was already used for another request");
-    const live = this.running.get(id);
+    let live = this.running.get(id);
+    while (live?.stopping) {
+      await ended(live.done, signal);
+      live = this.running.get(id);
+    }
     if (live) {
       if (live.args !== argsHash) throw reused();
       return live.join(signal);
@@ -98,18 +124,20 @@ export class OpLedger {
       resumed = true;
     }
     const shared = this.share(argsHash, async (own) => {
-      ensureDir(this.dir);
-      writePrivate(path, JSON.stringify({ op: at.op, args: argsHash, done: false }));
-      const data = await run({ signal: own, resumed });
+      const mutating = () => {
+        ensureDir(this.dir);
+        writePrivate(path, JSON.stringify({ op: at.op, args: argsHash, done: false }));
+      };
+      const data = await run({ signal: own, key: at.key, resumed, mutating });
       if (own.aborted || isCanceled(data)) return data;
       writePrivate(path, JSON.stringify({ op: at.op, args: argsHash, done: true, data }));
       return data;
     });
     this.running.set(id, shared);
-    void shared.done.then(
-      () => this.running.delete(id),
-      () => this.running.delete(id),
-    );
+    const leave = () => {
+      if (this.running.get(id) === shared) this.running.delete(id);
+    };
+    void shared.done.then(leave, leave);
     return shared.join(signal);
   }
 
@@ -123,6 +151,9 @@ export class OpLedger {
     return {
       args,
       done,
+      get stopping() {
+        return lifetime.signal.aborted;
+      },
       join: (signal) => {
         if (signal.aborted) return Promise.reject(canceled());
         callers += 1;

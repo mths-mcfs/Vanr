@@ -46,6 +46,7 @@ import {
 import { cliEnv, noPlanEnv } from "./cli";
 import { evaluate } from "./code-eval";
 import { type CodeModeExtraOptions, runCodeMode } from "./code-mode";
+import type { LedgerRun } from "./op-ledger";
 import {
   type CommandSandbox,
   fsPolicy,
@@ -791,43 +792,49 @@ export function stagingDiffOp(
   };
 }
 
+/** A keyed request's part in the ledger (see `OpLedger`); none for a request without a key. */
+type Keyed = Pick<LedgerRun, "key" | "resumed" | "mutating">;
+
 /**
  * Finishes a promote the runner was stopped in the middle of; when that undid it (or there was none), promotes.
- * Every staged path is checked again first: the work folder may have changed since it was staged. `resumed`: a
- * keyed retry whose first run may have completed without its answer being kept; that answer comes back.
+ * Every staged path is checked again first: the work folder may have changed since it was staged. A keyed retry
+ * whose first run may have completed without its answer being kept gets back that run's answer, from the commit
+ * journal begun under its key.
  */
 export function stagingPromoteOp(
   ctx: OpContext,
   args: { stagingId: string },
   home: string,
-  resumed = false,
+  keyed?: Keyed,
 ): StagingPromoteResult {
   ctx.access.requireActive();
   const staging = openStaging(ctx, home, args.stagingId);
-  const done = resumed ? staging.committed() : null;
+  const done = keyed?.resumed ? staging.committed(keyed.key) : null;
   if (done) return done;
   const recovered = staging.recover();
   if (recovered && recovered.status !== "rolled_back") return recovered;
   for (const entry of staging.manifest()) stageable(ctx, staging, entry.path);
   if (ctx.signal.aborted) throw new RunnerError("canceled", "Canceled");
-  return staging.promote({ signal: ctx.signal });
+  keyed?.mutating();
+  return staging.promote({ signal: ctx.signal, ...(keyed ? { key: keyed.key } : {}) });
 }
 
-/** `resumed`: a keyed retry whose first run may have removed the staging already; then it is discarded. */
+/** A keyed retry whose first run got as far as removing the staging finds it gone: then it is discarded. */
 export function stagingDiscardOp(
   ctx: OpContext,
   args: { stagingId: string },
   home: string,
-  resumed = false,
+  keyed?: Keyed,
 ): { discarded: true } {
   ctx.access.requireActive();
   let staging: StagingWorkspace;
   try {
     staging = openStaging(ctx, home, args.stagingId);
   } catch (err) {
-    if (resumed && err instanceof RunnerError && err.code === "not_found") return { discarded: true };
+    if (keyed?.resumed && err instanceof RunnerError && err.code === "not_found") return { discarded: true };
     throw err;
   }
+  keyed?.mutating();
   staging.discard();
   return { discarded: true };
 }

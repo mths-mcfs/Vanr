@@ -41,6 +41,7 @@ import {
 } from "./ops";
 import { agentCliStateDir, type CommandSandbox, defaultPolicyContext, sandboxOff } from "./sandbox";
 import { SecretStore } from "./secrets";
+import { StagingWorkspace } from "./staging";
 import { realSandbox } from "./testing/sandbox";
 import { openValidator } from "./validate-run";
 
@@ -379,6 +380,39 @@ test("an action on an open browser uses that request's allowlist and folders, no
   expect(session.agent).toEqual(narrow);
 });
 
+test("a browser a person's live view opened gives way to a sector's agent, unless a person drives it", async () => {
+  for (const [driver, watchOnly, expected] of [
+    ["agent", true, "went"],
+    ["person", true, "not_allowed"],
+    ["agent", false, "not_allowed"],
+  ] as const) {
+    const { browser, session, handle } = fakeBrowser(agent);
+    Object.assign(session, { watchOnly, policy: { driver } });
+    const closed: string[] = [];
+    const seen: Principal[] = [];
+    const replacement = { ...session, agent: inSector("sec_a"), watchOnly: false };
+    Object.assign(browser, {
+      closeSession: async (id: string) => {
+        closed.push(id);
+        (Reflect.get(browser, "sessions") as Map<string, unknown>).delete(id);
+      },
+      session: async () => replacement,
+      holding: (_s: unknown, fn: () => unknown) => fn(),
+      open: async (s: { agent: Principal }) => {
+        seen.push(s.agent);
+        return { ok: true, url: "", title: "" };
+      },
+      withEvidence: async (_s: unknown, r: unknown) => r,
+      forAgent: async (_s: unknown, r: unknown) => r,
+    });
+    expect(await handle("browser.open", inSector("sec_a"), { url: "https://x.test", policy: {} })).toBe(
+      expected,
+    );
+    expect(closed).toEqual(expected === "went" ? [agent.id] : []);
+    expect(seen).toEqual(expected === "went" ? [inSector("sec_a")] : []);
+  }
+});
+
 const live = () => new AbortController().signal;
 
 test("an idempotency key returns the first success, on disk, and refuses other arguments", async () => {
@@ -481,7 +515,7 @@ test("a promote or discard whose answer was not kept answers the same on a retry
     chmodSync(ledgerDir, 0o500);
     return out;
   };
-  const promote = async (r: LedgerRun) => stagingPromoteOp(a, { stagingId }, home, r.resumed);
+  const promote = async (r: LedgerRun) => stagingPromoteOp(a, { stagingId }, home, r);
   expect(await codeOf(ledger.once(at, { stagingId }, live(), unwritable(promote)))).not.toBe("went");
   chmodSync(ledgerDir, 0o700);
   expect(readFileSync(join(access.agentRoot(inSector("sec_a")), "app.txt"), "utf8")).toBe("new");
@@ -492,12 +526,83 @@ test("a promote or discard whose answer was not kept answers the same on a retry
     conflicts: [],
   });
   const gone = { ...at, op: "staging.discard", key: "step_000002" };
-  const discard = async (r: LedgerRun) => stagingDiscardOp(a, { stagingId }, home, r.resumed);
+  const discard = async (r: LedgerRun) => stagingDiscardOp(a, { stagingId }, home, r);
   expect(await codeOf(ledger.once(gone, { stagingId }, live(), unwritable(discard)))).not.toBe("went");
   chmodSync(ledgerDir, 0o700);
   expect(await ledger.once(gone, { stagingId }, live(), discard)).toEqual({ discarded: true });
   // Without the key's record, a promote of a spent staging is not mistaken for that answer.
   expect(await codeOfSync(() => stagingDiscardOp(a, { stagingId }, home))).toBe("not_found");
+});
+
+test("a keyed retry of a promote or discard that failed before changing anything runs as new", async () => {
+  const home = fresh("home");
+  const ledger = new OpLedger(fresh("ledger"));
+  let paused = false;
+  const workDir = fresh("ws");
+  const access = new Access(() => ({ access: { folders: [], tools }, workDir, paused }));
+  const a = opContext(inSector("sec_a"), sandboxOff(), { access });
+  const root = access.agentRoot(inSector("sec_a"));
+  const { stagingId } = stagingCreateOp(a, {}, home);
+  const at = (op: string, key: string) => ({ scope: "workspace_1/sec_a", agentId: agent.id, op, key });
+  const promote = async (r: LedgerRun) => stagingPromoteOp(a, { stagingId }, home, r);
+  stagingWriteOp(a, { stagingId, path: "first.txt", content: "1", encoding: "utf8" }, home);
+  expect(
+    await ledger.once(at("staging.promote", "step_000001"), { stagingId }, live(), promote),
+  ).toMatchObject({
+    status: "promoted",
+    promoted: ["first.txt"],
+  });
+  // A second promote of the same staging, under another key, refused before it changed anything.
+  stagingWriteOp(a, { stagingId, path: "second.txt", content: "2", encoding: "utf8" }, home);
+  paused = true;
+  expect(
+    await codeOf(ledger.once(at("staging.promote", "step_000002"), { stagingId }, live(), promote)),
+  ).toBe("paused");
+  paused = false;
+  // Its retry runs as new instead of taking the first key's promote for its own: a staging is promoted once, so
+  // the real answer is the conflict on the file the first promote already put in place.
+  const retry = await ledger.once(at("staging.promote", "step_000002"), { stagingId }, live(), promote);
+  expect(retry).toMatchObject({
+    status: "conflicted",
+    conflicts: [{ path: "first.txt", reason: "appeared" }],
+  });
+  expect(existsSync(join(root, "second.txt"))).toBe(false);
+  // The commit journal answers only the key that began it.
+  const staging = StagingWorkspace.open(join(home, "staging", agentDir(inSector("sec_a")), stagingId));
+  expect(staging.committed("step_000001")).toMatchObject({ status: "promoted", promoted: ["first.txt"] });
+  expect(staging.committed("step_000002")).toBeNull();
+  // A keyed discard of a staging that never existed stays `not_found` on its retry.
+  const missing = "staging-zzzzzz";
+  const discard = async (r: LedgerRun) => stagingDiscardOp(a, { stagingId: missing }, home, r);
+  for (let i = 0; i < 2; i++)
+    expect(
+      await codeOf(
+        ledger.once(at("staging.discard", "step_000003"), { stagingId: missing }, live(), discard),
+      ),
+    ).toBe("not_found");
+});
+
+test("a retry that arrives while a run every caller left is still stopping waits for it, then runs anew", async () => {
+  const ledger = new OpLedger(fresh("ledger"));
+  const at = { scope: "workspace_1/sec_a", agentId: agent.id, op: "validate.run", key: "step_000001" };
+  let runs = 0;
+  const validation = async ({ signal }: LedgerRun) => {
+    runs += 1;
+    await new Promise<void>((r) => {
+      const timer = setTimeout(r, 50);
+      signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+      // Stopping takes a while (the sandbox's process tears down).
+      signal.addEventListener("abort", () => setTimeout(r, 100), { once: true });
+    });
+    return { outcome: signal.aborted ? "canceled" : "passed" };
+  };
+  const first = new AbortController();
+  const one = codeOf(ledger.once(at, {}, first.signal, validation));
+  first.abort();
+  const two = await ledger.once(at, {}, live(), validation);
+  expect(await one).toBe("canceled");
+  expect(two).toEqual({ outcome: "passed" });
+  expect(runs).toBe(2);
 });
 
 test("staging over a sector folder: stage, diff, promote and discard; protected paths and other sectors refused", async () => {

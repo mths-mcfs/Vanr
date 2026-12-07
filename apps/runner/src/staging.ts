@@ -116,7 +116,13 @@ interface Started {
 type Wrote = { sha256: string; mode: number };
 
 type JournalRecord =
-  | { t: "begin"; txn: string; changes: { path: string; base: StoredBase; wrote: Wrote | null }[] }
+  | {
+      t: "begin";
+      txn: string;
+      changes: { path: string; base: StoredBase; wrote: Wrote | null }[];
+      /** The idempotency key of the request that began it, when it had one. */
+      key?: string;
+    }
   | { t: "dirs"; i: number; dirs: string[] }
   | { t: "intent"; i: number; tmp: FileId | null }
   | { t: "done"; i: number }
@@ -413,7 +419,9 @@ export class StagingWorkspace {
       .join("");
   }
 
-  promote(opts: { signal?: AbortSignal; progress?: (step: PromoteStep) => void } = {}): PromoteResult {
+  promote(
+    opts: { signal?: AbortSignal; progress?: (step: PromoteStep) => void; key?: string } = {},
+  ): PromoteResult {
     return this.locked(() => {
       if (this.unfinished())
         throw new RunnerError("not_allowed", "A promote was interrupted: recover it first");
@@ -432,6 +440,7 @@ export class StagingWorkspace {
         t: "begin",
         txn,
         changes: changes.map((c) => ({ path: c.path, base: storeBase(c.base), wrote: wroteOf(c) })),
+        ...(opts.key ? { key: opts.key } : {}),
       });
       const started: Started[] = [];
       for (const [index, change] of changes.entries()) {
@@ -517,15 +526,24 @@ export class StagingWorkspace {
   }
 
   /**
-   * The answer of the last promote when it completed: what a retry of that same promote gets back (a completed
-   * promote leaves nothing for `recover`). `null` when no promote completed.
+   * The answer of the last promote when it completed and was begun under `key`: what a retry of that same
+   * request gets back (a completed promote leaves nothing for `recover`). `null` otherwise, so another request's
+   * promote is never taken for this one.
    */
-  committed(): PromoteResult | null {
-    const records = this.journal().read();
-    const begin = records.find((r) => r.t === "begin");
-    const end = records.findLast((r) => r.t === "end");
-    if (begin?.t !== "begin" || end?.t !== "end" || end.status !== "promoted") return null;
-    return { status: "promoted", promoted: begin.changes.map((c) => c.path), rolledBack: [], conflicts: [] };
+  committed(key: string): PromoteResult | null {
+    return this.locked(() => {
+      const records = this.journal().read();
+      const begin = records.find((r) => r.t === "begin");
+      const end = records.findLast((r) => r.t === "end");
+      if (begin?.t !== "begin" || begin.key !== key || end?.t !== "end" || end.status !== "promoted")
+        return null;
+      return {
+        status: "promoted",
+        promoted: begin.changes.map((c) => c.path),
+        rolledBack: [],
+        conflicts: [],
+      };
+    });
   }
 
   /** Deletes the staging folder. Refused while a promote is unfinished. */
