@@ -3,6 +3,7 @@
 // here and enqueue it with `enqueueDecision` inside their own transaction.
 import type { ActorRef, DecisionItem, DecisionKind, DecisionStatus, EffectClass } from "@vanr/contract";
 import type { schema } from "@vanr/engine/db";
+import { badRequest } from "../http";
 
 export type DecisionRow = typeof schema.decisionItems.$inferSelect;
 type ApprovalRow = typeof schema.approvals.$inferSelect;
@@ -146,6 +147,14 @@ export const fromPremiseChallenged = (p: {
   createdBy: null,
 });
 
+/** An answer as the resolve route takes it: trimmed, 1 to 200 characters. */
+function answerOption(option: string): string {
+  const out = option.trim();
+  if (out.length === 0 || out.length > 200)
+    throw badRequest("Each option of a process question has 1 to 200 characters", { field: "options" });
+  return out;
+}
+
 /** A process step waits for a person's answer. */
 export const fromProcessAsk = (s: {
   workspaceId: string;
@@ -169,7 +178,7 @@ export const fromProcessAsk = (s: {
   payload: {
     stepId: s.stepId,
     attempt: s.attempt,
-    options: s.options ?? [],
+    options: (s.options ?? []).map(answerOption),
     allowFreeText: s.allowFreeText ?? false,
   },
   dedupeKey: `ask:${s.processRunId}:${s.stepId}:${s.attempt}`,

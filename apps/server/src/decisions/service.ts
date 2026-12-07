@@ -51,6 +51,7 @@ const {
   processRuns,
   processRunSteps,
   sectorMembers,
+  workspaces,
 } = schema;
 
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -243,7 +244,8 @@ export async function listDecisions(
       and(
         eq(decisionItems.workspaceId, me.workspaceId),
         visibleSql(me),
-        filter.sectorId ? eq(decisionItems.sectorId, filter.sectorId) : undefined,
+        // An approval's sector filters only for those who see it (D3).
+        filter.sectorId ? and(eq(decisionItems.sectorId, filter.sectorId), seesWorkSql(me)) : undefined,
         filter.kind ? eq(decisionItems.kind, filter.kind) : undefined,
         filter.status === "open" ? sql`${effectiveStatus} = 'pending'` : undefined,
         filter.status === "closed" ? sql`${effectiveStatus} <> 'pending'` : undefined,
@@ -405,7 +407,7 @@ export async function resolveDecision(
     input.outcome === "resolved" &&
     options.length > 0 &&
     row.payload.allowFreeText !== true &&
-    !options.includes(input.choice)
+    !options.includes(input.choice.trim())
   )
     throw badRequest("Pick one of the question's options", { field: "choice" });
   const at = deps.now();
@@ -471,7 +473,10 @@ export async function resolveDecision(
       log.error("decision.after_commit_failed", { decisionId: next.id, err });
     }
   }
-  return toDecisionItem(next);
+  // The same projection as a read: conflicts on pages the caller does not read stay out of the answer.
+  const [out] = await withoutUnreadPages(db, me, [{ row: next, approval: null, seesWork: true }]);
+  if (!out) throw notFound("Decision not found");
+  return out;
 }
 
 async function runProcess(tx: Tx, workspaceId: string, runId: string): Promise<string> {
@@ -536,8 +541,15 @@ async function resolveApprovalItem(
       ? [trailEntry(at, "approved", `Approved by ${name}`, { name })]
       : [trailEntry(at, "rejected", `Rejected by ${name}`, { name, reason: input.note ?? "" })];
   // The same lock order as the approval's own routes: the agent, then the approval (whose conditional write
-  // picks the one winner), then the item. An opposite order between the two entry points could deadlock.
+  // picks the one winner), then the item. An opposite order between the two entry points could deadlock. The
+  // workspace's row comes first: role changes and removals lock it (members.ts), so the roles read below are
+  // the ones that hold when the decision commits.
   const { next, item } = await db.transaction(async (tx) => {
+    await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, me.workspaceId))
+      .for("share");
     const [agent] = await tx
       .select({ ownerUserId: agents.ownerUserId, archivedAt: agents.archivedAt })
       .from(agents)
@@ -547,13 +559,20 @@ async function resolveApprovalItem(
     // Approving runs the agent's action: an archived agent's is refused.
     if (decision === "approved" && agent.archivedAt)
       throw conflict("agent.archived", "This agent was archived");
-    // The owner as of this lock: a change of owner after the check above does not let the old one decide.
-    const [ownerMember] = await tx
-      .select({ userId: members.userId })
+    // The owner and the caller's role as of these locks: a change of owner, role or membership after the
+    // checks above does not let the old authority decide.
+    const rows = await tx
+      .select({ userId: members.userId, role: members.role })
       .from(members)
-      .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, agent.ownerUserId)));
-    if (!canDecideFor(me, { ownerUserId: agent.ownerUserId, ownerIsMember: ownerMember !== undefined }))
-      throw forbidden("Only the agent's owner decides");
+      .where(
+        and(eq(members.workspaceId, me.workspaceId), inArray(members.userId, [agent.ownerUserId, me.userId])),
+      );
+    const role = rows.find((r) => r.userId === me.userId)?.role;
+    const owner = {
+      ownerUserId: agent.ownerUserId,
+      ownerIsMember: rows.some((r) => r.userId === agent.ownerUserId),
+    };
+    if (!role || !canDecideFor({ ...me, role }, owner)) throw forbidden("Only the agent's owner decides");
     const next = await recordDecision(tx, approval, {
       status: decision,
       deciderUserId: me.userId,

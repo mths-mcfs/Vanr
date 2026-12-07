@@ -815,6 +815,11 @@ describe("an approval's item", () => {
       processRunId: null,
     });
     expect(await getDecision(server.deps.db, people.ana, item.id)).toMatchObject({ sectorId: otherSectorId });
+    // S8: nor can the sector filter confirm it.
+    const bySector = async (me: WorkspaceMember) =>
+      (await listDecisions(server.deps.db, me, { sectorId: otherSectorId })).decisions.map((d) => d.id);
+    expect(await bySector(people.caio)).not.toContain(item.id);
+    expect(await bySector(people.ana)).toContain(item.id);
   });
 
   test("the run already ended: the approval and its item close as canceled", async () => {
@@ -1008,6 +1013,57 @@ describe("routes", () => {
     const { item: other } = await askItem("dismissed");
     const dismissed = await call(people.bia, `/decisions/${other.id}/dismiss`, { note: "dup" });
     expect(await body(dismissed)).toMatchObject({ status: "dismissed", resolution: { note: "dup" } });
+  });
+
+  test("S4: resolving or dismissing a promotion conflict answers without the pages the caller does not read", async () => {
+    const page = async (access: unknown) => {
+      const id = newId("pg");
+      const updatedBy = { type: "person" as const, id: people.ana.userId };
+      await server.deps.db
+        .insert(schema.knowledgePages)
+        .values({ id, workspaceId: ws, slug: id, title: id, updatedBy, access: access as never });
+      return id;
+    };
+    const secret = await page({ kind: "private", principals: [`user:${people.ana.userId}`] });
+    const open = await page(null);
+    const queue = async (version: number) =>
+      (
+        await enqueueDecision(
+          server.deps.db,
+          fromWikiPromoteConflict({
+            workspaceId: ws,
+            sectorId: null,
+            pageId: open,
+            pageTitle: "Open",
+            version,
+            conflicts: [{ pageId: secret, title: "Salaries", reason: "says 10" }],
+          }),
+        )
+      ).row.id;
+    const resolved = await call(people.dani, `/decisions/${await queue(1)}/resolve`, { choice: "promote" });
+    const dismissed = await call(people.dani, `/decisions/${await queue(2)}/dismiss`, {});
+    expect([resolved.status, dismissed.status]).toEqual([200, 200]);
+    expect((await body(resolved)).payload.conflicts).toEqual([]);
+    expect((await body(dismissed)).payload.conflicts).toEqual([]);
+  });
+
+  test("S9: a process question's options are trimmed when queued, so the route takes each one", async () => {
+    const { runId } = await processRun();
+    const ask = (options: string[], stepId: string) =>
+      fromProcessAsk({
+        workspaceId: ws,
+        sectorId,
+        processRunId: runId,
+        stepId,
+        attempt: 1,
+        question: "Carrier?",
+        options,
+      });
+    const { row } = await enqueueDecision(server.deps.db, ask([" UPS "], "carrier"));
+    expect(row.payload.options).toEqual(["UPS"]);
+    expect((await call(people.bia, `/decisions/${row.id}/resolve`, { choice: " UPS " })).status).toBe(200);
+    expect(() => ask(["  "], "blank")).toThrow("1 to 200 characters");
+    expect(() => ask(["x".repeat(201)], "long")).toThrow("1 to 200 characters");
   });
 
   test("coverage: a sector's members and usage viewers only", async () => {

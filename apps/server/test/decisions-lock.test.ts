@@ -3,12 +3,12 @@
 // once, the second caller answered 409) is the item's row lock (`select ... for update`), taken before any
 // write.
 //
-// The "forced" test doesn't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction right after it locked the item, until the second one is seen waiting on that lock or done. With
-// VANR_TEST_DROP_LOCKS=1 the same double leaves the lock out: the CI postgres job runs that mode too and expects
-// the test to fail on its outcome (LOCK_OUTCOME_MISMATCH(decision-resolve)), which proves it catches a missing
-// lock. The same holds for the agent's row lock under an approval's decision (LOCK_OUTCOME_MISMATCH(decision-owner)).
-// These run only in the CI postgres job.
+// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
+// transaction at the point where the lock matters, until the second one is seen waiting on that lock or done.
+// With VANR_TEST_DROP_LOCKS=1 the same double leaves the locks out: the CI postgres job runs that mode too and
+// expects each to fail on its outcome, which proves it catches a missing lock: the item's row lock
+// (LOCK_OUTCOME_MISMATCH(decision-resolve)), the agent's under an approval's decision (decision-owner) and the
+// workspace's against a role change (decision-role). These run only in the CI postgres job.
 import { describe, expect, test } from "bun:test";
 import type { ActorRef } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
@@ -28,6 +28,7 @@ import {
   settleApprovalItem,
 } from "../src/decisions/service";
 import { conflict, HttpError } from "../src/http";
+import { changeRole } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
@@ -316,6 +317,54 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
       const got = { results: [run.a, run.b], approval: String(row?.status) };
       const want = { results: ["A:moved", "B:403"], approval: "pending" };
       outcome("decision-owner", got, want);
+      expect(got).toEqual(want);
+    });
+  }, 60_000);
+
+  test("forced: an approval's decision waits on the workspace's row lock, so a demotion committed first refuses the old admin", async () => {
+    await withServer("dec_role", async (server, admin, { me }) => {
+      // The agent's owner left: only a member with manage_agents decides for it.
+      const gone = await signedIn(server, "Zed", "zed@dec-role.test");
+      const dani = await memberOf(server, me.workspaceId, "Dani", "dani@dec-role.test", "admin");
+      const daniMember: WorkspaceMember = {
+        workspaceId: me.workspaceId,
+        userId: dani.user.id,
+        role: "admin",
+        handle: "dani",
+      };
+      const { approval, item } = await approvalOf(server, { ...me, userId: gone.user.id });
+      const { ports } = recordingPorts();
+      // A holds right after locking the workspace to demote Dani. With the lock B waits for A, then reads Dani as
+      // a member and refuses her; without it, B reads her admin role from before A and approves.
+      const run = await forcedPair(
+        admin,
+        "decision-role",
+        "select",
+        (side, hooks) => {
+          const db = instrumented(server.deps.db, hooks);
+          if (side === "B")
+            return settled(
+              side,
+              resolveDecision({ ...server.deps, db }, ports, daniMember, item.id, approve),
+            );
+          const input = {
+            workspaceId: me.workspaceId,
+            actorId: me.userId,
+            target: dani.user.id,
+            role: "member" as const,
+          };
+          return changeRole(db, input).then(() => "A:demoted");
+        },
+        { match: '"workspaces"' },
+      );
+      expect(run.aPids[0]).not.toBe(run.bPids[0]);
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.approvals)
+        .where(eq(schema.approvals.id, approval.id));
+      const got = { results: [run.a, run.b], approval: String(row?.status) };
+      const want = { results: ["A:demoted", "B:403"], approval: "pending" };
+      outcome("decision-role", got, want);
       expect(got).toEqual(want);
     });
   }, 60_000);
