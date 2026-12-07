@@ -849,7 +849,7 @@ const LABELS: GraphEditConfig["labels"] = {
   remove: "Delete selection",
 };
 
-type Graph = { nodes: GraphNodeInput[]; edges: GraphEdgeInput[] };
+type Graph = { nodes: GraphNodeInput[]; edges: GraphEdgeInput[]; revision?: number };
 
 /** An editable GraphCanvas owned by a parent that applies every change, recording each one. */
 async function openEditor(initial: Graph) {
@@ -863,12 +863,13 @@ async function openEditor(initial: Graph) {
         ariaLabel="Process flow"
         nodes={graph.nodes}
         edges={graph.edges}
+        revision={graph.revision}
         editable={{
           palette: PALETTE,
           labels: LABELS,
           onGraphChange: (nodes, edges) => {
             changes.push({ nodes, edges });
-            setGraph({ nodes, edges });
+            setGraph((owned) => ({ ...owned, nodes, edges }));
           },
         }}
       />
@@ -1210,44 +1211,92 @@ describe("GraphCanvas editable mode", () => {
     expect(screen.getByRole("button", { name: "Redo" }).hasAttribute("disabled")).toBe(true);
   });
 
-  test("a new Date or non-plain object from outside is a change, a same-time Date or same reference an echo", async () => {
+  describe("echo detection", () => {
     const undo = () => screen.getByRole("button", { name: "Undo" });
     const redo = () => screen.getByRole("button", { name: "Redo" });
-    const tags = new Map([["k", 1]]);
-    const withData = (graph: Graph, data: Record<string, unknown>): Graph => ({
+    const disabled = () => [undo(), redo()].map((button) => button.hasAttribute("disabled"));
+    const withData = (graph: Graph, data: GraphNodeInput["data"]): Graph => ({
       ...graph,
-      nodes: graph.nodes.map((node) =>
-        node.id === "a" ? { ...node, data: { ...node.data, ...data } } : node,
-      ),
+      nodes: graph.nodes.map((node) => (node.id === "a" ? { ...node, data } : node)),
     });
-    const afterTwoAddsAndUndo = async () => {
-      const editor = await openEditor({
-        nodes: [{ id: "a", data: { title: "Draft", due: new Date("2027-01-01"), tags } }],
-        edges: [],
-      });
+    const afterTwoAddsAndUndo = async (first: GraphNodeInput["data"], revision?: number) => {
+      const editor = await openEditor({ nodes: [{ id: "a", data: first }], edges: [], revision });
       await editor.user.click(screen.getByRole("button", { name: "Wait" }));
       await editor.user.click(screen.getByRole("button", { name: "Wait" }));
       await editor.user.click(undo());
+      expect(disabled()).toEqual([false, false]);
       return { editor, shown: editor.last() ?? { nodes: [], edges: [] } };
     };
-    const disabled = () => [undo(), redo()].map((button) => button.hasAttribute("disabled"));
-
-    for (const echo of [{ due: new Date("2027-01-01") }, { tags }]) {
-      const { editor, shown } = await afterTwoAddsAndUndo();
-      await editor.replace(withData(shown, echo));
-      expect(disabled()).toEqual([false, false]);
-      editor.view.unmount();
-    }
-    for (const outside of [{ due: new Date("2027-02-01") }, { tags: new Map([["k", 2]]) }, { tags: /b/ }]) {
-      const { editor, shown } = await afterTwoAddsAndUndo();
+    const expectClearedAndUndoInert = async (editor: Awaited<ReturnType<typeof openEditor>>) => {
       const count = editor.changes.length;
-      await editor.replace(withData(shown, outside));
       expect(disabled()).toEqual([true, true]);
       editor.node("a").focus();
       await editor.user.keyboard("{Control>}z{/Control}");
       expect(editor.changes.length).toBe(count);
-      editor.view.unmount();
-    }
+    };
+
+    test("new node and edge objects that keep the same data reference keep the history", async () => {
+      const editor = await openEditor({
+        nodes: [
+          { id: "a", data: { title: "Draft", due: new Date("2027-01-01") } },
+          { id: "b", data: { title: "Review" } },
+        ],
+        edges: [{ id: "e1", source: "a", target: "b", label: "next" }],
+      });
+      await editor.user.click(screen.getByRole("button", { name: "Wait" }));
+      await editor.user.click(screen.getByRole("button", { name: "Wait" }));
+      await editor.user.click(undo());
+      const shown = editor.last() ?? { nodes: [], edges: [] };
+      await editor.replace({
+        nodes: shown.nodes.map((node) => ({ ...node, position: node.position && { ...node.position } })),
+        edges: shown.edges.map((edge) => ({ ...edge })),
+      });
+      expect(disabled()).toEqual([false, false]);
+      await editor.user.click(undo());
+      expect(editor.last()?.nodes.map((node) => node.id)).toEqual(["a", "b"]);
+      expect(editor.last()?.edges).toEqual([{ id: "e1", source: "a", target: "b", label: "next" }]);
+    });
+
+    test("a sparse data array filled in from outside clears the history (S12)", async () => {
+      // biome-ignore lint/suspicious/noSparseArray: the hole is the case under test
+      const { editor, shown } = await afterTwoAddsAndUndo({ title: "Draft", stages: [, "Review"] });
+      await editor.replace(withData(shown, { title: "Draft", stages: ["Draft", "Review"] }));
+      await expectClearedAndUndoInert(editor);
+    });
+
+    test("a same-time Date subclass with another zone from outside clears the history (S13)", async () => {
+      class ZonedDate extends Date {
+        constructor(
+          time: number,
+          readonly zone: string,
+        ) {
+          super(time);
+        }
+      }
+      const time = Date.parse("2027-01-01T00:00:00Z");
+      const { editor, shown } = await afterTwoAddsAndUndo({
+        title: "Draft",
+        due: new ZonedDate(time, "UTC"),
+      });
+      await editor.replace(
+        withData(shown, { title: "Draft", due: new ZonedDate(time, "America/Sao_Paulo") }),
+      );
+      await expectClearedAndUndoInert(editor);
+    });
+
+    test("a copied data object from outside clears the history, even with equal values", async () => {
+      const { editor, shown } = await afterTwoAddsAndUndo({ title: "Draft" });
+      await editor.replace(withData(shown, { title: "Draft" }));
+      await expectClearedAndUndoInert(editor);
+    });
+
+    test("a new revision clears the history; an echo under the same revision keeps it", async () => {
+      const { editor, shown } = await afterTwoAddsAndUndo({ title: "Draft" }, 1);
+      await editor.replace({ ...shown, revision: 1 });
+      expect(disabled()).toEqual([false, false]);
+      await editor.replace({ ...shown, revision: 2 });
+      await expectClearedAndUndoInert(editor);
+    });
   });
 
   test("BigInt node data renders read-only and editable without throwing", async () => {

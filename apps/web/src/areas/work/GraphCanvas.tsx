@@ -325,28 +325,51 @@ function nextNodePosition(nodes: readonly Node[], direction: GraphDirection): XY
     : { x: last.position.x, y: extent(last) + 64 };
 }
 
-function isPlainRecord(value: object): boolean {
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+// The fields an echo must repeat, keyed so a new field on either input fails the typecheck until it
+// is listed here. `data` is compared by reference: the canvas only ever passes it through.
+const NODE_FIELDS: Record<Exclude<keyof GraphNodeInput, "position">, true> = {
+  id: true,
+  data: true,
+  width: true,
+  height: true,
+  zIndex: true,
+};
+const EDGE_FIELDS: Record<keyof GraphEdgeInput, true> = {
+  id: true,
+  source: true,
+  target: true,
+  sourceSide: true,
+  targetSide: true,
+  fromEnd: true,
+  toEnd: true,
+  label: true,
+  tone: true,
+  dashed: true,
+};
+
+function sameFields<T extends object>(
+  a: T,
+  b: T | undefined,
+  fields: Partial<Record<keyof T, true>>,
+): boolean {
+  return b !== undefined && (Object.keys(fields) as (keyof T)[]).every((key) => Object.is(a[key], b[key]));
 }
 
-/**
- * Structural equality over arrays and plain records that ignores key order and treats an undefined
- * value as an absent key. Dates compare by time; any other object is equal only to itself.
- */
-function sameValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  if (a instanceof Date && b instanceof Date) return Object.is(a.getTime(), b.getTime());
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((item, index) => sameValue(item, b[index]));
-  }
-  if (!isPlainRecord(a) || !isPlainRecord(b)) return false;
-  const left = a as Record<string, unknown>;
-  const right = b as Record<string, unknown>;
-  const keys = (of: Record<string, unknown>) => Object.keys(of).filter((key) => of[key] !== undefined);
-  const leftKeys = keys(left);
-  return leftKeys.length === keys(right).length && leftKeys.every((key) => sameValue(left[key], right[key]));
+/** Whether the graph the parent passed back is the one the canvas last emitted. */
+function isEcho(emitted: GraphSnapshot, nodes: readonly GraphNodeInput[], edges: readonly GraphEdgeInput[]) {
+  return (
+    emitted.nodes.length === nodes.length &&
+    emitted.edges.length === edges.length &&
+    emitted.nodes.every((node, index) => {
+      const other = nodes[index];
+      return (
+        sameFields(node, other, NODE_FIELDS) &&
+        Object.is(node.position?.x, other?.position?.x) &&
+        Object.is(node.position?.y, other?.position?.y)
+      );
+    }) &&
+    emitted.edges.every((edge, index) => sameFields(edge, edges[index], EDGE_FIELDS))
+  );
 }
 
 function isTextEntry(target: EventTarget): boolean {
@@ -481,8 +504,15 @@ export interface GraphCanvasProps {
   direction?: GraphDirection;
   emptyLabel?: string;
   className?: string;
-  /** Turns the canvas into a controlled editor; without it the graph is read-only. */
+  /**
+   * Turns the canvas into a controlled editor; without it the graph is read-only. Undo and Redo
+   * survive only the parent passing back the graph the canvas emitted: same nodes and edges in the
+   * same order, same fields, and each node's `data` as the very same object (`Object.is`). Anything
+   * else, including a copied `data`, counts as an outside change and clears the history.
+   */
   editable?: GraphEditConfig;
+  /** Changing it clears Undo and Redo, e.g. after the parent reloads or rewrites the graph itself. */
+  revision?: string | number;
 }
 
 interface GraphSnapshot {
@@ -567,6 +597,7 @@ function GraphCanvasInner({
   emptyLabel,
   className,
   editable,
+  revision,
 }: GraphCanvasProps) {
   const t = useMessages("work");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -575,14 +606,19 @@ function GraphCanvasInner({
     past: GraphSnapshot[];
     future: GraphSnapshot[];
     emitted: GraphSnapshot | null;
-    seen: { nodes: readonly GraphNodeInput[]; edges: readonly GraphEdgeInput[] };
-  }>({ past: [], future: [], emitted: null, seen: { nodes, edges } });
-  if (editable !== undefined && (history.seen.nodes !== nodes || history.seen.edges !== edges)) {
-    const echo = history.emitted !== null && sameValue(history.emitted, { nodes, edges });
+    seen: Pick<GraphCanvasProps, "nodes" | "edges" | "revision">;
+  }>({ past: [], future: [], emitted: null, seen: { nodes, edges, revision } });
+  const seen = history.seen;
+  if (
+    editable !== undefined &&
+    (seen.nodes !== nodes || seen.edges !== edges || !Object.is(seen.revision, revision))
+  ) {
+    const echo =
+      Object.is(seen.revision, revision) && history.emitted !== null && isEcho(history.emitted, nodes, edges);
     setHistory(
       echo
-        ? { ...history, seen: { nodes, edges } }
-        : { past: [], future: [], emitted: null, seen: { nodes, edges } },
+        ? { ...history, seen: { nodes, edges, revision } }
+        : { past: [], future: [], emitted: null, seen: { nodes, edges, revision } },
     );
   }
   const graphRef = useRef<HTMLDivElement>(null);
