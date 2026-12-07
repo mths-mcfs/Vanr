@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  applyCodeEditToSpec,
   applyDocEditToSpec,
   applyFlowEditToSpec,
   type FlowGraph,
   type ProcessSpec,
   type ProcessSpecIssueCode,
-  parseCodeStub,
   specToCodeStub,
   specToDocOutline,
   specToFlowGraph,
@@ -144,9 +144,9 @@ describe("process spec validation", () => {
   test("ids and edges must be unique, known and not self-referencing", () => {
     const first = discount.steps[0];
     expect(codes({ ...discount, steps: [...discount.steps, first] })).toContain("duplicate_step_id");
-    expect(codes({ ...discount, edges: [...discount.edges, { from: "ci", to: "apply" }] })).toEqual([
-      "duplicate_edge",
-    ]);
+    expect(
+      codes({ ...discount, edges: [...discount.edges, { from: "ci", to: "apply", when: "approved" }] }),
+    ).toEqual(["duplicate_edge"]);
     expect(codes({ ...discount, edges: [...discount.edges, { from: "ci", to: "ci" }] })).toEqual([
       "self_loop",
     ]);
@@ -165,6 +165,9 @@ describe("process spec validation", () => {
       s.id === "rough_cut" ? { ...s, caps: { maxCostCents: 5000 } } : s,
     );
     expect(codes({ ...video, steps: greedy })).toEqual(["cap_exceeds_process"]);
+    const retries = video.steps.map((s) => (s.id === "render" ? { ...s, caps: { maxAttempts: 5 } } : s));
+    expect(codes({ ...video, steps: retries, caps: { maxAttempts: 3 } })).toEqual(["cap_exceeds_process"]);
+    expect(codes({ ...video, steps: retries, caps: { maxAttempts: 5 } })).toEqual([]);
   });
 
   test("the shape is strict: unknown keys, step kinds and wait timeouts are refused", () => {
@@ -174,6 +177,42 @@ describe("process spec validation", () => {
     const noTimeout = { id: "w", kind: "wait_event", title: "W", config: { event: "issue.created" } };
     expect(codes({ ...discount, steps: [...discount.steps, noTimeout] })).toEqual(["schema"]);
     expect(codes({ ...discount, version: 2 })).toEqual(["schema"]);
+  });
+
+  test("connector and workspace payloads hold only JSON values", () => {
+    const withInput = (input: unknown) =>
+      discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s));
+    for (const bad of [{ at: new Date(0) }, { n: 1n }, { n: Number.NaN }, { n: [Infinity] }, { f: () => 1 }])
+      expect(codes({ ...discount, steps: withInput(bad) })).toContain("schema");
+    expect(codes({ ...discount, steps: withInput({ a: [1, "b", null, { c: true }] }) })).toEqual([]);
+  });
+
+  test("two branches with different labels may join the same step; the same labelled edge twice may not", () => {
+    const review = {
+      id: "review",
+      kind: "wait_decision",
+      title: "Ask a person",
+      config: { question: "Proceed?", timeoutMs: 3600_000 },
+    } as const;
+    const edges = [
+      ...discount.edges,
+      { from: "ci", to: "review", when: "gap_evidence" },
+      { from: "ci", to: "review", when: "gap_criterion" },
+    ];
+    const spec = { ...discount, steps: [...discount.steps, review], edges };
+    const r = validateProcessSpec(spec);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(
+      specToFlowGraph(r.spec)
+        .edges.filter((e) => e.target === "review")
+        .map((e) => e.id),
+    ).toEqual(["ci->review:gap_criterion", "ci->review:gap_evidence"]);
+    expect(specToDocOutline(r.spec).sections.find((s) => s.step.id === "review")?.after).toEqual(["ci"]);
+    expect(applyFlowEditToSpec(r.spec, specToFlowGraph(r.spec))).toEqual({ spec: r.spec, issues: [] });
+    expect(codes({ ...spec, edges: [...edges, { from: "ci", to: "review", when: "gap_evidence" }] })).toEqual(
+      ["duplicate_edge"],
+    );
   });
 
   test("edges come back ordered by their source, then target step", () => {
@@ -188,7 +227,7 @@ describe("process spec views", () => {
     for (const spec of [video, discount]) {
       expect(applyFlowEditToSpec(spec, specToFlowGraph(spec))).toEqual({ spec, issues: [] });
       expect(applyDocEditToSpec(spec, specToDocOutline(spec))).toEqual({ spec, issues: [] });
-      expect(parseCodeStub(specToCodeStub(spec))).toEqual({ ok: true, spec });
+      expect(applyCodeEditToSpec(spec, specToCodeStub(spec))).toEqual({ spec, issues: [] });
     }
   });
 
@@ -204,8 +243,7 @@ describe("process spec views", () => {
     expect(render).toEqual({ ...video.steps[3], ui: { x: 720, y: 80 } } as typeof render);
     expect(spec.steps.find((s) => s.id === "rough_cut")).toEqual(video.steps[1]);
     const viaDoc = applyDocEditToSpec(spec, specToDocOutline(spec)).spec;
-    const viaCode = parseCodeStub(specToCodeStub(viaDoc));
-    expect(viaCode).toEqual({ ok: true, spec });
+    expect(applyCodeEditToSpec(viaDoc, specToCodeStub(viaDoc))).toEqual({ spec, issues: [] });
   });
 
   test("the flow graph marks the entry, carries positions and labels branches", () => {
@@ -213,7 +251,7 @@ describe("process spec views", () => {
     expect(graph.nodes.filter((n) => n.entry).map((n) => n.id)).toEqual(["load_order"]);
     expect(graph.nodes.every((n) => n.position === undefined)).toBe(true);
     expect(graph.edges.find((e) => e.source === "ci" && e.target === "escalate")).toEqual({
-      id: "ci->escalate",
+      id: "ci->escalate:blocked",
       source: "ci",
       target: "escalate",
       label: "blocked",
@@ -228,7 +266,10 @@ describe("process spec views", () => {
       steps: [],
       edges: [],
     };
-    expect(applyFlowEditToSpec(draft, specToFlowGraph(draft)).issues.map((i) => i.code)).toEqual(["empty"]);
+    const empty = { spec: draft, issues: [expect.objectContaining({ code: "empty" })] };
+    expect(applyFlowEditToSpec(draft, specToFlowGraph(draft))).toEqual(empty);
+    expect(applyDocEditToSpec(draft, specToDocOutline(draft))).toEqual(empty);
+    expect(applyCodeEditToSpec(draft, specToCodeStub(draft))).toEqual(empty);
     const first = {
       id: "start",
       kind: "agent_task",
@@ -282,15 +323,19 @@ describe("process spec views", () => {
     ]);
   });
 
-  test("a code stub is read as data: a changed frame or a non-JSON body is refused", () => {
+  test("a code stub is read as data: a changed frame or a non-JSON body keeps the base spec", () => {
     const code = specToCodeStub(discount);
-    expect(
-      parseCodeStub(code.replace("export default ", "export default (globalThis.x = 1), ")),
-    ).toMatchObject({
-      ok: false,
-      issues: [{ code: "schema" }],
-    });
-    expect(parseCodeStub(`${code}\nconsole.log(1);`)).toMatchObject({ ok: false });
-    expect(parseCodeStub(code.replace('"version": 1', "version: 1"))).toMatchObject({ ok: false });
+    const refused = { spec: discount, issues: [expect.objectContaining({ code: "schema" })] };
+    const edit = (text: string) => applyCodeEditToSpec(discount, text);
+    expect(edit(code.replace("export default ", "export default (globalThis.x = 1), "))).toEqual(refused);
+    expect(edit(`${code}\nconsole.log(1);`)).toEqual(refused);
+    expect(edit(code.replace('"version": 1', "version: 1"))).toEqual(refused);
+  });
+
+  test("a code edit with graph issues comes back as the edited draft", () => {
+    const cyclic = { ...discount, edges: [...discount.edges, { from: "apply", to: "margin" }] };
+    const { spec, issues } = applyCodeEditToSpec(discount, specToCodeStub(cyclic));
+    expect(spec).toEqual(cyclic);
+    expect(issues.map((i) => i.code)).toEqual(["cycle"]);
   });
 });

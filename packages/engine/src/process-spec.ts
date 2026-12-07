@@ -37,7 +37,18 @@ const matchFields = z.record(
   z.string().min(1).max(64),
   z.union([z.string().max(500), z.number(), z.boolean()]),
 );
-const payload = z.record(z.string().min(1).max(64), z.unknown());
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+const jsonValue: z.ZodType<JsonValue> = z.lazy(() =>
+  z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(jsonValue),
+    z.record(z.string(), jsonValue),
+  ]),
+);
+const payload = z.record(z.string().min(1).max(64), jsonValue);
 const timeoutMs = z.number().int().positive().max(MAX_WAIT_MS);
 
 const caps = z.strictObject({
@@ -208,23 +219,26 @@ const issue = (code: ProcessSpecIssueCode, message: string, stepIds: string[] = 
  */
 export function validateProcessSpec(input: unknown): ProcessSpecResult {
   const parsed = processSpecSchema.safeParse(input);
-  if (!parsed.success)
-    return {
-      ok: false,
-      issues: parsed.error.issues.map((i) => ({
-        code: "schema",
-        message: i.message,
-        stepIds: [],
-        path: i.path.map((p) => (typeof p === "symbol" ? String(p) : p)),
-      })),
-    };
+  if (!parsed.success) return { ok: false, issues: schemaIssues(parsed.error) };
   const spec = parsed.data;
   const issues = graphIssues(spec);
   if (issues.length > 0) return { ok: false, issues };
   const order = new Map(spec.steps.map((s, i) => [s.id, i]));
   const at = (id: string) => order.get(id) ?? 0;
-  const edges = [...spec.edges].sort((a, b) => at(a.from) - at(b.from) || at(a.to) - at(b.to));
+  const when = (e: ProcessEdge) => e.when ?? "";
+  const edges = [...spec.edges].sort(
+    (a, b) => at(a.from) - at(b.from) || at(a.to) - at(b.to) || +(when(a) > when(b)) - +(when(a) < when(b)),
+  );
   return { ok: true, spec: { ...spec, edges } };
+}
+
+function schemaIssues(error: z.ZodError): ProcessSpecIssue[] {
+  return error.issues.map((i) => ({
+    code: "schema",
+    message: i.message,
+    stepIds: [],
+    path: i.path.map((p) => (typeof p === "symbol" ? String(p) : p)),
+  }));
 }
 
 function graphIssues(spec: ProcessSpec): ProcessSpecIssue[] {
@@ -248,9 +262,11 @@ function graphIssues(spec: ProcessSpec): ProcessSpecIssue[] {
       issues.push(issue("self_loop", `Step "${e.from}" points to itself`, [e.from]));
       continue;
     }
-    const key = `${e.from}\n${e.to}`;
+    const key = `${e.from}\n${e.to}\n${e.when ?? ""}`;
     if (seen.has(key)) {
-      issues.push(issue("duplicate_edge", `Edge ${e.from} -> ${e.to} appears twice`, [e.from, e.to]));
+      issues.push(
+        issue("duplicate_edge", `Edge ${flowEdgeId(e.from, e.to, e.when)} appears twice`, [e.from, e.to]),
+      );
       continue;
     }
     seen.add(key);
@@ -297,7 +313,8 @@ function graphIssues(spec: ProcessSpec): ProcessSpecIssue[] {
   for (const s of spec.steps) {
     const over =
       (limit?.maxCostCents !== undefined && (s.caps?.maxCostCents ?? 0) > limit.maxCostCents) ||
-      (limit?.timeoutMs !== undefined && (s.caps?.timeoutMs ?? 0) > limit.timeoutMs);
+      (limit?.timeoutMs !== undefined && (s.caps?.timeoutMs ?? 0) > limit.timeoutMs) ||
+      (limit?.maxAttempts !== undefined && (s.caps?.maxAttempts ?? 0) > limit.maxAttempts);
     if (over)
       issues.push(issue("cap_exceeds_process", `Step "${s.id}" caps exceed the process caps`, [s.id]));
   }
@@ -364,7 +381,11 @@ function rebuild(
         ? roots[0]?.id
         : undefined;
   const { entry: _drop, ...rest } = base;
-  const draft: ProcessSpec = { ...rest, ...(entry === undefined ? {} : { entry }), steps, edges };
+  return check({ ...rest, ...(entry === undefined ? {} : { entry }), steps, edges });
+}
+
+/** A draft with its graph issues: the validated spec when there are none. */
+function check(draft: ProcessSpec): { spec: ProcessSpec; issues: ProcessSpecIssue[] } {
   const result = validateProcessSpec(draft);
   return result.ok ? { spec: result.spec, issues: [] } : { spec: draft, issues: result.issues };
 }
@@ -391,7 +412,8 @@ export interface FlowGraph {
   edges: FlowEdge[];
 }
 
-export const flowEdgeId = (source: string, target: string) => `${source}->${target}`;
+export const flowEdgeId = (source: string, target: string, label?: string) =>
+  `${source}->${target}${label === undefined ? "" : `:${label}`}`;
 
 export function specToFlowGraph(spec: ProcessSpec): FlowGraph {
   return {
@@ -402,7 +424,7 @@ export function specToFlowGraph(spec: ProcessSpec): FlowGraph {
       step,
     })),
     edges: spec.edges.map((e) => ({
-      id: flowEdgeId(e.from, e.to),
+      id: flowEdgeId(e.from, e.to, e.when),
       source: e.from,
       target: e.to,
       ...(e.when === undefined ? {} : { label: e.when }),
@@ -471,7 +493,7 @@ export function specToDocOutline(spec: ProcessSpec): DocOutline {
     sections: spec.steps.map((step) => ({
       step,
       level: depth(step.id, new Set()),
-      after: spec.edges.filter((e) => e.to === step.id).map((e) => e.from),
+      after: [...new Set(spec.edges.filter((e) => e.to === step.id).map((e) => e.from))],
       next: spec.edges
         .filter((e) => e.from === step.id)
         .map((e) => ({ to: e.to, ...(e.when === undefined ? {} : { when: e.when }) })),
@@ -512,16 +534,24 @@ export function specToCodeStub(spec: ProcessSpec): string {
   return `${CODE_HEAD}${JSON.stringify(spec, null, 2)}${CODE_TAIL}`;
 }
 
-/** Reads a code stub back. Anything other than the stub's exact frame around one JSON value is refused. */
-export function parseCodeStub(code: string): ProcessSpecResult {
+/**
+ * Applies a code edit, like the other views: the edited draft with its graph issues. Code that is not the stub's
+ * exact frame around one JSON value, or whose value does not have a spec's shape, keeps the base spec and
+ * reports why. The body is parsed, never run.
+ */
+export function applyCodeEditToSpec(
+  base: ProcessSpec,
+  code: string,
+): { spec: ProcessSpec; issues: ProcessSpecIssue[] } {
   const text = `${code.trim()}\n`;
   if (!text.startsWith(CODE_HEAD) || !text.endsWith(CODE_TAIL))
-    return { ok: false, issues: [issue("schema", "The code must keep the generated header and footer")] };
+    return { spec: base, issues: [issue("schema", "The code must keep the generated header and footer")] };
   let value: unknown;
   try {
     value = JSON.parse(text.slice(CODE_HEAD.length, text.length - CODE_TAIL.length));
   } catch {
-    return { ok: false, issues: [issue("schema", "The process body is not valid JSON")] };
+    return { spec: base, issues: [issue("schema", "The process body is not valid JSON")] };
   }
-  return validateProcessSpec(value);
+  const parsed = processSpecSchema.safeParse(value);
+  return parsed.success ? check(parsed.data) : { spec: base, issues: schemaIssues(parsed.error) };
 }
