@@ -276,10 +276,10 @@ describe("process spec validation", () => {
     expect(reads).toBeLessThan(10);
   });
 
-  test("a payload object shared many times is copied once, and its depth counts wherever it sits", () => {
+  test("a payload object shared many times is copied once, and rejects DAGs whose expanded JSON exceeds the cap", () => {
     const leaf = { amount: 10 };
     let value: object = leaf;
-    for (let i = 0; i < 18; i++) value = { left: value, right: value };
+    for (let i = 0; i < 6; i++) value = { left: value, right: value };
     for (const payload of acceptedPayloads({ value })) {
       const seen = new Set<object>();
       const pending: unknown[] = [payload];
@@ -288,17 +288,49 @@ describe("process spec validation", () => {
           seen.add(next);
           pending.push(...Object.values(next));
         }
-      expect(seen.size).toBe(20);
+      expect(seen.size).toBe(8);
       leaf.amount = 11;
       expect(JSON.stringify(payload)).not.toContain("11");
     }
-    const deep = JSON.parse(`${"[".repeat(30)}0${"]".repeat(30)}`);
-    expect(acceptedPayloads({ a: deep, b: [[deep]] })).toHaveLength(2);
     const withInput = (input: unknown) => ({
       ...discount,
       steps: discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
     });
+    let huge: object = { amount: 10 };
+    for (let i = 0; i < 18; i++) huge = { left: huge, right: huge };
+    expect(codes(withInput({ value: huge }))).toEqual(["schema"]);
+    const deep = JSON.parse(`${"[".repeat(30)}0${"]".repeat(30)}`);
+    expect(acceptedPayloads({ a: deep, b: [[deep]] })).toHaveLength(2);
     expect(codes(withInput({ a: deep, b: [[[deep]]] }))).toEqual(["schema"]);
+  });
+
+  test("rejects enumerable symbol keys and invalid top-level key lengths before reading values", () => {
+    const withInput = (input: unknown) => ({
+      ...discount,
+      steps: discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
+    });
+    const withSymbol = { valid: 1, [Symbol("metadata")]: 2 };
+    expect(codes(withInput(withSymbol))).toEqual(["schema"]);
+    const flow = specToFlowGraph(discount);
+    const flowWithSymbol = applyFlowEditToSpec(discount, {
+      ...flow,
+      nodes: flow.nodes.map((n) =>
+        n.id === "apply" && n.step.kind === "mutate_workspace"
+          ? { ...n, step: { ...n.step, config: { ...n.step.config, input: withSymbol } } }
+          : n,
+      ),
+    });
+    expect(flowWithSymbol.issues.map((i) => i.code)).toEqual(["schema"]);
+
+    let getterRan = false;
+    const badKey = {
+      get ""() {
+        getterRan = true;
+        return 1;
+      },
+    };
+    expect(codes(withInput(badKey))).toEqual(["schema"]);
+    expect(getterRan).toBe(false);
   });
 
   test("a payload keeps a `__proto__` key as a field at every level, through every view", () => {
@@ -308,9 +340,21 @@ describe("process spec validation", () => {
       expect(JSON.stringify(payload)).toBe(text);
       expect(Object.getPrototypeOf(payload)).toBe(Object.prototype);
     }
+    const match = JSON.parse('{"__proto__":"only-this"}');
+    const waitStep = {
+      id: "await_hook",
+      kind: "wait_event",
+      title: "Wait for event",
+      config: { event: "order.paid", match, timeoutMs: 3600_000 },
+    } as const;
     const spec = {
       ...discount,
-      steps: discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
+      triggers: [{ kind: "event" as const, event: "order.created", match }],
+      steps: [
+        ...discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
+        waitStep,
+      ],
+      edges: [...discount.edges, { from: "apply", to: "await_hook" }],
     };
     const validated = validateProcessSpec(spec);
     if (!validated.ok) throw new Error("expected a valid spec");
@@ -319,6 +363,14 @@ describe("process spec validation", () => {
     expect(specToCodeStub(coded.spec)).toBe(specToCodeStub(validated.spec));
     const apply = coded.spec.steps.find((s) => s.id === "apply");
     expect(JSON.stringify(apply?.config && "input" in apply.config ? apply.config.input : null)).toBe(text);
+    const trigger = coded.spec.triggers[0];
+    expect(JSON.stringify(trigger && "match" in trigger ? trigger.match : null)).toBe(
+      '{"__proto__":"only-this"}',
+    );
+    const waited = coded.spec.steps.find((s) => s.id === "await_hook");
+    expect(JSON.stringify(waited?.config && "match" in waited.config ? waited.config.match : null)).toBe(
+      '{"__proto__":"only-this"}',
+    );
     expect(({} as { tag?: string }).tag).toBeUndefined();
   });
 

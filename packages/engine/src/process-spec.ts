@@ -33,21 +33,59 @@ const MAX_WAIT_MS = 90 * DAY_MS;
 const stepId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
 const refId = z.string().min(1).max(64);
 const eventName = z.string().regex(/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/);
-const matchFields = z.record(
-  z.string().min(1).max(64),
-  z.union([z.string().max(500), z.number(), z.boolean()]),
-);
 const MAX_JSON_DEPTH = 32;
+const MAX_PAYLOAD_JSON_CHARS = 256 * 1024;
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-type Copied = { copy: JsonValue; height: number };
+type Copied = { copy: JsonValue; height: number; size: number; lines: number };
+type MatchFieldValue = string | number | boolean;
+
+const hasEnumerableSymbol = (value: object) =>
+  Object.getOwnPropertySymbols(value).some((sym) => Object.prototype.propertyIsEnumerable.call(value, sym));
+
+function defineOwn<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+const matchFields = z.unknown().transform((value, ctx): Record<string, MatchFieldValue> => {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    if ((proto === Object.prototype || proto === null) && !hasEnumerableSymbol(value)) {
+      const keys = Object.keys(value);
+      if (keys.every((key) => key.length >= 1 && key.length <= 64)) {
+        const fields: Record<string, MatchFieldValue> = {};
+        let ok = true;
+        for (const key of keys) {
+          const entry = (value as Record<string, unknown>)[key];
+          if (
+            typeof entry === "boolean" ||
+            (typeof entry === "number" && Number.isFinite(entry)) ||
+            (typeof entry === "string" && entry.length <= 500)
+          ) {
+            defineOwn(fields, key, entry);
+          } else {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) return fields;
+      }
+    }
+  }
+  ctx.addIssue({
+    code: "custom",
+    message:
+      "Expected a plain filter object with keys of 1 to 64 characters and string, number or boolean values",
+  });
+  return z.NEVER;
+});
 
 /**
- * A fresh copy of plain JSON data: finite numbers, dense arrays and plain objects, no cycle, each object at most
- * `MAX_JSON_DEPTH` levels below `depth`. Anything else gives `undefined`. The cap bounds the recursion, so a deep
- * value is refused instead of overflowing the call stack. An object reached twice is copied once and the copy is
- * shared, with its height checked against the cap where each reference sits. Fields are copied as own data
- * properties, so a `"__proto__"` key stays a field.
+ * A fresh copy of plain JSON data: finite numbers, dense arrays and plain objects, no cycle, no enumerable
+ * symbol keys, each object at most `MAX_JSON_DEPTH` levels below `depth`, and expanded 2-space JSON within
+ * `MAX_PAYLOAD_JSON_CHARS`. Anything else gives `undefined`. An object reached twice is copied once and the
+ * copy is shared, with its height and expanded JSON size checked in O(1) where each reference sits. Fields
+ * are copied as own data properties, so a `"__proto__"` key stays a field.
  */
 function copyJson(
   value: unknown,
@@ -55,60 +93,81 @@ function copyJson(
   active: Set<object>,
   done: Map<object, Copied>,
 ): Copied | undefined {
-  if (value === null || typeof value === "string" || typeof value === "boolean")
-    return { copy: value, height: 0 };
-  if (typeof value === "number") return Number.isFinite(value) ? { copy: value, height: 0 } : undefined;
+  if (value === null) return { copy: null, height: 0, size: 4, lines: 1 };
+  if (typeof value === "boolean") return { copy: value, height: 0, size: value ? 4 : 5, lines: 1 };
+  if (typeof value === "string") {
+    const size = JSON.stringify(value).length;
+    return size <= MAX_PAYLOAD_JSON_CHARS ? { copy: value, height: 0, size, lines: 1 } : undefined;
+  }
+  if (typeof value === "number")
+    return Number.isFinite(value)
+      ? { copy: value, height: 0, size: String(value).length, lines: 1 }
+      : undefined;
   if (typeof value !== "object" || active.has(value)) return undefined;
   const known = done.get(value);
   if (known) return depth + known.height <= MAX_JSON_DEPTH ? known : undefined;
   const proto = Object.getPrototypeOf(value);
-  if (depth >= MAX_JSON_DEPTH || (!Array.isArray(value) && proto !== Object.prototype && proto !== null))
+  if (
+    depth >= MAX_JSON_DEPTH ||
+    (!Array.isArray(value) && proto !== Object.prototype && proto !== null) ||
+    hasEnumerableSymbol(value)
+  )
     return undefined;
   active.add(value);
   let height = 0;
+  let size = 2;
+  let lines = 1;
   let copy: JsonValue;
   if (Array.isArray(value)) {
     const items: JsonValue[] = [];
+    if (value.length > 0) {
+      size = 3;
+      lines = 2;
+    }
     for (let i = 0; i < value.length; i++) {
       const child = Object.hasOwn(value, i) ? copyJson(value[i], depth + 1, active, done) : undefined;
       if (child === undefined) return undefined;
       items.push(child.copy);
       height = Math.max(height, child.height);
+      lines += child.lines;
+      size += 2 * child.lines + child.size + 1 + (i > 0 ? 1 : 0);
+      if (size > MAX_PAYLOAD_JSON_CHARS) return undefined;
     }
     copy = items;
   } else {
+    const keys = Object.keys(value);
+    if (depth === -1 && keys.some((key) => key.length < 1 || key.length > 64)) return undefined;
     const fields: { [key: string]: JsonValue } = {};
-    for (const key of Object.keys(value)) {
+    if (keys.length > 0) {
+      size = 3;
+      lines = 2;
+    }
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i] as string;
       const child = copyJson((value as Record<string, unknown>)[key], depth + 1, active, done);
       if (child === undefined) return undefined;
-      Object.defineProperty(fields, key, {
-        value: child.copy,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+      defineOwn(fields, key, child.copy);
       height = Math.max(height, child.height);
+      lines += child.lines;
+      size += 2 * child.lines + JSON.stringify(key).length + 2 + child.size + 1 + (i > 0 ? 1 : 0);
+      if (size > MAX_PAYLOAD_JSON_CHARS) return undefined;
     }
     copy = fields;
   }
   active.delete(value);
-  const result = { copy, height: height + 1 };
+  const result = { copy, height: height + 1, size, lines };
   done.set(value, result);
   return result;
 }
 /** A JSON object whose keys have 1 to 64 characters. The object itself sits above its fields' `MAX_JSON_DEPTH` levels. */
 const payload = z.unknown().transform((value, ctx): { [key: string]: JsonValue } => {
-  const copy = copyJson(value, -1, new Set(), new Map())?.copy;
-  if (
-    typeof copy === "object" &&
-    copy !== null &&
-    !Array.isArray(copy) &&
-    Object.keys(copy).every((key) => key.length >= 1 && key.length <= 64)
-  )
-    return copy;
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const copy = copyJson(value, -1, new Set(), new Map())?.copy;
+    if (typeof copy === "object" && copy !== null && !Array.isArray(copy)) return copy;
+  }
   ctx.addIssue({
     code: "custom",
-    message: `Expected a plain JSON object with keys of 1 to 64 characters, no cycle, no hole and at most ${MAX_JSON_DEPTH} levels`,
+    message: `Expected a plain JSON object with keys of 1 to 64 characters, no cycle, no hole, at most ${MAX_JSON_DEPTH} levels and ${MAX_PAYLOAD_JSON_CHARS} serialized bytes`,
   });
   return z.NEVER;
 });
