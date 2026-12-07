@@ -33,8 +33,10 @@ export const SURFACES = [
   "decision-wash",
 ];
 
-/** Backgrounds that are a surface, not a colored fill: a border on them has to carry the edge. */
-const NEUTRAL = new Set([...SURFACES, "bg-hover", "bg-active", "accent-wash", "neutral-wash"]);
+/** Backgrounds that are a surface, not a colored fill: a border on them has to carry the edge. Every
+ *  wash is one, the agent tones a sector badge wears included. */
+const NEUTRAL = new Set([...SURFACES, "bg-hover", "bg-active"]);
+const isNeutral = (token: string) => NEUTRAL.has(token) || token.endsWith("-wash");
 
 const TEXT = 4.5;
 const NON_TEXT = 3;
@@ -44,7 +46,7 @@ const NOT_A_COLOR = /^(border|ring|radius|space|control|duration|ease|z-|text|we
 
 /** Graphics with no text of their own: they need 3:1 (WCAG 1.4.11), not 4.5:1. */
 const GRAPHIC =
-  /(__icon|__chevron|__thumb|__dot|__indicator|__remove|__close|__mark|__strokes|__joint|__track|__head|--icon)$|^vr-(checkbox|radio|switch|spinner|skeleton|icon|sigil)$/;
+  /(__icon|__chevron|__thumb|__dot|__indicator|__remove|__close|__mark|__strokes|__joint|__track|__head|__segment|__swatch|__step|__rail|--icon)$|^vr-(checkbox|radio|switch|killswitch|spinner|skeleton|icon|sigil)$/;
 
 /* ---------- CSS ---------- */
 
@@ -432,7 +434,7 @@ export function derivePairs(): Pair[] {
 
         // A colored fill (accent, danger) must stand out from the surface by itself; on a neutral
         // background it is the border that has to carry the edge.
-        const filled = "token" in ownBg && !NEUTRAL.has(ownBg.token);
+        const filled = "token" in ownBg && !isNeutral(ownBg.token);
         if (filled) for (const bg of outside) add(ownBg.token, bg, NON_TEXT, `${use} fill outside`);
         for (const prop of ["border", "box-shadow"]) {
           const line = resolve(mine.get(prop), vars);

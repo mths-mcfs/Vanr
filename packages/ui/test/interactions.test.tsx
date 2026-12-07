@@ -21,7 +21,7 @@ if (process.env.VANR_DOM_TEST !== "1") {
   Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
   const { createRoot } = await import("react-dom/client");
   const { App } = await import("../gallery/App.tsx");
-  const { AgentSigil, Button, ConfirmDialog } = await import("../src/index.ts");
+  const { AgentSigil, Button, ConfirmDialog, KillSwitchToggle } = await import("../src/index.ts");
   const { useState } = await import("react");
   const tokens = parseColorTokens(readStyles("tokens.css"));
   const style = document.createElement("style");
@@ -207,6 +207,58 @@ if (process.env.VANR_DOM_TEST !== "1") {
     expect(confirm?.getAttribute("aria-busy")).toBe("true");
     await act(() => confirm?.click());
     expect(confirmed).toBe(1);
+  });
+
+  test("the kill switch pauses and resumes, and its state word follows", async () => {
+    const changes: boolean[] = [];
+    function Sector() {
+      const [paused, setPaused] = useState(false);
+      return (
+        <KillSwitchToggle
+          label="Finance"
+          paused={paused}
+          onPausedChange={(next) => {
+            changes.push(next);
+            setPaused(next);
+          }}
+          stateLabels={{ running: "Running", paused: "Paused" }}
+        />
+      );
+    }
+    await act(() => root.render(<Sector />));
+    const control = container.querySelector<HTMLButtonElement>('[role="switch"]');
+    const word = () => container.querySelector(".vr-killswitch-field__state")?.textContent;
+    expect(control?.getAttribute("aria-checked")).toBe("true");
+    expect(word()).toBe("Running");
+    await act(() => control?.click());
+    expect(control?.getAttribute("aria-checked")).toBe("false");
+    expect(word()).toBe("Paused");
+    await act(() => control?.click());
+    expect(changes).toEqual([true, false]);
+    expect(word()).toBe("Running");
+  });
+
+  test("a disabled kill switch stays a native button and ignores clicks, even spread an asChild", async () => {
+    const changes: boolean[] = [];
+    const fromWrapper = { asChild: true, disabled: true };
+    await act(() =>
+      root.render(
+        <KillSwitchToggle
+          {...fromWrapper}
+          label="Finance"
+          paused={false}
+          onPausedChange={(next) => changes.push(next)}
+          stateLabels={{ running: "Running", paused: "Paused" }}
+        />,
+      ),
+    );
+    const control = container.querySelector<HTMLButtonElement>('[role="switch"]');
+    expect(control?.tagName).toBe("BUTTON");
+    expect(control?.disabled).toBe(true);
+    await act(() => control?.click());
+    await act(() => container.querySelector("label")?.click());
+    expect(changes).toEqual([]);
+    expect(control?.getAttribute("aria-checked")).toBe("true");
   });
 
   test("a face's eyes turn to the pointer, go back when it leaves, and stay still for reduced motion", async () => {

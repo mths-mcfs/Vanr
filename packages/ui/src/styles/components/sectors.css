@@ -1,0 +1,364 @@
+/* Sectors and the decisions they raise: sector badge, coverage bar, effect scale, decision card,
+   kill switch. */
+@layer vanr.components {
+  /* Sector badge: the sector's agent tone, and a pause glyph and word while its kill switch holds it. */
+
+  .vr-sector {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    max-width: 100%;
+    min-height: 1.25rem;
+    padding: 0 var(--vr-space-2) 0 0.375rem;
+    border-radius: var(--vr-radius-pill);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    white-space: nowrap;
+  }
+
+  .vr-sector[data-tone="teal"] {
+    background-color: var(--vr-agent-teal-wash);
+    color: var(--vr-agent-teal-ink);
+  }
+
+  .vr-sector[data-tone="cobalt"] {
+    background-color: var(--vr-agent-cobalt-wash);
+    color: var(--vr-agent-cobalt-ink);
+  }
+
+  .vr-sector[data-tone="amber"] {
+    background-color: var(--vr-agent-amber-wash);
+    color: var(--vr-agent-amber-ink);
+  }
+
+  .vr-sector[data-tone="rose"] {
+    background-color: var(--vr-agent-rose-wash);
+    color: var(--vr-agent-rose-ink);
+  }
+
+  .vr-sector[data-tone="violet"] {
+    background-color: var(--vr-agent-violet-wash);
+    color: var(--vr-agent-violet-ink);
+  }
+
+  .vr-sector[data-tone="moss"] {
+    background-color: var(--vr-agent-moss-wash);
+    color: var(--vr-agent-moss-ink);
+  }
+
+  .vr-sector[data-tone="clay"] {
+    background-color: var(--vr-agent-clay-wash);
+    color: var(--vr-agent-clay-ink);
+  }
+
+  .vr-sector[data-tone="ink"] {
+    background-color: var(--vr-agent-ink-wash);
+    color: var(--vr-agent-ink-ink);
+  }
+
+  .vr-sector__dot {
+    flex-shrink: 0;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background-color: currentColor;
+  }
+
+  .vr-sector__icon {
+    flex-shrink: 0;
+  }
+
+  .vr-sector__name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .vr-sector__state {
+    font-weight: var(--vr-weight-regular);
+  }
+
+  /* Coverage bar: settled alone, blocked by a rule, missing knowledge. The legend carries the
+     numbers, so the bar is a picture of them. */
+
+  .vr-coverage {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  .vr-coverage__track {
+    display: flex;
+    gap: 2px;
+    height: 0.5rem;
+    padding: 1px;
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-pill);
+    overflow: hidden;
+  }
+
+  .vr-coverage__segment {
+    flex: 1 1 0;
+    min-width: 2px;
+    border-radius: var(--vr-radius-pill);
+  }
+
+  .vr-coverage__swatch {
+    flex-shrink: 0;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 2px;
+  }
+
+  .vr-coverage__segment[data-kind="auto"],
+  .vr-coverage__swatch[data-kind="auto"] {
+    background-color: var(--vr-success-fg);
+  }
+
+  .vr-coverage__segment[data-kind="blocked"],
+  .vr-coverage__swatch[data-kind="blocked"] {
+    background-color: var(--vr-danger-fg);
+  }
+
+  .vr-coverage__segment[data-kind="gap"],
+  .vr-coverage__swatch[data-kind="gap"] {
+    background-color: var(--vr-decision);
+  }
+
+  .vr-coverage__legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1) var(--vr-space-4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg);
+  }
+
+  .vr-coverage__item {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .vr-coverage__share {
+    font-family: var(--vr-font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--vr-fg-muted);
+  }
+
+  /* Effect scale: K0 only reads, K3 cannot be undone. The steps wear the tone; the class and its
+     meaning stay in text colors, which read on every plane. */
+
+  .vr-effect {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg);
+  }
+
+  .vr-effect[data-effect="K0"] {
+    --_ink: var(--vr-neutral-fg);
+  }
+
+  .vr-effect[data-effect="K1"] {
+    --_ink: var(--vr-info-fg);
+  }
+
+  .vr-effect[data-effect="K2"] {
+    --_ink: var(--vr-warning-fg);
+  }
+
+  .vr-effect[data-effect="K3"] {
+    --_ink: var(--vr-danger-fg);
+  }
+
+  .vr-effect__steps {
+    display: inline-flex;
+    flex-shrink: 0;
+    gap: 2px;
+  }
+
+  .vr-effect__step {
+    width: 0.75rem;
+    height: 0.5rem;
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: 2px;
+  }
+
+  .vr-effect__step[data-on] {
+    border-color: var(--_ink);
+    background-color: var(--_ink);
+  }
+
+  .vr-effect__code {
+    font-family: var(--vr-font-mono);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .vr-effect__text {
+    min-width: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  /* Decision card: a card with the decision rail on its leading edge and an action bar under it. */
+
+  .vr-decision-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    padding: var(--vr-space-3) var(--vr-space-4) var(--vr-space-3) calc(var(--vr-space-4) + 3px);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+    color: var(--vr-fg);
+    overflow: hidden;
+    overflow-wrap: break-word;
+  }
+
+  .vr-decision-card__rail {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    width: 3px;
+    background-color: var(--vr-decision);
+  }
+
+  .vr-decision-card__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+  }
+
+  .vr-decision-card__kind {
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-decision);
+  }
+
+  .vr-decision-card__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  .vr-decision-card__title {
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .vr-decision-card__body {
+    color: var(--vr-fg-muted);
+  }
+
+  .vr-decision-card__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+    margin-top: var(--vr-space-1);
+    padding-top: var(--vr-space-3);
+    border-top: var(--vr-border) solid var(--vr-line);
+  }
+
+  /* Kill switch: on while the sector runs. Engaged, the switch and its state word turn to danger. */
+
+  .vr-killswitch-field {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .vr-killswitch-field[data-disabled] {
+    cursor: not-allowed;
+  }
+
+  .vr-killswitch {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    width: 2.25rem;
+    height: 1.25rem;
+    padding: 0 2px;
+    border: var(--vr-border) solid var(--vr-danger-fg);
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-danger-wash);
+    cursor: pointer;
+  }
+
+  .vr-killswitch__thumb {
+    display: block;
+    width: 0.875rem;
+    height: 0.875rem;
+    border-radius: 50%;
+    background-color: currentColor;
+    color: var(--vr-danger-fg);
+  }
+
+  .vr-killswitch[data-state="checked"] {
+    border-color: var(--vr-success-fg);
+    background-color: var(--vr-success-fg);
+  }
+
+  .vr-killswitch[data-state="checked"] .vr-killswitch__thumb {
+    color: var(--vr-bg-raised);
+    translate: 1rem 0;
+  }
+
+  .vr-killswitch:disabled {
+    border-style: dashed;
+    border-color: var(--vr-line-control);
+    background-color: var(--vr-bg-sunken);
+    cursor: not-allowed;
+  }
+
+  .vr-killswitch:disabled .vr-killswitch__thumb {
+    color: var(--vr-fg-disabled);
+  }
+
+  .vr-killswitch-field__text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .vr-killswitch-field__label {
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg);
+  }
+
+  .vr-killswitch-field__state {
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .vr-killswitch-field__state[data-state="paused"] {
+    color: var(--vr-danger-fg);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .vr-killswitch {
+      transition:
+        background-color var(--vr-duration-fast) var(--vr-ease),
+        border-color var(--vr-duration-fast) var(--vr-ease);
+    }
+
+    .vr-killswitch__thumb {
+      transition: translate var(--vr-duration-base) var(--vr-ease);
+    }
+  }
+}

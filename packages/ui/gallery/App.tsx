@@ -73,6 +73,8 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { type Copy, copy, type Locale } from "./copy/index.ts";
+import { Section } from "./Section.tsx";
+import { SectorsSection } from "./SectorsSection.tsx";
 
 type Theme = "light" | "dark" | "system";
 type Page = "components" | "states";
@@ -215,19 +217,6 @@ export function App() {
   );
 }
 
-function Section({ id, t, children }: { id: keyof Copy["sectionHeads"]; t: Copy; children: ReactNode }) {
-  const section = t.sectionHeads[id];
-  return (
-    <section className="g-section" id={id} aria-labelledby={`${id}-title`}>
-      <div className="g-section__head">
-        <h2 id={`${id}-title`}>{section.title}</h2>
-        <p>{section.note}</p>
-      </div>
-      <div className="g-section__body">{children}</div>
-    </section>
-  );
-}
-
 function ComponentsPage({ t }: { t: Copy }) {
   return (
     <>
@@ -245,6 +234,7 @@ function ComponentsPage({ t }: { t: Copy }) {
       <IdentitySection t={t} />
       <FacesSection t={t} />
       <StatusSection t={t} />
+      <SectorsSection t={t} />
       <SurfacesSection t={t} />
       <LoadingSection t={t} />
       <EmptySection t={t} />

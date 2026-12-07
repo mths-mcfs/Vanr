@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { grainTiles, TILE_SIZE } from "../scripts/generate-grain.ts";
+import { SECTOR_TONES } from "../src/components/SectorBadge.tsx";
 import { computedColors, derivePairs, SURFACES } from "./colorPairs.ts";
 import { accentPalettes, contrast, parseColorBlocks, readStyles, type Theme } from "./tokens.ts";
 
@@ -81,8 +82,23 @@ describe("the derived pair list", () => {
     ["focus", "bg-overlay", "focus ring inside a dialog"],
     ["line-control", "bg-desk", "a field on the desk, as on the sign-in page"],
     ["decision", "decision-wash", "a decision callout's title, the awaiting approval badge"],
+    ["decision", "bg-raised", "the decision card's rail and kind"],
+    ["success-fg", "bg-desk", "the settled part of a coverage bar, the running kill switch"],
+    ["danger-fg", "bg-desk", "the blocked part of a coverage bar, a paused kill switch's word"],
+    ["danger-fg", "danger-wash", "a paused kill switch: its edge and thumb on its fill"],
+    ["bg-raised", "success-fg", "a running kill switch: its thumb on the fill"],
+    ["warning-fg", "bg-desk", "the K2 steps of the effect scale"],
+    ["line-control", "bg-desk", "the effect scale's empty steps, the coverage track"],
   ])("includes %s on %s (%s)", (fg, bg) => {
     expect(has(fg, bg)).toBe(true);
+  });
+
+  test("includes each sector tone's ink on its own wash, as text and as the dot", () => {
+    for (const tone of SECTOR_TONES) {
+      const [fg, bg] = [`agent-${tone}-ink`, `agent-${tone}-wash`];
+      expect(pairs.some((p) => p.fg === fg && p.bg === bg && p.min === 4.5)).toBe(true);
+      expect(pairs.some((p) => p.fg === fg && p.bg === bg && p.min === 3)).toBe(true);
+    }
   });
 });
 
@@ -163,6 +179,32 @@ describe("state colors", () => {
   test.each([["checked"], ["indeterminate"]])("a disabled %s checkbox drops the accent fill", (state) => {
     const c = computedColors(["vr-checkbox"], [":disabled", `[data-state="${state}"]`]);
     expect(c).toEqual({ color: "fg-disabled", background: "bg-sunken", border: "line-control" });
+  });
+
+  test.each([
+    ["running", ['[data-state="checked"]'], { background: "success-fg", border: "success-fg" }],
+    ["paused", ['[data-state="unchecked"]'], { background: "danger-wash", border: "danger-fg" }],
+    [
+      "disabled",
+      [":disabled", '[data-state="checked"]'],
+      { background: "bg-sunken", border: "line-control" },
+    ],
+  ])("a %s kill switch", (_, state, expected) => {
+    expect(computedColors(["vr-killswitch"], state)).toMatchObject(expected);
+  });
+
+  test.each([
+    ["running", "fg-muted"],
+    ["paused", "danger-fg"],
+  ])("a %s kill switch says so in %s", (state, color) => {
+    expect(computedColors(["vr-killswitch-field__state"], [`[data-state="${state}"]`]).color).toBe(color);
+  });
+
+  test.each(SECTOR_TONES.map((tone) => [tone]))("a %s sector badge wears its agent tone", (tone) => {
+    expect(computedColors(["vr-sector"], [`[data-tone="${tone}"]`])).toMatchObject({
+      color: `agent-${tone}-ink`,
+      background: `agent-${tone}-wash`,
+    });
   });
 
   test("a pressed secondary button keeps a border that reads on its fill", () => {
