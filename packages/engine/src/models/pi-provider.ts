@@ -248,7 +248,7 @@ export function piProvider(
           maxRetries: req.retries ?? RETRIES,
           // The reasoning comes out of `maxTokens`, and the product's short calls leave little of it.
           reasoning: "low",
-          cacheRetention: "short",
+          cacheRetention: req.cacheTtl === "1h" ? "long" : "short",
           ...(kind === "openai"
             ? {
                 // The standard tier whatever the project's default is, since it is the one the ledger charges; and the

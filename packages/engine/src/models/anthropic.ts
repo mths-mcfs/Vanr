@@ -522,8 +522,15 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
         stream: true,
         model: req.model,
         max_tokens: req.maxTokens,
-        // Tools come before the system prompt: the cache point on the system prompt covers both.
-        system: [{ type: "text", text: req.system, cache_control: { type: "ephemeral" } }],
+        // Tools come before the system prompt: the cache point on the system prompt covers both. A 1 h
+        // prefix may precede the 5 min tail below; the API refuses only the reverse order.
+        system: [
+          {
+            type: "text",
+            text: req.system,
+            cache_control: req.cacheTtl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" },
+          },
+        ],
         tools,
         messages: req.messages.map(toParam),
         // And the conversation history, on the last block.

@@ -278,6 +278,23 @@ describe("a turn", () => {
     expect(sent[0]?.body.provider).toEqual({ max_price: { prompt: 2, completion: 6 } });
   });
 
+  test("a 1 h prefix asks for each provider's long retention; without it, none goes out", async () => {
+    const openrouterOk = () =>
+      sse([
+        { id: "gen_1", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+        { id: "gen_1", choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } },
+      ]);
+    answers = [() => sse(openaiText("ok")), openrouterOk, () => sse(openaiText("ok")), openrouterOk];
+    await run("openai", request("gpt-6.2-sol", { cacheTtl: "1h" }));
+    await run("openrouter", request("openai/gpt-6-luna", { cacheTtl: "1h" }));
+    await run("openai", request("gpt-6.2-sol"));
+    await run("openrouter", request("openai/gpt-6-luna", { cacheTtl: "5m" }));
+    expect(sent[0]?.body.prompt_cache_options).toEqual({ ttl: "30m" });
+    expect(sent[1]?.body.prompt_cache_retention).toBe("24h");
+    for (const s of sent.slice(2))
+      expect(JSON.stringify(s.body)).not.toMatch(/prompt_cache_(options|retention)/);
+  });
+
   test("every catalog model that isn't Claude exists in pi-ai", async () => {
     for (const m of MODELS) {
       if (m.provider === "anthropic") continue;

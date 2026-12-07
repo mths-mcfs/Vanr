@@ -337,3 +337,43 @@ describe("the transport's own retries", () => {
     expect(await attemptsWith(undefined)).toEqual({ attempts: 3, failed: true });
   });
 });
+
+describe("the cache lifetime of the prefix", () => {
+  async function bodyWith(cacheTtl: "5m" | "1h" | undefined) {
+    let body: Record<string, unknown> = {};
+    const fakeFetch = (async (_url: unknown, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(sseWithTool({ id: "toolu_1", name: "remember" }), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as unknown as typeof fetch;
+    const stream = anthropicProvider("sk-test", { fetch: fakeFetch }).stream({
+      model: "claude-haiku-5-5",
+      system: "FAQ",
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      tools: [],
+      maxTokens: 100,
+      signal: new AbortController().signal,
+      ...(cacheTtl ? { cacheTtl } : {}),
+    });
+    for await (const _ of stream) {
+    }
+    return body;
+  }
+
+  test("1h marks the system prompt with the 1 h ttl and keeps the 5 min tail after it", async () => {
+    const body = await bodyWith("1h");
+    expect(body.system).toEqual([
+      { type: "text", text: "FAQ", cache_control: { type: "ephemeral", ttl: "1h" } },
+    ]);
+    expect(body.cache_control).toEqual({ type: "ephemeral" });
+  });
+
+  test("5m or no lifetime sends the default marker, with no ttl on the wire", async () => {
+    for (const ttl of ["5m", undefined] as const) {
+      const body = await bodyWith(ttl);
+      expect(body.system).toEqual([{ type: "text", text: "FAQ", cache_control: { type: "ephemeral" } }]);
+      expect(JSON.stringify(body)).not.toContain('"ttl"');
+    }
+  });
+});
