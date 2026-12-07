@@ -1,15 +1,9 @@
-// Memory: the three stores (agent, person, workspace), editing with the hash precondition, immutable versions
-// and restore, the review queue; feedback on an answer and reminders.
+// Memory: the three stores (agent, person, workspace) and the precedents of sectors and processes, editing with
+// the hash precondition, immutable versions and restore, the review queue; feedback on an answer and reminders.
 import { can, type MemoryVersion, type Message, type Reminder } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import {
-  contentSha256,
-  MEMORY_ITEM_MAX_BYTES,
-  MEMORY_PATH_MAX,
-  MemoryPathError,
-  parseMemoryPath,
-} from "@vanr/engine/memory";
+import { contentSha256, MEMORY_ITEM_MAX_BYTES, MEMORY_PATH_MAX, MemoryPathError } from "@vanr/engine/memory";
 import { and, asc, desc, eq, or } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -18,12 +12,19 @@ import {
   activeAtSql,
   changeMemory,
   createMemory,
+  isPrecedentScope,
   type MemoryRow,
   type MemoryVersionRow,
   memoriesAt,
+  memoryFilePath,
+  memoryTxWriter,
   memoryVersionsOf,
+  precedentAccess,
+  precedentStore,
+  refusePrecedentReshape,
   restoreMemory,
   storeWhere,
+  validAtSql,
   visibleTo,
 } from "../agent-memory";
 import { agentInWorkspace, requireActiveAgent } from "../agents";
@@ -35,7 +36,7 @@ import { viewMemories, viewMemory, viewMemoryReview, viewMemoryReviews } from ".
 import { channelNameOf, hydrateOne, memoriesFor, messageInWorkspace, postMessage } from "../messages";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { memories, reminders } = schema;
+const { memories, processes, reminders } = schema;
 
 /** The longest text of a short note (`remember`) and of feedback on an answer; a file goes up to 100 kB. */
 export const MEMORY_NOTE_MAX = 4000;
@@ -51,8 +52,10 @@ export const STORE_LIST_LIMIT = 2000;
 export const REMINDER_LIST_LIMIT = 500;
 
 /**
- * A memory item the person may see: in the agent's store (a workspace member), in the workspace's (a member) or
- * in their own store (only its owner; for anyone else, 404). `editable` says whether they may also change it.
+ * A memory item the person may see: in the agent's store (a workspace member), in the workspace's (a member), in
+ * their own store (only its owner; for anyone else, 404) or a precedent of a sector or of one of its processes (a
+ * member of the sector or an admin; for anyone else, 404). `editable` says whether they may also change it: a
+ * precedent, only the sector's lead or an admin.
  */
 export async function memoryFor(deps: AppDeps, me: WorkspaceMember, id: string) {
   // A lesson confined to a channel the person doesn't read is a 404, as if it weren't there.
@@ -66,6 +69,11 @@ export async function memoryFor(deps: AppDeps, me: WorkspaceMember, id: string) 
     return { row, agent: null, editable: true };
   }
   if (row.scope === "workspace") return { row, agent: null, editable: can(me.role, "manage_agents") };
+  if (isPrecedentScope(row.scope)) {
+    const access = row.sectorId ? await precedentAccess(deps.db, me, row.sectorId) : null;
+    if (!access?.read) throw notFound("Memory not found");
+    return { row, agent: null, editable: access.manage };
+  }
   const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId ?? "");
   return { row, agent, editable: can(me.role, "manage_agents") || agent.ownerUserId === me.userId };
 }
@@ -104,10 +112,7 @@ export async function publishMemory(deps: AppDeps, row: MemoryRow) {
 /** A file path inside a store (`clients/acme.md`), by the same rules as the memory tool. */
 function storePath(raw: string): string {
   try {
-    const p = parseMemoryPath(`/memories/workspace/${raw.replace(/^\/+/, "")}`);
-    if (p.kind !== "store" || p.path === "" || p.path.startsWith("remembered/"))
-      throw new MemoryPathError("pick a file name");
-    return p.path;
+    return memoryFilePath(raw.replace(/^\/+/, ""));
   } catch (err) {
     if (err instanceof MemoryPathError) throw badRequest(`Invalid path: ${err.message}`, { field: "path" });
     throw err;
@@ -151,6 +156,39 @@ function toVersion(v: MemoryVersionRow): MemoryVersion {
     createdAt: v.createdAt.toISOString(),
   };
 }
+
+/**
+ * The sector's precedents to a member of it or an admin (404 for anyone else, as if the sector weren't there), and
+ * the store of the sector or of one of its processes (404 for a process of another sector).
+ */
+async function precedentStoreFor(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  sectorId: string,
+  processId: string | null,
+  need: "read" | "manage",
+) {
+  const access = await precedentAccess(deps.db, me, sectorId);
+  if (!access?.read) throw notFound("Sector not found");
+  if (need === "manage" && !access.manage) throw forbidden();
+  if (processId !== null) {
+    const [process] = await deps.db
+      .select({ id: processes.id })
+      .from(processes)
+      .where(
+        and(
+          eq(processes.id, processId),
+          eq(processes.workspaceId, me.workspaceId),
+          eq(processes.sectorId, sectorId),
+        ),
+      );
+    if (!process) throw notFound("Process not found");
+  }
+  return precedentStore({ workspaceId: me.workspaceId, sectorId, processId });
+}
+
+const MEMORY_KINDS = ["decision", "fact", "lesson", "preference"] as const;
+const idParam = z.string().min(1).max(64);
 
 function toReminder(row: typeof reminders.$inferSelect): Reminder {
   return {
@@ -243,6 +281,76 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
   });
 
+  // A sector's precedents, or (with `processId`) one of its processes': members of the sector and admins read.
+  app.get(`${WORKSPACE}/memories/sectors/:sectorId`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { db } = deps;
+    const q = readQuery(c, bitemporalQuery.extend({ processId: idParam.optional() }));
+    const store = await precedentStoreFor(deps, me, param(c, "sectorId"), q.processId ?? null, "read");
+    const base = storeWhere(store);
+    const rows =
+      q.asOf || q.recordedAt
+        ? await memoriesAt(db, base, {
+            asOf: q.asOf ? new Date(q.asOf) : undefined,
+            recordedAt: q.recordedAt ? new Date(q.recordedAt) : undefined,
+            limit: STORE_LIST_LIMIT,
+          })
+        : await db
+            .select()
+            .from(memories)
+            // In force now, as `PrecedentPort.find` reads it: a predecessor whose successor starts later is
+            // archived and still in force until then.
+            .where(q.activeOnly === "true" ? and(base, validAtSql(deps.now())) : base)
+            .orderBy(desc(memories.updatedAt), desc(memories.id))
+            .limit(STORE_LIST_LIMIT);
+    return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
+  });
+
+  // A new precedent of the sector or of one of its processes: the sector's lead or an admin.
+  app.post(`${WORKSPACE}/memories/sectors/:sectorId`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const sectorId = param(c, "sectorId");
+    const query = readQuery(c, z.object({ processId: idParam.optional() }));
+    const input = await readJson(
+      c,
+      z
+        .object({
+          processId: idParam.nullable().optional(),
+          path: z.string().trim().min(1).max(MEMORY_PATH_MAX).nullable().optional(),
+          // Characters never outnumber UTF-8 bytes: a longer text is too big before counting its bytes.
+          text: z.string().min(1).max(MEMORY_ITEM_MAX_BYTES),
+          kind: z.enum(MEMORY_KINDS).optional(),
+          validFrom: isoTime.nullable().optional(),
+          supersedes: idParam.nullable().optional(),
+        })
+        .strict(),
+    );
+    if (query.processId !== undefined && input.processId != null && input.processId !== query.processId)
+      throw badRequest("The process in the query and in the body differ", { field: "processId" });
+    const processId = input.processId ?? query.processId ?? null;
+    await precedentStoreFor(deps, me, sectorId, processId, "manage");
+    const writer = memoryTxWriter(deps);
+    const written = await deps.db.transaction((tx) =>
+      writer.writePrecedent(tx, {
+        actor: { type: "person", id: me.userId },
+        workspaceId: me.workspaceId,
+        sectorId,
+        processId,
+        path: input.path ? input.path.replace(/^\/+/, "") : null,
+        text: input.text,
+        kind: input.kind ?? "decision",
+        validFrom: input.validFrom ? new Date(input.validFrom) : null,
+        supersedes: input.supersedes ?? null,
+      }),
+    );
+    await written.afterCommit();
+    const [row] = await deps.db.select().from(memories).where(eq(memories.id, written.value.memoryId));
+    if (!row) throw notFound("Memory not found");
+    return c.json(await viewMemory(deps.db, me, row), 201);
+  });
+
   app.post(`${WORKSPACE}/memories`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -303,7 +411,7 @@ export function registerMemories(app: Hono<AppEnv>) {
           // The same cap as feedback (4000) on short notes; a file goes up to 100 kB.
           text: (row.path ? z.string() : z.string().trim())
             .min(1)
-            .max(row.path ? MEMORY_ITEM_MAX_BYTES : MEMORY_NOTE_MAX)
+            .max(row.path || isPrecedentScope(row.scope) ? MEMORY_ITEM_MAX_BYTES : MEMORY_NOTE_MAX)
             .optional(),
           path: z.string().trim().min(1).max(MEMORY_PATH_MAX).optional(),
           pinned: z.boolean().optional(),
@@ -327,6 +435,15 @@ export function registerMemories(app: Hono<AppEnv>) {
     // clearing expired `validUntil` on `archived: false` or applying `archiveValidityPatch` on `archived: true`.
     const temporal = parseTemporalWindow(input.validFrom, input.validUntil);
     const textChanged = input.text !== undefined && input.text !== row.text;
+    // `changeMemory` checks the same against the locked row; this answers before anything is locked.
+    if (isPrecedentScope(row.scope))
+      refusePrecedentReshape(row, {
+        ...(textChanged ? { text: input.text } : {}),
+        path: input.path,
+        archived: input.archived,
+        validFrom: temporal.validFrom,
+        validUntil: temporal.validUntil,
+      });
     const op =
       input.archived === true
         ? "archive"
@@ -372,6 +489,14 @@ export function registerMemories(app: Hono<AppEnv>) {
     );
     await publishMemory(deps, updated);
     return c.json(await viewMemory(deps.db, me, updated));
+  });
+
+  // One item of any store the person may see (after the fixed paths `mine` and `workspace`).
+  app.get(`${WORKSPACE}/memories/:memoryId`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { row } = await memoryFor(deps, me, param(c, "memoryId"));
+    return c.json(await viewMemory(deps.db, me, row), 200, { "cache-control": "no-store" });
   });
 
   app.get(`${WORKSPACE}/memories/:memoryId/versions`, async (c) => {

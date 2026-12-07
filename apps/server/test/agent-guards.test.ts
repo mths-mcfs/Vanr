@@ -280,6 +280,7 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "POST /agent-drafts": { none: "drafts a new agent" },
   "POST /agent-imports/github": { none: "reads instructions to create an agent" },
   "POST /memories": { none: "writes the person's or the workspace's store" },
+  "POST /memories/sectors/:sectorId": { none: "writes a sector's or process's precedent store" },
   "POST /calendar/proposals/:proposalId/confirm": { none: "the person writes their calendar" },
   "POST /calendar/proposals/:proposalId/dismiss": { none: "the person drops a suggestion" },
   "PATCH /messages/:messageId": { none: "the author edits their own words; it starts no run" },
