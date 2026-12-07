@@ -1,0 +1,755 @@
+// The process motor on PGlite (its in-memory loop): every step kind through test ports, the composite links of agent
+// runs and decision items, version pinning across a publish, the kill switch pausing a run before its next active
+// step, a decision resolved while nobody listened, gated effects, the effect keys' replay, launch idempotency and the
+// sector's active-step slots versus idle waits.
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import type { ProcessLaunchInput, SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
+import { type OpenDb, openDb, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import type { ProcessSpec } from "@vanr/engine/process-spec";
+import { and, eq } from "drizzle-orm";
+import type { AppDeps, WorkspaceMember } from "../context";
+import { createWorkspace } from "../members";
+import { type ProcessExecutors, ProcessMotor, processEventWaits, stepExecute } from "./motor";
+import { processAccess, publishProcess, specHash } from "./service";
+
+const { processes, processVersions, processRuns, processRunSteps, decisionItems, effectKeys, domainEvents } =
+  schema;
+
+let opened: OpenDb;
+let deps: AppDeps;
+let ws = "";
+const sector = "sec_ops";
+const ana = { id: "u_ana", name: "Ana" };
+let me: WorkspaceMember;
+let agentId = "";
+
+let budgetOk = true;
+const status = (sectorId: string): SectorBudgetStatus => ({
+  sectorId,
+  limitUsd: 10,
+  paused: false,
+  period: "2026-12",
+  remainingUsd: 10,
+  reservedUsd: 0,
+  spentUsd: 0,
+});
+const budget: SectorBudgetPort = {
+  status: async ({ sectorId }) => status(sectorId),
+  check: async ({ sectorId }) =>
+    budgetOk
+      ? { ok: true, status: status(sectorId) }
+      : { ok: false, reason: "budget", status: status(sectorId) },
+};
+
+const calls: string[] = [];
+let hold: Promise<void> | null = null;
+
+const executors: ProcessExecutors = {
+  queryBase: {
+    async query(ctx) {
+      calls.push(`query:${ctx.baseId}`);
+      return { output: { rows: [{ id: "r1", amount: 80 }], count: 1 } };
+    },
+  },
+  agentTask: {
+    async run(ctx) {
+      calls.push(`agent:${ctx.stepId}`);
+      // The agent run carries the process run's id, as the composite FK of the step requires.
+      const id = `run_${ctx.idempotencyKey.replaceAll(":", "_")}`;
+      await deps.db
+        .insert(schema.runs)
+        .values({
+          id,
+          workspaceId: ctx.workspaceId,
+          agentId,
+          model: "m",
+          sectorId: ctx.sectorId,
+          processRunId: ctx.runId,
+          status: "done",
+        })
+        .onConflictDoNothing();
+      return { output: { summary: "done" }, agentRunId: id, costUsd: 0.25 };
+    },
+  },
+  debate: {
+    async check(ctx) {
+      calls.push(`debate:${ctx.question}`);
+      return { output: { outcome: "approved" } };
+    },
+  },
+  connector: {
+    async execute(ctx) {
+      calls.push(`connector:${ctx.service}.${ctx.action}:${ctx.idempotencyKey}`);
+      if (hold) await hold;
+      return { output: { sent: true } };
+    },
+  },
+  mutate: {
+    async apply(_tx, ctx) {
+      calls.push(`mutate:${ctx.target}.${ctx.operation}`);
+      return { output: { written: ctx.target } };
+    },
+  },
+};
+
+let motor: ProcessMotor;
+
+beforeAll(async () => {
+  opened = await openDb({ kind: "pglite", dataDir: null });
+  const { db } = opened;
+  await db.insert(schema.users).values({ ...ana, email: "ana@example.com" });
+  ws = (await createWorkspace(db, { name: "Shop", context: "", user: ana })).workspaceId;
+  await db.insert(schema.sectors).values({ id: sector, workspaceId: ws, name: "Ops", slug: "ops" });
+  me = { workspaceId: ws, userId: ana.id, role: "owner", handle: "ana" };
+  agentId = newId("agt");
+  await db.insert(schema.agents).values({
+    id: agentId,
+    workspaceId: ws,
+    name: "Lia",
+    handle: "lia",
+    model: "m",
+    ownerUserId: ana.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
+  await db.insert(schema.knowledgePages).values({
+    id: "pg_refunds",
+    workspaceId: ws,
+    slug: "refund-policy",
+    title: "Refund policy",
+    docKind: "policy",
+    docStatus: "official",
+    sectorId: sector,
+    updatedBy: { type: "person", id: ana.id } as never,
+    policySpec: {
+      version: 1,
+      rules: [
+        {
+          kind: "compare",
+          id: "cap",
+          left: { fact: "amount" },
+          op: "<=",
+          right: { value: 100 },
+          message: "Refunds up to 100",
+        },
+      ],
+    } as never,
+  });
+  deps = { db, now: () => new Date() } as unknown as AppDeps;
+});
+afterAll(() => opened.close());
+
+beforeEach(async () => {
+  calls.length = 0;
+  budgetOk = true;
+  hold = null;
+  motor = new ProcessMotor(() => deps, { budget, executors, sweepEveryMs: 0, stepsPerSector: 1 });
+  await motor.start();
+});
+afterEach(() => motor.stop());
+
+/** A published process with `spec`, whose version is `n`. */
+async function published(spec: Omit<ProcessSpec, "version" | "name" | "triggers">, name = "P") {
+  const id = newId("prc");
+  const full = { version: 1, name, triggers: [{ kind: "manual" }], ...spec };
+  await deps.db.insert(processes).values({ id, workspaceId: ws, sectorId: sector, name, draftSpec: full });
+  const access = await processAccess(deps.db, me, id);
+  await publishProcess(deps.db, access, { by: ana.id, note: null, at: new Date() });
+  return id;
+}
+
+const launch = (processId: string, extra: Partial<ProcessLaunchInput> = {}) =>
+  motor.launch({
+    workspaceId: ws,
+    processId,
+    input: {},
+    trigger: "manual",
+    startedBy: { type: "person", id: ana.id },
+    ...extra,
+  });
+
+async function runOf(id: string) {
+  const [row] = await deps.db.select().from(processRuns).where(eq(processRuns.id, id));
+  if (!row) throw new Error("no run");
+  return row;
+}
+
+async function stepsOf(runId: string) {
+  return deps.db.select().from(processRunSteps).where(eq(processRunSteps.runId, runId));
+}
+
+async function until(check: () => Promise<boolean>, ms = 5_000) {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error("timed out");
+    await Bun.sleep(10);
+  }
+}
+
+const runId = (r: Awaited<ReturnType<typeof launch>>) => {
+  if (!r.ok) throw new Error(`launch refused: ${r.reason}`);
+  return r.run.id;
+};
+
+const code = (id: string, source: unknown) => ({
+  id,
+  title: id,
+  kind: "deterministic_code" as const,
+  config: { source: JSON.stringify(source) },
+});
+
+describe("every step kind", () => {
+  test("a run walks code, Base, agent, Business CI, debate, waits, connector and workspace steps", async () => {
+    const pid = await published({
+      entry: "read",
+      steps: [
+        { id: "read", title: "Read", kind: "query_base", config: { baseId: "base_orders" } },
+        {
+          id: "calc",
+          title: "Calc",
+          kind: "deterministic_code",
+          config: { source: JSON.stringify({ amount: "$.steps.read.rows.0.amount" }) },
+          context: { steps: ["read"] },
+        },
+        { id: "think", title: "Think", kind: "agent_task", config: { instructions: "Check the order" } },
+        {
+          id: "ci",
+          title: "Refund policy",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_refunds"] },
+          context: { steps: ["calc"] },
+        },
+        { id: "debate", title: "Debate", kind: "debate_check", config: { question: "Refund?" } },
+        { id: "pause", title: "Pause", kind: "wait_duration", config: { durationMs: 30 } },
+        {
+          id: "event",
+          title: "Event",
+          kind: "wait_event",
+          config: { event: "issue.created", timeoutMs: 60_000 },
+        },
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Go?", timeoutMs: 60_000 } },
+        {
+          id: "mail",
+          title: "Mail",
+          kind: "connector_action",
+          config: { service: "gmail", action: "send", effect: "K2" },
+        },
+        {
+          id: "log",
+          title: "Log",
+          kind: "mutate_workspace",
+          config: { target: "issue", operation: "update" },
+        },
+      ],
+      edges: [
+        { from: "read", to: "calc" },
+        { from: "calc", to: "think" },
+        { from: "think", to: "ci" },
+        { from: "ci", to: "debate" },
+        { from: "debate", to: "pause" },
+        { from: "pause", to: "event" },
+        { from: "event", to: "ask" },
+        { from: "ask", to: "mail" },
+        { from: "mail", to: "log" },
+      ],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "event");
+    // An event of another type doesn't move it; the right one does, through the bus subscriber.
+    const sub = processEventWaits(motor, () => deps.db);
+    const event = (type: string) => ({
+      id: newId("evt"),
+      workspaceId: ws,
+      sectorId: null,
+      type,
+      subjectKind: null,
+      subjectId: null,
+      payload: { title: "x" },
+      actor: null,
+      untrusted: false,
+      source: null,
+      occurredAt: new Date().toISOString(),
+      dedupeKey: null,
+      attempt: 1,
+    });
+    await sub.handle(event("base.row_created"));
+    await motor.idle();
+    expect((await runOf(id)).wait?.kind).toBe("event");
+    await sub.handle(event("issue.created"));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    const run = await runOf(id);
+    expect(run.status).toBe("waiting");
+    const wait = run.wait as { decisionItemId: string };
+    const [item] = await deps.db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.id, wait.decisionItemId));
+    expect(item).toMatchObject({
+      kind: "process_ask",
+      processRunId: id,
+      sectorId: sector,
+      status: "pending",
+    });
+    await deps.db
+      .update(decisionItems)
+      .set({ status: "resolved", resolution: { choice: "go", note: null } })
+      .where(eq(decisionItems.id, wait.decisionItemId));
+    await motor.wake(id, "decision");
+    await until(async () => (await runOf(id)).status === "succeeded");
+    expect(calls).toEqual([
+      "query:base_orders",
+      `agent:think`,
+      "debate:Refund?",
+      `connector:gmail.send:process:${id}:mail:1`,
+      "mutate:issue.update",
+    ]);
+    const steps = await stepsOf(id);
+    const by = Object.fromEntries(steps.map((s) => [s.stepId, s]));
+    expect(by.calc?.output).toEqual({ amount: 80 });
+    expect(by.ci?.output).toMatchObject({ outcome: "approved" });
+    expect(by.think?.agentRunId).toBe(`run_process_${id}_think_1`);
+    expect(by.ask?.decisionItemId).toBe(wait.decisionItemId);
+    expect(by.ask?.output).toMatchObject({ outcome: "go" });
+    expect(by.event?.output).toMatchObject({ outcome: "matched", event: { type: "issue.created" } });
+    expect((await runOf(id)).costUsd).toBe(0.25);
+    const keys = await deps.db.select().from(effectKeys).where(eq(effectKeys.runId, id));
+    expect(keys.map((k) => [k.key, k.status]).sort()).toEqual([
+      [`process:${id}:log:1`, "done"],
+      [`process:${id}:mail:1`, "done"],
+    ]);
+    const events = await deps.db
+      .select({ type: domainEvents.type, payload: domainEvents.payload })
+      .from(domainEvents)
+      .where(and(eq(domainEvents.workspaceId, ws), eq(domainEvents.subjectId, id)));
+    expect(events.map((e) => e.type).sort()).toEqual(["process.run_completed", "process.run_started"]);
+    expect(events[0]?.payload).toMatchObject({
+      processRunId: id,
+      origin: { kind: "process", processRunId: id },
+    });
+  });
+
+  test("a Business CI that blocks fails the run unless the spec routes the outcome", async () => {
+    const blocked = await published({
+      entry: "calc",
+      steps: [
+        code("calc", { amount: 500 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_refunds"] },
+          context: { steps: ["calc"] },
+        },
+        {
+          id: "mail",
+          title: "Mail",
+          kind: "connector_action",
+          config: { service: "gmail", action: "send", effect: "K2" },
+        },
+      ],
+      edges: [
+        { from: "calc", to: "ci" },
+        { from: "ci", to: "mail" },
+      ],
+    });
+    const id = runId(await launch(blocked));
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).errorCode).toBe("business_ci.blocked");
+    expect(calls).toEqual([]);
+
+    const routed = await published({
+      entry: "calc",
+      steps: [
+        code("calc", { amount: 500 }),
+        {
+          id: "ci",
+          title: "CI",
+          kind: "business_ci",
+          config: { action: "Refund", policyPageIds: ["pg_refunds"] },
+          context: { steps: ["calc"] },
+        },
+        {
+          id: "mail",
+          title: "Mail",
+          kind: "connector_action",
+          config: { service: "gmail", action: "send", effect: "K2" },
+        },
+        { id: "escalate", title: "Escalate", kind: "agent_task", config: { instructions: "Escalate" } },
+      ],
+      edges: [
+        { from: "calc", to: "ci" },
+        { from: "ci", to: "mail", when: "approved" },
+        { from: "ci", to: "escalate", when: "blocked" },
+      ],
+    });
+    const id2 = runId(await launch(routed));
+    await until(async () => (await runOf(id2)).status === "succeeded");
+    expect(calls).toEqual(["agent:escalate"]);
+    const steps = Object.fromEntries((await stepsOf(id2)).map((s) => [s.stepId, s.status]));
+    expect(steps).toEqual({ calc: "succeeded", ci: "succeeded", escalate: "succeeded", mail: "skipped" });
+  });
+
+  test("a K3 action waits for a person's approval of the exact payload, then runs once", async () => {
+    const pid = await published({
+      entry: "pay",
+      steps: [
+        {
+          id: "pay",
+          title: "Refund",
+          kind: "connector_action",
+          config: { service: "stripe", action: "refund", effect: "K3", input: { cents: 800 } },
+        },
+      ],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).wait?.kind === "decision");
+    expect(calls).toEqual([]);
+    const [step] = await stepsOf(id);
+    const [item] = await deps.db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.id, step?.decisionItemId ?? ""));
+    expect(item).toMatchObject({ effect: "K3", processRunId: id, status: "pending" });
+    expect(typeof item?.payload.payloadHash).toBe("string");
+    await deps.db
+      .update(decisionItems)
+      .set({ status: "resolved", resolution: { choice: "approve", note: null } })
+      .where(eq(decisionItems.id, item?.id ?? ""));
+    await motor.wake(id, "decision");
+    await until(async () => (await runOf(id)).status === "succeeded");
+    expect(calls).toEqual([`connector:stripe.refund:process:${id}:pay:1`]);
+  });
+});
+
+describe("version pinning, the kill switch and waking", () => {
+  test("a run keeps its version while a new one is published under it", async () => {
+    const pid = await published({
+      entry: "wait",
+      steps: [
+        {
+          id: "wait",
+          title: "Wait",
+          kind: "wait_event",
+          config: { event: "issue.created", timeoutMs: 60_000 },
+        },
+        code("v", { version: 1 }),
+      ],
+      edges: [{ from: "wait", to: "v" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    await deps.db
+      .update(processes)
+      .set({
+        draftSpec: {
+          version: 1,
+          name: "P",
+          triggers: [{ kind: "manual" }],
+          entry: "v",
+          steps: [code("v", { version: 2 })],
+          edges: [],
+        },
+      })
+      .where(eq(processes.id, pid));
+    await publishProcess(deps.db, await processAccess(deps.db, me, pid), {
+      by: ana.id,
+      note: null,
+      at: new Date(),
+    });
+    await motor.wake(id, "event", { eventType: "issue.created", eventId: "e1", payload: {} });
+    await until(async () => (await runOf(id)).status === "succeeded");
+    const run = await runOf(id);
+    expect(run.version).toBe(1);
+    expect(run.output).toEqual({
+      steps: {
+        wait: { event: { id: "e1", type: "issue.created", payload: {} }, outcome: "matched" },
+        v: { version: 1 },
+      },
+    });
+    const id2 = runId(await launch(pid));
+    await until(async () => (await runOf(id2)).status === "succeeded");
+    expect((await runOf(id2)).version).toBe(2);
+  });
+
+  test("pausing the process stops the run before its next active step; resuming goes on", async () => {
+    const pid = await published({
+      entry: "wait",
+      steps: [
+        {
+          id: "wait",
+          title: "Wait",
+          kind: "wait_event",
+          config: { event: "issue.created", timeoutMs: 60_000 },
+        },
+        {
+          id: "mail",
+          title: "Mail",
+          kind: "connector_action",
+          config: { service: "gmail", action: "send", effect: "K2" },
+        },
+      ],
+      edges: [{ from: "wait", to: "mail" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    await deps.db.update(processes).set({ status: "paused" }).where(eq(processes.id, pid));
+    await motor.wake(id, "event", { eventType: "issue.created", payload: {} });
+    await until(async () => (await runOf(id)).status === "paused");
+    expect((await runOf(id)).errorCode).toBe("process_paused");
+    expect(calls).toEqual([]);
+    // A launch while paused is refused.
+    expect(await launch(pid)).toEqual({ ok: false, reason: "process_paused" });
+    await deps.db.update(processes).set({ status: "active" }).where(eq(processes.id, pid));
+    await motor.resume({ id, workspaceId: ws });
+    await until(async () => (await runOf(id)).status === "succeeded");
+    expect(calls).toHaveLength(1);
+  });
+
+  test("the sector's pause and the budget pause a run too; archiving the process cancels it", async () => {
+    const pid = await published({
+      entry: "wait",
+      steps: [
+        {
+          id: "wait",
+          title: "Wait",
+          kind: "wait_event",
+          config: { event: "issue.created", timeoutMs: 60_000 },
+        },
+        code("after", { ok: true }),
+      ],
+      edges: [{ from: "wait", to: "after" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    budgetOk = false;
+    expect(await launch(pid)).toEqual({ ok: false, reason: "budget" });
+    await motor.wake(id, "event", { eventType: "issue.created", payload: {} });
+    await until(async () => (await runOf(id)).status === "paused");
+    expect((await runOf(id)).errorCode).toBe("budget");
+    budgetOk = true;
+    await deps.db.update(schema.sectors).set({ status: "paused" }).where(eq(schema.sectors.id, sector));
+    await motor.resume({ id, workspaceId: ws });
+    await until(async () => (await runOf(id)).errorCode === "sector_paused");
+    expect(await launch(pid)).toEqual({ ok: false, reason: "sector_paused" });
+    await deps.db.update(schema.sectors).set({ status: "active" }).where(eq(schema.sectors.id, sector));
+    await deps.db.update(processes).set({ status: "archived" }).where(eq(processes.id, pid));
+    await motor.resume({ id, workspaceId: ws });
+    await until(async () => (await runOf(id)).status === "canceled");
+    expect((await runOf(id)).errorCode).toBe("process.archived");
+  });
+
+  test("a decision resolved while nobody listened moves the run when its loop starts again (B3 S1)", async () => {
+    const pid = await published({
+      entry: "ask",
+      steps: [
+        {
+          id: "ask",
+          title: "Ask",
+          kind: "wait_decision",
+          config: { question: "Refund?", timeoutMs: 60_000 },
+        },
+        code("yes", { done: "yes" }),
+        code("no", { done: "no" }),
+      ],
+      edges: [
+        { from: "ask", to: "yes", when: "approve" },
+        { from: "ask", to: "no", when: "reject" },
+      ],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    await motor.stop();
+    const [step] = await stepsOf(id);
+    const [item] = await deps.db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.id, step?.decisionItemId ?? ""));
+    expect(item?.payload.options).toEqual(["approve", "reject"]);
+    // Resolved with no wake at all: the relay's message was lost.
+    await deps.db
+      .update(decisionItems)
+      .set({ status: "resolved", resolution: { choice: "reject", note: null } })
+      .where(eq(decisionItems.id, item?.id ?? ""));
+    motor = new ProcessMotor(() => deps, { budget, executors, sweepEveryMs: 0 });
+    await motor.start();
+    await until(async () => (await runOf(id)).status === "succeeded");
+    const steps = Object.fromEntries((await stepsOf(id)).map((s) => [s.stepId, s.status]));
+    expect(steps).toEqual({ ask: "succeeded", no: "succeeded", yes: "skipped" });
+  });
+
+  test("a wait past its deadline takes the timeout edge, or fails without one", async () => {
+    const pid = await published({
+      entry: "ask",
+      steps: [
+        { id: "ask", title: "Ask", kind: "wait_decision", config: { question: "Q", timeoutMs: 30 } },
+        code("late", { late: true }),
+      ],
+      edges: [{ from: "ask", to: "late", when: "timeout" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "succeeded");
+    const [ask] = (await stepsOf(id)).filter((s) => s.stepId === "ask");
+    const [item] = await deps.db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.id, ask?.decisionItemId ?? ""));
+    expect(item?.status).toBe("expired");
+    const strict = await published({
+      entry: "w",
+      steps: [{ id: "w", title: "W", kind: "wait_event", config: { event: "issue.created", timeoutMs: 30 } }],
+      edges: [],
+    });
+    const id2 = runId(await launch(strict));
+    await until(async () => (await runOf(id2)).status === "failed");
+    expect((await runOf(id2)).errorCode).toBe("process.wait_timeout");
+  });
+
+  test("a failing step retries up to its attempts, then fails the run", async () => {
+    const pid = await published({
+      entry: "x",
+      steps: [
+        { id: "x", title: "X", kind: "debate_check", config: { question: "boom" }, caps: { maxAttempts: 2 } },
+      ],
+      edges: [],
+    });
+    let n = 0;
+    const flaky = new ProcessMotor(() => deps, {
+      budget,
+      sweepEveryMs: 0,
+      executors: {
+        debate: {
+          async check() {
+            n++;
+            throw new Error("debate down");
+          },
+        },
+      },
+    });
+    await motor.stop();
+    motor = flaky;
+    await motor.start();
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "failed", 10_000);
+    expect(n).toBe(2);
+    expect((await stepsOf(id)).map((s) => s.attempt).sort()).toEqual([1, 2]);
+    expect((await runOf(id)).errorCode).toBe("process.step_error");
+  });
+});
+
+describe("launch and effects across replays", () => {
+  test("a launch with a used dedupeKey returns the first run and starts nothing (B5 S1)", async () => {
+    const pid = await published({ entry: "a", steps: [code("a", { ok: 1 })], edges: [] });
+    const [first, second] = await Promise.all([
+      launch(pid, { dedupeKey: "evt_1" }),
+      launch(pid, { dedupeKey: "evt_1" }),
+    ]);
+    const third = await launch(pid, { dedupeKey: "evt_1" });
+    const ids = [first, second, third].map(runId);
+    expect(new Set(ids).size).toBe(1);
+    expect([first, second, third].filter((r) => r.ok && r.duplicate)).toHaveLength(2);
+    const rows = await deps.db.select().from(processRuns).where(eq(processRuns.processId, pid));
+    expect(rows).toHaveLength(1);
+    const started = await deps.db
+      .select()
+      .from(domainEvents)
+      .where(and(eq(domainEvents.subjectId, ids[0] as string), eq(domainEvents.type, "process.run_started")));
+    expect(started).toHaveLength(1);
+    expect(await launch("prc_missing")).toEqual({ ok: false, reason: "not_found" });
+  });
+
+  test("an unpublished process is refused; the version hash is the canonical spec's", async () => {
+    const id = newId("prc");
+    await deps.db.insert(processes).values({ id, workspaceId: ws, sectorId: sector, name: "Draft" });
+    expect(await launch(id)).toEqual({ ok: false, reason: "not_published" });
+    const pid = await published({ entry: "a", steps: [code("a", { ok: 1 })], edges: [] });
+    const [v] = await deps.db.select().from(processVersions).where(eq(processVersions.processId, pid));
+    expect(v?.specHash).toBe(specHash({ ...v?.spec }));
+  });
+
+  test("a connector call whose key is still pending after a restart is never sent again", async () => {
+    const pid = await published({
+      entry: "mail",
+      steps: [
+        {
+          id: "mail",
+          title: "Mail",
+          kind: "connector_action",
+          config: { service: "gmail", action: "send", effect: "K2" },
+        },
+      ],
+      edges: [],
+    });
+    let release!: () => void;
+    hold = new Promise((r) => {
+      release = r;
+    });
+    const id = runId(await launch(pid));
+    await until(async () => calls.length === 1);
+    // The process "dies" with the call out and its key pending; a new motor replays the step.
+    await deps.db.update(processRunSteps).set({ status: "running" }).where(eq(processRunSteps.runId, id));
+    hold = null;
+    const replay = new ProcessMotor(() => deps, { budget, executors, sweepEveryMs: 0 });
+    // The old loop's call never returns in this story: release it only after the replay decided.
+    const old = motor;
+    motor = replay;
+    (old as unknown as { stopped: boolean }).stopped = true;
+    await replay.start();
+    await until(async () => (await runOf(id)).status === "failed");
+    expect((await runOf(id)).errorCode).toBe("process.effect_unknown");
+    expect(calls).toHaveLength(1);
+    release();
+    await old.stop();
+    const [key] = await deps.db
+      .select()
+      .from(effectKeys)
+      .where(eq(effectKeys.key, `process:${id}:mail:1`));
+    expect(key?.status).not.toBe("failed");
+  });
+
+  test("a step that already succeeded is not run again when its exec replays", async () => {
+    const pid = await published({
+      entry: "log",
+      steps: [
+        {
+          id: "log",
+          title: "Log",
+          kind: "mutate_workspace",
+          config: { target: "memory", operation: "create" },
+        },
+      ],
+      edges: [],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "succeeded");
+    // Replaying the exec step (DBOS after a crash between the commit and the step's checkpoint).
+    await deps.db.update(processRuns).set({ status: "running" }).where(eq(processRuns.id, id));
+    const out = await stepExecute(deps, { budget, executors, stepsPerSector: 1 } as never, id, "log", 1);
+    expect(out).toBe("done");
+    // The key lets a second claim of the same attempt reuse the first write instead of writing twice.
+    await deps.db.update(processRunSteps).set({ status: "running" }).where(eq(processRunSteps.runId, id));
+    await stepExecute(deps, { budget, executors, stepsPerSector: 1 } as never, id, "log", 1);
+    expect(calls).toEqual(["mutate:memory.create"]);
+  });
+});
+
+describe("slots", () => {
+  test("a sector's waiting runs take no slot: a new run executes while they wait", async () => {
+    const waiter = await published({
+      entry: "w",
+      steps: [
+        { id: "w", title: "W", kind: "wait_event", config: { event: "issue.created", timeoutMs: 600_000 } },
+      ],
+      edges: [],
+    });
+    const waiting = await Promise.all(Array.from({ length: 6 }, () => launch(waiter)));
+    await until(async () =>
+      (await Promise.all(waiting.map((r) => runOf(runId(r))))).every((r) => r.status === "waiting"),
+    );
+    const quick = await published({ entry: "a", steps: [code("a", { ok: 1 })], edges: [] });
+    const id = runId(await launch(quick));
+    await until(async () => (await runOf(id)).status === "succeeded");
+    expect(motor.busy(sector)).toBe(0);
+    for (const r of waiting) await motor.cancel({ id: runId(r), workspaceId: ws }, null);
+  });
+});
