@@ -7,8 +7,8 @@ import {
   RUNNER_PROTOCOL,
   type RunnerFrame,
   SECTOR_SCOPE_FEATURE,
-  STAGING_OVERLAY_FEATURE,
   type SectorScope,
+  STAGING_OVERLAY_FEATURE,
   VALIDATE_RUN_FEATURE,
 } from "@vanr/engine/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
