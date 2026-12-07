@@ -8,7 +8,6 @@ import type {
   ParseScheduleBody,
   RecurrenceRule,
   Routine,
-  RoutineContent,
   RoutineDraftBody,
   RoutineDuplicateBody,
   RoutineEstimate,
@@ -19,7 +18,6 @@ import type {
   RoutineRun,
   RoutineRunBody,
   RoutineStarted,
-  RoutineTarget,
   RoutineTestBody,
   RoutineTrigger,
   RoutineVersion,
@@ -50,6 +48,8 @@ import {
   contentOf,
   DEFAULT_POLICY,
   draftOf,
+  FIRE_DATA_CHARS,
+  fireData,
   hasWebhook,
   insertRoutine,
   listedVersionOf,
@@ -60,12 +60,17 @@ import {
   readsContent,
   rebased,
   registerFire,
+  requireRoutineProcess,
+  requireRoutineSector,
   routineById,
   ruleSchema,
   runsAt,
+  type StoredContent,
+  type StoredTarget,
   sameTriggers,
   saveDraft,
   saveRoutine,
+  sectorStop,
   skipRun,
   startRoutineRun,
   targetSchema,
@@ -103,13 +108,16 @@ const routineFields = {
   triggers: triggersSchema.optional(),
   policy: policySchema.optional(),
 };
+/** The sector the routine runs for: a setting of the routine (like `active`), outside its versions and drafts. */
+const sectorField = z.string().min(1).max(80).nullable().optional();
 const routineInput = z
-  .object({ ...routineFields, active: z.boolean().optional() })
+  .object({ ...routineFields, active: z.boolean().optional(), sectorId: sectorField })
   .strict() satisfies z.ZodType<RoutineInput>;
 const routinePatch = z
   .object({
     ...routineFields,
     active: z.boolean().optional(),
+    sectorId: sectorField,
     version: z.number().int().min(1).optional(),
     draftRevision: z.string().optional(),
   })
@@ -132,6 +140,26 @@ const triggersFrom = (input: { trigger?: RoutineTrigger; triggers?: RoutineTrigg
   input.triggers ?? (input.trigger ? [input.trigger] : null);
 
 const personOf = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
+
+/**
+ * A body's structured payload for the fire (`RoutineContext.data`): the JSON it holds, or the text itself when it
+ * isn't JSON, shaped by `wrap`. Without `wrap`, only a JSON object counts (a test's sample stands for the whole
+ * payload). Past FIRE_DATA_CHARS it is left out.
+ */
+function dataOf(
+  raw: string,
+  wrap?: (body: unknown) => Record<string, unknown>,
+): { data?: Record<string, unknown> } {
+  if (raw.length > FIRE_DATA_CHARS) return {};
+  let body: unknown = raw;
+  try {
+    body = JSON.parse(raw) as unknown;
+  } catch {
+    if (!wrap) return {};
+  }
+  const data = fireData(wrap ? wrap(body) : body);
+  return data ? { data } : {};
+}
 const runBody = z
   .object({ key: z.string().trim().min(1).max(200).optional() })
   .strict() satisfies z.ZodType<RoutineRunBody>;
@@ -184,31 +212,36 @@ function webhookSealer(deps: AppDeps): Sealer {
 }
 
 /**
- * Checks what only the server knows: the agent, the channel, the rule, the time, the inbox and each trigger's
- * filter. `askedBy` is whom the routine runs for (its creator): a debate it opens is asked by that person. With the
- * routine as it was (`current`), a trigger already published isn't checked again: a "once" that already ran stays
- * editable.
+ * Checks what only the server knows: the agent, the channel, the process, the rule, the time, the inbox and each
+ * trigger's filter. `askedBy` is whom the routine runs for (its creator): a debate it opens is asked by that
+ * person. With the routine as it was (`current`), a trigger already published isn't checked again: a "once" that
+ * already ran stays editable. `sectorId` is the sector the routine will run for (a process must be of it).
  */
 async function checkInput(
   deps: AppDeps,
   me: WorkspaceMember,
   input: {
     agentId: string;
-    target: RoutineTarget;
+    target: StoredTarget;
     triggers: RoutineTrigger[];
     policy?: Partial<RoutinePolicy>;
   },
   askedBy: string,
   current?: RoutineRow,
+  sectorId: string | null = current?.sectorId ?? null,
 ) {
-  // Review mode holds the writes the agent makes through a tool. A file and a debate don't go through a tool (the
-  // routine saves the result): the mode would have nothing to hold, so it isn't accepted.
-  if (input.policy?.review && (input.target.kind === "file" || input.target.kind === "debate"))
+  // Review mode holds the writes the agent makes through a tool. A file, a debate and a process don't go through
+  // the agent's tools (the routine saves the result, or the process gates its own steps): the mode would have
+  // nothing to hold, so it isn't accepted.
+  const kind = input.target.kind;
+  if (input.policy?.review && (kind === "file" || kind === "debate" || kind === "process"))
     throw new HttpError(
       400,
       "routine.review_target",
       "Review mode only works for routines that answer in a conversation",
     );
+  if (input.target.kind === "process")
+    await requireRoutineProcess(deps.db, me.workspaceId, input.target, sectorId);
   const agent = await agentInWorkspace(deps.db, me.workspaceId, input.agentId);
   if (agent.archivedAt) throw notFound("Agent not found");
   await requireCanTalk(deps.db, agent, me.userId);
@@ -283,6 +316,21 @@ async function checkTrigger(deps: AppDeps, me: WorkspaceMember, agent: AgentRow,
   }
 }
 
+/**
+ * Moving a routine between sectors (or in or out of one) needs whoever manages each side: a person can't take a
+ * routine out of a sector's kill switch, or charge another sector with it, on their own.
+ */
+async function checkSectorMove(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  from: string | null,
+  to: string | null | undefined,
+) {
+  if (to === undefined || to === from) return;
+  if (from) await requireRoutineSector(deps.db, me, from);
+  if (to) await requireRoutineSector(deps.db, me, to);
+}
+
 /** Only whoever created the routine or an admin changes it. */
 function requireEditor(me: WorkspaceMember, row: RoutineRow) {
   if (!canEditRoutine(me, row)) throw forbidden("Only who created the routine or an admin can change it");
@@ -302,7 +350,7 @@ const defaultName = (prompt: string) => {
   return line.length > 60 ? `${line.slice(0, 59)}…` : line || "Routine";
 };
 
-const merged = (base: RoutineContent, patch: Partial<RoutineFields>): RoutineContent => ({
+const merged = (base: StoredContent, patch: Partial<RoutineFields>): StoredContent => ({
   name: patch.name !== undefined ? patch.name || defaultName(patch.prompt ?? base.prompt) : base.name,
   prompt: patch.prompt ?? base.prompt,
   agentId: patch.agentId ?? base.agentId,
@@ -311,7 +359,7 @@ const merged = (base: RoutineContent, patch: Partial<RoutineFields>): RoutineCon
   policy: patch.policy ? { ...base.policy, ...patch.policy } : base.policy,
 });
 
-function draftContent(row: RoutineRow): RoutineContent | null {
+function draftContent(row: RoutineRow): StoredContent | null {
   const d = draftOf(row);
   if (!d) return null;
   const { updatedBy: _by, updatedAt: _at, baseVersion: _base, revision: _rev, ...content } = d;
@@ -346,7 +394,7 @@ async function lockedEdit(
     scoped: AppDeps,
     row: RoutineRow,
     me: WorkspaceMember,
-    kept: (content: RoutineContent) => RoutineContent,
+    kept: (content: StoredContent) => StoredContent,
   ) => Promise<RoutineRow>,
 ) {
   const me = requireMember(c);
@@ -386,7 +434,14 @@ async function publish(
   me: WorkspaceMember,
   edit: Omit<RoutineEdit, "restart">,
 ) {
-  await checkInput(scoped, me, edit.content, row.createdBy, row);
+  await checkInput(
+    scoped,
+    me,
+    edit.content,
+    row.createdBy,
+    row,
+    edit.sectorId === undefined ? row.sectorId : edit.sectorId,
+  );
   const restart = !sameTriggers(edit.content.triggers, triggersOf(row));
   return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
 }
@@ -442,7 +497,9 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const input = await readJson(c, routineInput);
     const triggers = triggersFrom(input);
     if (!triggers) throw new HttpError(400, "routine.no_trigger", "Give the routine a trigger");
-    await checkInput(deps, me, { ...input, triggers }, me.userId);
+    const sectorId = input.sectorId ?? null;
+    if (sectorId) await requireRoutineSector(deps.db, me, sectorId);
+    await checkInput(deps, me, { ...input, triggers }, me.userId, undefined, sectorId);
     // It starts paused: turning it on is an explicit action (`active: true` here, or the switch later).
     const row = await insertRoutine(deps, {
       workspaceId: me.workspaceId,
@@ -457,6 +514,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
       active: input.active === true,
       createdBy: me.userId,
       author: personOf(me),
+      sectorId,
     });
     return c.json<Routine>(await toRoutine(deps, me, row), 201);
   });
@@ -465,20 +523,28 @@ export function registerRoutines(app: Hono<AppEnv>) {
   // draft stays, unless the screen publishes from the draft it opened (`draftRevision`): then it goes in the same
   // locked write, not in a second request a save could slip into.
   app.patch(`${WORKSPACE}/routines/:routineId`, async (c) => {
-    const { version, draftRevision, active, ...fields } = await readJson(c, routinePatch);
+    const { version, draftRevision, active, sectorId, ...fields } = await readJson(c, routinePatch);
     const draft = draftRevision !== undefined;
     // Publishing the draft it opened needs the version it opened (none: 0, which never matches), and starts from it.
     const opened = { version: draft ? (version ?? 0) : version, draftRevision, draft };
     return lockedEdit(c, opened, async (scoped, row, me, kept) => {
+      await checkSectorMove(scoped, me, row.sectorId, sectorId);
       const content = kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields));
-      const edit = { content, active: active ?? row.active, paused: active === false };
+      const edit = { content, active: active ?? row.active, paused: active === false, sectorId };
       if (draft) return publish(scoped, row, me, { ...edit, clearDraft: true });
       // The screen sends the triggers on every publication: only different triggers start the series again (the
       // `count` and a "once" that already ran stay as they were).
       const sent = triggersFrom(fields);
       const restart = !!sent && !sameTriggers(content.triggers, triggersOf(row));
-      if (fields.agentId || fields.target || sent || fields.policy)
-        await checkInput(scoped, me, content, row.createdBy, row);
+      if (fields.agentId || fields.target || sent || fields.policy || sectorId !== undefined)
+        await checkInput(
+          scoped,
+          me,
+          content,
+          row.createdBy,
+          row,
+          sectorId === undefined ? row.sectorId : sectorId,
+        );
       return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
     });
   });
@@ -570,9 +636,16 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const reg = await registerFire(deps, row.id, {
       trigger: "test",
       key: input.key ? `test:${input.key}` : null,
-      // The example goes in as the outside content would: marked, so the gate decides as in a real run.
+      // The example goes in as the outside content would: marked, so the gate decides as in a real run. A JSON
+      // object sample is also what a process target maps its input from (`{"event": {"payload": ...}}`).
       ...(input.sample
-        ? { context: { text: `Sample payload:\n${input.sample}`, untrusted: `test sample ${row.name}` } }
+        ? {
+            context: {
+              text: `Sample payload:\n${input.sample}`,
+              untrusted: `test sample ${row.name}`,
+              ...dataOf(input.sample),
+            },
+          }
         : {}),
       // What was chosen runs as it is now, even if it changes while the test waits; its sample goes to the tester.
       params: { by: me.userId, content: JSON.stringify(content), version: row.version },
@@ -725,6 +798,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const row = await routineOf(c, me);
     const { name } = await readJson(c, duplicateBody);
     const content = contentOf(row);
+    // The copy stays in the sector: whoever duplicates it must manage that sector.
+    if (row.sectorId) await requireRoutineSector(deps.db, me, row.sectorId);
     // A "once" already past doesn't count in the check: the copy starts paused and needs a new time to turn on.
     await checkInput(
       deps,
@@ -734,6 +809,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
         triggers: content.triggers.filter((t) => !(t.kind === "once" && new Date(t.at) <= deps.now())),
       },
       me.userId,
+      undefined,
+      row.sectorId,
     );
     // The copy starts paused: whoever duplicated it reviews it before turning it on.
     const copy = await insertRoutine(deps, {
@@ -742,6 +819,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
       active: false,
       createdBy: me.userId,
       author: personOf(me),
+      sectorId: row.sectorId,
     });
     return c.json<Routine>(await toRoutine(deps, me, copy), 201);
   });
@@ -827,12 +905,23 @@ export function registerRoutines(app: Hono<AppEnv>) {
     );
     if (!check.ok) return c.json(errorBody(check.code, "Invalid webhook signature"), 401);
     if (!row.active) return c.json(errorBody("routine.inactive", "This routine is paused"), 409);
+    // The sender keeps the message and delivers it again once the sector resumes.
+    if (await sectorStop(deps.db, row.workspaceId, row.sectorId))
+      return c.json(errorBody("routine.sector_paused", "This routine's sector is paused"), 409);
     const [agent] = await deps.db.select({ id: agents.id }).from(agents).where(eq(agents.id, row.agentId));
     if (!agent) return c.json(errorBody("not_found", "Unknown webhook"), 404);
     const reg = await registerFire(deps, row.id, {
       trigger: "webhook",
       key: `webhook:${check.id}`,
-      ...(raw ? { context: { text: `Webhook payload:\n${raw}`, untrusted: `webhook ${row.name}` } } : {}),
+      ...(raw
+        ? {
+            context: {
+              text: `Webhook payload:\n${raw}`,
+              untrusted: `webhook ${row.name}`,
+              ...dataOf(raw, (body) => ({ webhook: { id: check.id, body } })),
+            },
+          }
+        : {}),
     });
     if (reg.duplicate) return c.json<RoutineWebhookResult>({ ok: true, duplicate: true }, 200);
     deps.runtime.track(startRoutineRun(deps, reg.run), "routine.webhook");
