@@ -9,7 +9,7 @@
 import { describe, expect, test } from "bun:test";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { EMBED_DIMS } from "@vanr/engine/embeddings";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { pageBySlug } from "../src/wiki";
 import { checkWikiPromotion } from "../src/wiki-checks";
 import { compileExternalFaqPackage, wikiTxWriter } from "../src/wiki-official";
@@ -46,11 +46,15 @@ function conceptVector(text: string): number[] {
   return v.map((x) => x / norm);
 }
 
+/** While true, the embedder answers 503 (configured and down). */
+let embedderDown = false;
+
 /** The local embedding endpoint (OpenAI's shape) answered in process; anything else has no network. */
 const embeddings: typeof fetch = Object.assign(
   async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     if (!url.endsWith("/embeddings")) throw new Error(`no network in tests: ${url}`);
+    if (embedderDown) return new Response("down", { status: 503 });
     const { input: texts } = JSON.parse(String(init?.body)) as { input: string[] };
     return Response.json({
       data: texts.map((t, index) => ({ embedding: conceptVector(t), index })),
@@ -333,6 +337,89 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       const again = await call(ana, "POST", `${W}/pages/${loser}/promote`, { parentVersion: 1 });
       expect(again.body.outcome).toBe("conflicts");
       expect(again.body.report.contradictions.length).toBe(1);
+    } finally {
+      deps.testModelFor = original;
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("an embedder that is down leaves the semantic review incomplete: blocked until an audited override", async () => {
+    const { server, ana, workspaceId } = await boot();
+    try {
+      const W = `/api/v1/workspaces/${workspaceId}/wiki`;
+      const make = async (title: string, body: string) =>
+        (await call(ana, "POST", `${W}/pages`, { title, body })).body.slug as string;
+      const neighbor = await make(
+        "Money-back guarantee",
+        "Customers get reimbursed for returned orders during two fortnight windows. `[[reply:Conflicting periods]]`",
+      );
+      await server.deps.db
+        .update(schema.knowledgePages)
+        .set({ docStatus: "official" })
+        .where(
+          and(eq(schema.knowledgePages.workspaceId, workspaceId), eq(schema.knowledgePages.slug, neighbor)),
+        );
+      while ((await server.deps.search.embedPending()) > 0);
+      const draft = await make("Refund deadline", "Refunds accepted within 7 days of purchase only.");
+      const P = `${W}/pages/${draft}/promote`;
+      embedderDown = true;
+      const blocked = await call(ana, "POST", P, { parentVersion: 1 });
+      expect([blocked.body.outcome, blocked.body.report.modelChecked]).toEqual(["conflicts", false]);
+      expect(blocked.body.report.uncheckedNeighbors).toBe(1);
+      expect((await call(ana, "POST", P, { parentVersion: 1, resolution: "override" })).status).toBe(400);
+      const forced = await call(ana, "POST", P, { parentVersion: 1, resolution: "override", reason: "down" });
+      expect([forced.body.outcome, forced.body.exception]).toEqual(["promoted", true]);
+    } finally {
+      embedderDown = false;
+      await server.stop();
+    }
+  }, 60_000);
+
+  test("a retry right after a contradictory page went official compares it before its embedding exists", async () => {
+    const { server, ana, workspaceId } = await boot();
+    const deps = server.deps as { testModelFor: typeof server.deps.testModelFor };
+    const original = deps.testModelFor;
+    try {
+      const W = `/api/v1/workspaces/${workspaceId}/wiki`;
+      const make = async (title: string, body: string) =>
+        (await call(ana, "POST", `${W}/pages`, { title, body })).body.slug as string;
+      // Not one word in common: only the vector leg, or the comparison of a page not yet embedded, pairs them.
+      const a = await make(
+        "Refund deadline",
+        "Refunds accepted within 7 days of purchase only. `[[reply:Conflicting periods]]`",
+      );
+      const b = await make(
+        "Money-back guarantee",
+        "Customers get reimbursed for returned orders during two fortnight windows.",
+      );
+      let arrived = 0;
+      let release!: () => void;
+      const both = new Promise<void>((r) => {
+        release = r;
+      });
+      deps.testModelFor = async (ws) => {
+        if (++arrived === 2) release();
+        await both;
+        return original(ws);
+      };
+      const [ra, rb] = await Promise.all([
+        call(ana, "POST", `${W}/pages/${a}/promote`, { parentVersion: 1 }),
+        call(ana, "POST", `${W}/pages/${b}/promote`, { parentVersion: 1 }),
+      ]);
+      deps.testModelFor = original;
+      expect([ra, rb].map((r) => r.body.outcome ?? r.body.error.code).sort()).toEqual([
+        "promoted",
+        "wiki.official.changed",
+      ]);
+      const [winner, loser] = ra.body.outcome === "promoted" ? [a, b] : [b, a];
+      const won = await pageBySlug(server.deps.db, { workspaceId, system: true }, winner);
+      const embedded = await server.deps.db
+        .select({ id: schema.searchChunks.id })
+        .from(schema.searchChunks)
+        .where(and(eq(schema.searchChunks.sourceId, won.id), sql`embedding is not null`));
+      expect(embedded).toEqual([]);
+      const again = await call(ana, "POST", `${W}/pages/${loser}/promote`, { parentVersion: 1 });
+      expect([again.body.outcome, again.body.report.contradictions.length]).toEqual(["conflicts", 1]);
     } finally {
       deps.testModelFor = original;
       await server.stop();

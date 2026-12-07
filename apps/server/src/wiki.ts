@@ -679,8 +679,8 @@ export interface DocFields {
 /**
  * `wiki.page_updated` in the write's transaction: the event exists exactly when the change committed. Only ids
  * and the page's document fields go in it, never the title or the text, so a consumer can't leak a page its
- * reader doesn't read. A new version is keyed by it (a retried producer records it once); a change of status
- * keeps no key, since the same version may be promoted, archived and promoted again.
+ * reader doesn't read. Every change it records is a new version, keyed by it (a retried producer records it
+ * once).
  */
 export async function recordPageUpdated(
   tx: Tx,
@@ -689,7 +689,6 @@ export async function recordPageUpdated(
   actor: ActorRef,
   extra: Record<string, unknown> = {},
 ) {
-  const versioned = action === "created" || action === "updated";
   await insertDomainEvent(tx, {
     workspaceId: page.workspaceId,
     sectorId: page.sectorId,
@@ -705,7 +704,7 @@ export async function recordPageUpdated(
       docKind: page.docKind,
       docStatus: page.docStatus,
     },
-    dedupeKey: versioned ? `wiki.page_updated:${page.id}:v${page.version}` : null,
+    dedupeKey: `wiki.page_updated:${page.id}:v${page.version}`,
   });
 }
 
@@ -997,6 +996,8 @@ export interface VersionInput {
    * still commits what `inTx` and `bodyFor` wrote, and the page comes back unchanged.
    */
   bodyFor?: (tx: Tx, page: WikiRow) => Promise<string | null>;
+  /** What `wiki.page_updated` says the version was (a promotion's own action), when not a plain update. */
+  event?: { action: "promoted"; extra?: Record<string, unknown> };
 }
 
 /**
@@ -1124,7 +1125,7 @@ export async function writeVersion(
       at,
       detail: String(next),
     });
-  await recordPageUpdated(tx, updated, "updated", input.author);
+  await recordPageUpdated(tx, updated, input.event?.action ?? "updated", input.author, input.event?.extra);
   return { saved: true, row: updated };
 }
 
@@ -1215,8 +1216,8 @@ export async function canManageAccess(db: Db, row: WikiRow, me: WorkspaceMember 
   if (!me || row.deletedAt) return false;
   if (can(me.role, "configure")) return true;
   if (row.locked) return false;
-  // An official page's audience is its governor's: who created it doesn't hide or open it alone.
-  if (row.docStatus === "official")
+  // An official or archived page's audience is its governor's: who created it doesn't hide or open it alone.
+  if (row.docStatus !== "draft")
     return governsWith(db, row.workspaceId, me.userId, me.role, row.sectorId, false);
   return createdBy(await firstAuthor(db, row.id), me.userId);
 }
@@ -1228,7 +1229,7 @@ export const accessManagerOnly = (userId: string) => async (tx: Tx, page: WikiRo
   await requireReader(tx, page, { type: "person", id: userId });
   if (can(role, "configure")) return;
   if (page.locked) throw pageLocked();
-  if (page.docStatus === "official") {
+  if (page.docStatus !== "draft") {
     if (await governsWith(tx, page.workspaceId, userId, role, page.sectorId)) return;
     throw governorOnly(page.sectorId);
   }
@@ -1245,7 +1246,7 @@ async function deleterCheck(db: Db | Tx, row: WikiRow, userId: string, role: Wor
   if (!role) throw forbidden("You are not a member of this workspace any more");
   const admin = can(role, "configure");
   if (row.locked && !admin) throw pageLocked();
-  if (row.docStatus === "official") {
+  if (row.docStatus !== "draft") {
     if (await governsWith(db, row.workspaceId, userId, role, row.sectorId)) return;
     throw governorOnly(row.sectorId);
   }

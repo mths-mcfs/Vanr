@@ -82,6 +82,9 @@ function canon(v: unknown): string {
   return JSON.stringify(v);
 }
 
+/** The query as a check runs it: an omitted filter or column is the same as null. */
+const asRun = (q: Record<string, unknown>) => ({ ...q, filter: q.filter ?? null, prop: q.prop ?? null });
+
 export function toWatcher(row: WatcherRow): KnowledgeWatcher {
   return {
     id: row.id,
@@ -265,7 +268,7 @@ export async function updateWatcher(
     // A new condition starts armed: the next check fires if it is already broken. The same condition (or an
     // active watcher set active again) keeps the break it already reported.
     const rearm =
-      (patch.query !== undefined && canon(patch.query) !== canon(row.query)) ||
+      (patch.query !== undefined && canon(asRun(patch.query)) !== canon(asRun(row.query))) ||
       (patch.assertion !== undefined && canon(patch.assertion) !== canon(row.assertion)) ||
       (patch.status === "active" && row.status !== "active");
     const [updated] = await tx

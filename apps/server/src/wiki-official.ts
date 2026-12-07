@@ -37,7 +37,6 @@ import {
   memberLock,
   pageBySlug,
   pageLocked,
-  recordPageUpdated,
   rejectNul,
   requireReader,
   requireWriter,
@@ -171,6 +170,9 @@ export async function patchMeta(
   const versioned = !!(input.props || input.aliases || input.tags || docChanged);
   const result = await writeTx(deps.db, async (tx) => {
     let page = await livePage(tx, row.id);
+    // Before the version: who lost the page gets a 404, never the version it is at now.
+    await requireWriter(tx, page.workspaceId, who);
+    await requireReader(tx, page, who);
     if (page.version !== input.parentVersion)
       throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
         currentVersion: page.version,
@@ -193,8 +195,6 @@ export async function patchMeta(
       page = saved.row;
     }
     if (input.agentEdits && input.agentEdits !== page.agentEdits) {
-      await requireWriter(tx, page.workspaceId, who);
-      await requireReader(tx, page, who);
       if (page.locked && !(await bypassesLock(tx, page.workspaceId, who))) throw pageLocked();
       const [updated] = await tx
         .update(knowledgePages)
@@ -258,7 +258,7 @@ export async function promotePage(
   if (input.resolution === "propose") {
     if (!report.contradictions.length)
       throw new HttpError(409, "wiki.official.no_conflicts", "No page contradicts this one any more");
-    const proposals = await openProposals(deps, me, report, input.proposals ?? []);
+    const proposals = await openProposals(deps, me, row, input.parentVersion, report, input.proposals ?? []);
     return { outcome: "proposed", report, proposals };
   }
   const blocked = blocksPromotion(report);
@@ -289,13 +289,20 @@ export async function promotePage(
       throw new HttpError(409, "wiki.official.changed", "The official pages changed; check the page again", {
         retry: true,
       });
-    const [updated] = await tx
-      .update(knowledgePages)
-      .set({ docStatus: "official" })
-      .where(eq(knowledgePages.id, locked.id))
-      .returning();
-    if (!updated) throw notFound("Page not found");
-    await recordPageUpdated(tx, updated, "promoted", who, { exception: blocked });
+    // A version of its own: what was written before it (an agent's draft, its undo) no longer stands alone.
+    const { row: updated } = await writeVersion(
+      tx,
+      locked.id,
+      input.parentVersion,
+      {
+        author: who,
+        canBypassLock: true,
+        note: blocked ? "promoted with an exception" : "promoted",
+        doc: { docStatus: "official" },
+        event: { action: "promoted", extra: { exception: blocked } },
+      },
+      deps.now(),
+    );
     if (blocked)
       await insertDomainEvent(tx, {
         workspaceId: updated.workspaceId,
@@ -315,6 +322,7 @@ export async function promotePage(
       });
     return updated;
   });
+  await afterWrite(deps, page, "api");
   return { outcome: "promoted", report, exception: blocked, page };
 }
 
@@ -322,10 +330,13 @@ export async function promotePage(
  * The owner's proposals on the pages the report found in conflict (and only those: the endpoint is not a way
  * to open proposals anywhere), in one transaction: the target pages are locked in id order (two batches over
  * the same pages never deadlock), each change must hold on the text there, and one that doesn't writes none.
+ * The draft they come from is locked with them and must still be the version the report checked.
  */
 async function openProposals(
   deps: AppDeps,
   me: WorkspaceMember,
+  source: WikiRow,
+  parentVersion: number,
   report: PromotionReport,
   proposals: ConflictProposal[],
 ): Promise<{ slug: string; id: string }[]> {
@@ -346,9 +357,23 @@ async function openProposals(
   const at = deps.now();
   return writeTx(deps.db, async (tx) => {
     await requireWriter(tx, me.workspaceId, author);
+    const ids = [...new Set([source.id, ...targets.map((t) => t.page.id)])].sort();
+    const rows = new Map<string, WikiRow>();
+    for (const id of ids) rows.set(id, await livePage(tx, id));
+    const from = rows.get(source.id) as WikiRow;
+    await requireReader(tx, from, author);
+    await requireGovernor(tx, from.workspaceId, author, from.sectorId);
+    if (from.version !== parentVersion)
+      throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
+        currentVersion: from.version,
+      });
+    if (from.docStatus === "official")
+      throw new HttpError(409, "wiki.official.already", "The page is already official");
+    if ((from.sectorId ?? null) !== (source.sectorId ?? null))
+      throw new HttpError(409, "wiki.official.moved", "The page changed sector; check it again");
     const out: { slug: string; id: string }[] = [];
     for (const { page, p } of targets) {
-      const locked = await livePage(tx, page.id);
+      const locked = rows.get(page.id) as WikiRow;
       await requireReader(tx, locked, author);
       if (locked.locked) throw pageLocked();
       for (const [index, edit] of p.edits.entries()) {

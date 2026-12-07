@@ -5,9 +5,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { emptyUsage } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
 import type { RunningServer } from "../src/server";
-import { pageBySlug } from "../src/wiki";
+import { createPage, pageBySlug, pageLock } from "../src/wiki";
 import { compileExternalFaqPackage, wikiTxWriter } from "../src/wiki-official";
 import { checkWatchersForDatabase } from "../src/wiki-watchers";
 import { basesApi } from "./bases-api";
@@ -159,12 +160,12 @@ describe("promotion", () => {
     expect(promoted.body).toMatchObject({
       outcome: "promoted",
       exception: false,
-      page: { docStatus: "official" },
+      page: { docStatus: "official", version: 2 },
     });
     const again = await call(ana, "POST", `${W(workspaceId)}/pages/${global.slug}/promote`, {
-      parentVersion: 1,
+      parentVersion: 2,
     });
-    expect(again.status).toBe(409);
+    expect([again.status, again.body.error.code]).toEqual([409, "wiki.official.already"]);
 
     const local = await call(caio, "POST", `${W(workspaceId)}/pages`, {
       title: "Shifts",
@@ -189,7 +190,7 @@ describe("promotion", () => {
     expect(promotions.map((e) => e.sectorId).sort()).toEqual([null, ops].sort());
 
     // An official page's fields are the governor's: Caio can't archive it, Beto can.
-    const archive = { parentVersion: 1, docStatus: "archived" };
+    const archive = { parentVersion: 2, docStatus: "archived" };
     expect(
       (await call(caio, "PATCH", `${W(workspaceId)}/pages/${local.body.slug}/meta`, archive)).status,
     ).toBe(403);
@@ -610,9 +611,23 @@ describe("review round 2", () => {
         throw new Error("model down");
       },
     };
+    const silent = {
+      kind: "anthropic",
+      keySource: "workspace",
+      async *stream() {
+        yield {
+          type: "turn",
+          content: [{ type: "text", text: " " }],
+          raw: null,
+          stop: "end",
+          usage: emptyUsage(),
+        };
+      },
+    };
     const cases: [string, Record<string, unknown>, boolean][] = [
       ["no credential", { providerForWorkspace: async () => ({ error: "no_credential" }) }, true],
       ["a failed answer", { providerForWorkspace: async () => failing }, true],
+      ["an empty answer", { providerForWorkspace: async () => silent }, true],
       ["no budget", {}, false],
     ];
     await db()
@@ -642,7 +657,7 @@ describe("review round 2", () => {
         .where(eq(schema.knowledgePages.slug, draft.slug));
     }
     const overrides = await events(workspaceId, "wiki.promotion_overridden");
-    expect(overrides.map((e) => e.payload.uncheckedNeighbors)).toEqual([1, 1, 1]);
+    expect(overrides.map((e) => e.payload.uncheckedNeighbors)).toEqual([1, 1, 1, 1]);
   });
 
   test("propose never promotes; a proposal batch is all or nothing", async () => {
@@ -727,9 +742,17 @@ describe("review round 2", () => {
     await call(ana, "POST", `${W(workspaceId)}/pages/${page.slug}/promote`, { parentVersion: 1 });
     const P = `${W(workspaceId)}/pages/${page.slug}`;
     const hide = { access: { kind: "private", userIds: [], agentIds: [] } };
-    expect((await call(beto, "GET", P)).body.accessEditable).toBe(false);
-    expect((await call(beto, "PUT", `${P}/access`, hide)).body.error.code).toBe("wiki.official.governor");
-    expect((await call(beto, "DELETE", P)).body.error.code).toBe("wiki.official.governor");
+    for (const status of ["official", "archived"]) {
+      if (status === "archived")
+        expect((await call(ana, "PATCH", `${P}/meta`, { parentVersion: 2, docStatus: status })).status).toBe(
+          200,
+        );
+      expect([status, (await call(beto, "GET", P)).body.accessEditable]).toEqual([status, false]);
+      const hid = await call(beto, "PUT", `${P}/access`, hide);
+      expect([status, hid.status, hid.body.error.code]).toEqual([status, 403, "wiki.official.governor"]);
+      const gone = await call(beto, "DELETE", P);
+      expect([status, gone.status, gone.body.error.code]).toEqual([status, 403, "wiki.official.governor"]);
+    }
     expect((await call(ana, "PUT", `${P}/access`, hide)).status).toBe(200);
   });
 
@@ -776,6 +799,115 @@ describe("review round 2", () => {
       });
       expect(again.body.fireCount).toBe(1);
     }
+    // An omitted filter and `filter: null` are the same query.
+    for (const query of [{ agg: "count", filter: null }, { agg: "count" }, { agg: "count", filter: null }]) {
+      const same = await call(ana, "PATCH", `${W(workspaceId)}/watchers/${made.body.id}`, { query });
+      expect(same.body.fireCount).toBe(1);
+    }
     expect((await events(workspaceId, "knowledge.premise_challenged")).length).toBe(1);
+  });
+
+  test("a proposal batch whose draft changed during the check is 409 and opens nothing", async () => {
+    const { workspaceId, ana } = await team();
+    const wiki = wikiApi(ana.browser);
+    await wiki.createWikiPage(workspaceId, {
+      title: "Refund rule",
+      body: "Refunds within 30 days. `[[reply:Refund rule disagrees]]`",
+    });
+    await official(workspaceId, "refund-rule");
+    const draft = await wiki.createWikiPage(workspaceId, {
+      title: "Refund window",
+      body: "Refunds within 7 days.",
+    });
+    const deps = server.deps as { testModelFor: typeof server.deps.testModelFor };
+    const original = deps.testModelFor;
+    let arrived!: () => void;
+    let release!: () => void;
+    const checking = new Promise<void>((r) => {
+      arrived = r;
+    });
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    deps.testModelFor = async (ws) => {
+      deps.testModelFor = original;
+      arrived();
+      await gate;
+      return original(ws);
+    };
+    try {
+      const pending = call(ana, "POST", `${W(workspaceId)}/pages/${draft.slug}/promote`, {
+        parentVersion: 1,
+        resolution: "propose",
+        proposals: [{ slug: "refund-rule", note: "", edits: [{ oldStr: "30 days", newStr: "7 days" }] }],
+      });
+      await checking;
+      await wiki.replaceWikiPage(workspaceId, draft.slug, {
+        body: "Refunds within 30 days.",
+        parentVersion: 1,
+      });
+      release();
+      const r = await pending;
+      expect([r.status, r.body.error?.code]).toEqual([409, "wiki.stale_draft"]);
+    } finally {
+      deps.testModelFor = original;
+      release();
+    }
+    expect((await wiki.listWikiPageAnnotations(workspaceId, "refund-rule")).proposals).toEqual([]);
+  });
+
+  test("a metadata patch on a page restricted meanwhile answers 404, never the new version", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const page = await wikiApi(beto.browser).createWikiPage(workspaceId, { title: "Race meta", body: "x" });
+    const read = pageLock.row;
+    // Just before the patch locks the row, an admin restricts the page and saves a newer version.
+    pageLock.row = async (tx, id) => {
+      pageLock.row = read;
+      await tx
+        .update(schema.knowledgePages)
+        .set({ access: { kind: "private", principals: [`user:${ana.user.id}`] }, version: 7 })
+        .where(eq(schema.knowledgePages.id, id));
+      return read(tx, id);
+    };
+    try {
+      const r = await call(beto, "PATCH", `${W(workspaceId)}/pages/${page.slug}/meta`, {
+        parentVersion: 1,
+        tags: ["x"],
+      });
+      expect([r.status, r.body.error.currentVersion]).toEqual([404, undefined]);
+    } finally {
+      pageLock.row = read;
+    }
+  });
+
+  test("an agent's page that went official is no longer the agent's to undo", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const agent = await seedAgent(server, workspaceId, beto, `lia${++n}`);
+    const page = await createPage(server.deps, {
+      workspaceId,
+      title: "Agent answers",
+      body: "Hi.",
+      author: { type: "agent", id: agent.id, actingFor: beto.user.id },
+    });
+    const [action] = await db()
+      .insert(schema.reversibleActions)
+      .values({
+        id: newId("act"),
+        workspaceId,
+        agentId: agent.id,
+        requesterUserId: beto.user.id,
+        kind: "wiki_written",
+        target: { type: "wiki", id: page.id },
+        revertibleUntil: new Date(Date.now() + 3_600_000),
+      })
+      .returning();
+    const promoted = await call(ana, "POST", `${W(workspaceId)}/pages/${page.slug}/promote`, {
+      parentVersion: 1,
+    });
+    expect(promoted.body.page).toMatchObject({ docStatus: "official", version: 2 });
+    const undo = await call(beto, "POST", `/api/v1/workspaces/${workspaceId}/actions/${action?.id}/undo`, {});
+    expect([undo.status, undo.body.error?.code]).toEqual([409, "action.changed_since"]);
+    const row = await rowOf(workspaceId, page.slug);
+    expect([row.docStatus, row.deletedAt]).toEqual(["official", null]);
   });
 });

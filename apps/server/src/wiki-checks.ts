@@ -24,7 +24,7 @@ import { embedderStorageKey } from "@vanr/engine/embeddings";
 import { utilityModel } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
-import { and, asc, eq, inArray, isNull, lt, ne, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, lt, ne, or, type SQL, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { AppDeps } from "./context";
@@ -135,6 +135,8 @@ async function askPair(
         return { value, usage };
       },
     );
+    // No answer is not "no contradiction": the pair is left for the next check (the promotion blocks on it).
+    if (!out.trim()) throw new Error("The model answered nothing");
     return { summary: parseCheck(out) };
   } catch (err) {
     if (err instanceof HttpError && err.code === "workspace.budget") return "out_of_budget";
@@ -385,7 +387,10 @@ export interface PromotionReport {
   impactedBases: { id: string; title: string }[];
   /** A model answered every neighbor. */
   modelChecked: boolean;
-  /** Neighbors no model answered (no model, the budget, a failed answer): they block the promotion. */
+  /**
+   * Official pages no model compared (no model, the budget, a failed or empty answer, a vector search that
+   * failed, pages awaiting their embedding past the cap): they block the promotion.
+   */
   uncheckedNeighbors: number;
   /** The official pages the check compared against (ids and versions): the promotion commits only over them. */
   officialSnapshot: string;
@@ -509,9 +514,13 @@ async function queryVector(deps: AppDeps, workspaceId: string, words: string) {
  * embedder, a vector leg, both searched among the pages it meets only (`meetsSql` inside the query, before
  * the limit, so no number of drafts pushes an official page out), fused by rank (RRF).
  */
-async function neighborsOf(deps: AppDeps, page: WikiRow, viewer: WikiViewer): Promise<WikiRow[]> {
+async function neighborsOf(
+  deps: AppDeps,
+  page: WikiRow,
+  viewer: WikiViewer,
+): Promise<{ rows: WikiRow[]; unsearched: number }> {
   const words = neighborQuery(page.title, page.body);
-  if (!words) return [];
+  if (!words) return { rows: [], unsearched: 0 };
   const meets = sql`exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${searchChunks.sourceId} and ${meetsSql(page, viewer)})`;
   const chunks = and(
     eq(searchChunks.workspaceId, page.workspaceId),
@@ -528,9 +537,22 @@ async function neighborsOf(deps: AppDeps, page: WikiRow, viewer: WikiViewer): Pr
     .orderBy(sql`max(ts_rank_cd(${searchChunks.tsv}, ${tsq}, 32)) desc`, searchChunks.sourceId)
     .limit(PROMOTION_NEIGHBORS);
   const legs = [lexical.map((r) => r.id)];
+  // Official pages still waiting for their embedding (one promoted a moment ago) can't be found by vector:
+  // they are compared directly, ahead of the others; past the cap they count as unsearched.
+  let pending: string[] = [];
+  let vectorFailed = false;
   try {
     const v = await queryVector(deps, page.workspaceId, words);
     if (v) {
+      const embedded = sql`exists (select 1 from ${searchChunks} where ${searchChunks.workspaceId} = ${page.workspaceId} and ${searchChunks.sourceKind} = 'wiki' and ${searchChunks.sourceId} = ${knowledgePages.id} and embedding is not null and embedding_model = ${v.key})`;
+      pending = (
+        await deps.db
+          .select({ id: knowledgePages.id })
+          .from(knowledgePages)
+          .where(and(meetsSql(page, viewer), sql`not ${embedded}`))
+          .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
+          .limit(PROMOTION_NEIGHBORS + 1)
+      ).map((r) => r.id);
       const near = await deps.db.execute(sql`
         select ${searchChunks.sourceId} as id from ${searchChunks}
         where ${chunks} and embedding is not null and embedding_model = ${v.key}
@@ -540,19 +562,33 @@ async function neighborsOf(deps: AppDeps, page: WikiRow, viewer: WikiViewer): Pr
       legs.push(rowsOf(near).map((r) => String(r.id)));
     }
   } catch (err) {
+    vectorFailed = true;
     log.warn("wiki.promotion_embed_failed", { workspaceId: page.workspaceId, err });
   }
   const score = new Map<string, number>();
   for (const leg of legs)
     for (const [i, id] of leg.entries()) score.set(id, (score.get(id) ?? 0) + 1 / (61 + i));
-  const order = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
-  if (!order.length) return [];
-  const rows = await deps.db
-    .select()
-    .from(knowledgePages)
-    .where(and(inArray(knowledgePages.id, order), meetsSql(page, viewer)));
-  const byId = new Map(rows.map((r) => [r.id, r]));
-  return order.flatMap((id) => byId.get(id) ?? []).slice(0, PROMOTION_NEIGHBORS);
+  const ranked = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
+  const order = [...new Set([...pending.slice(0, PROMOTION_NEIGHBORS), ...ranked])];
+  const found = order.length
+    ? await deps.db
+        .select()
+        .from(knowledgePages)
+        .where(and(inArray(knowledgePages.id, order), meetsSql(page, viewer)))
+    : [];
+  const byId = new Map(found.map((r) => [r.id, r]));
+  const rows = order.flatMap((id) => byId.get(id) ?? []).slice(0, PROMOTION_NEIGHBORS);
+  let unsearched = Math.max(0, pending.length - PROMOTION_NEIGHBORS);
+  // A vector search that failed (an embedder that is configured and down) leaves every official page it
+  // could have found unsearched, unless the words already brought it.
+  if (vectorFailed) {
+    const [eligible] = await deps.db
+      .select({ n: count() })
+      .from(knowledgePages)
+      .where(meetsSql(page, viewer));
+    unsearched = Math.max(unsearched, Number(eligible?.n ?? 0) - rows.length);
+  }
+  return { rows, unsearched };
 }
 
 async function impactedOf(db: Db, page: WikiRow) {
@@ -606,7 +642,7 @@ export async function checkWikiPromotion(
 ): Promise<PromotionReport> {
   // Taken first: an official page that lands after it changes the snapshot, and the promotion checks again.
   const snapshot = await officialSnapshot(deps.db, page, viewer);
-  const [brokenLinks, neighbors, impacted, lookup] = await Promise.all([
+  const [brokenLinks, { rows: neighbors, unsearched }, impacted, lookup] = await Promise.all([
     brokenLinksOf(deps.db, page, viewer),
     neighborsOf(deps, page, viewer),
     impactedOf(deps.db, page),
@@ -646,8 +682,8 @@ export async function checkWikiPromotion(
       sectorId: n.sectorId,
     })),
     ...impacted,
-    modelChecked: neighbors.length === answered,
-    uncheckedNeighbors: neighbors.length - answered,
+    modelChecked: neighbors.length === answered && unsearched === 0,
+    uncheckedNeighbors: neighbors.length - answered + unsearched,
     officialSnapshot: snapshot,
     outOfBudget,
     testModel: model?.test ?? false,
