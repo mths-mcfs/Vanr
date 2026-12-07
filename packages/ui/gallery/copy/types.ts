@@ -1,7 +1,8 @@
 // Example copy for the gallery, grouped by the gallery section that shows it. Keys name what the
 // text illustrates. The pt-BR strings run longer on purpose: they are the stress test for
 // wrapping and truncation.
-import type { CalloutTone, Tone, WorkStatus } from "@vanr/ui";
+import type { EffectClass } from "@vanr/contract";
+import type { CalloutTone, CoverageKind, SectorTone, Tone, WorkStatus } from "@vanr/ui";
 
 export type Locale = "en" | "pt-BR";
 
@@ -16,6 +17,7 @@ export type SectionId =
   | "identity"
   | "faces"
   | "status"
+  | "sectors"
   | "surfaces"
   | "loading"
   | "empty";
@@ -117,6 +119,26 @@ export type Copy = {
     assignedToMe: string;
     removeButtonName: (tag: string) => string;
     longCustomerTopic: string;
+  };
+  /** Sectors section: what the sector hub and the decision queue are built from. */
+  sectorSamples: {
+    names: Record<SectorTone, string>;
+    pausedLabel: string;
+    coverageLabel: string;
+    coverageLegend: Record<CoverageKind, string>;
+    effectLabel: string;
+    effectMeanings: Record<EffectClass, string>;
+    decision: {
+      kind: string;
+      title: string;
+      body: string;
+      decideButton: string;
+      deferButton: string;
+      approvalKind: string;
+      approvalTitle: string;
+      approveButton: string;
+    };
+    killSwitch: { label: string; running: string; paused: string; lockedLabel: string };
   };
   /** Surfaces section. */
   surfaceSamples: {

@@ -5,6 +5,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act } from "react";
 import { renderToString } from "react-dom/server";
 import { facts, fieldCases } from "./fieldCases.tsx";
+import { sectorCases } from "./sectorCases.tsx";
 
 beforeAll(() => {
   GlobalRegistrator.register();
@@ -40,6 +41,39 @@ describe("hydration keeps the Field ids", () => {
       expect(client.ids).toEqual(server.ids);
       expect(client.fieldFor).toBe(server.fieldFor);
       expect(client.choiceFors).toEqual(server.choiceFors);
+      container.remove();
+    });
+  }
+});
+
+describe("hydration keeps the sector and decision primitives", () => {
+  for (const c of sectorCases) {
+    test(c.name, async () => {
+      const { hydrateRoot } = await import("react-dom/client");
+      const html = renderToString(c.element);
+      const container = document.createElement("div");
+      container.innerHTML = html;
+      document.body.append(container);
+      const errors: unknown[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+      try {
+        await act(async () => {
+          hydrateRoot(container, c.element, { onRecoverableError: (error) => errors.push(error) });
+        });
+      } finally {
+        console.error = original;
+      }
+      expect(errors).toEqual([]);
+      expect(facts(container.innerHTML).ids).toEqual(facts(html).ids);
+      // Every label and labelledby still points at an element of the hydrated tree.
+      const targets = [
+        ...[...container.querySelectorAll("[aria-labelledby]")].flatMap((node) =>
+          (node.getAttribute("aria-labelledby") ?? "").split(" "),
+        ),
+        ...[...container.querySelectorAll("label[for]")].map((node) => node.getAttribute("for") ?? ""),
+      ];
+      for (const id of targets) expect(container.querySelector(`[id="${id}"]`)).not.toBeNull();
       container.remove();
     });
   }

@@ -24,6 +24,14 @@ export {
   type SwitchProps,
 } from "./components/Choice.tsx";
 export {
+  COVERAGE_KINDS,
+  CoverageBar,
+  type CoverageBarProps,
+  type CoverageKind,
+  coverageShares,
+} from "./components/CoverageBar.tsx";
+export { DecisionRailCard, type DecisionRailCardProps } from "./components/DecisionRailCard.tsx";
+export {
   ConfirmDialog,
   type ConfirmDialogProps,
   Dialog,
@@ -41,9 +49,11 @@ export {
   FloatingPanel,
   type FloatingPanelProps,
 } from "./components/Drawer.tsx";
+export { EffectScaleBar, type EffectScaleBarProps } from "./components/EffectScaleBar.tsx";
 export { Field, type FieldControlProps, type FieldProps, useFieldControl } from "./components/Field.tsx";
 export { Icon, type IconProps, type IconSize } from "./components/Icon.tsx";
 export { Input, type InputProps, Textarea, type TextareaProps } from "./components/Input.tsx";
+export { KillSwitchToggle, type KillSwitchToggleProps } from "./components/KillSwitchToggle.tsx";
 export {
   ContextMenu,
   ContextMenuContent,
@@ -82,6 +92,12 @@ export {
   type PopoverContentProps,
   PopoverTrigger,
 } from "./components/Popover.tsx";
+export {
+  SECTOR_TONES,
+  SectorBadge,
+  type SectorBadgeProps,
+  type SectorTone,
+} from "./components/SectorBadge.tsx";
 export { Select, SelectItem, type SelectItemProps, type SelectProps } from "./components/Select.tsx";
 export { Skeleton, type SkeletonProps, Spinner, type SpinnerProps, Ticker } from "./components/Spinner.tsx";
 export {
