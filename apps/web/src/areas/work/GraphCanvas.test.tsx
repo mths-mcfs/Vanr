@@ -1210,6 +1210,46 @@ describe("GraphCanvas editable mode", () => {
     expect(screen.getByRole("button", { name: "Redo" }).hasAttribute("disabled")).toBe(true);
   });
 
+  test("a new Date or non-plain object from outside is a change, a same-time Date or same reference an echo", async () => {
+    const undo = () => screen.getByRole("button", { name: "Undo" });
+    const redo = () => screen.getByRole("button", { name: "Redo" });
+    const tags = new Map([["k", 1]]);
+    const withData = (graph: Graph, data: Record<string, unknown>): Graph => ({
+      ...graph,
+      nodes: graph.nodes.map((node) =>
+        node.id === "a" ? { ...node, data: { ...node.data, ...data } } : node,
+      ),
+    });
+    const afterTwoAddsAndUndo = async () => {
+      const editor = await openEditor({
+        nodes: [{ id: "a", data: { title: "Draft", due: new Date("2027-01-01"), tags } }],
+        edges: [],
+      });
+      await editor.user.click(screen.getByRole("button", { name: "Wait" }));
+      await editor.user.click(screen.getByRole("button", { name: "Wait" }));
+      await editor.user.click(undo());
+      return { editor, shown: editor.last() ?? { nodes: [], edges: [] } };
+    };
+    const disabled = () => [undo(), redo()].map((button) => button.hasAttribute("disabled"));
+
+    for (const echo of [{ due: new Date("2027-01-01") }, { tags }]) {
+      const { editor, shown } = await afterTwoAddsAndUndo();
+      await editor.replace(withData(shown, echo));
+      expect(disabled()).toEqual([false, false]);
+      editor.view.unmount();
+    }
+    for (const outside of [{ due: new Date("2027-02-01") }, { tags: new Map([["k", 2]]) }, { tags: /b/ }]) {
+      const { editor, shown } = await afterTwoAddsAndUndo();
+      const count = editor.changes.length;
+      await editor.replace(withData(shown, outside));
+      expect(disabled()).toEqual([true, true]);
+      editor.node("a").focus();
+      await editor.user.keyboard("{Control>}z{/Control}");
+      expect(editor.changes.length).toBe(count);
+      editor.view.unmount();
+    }
+  });
+
   test("BigInt node data renders read-only and editable without throwing", async () => {
     await act(async () =>
       render(

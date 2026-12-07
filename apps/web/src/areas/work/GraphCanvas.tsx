@@ -325,13 +325,23 @@ function nextNodePosition(nodes: readonly Node[], direction: GraphDirection): XY
     : { x: last.position.x, y: extent(last) + 64 };
 }
 
-/** Structural equality that ignores key order and treats an undefined value as an absent key. */
+function isPlainRecord(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Structural equality over arrays and plain records that ignores key order and treats an undefined
+ * value as an absent key. Dates compare by time; any other object is equal only to itself.
+ */
 function sameValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  if (Array.isArray(a) !== Array.isArray(b) || (Array.isArray(a) && a.length !== (b as unknown[]).length)) {
-    return false;
+  if (a instanceof Date && b instanceof Date) return Object.is(a.getTime(), b.getTime());
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => sameValue(item, b[index]));
   }
+  if (!isPlainRecord(a) || !isPlainRecord(b)) return false;
   const left = a as Record<string, unknown>;
   const right = b as Record<string, unknown>;
   const keys = (of: Record<string, unknown>) => Object.keys(of).filter((key) => of[key] !== undefined);
