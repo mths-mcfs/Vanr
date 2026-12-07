@@ -355,7 +355,8 @@ function parseStrictJson(text: string): unknown {
 /**
  * Reads the blind reviewer's answer: exactly one JSON object `{outcome, reason, citations?}`, alone or in one
  * ```json fence. Anything else is `blocked` with `malformed: true`: prose around the object, an unknown or
- * repeated key, an outcome outside the four, or a citation of a policy the reviewer was not shown.
+ * repeated key, an outcome outside the four, a citation of a policy the reviewer was not shown, or an approval
+ * that cites none of the policies it was shown (with no policy shown, an approval needs no citation).
  */
 export function parseSemanticVerdict(text: string, shownPolicyIds: readonly string[]): SemanticVerdict {
   const refuse = (why: string): SemanticVerdict => ({
@@ -378,5 +379,7 @@ export function parseSemanticVerdict(text: string, shownPolicyIds: readonly stri
   const shown = new Set(shownPolicyIds);
   const unknown = citations.filter((c) => !shown.has(c));
   if (unknown.length > 0) return refuse(`cites unknown policy ${unknown.join(", ")}`);
+  if (parsed.data.outcome === "approved" && shown.size > 0 && citations.length === 0)
+    return refuse("approves without citing a policy");
   return { outcome: parsed.data.outcome, reason: parsed.data.reason, citations, malformed: false };
 }

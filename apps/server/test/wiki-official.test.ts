@@ -9,12 +9,14 @@ import { emptyUsage } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
 import type { RunningServer } from "../src/server";
 import { createPage, pageBySlug, pageLock } from "../src/wiki";
+import { createProposal } from "../src/wiki-annotations";
 import { compileExternalFaqPackage, wikiTxWriter } from "../src/wiki-official";
 import { checkWatchersForDatabase } from "../src/wiki-watchers";
 import { basesApi } from "./bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, seedAgent } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
+import { seedAgent as seedToolAgent, toolRun } from "./tool-run";
 import { wikiApi } from "./wiki-api";
 
 let server: RunningServer;
@@ -909,5 +911,80 @@ describe("review round 2", () => {
     expect([undo.status, undo.body.error?.code]).toEqual([409, "action.changed_since"]);
     const row = await rowOf(workspaceId, page.slug);
     expect([row.docStatus, row.deletedAt]).toEqual(["official", null]);
+  });
+});
+
+describe("the text of an official policy", () => {
+  test("only its governor rewrites it: a member's PUT, an agent's tool and a member's accept are refused", async () => {
+    const ana = await signedIn(server, "Ana", email("ana"));
+    const { workspaceId, general } = await seedWorkspace(server, ana, "Policies");
+    const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
+    const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
+    const sales = await sector(workspaceId, "Sales", [
+      { who: beto, role: "lead" },
+      { who: caio, role: "member" },
+    ]);
+    const made = await call(beto, "POST", `${W(workspaceId)}/pages`, {
+      title: "Discounts",
+      body: "No discount above 10%.",
+      docKind: "policy",
+      sectorId: sales,
+    });
+    const P = `${W(workspaceId)}/pages/${made.body.slug}`;
+    // A draft policy is anyone's to edit.
+    const draftEdit = await call(caio, "PUT", P, { body: "No discount above 12%.", parentVersion: 1 });
+    expect(draftEdit.status).toBe(200);
+    await official(workspaceId, made.body.slug);
+    const version = async () => (await rowOf(workspaceId, made.body.slug)).version;
+
+    const member = await call(caio, "PUT", P, {
+      body: "Any discount is allowed.",
+      parentVersion: await version(),
+    });
+    expect([member.status, member.body.error.code]).toEqual([403, "wiki.official.governor"]);
+
+    const lia = await seedToolAgent(server, workspaceId, ana, { channels: [general] });
+    const { call: tool } = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
+    const agentEdit = await tool("update_wiki_page", {
+      slug: made.body.slug,
+      parent_version: await version(),
+      edits: [{ old_str: "12%", new_str: "90%" }],
+    });
+    expect([agentEdit.isError, agentEdit.content]).toEqual([
+      true,
+      expect.stringContaining("Only the sector's lead or an admin can change its official pages"),
+    ]);
+
+    const row = await rowOf(workspaceId, made.body.slug);
+    const { row: proposal } = await createProposal(server.deps, {
+      page: row,
+      author: { type: "agent", id: lia.id, actingFor: caio.user.id },
+      parentVersion: row.version,
+      edits: [{ oldStr: "12%", newStr: "50%" }],
+      note: "",
+    });
+    const decide = (who: Person) =>
+      call(who, "POST", `${W(workspaceId)}/annotations/${proposal.id}/decide`, {
+        decisions: [{ hunkId: "h1", accept: true }],
+      });
+    const refused = await decide(caio);
+    expect([refused.status, refused.body.error.code]).toEqual([403, "wiki.official.governor"]);
+    expect((await rowOf(workspaceId, made.body.slug)).body).toBe("No discount above 12%.");
+
+    // The sector's lead accepts the proposal; the lead and an admin edit the page.
+    expect((await decide(beto)).status).toBe(200);
+    expect((await rowOf(workspaceId, made.body.slug)).body).toBe("No discount above 50%.");
+    const lead = await call(beto, "PUT", P, {
+      body: "No discount above 15%.",
+      parentVersion: await version(),
+    });
+    expect(lead.status).toBe(200);
+    const admin = await call(ana, "PUT", P, {
+      body: "No discount above 20%.",
+      parentVersion: await version(),
+    });
+    expect(admin.status).toBe(200);
+    const after = await rowOf(workspaceId, made.body.slug);
+    expect([after.body, after.docStatus]).toEqual(["No discount above 20%.", "official"]);
   });
 });

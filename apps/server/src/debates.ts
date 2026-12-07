@@ -78,6 +78,7 @@ import { type IssueViewer, visibleIssuesSql } from "./issues";
 import { log } from "./logger";
 import { closeNotifications, notify } from "./notifications";
 import { fireRoutineEvent, registerRoutineWorkflow, routineWorkflowId } from "./routines";
+import { BUSINESS_CI_TOO_LONG } from "./runtime/reviewer";
 import { reindex } from "./search-index";
 import { readablePagesSql } from "./wiki-access";
 
@@ -947,29 +948,33 @@ async function drainConcludedOutbox(
 
 /**
  * The `debate.concluded` domain event, written in the transaction that closes the debate, once per debate
- * (`debate.concluded:<id>`). The actor is whoever opened it and the payload carries its origin, so the event bus
- * reads a routine's debate as routine-made (`routineMade`). A private debate's event holds no text. Routines
- * still hear of it through the effect-key outbox above (`fireRoutineEvent`): `handleDomainEventForRoutines`
- * skips `debate.concluded`, so the two never fire one routine twice.
+ * (`debate.concluded:<id>`), and only for a debate the routines would hear of too: the workspace's audience and
+ * not opened by a routine (the same condition as the effect-key outbox in `synthesize`). A private debate or a
+ * routine's never reaches the workspace's bus. The actor is whoever opened it, the payload carries its origin,
+ * and a debate made from outside content (`origin.untrusted`: email, webhook) is marked untrusted with that source.
+ *
+ * Routines still hear of it through the effect-key outbox (`drainConcludedOutbox` → `fireRoutineEvent`), and
+ * `handleDomainEventForRoutines` skips `debate.concluded`, so the two never fire one routine twice. Cutover in
+ * Join PR-C0: drain every pending `debate.concluded:*` row of `effect_keys` (each fires as it does now), stop
+ * writing them, then let `routines.ts` take `debate.concluded` from `domain_events`, keeping the fire's dedupe key
+ * on the debate id (`event:debate.concluded:<debateId>`) so a debate concluded across the switch fires once.
  */
-function concludedEvent(row: DebateRow, structured: DivergenceSynthesis, privateDebate: boolean) {
-  const origin = originOf(row);
+export function concludedEvent(row: DebateRow, structured: DivergenceSynthesis) {
+  const untrusted = typeof row.origin?.untrusted === "string" ? row.origin.untrusted : null;
   return {
     workspaceId: row.workspaceId,
     type: "debate.concluded",
     subjectKind: "debate",
     subjectId: row.id,
     actor: { type: row.createdBy.type, id: row.createdBy.id } satisfies ActorRef,
+    untrusted: untrusted !== null,
+    source: untrusted,
     payload: {
       origin: row.origin ?? null,
-      ...(origin?.kind === "routine" && typeof row.origin?.routineId === "string"
-        ? { routineId: row.origin.routineId }
-        : {}),
-      private: privateDebate,
       endReason: endReasonOf(row),
-      ...(privateDebate
-        ? {}
-        : { title: row.title, decision: structured.decision ?? null, summary: structured.summary }),
+      title: row.title,
+      decision: structured.decision ?? null,
+      summary: structured.summary,
     },
     dedupeKey: `debate.concluded:${row.id}`,
   };
@@ -2004,7 +2009,8 @@ async function synthesize(
     // Persist a transactional outbox marker in `effect_keys` inside the same DB transaction that
     // commits `status: "done"`, so a crash before `fireRoutineEvent` runs still dispatches matching
     // `debate.concluded` routines on recovery without re-running synthesis.
-    if (originOf(fresh)?.kind !== "routine" && !privateDebate) {
+    const heard = originOf(fresh)?.kind !== "routine" && !privateDebate;
+    if (heard) {
       await tx
         .insert(schema.effectKeys)
         .values({
@@ -2024,7 +2030,7 @@ async function synthesize(
         })
         .onConflictDoNothing();
     }
-    await insertDomainEvent(tx, concludedEvent(fresh, structured, privateDebate));
+    if (heard) await insertDomainEvent(tx, concludedEvent(fresh, structured));
     return {
       status: "done",
       phase: null,
@@ -2649,8 +2655,10 @@ export async function freezePseudonyms(tx: Tx, row: Pick<DebateRow, "id" | "pseu
 
 /** At most this many sectors speak in one verification. */
 export const VERIFICATION_SEATS = 6;
-/** Each piece of material in a verification prompt, after escaping. */
+/** Each piece of material in a verification prompt, after escaping. Longer: an evidence gap, never a cut. */
 export const VERIFICATION_MATERIAL_CHARS = 12_000;
+/** A material's label, after escaping. */
+const VERIFICATION_LABEL_CHARS = 200;
 
 export interface VerificationSeat {
   sectorId: string;
@@ -2686,6 +2694,7 @@ export interface HeadlessVerificationInput {
 
 export interface VerificationPosition {
   sectorId: string;
+  sectorName: string;
   outcome: BusinessCIOutcome;
   reason: string;
   /** Off format or failed: read as `blocked`. */
@@ -2713,10 +2722,20 @@ Reply with exactly one JSON object and nothing else:
 - "gap_criterion": no policy you were given covers what worries your sector.
 - "approved": only when nothing above applies.`;
 
+/** Whether every piece of material fits its cap once escaped: what doesn't is never cut, it stops the verification. */
+export function verificationMaterialFits(material: HeadlessVerificationInput["material"]): boolean {
+  return material.every(
+    (m) =>
+      escapeData(m.label.trim()).length <= VERIFICATION_LABEL_CHARS &&
+      escapeData(m.text.trim()).length <= VERIFICATION_MATERIAL_CHARS,
+  );
+}
+
+/** One seat's prompt: each piece escaped and whole (`verificationMaterialFits` ran before). */
 export function verificationPrompt(sectorName: string, material: HeadlessVerificationInput["material"]) {
   const blocks = material.map(
     (m) =>
-      `<material label="${asData(m.label, 80).replaceAll('"', "&quot;")}">\n${asData(m.text, VERIFICATION_MATERIAL_CHARS)}\n</material>`,
+      `<material label="${escapeData(m.label.trim()).replaceAll('"', "&quot;")}">\n${escapeData(m.text.trim())}\n</material>`,
   );
   return `You speak for the sector "${asData(sectorName, NAME_CHARS)}".\n\n${blocks.join("\n\n")}`;
 }
@@ -2750,8 +2769,11 @@ async function seatCheck(
   return granted ? sector : { refusal: `Agent ${seat.agentId} may not speak for sector ${seat.sectorId}` };
 }
 
-const refusedVerification = (reason: string): HeadlessVerificationResult => ({
-  outcome: "blocked",
+const refusedVerification = (
+  reason: string,
+  outcome: BusinessCIOutcome = "blocked",
+): HeadlessVerificationResult => ({
+  outcome,
   synthesis: reason,
   strongestObjection: reason,
   positions: [],
@@ -2759,10 +2781,11 @@ const refusedVerification = (reason: string): HeadlessVerificationResult => ({
 });
 
 /**
- * Runs the verification. Every seat is checked before any call: a sector outside the workspace, an agent not
- * granted to its sector, or a sector paused or out of budget refuses the whole verification as `blocked`, with
- * no model call. Each seat then answers once, blind to the others; an answer off format, citing a policy it was
- * not shown, or a failed call counts as `blocked`. The outcome is the worst position.
+ * Runs the verification. Material that can't be shown whole is `gap_evidence` with no call. Every seat is
+ * checked before any call: a sector outside the workspace, an agent not granted to its sector, or a sector paused
+ * or out of budget refuses the whole verification as `blocked`, with no model call. Each seat then answers once,
+ * blind to the others; an answer off format, citing a policy it was not shown, approving without citing one, or
+ * a failed call counts as `blocked`. The outcome is the worst position.
  */
 export async function runHeadlessVerificationDebate(
   db: Db,
@@ -2773,6 +2796,8 @@ export async function runHeadlessVerificationDebate(
   if (seats.length === 0) return refusedVerification("No sector to verify with");
   if (seats.length > VERIFICATION_SEATS)
     return refusedVerification(`At most ${VERIFICATION_SEATS} sectors verify one action`);
+  if (!verificationMaterialFits(input.material))
+    return refusedVerification(BUSINESS_CI_TOO_LONG, "gap_evidence");
   const names = new Map<string, string>();
   for (const seat of seats) {
     const checked = await seatCheck(db, input.workspaceId, seat);
@@ -2810,6 +2835,7 @@ export async function runHeadlessVerificationDebate(
       if (!answer.ok)
         return {
           sectorId: seat.sectorId,
+          sectorName,
           outcome: "blocked",
           reason: `Verification failed: ${answer.error.slice(0, 300)}`,
           malformed: true,
@@ -2817,6 +2843,7 @@ export async function runHeadlessVerificationDebate(
       const verdict = parseSemanticVerdict(answer.text, input.policyIds);
       return {
         sectorId: seat.sectorId,
+        sectorName,
         outcome: verdict.outcome,
         reason: verdict.reason,
         malformed: verdict.malformed,
@@ -2827,9 +2854,7 @@ export async function runHeadlessVerificationDebate(
   const worst = outcome === "approved" ? undefined : positions.find((p) => p.outcome === outcome);
   return {
     outcome,
-    synthesis: positions
-      .map((p) => `${names.get(p.sectorId) ?? p.sectorId}: ${p.outcome}. ${p.reason}`)
-      .join("\n"),
+    synthesis: positions.map((p) => `${p.sectorName}: ${p.outcome}. ${p.reason}`).join("\n"),
     strongestObjection: worst?.reason ?? null,
     positions,
     modelCalls: seats.length,

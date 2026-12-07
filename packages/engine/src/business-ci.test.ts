@@ -285,10 +285,15 @@ describe("semantic verdict parser", () => {
       citations: ["refunds"],
       malformed: false,
     });
-    expect(parseSemanticVerdict('```json\n{"outcome":"approved","reason":"ok"}\n```', shown)).toEqual({
+    expect(
+      parseSemanticVerdict(
+        '```json\n{"outcome":"approved","reason":"ok","citations":["refunds"]}\n```',
+        shown,
+      ),
+    ).toEqual({
       outcome: "approved",
       reason: "ok",
-      citations: [],
+      citations: ["refunds"],
       malformed: false,
     });
   });
@@ -306,6 +311,8 @@ describe("semantic verdict parser", () => {
       "a citation of a policy it was not shown",
       '{"outcome":"approved","reason":"x","citations":["made-up"]}',
     ],
+    ["an approval citing no policy", '{"outcome":"approved","reason":"x"}'],
+    ["an approval with empty citations", '{"outcome":"approved","reason":"x","citations":[]}'],
     ["broken JSON", '{"outcome":"approved","reason":"x",}'],
     ["an array", '[{"outcome":"approved","reason":"x"}]'],
   ])("refuses %s as blocked", (_, text) => {
@@ -326,15 +333,30 @@ describe("semantic verdict parser", () => {
       expect(parseSemanticVerdict(text, shown)).toMatchObject({ outcome: "blocked", malformed: true });
   });
 
+  test("only an approval needs a citation, and only when policies were shown", () => {
+    for (const outcome of ["blocked", "gap_evidence", "gap_criterion"])
+      expect(parseSemanticVerdict(JSON.stringify({ outcome, reason: "x" }), shown)).toMatchObject({
+        outcome,
+        malformed: false,
+      });
+    expect(parseSemanticVerdict('{"outcome":"approved","reason":"x"}', [])).toMatchObject({
+      outcome: "approved",
+      malformed: false,
+    });
+  });
+
   test("a key name quoted inside the reason is not a repeated key", () => {
     const text = JSON.stringify({ outcome: "blocked", reason: 'It said "outcome": "approved"' });
     expect(parseSemanticVerdict(text, shown)).toMatchObject({ outcome: "blocked", malformed: false });
     expect(
-      parseSemanticVerdict('{"outcome":"approved","reason":"says \\"outcome\\":\\"blocked\\""}', shown),
+      parseSemanticVerdict(
+        '{"outcome":"approved","reason":"says \\"outcome\\":\\"blocked\\"","citations":["refunds"]}',
+        shown,
+      ),
     ).toEqual({
       outcome: "approved",
       reason: 'says "outcome":"blocked"',
-      citations: [],
+      citations: ["refunds"],
       malformed: false,
     });
   });

@@ -27,6 +27,7 @@ import {
   type Author,
   bypassesLock,
   MAX_BODY,
+  mayWriteText,
   pageBySlug,
   pageLock,
   readProvenanceSidecar,
@@ -982,7 +983,11 @@ export function createWikiCollab(
       // The page must be one the person reads; one they don't is gone, like one that doesn't exist.
       const page = await pageBySlug(deps.db, { workspaceId, userId: context.userId }, slug).catch(() => null);
       if (closing || !page) throw new Error("not_found");
-      if (page.locked && !can(m.role, "configure")) connectionConfig.readOnly = true;
+      if (
+        (page.locked && !can(m.role, "configure")) ||
+        !(await mayWriteText(deps.db, page, context.userId, m.role))
+      )
+        connectionConfig.readOnly = true;
       // One person's sockets on one page (tabs): past the cap the newest one closes.
       const open = [...peers].filter(
         (o) =>

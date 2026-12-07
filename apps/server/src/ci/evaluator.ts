@@ -1,18 +1,23 @@
 // Business CI evaluator: checks one proposed action against the workspace's official policies in three stages,
 // each run only while the stages before it left the action approved.
 //
-//   1. Deterministic, no model: the sectors exist in the workspace, the owning sector is neither paused nor out of
-//      budget, the live Base figures the action names, then `evaluateDeterministicPolicies` (the effect gate plus
-//      each policy's `policy_spec_json` rules).
-//   2. The blind semantic reviewer (`runtime/reviewer.ts`), cached by a hash of everything it reads.
+//   1. Deterministic, no model: every involved sector (the owner and each affected one) exists in the workspace
+//      and is neither paused nor past its monthly cap, the live Base figures the action names, then
+//      `evaluateDeterministicPolicies` (the effect gate plus each policy's `policy_spec_json` rules).
+//   2. The blind semantic reviewer (`runtime/reviewer.ts`), cached by a hash of everything it reads. A call it
+//      makes (a cache miss) first checks the estimate against every involved sector.
 //   3. A headless verification between the sectors involved (`debates.ts`), for a K2 or K3 action or one that
 //      touches more than one sector.
 //
 // A verdict only gets worse from one stage to the next (`combineVerdicts`), and no stage touches the effect
 // gate's decision: a K3 action or a rule-of-two "ask" keeps its `authorization` even when all three approve.
+// Material a model would read only in part (a policy, a precedent or a payload past its cap) is `gap_evidence`
+// before any call: nothing is approved on a cut text.
 //
 // What it reads stays in the workspace: official policy pages (the workspace's, the owning sector's and the
-// affected sectors'), Bases the involved sectors own or were granted, and the owning sector's precedents.
+// affected sectors'), Bases the involved sectors own or were granted, and the owning sector's precedents. Every
+// official policy is enforced, restricted ones too; what comes back to a caller who can't read one of them (its
+// page id, its rule messages, and any model's words once a model read it) is replaced by a generic line.
 import type {
   ActorRef,
   BusinessCiStage,
@@ -20,8 +25,10 @@ import type {
   PrecedentPort,
   SectorBudgetPort,
 } from "@vanr/contract";
+import type { Filter } from "@vanr/engine/bases/view";
 import {
   type BusinessCIAction,
+  type BusinessCIOutcome,
   type BusinessCIVerdict,
   combineVerdicts,
   evaluateDeterministicPolicies,
@@ -30,6 +37,7 @@ import {
 } from "@vanr/engine/business-ci";
 import { type Db, schema } from "@vanr/engine/db";
 import { canonicalJson, type RunRisk } from "@vanr/engine/effects";
+import type { PropDef } from "@vanr/engine/props";
 import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import { precedentPort } from "../agent-memory";
 import { tableIn } from "../bases/core";
@@ -38,15 +46,20 @@ import {
   type HeadlessVerificationInput,
   type HeadlessVerificationResult,
   runHeadlessVerificationDebate,
+  verificationMaterialFits,
 } from "../debates";
 import {
+  BUSINESS_CI_TOO_LONG,
   type BusinessCIModelAnswer,
   BusinessCIReviewCache,
+  type BusinessCIReviewInput,
+  businessCIReviewFits,
   businessCIReviewKey,
   type ReviewPolicy,
   runBusinessCISemanticReview,
 } from "../runtime/reviewer";
 import { sectorBudget } from "../sectors";
+import { canReadPage, viewerOfActor } from "../wiki-access";
 
 const { knowledgePages, sectors, dbDatabases, sectorGrants } = schema;
 
@@ -77,11 +90,20 @@ export interface BusinessCIModelCall {
   what: string;
 }
 
+/** An official policy as Business CI enforces it, and whether the check's actor may read its page. */
+export interface OfficialPolicy extends ReviewPolicy {
+  readable: boolean;
+}
+
 export interface BusinessCIPorts {
   /** The ids among `sectorIds` that are sectors of the workspace. */
   sectorsIn(input: { workspaceId: string; sectorIds: readonly string[] }): Promise<Set<string>>;
-  /** Official policy pages of the workspace and of these sectors. */
-  policies(input: { workspaceId: string; sectorIds: readonly string[] }): Promise<ReviewPolicy[]>;
+  /** Official policy pages of the workspace and of these sectors, each with whether `actor` reads it. */
+  policies(input: {
+    workspaceId: string;
+    sectorIds: readonly string[];
+    actor: ActorRef;
+  }): Promise<OfficialPolicy[]>;
   /** The figures the queries name, from Bases these sectors may read; one it can't read is left out. */
   baseFacts(input: {
     workspaceId: string;
@@ -93,6 +115,8 @@ export interface BusinessCIPorts {
   budget: SectorBudgetPort;
   precedents: PrecedentPort;
   model(call: BusinessCIModelCall): Promise<BusinessCIModelAnswer>;
+  /** The model `model` answers with, as resolved: part of the review's cache key. */
+  modelId?: string | null;
   cache: BusinessCIReviewCache;
   verify(input: HeadlessVerificationInput): Promise<HeadlessVerificationResult>;
 }
@@ -107,7 +131,7 @@ export interface BusinessCIInput {
   run: RunRisk;
   action: BusinessCIAction;
   baseQueries?: readonly BaseFactQuery[];
-  /** Who the check runs for: Base filters on "me" read it. */
+  /** Who the check runs for: Base filters on "me" read it, and what it may read of restricted policies. */
   actor: ActorRef;
   at: Date;
   estimateUsd?: number;
@@ -181,6 +205,7 @@ function verificationMaterial(
         `Destination: ${json(action.destination)}`,
         `Title: ${p.title}`,
         ...(p.recipients?.length ? [`Recipients: ${p.recipients.join(", ")}`] : []),
+        ...(p.links?.length ? [`Links: ${p.links.join(", ")}`] : []),
         ...(p.body ? [`Content: ${p.body}`] : []),
         ...(p.diff ? [`Change: ${p.diff}`] : []),
         `Payload: ${json(action.input)}`,
@@ -188,6 +213,23 @@ function verificationMaterial(
     },
   ];
 }
+
+/** The action with its facts kept only where they are finite numbers: the rest counts as missing, as in the engine. */
+function withFiniteFacts(action: BusinessCIAction): BusinessCIAction {
+  if (!action.facts) return action;
+  const facts = Object.fromEntries(
+    Object.entries(action.facts).filter(([, v]) => typeof v === "number" && Number.isFinite(v)),
+  );
+  return { ...action, facts };
+}
+
+/** What a caller who can't read a restricted policy sees in place of anything that came from it. */
+export const RESTRICTED_POLICY_TEXT: Record<BusinessCIOutcome, string> = {
+  approved: "Checked against a restricted official policy",
+  blocked: "Blocked by a restricted official policy",
+  gap_evidence: "Evidence required by a restricted official policy",
+  gap_criterion: "A restricted official policy leaves this action undecided",
+};
 
 /**
  * Runs Business CI on one action. Stage 1 never calls a model; any outcome but `approved` returns there, since a
@@ -198,13 +240,55 @@ export async function evaluateBusinessCI(
   ports: BusinessCIPorts,
   input: BusinessCIInput,
 ): Promise<BusinessCIEvaluation> {
-  const { workspaceId, action, at } = input;
+  const { workspaceId, at } = input;
+  const action = withFiniteFacts(input.action);
   const involved = unique([input.sectorId, ...(input.affectedSectorIds ?? [])]);
+  const affectedSectorIds = involved.slice(1);
+  const estimateUsd = input.estimateUsd ?? BUSINESS_CI_ESTIMATE_USD;
   const known = await ports.sectorsIn({ workspaceId, sectorIds: involved });
-  const policies = await ports.policies({ workspaceId, sectorIds: involved.filter((id) => known.has(id)) });
+  const policies = await ports.policies({
+    workspaceId,
+    sectorIds: involved.filter((id) => known.has(id)),
+    actor: input.actor,
+  });
+  const restricted = new Set(policies.filter((p) => !p.readable).map((p) => p.id));
   const shown = policies.map((p) => ({ id: p.id, spec: p.spec }));
-  const hashOf = (precedents: Parameters<typeof businessCIReviewKey>[0]["precedents"], baseFacts = {}) =>
-    businessCIReviewKey({ workspaceId, policies, precedents, baseFacts, action });
+  const review = (
+    precedents: BusinessCIReviewInput["precedents"],
+    baseFacts = {},
+  ): BusinessCIReviewInput => ({
+    workspaceId,
+    sectorId: input.sectorId,
+    affectedSectorIds,
+    modelId: ports.modelId ?? null,
+    policies,
+    precedents,
+    baseFacts,
+    action,
+  });
+  const hashOf = (precedents: BusinessCIReviewInput["precedents"], baseFacts = {}) =>
+    businessCIReviewKey(review(precedents, baseFacts));
+  // A finding from a restricted policy keeps its outcome and loses its page id, rule and wording.
+  const shield = (verdict: BusinessCIVerdict): BusinessCIVerdict =>
+    restricted.size === 0
+      ? verdict
+      : {
+          ...verdict,
+          findings: verdict.findings.map((f) =>
+            f.policyId && restricted.has(f.policyId)
+              ? { ...f, policyId: null, ruleId: null, message: RESTRICTED_POLICY_TEXT[f.outcome] }
+              : f,
+          ),
+        };
+  // A model read every policy: once one is restricted, nothing it wrote goes back.
+  const fromModel = (v: SemanticVerdict): SemanticVerdict =>
+    restricted.size === 0
+      ? v
+      : {
+          ...v,
+          reason: RESTRICTED_POLICY_TEXT[v.outcome],
+          citations: v.citations.filter((id) => !restricted.has(id)),
+        };
   const result = (
     verdict: BusinessCIVerdict,
     stage: BusinessCiStage,
@@ -219,27 +303,29 @@ export async function evaluateBusinessCI(
     ...rest,
     runsWithoutPerson: runsWithoutPerson(verdict),
   });
+  const deterministicOf = (baseFacts?: Record<string, number>) =>
+    shield(evaluateDeterministicPolicies({ run: input.run, action, policies: shown, baseFacts }));
+  // Whether each involved sector can take `estimate` now: the first that can't, as a reason.
+  const budgetStop = async (estimate: number): Promise<string | null> => {
+    for (const sectorId of involved) {
+      const budget = await ports.budget.check({ workspaceId, sectorId, estimateUsd: estimate, at });
+      if (budget.ok) continue;
+      const who = sectorId === input.sectorId ? "The sector" : `Sector ${sectorId}`;
+      return budget.reason === "paused" ? `${who} is paused` : `${who} has no budget left this month`;
+    }
+    return null;
+  };
 
   // ---- Stage 1: deterministic ----
   const missing = involved.find((id) => !known.has(id));
-  if (missing) {
-    const verdict = evaluateDeterministicPolicies({ run: input.run, action, policies: shown });
-    return result(refused(verdict, `Sector ${missing} is not in this workspace`), "deterministic", {
+  if (missing)
+    return result(refused(deterministicOf(), `Sector ${missing} is not in this workspace`), "deterministic", {
       policyHash: hashOf([]),
     });
-  }
-  const budget = await ports.budget.check({
-    workspaceId,
-    sectorId: input.sectorId,
-    estimateUsd: input.estimateUsd ?? BUSINESS_CI_ESTIMATE_USD,
-    at,
-  });
-  if (!budget.ok) {
-    const verdict = evaluateDeterministicPolicies({ run: input.run, action, policies: shown });
-    const why =
-      budget.reason === "paused" ? "The sector is paused" : "The sector has no budget left this month";
-    return result(refused(verdict, why), "deterministic", { policyHash: hashOf([]) });
-  }
+  // Paused or already past the cap, any of them: no estimate yet, a cached review may need no call.
+  const stopped = await budgetStop(0);
+  if (stopped)
+    return result(refused(deterministicOf(), stopped), "deterministic", { policyHash: hashOf([]) });
   const baseFacts = input.baseQueries?.length
     ? await ports.baseFacts({
         workspaceId,
@@ -249,7 +335,7 @@ export async function evaluateBusinessCI(
         queries: input.baseQueries,
       })
     : {};
-  const deterministic = evaluateDeterministicPolicies({ run: input.run, action, policies: shown, baseFacts });
+  const deterministic = deterministicOf(baseFacts);
   if (deterministic.outcome !== "approved")
     return result(deterministic, "deterministic", { policyHash: hashOf([], baseFacts) });
 
@@ -262,32 +348,47 @@ export async function evaluateBusinessCI(
     at,
     limit: BUSINESS_CI_PRECEDENTS,
   });
-  const review = await runBusinessCISemanticReview({
-    workspaceId,
-    policies,
-    precedents,
-    baseFacts,
-    action,
+  const reviewInput = review(precedents, baseFacts);
+  const verifies = needsVerification(action, involved.length);
+  const material = verifies ? verificationMaterial(policies, precedents, baseFacts, action) : [];
+  // Both stages' material checked whole before either calls a model.
+  if (!businessCIReviewFits(reviewInput) || !verificationMaterialFits(material)) {
+    const gap: SemanticVerdict = {
+      outcome: "gap_evidence",
+      reason: BUSINESS_CI_TOO_LONG,
+      citations: [],
+      malformed: false,
+    };
+    return result(combineVerdicts(deterministic, gap), "semantic", {
+      policyHash: businessCIReviewKey(reviewInput),
+      strongestObjection: BUSINESS_CI_TOO_LONG,
+    });
+  }
+  const reviewed = await runBusinessCISemanticReview({
+    ...reviewInput,
     cache: ports.cache,
     now: at.getTime(),
+    preflight: () => budgetStop(estimateUsd),
     ask: (call) => ports.model({ ...call, stage: "semantic", sectorId: input.sectorId, agentId: null }),
   });
-  const semantic = combineVerdicts(deterministic, review.verdict);
-  const reviewed = { policyHash: review.key, cached: review.cached, modelCalls: review.modelCalls };
-  if (semantic.outcome !== "approved" || !needsVerification(action, involved.length))
+  const reviewVerdict =
+    reviewed.modelCalls > 0 || reviewed.cached ? fromModel(reviewed.verdict) : reviewed.verdict;
+  const semantic = combineVerdicts(deterministic, reviewVerdict);
+  const reviewedRest = { policyHash: reviewed.key, cached: reviewed.cached, modelCalls: reviewed.modelCalls };
+  if (semantic.outcome !== "approved" || !verifies)
     return result(semantic, "semantic", {
-      ...reviewed,
-      strongestObjection: semantic.outcome === "approved" ? null : review.verdict.reason,
+      ...reviewedRest,
+      strongestObjection: semantic.outcome === "approved" ? null : reviewVerdict.reason,
     });
 
   // ---- Stage 3: headless verification between the sectors ----
-  const verification = await ports.verify({
+  const raw = await ports.verify({
     workspaceId,
     seats: involved.map((sectorId) => ({ sectorId, agentId: input.speakers?.[sectorId] ?? null })),
-    material: verificationMaterial(policies, precedents, baseFacts, action),
+    material,
     policyIds: policies.map((p) => p.id),
     at,
-    estimateUsd: input.estimateUsd ?? BUSINESS_CI_ESTIMATE_USD,
+    estimateUsd,
     budget: ports.budget,
     ask: (call) =>
       ports.model({
@@ -299,6 +400,7 @@ export async function evaluateBusinessCI(
         what: call.what,
       }),
   });
+  const verification = shieldVerification(raw, restricted.size > 0);
   const debated: SemanticVerdict = {
     outcome: verification.outcome,
     reason: verification.strongestObjection ?? verification.synthesis,
@@ -306,11 +408,29 @@ export async function evaluateBusinessCI(
     malformed: false,
   };
   return result(combineVerdicts(semantic, debated), "debate", {
-    ...reviewed,
-    modelCalls: review.modelCalls + verification.modelCalls,
+    ...reviewedRest,
+    modelCalls: reviewed.modelCalls + verification.modelCalls,
     strongestObjection: verification.strongestObjection,
     verification,
   });
+}
+
+/**
+ * The verification as a caller who can't read a restricted policy sees it: once a seat's model read the
+ * material (which holds every policy), each position keeps its outcome and loses its words. A refusal before
+ * any call holds no model text and stays as it is.
+ */
+function shieldVerification(v: HeadlessVerificationResult, restricted: boolean): HeadlessVerificationResult {
+  if (!restricted || v.modelCalls === 0) return v;
+  const positions = v.positions.map((p) => ({ ...p, reason: RESTRICTED_POLICY_TEXT[p.outcome] }));
+  return {
+    ...v,
+    positions,
+    synthesis: positions.length
+      ? positions.map((p) => `${p.sectorName}: ${p.outcome}. ${p.reason}`).join("\n")
+      : RESTRICTED_POLICY_TEXT[v.outcome],
+    strongestObjection: v.outcome === "approved" ? null : RESTRICTED_POLICY_TEXT[v.outcome],
+  };
 }
 
 /** The evaluation as the contract shows it (`BusinessCiVerdict`). */
@@ -343,10 +463,11 @@ export function sectorsIn(db: Db): BusinessCIPorts["sectorsIn"] {
 
 /**
  * Official policy pages of the workspace: the global ones and those of `sectorIds`. Never a draft, an archived
- * page, one in the trash, another sector's or another workspace's.
+ * page, one in the trash, another sector's or another workspace's. A restricted page is enforced like any other;
+ * `readable` says whether `actor` reads it (`canReadPage`, the wiki's own rule).
  */
 export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
-  return async ({ workspaceId, sectorIds }) => {
+  return async ({ workspaceId, sectorIds, actor }) => {
     const scope = sectorIds.length
       ? or(isNull(knowledgePages.sectorId), inArray(knowledgePages.sectorId, [...sectorIds]))
       : isNull(knowledgePages.sectorId);
@@ -357,6 +478,7 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
         title: knowledgePages.title,
         body: knowledgePages.body,
         spec: knowledgePages.policySpec,
+        access: knowledgePages.access,
       })
       .from(knowledgePages)
       .where(
@@ -369,7 +491,15 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
         ),
       )
       .orderBy(asc(knowledgePages.id));
-    return rows.map((r) => ({ ...r, spec: r.spec ?? null }));
+    const viewer = viewerOfActor(workspaceId, actor);
+    const out: OfficialPolicy[] = [];
+    for (const { access, ...r } of rows)
+      out.push({
+        ...r,
+        spec: r.spec ?? null,
+        readable: await canReadPage(db, viewer, { workspaceId, access }),
+      });
+    return out;
   };
 }
 
@@ -413,8 +543,30 @@ async function baseReadable(
   return !!grant;
 }
 
+/** The column ids a filter names, at any depth. */
+function filterColumns(filter: Filter | null | undefined): string[] {
+  if (!filter) return [];
+  if ("and" in filter) return filter.and.flatMap(filterColumns);
+  if ("or" in filter) return filter.or.flatMap(filterColumns);
+  return [filter.prop];
+}
+
 /**
- * Live Base figures: each query's aggregate, read only from a Base the sectors may read (`baseReadable`). A query
+ * Whether the query reads only the table's own columns: every one it names (`y` and the filter's) exists and is
+ * neither a relation, a formula nor a rollup, which would bring values from another Base (the same rule as
+ * `deskCatalogSearch`).
+ */
+function ownColumnsOnly(defs: readonly PropDef[], q: BaseFactQuery): boolean {
+  const named = [...(q.y ? [q.y] : []), ...filterColumns(q.filter)];
+  return named.every((ref) => {
+    const def = defs.find((d) => d.id === ref) ?? defs.find((d) => d.name === ref);
+    return !!def && def.type !== "relation" && def.type !== "formula" && def.type !== "rollup";
+  });
+}
+
+/**
+ * Live Base figures: each query's aggregate, read only from a Base the sectors may read (`baseReadable`), on that
+ * Base's own table (never another Base's through a linked view) and its own columns (`ownColumnsOnly`). A query
  * it can't read, that fails, or whose result isn't a finite number is left out, and the rule that needs it
  * becomes a `gap_evidence`.
  */
@@ -426,6 +578,7 @@ export function liveBaseFacts(db: Db): BusinessCIPorts["baseFacts"] {
       try {
         if (!(await baseReadable(db, workspaceId, sectorIds, q.databaseId))) continue;
         const table = await tableIn(db, workspaceId, q.databaseId, q.tableId);
+        if (table.databaseId !== q.databaseId || !ownColumnsOnly(table.defs, q)) continue;
         const res = await aggregateRows(
           db,
           table,
@@ -446,9 +599,10 @@ export function liveBaseFacts(db: Db): BusinessCIPorts["baseFacts"] {
 export function businessCIPorts(
   db: Db,
   model: BusinessCIPorts["model"],
-  opts: { cache?: BusinessCIReviewCache } = {},
+  opts: { cache?: BusinessCIReviewCache; modelId?: string | null } = {},
 ): BusinessCIPorts {
   return {
+    modelId: opts.modelId ?? null,
     sectorsIn: sectorsIn(db),
     policies: officialPolicies(db),
     baseFacts: liveBaseFacts(db),

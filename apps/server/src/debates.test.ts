@@ -21,6 +21,7 @@ import {
   asData,
   canSeeDebate,
   challengeContext,
+  concludedEvent,
   type DebatePostRow,
   type DebateRow,
   debateDeadlines,
@@ -1131,7 +1132,8 @@ describe("the debate.concluded domain event", () => {
         dedupeKey: `debate.concluded:${opened.id}`,
         actor: person(ana),
         untrusted: false,
-        payload: { origin: { kind: "manual" }, private: false, title: "dinner" },
+        source: null,
+        payload: { origin: { kind: "manual" }, title: "dinner" },
       });
       // Written with the close: never before the debate committed `done`.
       expect(event?.occurredAt.getTime()).toBeGreaterThanOrEqual(row.createdAt.getTime());
@@ -1153,7 +1155,7 @@ describe("the debate.concluded domain event", () => {
   );
 
   test(
-    "a debate a routine opened records its origin and fires no routine, so none feeds another",
+    "a debate a routine opened writes no event and fires no routine, so none feeds another",
     async () => {
       const { agent, routine } = await concludedRoutine();
       const watch = observed();
@@ -1167,21 +1169,14 @@ describe("the debate.concluded domain event", () => {
       expect((await watch.failures()).filter(Boolean)).toEqual([]);
       await server.deps.db.update(routines).set({ active: false }).where(eq(routines.id, routine.id));
       expect((await fresh(opened.id)).status).toBe("done");
-      const [event] = await concludedEvents(opened.id);
-      expect(event).toMatchObject({
-        actor: { type: "agent", id: agent.id },
-        payload: { origin: { kind: "routine", routineId: routine.id }, routineId: routine.id },
-      });
-      expect(await firesFor(opened.id)).toEqual([]);
-      if (!event) throw new Error("no event");
-      expect(await handleDomainEventForRoutines(server.deps, toBusEvent(event))).toEqual([]);
+      expect(await concludedEvents(opened.id)).toEqual([]);
       expect(await firesFor(opened.id)).toEqual([]);
     },
     SERVER_TEST_MS,
   );
 
   test(
-    "a private debate's event carries no text",
+    "a private debate writes no event on the workspace's bus",
     async () => {
       const channelId = await seedChannel(server, workspaceId, {
         name: "private-event",
@@ -1194,9 +1189,39 @@ describe("the debate.concluded domain event", () => {
       await speak(server.deps, opened.id, ana, secret);
       await server.deps.runtime.settle();
       expect((await fresh(opened.id)).status).toBe("done");
-      const [event] = await concludedEvents(opened.id);
-      expect(event?.payload).toMatchObject({ private: true });
-      expect(JSON.stringify(event?.payload)).not.toContain("SECRET");
+      expect(await concludedEvents(opened.id)).toEqual([]);
+      const leaked = await server.deps.db
+        .select()
+        .from(domainEvents)
+        .where(eq(domainEvents.type, "debate.concluded"));
+      expect(JSON.stringify(leaked)).not.toContain(channelId);
+      expect(JSON.stringify(leaked)).not.toContain("SECRET");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a debate made from outside content writes its event as untrusted, with the source",
+    async () => {
+      const opened = await peopleDebate(server.deps, "from an email", {
+        speakers: [person(ana)],
+        origin: { kind: "manual", untrusted: "email" },
+      });
+      await server.deps.runtime.settle();
+      await speak(server.deps, opened.id, ana, "ok");
+      await server.deps.runtime.settle();
+      expect((await fresh(opened.id)).status).toBe("done");
+      const [event, ...more] = await concludedEvents(opened.id);
+      expect(more).toEqual([]);
+      expect(event).toMatchObject({ untrusted: true, source: "email" });
+      const row = await fresh(opened.id);
+      expect(concludedEvent(row, { decision: null, summary: "s" } as never)).toMatchObject({
+        untrusted: true,
+        source: "email",
+      });
+      expect(
+        concludedEvent({ ...row, origin: { kind: "manual" } }, { decision: null, summary: "s" } as never),
+      ).toMatchObject({ untrusted: false, source: null });
     },
     SERVER_TEST_MS,
   );
