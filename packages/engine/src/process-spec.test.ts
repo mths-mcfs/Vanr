@@ -1,0 +1,296 @@
+import { describe, expect, test } from "bun:test";
+import {
+  applyDocEditToSpec,
+  applyFlowEditToSpec,
+  type FlowGraph,
+  type ProcessSpec,
+  type ProcessSpecIssueCode,
+  parseCodeStub,
+  specToCodeStub,
+  specToDocOutline,
+  specToFlowGraph,
+  validateProcessSpec,
+} from "./process-spec";
+
+const video: ProcessSpec = {
+  version: 1,
+  name: "Edit and publish a class video",
+  description: "From raw footage to the published lesson",
+  triggers: [{ kind: "event", event: "drive.file_uploaded", match: { folder: "raw" } }, { kind: "manual" }],
+  entry: "footage",
+  steps: [
+    {
+      id: "footage",
+      kind: "wait_event",
+      title: "Raw footage arrives",
+      config: { event: "drive.file_uploaded", timeoutMs: 7 * 24 * 3600_000 },
+      ui: { x: 0, y: 0 },
+    },
+    {
+      id: "rough_cut",
+      kind: "agent_task",
+      title: "Rough cut",
+      config: { instructions: "Cut pauses and retakes" },
+      context: { steps: ["footage"], wikiPages: ["style-guide"] },
+      model: { model: "claude-sonnet-5-5", effort: "medium" },
+      caps: { maxCostCents: 300, timeoutMs: 3600_000 },
+      ui: { x: 240, y: 0 },
+    },
+    {
+      id: "teacher_review",
+      kind: "wait_decision",
+      title: "Teacher approves the cut",
+      config: { question: "Is the cut ready?", timeoutMs: 3 * 24 * 3600_000 },
+      ui: { x: 480, y: 0 },
+    },
+    {
+      id: "render",
+      kind: "deterministic_code",
+      title: "Render HLS",
+      config: { source: "return render(input.rough_cut)" },
+      context: { steps: ["rough_cut"] },
+    },
+    {
+      id: "publish",
+      kind: "connector_action",
+      title: "Publish the lesson",
+      config: { service: "r2", action: "upload", effect: "K2", input: { bucket: "lessons" } },
+      ui: { x: 960, y: 0 },
+    },
+  ],
+  edges: [
+    { from: "footage", to: "rough_cut" },
+    { from: "rough_cut", to: "teacher_review" },
+    { from: "teacher_review", to: "render", when: "approved" },
+    { from: "render", to: "publish" },
+  ],
+  caps: { maxCostCents: 1000, timeoutMs: 30 * 24 * 3600_000 },
+};
+
+const discount: ProcessSpec = {
+  version: 1,
+  name: "Commercial discount",
+  triggers: [{ kind: "routine" }],
+  entry: "load_order",
+  steps: [
+    { id: "load_order", kind: "query_base", title: "Load the order", config: { baseId: "orders", limit: 1 } },
+    {
+      id: "margin",
+      kind: "deterministic_code",
+      title: "Margin after discount",
+      config: { source: "return { margin_pct: 1 - cost / (price * (1 - discount)) }" },
+      context: { steps: ["load_order"] },
+    },
+    {
+      id: "ci",
+      kind: "business_ci",
+      title: "Check the discount policy",
+      config: { action: "Grant the discount", policyPageIds: ["discount-policy"] },
+      context: { steps: ["margin"], bases: ["orders"] },
+    },
+    {
+      id: "apply",
+      kind: "mutate_workspace",
+      title: "Apply the discount",
+      config: { target: "base_row", operation: "update", input: { field: "discount" } },
+    },
+    {
+      id: "escalate",
+      kind: "debate_check",
+      title: "Sales and finance weigh in",
+      config: { question: "Should we grant it anyway?", sectorIds: ["sales", "finance"] },
+    },
+  ],
+  edges: [
+    { from: "load_order", to: "margin" },
+    { from: "margin", to: "ci" },
+    { from: "ci", to: "apply", when: "approved" },
+    { from: "ci", to: "escalate", when: "blocked" },
+  ],
+};
+
+const codes = (input: unknown): ProcessSpecIssueCode[] => {
+  const r = validateProcessSpec(input);
+  return r.ok ? [] : r.issues.map((i) => i.code);
+};
+
+describe("process spec validation", () => {
+  test("the video and discount processes are valid as written", () => {
+    for (const spec of [video, discount]) expect(validateProcessSpec(spec)).toEqual({ ok: true, spec });
+  });
+
+  test("a cycle is rejected with its path", () => {
+    const r = validateProcessSpec({ ...video, edges: [...video.edges, { from: "render", to: "rough_cut" }] });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.issues).toHaveLength(1);
+    expect(r.issues[0]).toMatchObject({
+      code: "cycle",
+      stepIds: ["rough_cut", "teacher_review", "render", "rough_cut"],
+    });
+  });
+
+  test("a step off the entry's paths is unreachable, and an entry with an incoming edge is refused", () => {
+    const orphan = { id: "orphan", kind: "wait_duration", title: "Wait", config: { durationMs: 1000 } };
+    const r = validateProcessSpec({ ...discount, steps: [...discount.steps, orphan] });
+    expect(r.ok ? [] : r.issues).toEqual([
+      { code: "unreachable", message: "Steps not reachable from the entry: orphan", stepIds: ["orphan"] },
+    ]);
+    expect(codes({ ...discount, entry: "margin" })).toEqual(["entry_has_incoming", "unreachable"]);
+    expect(codes({ ...discount, entry: undefined })).toEqual(["entry_missing"]);
+    expect(codes({ ...discount, entry: "gone" })).toEqual(["entry_missing"]);
+  });
+
+  test("ids and edges must be unique, known and not self-referencing", () => {
+    const first = discount.steps[0];
+    expect(codes({ ...discount, steps: [...discount.steps, first] })).toContain("duplicate_step_id");
+    expect(codes({ ...discount, edges: [...discount.edges, { from: "ci", to: "apply" }] })).toEqual([
+      "duplicate_edge",
+    ]);
+    expect(codes({ ...discount, edges: [...discount.edges, { from: "ci", to: "ci" }] })).toEqual([
+      "self_loop",
+    ]);
+    expect(codes({ ...discount, edges: [...discount.edges, { from: "ci", to: "ghost" }] })).toEqual([
+      "unknown_step",
+    ]);
+    expect(codes({ ...discount, steps: [], edges: [], entry: undefined })).toEqual(["empty"]);
+  });
+
+  test("a step reads context only from steps upstream of it, within the process caps", () => {
+    const steps = discount.steps.map((s) =>
+      s.id === "margin" ? { ...s, context: { steps: ["apply"] } } : s,
+    );
+    expect(codes({ ...discount, steps })).toEqual(["context_not_upstream"]);
+    const greedy = video.steps.map((s) =>
+      s.id === "rough_cut" ? { ...s, caps: { maxCostCents: 5000 } } : s,
+    );
+    expect(codes({ ...video, steps: greedy })).toEqual(["cap_exceeds_process"]);
+  });
+
+  test("the shape is strict: unknown keys, step kinds and wait timeouts are refused", () => {
+    expect(codes({ ...discount, owner: "me" })).toEqual(["schema"]);
+    const bad = { id: "x", kind: "teleport", title: "X", config: {} };
+    expect(codes({ ...discount, steps: [...discount.steps, bad] })).toEqual(["schema"]);
+    const noTimeout = { id: "w", kind: "wait_event", title: "W", config: { event: "issue.created" } };
+    expect(codes({ ...discount, steps: [...discount.steps, noTimeout] })).toEqual(["schema"]);
+    expect(codes({ ...discount, version: 2 })).toEqual(["schema"]);
+  });
+
+  test("edges come back ordered by their source, then target step", () => {
+    const shuffled = { ...discount, edges: [...discount.edges].reverse() };
+    const r = validateProcessSpec(shuffled);
+    expect(r.ok && r.spec.edges).toEqual(discount.edges);
+  });
+});
+
+describe("process spec views", () => {
+  test("spec -> flow -> spec, spec -> document -> spec and spec -> code -> spec give the same spec", () => {
+    for (const spec of [video, discount]) {
+      expect(applyFlowEditToSpec(spec, specToFlowGraph(spec))).toEqual({ spec, issues: [] });
+      expect(applyDocEditToSpec(spec, specToDocOutline(spec))).toEqual({ spec, issues: [] });
+      expect(parseCodeStub(specToCodeStub(spec))).toEqual({ ok: true, spec });
+    }
+  });
+
+  test("moving a node on the canvas updates only its position, which survives the document and the code", () => {
+    const graph = specToFlowGraph(video);
+    const moved: FlowGraph = {
+      ...graph,
+      nodes: graph.nodes.map((n) => (n.id === "render" ? { ...n, position: { x: 720, y: 80 } } : n)),
+    };
+    const { spec, issues } = applyFlowEditToSpec(video, moved);
+    expect(issues).toEqual([]);
+    const render = spec.steps.find((s) => s.id === "render");
+    expect(render).toEqual({ ...video.steps[3], ui: { x: 720, y: 80 } } as typeof render);
+    expect(spec.steps.find((s) => s.id === "rough_cut")).toEqual(video.steps[1]);
+    const viaDoc = applyDocEditToSpec(spec, specToDocOutline(spec)).spec;
+    const viaCode = parseCodeStub(specToCodeStub(viaDoc));
+    expect(viaCode).toEqual({ ok: true, spec });
+  });
+
+  test("the flow graph marks the entry, carries positions and labels branches", () => {
+    const graph = specToFlowGraph(discount);
+    expect(graph.nodes.filter((n) => n.entry).map((n) => n.id)).toEqual(["load_order"]);
+    expect(graph.nodes.every((n) => n.position === undefined)).toBe(true);
+    expect(graph.edges.find((e) => e.source === "ci" && e.target === "escalate")).toEqual({
+      id: "ci->escalate",
+      source: "ci",
+      target: "escalate",
+      label: "blocked",
+    });
+  });
+
+  test("an empty draft takes its first step from the canvas, which becomes the entry", () => {
+    const draft: ProcessSpec = {
+      version: 1,
+      name: "New",
+      triggers: [{ kind: "manual" }],
+      steps: [],
+      edges: [],
+    };
+    expect(applyFlowEditToSpec(draft, specToFlowGraph(draft)).issues.map((i) => i.code)).toEqual(["empty"]);
+    const first = {
+      id: "start",
+      kind: "agent_task",
+      title: "Start",
+      config: { instructions: "Begin" },
+    } as const;
+    const { spec, issues } = applyFlowEditToSpec(draft, {
+      nodes: [{ id: "start", position: { x: 10, y: 20 }, entry: false, step: first }],
+      edges: [],
+    });
+    expect(issues).toEqual([]);
+    expect(spec).toEqual({ ...draft, entry: "start", steps: [{ ...first, ui: { x: 10, y: 20 } }] });
+  });
+
+  test("deleting the entry step moves the entry to the only remaining root and flags reads of it", () => {
+    const graph = specToFlowGraph(discount);
+    const { spec, issues } = applyFlowEditToSpec(discount, {
+      nodes: graph.nodes.filter((n) => n.id !== "load_order"),
+      edges: graph.edges.filter((e) => e.source !== "load_order"),
+    });
+    expect(spec.entry).toBe("margin");
+    expect(issues.map((i) => [i.code, i.stepIds])).toEqual([["context_not_upstream", ["margin"]]]);
+  });
+
+  test("a flow edit that closes a cycle comes back as a draft with the issue", () => {
+    const graph = specToFlowGraph(discount);
+    const { spec, issues } = applyFlowEditToSpec(discount, {
+      ...graph,
+      edges: [...graph.edges, { id: "apply->margin", source: "apply", target: "margin" }],
+    });
+    expect(issues.map((i) => i.code)).toEqual(["cycle"]);
+    expect(spec.edges).toHaveLength(discount.edges.length + 1);
+  });
+
+  test("the document lists each step with its level and neighbours", () => {
+    const doc = specToDocOutline(discount);
+    expect(doc.sections.map((s) => [s.step.id, s.level, s.after, s.next])).toEqual([
+      ["load_order", 0, [], [{ to: "margin" }]],
+      ["margin", 1, ["load_order"], [{ to: "ci" }]],
+      [
+        "ci",
+        2,
+        ["margin"],
+        [
+          { to: "apply", when: "approved" },
+          { to: "escalate", when: "blocked" },
+        ],
+      ],
+      ["apply", 3, ["ci"], []],
+      ["escalate", 3, ["ci"], []],
+    ]);
+  });
+
+  test("a code stub is read as data: a changed frame or a non-JSON body is refused", () => {
+    const code = specToCodeStub(discount);
+    expect(
+      parseCodeStub(code.replace("export default ", "export default (globalThis.x = 1), ")),
+    ).toMatchObject({
+      ok: false,
+      issues: [{ code: "schema" }],
+    });
+    expect(parseCodeStub(`${code}\nconsole.log(1);`)).toMatchObject({ ok: false });
+    expect(parseCodeStub(code.replace('"version": 1', "version: 1"))).toMatchObject({ ok: false });
+  });
+});

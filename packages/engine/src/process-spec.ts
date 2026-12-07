@@ -1,0 +1,527 @@
+// Process spec: the canonical, versioned description of a process (how the work is done), shared by the
+// server's durable motor and the web editor. A process is a directed acyclic graph of steps with a single
+// entry. Each step declares what it reads (its context slice), which model profile runs it, its budget and
+// timeout caps, and optionally where it sits on the canvas (`ui`).
+//
+// The editor shows the same spec three ways: a document outline, a flow graph and a code stub. Each view
+// carries the whole step, so going spec -> view -> spec gives back the same spec, positions included.
+//
+// Pure: depends only on zod, so the server and the browser import it.
+import { z } from "zod";
+
+export const PROCESS_SPEC_VERSION = 1;
+
+export const STEP_KINDS = [
+  "deterministic_code",
+  "query_base",
+  "agent_task",
+  "business_ci",
+  "debate_check",
+  "wait_duration",
+  "wait_event",
+  "wait_decision",
+  "connector_action",
+  "mutate_workspace",
+] as const;
+export type StepKind = (typeof STEP_KINDS)[number];
+
+const MAX_STEPS = 200;
+const MAX_EDGES = 1000;
+const DAY_MS = 24 * 3600_000;
+const MAX_WAIT_MS = 90 * DAY_MS;
+
+const stepId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
+const refId = z.string().min(1).max(64);
+const eventName = z.string().regex(/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/);
+const matchFields = z.record(
+  z.string().min(1).max(64),
+  z.union([z.string().max(500), z.number(), z.boolean()]),
+);
+const payload = z.record(z.string().min(1).max(64), z.unknown());
+const timeoutMs = z.number().int().positive().max(MAX_WAIT_MS);
+
+const caps = z.strictObject({
+  maxCostCents: z.number().int().nonnegative().optional(),
+  timeoutMs: timeoutMs.optional(),
+  maxAttempts: z.number().int().min(1).max(10).optional(),
+});
+
+const contextSlice = z.strictObject({
+  /** Earlier steps whose output this step reads. Each one must be upstream of it. */
+  steps: z.array(stepId).max(50).optional(),
+  wikiPages: z.array(refId).max(50).optional(),
+  bases: z.array(refId).max(20).optional(),
+  memory: z.array(z.string().min(1).max(200)).max(50).optional(),
+});
+
+const modelProfile = z.strictObject({
+  model: z.string().min(1).max(100).optional(),
+  effort: z.enum(["low", "medium", "high"]).optional(),
+  maxTokens: z.number().int().positive().max(200_000).optional(),
+});
+
+const stepBase = {
+  id: stepId,
+  title: z.string().trim().min(1).max(200),
+  context: contextSlice.optional(),
+  model: modelProfile.optional(),
+  caps: caps.optional(),
+  ui: z.strictObject({ x: z.number(), y: z.number() }).optional(),
+};
+
+export const processStepSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("deterministic_code"),
+    config: z.strictObject({ source: z.string().min(1).max(20_000) }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("query_base"),
+    config: z.strictObject({
+      baseId: refId,
+      viewId: refId.optional(),
+      limit: z.number().int().min(1).max(1000).optional(),
+    }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("agent_task"),
+    config: z.strictObject({ instructions: z.string().min(1).max(8000), agentId: refId.optional() }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("business_ci"),
+    config: z.strictObject({
+      action: z.string().min(1).max(2000),
+      policyPageIds: z.array(refId).min(1).max(50),
+    }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("debate_check"),
+    config: z.strictObject({
+      question: z.string().min(1).max(2000),
+      sectorIds: z.array(refId).max(20).optional(),
+    }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("wait_duration"),
+    config: z.strictObject({ durationMs: timeoutMs }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("wait_event"),
+    config: z.strictObject({ event: eventName, match: matchFields.optional(), timeoutMs }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("wait_decision"),
+    config: z.strictObject({ question: z.string().min(1).max(2000), timeoutMs }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("connector_action"),
+    config: z.strictObject({
+      service: refId,
+      action: z.string().min(1).max(100),
+      effect: z.enum(["K0", "K1", "K2", "K3"]),
+      input: payload.optional(),
+    }),
+  }),
+  z.strictObject({
+    ...stepBase,
+    kind: z.literal("mutate_workspace"),
+    config: z.strictObject({
+      target: z.enum(["base_row", "wiki_page", "issue", "calendar_event", "memory"]),
+      operation: z.enum(["create", "update", "delete"]),
+      input: payload.optional(),
+    }),
+  }),
+]);
+export type ProcessStep = z.infer<typeof processStepSchema>;
+
+const processEdgeSchema = z.strictObject({
+  from: stepId,
+  to: stepId,
+  /** Branch label: the outcome of `from` that takes this edge (a verdict, `timeout`). */
+  when: z.string().min(1).max(64).optional(),
+});
+export type ProcessEdge = z.infer<typeof processEdgeSchema>;
+
+export const processTriggerSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("manual") }),
+  z.strictObject({ kind: z.literal("routine") }),
+  z.strictObject({ kind: z.literal("event"), event: eventName, match: matchFields.optional() }),
+]);
+export type ProcessTrigger = z.infer<typeof processTriggerSchema>;
+
+/** Shape only. A spec that parses may still be a draft: `validateProcessSpec` checks the graph. */
+export const processSpecSchema = z.strictObject({
+  version: z.literal(PROCESS_SPEC_VERSION),
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(4000).optional(),
+  triggers: z.array(processTriggerSchema).min(1).max(20),
+  /** First step. Absent only in a draft with no steps yet. */
+  entry: stepId.optional(),
+  steps: z.array(processStepSchema).max(MAX_STEPS),
+  edges: z.array(processEdgeSchema).max(MAX_EDGES),
+  caps: caps.optional(),
+});
+export type ProcessSpec = z.infer<typeof processSpecSchema>;
+
+export type ProcessSpecIssueCode =
+  | "schema"
+  | "empty"
+  | "duplicate_step_id"
+  | "unknown_step"
+  | "duplicate_edge"
+  | "self_loop"
+  | "entry_missing"
+  | "entry_has_incoming"
+  | "cycle"
+  | "unreachable"
+  | "context_not_upstream"
+  | "cap_exceeds_process";
+
+export interface ProcessSpecIssue {
+  code: ProcessSpecIssueCode;
+  message: string;
+  stepIds: string[];
+  path?: (string | number)[];
+}
+
+export type ProcessSpecResult = { ok: true; spec: ProcessSpec } | { ok: false; issues: ProcessSpecIssue[] };
+
+const issue = (code: ProcessSpecIssueCode, message: string, stepIds: string[] = []): ProcessSpecIssue => ({
+  code,
+  message,
+  stepIds,
+});
+
+/**
+ * Parses and checks a spec: unique step ids, edges between known steps with no self-loop or repeat, an entry
+ * with no incoming edge, no cycle, every step reachable from the entry, context read only from upstream steps
+ * and step caps within the process caps. A valid spec comes back with its edges ordered by source, then target
+ * step, so every view of it rebuilds the same spec.
+ */
+export function validateProcessSpec(input: unknown): ProcessSpecResult {
+  const parsed = processSpecSchema.safeParse(input);
+  if (!parsed.success)
+    return {
+      ok: false,
+      issues: parsed.error.issues.map((i) => ({
+        code: "schema",
+        message: i.message,
+        stepIds: [],
+        path: i.path.map((p) => (typeof p === "symbol" ? String(p) : p)),
+      })),
+    };
+  const spec = parsed.data;
+  const issues = graphIssues(spec);
+  if (issues.length > 0) return { ok: false, issues };
+  const order = new Map(spec.steps.map((s, i) => [s.id, i]));
+  const at = (id: string) => order.get(id) ?? 0;
+  const edges = [...spec.edges].sort((a, b) => at(a.from) - at(b.from) || at(a.to) - at(b.to));
+  return { ok: true, spec: { ...spec, edges } };
+}
+
+function graphIssues(spec: ProcessSpec): ProcessSpecIssue[] {
+  if (spec.steps.length === 0) return [issue("empty", "A process needs at least one step")];
+  const issues: ProcessSpecIssue[] = [];
+  const ids = new Set<string>();
+  for (const s of spec.steps) {
+    if (ids.has(s.id)) issues.push(issue("duplicate_step_id", `Step id "${s.id}" is used twice`, [s.id]));
+    ids.add(s.id);
+  }
+  const next = new Map<string, string[]>([...ids].map((id) => [id, []]));
+  const prev = new Map<string, string[]>([...ids].map((id) => [id, []]));
+  const seen = new Set<string>();
+  for (const e of spec.edges) {
+    const unknown = [e.from, e.to].filter((id) => !ids.has(id));
+    if (unknown.length > 0) {
+      issues.push(issue("unknown_step", `Edge ${e.from} -> ${e.to} points to a missing step`, unknown));
+      continue;
+    }
+    if (e.from === e.to) {
+      issues.push(issue("self_loop", `Step "${e.from}" points to itself`, [e.from]));
+      continue;
+    }
+    const key = `${e.from}\n${e.to}`;
+    if (seen.has(key)) {
+      issues.push(issue("duplicate_edge", `Edge ${e.from} -> ${e.to} appears twice`, [e.from, e.to]));
+      continue;
+    }
+    seen.add(key);
+    next.get(e.from)?.push(e.to);
+    prev.get(e.to)?.push(e.from);
+  }
+  if (issues.length > 0) return issues;
+
+  const entry = spec.entry;
+  if (entry === undefined || !ids.has(entry))
+    return [issue("entry_missing", "The entry step is missing", entry ? [entry] : [])];
+  if ((prev.get(entry) ?? []).length > 0)
+    issues.push(issue("entry_has_incoming", `Entry step "${entry}" has an incoming edge`, [entry]));
+
+  const cycle = findCycle(spec.steps, next);
+  if (cycle) issues.push(issue("cycle", `Steps form a cycle: ${cycle.join(" -> ")}`, cycle));
+
+  const reached = new Set([entry]);
+  const queue = [entry];
+  for (let id = queue.shift(); id !== undefined; id = queue.shift())
+    for (const to of next.get(id) ?? [])
+      if (!reached.has(to)) {
+        reached.add(to);
+        queue.push(to);
+      }
+  const unreachable = spec.steps.map((s) => s.id).filter((id) => !reached.has(id));
+  if (unreachable.length > 0)
+    issues.push(
+      issue("unreachable", `Steps not reachable from the entry: ${unreachable.join(", ")}`, unreachable),
+    );
+  if (issues.length > 0) return issues;
+
+  const upstream = ancestors(spec.steps, prev);
+  for (const s of spec.steps)
+    for (const read of s.context?.steps ?? [])
+      if (!upstream.get(s.id)?.has(read))
+        issues.push(
+          issue("context_not_upstream", `Step "${s.id}" reads "${read}", which does not run before it`, [
+            s.id,
+          ]),
+        );
+
+  const limit = spec.caps;
+  for (const s of spec.steps) {
+    const over =
+      (limit?.maxCostCents !== undefined && (s.caps?.maxCostCents ?? 0) > limit.maxCostCents) ||
+      (limit?.timeoutMs !== undefined && (s.caps?.timeoutMs ?? 0) > limit.timeoutMs);
+    if (over)
+      issues.push(issue("cap_exceeds_process", `Step "${s.id}" caps exceed the process caps`, [s.id]));
+  }
+  return issues;
+}
+
+function findCycle(steps: readonly ProcessStep[], next: Map<string, string[]>): string[] | null {
+  const state = new Map<string, "open" | "done">();
+  const stack: string[] = [];
+  const visit = (id: string): string[] | null => {
+    state.set(id, "open");
+    stack.push(id);
+    for (const to of next.get(id) ?? []) {
+      const s = state.get(to);
+      if (s === "open") return [...stack.slice(stack.indexOf(to)), to];
+      if (s === undefined) {
+        const found = visit(to);
+        if (found) return found;
+      }
+    }
+    stack.pop();
+    state.set(id, "done");
+    return null;
+  };
+  for (const s of steps)
+    if (!state.has(s.id)) {
+      const found = visit(s.id);
+      if (found) return found;
+    }
+  return null;
+}
+
+/** Every step's upstream set. Requires an acyclic graph. */
+function ancestors(steps: readonly ProcessStep[], prev: Map<string, string[]>): Map<string, Set<string>> {
+  const memo = new Map<string, Set<string>>();
+  const of = (id: string): Set<string> => {
+    const known = memo.get(id);
+    if (known) return known;
+    const set = new Set<string>();
+    for (const p of prev.get(id) ?? []) {
+      set.add(p);
+      for (const a of of(p)) set.add(a);
+    }
+    memo.set(id, set);
+    return set;
+  };
+  for (const s of steps) of(s.id);
+  return memo;
+}
+
+/** Rebuilds a spec from edited steps and edges, keeping the base's name, triggers and caps. */
+function rebuild(
+  base: ProcessSpec,
+  steps: ProcessStep[],
+  edges: ProcessEdge[],
+): { spec: ProcessSpec; issues: ProcessSpecIssue[] } {
+  const ids = new Set(steps.map((s) => s.id));
+  const targets = new Set(edges.map((e) => e.to));
+  const roots = steps.filter((s) => !targets.has(s.id));
+  const entry =
+    base.entry !== undefined && ids.has(base.entry)
+      ? base.entry
+      : roots.length === 1
+        ? roots[0]?.id
+        : undefined;
+  const { entry: _drop, ...rest } = base;
+  const draft: ProcessSpec = { ...rest, ...(entry === undefined ? {} : { entry }), steps, edges };
+  const result = validateProcessSpec(draft);
+  return result.ok ? { spec: result.spec, issues: [] } : { spec: draft, issues: result.issues };
+}
+
+// ---- Flow view ----
+
+export interface FlowNode {
+  id: string;
+  /** Canvas position: the step's `ui`. Absent until the step is placed. */
+  position?: { x: number; y: number };
+  entry: boolean;
+  step: ProcessStep;
+}
+
+export interface FlowEdge {
+  id: string;
+  source: string;
+  target: string;
+  label?: string;
+}
+
+export interface FlowGraph {
+  nodes: FlowNode[];
+  edges: FlowEdge[];
+}
+
+export const flowEdgeId = (source: string, target: string) => `${source}->${target}`;
+
+export function specToFlowGraph(spec: ProcessSpec): FlowGraph {
+  return {
+    nodes: spec.steps.map((step) => ({
+      id: step.id,
+      ...(step.ui ? { position: { ...step.ui } } : {}),
+      entry: step.id === spec.entry,
+      step,
+    })),
+    edges: spec.edges.map((e) => ({
+      id: flowEdgeId(e.from, e.to),
+      source: e.from,
+      target: e.to,
+      ...(e.when === undefined ? {} : { label: e.when }),
+    })),
+  };
+}
+
+/**
+ * Applies a flow edit to the spec. Node positions become the steps' `ui`; every other step field comes from
+ * the node's step, so nothing the canvas does not show is lost. The entry stays the base's while that step
+ * exists, else it is the only step with no incoming edge. The spec is runnable only when `issues` is empty;
+ * otherwise it is the draft the editor keeps showing.
+ */
+export function applyFlowEditToSpec(
+  base: ProcessSpec,
+  graph: FlowGraph,
+): { spec: ProcessSpec; issues: ProcessSpecIssue[] } {
+  const flagged = graph.nodes.filter((n) => n.entry).map((n) => n.id);
+  const steps = graph.nodes.map((n): ProcessStep => {
+    const { ui: _ui, ...step } = n.step;
+    return { ...step, id: n.id, ...(n.position ? { ui: { x: n.position.x, y: n.position.y } } : {}) };
+  });
+  const edges = graph.edges.map(
+    (e): ProcessEdge => ({
+      from: e.source,
+      to: e.target,
+      ...(e.label === undefined ? {} : { when: e.label }),
+    }),
+  );
+  const entryBase = flagged.length === 1 ? { ...base, entry: flagged[0] } : base;
+  return rebuild(entryBase, steps, edges);
+}
+
+// ---- Document view ----
+
+export interface DocSection {
+  step: ProcessStep;
+  /** Depth from the entry along the longest path: steps on the same level can run side by side. */
+  level: number;
+  after: string[];
+  next: { to: string; when?: string }[];
+}
+
+export interface DocOutline {
+  name: string;
+  description?: string;
+  sections: DocSection[];
+}
+
+/** The spec as a document: one section per step, in the spec's order. Expects a valid spec. */
+export function specToDocOutline(spec: ProcessSpec): DocOutline {
+  const level = new Map<string, number>();
+  const depth = (id: string, seen: Set<string>): number => {
+    const known = level.get(id);
+    if (known !== undefined) return known;
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const parents = spec.edges.filter((e) => e.to === id).map((e) => depth(e.from, seen) + 1);
+    const d = Math.max(0, ...parents);
+    level.set(id, d);
+    return d;
+  };
+  return {
+    name: spec.name,
+    ...(spec.description === undefined ? {} : { description: spec.description }),
+    sections: spec.steps.map((step) => ({
+      step,
+      level: depth(step.id, new Set()),
+      after: spec.edges.filter((e) => e.to === step.id).map((e) => e.from),
+      next: spec.edges
+        .filter((e) => e.from === step.id)
+        .map((e) => ({ to: e.to, ...(e.when === undefined ? {} : { when: e.when }) })),
+    })),
+  };
+}
+
+/** Applies a document edit: name, description, steps and their `next` links. `level` and `after` are derived. */
+export function applyDocEditToSpec(
+  base: ProcessSpec,
+  doc: DocOutline,
+): { spec: ProcessSpec; issues: ProcessSpecIssue[] } {
+  const { description: _description, ...rest } = base;
+  const meta: ProcessSpec = {
+    ...rest,
+    name: doc.name,
+    ...(doc.description === undefined ? {} : { description: doc.description }),
+  };
+  const edges = doc.sections.flatMap((s) =>
+    s.next.map(
+      (n): ProcessEdge => ({ from: s.step.id, to: n.to, ...(n.when === undefined ? {} : { when: n.when }) }),
+    ),
+  );
+  return rebuild(
+    meta,
+    doc.sections.map((s) => s.step),
+    edges,
+  );
+}
+
+// ---- Code view ----
+
+const CODE_HEAD = 'import type { ProcessSpec } from "@vanr/engine/process-spec";\n\nexport default ';
+const CODE_TAIL = " satisfies ProcessSpec;\n";
+
+/** The spec as a typed module. The body is plain JSON, so reading it back never runs code. */
+export function specToCodeStub(spec: ProcessSpec): string {
+  return `${CODE_HEAD}${JSON.stringify(spec, null, 2)}${CODE_TAIL}`;
+}
+
+/** Reads a code stub back. Anything other than the stub's exact frame around one JSON value is refused. */
+export function parseCodeStub(code: string): ProcessSpecResult {
+  const text = `${code.trim()}\n`;
+  if (!text.startsWith(CODE_HEAD) || !text.endsWith(CODE_TAIL))
+    return { ok: false, issues: [issue("schema", "The code must keep the generated header and footer")] };
+  let value: unknown;
+  try {
+    value = JSON.parse(text.slice(CODE_HEAD.length, text.length - CODE_TAIL.length));
+  } catch {
+    return { ok: false, issues: [issue("schema", "The process body is not valid JSON")] };
+  }
+  return validateProcessSpec(value);
+}
