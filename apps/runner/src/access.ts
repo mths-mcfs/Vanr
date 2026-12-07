@@ -13,7 +13,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RunnerAccess } from "@vanr/contract";
-import type { AgentRef, RunnerErrorCode, RunnerTool } from "@vanr/engine/runner-protocol";
+import type { AgentRef, RunnerErrorCode, RunnerTool, SectorScope } from "@vanr/engine/runner-protocol";
 
 export class RunnerError extends Error {
   constructor(
@@ -25,6 +25,30 @@ export class RunnerError extends Error {
 }
 
 export const LIMITS = { folders: 100, agentsPerFolder: 100, path: 1024 } as const;
+
+/**
+ * Who a request runs as: the agent and, for a sector request, the sector the server authorized. The runner sets
+ * `scope` from the request frame's own field (the agent on the wire has none), so every partition below keys on
+ * both.
+ */
+export type Principal = AgentRef & { scope?: SectorScope };
+
+/**
+ * The agent's own folder name under each tree the runner keeps per agent: its work folder, its secrets, its
+ * browser profile and its CLI state. A sector request gets one per `(workspaceId, sectorId)` under `.sectors`,
+ * a name no agent folder (`<handle>-<id>`) can take, so sectors share nothing with each other or with the
+ * agent's requests outside a sector.
+ */
+export function agentDir(agent: Principal): string {
+  if ([agent.handle, agent.id].some((v) => !/^[a-zA-Z0-9_-]+$/.test(v)))
+    throw new RunnerError("bad_request", "Invalid agent identity");
+  const own = `${agent.handle}-${agent.id.slice(-8)}`;
+  return agent.scope ? join(".sectors", agent.scope.workspaceId, agent.scope.sectorId, own) : own;
+}
+
+/** One string per scope: `""` outside a sector. */
+export const scopeKey = (scope: SectorScope | null | undefined) =>
+  scope ? `${scope.workspaceId}/${scope.sectorId}` : "";
 
 const EXACT_REJECTED = [
   "/",
@@ -349,15 +373,21 @@ export class Access {
   }
 
   /**
+   * The work folder by its real path. An agent process gets it denied for reading, with only its own folders
+   * open inside it: the other agents' folders and every sector's stay out of reach, wherever the work folder is.
+   */
+  workRoot(): string {
+    return real(this.get().workDir);
+  }
+
+  /**
    * The agent's folder in the work folder (created the first time), by its real path: the one root every op
    * starts from (the ops on files, the secret files, the sandbox's folders, the jobs). A work folder that is a
    * link is the person's choice, and its target is the work folder; a link that leads nowhere fails here.
    */
-  agentRoot(agent: AgentRef | null, workDir = this.get().workDir): string {
-    if (agent && [agent.handle, agent.id].some((v) => !/^[a-zA-Z0-9_-]+$/.test(v)))
-      throw new RunnerError("bad_request", "Invalid agent identity");
+  agentRoot(agent: Principal | null, workDir = this.get().workDir): string {
     const ws = resolve(workDir);
-    const root = agent ? join(ws, `${agent.handle}-${agent.id.slice(-8)}`) : ws;
+    const root = agent ? join(ws, agentDir(agent)) : ws;
     if (!inside(real(root), real(ws)))
       throw new RunnerError("outside_work_dir", "Agent folder leaves the work folder");
     try {
@@ -374,11 +404,12 @@ export class Access {
 
   /**
    * Folders allowed for the agent, already by their real path. A folder that became a symlink to the system
-   * after it was allowed stops counting.
+   * after it was allowed stops counting. In a sector, only those the server also granted to the sector.
    */
-  foldersFor(agent: AgentRef | null): string[] {
+  foldersFor(agent: Principal | null): string[] {
     return this.access.folders
       .filter((f) => f.agents.length === 0 || (agent !== null && f.agents.includes(agent.id)))
+      .filter((f) => !agent?.scope || agent.scope.folders.includes(f.path))
       .map((f) => real(f.path))
       .filter((f) => !systemFolder(f));
   }
@@ -397,7 +428,7 @@ export class Access {
   }
 
   /** Resolves a path the agent asked for into an allowed real path. */
-  resolve(agent: AgentRef | null, path: string): string {
+  resolve(agent: Principal | null, path: string): string {
     if (path.length > LIMITS.path) throw new RunnerError("bad_request", "Path too long");
     const root = this.agentRoot(agent);
     if (!isAbsolute(path)) {

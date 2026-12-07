@@ -7,6 +7,7 @@ function browserWithOneSession(timeout = 60_000) {
   const b = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
   const agent = { id: "agt_0000000012345678", handle: "lia" };
   const session = {
+    agent,
     lock: Promise.resolve(),
     policy: { driver: "agent" },
     pages: [{ sessionId: "s" }],
@@ -15,7 +16,11 @@ function browserWithOneSession(timeout = 60_000) {
     unwinding: new Set(),
     cdp: { send: async () => ({}) },
   };
-  Object.assign(b, { sessions: new Map([[agent.id, session]]), opts: { opTimeoutMs: timeout } });
+  Object.assign(b, {
+    sessions: new Map([[agent.id, session]]),
+    launching: new Map(),
+    opts: { opTimeoutMs: timeout },
+  });
   const calls: string[] = [];
   let hang: () => void = () => {};
   let entered: () => void = () => {};

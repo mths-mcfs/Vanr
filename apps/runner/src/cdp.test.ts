@@ -77,7 +77,7 @@ const browser = () =>
     chrome,
     home: mkdtempSync(join(dir, "home-")),
     access: {} as Access,
-    secrets: { values: async () => [] } as unknown as SecretStore,
+    secrets: { values: async () => [], known: async () => [] } as unknown as SecretStore,
   });
 
 test("a Chrome that starts halfway dies, instead of holding on to the profile", async () => {

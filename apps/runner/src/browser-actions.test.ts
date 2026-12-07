@@ -313,7 +313,7 @@ test.skipIf(!chrome)(
       chrome: chrome ?? "",
       home: mkdtempSync(join(tmpdir(), "guard-slow-")),
       access: {} as Access,
-      secrets: { values: async () => [] } as unknown as SecretStore,
+      secrets: { values: async () => [], known: async () => [] } as unknown as SecretStore,
       noSandbox: true,
       resolve: (h) => sites.resolve(h),
       insecureTls: true,
@@ -967,6 +967,7 @@ test.each(["canceled", "timeout"] as const)(
     const workDone = Promise.withResolvers<void>();
     const inWork = Promise.withResolvers<void>();
     const session = {
+      agent: a,
       lock: Promise.resolve(),
       policy: { driver: "agent" },
       pages: [{ sessionId: "s" }],

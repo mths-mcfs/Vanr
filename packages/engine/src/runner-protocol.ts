@@ -33,6 +33,17 @@ export const JOB_DENY_FEATURE = "job.deny.1";
 export const CODE_EVAL_FEATURE = "code.eval.1";
 /** Runner with local Code Mode (`code.mode`): async QuickJS WASM scripting over local workspace ops. */
 export const CODE_MODE_FEATURE = "code.mode.1";
+/**
+ * Runner that takes a request's `scope` (a server-authorized workspace sector): it partitions the agent's
+ * folders, folder grants, browser profile, CLI state and secret vault by `(workspaceId, sectorId)`, opens only
+ * the secrets the sector allows and runs every sector command sandboxed. A runner without it drops `scope`
+ * when it parses the frame, so the server sends it no sector request.
+ */
+export const SECTOR_SCOPE_FEATURE = "sector.scope.1";
+/** Runner with `validate.run`: a check against a read-only snapshot, in a sandbox of its own. */
+export const VALIDATE_RUN_FEATURE = "validate.run.1";
+/** Runner with staging (`staging.*`): changes go to a folder of their own and reach the work folder on promote. */
+export const STAGING_OVERLAY_FEATURE = "staging.overlay.1";
 /** Runner with interactive live PTY keyboard input and resize (`terminal.input`, `terminal.resize`). */
 export const INTERACTIVE_TERMINAL_FEATURE = "terminal.interactive.1";
 /** Maximum UTF-8 byte length of one interactive terminal input chunk. */
@@ -336,6 +347,36 @@ export type RunnerFrame = z.infer<typeof runnerFrame>;
 const agentRef = z.object({ id: z.string().max(64), handle: z.string().max(64) });
 export type AgentRef = z.infer<typeof agentRef>;
 
+const SCOPE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** Caps of a sector scope, the same as the sectors service's: a sector past them gets no scope at all. */
+export const MAX_SECTOR_SECRETS = 200;
+export const MAX_SECTOR_FOLDERS = 200;
+
+/**
+ * The sector a request runs for, as the server authorized it (never taken from an op's arguments). Every
+ * secret not in `secretAllowlist` stays closed, and an empty or missing list opens none. `folders` are the
+ * runner folders granted to the sector, by the path the person allowed: the runner keeps only those of its own
+ * grants for the agent, so the server can narrow access, never widen it.
+ */
+export const sectorScope = z.object({
+  workspaceId: z.string().regex(SCOPE_ID),
+  sectorId: z.string().regex(SCOPE_ID),
+  secretAllowlist: z.array(z.string().min(1).max(200)).max(MAX_SECTOR_SECRETS).default([]),
+  folders: z.array(z.string().min(1).max(1024)).max(MAX_SECTOR_FOLDERS).default([]),
+});
+export type SectorScope = z.infer<typeof sectorScope>;
+
+/** Key that makes a retried request return the first answer instead of running again (staging, validation). */
+export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_:.-]{8,128}$/;
+/** The ops a request may carry an idempotency key for: the runner keeps their answers on disk. */
+export const IDEMPOTENT_OPS = [
+  "validate.run",
+  "staging.create",
+  "staging.write",
+  "staging.promote",
+  "staging.discard",
+] as const;
+
 export const serverFrame = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("welcome"),
@@ -362,6 +403,10 @@ export const serverFrame = z.discriminatedUnion("type", [
     agent: agentRef.nullable(),
     stream: z.boolean(),
     args: z.record(z.string(), z.unknown()),
+    /** Sent only to a runner with `SECTOR_SCOPE_FEATURE`. */
+    scope: sectorScope.optional(),
+    /** Only for `IDEMPOTENT_OPS`. */
+    idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_RE).optional(),
   }),
   z.object({ type: z.literal("cancel"), id: z.string().max(64) }),
   z.object({ type: z.literal("job.ack"), jobId: z.string().max(64) }),
@@ -395,6 +440,13 @@ export const serverFrame = z.discriminatedUnion("type", [
 export type ServerFrame = z.infer<typeof serverFrame>;
 
 // ---- ops ----
+
+/** `validate.run`'s time limit when the request names none, and the most it may name. */
+export const VALIDATE_RUN_DEFAULT_SECONDS = 120;
+export const VALIDATE_RUN_MAX_SECONDS = 600;
+
+/** A staging's id, as the runner names its folder. */
+export const STAGING_ID_RE = /^staging-[A-Za-z0-9]{6}$/;
 
 const watch = z.number().int().optional();
 
@@ -561,9 +613,50 @@ export const opArgs = {
   }),
   /** A new policy without an action: the person took over or handed back, or someone changed the agent's sites. */
   "browser.policy": z.object({ policy: browserPolicy }),
+  /**
+   * Runs `argv` against a read-only snapshot of the agent's folder (or `path`, one of its folders), under the
+   * `commands` tool: no secret files, no network, no Unix sockets, a clean environment.
+   */
+  "validate.run": z.object({
+    argv: z.array(z.string().min(1).max(4000)).min(1).max(100),
+    path: z.string().min(1).max(1024).optional(),
+    env: z.record(z.string().max(100), z.string().max(4000)).optional(),
+    assertions: z
+      .array(
+        z.discriminatedUnion("kind", [
+          z.object({ kind: z.literal("exit_code"), equals: z.number().int() }),
+          z.object({ kind: z.literal("stdout_includes"), text: z.string().min(1).max(2000) }),
+          z.object({ kind: z.literal("stderr_includes"), text: z.string().min(1).max(2000) }),
+        ]),
+      )
+      .max(20)
+      .optional(),
+    timeoutSeconds: z.number().int().min(1).max(VALIDATE_RUN_MAX_SECONDS).optional(),
+  }),
+  /** A new staging over the agent's folder (or `path`, one of its folders). */
+  "staging.create": z.object({ path: z.string().min(1).max(1024).optional() }),
+  /** Stages a file's new content (`content: null` deletes it); `path` is relative to the staging's folder. */
+  "staging.write": z.object({
+    stagingId: z.string().regex(STAGING_ID_RE),
+    path: z.string().min(1).max(1024),
+    content: z.string().max(7_000_000).nullable(),
+    encoding: z.enum(["utf8", "base64"]).default("utf8"),
+  }),
+  /** What a promote would change: the manifest and the masked unified diff. */
+  "staging.diff": z.object({ stagingId: z.string().regex(STAGING_ID_RE) }),
+  /** Commits the staged changes file by file (see `StagingPromoteResult`); finishes an interrupted one first. */
+  "staging.promote": z.object({ stagingId: z.string().regex(STAGING_ID_RE) }),
+  "staging.discard": z.object({ stagingId: z.string().regex(STAGING_ID_RE) }),
 } as const;
 
 export type RunnerOp = keyof typeof opArgs;
+
+/** The ops a runner serves only with `VALIDATE_RUN_FEATURE` or `STAGING_OVERLAY_FEATURE`. */
+export function featureFor(op: RunnerOp): string | null {
+  if (op === "validate.run") return VALIDATE_RUN_FEATURE;
+  if (op.startsWith("staging.")) return STAGING_OVERLAY_FEATURE;
+  return null;
+}
 export type OpArgs<O extends RunnerOp> = z.input<(typeof opArgs)[O]>;
 
 // ---- results ----
@@ -732,6 +825,39 @@ export interface BrowserInspectResult {
   element: ElementFacts | null;
   /** Fingerprint of the page and the element, which comes back in the action's `expect`. */
   fingerprint: string;
+}
+
+export interface ValidateRunResult {
+  outcome: "passed" | "failed" | "timed_out" | "canceled";
+  /** `false` when the sandbox or the check never started: the exit code is not the check's. */
+  started: boolean;
+  exitCode: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  outputTruncated: boolean;
+  assertions: { kind: "exit_code" | "stdout_includes" | "stderr_includes"; passed: boolean }[];
+  snapshot: { sha256: string; files: number; bytes: number; intact: boolean; excluded: number };
+  durationMs: number;
+}
+
+export interface StagingManifestEntry {
+  path: string;
+  change: "added" | "modified" | "deleted";
+  baseSha256: string | null;
+  stagedSha256: string | null;
+  size: number;
+}
+
+/**
+ * Per file, never all-or-nothing across files: `conflicted` and `rolled_back` leave the work folder as it was,
+ * `rolled_back_partial` names in `conflicts` (phase `rollback`) the files it could not put back.
+ */
+export interface StagingPromoteResult {
+  status: "promoted" | "conflicted" | "rolled_back" | "rolled_back_partial";
+  promoted: string[];
+  rolledBack: string[];
+  conflicts: { path: string; phase: "preflight" | "commit" | "rollback"; reason: string; message: string }[];
 }
 
 /** Builds the WebSocket address from the configured server (http → ws, https → wss). */
