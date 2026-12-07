@@ -76,6 +76,7 @@ import { notify } from "./notifications";
 import { readableRuns } from "./run-access";
 import { PERSONAL_PLAN_TEXT, withPlanOwner } from "./runners/plans";
 import type { RunLimits } from "./runtime/runtime";
+import { ToolInputError } from "./runtime/tools";
 
 const {
   routines,
@@ -2024,9 +2025,9 @@ async function originOf(deps: AppDeps, run: ExecutionRow): Promise<Origin> {
  * workspace, and for a routine in a sector an admin or the sector's lead (who may scope a routine to it). A creator
  * demoted or taken out of the sector keeps no way to run it, not even through a webhook secret they already hold.
  */
-async function launchAuthority(
+export async function launchAuthority(
   db: Db,
-  row: RoutineRow,
+  row: Pick<RoutineRow, "workspaceId" | "sectorId">,
   userId: string,
 ): Promise<"creator_gone" | "sector_authority_lost" | null> {
   const role = await memberRole(db, row.workspaceId, userId);
@@ -3405,8 +3406,9 @@ export async function saveRoutine(
   author: ActorRef,
 ): Promise<RoutineRow> {
   // An agent's tool can't tell who in the sector asked (or whether anyone did): a sector's routine changes over HTTP.
+  // Throw `ToolInputError` so the runtime reports a clean tool error to the agent instead of failing the run as internal.
   if (row.sectorId && author.type === "agent")
-    throw forbidden("Sector routines cannot be modified by an agent tool");
+    throw new ToolInputError("Sector routines cannot be modified by an agent tool");
   const now = deps.now();
   const before = contentOf(row);
   const { content } = edit;

@@ -32,7 +32,7 @@ import { newId } from "@vanr/engine/ids";
 import { isTimezone, nextRuns, validateRule } from "@vanr/engine/recurrence";
 import { describeRule, parseRulePhrase, parseSchedulePhrase, upcoming } from "@vanr/engine/recurrence-text";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, desc, eq, lte, ne } from "drizzle-orm";
+import { and, desc, eq, isNotNull, lte, ne, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { type AgentRow, agentInWorkspace, seesSpend } from "../agents";
@@ -52,6 +52,7 @@ import {
   fireData,
   hasWebhook,
   insertRoutine,
+  launchAuthority,
   listedVersionOf,
   patternProblem,
   policySchema,
@@ -91,7 +92,7 @@ import { requireCanTalk, requirePlanOwners } from "../runners/plans";
 import { newWebhookSecret, verifyWebhook } from "../webhook-signature";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { routines, routineExecutions, agents, channelMemberships } = schema;
+const { routines, routineExecutions, agents, channelMemberships, reversibleActions } = schema;
 
 /**
  * The most the webhook reads of a body (the origin's limit). The signature covers the body, so it is read whole
@@ -326,11 +327,24 @@ async function checkSectorMove(
   me: WorkspaceMember,
   from: string | null,
   to: string | null | undefined,
+  createdBy: string,
 ) {
   if (to === undefined || to === from) return;
   // An archived sector can still be left (its routines would otherwise be stuck there), never joined.
   if (from) await requireRoutineSector(deps.db, me, from, { allowArchived: true });
-  if (to) await requireRoutineSector(deps.db, me, to);
+  if (to) {
+    await requireRoutineSector(deps.db, me, to);
+    // A sector's routine runs as its creator, so moving one whose creator doesn't hold the sector would only break it.
+    if (await launchAuthority(deps.db, { workspaceId: me.workspaceId, sectorId: to }, createdBy))
+      throw new HttpError(
+        400,
+        "routine.sector_creator",
+        "Who created this routine must lead the target sector",
+        {
+          field: "sectorId",
+        },
+      );
+  }
 }
 
 /** Only an admin, or whoever created the routine (still leading its sector, for a routine in one), changes it. */
@@ -414,16 +428,34 @@ async function lockedEdit(
   ) => Promise<RoutineRow>,
   /** Who may make this edit: whoever changes the routine, unless it only turns it off (`requireStopper`). */
   authorize: Authorize = requireEditor,
+  /** Expire any chat `routine_scheduled` receipt when attaching to a sector, matching `applyUndo`'s lock order. */
+  expireReceipt = false,
 ) {
   const me = requireMember(c);
   const deps = c.get("deps");
+  const routineId = param(c, "routineId");
   await routineOf(c, me, { authorize });
   const updated = await deps.db.transaction(async (tx) => {
     const scoped = { ...deps, db: tx };
+    // Lock `reversible_actions` before `routines` to match `control.ts#applyUndo`, avoiding deadlocks while ensuring
+    // a routine moved into a sector can no longer be paused or resumed through an earlier chat undo/redo receipt.
+    if (expireReceipt) {
+      await tx
+        .update(reversibleActions)
+        .set({ revertibleUntil: null })
+        .where(
+          and(
+            eq(reversibleActions.workspaceId, me.workspaceId),
+            eq(reversibleActions.kind, "routine_scheduled"),
+            sql`${reversibleActions.target}->>'id' = ${routineId}`,
+            isNotNull(reversibleActions.revertibleUntil),
+          ),
+        );
+    }
     const [row] = await tx
       .select()
       .from(routines)
-      .where(and(eq(routines.id, param(c, "routineId")), eq(routines.workspaceId, me.workspaceId)))
+      .where(and(eq(routines.id, routineId), eq(routines.workspaceId, me.workspaceId)))
       .for("no key update");
     if (!row || !(await canSeeRoutine(scoped, me, row))) throw notFound("Routine not found");
     await authorize(tx, me, row);
@@ -552,7 +584,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
       c,
       opened,
       async (scoped, row, me, kept) => {
-        await checkSectorMove(scoped, me, row.sectorId, sectorId);
+        await checkSectorMove(scoped, me, row.sectorId, sectorId, row.createdBy);
         const content = kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields));
         const edit = { content, active: active ?? row.active, paused: active === false, sectorId };
         if (draft) return publish(scoped, row, me, { ...edit, clearDraft: true });
@@ -572,6 +604,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
         return saveRoutine(scoped, row, { ...edit, restart }, personOf(me));
       },
       pauseOnly ? requireStopper : requireEditor,
+      typeof sectorId === "string",
     );
   });
 

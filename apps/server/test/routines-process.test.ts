@@ -52,6 +52,8 @@ const {
   issues,
   routines,
   routineExecutions,
+  reversibleActions,
+  runs,
   sectors,
   sectorMembers,
   processes,
@@ -572,14 +574,21 @@ describe("sector", () => {
     try {
       const his = await call(beto, "POST", base(), { ...fields(), sectorId: sales });
       expect(his).toMatchObject({ status: 201, body: { sectorId: sales } });
-      // A lead of sales doesn't move it to finance (he doesn't lead it); an admin does, and then he can't take it
-      // out of finance either.
+      // A lead of sales doesn't move it to finance (he doesn't lead it); an admin can't move it there either while
+      // its creator doesn't hold finance (A11). Once Beto leads finance, an admin moves it; removing Beto from
+      // finance leaves him unable to take it out or change it (A2).
       expect((await call(beto, "PATCH", `${base()}/${his.body.id}`, { sectorId: finance })).status).toBe(403);
+      expect((await call(ana, "PATCH", `${base()}/${his.body.id}`, { sectorId: finance })).status).toBe(400);
+      await deps.db
+        .insert(sectorMembers)
+        .values({ workspaceId, sectorId: finance, userId: beto.user.id, role: "lead" });
       expect(
         (await call(ana, "PATCH", `${base()}/${his.body.id}`, { sectorId: finance })).body.sectorId,
       ).toBe(finance);
+      await deps.db
+        .delete(sectorMembers)
+        .where(and(eq(sectorMembers.sectorId, finance), eq(sectorMembers.userId, beto.user.id)));
       expect((await call(beto, "PATCH", `${base()}/${his.body.id}`, { sectorId: null })).status).toBe(403);
-      // Created by him, but now in a sector he doesn't lead: he no longer changes it at all (A2).
       expect(
         (await call(beto, "PATCH", `${base()}/${his.body.id}`, { prompt: "Monthly report" })).status,
       ).toBe(403);
@@ -1051,21 +1060,33 @@ describe("who may run and change a sector's routine (A2, A3, A7, A8)", () => {
       [null, null],
     ] as const) {
       await inSector(beto, sales, loss);
-      // The tool rethrows the 403 (only a `rule.*` error becomes the agent's input error).
-      const refused = await rewrite(who, scoped.id).then(
-        () => null,
-        (err: unknown) => err,
-      );
-      expect([who?.user.name ?? "nobody", loss, refused]).toEqual([
+      // ToolInputError turns into a clean tool error result instead of crashing the run as internal (A10).
+      const refused = await rewrite(who, scoped.id);
+      expect([who?.user.name ?? "nobody", loss, refused.isError, refused.content]).toEqual([
         who?.user.name ?? "nobody",
         loss,
-        expect.objectContaining({
-          status: 403,
-          message: "Sector routines cannot be modified by an agent tool",
-        }),
+        true,
+        expect.stringContaining("Sector routines cannot be modified by an agent tool"),
       ]);
     }
-    expect(await routineRow(scoped.id)).toMatchObject({ prompt: "Start the quote", version: 1 });
+    // End-to-end chat run: asking the agent to update a sector routine finishes `done` without touching the routine (A10).
+    await inSector(beto, sales, "lead");
+    const mention = await call(ana, "POST", `${ws(workspaceId)}/channels/${general}/messages`, {
+      body: `@${lia.handle} pause [[tool:update_routine ${JSON.stringify({ routineId: scoped.id, active: false })}]]`,
+      clientId: newId("msg"),
+    });
+    expect(mention.status).toBe(201);
+    await deps.runtime.settle();
+    const [agentRun] = await deps.db
+      .select({ status: runs.status, errorCode: runs.errorCode })
+      .from(runs)
+      .where(and(eq(runs.workspaceId, workspaceId), eq(runs.agentId, lia.id)));
+    expect(agentRun).toEqual({ status: "done", errorCode: null });
+    expect(await routineRow(scoped.id)).toMatchObject({
+      prompt: "Start the quote",
+      version: 1,
+      active: true,
+    });
     // A routine with no sector: the tool still works.
     expect((await rewrite(beto, loose.id)).isError).toBeFalsy();
     expect(await routineRow(loose.id)).toMatchObject({ prompt: "Rewritten by the tool", version: 2 });
@@ -1087,6 +1108,104 @@ describe("who may run and change a sector's routine (A2, A3, A7, A8)", () => {
       ["failed", "sector_authority_lost"],
     ]);
     expect(await files()).toBe(before);
+  });
+
+  test("moving a routine into a sector requires its creator to hold that sector (A11)", async () => {
+    const betos = await processRoutine({
+      target: { kind: "file" },
+      triggers: [{ kind: "webhook" }],
+      createdBy: beto.user.id,
+      sectorId: null,
+    });
+    // Plain workspace member and non-lead sector member: admin cannot strand their working routine in a sector.
+    for (const role of [null, "member"] as const) {
+      await inSector(beto, sales, role);
+      const res = await call(ana, "PATCH", `${base()}/${betos.id}`, { sectorId: sales });
+      expect([role, res.status, res.body.error?.code]).toEqual([role, 400, "routine.sector_creator"]);
+      expect((await routineRow(betos.id)).sectorId).toBeNull();
+    }
+    // Once Beto leads the sector, an admin can attach Beto's routine to it.
+    await inSector(beto, sales, "lead");
+    const ok = await call(ana, "PATCH", `${base()}/${betos.id}`, { sectorId: sales });
+    expect(ok.status).toBe(200);
+    expect((await routineRow(betos.id)).sectorId).toBe(sales);
+    // An admin's own routine can always be attached to any active sector.
+    const anas = await processRoutine({
+      target: { kind: "file" },
+      triggers: [{ kind: "webhook" }],
+      createdBy: ana.user.id,
+      sectorId: null,
+    });
+    expect((await call(ana, "PATCH", `${base()}/${anas.id}`, { sectorId: sales })).status).toBe(200);
+  });
+
+  test("attaching a chat-scheduled routine to a sector retires its undo/redo receipt (A12)", async () => {
+    const carl = await memberOf(server, workspaceId, "Carl", email("carl-undo"));
+    // Carl owns the agent (outside the sector); Beto leads sales and schedules via chat.
+    const lia = await seedToolAgent(server, workspaceId, carl, { channels: [general] });
+    const scheduleFromChat = async (asker: Person, name: string) => {
+      const res = await (await toolRun(server, { workspaceId, agent: lia, channelId: general, asker })).call(
+        "schedule_routine",
+        {
+          name,
+          prompt: "Check inbox",
+          schedule: "every day at 09:00",
+          timezone: "UTC",
+        },
+      );
+      expect(res.isError).toBeFalsy();
+      const [row] = await deps.db
+        .select()
+        .from(routines)
+        .where(and(eq(routines.workspaceId, workspaceId), eq(routines.name, name)));
+      if (!row) throw new Error(`routine ${name} missing`);
+      const actions = await deps.db
+        .select()
+        .from(reversibleActions)
+        .where(
+          and(
+            eq(reversibleActions.workspaceId, workspaceId),
+            eq(reversibleActions.kind, "routine_scheduled"),
+          ),
+        );
+      const receipt = actions.find((a) => a.target.id === row.id);
+      if (!receipt) throw new Error(`receipt for ${name} missing`);
+      return { routine: row, receipt };
+    };
+
+    // Failed attach (creator doesn't lead sales) rolls back so the receipt still works.
+    const stayed = await scheduleFromChat(beto, "Stay loose");
+    expect((await call(ana, "PATCH", `${base()}/${stayed.routine.id}`, { sectorId: sales })).status).toBe(
+      400,
+    );
+    expect((await call(carl, "POST", `${ws(workspaceId)}/actions/${stayed.receipt.id}/undo`)).status).toBe(
+      200,
+    );
+
+    // Active routine moved into sales: receipt expires, blocking outsider undo.
+    await inSector(beto, sales, "lead");
+    const activeOne = await scheduleFromChat(beto, "Moved active");
+    expect((await call(beto, "PATCH", `${base()}/${activeOne.routine.id}`, { sectorId: sales })).status).toBe(
+      200,
+    );
+    const outsiderUndo = await call(carl, "POST", `${ws(workspaceId)}/actions/${activeOne.receipt.id}/undo`);
+    expect([outsiderUndo.status, outsiderUndo.body.error?.code]).toEqual([409, "action.expired"]);
+    expect((await routineRow(activeOne.routine.id)).active).toBe(true);
+
+    // Routine undone in chat BEFORE entering sales: moving into sales expires redo for both outsider and removed creator.
+    const pausedOne = await scheduleFromChat(beto, "Moved paused");
+    expect((await call(carl, "POST", `${ws(workspaceId)}/actions/${pausedOne.receipt.id}/undo`)).status).toBe(
+      200,
+    );
+    expect((await call(beto, "PATCH", `${base()}/${pausedOne.routine.id}`, { sectorId: sales })).status).toBe(
+      200,
+    );
+    const outsiderRedo = await call(carl, "POST", `${ws(workspaceId)}/actions/${pausedOne.receipt.id}/redo`);
+    expect([outsiderRedo.status, outsiderRedo.body.error?.code]).toEqual([409, "action.expired"]);
+    await inSector(beto, sales, null);
+    const creatorRedo = await call(beto, "POST", `${ws(workspaceId)}/actions/${pausedOne.receipt.id}/redo`);
+    expect([creatorRedo.status, creatorRedo.body.error?.code]).toEqual([409, "action.expired"]);
+    expect((await routineRow(pausedOne.routine.id)).active).toBe(false);
   });
 
   test("a creator who no longer reads the sector doesn't see its process routine or its runs", async () => {
@@ -1446,5 +1565,47 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("process routines on Postgres wit
       { status: execution?.status, reason: execution?.reason, launches: calls.length },
       { status: "skipped", reason: "sector_paused", launches: 0 },
     );
+  }, 120_000);
+
+  test("racing PATCH sectorId against chat receipt undo never deadlocks and never leaves a paused post-attach bypass (A12)", async () => {
+    const pgChan = await seedChannel(pg, pgWorkspace, { name: "receipt-race", members: [pgAna] });
+    const pgLia = await seedToolAgent(pg, pgWorkspace, pgAna, { channels: [pgChan] });
+    for (let i = 0; i < 6; i++) {
+      const name = `Race receipt ${i}`;
+      const res = await (
+        await toolRun(pg, { workspaceId: pgWorkspace, agent: pgLia, channelId: pgChan, asker: pgAna })
+      ).call("schedule_routine", {
+        name,
+        prompt: "Check inbox",
+        schedule: "every day at 09:00",
+        timezone: "UTC",
+      });
+      expect(res.isError).toBeFalsy();
+      const [row] = await pg.deps.db
+        .select()
+        .from(routines)
+        .where(and(eq(routines.workspaceId, pgWorkspace), eq(routines.name, name)));
+      if (!row) throw new Error(`routine ${name} missing`);
+      const actions = await pg.deps.db
+        .select()
+        .from(reversibleActions)
+        .where(
+          and(
+            eq(reversibleActions.workspaceId, pgWorkspace),
+            eq(reversibleActions.kind, "routine_scheduled"),
+          ),
+        );
+      const receipt = actions.find((a) => a.target.id === row.id);
+      if (!receipt) throw new Error(`receipt ${name} missing`);
+      const [attach, undo] = await Promise.all([
+        call(pgAna, "PATCH", `${ws(pgWorkspace)}/routines/${row.id}`, { sectorId: pgSales }),
+        call(pgAna, "POST", `${ws(pgWorkspace)}/actions/${receipt.id}/undo`),
+      ]);
+      expect(attach.status).toBe(200);
+      expect([200, 409]).toContain(undo.status);
+      // Regardless of race winner, the receipt is expired after attach, so redo is always blocked.
+      const redo = await call(pgAna, "POST", `${ws(pgWorkspace)}/actions/${receipt.id}/redo`);
+      expect([redo.status, redo.body.error?.code]).toEqual([409, "action.expired"]);
+    }
   }, 120_000);
 });
