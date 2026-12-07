@@ -9,7 +9,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
-import { memberOf, seedWorkspace } from "../../test/seed";
+import { memberOf, seedChannel, seedWorkspace } from "../../test/seed";
 import type { AppEnv, WorkspaceMember } from "../context";
 import { isUniqueViolation } from "../db-errors";
 import { errorBody, HttpError } from "../http";
@@ -29,6 +29,7 @@ import {
   DECISION_RESOLVED,
   type DecisionPorts,
   enqueueDecision,
+  getDecision,
   listDecisions,
   type ResolveInput,
   resolveDecision,
@@ -214,6 +215,45 @@ async function status(p: Promise<unknown>): Promise<number | string> {
   }
 }
 
+async function approvalItem(
+  owner: WorkspaceMember,
+  withRun = false,
+  more: { sector?: string; channelId?: string } = {},
+) {
+  const { db } = server.deps;
+  const agentId = newId("agt");
+  await db.insert(schema.agents).values({
+    id: agentId,
+    workspaceId: ws,
+    name: "Lia",
+    handle: `lia${agentId.slice(-6)}`,
+    model: "claude-haiku-5-5",
+    ownerUserId: owner.userId,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
+  const [approval] = await db
+    .insert(approvals)
+    .values({
+      id: newId("apr"),
+      workspaceId: ws,
+      agentId,
+      tool: "mail_send",
+      scope: "mail",
+      title: "Send the refund email",
+      effect: "K3",
+      payloadHash: "hash-seen",
+      sectorId: more.sector ?? (withRun ? sectorId : null),
+      channelId: more.channelId ?? null,
+      expiresAt: new Date(Date.now() + 3_600_000),
+    })
+    .returning();
+  if (!approval) throw new Error("no approval");
+  const run = withRun ? await processRun(more.sector) : null;
+  const { row } = await enqueueDecision(db, fromApproval(approval, run?.runId ?? null));
+  waiting.add(approval.id);
+  return { approval, item: row };
+}
+
 describe("queueing", () => {
   test("one open item per key; once it is resolved the same key queues a new one", async () => {
     const { db } = server.deps;
@@ -289,6 +329,28 @@ describe("queueing", () => {
         (err: unknown) => String((err as { cause?: { message?: string } }).cause?.message ?? err),
       );
     expect(stepLink).toContain("process_run_steps_decision_tenant_fk");
+  });
+
+  test("S2: a knowledge gap queues one item per waiting run, and a retry of one run finds its own", async () => {
+    const { db } = server.deps;
+    const a = await processRun();
+    const b = await processRun();
+    const gap = (processRunId: string) =>
+      fromKnowledgeGap({
+        workspaceId: ws,
+        sectorId,
+        processRunId,
+        gap: "gap_evidence",
+        question: "Is it in stock?",
+        subjectKind: "process_step",
+        subjectId: "check-stock",
+      });
+    const first = await enqueueDecision(db, gap(a.runId));
+    const second = await enqueueDecision(db, gap(b.runId));
+    const retry = await enqueueDecision(db, gap(a.runId));
+    expect([first.queued, second.queued, retry.queued]).toEqual([true, true, false]);
+    expect([first.row.processRunId, second.row.processRunId]).toEqual([a.runId, b.runId]);
+    expect(retry.row.id).toBe(first.row.id);
   });
 
   test("every producer's item fits the table", async () => {
@@ -427,13 +489,38 @@ describe("resolving", () => {
     expect(out.status).toBe("dismissed");
     expect(afterCommits).toEqual([]);
     const [wake] = (await eventsOf(DECISION_RESOLVED)).filter((e) => e.subjectId === item.id);
-    expect(wake?.payload).toMatchObject({ status: "dismissed", choice: "dismiss" });
+    expect(wake?.payload).toMatchObject({ status: "dismissed", outcome: "dismissed", choice: null });
     const again = await askItem("again");
     expect(
       await status(
         resolveDecision(server.deps, ports, people.bia, again.item.id, { ...full(), outcome: "dismissed" }),
       ),
     ).toBe("400:invalid_request");
+  });
+
+  test("D6: a question with options takes one of them, unless it also allows a free answer", async () => {
+    const { db } = server.deps;
+    const ask = async (allowFreeText: boolean) => {
+      const { runId } = await processRun();
+      const question = { question: "Which carrier?", options: ["DHL", "UPS"], allowFreeText };
+      const input = {
+        workspaceId: ws,
+        sectorId,
+        processRunId: runId,
+        stepId: "pick",
+        attempt: 1,
+        ...question,
+      };
+      return (await enqueueDecision(db, fromProcessAsk(input))).row;
+    };
+    const strict = await ask(false);
+    const free = await ask(true);
+    const { ports } = recordingPorts();
+    const answer = (id: string, choice: string) =>
+      resolveDecision(server.deps, ports, people.bia, id, { outcome: "resolved", choice, note: null });
+    expect(await status(answer(strict.id, "FedEx"))).toBe("400:invalid_request");
+    expect(await status(answer(strict.id, "UPS"))).toBe(200);
+    expect(await status(answer(free.id, "FedEx"))).toBe(200);
   });
 
   test("an item outside a process run queues no wake intent; a precedent needs a sector", async () => {
@@ -484,7 +571,7 @@ describe("who sees and who resolves", () => {
       }),
     );
     const ids = async (me: WorkspaceMember) =>
-      (await listDecisions(db, me, { status: "open" })).map((d) => d.id);
+      (await listDecisions(db, me, { status: "open" })).decisions.map((d) => d.id);
     expect(await ids(people.caio)).toContain(item.id);
     expect(await ids(people.caio)).not.toContain(elsewhere.id);
     expect(await ids(people.dani)).toContain(elsewhere.id);
@@ -512,13 +599,95 @@ describe("who sees and who resolves", () => {
         title: "T",
       }),
     );
-    expect((await listDecisions(db, people.caio)).map((d) => d.id)).toContain(row.id);
+    expect((await listDecisions(db, people.caio)).decisions.map((d) => d.id)).toContain(row.id);
     const { ports } = recordingPorts();
     const minimal: ResolveInput = { outcome: "resolved", choice: "ok", note: null };
     expect(await status(resolveDecision(server.deps, ports, people.bia, row.id, minimal))).toBe(
       "403:forbidden",
     );
     expect(await status(resolveDecision(server.deps, ports, people.dani, row.id, minimal))).toBe(200);
+  });
+
+  test("S4: an item about a wiki page follows the page's readers; a conflict on a page they don't read drops out", async () => {
+    const { db } = server.deps;
+    const page = async (title: string, access: unknown) => {
+      const id = newId("pg");
+      const updatedBy = { type: "person" as const, id: people.ana.userId };
+      await db
+        .insert(schema.knowledgePages)
+        .values({ id, workspaceId: ws, slug: id, title, updatedBy, access: access as never });
+      return id;
+    };
+    const secret = await page("Salaries", { kind: "private", principals: [`user:${people.ana.userId}`] });
+    const open = await page("Pricing", null);
+    const premise = fromPremiseChallenged({
+      workspaceId: ws,
+      sectorId: null,
+      watcherId: "kw",
+      pageId: secret,
+      title: "Premise",
+      observed: "x",
+      eventId: newId("evt"),
+    });
+    const conflict = fromWikiPromoteConflict({
+      workspaceId: ws,
+      sectorId: null,
+      pageId: open,
+      pageTitle: "Pricing",
+      version: 1,
+      conflicts: [
+        { pageId: secret, title: "Salaries", reason: "says 10" },
+        { pageId: open, title: "Pricing", reason: "itself" },
+      ],
+    });
+    const onSecret = (await enqueueDecision(db, premise)).row;
+    const onOpen = (await enqueueDecision(db, conflict)).row;
+    const seen = async (me: WorkspaceMember) =>
+      (await listDecisions(db, me)).decisions.filter((d) => d.id === onSecret.id || d.id === onOpen.id);
+    const caio = await seen(people.caio);
+    expect(caio.map((d) => d.id)).toEqual([onOpen.id]);
+    expect(caio[0]?.payload.conflicts).toEqual([{ pageId: open, title: "Pricing", reason: "itself" }]);
+    expect(caio[0]?.summary).toBe("");
+    expect((await seen(people.ana)).map((d) => d.id).sort()).toEqual([onOpen.id, onSecret.id].sort());
+    expect(await status(getDecision(db, people.caio, onSecret.id))).toBe("404:not_found");
+  });
+
+  test("S6: the limit counts only what the viewer sees, and the cursor reaches the oldest item", async () => {
+    const { db } = server.deps;
+    const lane = newId("sec");
+    await db.insert(schema.sectors).values({ id: lane, workspaceId: ws, name: "Lane", slug: lane });
+    await db
+      .insert(schema.sectorMembers)
+      .values({ workspaceId: ws, sectorId: lane, userId: people.caio.userId });
+    const base = Date.now() - 86_400_000;
+    const rows = (n: number, sector: string, from: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        id: newId("dec"),
+        workspaceId: ws,
+        sectorId: sector,
+        kind: "knowledge_gap" as const,
+        title: `gap ${from + i}`,
+        createdAt: new Date(base + from + i),
+      }));
+    // The oldest item Caio sees, then 120 he does not, then 180 he does.
+    const mine = [...rows(1, lane, 0), ...rows(180, lane, 121)];
+    const hidden = rows(120, otherSectorId, 1);
+    await db.insert(decisionItems).values([...mine, ...hidden]);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await listDecisions(db, people.caio, {
+        status: "open",
+        limit: 100,
+        ...(cursor ? { cursor } : {}),
+      });
+      seen.push(...page.decisions.map((d) => d.id));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen).toContain(mine[0]?.id ?? "oldest");
+    expect(seen.filter((id) => mine.some((m) => m.id === id))).toHaveLength(181);
+    expect(seen.some((id) => hidden.some((h) => h.id === id))).toBe(false);
   });
 
   test("another workspace's item is not found", async () => {
@@ -545,45 +714,13 @@ describe("who sees and who resolves", () => {
         }),
       ),
     ).toBe("404:not_found");
-    expect((await listDecisions(server.deps.db, people.ana)).map((d) => d.id)).not.toContain(row.id);
+    expect((await listDecisions(server.deps.db, people.ana)).decisions.map((d) => d.id)).not.toContain(
+      row.id,
+    );
   });
 });
 
 describe("an approval's item", () => {
-  async function approvalItem(owner: WorkspaceMember, withRun = false) {
-    const { db } = server.deps;
-    const agentId = newId("agt");
-    await db.insert(schema.agents).values({
-      id: agentId,
-      workspaceId: ws,
-      name: "Lia",
-      handle: `lia${agentId.slice(-6)}`,
-      model: "claude-haiku-5-5",
-      ownerUserId: owner.userId,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    });
-    const [approval] = await db
-      .insert(approvals)
-      .values({
-        id: newId("apr"),
-        workspaceId: ws,
-        agentId,
-        tool: "mail_send",
-        scope: "mail",
-        title: "Send the refund email",
-        effect: "K3",
-        payloadHash: "hash-seen",
-        sectorId: withRun ? sectorId : null,
-        expiresAt: new Date(Date.now() + 3_600_000),
-      })
-      .returning();
-    if (!approval) throw new Error("no approval");
-    const run = withRun ? await processRun() : null;
-    const { row } = await enqueueDecision(db, fromApproval(approval, run?.runId ?? null));
-    waiting.add(approval.id);
-    return { approval, item: row };
-  }
-
   test("only the agent's owner decides, only the effect they saw, and the waiting run is woken", async () => {
     const { approval, item } = await approvalItem(people.bia, true);
     const { ports } = recordingPorts();
@@ -614,7 +751,7 @@ describe("an approval's item", () => {
       .update(approvals)
       .set({ status: "rejected", decidedAt: new Date(), deciderUserId: people.ana.userId })
       .where(eq(approvals.id, approval.id));
-    const listed = (await listDecisions(server.deps.db, people.ana, { status: "closed" })).find(
+    const listed = (await listDecisions(server.deps.db, people.ana, { status: "closed" })).decisions.find(
       (d) => d.id === item.id,
     );
     expect(listed?.status).toBe("resolved");
@@ -630,6 +767,54 @@ describe("an approval's item", () => {
       ),
     ).toBe("409:decision.already_resolved");
     expect(await itemRow(item.id)).toMatchObject({ status: "resolved", resolution: { choice: "reject" } });
+  });
+
+  test("S3: the owner is checked again under the agent's lock, so an owner change before the commit refuses the old owner", async () => {
+    const { approval, item } = await approvalItem(people.bia);
+    const { ports } = recordingPorts();
+    // The owner changes after the check before the transaction, before the transaction itself.
+    const db = new Proxy(server.deps.db, {
+      get(target, prop) {
+        if (prop === "transaction")
+          return async (fn: Parameters<typeof target.transaction>[0]) => {
+            await target
+              .update(schema.agents)
+              .set({ ownerUserId: people.caio.userId })
+              .where(eq(schema.agents.id, approval.agentId));
+            return target.transaction(fn);
+          };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const approve = { outcome: "resolved", choice: "approve", note: null, payloadHash: "hash-seen" } as const;
+    expect(await status(resolveDecision({ ...server.deps, db }, ports, people.bia, item.id, approve))).toBe(
+      "403:forbidden",
+    );
+    const [row] = await server.deps.db.select().from(approvals).where(eq(approvals.id, approval.id));
+    expect(row?.status).toBe("pending");
+  });
+
+  test("S7: the queue shows the approval as it is now, after an edit changed its effect and text", async () => {
+    const { approval, item } = await approvalItem(people.ana);
+    await server.deps.db
+      .update(approvals)
+      .set({ effect: "K1", detail: "Updated", title: "Send the edited email" })
+      .where(eq(approvals.id, approval.id));
+    expect(await getDecision(server.deps.db, people.ana, item.id)).toMatchObject({
+      effect: "K1",
+      summary: "Updated",
+      title: "Send the edited email",
+    });
+  });
+
+  test("D3: an approval's reader outside its sector does not see the sector or the run", async () => {
+    const { item } = await approvalItem(people.ana, true, { sector: otherSectorId });
+    expect(await getDecision(server.deps.db, people.caio, item.id)).toMatchObject({
+      sectorId: null,
+      processRunId: null,
+    });
+    expect(await getDecision(server.deps.db, people.ana, item.id)).toMatchObject({ sectorId: otherSectorId });
   });
 
   test("the run already ended: the approval and its item close as canceled", async () => {
@@ -705,7 +890,46 @@ describe("coverage", () => {
       subjectId,
     });
     await db.insert(decisionItems).values([gap("g1", daysAgo(5)), gap("g2", daysAgo(20))]);
-    const port = coverageFor(db);
+    // A call in a private channel counts only for its readers.
+    const yan = await memberOf(server, fresh, "Yan", "yan@decisions.test");
+    const secret = await seedChannel(server, fresh, {
+      name: "secret",
+      visibility: "private",
+      members: [yan],
+    });
+    const kit = newId("agt");
+    const appearance = { color: "blue", eyes: "dot", adornment: "none" } as const;
+    await db.insert(schema.agents).values({
+      id: kit,
+      workspaceId: fresh,
+      name: "Kit",
+      handle: "kit",
+      model: "claude-haiku-5-5",
+      ownerUserId: yan.user.id,
+      appearance,
+    });
+    const apr = newId("apr");
+    await db.insert(approvals).values({
+      id: apr,
+      workspaceId: fresh,
+      agentId: kit,
+      tool: "t",
+      scope: "s",
+      title: "t",
+      channelId: secret,
+      expiresAt: at,
+    });
+    await db
+      .insert(schema.gateDecisions)
+      .values({ ...gate(fresh, "allow", daysAgo(1), null), approvalId: apr });
+    const forYan = await coverageFor(db, { workspaceId: fresh, userId: yan.user.id }).coverage({
+      workspaceId: fresh,
+      sectorId: null,
+      window: "7d",
+      at,
+    });
+    expect(forYan.automatic).toBe(4);
+    const port = coverageFor(db, { workspaceId: fresh, userId: zoe.user.id });
     const of = (sectorId: string | null, window: "7d" | "30d"): Promise<KnowledgeCoverage> =>
       port.coverage({ workspaceId: fresh, sectorId, window, at });
     expect(await of(sec, "7d")).toEqual({

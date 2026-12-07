@@ -65,7 +65,10 @@ export const fromKnowledgeGap = (g: {
   subjectKind: g.subjectKind,
   subjectId: g.subjectId,
   payload: { gap: g.gap },
-  dedupeKey: `gap:${g.subjectKind}:${g.subjectId}`,
+  // Per waiting run: two runs at the same step each get their item; a retry of one run finds its own.
+  dedupeKey: g.processRunId
+    ? `gap:${g.processRunId}:${g.subjectKind}:${g.subjectId}`
+    : `gap:${g.subjectKind}:${g.subjectId}`,
   createdBy: g.createdBy ?? null,
 });
 
@@ -83,7 +86,9 @@ export const fromWikiPromoteConflict = (w: {
   workspaceId: w.workspaceId,
   kind: "wiki_promote_conflict",
   title: w.pageTitle,
-  summary: w.conflicts.map((c) => `${c.title}: ${c.reason}`).join("\n"),
+  // The conflicting pages may be ones a reader of this page does not read: their details stay in the
+  // payload, which the queue filters per reader.
+  summary: "",
   sectorId: w.sectorId,
   subjectKind: "page",
   subjectId: w.pageId,
@@ -150,6 +155,8 @@ export const fromProcessAsk = (s: {
   attempt: number;
   question: string;
   options?: string[];
+  /** With options, whether an answer outside them is also taken. */
+  allowFreeText?: boolean;
   dueAt?: Date | null;
 }): DecisionInput => ({
   workspaceId: s.workspaceId,
@@ -159,7 +166,12 @@ export const fromProcessAsk = (s: {
   processRunId: s.processRunId,
   subjectKind: "process_step",
   subjectId: s.stepId,
-  payload: { stepId: s.stepId, attempt: s.attempt, options: s.options ?? [] },
+  payload: {
+    stepId: s.stepId,
+    attempt: s.attempt,
+    options: s.options ?? [],
+    allowFreeText: s.allowFreeText ?? false,
+  },
   dedupeKey: `ask:${s.processRunId}:${s.stepId}:${s.attempt}`,
   dueAt: s.dueAt ?? null,
   createdBy: null,
@@ -196,31 +208,36 @@ export function approvalStatus(status: ApprovalRow["status"]): DecisionStatus {
   return status;
 }
 
-/** The row as the API shows it, with the status an approval item reads from its approval. */
+/**
+ * The row as the API shows it. An approval's item reads its status, effect and text from the approval as it
+ * is now (an edit before approving changes them); `seesWork` false hides the sector and run of an approval
+ * from a reader outside that work.
+ */
 export function toDecisionItem(
   row: DecisionRow,
-  approval?: Pick<ApprovalRow, "status"> | null,
+  approval?: Pick<ApprovalRow, "detail" | "effect" | "status" | "title"> | null,
+  seesWork = true,
 ): DecisionItem {
-  const status = row.kind === "action_approval" && approval ? approvalStatus(approval.status) : row.status;
+  const a = row.kind === "action_approval" ? approval : null;
   return {
     id: row.id,
     approvalId: row.approvalId,
     createdAt: row.createdAt.toISOString(),
     createdBy: row.createdBy ?? null,
     dueAt: row.dueAt?.toISOString() ?? null,
-    effect: row.effect ?? null,
+    effect: a ? a.effect : (row.effect ?? null),
     kind: row.kind,
     payload: row.payload,
-    processRunId: row.processRunId,
+    processRunId: seesWork ? row.processRunId : null,
     resolution: row.resolution ?? null,
     resolvedAt: row.resolvedAt?.toISOString() ?? null,
     resolvedBy: row.resolvedBy,
-    sectorId: row.sectorId,
-    status,
+    sectorId: seesWork ? row.sectorId : null,
+    status: a ? approvalStatus(a.status) : row.status,
     subjectId: row.subjectId,
     subjectKind: row.subjectKind,
-    summary: row.summary,
-    title: row.title,
+    summary: a ? a.detail : row.summary,
+    title: a ? a.title : row.title,
     updatedAt: row.updatedAt.toISOString(),
   };
 }

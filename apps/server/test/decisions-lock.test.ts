@@ -7,28 +7,32 @@
 // transaction right after it locked the item, until the second one is seen waiting on that lock or done. With
 // VANR_TEST_DROP_LOCKS=1 the same double leaves the lock out: the CI postgres job runs that mode too and expects
 // the test to fail on its outcome (LOCK_OUTCOME_MISMATCH(decision-resolve)), which proves it catches a missing
-// lock. These run only in the CI postgres job.
+// lock. The same holds for the agent's row lock under an approval's decision (LOCK_OUTCOME_MISMATCH(decision-owner)).
+// These run only in the CI postgres job.
 import { describe, expect, test } from "bun:test";
 import type { ActorRef } from "@vanr/contract";
-import { insertDomainEvent, schema } from "@vanr/engine/db";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, like } from "drizzle-orm";
 import postgres from "postgres";
+import { lockActiveAgent } from "../src/agent-memory";
 import type { AppDeps, WorkspaceMember } from "../src/context";
-import { fromProcessAsk } from "../src/decisions/projectors";
+import { recordDecision } from "../src/control";
+import { fromApproval, fromProcessAsk } from "../src/decisions/projectors";
 import {
   DECISION_RESOLVED,
   type DecisionPorts,
   enqueueDecision,
   type ResolveInput,
   resolveDecision,
+  settleApprovalItem,
 } from "../src/decisions/service";
-import { HttpError } from "../src/http";
+import { conflict, HttpError } from "../src/http";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
-import { seedWorkspace } from "./seed";
+import { memberOf, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 
@@ -45,7 +49,11 @@ async function withServer(
   run: (server: RunningServer, admin: postgres.Sql, ctx: Ctx) => Promise<void>,
 ) {
   const url = await testDatabaseUrl(prefix);
-  const server = await startTestServer({ env: { DATABASE_URL: url } });
+  // Every approval has a run waiting on it.
+  const server = await startTestServer({
+    env: { DATABASE_URL: url },
+    runtime: (port) => ({ ...port, awaitsApproval: () => true, resolveApproval: () => true }),
+  });
   const admin = postgres(url, { max: 1, onnotice: () => {} });
   try {
     const ana = await signedIn(server, "Ana", `ana@${prefix.replaceAll("_", "-")}.test`);
@@ -152,10 +160,44 @@ const settled = (side: string, p: Promise<unknown>) =>
   p.then(
     () => `${side}:resolved`,
     (err: unknown) => {
-      if (err instanceof HttpError && err.status === 409) return `${side}:409`;
+      if (err instanceof HttpError) return `${side}:${err.status}`;
       throw err;
     },
   );
+
+/** A pending approval of an agent `me` owns, with its queue item. */
+async function approvalOf(server: RunningServer, me: WorkspaceMember) {
+  const { db } = server.deps;
+  const agentId = newId("agt");
+  await db.insert(schema.agents).values({
+    id: agentId,
+    workspaceId: me.workspaceId,
+    name: "Lia",
+    handle: "lia",
+    model: "claude-haiku-5-5",
+    ownerUserId: me.userId,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
+  const [approval] = await db
+    .insert(schema.approvals)
+    .values({
+      id: newId("apr"),
+      workspaceId: me.workspaceId,
+      agentId,
+      tool: "mail_send",
+      scope: "mail",
+      title: "Send",
+      effect: "K3",
+      payloadHash: "h",
+      expiresAt: new Date(Date.now() + 3_600_000),
+    })
+    .returning();
+  if (!approval) throw new Error("no approval");
+  const { row } = await enqueueDecision(db, fromApproval(approval));
+  return { approval, item: row };
+}
+
+const approve = { outcome: "resolved", choice: "approve", note: null, payloadHash: "h" } as const;
 
 const withDb = (deps: AppDeps, hooks: Parameters<typeof instrumented>[1]): AppDeps => ({
   ...deps,
@@ -238,6 +280,86 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
           ),
         );
       expect(wakes.map((w) => w.id)).toEqual([pending[0]?.id ?? ""]);
+    });
+  }, 60_000);
+
+  test("forced: an approval's decision waits on the agent's row lock, so an owner change committed first refuses the old owner", async () => {
+    await withServer("dec_owner", async (server, admin, { me }) => {
+      const bia = await memberOf(server, me.workspaceId, "Bia", "bia@dec-owner.test");
+      const { approval, item } = await approvalOf(server, me);
+      const { ports } = recordingPorts();
+      // A holds right after giving the agent to Bia. With the lock B waits for A, then reads Bia as the owner
+      // and refuses Ana; without it, B reads Ana from before A and approves.
+      const run = await forcedPair(
+        admin,
+        "decision-owner",
+        "update",
+        (side, hooks) => {
+          const db = instrumented(server.deps.db, hooks);
+          if (side === "B")
+            return settled(side, resolveDecision({ ...server.deps, db }, ports, me, item.id, approve));
+          const move = db.transaction(async (tx) => {
+            await tx
+              .update(schema.agents)
+              .set({ ownerUserId: bia.user.id })
+              .where(eq(schema.agents.id, approval.agentId));
+          });
+          return move.then(() => "A:moved");
+        },
+        { match: '"agents"', bKind: "select", bMatch: '"agents"' },
+      );
+      expect(run.aPids[0]).not.toBe(run.bPids[0]);
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.approvals)
+        .where(eq(schema.approvals.id, approval.id));
+      const got = { results: [run.a, run.b], approval: String(row?.status) };
+      const want = { results: ["A:moved", "B:403"], approval: "pending" };
+      outcome("decision-owner", got, want);
+      expect(got).toEqual(want);
+    });
+  }, 60_000);
+
+  test("the queue and the approval's own route at once take the same lock order: one wins, the other gets 409, no deadlock", async () => {
+    await withServer("dec_order", async (server, admin, { me }) => {
+      const { approval, item } = await approvalOf(server, me);
+      const { ports } = recordingPorts();
+      // The approval's own route as the server binds it: the agent, the conditional decision, then the item.
+      const onCard = (db: Db) =>
+        db.transaction(async (tx) => {
+          await lockActiveAgent(tx, approval.agentId);
+          const at = new Date();
+          const decided = {
+            status: "approved" as const,
+            deciderUserId: me.userId,
+            at,
+            reason: null,
+            entries: [],
+          };
+          const next = await recordDecision(tx, approval, decided);
+          if (!next) throw conflict("approval.already_resolved", "Already decided");
+          await settleApprovalItem(tx, next, at);
+        });
+      // A (the queue) holds right after its first lock; B (the card) runs until it writes the item. In opposite
+      // orders B waits on A's item while A waits on B's approval: a deadlock.
+      const run = await forcedPair(
+        admin,
+        "approval-order",
+        "select",
+        (side, hooks) => {
+          const db = instrumented(server.deps.db, hooks);
+          return side === "A"
+            ? settled(side, resolveDecision({ ...server.deps, db }, ports, me, item.id, approve))
+            : settled(side, onCard(db));
+        },
+        { match: " for ", bKind: "update", bMatch: "decision_items" },
+      );
+      expect([run.a, run.b]).toEqual(["A:409", "B:resolved"]);
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.decisionItems)
+        .where(eq(schema.decisionItems.id, item.id));
+      expect(row?.status).toBe("resolved");
     });
   }, 60_000);
 });

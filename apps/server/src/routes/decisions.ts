@@ -33,6 +33,8 @@ const listQuery = z.object({
   status: z.enum(["open", "closed"]).optional(),
   sectorId: id.optional(),
   kind: z.enum(KINDS).optional(),
+  cursor: z.string().max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 
 const coverageQuery = z.object({
@@ -75,9 +77,12 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
   app.get(`${WORKSPACE}/decisions`, async (c) => {
     const me = requireMember(c);
     const filter = readQuery(c, listQuery);
-    return c.json({ decisions: await listDecisions(c.get("deps").db, me, filter) } satisfies {
-      decisions: DecisionItem[];
-    });
+    return c.json(
+      (await listDecisions(c.get("deps").db, me, filter)) satisfies {
+        decisions: DecisionItem[];
+        nextCursor: string | null;
+      },
+    );
   });
 
   // Before `/decisions/:decisionId`, which would take "coverage" for an id.
@@ -88,7 +93,7 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
     // A sector's numbers: its members and whoever sees the workspace's usage. The whole workspace's: the latter.
     const allowed = sectorId ? await seesSector(db, me, sectorId) : false;
     if (!allowed && !can(me.role, "view_usage")) throw forbidden();
-    const out = await coverageFor(db).coverage({
+    const out = await coverageFor(db, me).coverage({
       workspaceId: me.workspaceId,
       sectorId: sectorId ?? null,
       window,

@@ -24,9 +24,8 @@ import {
 } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, desc, eq, sql } from "drizzle-orm";
-import { lockActiveAgent } from "../agent-memory";
-import { canReadChannel } from "../channels";
+import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
+import { readableChannelsSql } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
 import {
   type ApprovalRow,
@@ -40,9 +39,19 @@ import {
 import { badRequest, conflict, forbidden, notFound } from "../http";
 import { log } from "../logger";
 import { actorName } from "../messages";
+import { readablePagesSql } from "../wiki-access";
 import { approvalStatus, type DecisionInput, type DecisionRow, toDecisionItem } from "./projectors";
 
-const { approvals, decisionItems, processRuns, processRunSteps, sectorMembers } = schema;
+const {
+  agents,
+  approvals,
+  decisionItems,
+  knowledgePages,
+  members,
+  processRuns,
+  processRunSteps,
+  sectorMembers,
+} = schema;
 
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -126,100 +135,144 @@ export async function seesSector(db: Db, me: WorkspaceMember, sectorId: string):
 const mayResolve = (me: WorkspaceMember, roles: Map<string, SectorMemberRole>, row: DecisionRow) =>
   can(me.role, "configure") || (row.sectorId !== null && roles.get(row.sectorId) === "lead");
 
-type Listed = { row: DecisionRow; approval: ApprovalRow | null };
+type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork: boolean };
 
-/** The items the viewer may see, in the order given. */
-async function visible(db: Db, me: WorkspaceMember, list: Listed[]): Promise<Listed[]> {
-  const roles = await sectorRoles(db, me);
-  const owners = await ownersOf(
-    db,
-    me.workspaceId,
-    list.flatMap((l) => (l.approval ? [l.approval.agentId] : [])),
+/**
+ * The items the viewer sees, as one SQL condition, so a limit counts only those. An approval's item: its
+ * owner, whoever decides for it, or a reader of its channel. Any other item: the sector's members (admins:
+ * every sector) and, when it is about a wiki page, only readers of that page.
+ */
+function visibleSql(me: WorkspaceMember): SQL {
+  const admin = can(me.role, "configure");
+  const mySectors = sql`(select ${sectorMembers.sectorId} from ${sectorMembers} where ${sectorMembers.workspaceId} = ${me.workspaceId} and ${sectorMembers.userId} = ${me.userId})`;
+  const inSector = admin
+    ? sql`true`
+    : sql`(${decisionItems.sectorId} is null or ${decisionItems.sectorId} in ${mySectors})`;
+  const readsPage = sql`(${decisionItems.subjectKind} is distinct from 'page' or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.subjectId} and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
+  // canDecideFor: the owner, or whoever has manage_agents once the owner left the workspace.
+  const ownerLeft = can(me.role, "manage_agents")
+    ? sql`or not exists (select 1 from ${members} where ${members.workspaceId} = ${me.workspaceId} and ${members.userId} = ${agents.ownerUserId})`
+    : sql``;
+  const readsApproval = sql`(${agents.ownerUserId} = ${me.userId} ${ownerLeft} or ${approvals.channelId} is null or ${approvals.channelId} in ${readableChannelsSql(me)})`;
+  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage}) end)`;
+}
+
+/** Whether an approval's reader also sees its sector and process run: its owner, the sector, or an admin. */
+function seesWorkSql(me: WorkspaceMember): SQL {
+  if (can(me.role, "configure")) return sql<boolean>`true`;
+  return sql<boolean>`(${decisionItems.kind} <> 'action_approval' or ${decisionItems.sectorId} is null or ${agents.ownerUserId} = ${me.userId} or ${decisionItems.sectorId} in (select ${sectorMembers.sectorId} from ${sectorMembers} where ${sectorMembers.workspaceId} = ${me.workspaceId} and ${sectorMembers.userId} = ${me.userId}))`;
+}
+
+const listed = (db: Db, me: WorkspaceMember) =>
+  db
+    .select({ row: decisionItems, approval: approvals, seesWork: seesWorkSql(me).mapWith(Boolean) })
+    .from(decisionItems)
+    .leftJoin(
+      approvals,
+      and(eq(approvals.id, decisionItems.approvalId), eq(approvals.workspaceId, decisionItems.workspaceId)),
+    )
+    .leftJoin(agents, eq(agents.id, approvals.agentId));
+
+/** A promotion conflict's pages the viewer does not read drop out of the item. */
+async function withoutUnreadPages(db: Db, me: WorkspaceMember, items: Listed[]): Promise<DecisionItem[]> {
+  const conflictsOf = (l: Listed) =>
+    l.row.kind === "wiki_promote_conflict" && Array.isArray(l.row.payload.conflicts)
+      ? (l.row.payload.conflicts as { pageId?: unknown }[])
+      : [];
+  const ids = [...new Set(items.flatMap((l) => conflictsOf(l).map((c) => String(c.pageId))))];
+  const readable = new Set(
+    ids.length === 0
+      ? []
+      : (
+          await db
+            .select({ id: knowledgePages.id })
+            .from(knowledgePages)
+            .where(
+              and(
+                eq(knowledgePages.workspaceId, me.workspaceId),
+                inArray(knowledgePages.id, ids),
+                readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId }),
+              ),
+            )
+        ).map((r) => r.id),
   );
-  const readable = new Map<string, boolean>();
-  const out: Listed[] = [];
-  for (const l of list) {
-    if (l.row.kind === "action_approval") {
-      const a = l.approval;
-      if (!a) continue;
-      const owner = owners.get(a.agentId);
-      let ok = owner?.ownerUserId === me.userId || canDecideFor(me, owner) || !a.channelId;
-      if (!ok && a.channelId) {
-        let seen = readable.get(a.channelId);
-        if (seen === undefined) {
-          seen = await canReadChannel(db, {
-            workspaceId: me.workspaceId,
-            userId: me.userId,
-            channelId: a.channelId,
-          });
-          readable.set(a.channelId, seen);
-        }
-        ok = seen;
-      }
-      if (ok) out.push(l);
-      continue;
-    }
-    if (l.row.sectorId === null || can(me.role, "configure") || roles.has(l.row.sectorId)) out.push(l);
-  }
-  return out;
+  return items.map((l) => {
+    const item = toDecisionItem(l.row, l.approval, l.seesWork);
+    if (l.row.kind !== "wiki_promote_conflict") return item;
+    const conflicts = conflictsOf(l).filter((c) => readable.has(String(c.pageId)));
+    return { ...item, payload: { ...item.payload, conflicts } };
+  });
 }
 
 // ---- reading ----
 
 /** An approval item's status lives on its approval: the list filters on whichever applies. */
 const effectiveStatus = sql`(case when ${decisionItems.kind} = 'action_approval' then ${approvals.status} else ${decisionItems.status} end)`;
+/** The list's order and cursor, in milliseconds: the cursor carries a JS date, the column microseconds. */
+const createdMs = sql`date_trunc('milliseconds', ${decisionItems.createdAt})`;
 
 export interface DecisionFilter {
   /** `open`: still waiting for a person; `closed`: everything else. */
   status?: "closed" | "open";
   sectorId?: string;
   kind?: DecisionKind;
+  /** The `nextCursor` of the page before. */
+  cursor?: string;
+  limit?: number;
+}
+
+const encodeCursor = (row: DecisionRow) =>
+  Buffer.from(`${row.createdAt.toISOString()}|${row.id}`).toString("base64url");
+
+function decodeCursor(cursor: string): { at: string; id: string } {
+  const [at, id] = Buffer.from(cursor, "base64url").toString("utf8").split("|");
+  if (!at || !id || Number.isNaN(new Date(at).getTime()))
+    throw badRequest("Invalid cursor", { field: "cursor" });
+  return { at: new Date(at).toISOString(), id };
 }
 
 export async function listDecisions(
   db: Db,
   me: WorkspaceMember,
   filter: DecisionFilter = {},
-): Promise<DecisionItem[]> {
-  const rows = await db
-    .select({ row: decisionItems, approval: approvals })
-    .from(decisionItems)
-    .leftJoin(
-      approvals,
-      and(eq(approvals.id, decisionItems.approvalId), eq(approvals.workspaceId, decisionItems.workspaceId)),
-    )
+): Promise<{ decisions: DecisionItem[]; nextCursor: string | null }> {
+  const limit = Math.min(Math.max(filter.limit ?? 50, 1), 100);
+  const cur = filter.cursor ? decodeCursor(filter.cursor) : null;
+  const rows = await listed(db, me)
     .where(
       and(
         eq(decisionItems.workspaceId, me.workspaceId),
+        visibleSql(me),
         filter.sectorId ? eq(decisionItems.sectorId, filter.sectorId) : undefined,
         filter.kind ? eq(decisionItems.kind, filter.kind) : undefined,
         filter.status === "open" ? sql`${effectiveStatus} = 'pending'` : undefined,
         filter.status === "closed" ? sql`${effectiveStatus} <> 'pending'` : undefined,
+        cur ? sql`(${createdMs}, ${decisionItems.id}) < (${cur.at}::timestamptz, ${cur.id})` : undefined,
       ),
     )
-    .orderBy(desc(decisionItems.createdAt))
-    .limit(300);
-  return (await visible(db, me, rows)).map((l) => toDecisionItem(l.row, l.approval));
+    .orderBy(sql`${createdMs} desc, ${decisionItems.id} desc`)
+    .limit(limit + 1);
+  const page = rows.slice(0, limit);
+  const last = page.at(-1);
+  return {
+    decisions: await withoutUnreadPages(db, me, page),
+    nextCursor: rows.length > limit && last ? encodeCursor(last.row) : null,
+  };
 }
 
 /** The item as the viewer may see it; 404 for another workspace's or one they may not see. */
 async function itemFor(db: Db, me: WorkspaceMember, id: string): Promise<Listed> {
-  const [found] = await db
-    .select({ row: decisionItems, approval: approvals })
-    .from(decisionItems)
-    .leftJoin(
-      approvals,
-      and(eq(approvals.id, decisionItems.approvalId), eq(approvals.workspaceId, decisionItems.workspaceId)),
-    )
-    .where(and(eq(decisionItems.id, id), eq(decisionItems.workspaceId, me.workspaceId)));
-  const [seen] = found ? await visible(db, me, [found]) : [];
-  if (!seen) throw notFound("Decision not found");
-  return seen;
+  const [found] = await listed(db, me).where(
+    and(eq(decisionItems.id, id), eq(decisionItems.workspaceId, me.workspaceId), visibleSql(me)),
+  );
+  if (!found) throw notFound("Decision not found");
+  return found;
 }
 
 export async function getDecision(db: Db, me: WorkspaceMember, id: string): Promise<DecisionItem> {
-  const { row, approval } = await itemFor(db, me, id);
-  return toDecisionItem(row, approval);
+  const [item] = await withoutUnreadPages(db, me, [await itemFor(db, me, id)]);
+  if (!item) throw notFound("Decision not found");
+  return item;
 }
 
 // ---- the wake intent ----
@@ -256,7 +309,9 @@ async function wakeIntent(tx: Tx, item: DecisionRow, actor: ActorRef | null): Pr
       decisionItemId: item.id,
       kind: item.kind,
       status: item.status,
-      choice: item.resolution?.choice ?? null,
+      // A dismissal carries no answer: `outcome` says which it was, never an empty choice.
+      outcome: item.status,
+      choice: item.status === "resolved" ? (item.resolution?.choice ?? null) : null,
       processRunId: item.processRunId,
       workflowId: run?.workflowId ?? null,
       stepId: step?.stepId ?? null,
@@ -344,6 +399,15 @@ export async function resolveDecision(
     throw badRequest("A precedent needs the item's sector", { field: "precedent" });
   if (input.precedent?.scope === "process" && !row.processRunId)
     throw badRequest("Only an item of a process run keeps a process precedent", { field: "precedent" });
+  // A process question with options takes one of them, unless it also allows a free answer.
+  const options = row.kind === "process_ask" && Array.isArray(row.payload.options) ? row.payload.options : [];
+  if (
+    input.outcome === "resolved" &&
+    options.length > 0 &&
+    row.payload.allowFreeText !== true &&
+    !options.includes(input.choice)
+  )
+    throw badRequest("Pick one of the question's options", { field: "choice" });
   const at = deps.now();
   const actor: ActorRef = { type: "person", id: me.userId };
   const { next, after } = await db.transaction(async (tx) => {
@@ -471,15 +535,25 @@ async function resolveApprovalItem(
     decision === "approved"
       ? [trailEntry(at, "approved", `Approved by ${name}`, { name })]
       : [trailEntry(at, "rejected", `Rejected by ${name}`, { name, reason: input.note ?? "" })];
+  // The same lock order as the approval's own routes: the agent, then the approval (whose conditional write
+  // picks the one winner), then the item. An opposite order between the two entry points could deadlock.
   const { next, item } = await db.transaction(async (tx) => {
-    const [locked] = await tx
-      .select({ status: decisionItems.status })
-      .from(decisionItems)
-      .where(and(eq(decisionItems.id, row.id), eq(decisionItems.workspaceId, me.workspaceId)))
-      .for("update");
-    if (locked?.status !== "pending") throw alreadyResolved();
-    // Approving runs the agent's action: an archived agent's is refused, under its row lock.
-    if (decision === "approved") await lockActiveAgent(tx, approval.agentId);
+    const [agent] = await tx
+      .select({ ownerUserId: agents.ownerUserId, archivedAt: agents.archivedAt })
+      .from(agents)
+      .where(and(eq(agents.id, approval.agentId), eq(agents.workspaceId, me.workspaceId)))
+      .for("share");
+    if (!agent) throw notFound("Agent not found");
+    // Approving runs the agent's action: an archived agent's is refused.
+    if (decision === "approved" && agent.archivedAt)
+      throw conflict("agent.archived", "This agent was archived");
+    // The owner as of this lock: a change of owner after the check above does not let the old one decide.
+    const [ownerMember] = await tx
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, agent.ownerUserId)));
+    if (!canDecideFor(me, { ownerUserId: agent.ownerUserId, ownerIsMember: ownerMember !== undefined }))
+      throw forbidden("Only the agent's owner decides");
     const next = await recordDecision(tx, approval, {
       status: decision,
       deciderUserId: me.userId,
@@ -501,5 +575,5 @@ async function resolveApprovalItem(
     ...(decision === "approved" && approval.payloadHash ? { payloadHash: approval.payloadHash } : {}),
   });
   await publishApproval(deps, next, "approval.resolved");
-  return toDecisionItem(item, next);
+  return toDecisionItem(item, next, true);
 }
