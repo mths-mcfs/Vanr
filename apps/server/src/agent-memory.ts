@@ -1572,69 +1572,28 @@ export const PRECEDENT_LIMIT_MAX = 100;
 const QUERY_TOKENS_MAX = 16;
 const QUERY_TOKEN_MAX = 64;
 
-/** The words a precedent search matches: NFKC, lowercased, distinct, at least 2 characters, at most 16. */
+/**
+ * Full Unicode NFKC case-fold used identically on query tokens and stored text/paths so search answers the same
+ * across Postgres 17, Postgres 18, PGlite and `C`-locale databases while keeping Turkish dotless `ı` distinct.
+ */
+export const foldPrecedentText = (text: string): string =>
+  text
+    .normalize("NFKC")
+    .split("ı")
+    .map((part) => part.toLowerCase().toUpperCase().toLowerCase())
+    .join("ı")
+    .normalize("NFKC");
+
+/** The words a precedent search matches: NFKC full-case-folded, distinct, at least 2 characters, at most 16. */
 export function precedentQueryTokens(query: string): string[] {
-  const words =
-    query
-      .normalize("NFKC")
-      .toLowerCase()
-      .match(/[\p{L}\p{M}\p{N}_-]+/gu) ?? [];
+  const words = foldPrecedentText(query).match(/[\p{L}\p{M}\p{N}_-]+/gu) ?? [];
   const out = new Set<string>();
   for (const w of words) {
     if (w.length < 2) continue;
-    out.add(w.slice(0, QUERY_TOKEN_MAX));
+    out.add([...w].slice(0, QUERY_TOKEN_MAX).join(""));
     if (out.size >= QUERY_TOKENS_MAX) break;
   }
   return [...out];
-}
-
-/** The forms a lowercased NFKC character takes in text: itself and every Unicode case equivalent. */
-function caseForms(ch: string): string[] {
-  const forms = new Set([ch, ch.toUpperCase(), ch.toLowerCase()]);
-  const cp = ch.codePointAt(0) ?? 0;
-  if (ch === "ß") {
-    for (const f of ["ẞ", "ss", "Ss", "sS", "SS"]) forms.add(f);
-  } else if (ch === "σ" || ch === "ς") {
-    for (const f of ["σ", "ς", "Σ"]) forms.add(f);
-  } else if (cp >= 0x1f80 && cp <= 0x1fa7 && (cp & 0x0f) < 8) {
-    forms.add(String.fromCodePoint(cp + 8));
-  } else if (cp === 0x1fb3 || cp === 0x1fc3 || cp === 0x1ff3) {
-    forms.add(String.fromCodePoint(cp + 9));
-  }
-  return [...forms];
-}
-
-const REGEX_SPECIAL = /[\\^$.|?*+()[\]{}]/g;
-const CLASS_SPECIAL = /[\\\]^-]/g;
-const escRegex = (s: string) => s.replace(REGEX_SPECIAL, "\\$&");
-
-/**
- * A case-sensitive regular expression that finds `token` in NFKC text in any letter case. Postgres folds case by the
- * database's collation (`lower` in the `C` locale leaves `Ç` alone), and this one reads code points only, so the
- * search answers the same whatever the locale.
- */
-export function anyCasePattern(token: string): string {
-  const chars = [...token];
-  const out: string[] = [];
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i] ?? "";
-    if (ch === "i" && chars[i + 1] === "\u0307") {
-      out.push("(?:İ|[iI]\u0307)");
-      i++;
-      continue;
-    }
-    if (ch === "s" && chars[i + 1] === "s") {
-      out.push("(?:[sS][sS]|ß|ẞ)");
-      i++;
-      continue;
-    }
-    const forms = caseForms(ch);
-    if (forms.length === 1) out.push(escRegex(forms[0] ?? ""));
-    else if (forms.every((f) => [...f].length === 1))
-      out.push(`[${forms.map((f) => f.replace(CLASS_SPECIAL, "\\$&")).join("")}]`);
-    else out.push(`(?:${forms.map(escRegex).join("|")})`);
-  }
-  return out.join("");
 }
 
 const clampLimit = (limit: number | undefined) =>
@@ -1668,22 +1627,16 @@ export async function findPrecedents(
     if (!process) return [];
   }
   const tokens = precedentQueryTokens(input.query);
-  // NFKC on both sides: a decomposed `ç` (c + U+0327) and a composed one are the same word.
-  const haystack = sql`normalize(${memories.text} || ' ' || coalesce(${memories.path}, ''), NFKC)`;
-  const score = tokens.length
-    ? sql<number>`(${sql.join(
-        tokens.map((t) => sql`(case when ${haystack} ~ ${anyCasePattern(t)} then 1 else 0 end)`),
-        sql` + `,
-      )})`
-    : null;
+  const limit = clampLimit(input.limit);
   const tier = sql<number>`(case when ${memories.scope} = 'process' then 0 else 1 end)`;
-  const rows = await db
+  const baseQuery = db
     .select({
       id: memories.id,
       confidence: memories.confidence,
       kind: memories.kind,
       path: memories.path,
       processId: memories.processId,
+      scope: memories.scope,
       sectorId: memories.sectorId,
       text: memories.text,
       validFrom: memories.validFrom,
@@ -1701,18 +1654,33 @@ export async function findPrecedents(
               and(eq(memories.scope, "process"), eq(memories.processId, input.processId)),
             ),
         validAtSql(input.at),
-        score ? sql`${score} > 0` : undefined,
       ),
     )
     .orderBy(
       tier,
-      ...(score ? [desc(score)] : []),
       desc(memories.confidence),
       desc(sql`coalesce(${memories.validFrom}, ${memories.createdAt})`),
       memories.id,
-    )
-    .limit(clampLimit(input.limit));
-  return rows.map((r) => ({ ...r, sectorId: r.sectorId ?? input.sectorId }));
+    );
+  const rows = tokens.length ? await baseQuery : await baseQuery.limit(limit);
+  if (!tokens.length) {
+    return rows.map(({ scope: _scope, ...r }) => ({ ...r, sectorId: r.sectorId ?? input.sectorId }));
+  }
+  // Fold stored text and path with the exact same function used on query tokens; preserve SQL tie-breaker order.
+  const scored: { row: (typeof rows)[number]; tier: number; score: number }[] = [];
+  for (const row of rows) {
+    const haystack = foldPrecedentText(`${row.text} ${row.path ?? ""}`);
+    let score = 0;
+    for (const token of tokens) {
+      if (haystack.includes(token)) score++;
+    }
+    if (score > 0) scored.push({ row, tier: row.scope === "process" ? 0 : 1, score });
+  }
+  scored.sort((a, b) => a.tier - b.tier || b.score - a.score);
+  return scored.slice(0, limit).map(({ row: { scope: _scope, ...r } }) => ({
+    ...r,
+    sectorId: r.sectorId ?? input.sectorId,
+  }));
 }
 
 /** The precedent search (`PrecedentPort`). */

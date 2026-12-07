@@ -11,10 +11,10 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import postgres from "postgres";
 import {
   type Author,
-  anyCasePattern,
   changeMemory,
   createMemory,
   findPrecedents,
+  foldPrecedentText,
   memoriesAt,
   memoryTxWriter,
   PRECEDENT_LIMIT_MAX,
@@ -1073,14 +1073,27 @@ describe("POST takes the process from the query", () => {
   });
 });
 
-/** Composed, decomposed and lowercase forms of one word (including `ẞ`/`ß`/`SS` and `İ`): the search treats them as one. */
+/** Composed, decomposed and full Unicode case-folded forms (including `ẞ`/`ß`/`SS`, Greek iota-subscript/dialytika, overlapping `xsss`/`xsß`, Cyrillic `ᲀ`/`в`, and `İ`): the search treats each group as one. */
 async function unicodeSearch(t: Team) {
   const composed = await write(t, { text: "AÇÃO imediata" });
   const decomposed = await write(t, { text: "AÇÃO tardia" });
   const lower = await write(t, { path: "ação.md", text: "regra simples" });
   const sharpUpper = await write(t, { text: "STRAẞE Nord" });
   const sharpLower = await write(t, { text: "straße Süd" });
+  const sharpOverlapA = await write(t, { text: "xsss alpha" });
+  const sharpOverlapB = await write(t, { text: "xßs beta" });
+  const sharpOverlapC = await write(t, { text: "xsß gamma" });
+  const iotaTitle = await write(t, { text: "ᾈλφα one" });
+  const iotaLower = await write(t, { text: "ᾀλφα two" });
+  const iotaUpper = await write(t, { text: "ἈΙΛΦΑ three" });
+  const iotaAdscript = await write(t, { text: "ἀιλφα four" });
+  const cyrLower = await write(t, { text: "вход one" });
+  const cyrUpper = await write(t, { text: "ВХОД two" });
+  const cyrHistoric = await write(t, { text: "ᲀход three" });
+  const dialytikaLower = await write(t, { text: "Μαΐου" });
+  const dialytikaUpper = await write(t, { text: "ΜΑΪ́ΟΥ" });
   const dottedI = await write(t, { text: "İSTANBUL hub" });
+  const dotlessI = await write(t, { text: "sıkı kural" });
   await write(t, { text: "Unrelated" });
   for (const query of ["ação", "AÇÃO", "AÇÃO", "ação"]) {
     expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual(
@@ -1090,19 +1103,44 @@ async function unicodeSearch(t: Team) {
   for (const query of ["straße", "STRAẞE", "STRASSE", "strasse"]) {
     expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual([sharpLower, sharpUpper].sort());
   }
+  for (const query of ["xsss", "xßs", "xsß", "XẞS", "XSẞ"]) {
+    expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual(
+      [sharpOverlapA, sharpOverlapB, sharpOverlapC].sort(),
+    );
+  }
+  for (const query of ["ᾈλφα", "ᾀλφα", "ἈΙΛΦΑ", "ἀιλφα"]) {
+    expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual(
+      [iotaTitle, iotaLower, iotaUpper, iotaAdscript].sort(),
+    );
+  }
+  for (const query of ["вход", "ВХОД", "ᲀход"]) {
+    expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual(
+      [cyrLower, cyrUpper, cyrHistoric].sort(),
+    );
+  }
+  for (const query of ["Μαΐου", "ΜΑΪ́ΟΥ"]) {
+    expect((await findAt(t, clock, query)).map((p) => p.id).sort()).toEqual(
+      [dialytikaLower, dialytikaUpper].sort(),
+    );
+  }
   for (const query of ["İSTANBUL", "i\u0307stanbul"]) {
     expect((await findAt(t, clock, query)).map((p) => p.id)).toEqual([dottedI]);
   }
+  expect((await findAt(t, clock, "sıkı")).map((p) => p.id)).toEqual([dotlessI]);
+  expect((await findAt(t, clock, "siki")).map((p) => p.id)).toEqual([]);
   expect((await findAt(t, clock, "IMEDIATA")).map((p) => p.id)).toEqual([composed]);
 }
 
 describe("search folds Unicode", () => {
   test("composed, decomposed, upper and lower case match one another", async () => {
     await unicodeSearch(await team());
-    expect(anyCasePattern("ação")).toBe("[aA][çÇ][ãÃ][oO]");
-    expect(anyCasePattern("straße")).toBe("[sS][tT][rR][aA](?:ß|SS|ẞ|ss|Ss|sS)[eE]");
+    expect(foldPrecedentText("AÇÃO")).toBe("ação");
+    expect(foldPrecedentText("STRAẞE")).toBe("strasse");
+    expect(foldPrecedentText("ᾈλφα")).toBe(foldPrecedentText("ἀιλφα"));
+    expect(foldPrecedentText("ᲀход")).toBe(foldPrecedentText("вход"));
+    expect(foldPrecedentText("Μαΐου")).toBe(foldPrecedentText("ΜΑΪ́ΟΥ"));
     expect(precedentQueryTokens("AÇÃO")).toEqual(["ação"]);
-    expect(precedentQueryTokens("STRAẞE")).toEqual(["straße"]);
+    expect(precedentQueryTokens("STRAẞE")).toEqual(["strasse"]);
   });
 });
 
