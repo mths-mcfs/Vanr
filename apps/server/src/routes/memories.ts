@@ -21,8 +21,10 @@ import {
   memoryVersionsOf,
   precedentAccess,
   precedentStore,
+  refusePrecedentReshape,
   restoreMemory,
   storeWhere,
+  validAtSql,
   visibleTo,
 } from "../agent-memory";
 import { agentInWorkspace, requireActiveAgent } from "../agents";
@@ -297,7 +299,9 @@ export function registerMemories(app: Hono<AppEnv>) {
         : await db
             .select()
             .from(memories)
-            .where(q.activeOnly === "true" ? and(base, activeAtSql(deps.now())) : base)
+            // In force now, as `PrecedentPort.find` reads it: a predecessor whose successor starts later is
+            // archived and still in force until then.
+            .where(q.activeOnly === "true" ? and(base, validAtSql(deps.now())) : base)
             .orderBy(desc(memories.updatedAt), desc(memories.id))
             .limit(STORE_LIST_LIMIT);
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
@@ -308,6 +312,7 @@ export function registerMemories(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const sectorId = param(c, "sectorId");
+    const query = readQuery(c, z.object({ processId: idParam.optional() }));
     const input = await readJson(
       c,
       z
@@ -322,7 +327,9 @@ export function registerMemories(app: Hono<AppEnv>) {
         })
         .strict(),
     );
-    const processId = input.processId ?? null;
+    if (query.processId !== undefined && input.processId != null && input.processId !== query.processId)
+      throw badRequest("The process in the query and in the body differ", { field: "processId" });
+    const processId = input.processId ?? query.processId ?? null;
     await precedentStoreFor(deps, me, sectorId, processId, "manage");
     const writer = memoryTxWriter(deps);
     const written = await deps.db.transaction((tx) =>
@@ -428,6 +435,15 @@ export function registerMemories(app: Hono<AppEnv>) {
     // clearing expired `validUntil` on `archived: false` or applying `archiveValidityPatch` on `archived: true`.
     const temporal = parseTemporalWindow(input.validFrom, input.validUntil);
     const textChanged = input.text !== undefined && input.text !== row.text;
+    // `changeMemory` checks the same against the locked row; this answers before anything is locked.
+    if (isPrecedentScope(row.scope))
+      refusePrecedentReshape(row, {
+        ...(textChanged ? { text: input.text } : {}),
+        path: input.path,
+        archived: input.archived,
+        validFrom: temporal.validFrom,
+        validUntil: temporal.validUntil,
+      });
     const op =
       input.archived === true
         ? "archive"

@@ -416,6 +416,22 @@ export async function memoriesAt(
     }
   }
 
+  // The supersession link is not versioned: it was known at `recordedAt` only if its successor was recorded by then.
+  const successorIds = [...new Set(rows.flatMap((r) => (r.supersededBy ? [r.supersededBy] : [])))];
+  const recordedSuccessors = new Set<string>();
+  for (let i = 0; i < successorIds.length; i += VERSION_CHUNK) {
+    const known = await db
+      .select({ id: memories.id })
+      .from(memories)
+      .where(
+        and(
+          inArray(memories.id, successorIds.slice(i, i + VERSION_CHUNK)),
+          lte(memories.createdAt, recordedAt),
+        ),
+      );
+    for (const k of known) recordedSuccessors.add(k.id);
+  }
+
   const out: MemoryRow[] = [];
   for (const row of rows) {
     const v = latestByMemory.get(row.id);
@@ -441,6 +457,9 @@ export async function memoriesAt(
       };
     } else {
       reconstructed = row;
+    }
+    if (reconstructed.supersededBy !== null && !recordedSuccessors.has(reconstructed.supersededBy)) {
+      reconstructed = { ...reconstructed, supersededBy: null };
     }
     if (asOf) {
       const effectiveStart = reconstructed.validFrom ?? reconstructed.createdAt;
@@ -638,6 +657,91 @@ const memoryTooBig = () =>
 const memoryExists = (path: string) => conflict("memory.exists", `The file ${path} already exists`, { path });
 const memoryChanged = () => conflict("memory.changed", "The memory changed since you opened it", {});
 
+/** A valid-time window `[start, until)`, `until` null for an open end. */
+interface ValidWindow {
+  start: Date;
+  until: Date | null;
+}
+
+/**
+ * The time a row is in force: from `coalesce(validFrom, createdAt)` to `validUntil`, as `validAtSql` reads it. Null
+ * when it is never in force: an empty window (canceled before it started) or archived with no end.
+ */
+function windowOf(row: {
+  validFrom: Date | null;
+  validUntil: Date | null;
+  createdAt: Date;
+  archived: boolean;
+}): ValidWindow | null {
+  if (row.archived && row.validUntil === null) return null;
+  const start = row.validFrom ?? row.createdAt;
+  if (row.validUntil !== null && row.validUntil.getTime() <= start.getTime()) return null;
+  return { start, until: row.validUntil };
+}
+
+/** Whether `next` holds an instant `prev` doesn't (null: in force at no instant). */
+function windowGrows(prev: ValidWindow | null, next: ValidWindow | null): boolean {
+  if (next === null) return false;
+  if (prev === null) return true;
+  if (next.start.getTime() < prev.start.getTime()) return true;
+  if (next.until === null) return prev.until !== null;
+  return prev.until !== null && next.until.getTime() > prev.until.getTime();
+}
+
+const rowStart = sql`coalesce(${memories.validFrom}, ${memories.createdAt})`;
+
+/**
+ * One precedent per path at any instant: refuses (409 memory.exists) when another row of the store at `path` is in
+ * force at some instant of `window`. Called under the store lock. The partial unique index sees only unarchived rows,
+ * and a superseded precedent whose successor starts later is archived but still in force until then.
+ */
+async function requirePathFree(
+  tx: Db | Tx,
+  store: PrecedentStore,
+  path: string,
+  window: ValidWindow,
+  excludeId: string | null,
+): Promise<void> {
+  const [clash] = await tx
+    .select({ id: memories.id })
+    .from(memories)
+    .where(
+      and(
+        storeWhere(store),
+        eq(memories.path, path),
+        excludeId ? ne(memories.id, excludeId) : undefined,
+        or(eq(memories.archived, false), isNotNull(memories.validUntil)),
+        or(isNull(memories.validUntil), gt(memories.validUntil, rowStart)),
+        or(isNull(memories.validUntil), gt(memories.validUntil, window.start)),
+        window.until ? lt(rowStart, window.until) : undefined,
+      ),
+    )
+    .limit(1);
+  if (clash)
+    throw conflict("memory.exists", `The file ${path} holds another precedent in force at that time`, {
+      path,
+    });
+}
+
+/**
+ * What no change to a precedent may do, checked against the row it changes: a superseded precedent keeps the text,
+ * path, archive and window it was recorded with (the successor's start is its end), and an archived one takes no
+ * validity edit (a window reopened on an archived row would put it back in `find`).
+ */
+export function refusePrecedentReshape(
+  row: Pick<MemoryRow, "archived" | "supersededBy">,
+  change: Pick<MemoryChange, "text" | "path" | "archived" | "validFrom" | "validUntil">,
+): void {
+  const validity = change.validFrom !== undefined || change.validUntil !== undefined;
+  if (
+    row.supersededBy !== null &&
+    (validity || change.text !== undefined || change.path !== undefined || change.archived !== undefined)
+  )
+    throw conflict("memory.superseded", "A superseded precedent keeps what it was recorded with");
+  if ((change.archived ?? row.archived) && validity)
+    throw conflict("memory.archived", "Restore the precedent before editing its validity");
+}
+
 interface VersionMeta {
   author: Author;
   reason?: string;
@@ -799,6 +903,15 @@ export async function createMemory(
           );
         }
       }
+      if (values.path && (store.scope === "sector" || store.scope === "process")) {
+        await requirePathFree(
+          tx,
+          store,
+          values.path,
+          { start: values.validFrom ?? at, until: values.validUntil ?? null },
+          null,
+        );
+      }
       const { id: explicitId, ...rest } = values;
       const [row] = await tx
         .insert(memories)
@@ -855,6 +968,8 @@ export async function changeMemory(
     checkContradiction?: boolean;
     /** Clock evaluated under the lock for contradiction checks when set. */
     now?: () => Date;
+    /** Where an archive ends the item's validity (default `at`): a supersession ends it at the successor's start. */
+    endsAt?: Date;
   },
 ): Promise<MemoryRow> {
   if (change.text !== undefined && utf8Bytes(change.text) > MEMORY_ITEM_MAX_BYTES) throw memoryTooBig();
@@ -884,6 +999,16 @@ export async function changeMemory(
       }
       if (candidateStore && (needsStoreLock || isPrecedentScope(candidateStore.scope))) {
         await lockStoreOwner(tx, candidateStore);
+        // Who writes a precedent is read here, with its rows locked, in the writer's order (owner, writer, store):
+        // a lead demoted or an admin removed after the route's check takes no write.
+        if (
+          (candidateStore.scope === "sector" || candidateStore.scope === "process") &&
+          meta.author.type !== "system"
+        )
+          await requirePrecedentWriter(tx, candidateStore.workspaceId, candidateStore.sectorId, {
+            type: meta.author.type,
+            id: meta.author.id,
+          });
         await lockStore(tx, candidateStore);
         lockedStore = candidateStore;
       }
@@ -898,6 +1023,7 @@ export async function changeMemory(
         throw memoryChanged();
       if (meta.expectArchived !== undefined && row.archived !== meta.expectArchived) throw memoryChanged();
       if (meta.expectedPath !== undefined && row.path !== meta.expectedPath) throw memoryChanged();
+      if (isPrecedentScope(row.scope)) refusePrecedentReshape(row, change);
       const effectiveChange: MemoryChange = { ...change };
       if (effectiveChange.archived === true && effectiveChange.validUntil === undefined) {
         // Compute archive validity closure from the locked row so `asOf`/`recordedAt` queries after archiving
@@ -906,7 +1032,7 @@ export async function changeMemory(
           effectiveChange.validFrom !== undefined ? effectiveChange.validFrom : row.validFrom;
         Object.assign(
           effectiveChange,
-          archiveValidityPatch({ validFrom: lockedValidFrom, validUntil: row.validUntil }, at),
+          archiveValidityPatch({ validFrom: lockedValidFrom, validUntil: row.validUntil }, meta.endsAt ?? at),
         );
       }
       if (effectiveChange.archived === false) {
@@ -944,6 +1070,17 @@ export async function changeMemory(
         !isCanceledEmptyWindow
       ) {
         throw badRequest("validUntil must be after validFrom", { field: "validUntil" });
+      }
+      const nextPath = effectiveChange.path !== undefined ? effectiveChange.path : row.path;
+      if (nextPath !== null && (row.scope === "sector" || row.scope === "process")) {
+        const nextWindow = windowOf({
+          validFrom: nextValidFrom,
+          validUntil: nextValidUntil,
+          createdAt: row.createdAt,
+          archived: nextArchived,
+        });
+        if (nextWindow && (nextPath !== row.path || windowGrows(windowOf(row), nextWindow)))
+          await requirePathFree(tx, storeOf(row) as PrecedentStore, nextPath, nextWindow, row.id);
       }
       // Coming back from the archive (unarchive, restore, redo) OR reactivating an expired note
       // (`validUntil <= at` -> null or future) takes a place in the store and must respect the quota.
@@ -1094,32 +1231,23 @@ export async function supersedeMemory(
     ) {
       throw memoryChanged();
     }
-    let endPatch: { validUntil?: Date } = {};
-    if (endsAt !== undefined) {
-      const start = existing.validFrom ?? existing.createdAt;
-      // Ending at the very start cancels the old item (an empty window, as `archiveValidityPatch` does).
-      if (endsAt.getTime() < start.getTime())
-        throw badRequest("validFrom must not come before the start of the item it supersedes", {
-          field: "validFrom",
-        });
-      endPatch = {
-        validUntil:
-          existing.validUntil !== null && existing.validUntil.getTime() < endsAt.getTime()
-            ? existing.validUntil
-            : endsAt,
-      };
-    }
-    // Release any path slot first while checking preconditions and recording the archive version on the old row.
-    // Without `endsAt`, `changeMemory` computes `archiveValidityPatch` from the locked row when `archived: true`.
+    // Ending at the very start cancels the old item (an empty window, as `archiveValidityPatch` does).
+    if (endsAt !== undefined && endsAt.getTime() < (existing.validFrom ?? existing.createdAt).getTime())
+      throw badRequest("validFrom must not come before the start of the item it supersedes", {
+        field: "validFrom",
+      });
+    // Release any path slot first while checking preconditions and recording the archive version on the old row:
+    // `changeMemory` closes its window at `endsAt` (or `at`) with `archiveValidityPatch` from the locked row.
     await changeMemory(
       tx,
       at,
       oldId,
-      { archived: true, ...endPatch },
+      { archived: true },
       {
         ...writeMeta,
         op: "archive",
         expectArchived: false,
+        endsAt,
         reason: meta.reason ? `${meta.reason} (superseded by ${nextId})` : `superseded by ${nextId}`,
       },
     );
@@ -1435,13 +1563,13 @@ export const PRECEDENT_LIMIT_MAX = 100;
 const QUERY_TOKENS_MAX = 16;
 const QUERY_TOKEN_MAX = 64;
 
-/** The words a precedent search matches: lowercased, distinct, at least 2 characters, at most 16. */
+/** The words a precedent search matches: NFKC, lowercased, distinct, at least 2 characters, at most 16. */
 export function precedentQueryTokens(query: string): string[] {
   const words =
     query
       .normalize("NFKC")
       .toLowerCase()
-      .match(/[\p{L}\p{N}_-]+/gu) ?? [];
+      .match(/[\p{L}\p{M}\p{N}_-]+/gu) ?? [];
   const out = new Set<string>();
   for (const w of words) {
     if (w.length < 2) continue;
@@ -1449,6 +1577,29 @@ export function precedentQueryTokens(query: string): string[] {
     if (out.size >= QUERY_TOKENS_MAX) break;
   }
   return [...out];
+}
+
+/** The forms a lowercased character takes in text: itself and its upper and lower case (`ß` also as `SS`). */
+function caseForms(ch: string): string[] {
+  const forms = new Set([ch, ch.toUpperCase(), ch.toLowerCase()]);
+  if (ch === "σ" || ch === "ς") for (const f of ["σ", "ς", "Σ"]) forms.add(f);
+  return [...forms];
+}
+
+const REGEX_SPECIAL = /[\\^$.|?*+()[\]{}]/g;
+
+/**
+ * A case-sensitive regular expression that finds `token` in NFKC text in any letter case. Postgres folds case by the
+ * database's collation (`lower` in the `C` locale leaves `Ç` alone), and this one reads code points only, so the
+ * search answers the same whatever the locale.
+ */
+export function anyCasePattern(token: string): string {
+  return [...token]
+    .map((ch) => {
+      const forms = caseForms(ch).map((f) => f.replace(REGEX_SPECIAL, "\\$&"));
+      return forms.length === 1 ? forms[0] : `(?:${forms.join("|")})`;
+    })
+    .join("");
 }
 
 const clampLimit = (limit: number | undefined) =>
@@ -1482,10 +1633,11 @@ export async function findPrecedents(
     if (!process) return [];
   }
   const tokens = precedentQueryTokens(input.query);
-  const haystack = sql`lower(${memories.text} || ' ' || coalesce(${memories.path}, ''))`;
+  // NFKC on both sides: a decomposed `ç` (c + U+0327) and a composed one are the same word.
+  const haystack = sql`normalize(${memories.text} || ' ' || coalesce(${memories.path}, ''), NFKC)`;
   const score = tokens.length
     ? sql<number>`(${sql.join(
-        tokens.map((t) => sql`(case when strpos(${haystack}, ${t}) > 0 then 1 else 0 end)`),
+        tokens.map((t) => sql`(case when ${haystack} ~ ${anyCasePattern(t)} then 1 else 0 end)`),
         sql` + `,
       )})`
     : null;
