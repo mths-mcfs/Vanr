@@ -854,8 +854,10 @@ type Graph = { nodes: GraphNodeInput[]; edges: GraphEdgeInput[] };
 /** An editable GraphCanvas owned by a parent that applies every change, recording each one. */
 async function openEditor(initial: Graph) {
   const changes: Graph[] = [];
+  let setOutside: (graph: Graph) => void = () => {};
   function Owner() {
     const [graph, setGraph] = useState(initial);
+    setOutside = setGraph;
     return (
       <GraphCanvas
         ariaLabel="Process flow"
@@ -891,7 +893,8 @@ async function openEditor(initial: Graph) {
     if (el === null) throw new Error(`no handle ${handleId} on ${id}`);
     return el;
   };
-  return { view, user, region, changes, node, handle, last: () => changes.at(-1) };
+  const replace = (graph: Graph) => act(async () => setOutside(graph));
+  return { view, user, region, changes, node, handle, replace, last: () => changes.at(-1) };
 }
 
 const twoSteps = (): Graph => ({
@@ -1129,5 +1132,65 @@ describe("GraphCanvas editable mode", () => {
     editor.node("a").focus();
     await editor.user.keyboard("{Backspace}");
     expect(editor.last()?.nodes.map((node) => node.id)).toEqual(["c"]);
+  });
+
+  test("an outside change to the graph drops the undo and redo history instead of overwriting it", async () => {
+    const editor = await openEditor(twoSteps());
+    await editor.user.click(screen.getByRole("button", { name: "Agent task" }));
+    await editor.replace({
+      nodes: [
+        { id: "a", data: { title: "Renamed outside" } },
+        { id: "outside", data: { title: "Outside" } },
+      ],
+      edges: [],
+    });
+    expect(screen.getByRole("button", { name: "Undo" }).hasAttribute("disabled")).toBe(true);
+    editor.node("a").focus();
+    await editor.user.keyboard("{Control>}z{/Control}");
+    expect(editor.changes.length).toBe(1);
+  });
+
+  test("a connection whose start step is gone by release adds no edge", async () => {
+    const editor = await openEditor(twoSteps());
+    await editor.user.click(editor.handle("a", "source-right"));
+    await editor.replace({ nodes: twoSteps().nodes.slice(1), edges: [] });
+    await editor.user.click(editor.handle("b", "target-left"));
+    expect(editor.changes).toEqual([]);
+  });
+
+  test("Enter on a focused edge selects it, so Delete removes the edge and not the step selected before", async () => {
+    const editor = await openEditor({ ...twoSteps(), edges: [{ id: "e1", source: "a", target: "b" }] });
+    editor.node("a").focus();
+    await editor.user.keyboard("{Enter}");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const edge = svg.appendChild(document.createElementNS("http://www.w3.org/2000/svg", "g"));
+    edge.setAttribute("class", "react-flow__edge");
+    edge.setAttribute("data-id", "e1");
+    edge.setAttribute("tabindex", "0");
+    editor.region.querySelector(".react-flow")?.append(svg);
+    edge.focus();
+    await editor.user.keyboard("{Enter}{Delete}");
+    expect(editor.last()?.nodes.map((node) => node.id)).toEqual(["a", "b"]);
+    expect(editor.last()?.edges).toEqual([]);
+  });
+
+  test("typing in an input inside a shadow root never deletes or undoes", async () => {
+    const editor = await openEditor(twoSteps());
+    editor.node("a").focus();
+    await editor.user.keyboard("{Enter}");
+    const host = document.createElement("div");
+    editor.region.querySelector(".react-flow")?.append(host);
+    const field = host.attachShadow({ mode: "open" }).appendChild(document.createElement("input"));
+    // A browser retargets a shadow event to its host; only the composed path still names the input.
+    host.addEventListener("keydown", (event) => {
+      const path = [field, field.parentNode, ...event.composedPath()];
+      Object.defineProperty(event, "composedPath", { value: () => path });
+    });
+    for (const key of ["Backspace", "Delete"]) {
+      await act(async () => {
+        host.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, composed: true }));
+      });
+    }
+    expect(editor.changes).toEqual([]);
   });
 });

@@ -325,9 +325,10 @@ function nextNodePosition(nodes: readonly Node[], direction: GraphDirection): XY
     : { x: last.position.x, y: extent(last) + 64 };
 }
 
-function isTextEntry(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  return target.isContentEditable || target.closest("input, textarea, select") !== null;
+function isTextEntry(target: EventTarget): boolean {
+  return (
+    target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"))
+  );
 }
 
 function CardHandles({ connectable }: { connectable: boolean }) {
@@ -489,15 +490,18 @@ function EditToolbar({
   onRemove: () => void;
 }) {
   return (
-    <Panel position="top-left" className="work-graph__controls">
+    <Panel position="top-left" className="work-graph__controls work-graph__edit-controls">
       <div className="work-graph__toolbar" role="toolbar" aria-label={config.labels.toolbar}>
-        {showPalette &&
-          config.palette.map((item) => (
-            <Button key={item.kind} size="sm" variant="ghost" onClick={() => onAdd(item)}>
-              <Plus size={14} aria-hidden="true" />
-              {item.label}
-            </Button>
-          ))}
+        {showPalette && (
+          <div className="work-graph__palette">
+            {config.palette.map((item) => (
+              <Button key={item.kind} size="sm" variant="ghost" onClick={() => onAdd(item)}>
+                <Plus size={14} aria-hidden="true" />
+                {item.label}
+              </Button>
+            ))}
+          </div>
+        )}
         <Button
           size="sm"
           variant="ghost"
@@ -543,10 +547,20 @@ function GraphCanvasInner({
   const t = useMessages("work");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
-  const [history, setHistory] = useState<{ past: GraphSnapshot[]; future: GraphSnapshot[] }>({
-    past: [],
-    future: [],
-  });
+  const graphKey = useMemo(() => JSON.stringify({ nodes, edges }), [nodes, edges]);
+  const [history, setHistory] = useState<{
+    past: GraphSnapshot[];
+    future: GraphSnapshot[];
+    emitted: string;
+    seen: string;
+  }>({ past: [], future: [], emitted: graphKey, seen: graphKey });
+  if (history.seen !== graphKey) {
+    setHistory(
+      graphKey === history.emitted
+        ? { ...history, seen: graphKey }
+        : { past: [], future: [], emitted: graphKey, seen: graphKey },
+    );
+  }
   const graphRef = useRef<HTMLDivElement>(null);
 
   const isEditable = editable !== undefined;
@@ -563,6 +577,7 @@ function GraphCanvasInner({
 
   const [moved, setMoved] = useState({ from: flowNodes, at: NO_MOVES });
   const moves = moved.from === flowNodes ? moved.at : NO_MOVES;
+  const [measured, setMeasured] = useState<Record<string, Node["measured"]>>({});
 
   const shownNodes = useMemo(
     () =>
@@ -571,9 +586,10 @@ function GraphCanvasInner({
         : flowNodes.map((node) => ({
             ...node,
             position: moves.get(node.id) ?? node.position,
+            measured: measured[node.id],
             selected: node.id === selectedId,
           })),
-    [isEditable, flowNodes, moves, selectedId],
+    [isEditable, flowNodes, moves, measured, selectedId],
   );
   const shownEdges = useMemo(
     () =>
@@ -635,6 +651,13 @@ function GraphCanvasInner({
     if (event.key !== "Enter" && event.key !== " ") return;
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest("button, a, input, textarea, select") !== null) return;
+    const edgeId = target?.closest(".react-flow__edge[data-id]")?.getAttribute("data-id");
+    if (edgeId !== null && edgeId !== undefined) {
+      event.preventDefault();
+      setSelectedId(null);
+      setSelectedEdgeId(edgeId);
+      return;
+    }
     const nodeEl = target?.closest<HTMLElement>(".react-flow__node[data-id]") ?? null;
     const nodeId = nodeEl?.dataset.id;
     if (nodeId !== undefined && nodeId !== "") {
@@ -655,10 +678,12 @@ function GraphCanvasInner({
     };
   };
 
-  const commit = (before: GraphSnapshot, next: GraphSnapshot) => {
-    setHistory((past) => ({ past: [...past.past, before], future: [] }));
+  const emit = (next: GraphSnapshot, past: GraphSnapshot[], future: GraphSnapshot[]) => {
+    setHistory({ past, future, emitted: JSON.stringify(next), seen: history.seen });
     editable?.onGraphChange(next.nodes, next.edges);
   };
+
+  const commit = (before: GraphSnapshot, next: GraphSnapshot) => emit(next, [...history.past, before], []);
 
   const addNode = (item: GraphPaletteItem) => {
     const before = current();
@@ -667,8 +692,13 @@ function GraphCanvasInner({
     commit(before, { nodes: [...before.nodes, node], edges: before.edges });
   };
 
+  const linkable = ({ source, target }: { source: string; target: string }) =>
+    nodes.some((node) => node.id === source) &&
+    nodes.some((node) => node.id === target) &&
+    canConnect(edges, source, target);
+
   const connect = (connection: Connection) => {
-    if (!canConnect(edges, connection.source, connection.target)) return;
+    if (!linkable(connection)) return;
     const before = current();
     const sourceSide = handleSide(connection.sourceHandle, "source");
     const targetSide = handleSide(connection.targetHandle, "target");
@@ -683,6 +713,8 @@ function GraphCanvasInner({
   };
 
   const moveNodes = (changes: NodeChangeset<Node<GraphCardNodeData>>) => {
+    const sizes = changes.getByType("dimensions").map(({ id, dimensions }) => [id, dimensions]);
+    if (sizes.length > 0) setMeasured((known) => ({ ...known, ...Object.fromEntries(sizes) }));
     const positions = changes.getByType("position");
     if (positions.length === 0) return;
     const before = current();
@@ -728,19 +760,17 @@ function GraphCanvasInner({
   const undo = () => {
     const previous = history.past.at(-1);
     if (previous === undefined) return;
-    setHistory({ past: history.past.slice(0, -1), future: [current(), ...history.future] });
-    editable?.onGraphChange(previous.nodes, previous.edges);
+    emit(previous, history.past.slice(0, -1), [current(), ...history.future]);
   };
 
   const redo = () => {
     const [next, ...later] = history.future;
     if (next === undefined) return;
-    setHistory({ past: [...history.past, current()], future: later });
-    editable?.onGraphChange(next.nodes, next.edges);
+    emit(next, [...history.past, current()], later);
   };
 
   const handleEditKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (isTextEntry(event.target)) return;
+    if (event.nativeEvent.composedPath().some(isTextEntry)) return;
     const key = event.key.toLowerCase();
     const shortcut = event.metaKey || event.ctrlKey;
     if (shortcut && (key === "z" || key === "y")) {
@@ -790,7 +820,7 @@ function GraphCanvasInner({
             deleteKeyCode: null,
             onNodesChange: moveNodes,
             onConnect: connect,
-            isValidConnection: (connection) => canConnect(edges, connection.source, connection.target),
+            isValidConnection: linkable,
             onEdgeClick: (_, edge) => {
               setSelectedId(null);
               setSelectedEdgeId(edge.id);

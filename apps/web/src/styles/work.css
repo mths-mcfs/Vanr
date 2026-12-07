@@ -2838,6 +2838,23 @@
     color: var(--vr-fg-muted);
   }
 
+  .work-graph--editable .work-graph__edit-controls {
+    max-width: calc(100% - 10rem);
+  }
+
+  .work-graph--editable .work-graph__edit-controls .work-graph__toolbar {
+    display: flex;
+    max-width: 100%;
+  }
+
+  .work-graph--editable .work-graph__palette {
+    display: flex;
+    flex: 1 1 auto;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    overflow-x: auto;
+  }
+
   .work-graph--editable .work-graph__start {
     position: absolute;
     inset: 0;
@@ -2924,11 +2941,21 @@
 }
 
 .work-graph--editable .react-flow__handle.work-graph__handle.connectable {
-  width: 10px;
-  height: 10px;
+  width: 14px;
+  height: 14px;
   background-color: var(--vr-accent);
   cursor: crosshair;
   opacity: 0.45;
+}
+
+.work-graph--editable .react-flow__handle-right.target.work-graph__handle,
+.work-graph--editable .react-flow__handle-left.source.work-graph__handle {
+  top: 25%;
+}
+
+.work-graph--editable .react-flow__handle-bottom.target.work-graph__handle,
+.work-graph--editable .react-flow__handle-top.source.work-graph__handle {
+  left: 25%;
 }
 
 .work-graph--editable .react-flow__node:hover .react-flow__handle.work-graph__handle.connectable,
