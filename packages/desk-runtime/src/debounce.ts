@@ -1,7 +1,8 @@
 // Coalesces a burst of inbound messages per conversation into one turn. Every arrival bumps the
 // conversation's generation; an arrival while a turn is generating aborts that turn, and its messages
 // go into the next batch. A turn persists nothing until `fence` accepts its batch: the fence passes only
-// for the current generation, and once it passes the batch's messages count as answered.
+// for the current generation. The batch counts as answered only when its turn resolves; a turn that
+// fails, before or after the fence, leaves its messages pending for `retry` or the next arrival.
 import { createHash } from "node:crypto";
 
 export interface DebounceClock {
@@ -39,7 +40,7 @@ export interface DebounceOptions<T> {
   /** Longest a pending message waits for its turn to start, however long the burst. */
   maxWaitMs: number;
   run(batch: DebounceBatch<T>): Promise<void>;
-  /** A turn that failed while still current (a superseded turn's failure is expected and dropped). */
+  /** A turn that failed while still current; its messages stay pending (a superseded turn's failure is dropped). */
   onError?(err: unknown, batch: DebounceBatch<T>): void;
   clock?: DebounceClock;
 }
@@ -53,7 +54,6 @@ interface Running<T> {
 
 interface Lane<T> {
   pending: T[];
-  generation: number;
   /** When the oldest pending message arrived. */
   firstAt: number | null;
   timer: unknown;
@@ -62,14 +62,16 @@ interface Lane<T> {
   due: boolean;
 }
 
+/** The same conversation and message ids give the same key, in any order and across restarts. */
 export function batchIdempotencyKey(key: string, ids: readonly string[]): string {
-  const hash = createHash("sha256").update(key);
-  for (const id of ids) hash.update("\0").update(id);
-  return `desk-batch:${hash.digest("hex")}`;
+  const encoded = JSON.stringify([key, [...ids].sort()]);
+  return `desk-batch:${createHash("sha256").update(encoded).digest("hex")}`;
 }
 
 export class DebounceQueue<T extends { id: string }> {
   private readonly lanes = new Map<string, Lane<T>>();
+  /** Outlives idle lanes, so a conversation's generations only grow within this process. */
+  private readonly generations = new Map<string, number>();
   private readonly clock: DebounceClock;
 
   constructor(private readonly options: DebounceOptions<T>) {
@@ -80,18 +82,19 @@ export class DebounceQueue<T extends { id: string }> {
   push(key: string, item: T): boolean {
     let lane = this.lanes.get(key);
     if (!lane) {
-      lane = { pending: [], generation: 0, firstAt: null, timer: null, running: null, due: false };
+      lane = { pending: [], firstAt: null, timer: null, running: null, due: false };
       this.lanes.set(key, lane);
     }
     if (lane.pending.some((p) => p.id === item.id)) return false;
     lane.pending.push(item);
-    lane.generation++;
+    this.generations.set(key, this.generation(key) + 1);
     const now = this.clock.now();
     lane.firstAt ??= now;
     const running = lane.running;
     if (running && !running.committed)
       running.controller.abort(new StaleGenerationError(key, running.batch.generation));
     if (lane.timer !== null) this.clock.clearTimeout(lane.timer);
+    lane.due = false;
     const delay = Math.max(0, Math.min(this.options.quietMs, lane.firstAt + this.options.maxWaitMs - now));
     lane.timer = this.clock.setTimeout(() => {
       if (lane.timer === null) return;
@@ -110,14 +113,22 @@ export class DebounceQueue<T extends { id: string }> {
     const running = lane?.running;
     if (!lane || running?.batch !== batch) return false;
     if (running.committed) return true;
-    if (batch.signal.aborted || batch.generation !== lane.generation) return false;
+    if (batch.signal.aborted || batch.generation !== this.generation(batch.key)) return false;
     running.committed = true;
-    this.consume(lane, batch.items);
     return true;
   }
 
   generation(key: string): number {
-    return this.lanes.get(key)?.generation ?? 0;
+    return this.generations.get(key) ?? 0;
+  }
+
+  /** Starts a turn now for the messages a failed turn left pending. */
+  retry(key: string): void {
+    const lane = this.lanes.get(key);
+    if (!lane?.pending.length) return;
+    if (lane.timer !== null) this.clock.clearTimeout(lane.timer);
+    lane.timer = null;
+    this.start(key);
   }
 
   pending(key: string): readonly T[] {
@@ -161,7 +172,7 @@ export class DebounceQueue<T extends { id: string }> {
     const controller = new AbortController();
     const batch: DebounceBatch<T> = {
       key,
-      generation: lane.generation,
+      generation: this.generation(key),
       batchIdempotencyKey: batchIdempotencyKey(
         key,
         items.map((i) => i.id),
@@ -171,15 +182,19 @@ export class DebounceQueue<T extends { id: string }> {
     };
     const running: Running<T> = { batch, controller, committed: false, done: Promise.resolve() };
     lane.running = running;
-    running.done = this.options
-      .run(batch)
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted) this.options.onError?.(err, batch);
-      })
+    running.done = Promise.resolve()
+      .then(() => this.options.run(batch))
+      .then(
+        () => {
+          // Fenced and persisted, or finished current with nothing to say: the batch is answered.
+          if (running.committed || !controller.signal.aborted) this.consume(lane, items);
+        },
+        (err: unknown) => {
+          if (!controller.signal.aborted) this.options.onError?.(err, batch);
+        },
+      )
       .finally(() => {
         lane.running = null;
-        // A turn that ended current without fencing (nothing to say, or failed) still answered its batch.
-        if (!running.committed && !controller.signal.aborted) this.consume(lane, items);
         if (lane.due) this.start(key);
         else if (!lane.pending.length && lane.timer === null) this.lanes.delete(key);
       });

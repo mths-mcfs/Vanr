@@ -5,13 +5,38 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
 const src = join(root, "src");
-const transpiler = new Bun.Transpiler({ loader: "ts" });
+// Every module specifier in the source text, type-only ones included: `import`, `import type`,
+// `export ... from`, side-effect imports, `import("...")` calls and `import("...").Type` references.
+const SPECIFIER =
+  /\bfrom\s*["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)|\bimport\s+["']([^"']+)["']/g;
 
-function importsOf(file: string): string[] {
-  return transpiler.scan(readFileSync(file, "utf8")).imports.map((i) => i.path);
+function specifiersIn(source: string): string[] {
+  return [...source.matchAll(SPECIFIER)].map((m) => (m[1] ?? m[2] ?? m[3]) as string);
 }
 
+const importsOf = (file: string) => specifiersIn(readFileSync(file, "utf8"));
+
 describe("the package boundary", () => {
+  test("the scanner sees type-only, re-exported, side-effect and dynamic specifiers", () => {
+    expect(
+      specifiersIn(`
+        import type { Db } from "@vanr/engine/db";
+        export type T = import("@vanr/engine/db").Db;
+        export { x } from "../../apps/server/src/runtime/runtime";
+        import "@vanr/runner";
+        const m = await import("apps/runner/src/jobs");
+        import * as D from "@vanr/engine/db";
+      `),
+    ).toEqual([
+      "@vanr/engine/db",
+      "@vanr/engine/db",
+      "../../apps/server/src/runtime/runtime",
+      "@vanr/runner",
+      "apps/runner/src/jobs",
+      "@vanr/engine/db",
+    ]);
+  });
+
   const files = readdirSync(src, { recursive: true, encoding: "utf8" })
     .filter((f) => f.endsWith(".ts"))
     .map((f) => join(src, f));

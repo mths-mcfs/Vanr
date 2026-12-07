@@ -377,3 +377,74 @@ describe("the cache lifetime of the prefix", () => {
     }
   });
 });
+
+describe("a stream cut short", () => {
+  test("an abort after message_start keeps the usage the API already reported, 1 h cache writes included", async () => {
+    const reported = {
+      input_tokens: 17,
+      output_tokens: 1,
+      cache_creation_input_tokens: 1200,
+      cache_creation: { ephemeral_1h_input_tokens: 1200 },
+    };
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          model: "claude-haiku-5-5",
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: reported,
+        },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Part of a reply" } },
+    ];
+    const fakeFetch = (async (_url: unknown, init?: RequestInit) =>
+      new Response(
+        new ReadableStream({
+          start(stream) {
+            stream.enqueue(
+              new TextEncoder().encode(
+                events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""),
+              ),
+            );
+            init?.signal?.addEventListener(
+              "abort",
+              () => stream.error(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      )) as unknown as typeof fetch;
+    const controller = new AbortController();
+    const stream = anthropicProvider("sk-test", { fetch: fakeFetch }).stream({
+      model: "claude-haiku-5-5",
+      system: "s",
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      tools: [],
+      maxTokens: 100,
+      signal: controller.signal,
+      cacheTtl: "1h",
+    });
+    const err = await (async () => {
+      for await (const event of stream)
+        if (event.type === "text") controller.abort(new Error("newer inbound"));
+    })().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ModelError);
+    expect((err as ModelError).usage).toEqual({
+      inputTokens: 17,
+      cachedTokens: 0,
+      cacheWriteTokens: 1200,
+      cacheWrite1hTokens: 1200,
+      outputTokens: 1,
+    });
+  });
+});

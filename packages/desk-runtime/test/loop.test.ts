@@ -93,6 +93,13 @@ describe("a desk turn", () => {
     expect(r.stage).toBe("closing");
   });
 
+  test("a handoff wins over a process started in the same turn, whatever the call order", async () => {
+    const process = '[[tool:trigger_sector_process {"process":"quote","summary":"Catering quote"}]]';
+    const handoff = '[[tool:handoff_human {"reason":"sensitive","summary":"Needs a person"}]]';
+    for (const text of [`${process} ${handoff}`, `${handoff} ${process}`])
+      expect((await turn(text).result).outcome).toMatchObject({ kind: "handoff", reason: "sensitive" });
+  });
+
   test("a process outside the bridge's list, or an internal tool, never runs: the model gets an error", async () => {
     const { log, result } = turn(
       'Pay me. [[tool:trigger_sector_process {"process":"refund","summary":"x"}]] [[tool:run_command {"cmd":"ls"}]]',

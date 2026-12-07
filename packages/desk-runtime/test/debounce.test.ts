@@ -150,29 +150,114 @@ describe("the debounce queue", () => {
     expect(h.started[0]?.batchIdempotencyKey).not.toBe(h.started[1]?.batchIdempotencyKey);
   });
 
-  test("a turn that fails while current answers its batch; the error goes to onError", async () => {
+  test("a failed turn, or a persist that fails after the fence, keeps its batch for a retry under the same key", async () => {
     const { clock, advance } = manualClock();
     const errors: unknown[] = [];
-    const queue = new DebounceQueue<Msg>({
+    const keys: string[] = [];
+    const saved: string[][] = [];
+    const failures = ["model down", "insert failed"];
+    const queue: DebounceQueue<Msg> = new DebounceQueue<Msg>({
       quietMs: 10,
       maxWaitMs: 100,
       clock,
-      run: async () => {
-        throw new Error("model down");
+      run: async (batch) => {
+        keys.push(batch.batchIdempotencyKey);
+        const failure = failures.shift();
+        if (failure === "model down") throw new Error(failure);
+        if (!queue.fence(batch)) return;
+        if (failure) throw new Error(failure);
+        saved.push(batch.items.map((i) => i.id));
       },
       onError: (err) => errors.push(err),
     });
     queue.push("conv", msg("m1"));
     await advance(10);
     await queue.idle();
-    expect(errors).toHaveLength(1);
+    expect(queue.pending("conv").map((i) => i.id)).toEqual(["m1"]);
+    queue.retry("conv");
+    await queue.idle();
+    expect(queue.pending("conv").map((i) => i.id)).toEqual(["m1"]);
+    queue.retry("conv");
+    await queue.idle();
+    expect(errors.map((e) => (e as Error).message)).toEqual(["model down", "insert failed"]);
+    expect(saved).toEqual([["m1"]]);
+    expect(new Set(keys)).toEqual(new Set([batchIdempotencyKey("conv", ["m1"])]));
     expect(queue.pending("conv")).toEqual([]);
   });
 
-  test("the idempotency key depends only on the conversation and the message ids", () => {
-    expect(batchIdempotencyKey("c", ["a", "b"])).toBe(batchIdempotencyKey("c", ["a", "b"]));
+  test("a callback that throws before returning its promise goes to onError like a rejection", async () => {
+    const { clock, advance } = manualClock();
+    const errors: unknown[] = [];
+    const queue = new DebounceQueue<Msg>({
+      quietMs: 10,
+      maxWaitMs: 100,
+      clock,
+      run: () => {
+        throw new Error("threw synchronously");
+      },
+      onError: (err) => errors.push(err),
+    });
+    queue.push("conv", msg("m1"));
+    await advance(10);
+    await queue.idle();
+    expect(errors.map((e) => (e as Error).message)).toEqual(["threw synchronously"]);
+    expect(queue.pending("conv").map((i) => i.id)).toEqual(["m1"]);
+  });
+
+  test("generations keep growing across quiet periods, after the conversation went idle", async () => {
+    const h = harness(10, 100);
+    for (const id of ["a", "b", "c"]) {
+      h.queue.push("conv", msg(id));
+      await h.advance(10);
+      await h.finishTurn();
+    }
+    expect(h.started.map((b) => b.generation)).toEqual([1, 2, 3]);
+    expect(h.queue.generation("conv")).toBe(3);
+  });
+
+  test("a turn that came due during a persist waits for a new quiet window after a newer arrival", async () => {
+    const { clock, advance } = manualClock();
+    const runs: { at: number; ids: string[] }[] = [];
+    let now = 0;
+    let unblock: () => void = () => {};
+    const queue: DebounceQueue<Msg> = new DebounceQueue<Msg>({
+      quietMs: 10,
+      maxWaitMs: 80,
+      clock,
+      run: async (batch) => {
+        runs.push({ at: clock.now(), ids: batch.items.map((i) => i.id) });
+        queue.fence(batch);
+        if (runs.length === 1) await new Promise<void>((resolve) => (unblock = resolve));
+      },
+    });
+    const at = async (t: number) => {
+      await advance(t - now);
+      now = t;
+    };
+    queue.push("conv", msg("a"));
+    await at(40);
+    queue.push("conv", msg("b"));
+    await at(50);
+    queue.push("conv", msg("c"));
+    await at(51);
+    unblock();
+    await queue.idle();
+    await at(55);
+    queue.push("conv", msg("d"));
+    await at(65);
+    await queue.idle();
+    expect(runs).toEqual([
+      { at: 10, ids: ["a"] },
+      { at: 65, ids: ["b", "c", "d"] },
+    ]);
+  });
+
+  test("the idempotency key depends only on the conversation and the set of message ids", () => {
+    expect(batchIdempotencyKey("c", ["a", "b"])).toBe(batchIdempotencyKey("c", ["b", "a"]));
     expect(batchIdempotencyKey("c", ["a", "b"])).not.toBe(batchIdempotencyKey("c", ["ab"]));
+    expect(batchIdempotencyKey("c", ["a\0b"])).not.toBe(batchIdempotencyKey("c", ["a", "b"]));
     expect(batchIdempotencyKey("c", ["a"])).not.toBe(batchIdempotencyKey("d", ["a"]));
+    expect(batchIdempotencyKey("c\0a", [])).not.toBe(batchIdempotencyKey("c", ["a"]));
   });
 
   test("close aborts unfenced turns and stops the timers", async () => {

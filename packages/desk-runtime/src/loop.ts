@@ -177,11 +177,12 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
         leadFields[call.field] = call.value;
         stage = advance(stage, "lead_field");
       }
-    const terminal = calls.find(
-      (c): c is { id: string; call: Terminal } =>
-        c.call.tool === "handoff_human" || c.call.tool === "trigger_sector_process",
-    );
-    if (terminal) return finish(outcomeOf(terminal.call, text));
+    // A request for a person wins over a process started in the same turn, whatever the call order.
+    const parsed = calls.map((c) => c.call);
+    const terminal =
+      parsed.find((c): c is Terminal => c.tool === "handoff_human") ??
+      parsed.find((c): c is Terminal => c.tool === "trigger_sector_process");
+    if (terminal) return finish(outcomeOf(terminal, text));
 
     const results: ModelContent[] = [];
     for (const { id, call } of calls) {

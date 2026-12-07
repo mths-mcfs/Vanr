@@ -48,9 +48,12 @@ const RULES = [
 
 /**
  * The same input always compiles to the same bytes, so the cache keeps hitting. A FAQ that does not fit
- * is refused instead of cut: a truncated FAQ answers wrong without anyone noticing.
+ * is refused instead of cut: a truncated FAQ answers wrong without anyone noticing. `limit` can only
+ * lower the ceiling, never raise it past `MAX_PREFIX_TOKENS`.
  */
 export function compilePrefix(input: DeskPrefixInput, limit = MAX_PREFIX_TOKENS): CompiledPrefix {
+  if (!Number.isFinite(limit) || limit <= 0) throw new RangeError(`Invalid prefix limit: ${limit}`);
+  const ceiling = Math.min(limit, MAX_PREFIX_TOKENS);
   const faq = input.faq
     .map((e) => ({ q: clean(e.question), a: clean(e.answer) }))
     .filter((e) => e.q && e.a)
@@ -69,6 +72,6 @@ export function compilePrefix(input: DeskPrefixInput, limit = MAX_PREFIX_TOKENS)
     .filter(Boolean)
     .join("\n\n");
   const tokens = prefixTokens(system);
-  if (tokens > limit) throw new PrefixTooLargeError(tokens, limit);
+  if (tokens > ceiling) throw new PrefixTooLargeError(tokens, ceiling);
   return { system, tokens, cacheTtl: "1h" };
 }
