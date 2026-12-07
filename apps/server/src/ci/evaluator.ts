@@ -98,11 +98,13 @@ export interface OfficialPolicy extends ReviewPolicy {
 export interface BusinessCIPorts {
   /** The ids among `sectorIds` that are sectors of the workspace. */
   sectorsIn(input: { workspaceId: string; sectorIds: readonly string[] }): Promise<Set<string>>;
-  /** Official policy pages of the workspace and of these sectors, each with whether `actor` reads it. */
+  /** Official policy pages of the workspace and of these sectors, each with whether `actor` (and `actingFor`) reads it. */
   policies(input: {
     workspaceId: string;
     sectorIds: readonly string[];
     actor: ActorRef;
+    /** Person the agent is acting for; when set on an agent actor, both must read a restricted page. */
+    actingFor?: string | null;
   }): Promise<OfficialPolicy[]>;
   /** The figures the queries name, from Bases these sectors may read; one it can't read is left out. */
   baseFacts(input: {
@@ -133,6 +135,8 @@ export interface BusinessCIInput {
   baseQueries?: readonly BaseFactQuery[];
   /** Who the check runs for: Base filters on "me" read it, and what it may read of restricted policies. */
   actor: ActorRef;
+  /** Person the actor is acting for (agent runs on a person's behalf); restricted policies intersect both. */
+  actingFor?: string | null;
   at: Date;
   estimateUsd?: number;
   /** Stage 3's speakers by sector id; a sector without one speaks through the product model. */
@@ -231,6 +235,23 @@ export const RESTRICTED_POLICY_TEXT: Record<BusinessCIOutcome, string> = {
   gap_criterion: "A restricted official policy leaves this action undecided",
 };
 
+const boundModelIds = new WeakMap<BusinessCIPorts["model"], string>();
+
+/**
+ * Resolved model identity for the semantic review cache key: an explicit `ports.modelId` when supplied,
+ * otherwise a per-function identity tied to `ports.model` so rebinding a different model on a shared cache
+ * never reuses the previous model's verdicts.
+ */
+function resolvedModelId(ports: Pick<BusinessCIPorts, "model" | "modelId">): string {
+  if (ports.modelId != null && ports.modelId !== "") return ports.modelId;
+  let id = boundModelIds.get(ports.model);
+  if (!id) {
+    id = `bound:${crypto.randomUUID()}`;
+    boundModelIds.set(ports.model, id);
+  }
+  return id;
+}
+
 /**
  * Runs Business CI on one action. Stage 1 never calls a model; any outcome but `approved` returns there, since a
  * later stage can't make a verdict better. Stage 2 runs on every approved stage 1, and stage 3 on an approved
@@ -250,9 +271,11 @@ export async function evaluateBusinessCI(
     workspaceId,
     sectorIds: involved.filter((id) => known.has(id)),
     actor: input.actor,
+    actingFor: input.actingFor ?? null,
   });
   const restricted = new Set(policies.filter((p) => !p.readable).map((p) => p.id));
   const shown = policies.map((p) => ({ id: p.id, spec: p.spec }));
+  const modelId = resolvedModelId(ports);
   const review = (
     precedents: BusinessCIReviewInput["precedents"],
     baseFacts = {},
@@ -260,7 +283,7 @@ export async function evaluateBusinessCI(
     workspaceId,
     sectorId: input.sectorId,
     affectedSectorIds,
-    modelId: ports.modelId ?? null,
+    modelId,
     policies,
     precedents,
     baseFacts,
@@ -467,7 +490,7 @@ export function sectorsIn(db: Db): BusinessCIPorts["sectorsIn"] {
  * `readable` says whether `actor` reads it (`canReadPage`, the wiki's own rule).
  */
 export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
-  return async ({ workspaceId, sectorIds, actor }) => {
+  return async ({ workspaceId, sectorIds, actor, actingFor }) => {
     const scope = sectorIds.length
       ? or(isNull(knowledgePages.sectorId), inArray(knowledgePages.sectorId, [...sectorIds]))
       : isNull(knowledgePages.sectorId);
@@ -491,7 +514,10 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
         ),
       )
       .orderBy(asc(knowledgePages.id));
-    const viewer = viewerOfActor(workspaceId, actor);
+    const viewer =
+      actor.type === "agent" && actingFor
+        ? { workspaceId, agentId: actor.id, userId: actingFor }
+        : viewerOfActor(workspaceId, actor);
     const out: OfficialPolicy[] = [];
     for (const { access, ...r } of rows)
       out.push({
@@ -595,14 +621,19 @@ export function liveBaseFacts(db: Db): BusinessCIPorts["baseFacts"] {
   };
 }
 
-/** The ports over `db`, with the caller's model. One cache per call of this: keep the ports to keep the cache. */
+/**
+ * The ports over `db`, with the caller's model. One cache per call by default; when a caller shares a cache
+ * across `businessCIPorts` calls without passing `modelId`, each call gets its own bound identity so rebinding
+ * the model never reuses verdicts from another model.
+ */
 export function businessCIPorts(
   db: Db,
   model: BusinessCIPorts["model"],
   opts: { cache?: BusinessCIReviewCache; modelId?: string | null } = {},
 ): BusinessCIPorts {
+  const modelId = opts.modelId != null && opts.modelId !== "" ? opts.modelId : `bound:${crypto.randomUUID()}`;
   return {
-    modelId: opts.modelId ?? null,
+    modelId,
     sectorsIn: sectorsIn(db),
     policies: officialPolicies(db),
     baseFacts: liveBaseFacts(db),

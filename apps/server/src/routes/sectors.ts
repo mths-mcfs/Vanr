@@ -154,14 +154,19 @@ export function registerSectors(app: Hono<AppEnv>) {
   app.put(`${SECTOR}/members/:userId`, async (c) => {
     const a = await access(c);
     const { role } = await readJson(c, z.object({ role: z.enum(["lead", "member"]) }).strict());
-    const { db, now } = c.get("deps");
-    const row = await setSectorMember(db, a, { userId: param(c, "userId"), role, at: now() });
+    const { db, now, wikiLive } = c.get("deps");
+    const targetUserId = param(c, "userId");
+    const row = await setSectorMember(db, a, { userId: targetUserId, role, at: now() });
+    await wikiLive.recheckUser(a.sector.workspaceId, targetUserId);
     return c.json({ member: toSectorMember(row) });
   });
 
   app.delete(`${SECTOR}/members/:userId`, async (c) => {
     const a = await access(c);
-    await removeSectorMember(c.get("deps").db, a, param(c, "userId"));
+    const { db, wikiLive } = c.get("deps");
+    const targetUserId = param(c, "userId");
+    await removeSectorMember(db, a, targetUserId);
+    await wikiLive.recheckUser(a.sector.workspaceId, targetUserId);
     return c.body(null, 204);
   });
 

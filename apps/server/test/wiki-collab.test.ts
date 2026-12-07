@@ -589,4 +589,58 @@ describe("the live session without a test in the origin", () => {
     },
     SERVER_TEST_MS * 2,
   );
+
+  test("promoting a policy closes an open member write tab and drops unpublished member edits", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Discount policy",
+      body: "No discount above 10%.",
+    });
+    const metaRes = await ana.browser.fetch(
+      `${server.url}/api/v1/workspaces/${workspaceId}/wiki/pages/${page.slug}/meta`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ docKind: "policy", parentVersion: page.version }),
+      },
+    );
+    expect(metaRes.status).toBe(200);
+    const meta = (await metaRes.json()) as { version: number };
+
+    const name = `wiki/${workspaceId}/${page.slug}`;
+    const b = connect(server, beto.browser, workspaceId, name);
+    await b.synced;
+    const memberCloseCodes: number[] = [];
+    b.provider.on("close", ({ event }: { event: { code?: number } }) => {
+      if (typeof event?.code === "number") memberCloseCodes.push(event.code);
+    });
+    await b.edit((md) => md.replace("10%", "90%"));
+    await until(async () => (await docRow(page.slug, workspaceId))?.dirty === true);
+
+    const promoteRes = await ana.browser.fetch(
+      `${server.url}/api/v1/workspaces/${workspaceId}/wiki/pages/${page.slug}/promote`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ parentVersion: meta.version }),
+      },
+    );
+    expect(promoteRes.status).toBe(200);
+    await until(() => memberCloseCodes.length > 0);
+    expect(memberCloseCodes[0]).toBe(4409);
+    b.close();
+
+    // Admin opens the promoted policy, appends a review note, and publishes: member's "90%" must never appear.
+    const a = connect(server, ana.browser, workspaceId, name);
+    await a.synced;
+    await until(async () => (await a.md()).includes("10%"));
+    expect(await a.md()).not.toContain("90%");
+    await a.edit((md) => `${md}\n\nReviewed.`);
+    await until(async () => (await docRow(page.slug, workspaceId))?.dirty === true);
+    const published = await ana.api.wiki.publishWikiPageDraft(workspaceId, page.slug);
+    expect(published.body).toContain("No discount above 10%.");
+    expect(published.body).toContain("Reviewed.");
+    expect(published.body).not.toContain("90%");
+    a.close();
+  });
 });

@@ -1102,13 +1102,18 @@ for (const target of targets) {
             ? answer("blocked", "CONFIDENTIAL Initech acquisition terms.", ["pol_secret"])
             : answer("blocked", "pol_secret says CONFIDENTIAL Initech.", ["pol_secret"]),
       }));
-      const check = (actor: { type: "person" | "agent"; id: string }, facts: Record<string, number>) =>
+      const check = (
+        actor: { type: "person" | "agent"; id: string },
+        facts: Record<string, number>,
+        actingFor?: string,
+      ) =>
         evaluateBusinessCI(
           ports,
           input({
             workspaceId: "w1",
             sectorId: "sec_hr",
             actor,
+            actingFor,
             baseQueries: [floorQuery("db_hr")],
             action: { ...discount, facts },
           }),
@@ -1132,19 +1137,98 @@ for (const target of targets) {
         ]);
         expect([leaks(model), leaks(toContractVerdict(model))]).toEqual([[], []]);
       }
-      for (const actor of [
-        { type: "person" as const, id: "u_boss" },
-        { type: "agent" as const, id: "agt_boss" },
-      ]) {
-        const rule = await check(actor, { discount_pct: 10, margin_pct: 22 });
+      // An agent that can read the page acting for a member who cannot still gets the redacted verdict.
+      const actingRule = await check(
+        { type: "agent", id: "agt_boss" },
+        { discount_pct: 10, margin_pct: 22 },
+        by.id,
+      );
+      expect(actingRule.verdict.outcome).toBe("blocked");
+      expect([leaks(actingRule), leaks(toContractVerdict(actingRule))]).toEqual([[], []]);
+      const actingModel = await check(
+        { type: "agent", id: "agt_boss" },
+        { discount_pct: 3, margin_pct: 22 },
+        by.id,
+      );
+      expect(actingModel.strongestObjection).toBe("Blocked by a restricted official policy");
+      expect([leaks(actingModel), leaks(toContractVerdict(actingModel))]).toEqual([[], []]);
+      for (const [actor, actingFor] of [
+        [{ type: "person" as const, id: "u_boss" }, undefined],
+        [{ type: "agent" as const, id: "agt_boss" }, undefined],
+        [{ type: "agent" as const, id: "agt_boss" }, "u_boss"],
+      ] as const) {
+        const rule = await check(actor, { discount_pct: 10, margin_pct: 22 }, actingFor);
         expect(toContractVerdict(rule).findings).toContainEqual({
           source: "pol_secret#initech-cap",
           text: "CONFIDENTIAL Initech cap",
         });
-        expect((await check(actor, { discount_pct: 3, margin_pct: 22 })).strongestObjection).toBe(
+        expect((await check(actor, { discount_pct: 3, margin_pct: 22 }, actingFor)).strongestObjection).toBe(
           "CONFIDENTIAL Initech acquisition terms.",
         );
       }
+    });
+
+    test("sharing a cache without modelId misses on rebound models and Stage 3 keeps escaped sector names whole", async () => {
+      const longName = "Research & Development <Core> Operations & Strategy & Governance Sector A & B";
+      expect(longName.length).toBeLessThanOrEqual(80);
+      await db
+        .insert(schema.sectors)
+        .values({ id: "sec_long", workspaceId: "w1", name: longName, slug: "long-sec" });
+      await page({
+        id: "pol_long",
+        sectorId: "sec_long",
+        title: "Long sector policy",
+        body: "Review all K2 actions carefully.",
+        policySpec: null,
+      });
+      const shared = new BusinessCIReviewCache();
+      let callsA = 0;
+      let callsB = 0;
+      const seenPrompts: string[] = [];
+      const portsA = businessCIPorts(
+        db,
+        async (call) => {
+          callsA++;
+          if (call.stage === "debate") seenPrompts.push(call.prompt);
+          return { ok: true, text: answer("approved", "ok", ["pol_long"]) };
+        },
+        { cache: shared },
+      );
+      const portsB = businessCIPorts(
+        db,
+        async () => {
+          callsB++;
+          return { ok: true, text: answer("blocked", "rebound model blocked", ["pol_long"]) };
+        },
+        { cache: shared },
+      );
+      const k2Action: BusinessCIAction = {
+        ...discount,
+        tool: "crm_send",
+        effect: "K2",
+        destination: { kind: "external", target: "crm.example", allowed: true },
+      };
+      const first = await evaluateBusinessCI(
+        portsA,
+        input({ workspaceId: "w1", sectorId: "sec_long", action: k2Action }),
+      );
+      expect([first.verdict.outcome, first.cached, callsA]).toEqual(["approved", false, 2]);
+      expect(seenPrompts[0]).toContain(
+        "Research &amp; Development &lt;Core&gt; Operations &amp; Strategy &amp; Governance Sector A &amp; B",
+      );
+      expect(seenPrompts[0]).not.toContain("…");
+      // Same ports hit Stage 2 cache.
+      const repeat = await evaluateBusinessCI(
+        portsA,
+        input({ workspaceId: "w1", sectorId: "sec_long", action: k2Action }),
+      );
+      expect([repeat.cached, callsA]).toEqual([true, 3]);
+      // Rebound model on the same shared cache without modelId must miss and call portsB.
+      const rebound = await evaluateBusinessCI(
+        portsB,
+        input({ workspaceId: "w1", sectorId: "sec_long", action: k2Action }),
+      );
+      expect([rebound.verdict.outcome, rebound.cached, callsB]).toEqual(["blocked", false, 1]);
     });
 
     test("a paused sector stops the check before any call", async () => {

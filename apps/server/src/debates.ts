@@ -2737,7 +2737,7 @@ export function verificationPrompt(sectorName: string, material: HeadlessVerific
     (m) =>
       `<material label="${escapeData(m.label.trim()).replaceAll('"', "&quot;")}">\n${escapeData(m.text.trim())}\n</material>`,
   );
-  return `You speak for the sector "${asData(sectorName, NAME_CHARS)}".\n\n${blocks.join("\n\n")}`;
+  return `You speak for the sector "${escapeData(sectorName.trim())}".\n\n${blocks.join("\n\n")}`;
 }
 
 /** The sector's name when the seat may speak (its sector in the workspace, its agent granted there), else why not. */

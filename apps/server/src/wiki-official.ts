@@ -207,6 +207,12 @@ export async function patchMeta(
     return page;
   });
   if (versioned) await afterWrite(deps, result, "api");
+  if (
+    (doc.docKind !== undefined && doc.docKind !== row.docKind) ||
+    (doc.docStatus !== undefined && doc.docStatus !== row.docStatus) ||
+    (doc.sectorId !== undefined && doc.sectorId !== row.sectorId)
+  )
+    await deps.wikiLive.recheckPage(result);
   return result;
 }
 
@@ -323,6 +329,7 @@ export async function promotePage(
     return updated;
   });
   await afterWrite(deps, page, "api");
+  await deps.wikiLive.recheckPage(page);
   return { outcome: "promoted", report, exception: blocked, page };
 }
 
@@ -479,9 +486,14 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
         row = saved.row;
       }
       const written = row;
+      const recheckLive =
+        doc.docKind !== undefined || doc.docStatus !== undefined || doc.sectorId !== undefined;
       return {
         value: { pageId: written.id, version: written.version },
-        afterCommit: () => afterWrite(deps, written, "api"),
+        afterCommit: async () => {
+          await afterWrite(deps, written, "api");
+          if (recheckLive) await deps.wikiLive.recheckPage(written);
+        },
       };
     },
   };
