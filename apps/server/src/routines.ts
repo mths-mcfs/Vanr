@@ -4,12 +4,20 @@
 // an edit can wait as a draft, and a test run runs it with every write turned into "would do".
 //
 // Executing reaches the runtime by the target: a document asks for a text (`complete`), a conversation runs the
-// agent (`runFor`); a debate only opens one (its turns are the debate's own).
+// agent (`runFor`); a debate only opens one (its turns are the debate's own); a process target starts a durable
+// process run through the `ProcessLaunchPort` the server binds (`bindRoutineProcessLaunch`). A routine can belong
+// to a sector: the sector's pause stops it. Domain events reach routines through `handleDomainEventForRoutines`.
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import {
   type ActorRef,
   can,
+  type DomainEvent,
+  type ProcessLaunchInput,
+  type ProcessLaunchPort,
+  type ProcessLaunchResult,
+  type ProcessRoutineTarget,
   type RecurrenceRule,
+  type Role,
   type Routine,
   type RoutineContent,
   type RoutineDraft,
@@ -21,6 +29,7 @@ import {
   type RoutineTrigger,
   type RoutineVersion,
   type RoutineWouldDo,
+  type SectorMemberRole,
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { canonicalJson } from "@vanr/engine/effects";
@@ -59,7 +68,7 @@ import {
   partitionPendingWorkflows,
   trackDurableWorkflow,
 } from "./durable";
-import { HttpError, notFound } from "./http";
+import { forbidden, HttpError, notFound } from "./http";
 import { addressOrDomain } from "./integrations/mail-rules";
 import { log } from "./logger";
 import { ensureThread, postMessage } from "./messages";
@@ -68,7 +77,20 @@ import { readableRuns } from "./run-access";
 import { PERSONAL_PLAN_TEXT, withPlanOwner } from "./runners/plans";
 import type { RunLimits } from "./runtime/runtime";
 
-const { routines, routineExecutions, routineVersions, agents, messages, runs, mailConnections } = schema;
+const {
+  routines,
+  routineExecutions,
+  routineVersions,
+  agents,
+  messages,
+  runs,
+  mailConnections,
+  members,
+  sectors,
+  sectorMembers,
+  processes,
+  processRuns,
+} = schema;
 export type RoutineRow = typeof routines.$inferSelect;
 type ExecutionRow = typeof routineExecutions.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -84,6 +106,11 @@ export const SERIES_ENDED = "ended";
  * a debate that concludes (`debates.ts`) and an issue created (routes/issues, a later slice).
  */
 export const ROUTINE_EVENTS = ["issue.created", "debate.concluded"] as const;
+/**
+ * A domain event type an event trigger may name (`<area>.<what happened>`: `base.row_created`,
+ * `knowledge.premise_challenged`). The two above are its oldest ones; `handleDomainEventForRoutines` delivers any.
+ */
+export const EVENT_TYPE = /^[a-z][a-z0-9_]{0,39}(\.[a-z][a-z0-9_]{0,39}){1,3}$/;
 const RECENT = 14;
 
 /** The default rules of a routine (whatever the routine didn't set). */
@@ -162,7 +189,7 @@ export const triggerSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("event"),
-      event: z.enum(ROUTINE_EVENTS),
+      event: z.string().max(120).regex(EVENT_TYPE),
       filter: z
         .object({
           authors: z
@@ -203,6 +230,65 @@ export const targetSchema = z.discriminatedUnion("kind", [
   }),
   z.object({ kind: z.literal("conversation") }),
 ]) satisfies z.ZodType<RoutineTarget>;
+
+/** Path segments that would reach an object's prototype: never read, never written. */
+export const FORBIDDEN_SEGMENTS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+/** A run input's field name. */
+const INPUT_FIELD = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+/** One step of a path into the fire's payload: a key or an array index. */
+const PATH_SEGMENT = /^[A-Za-z0-9_-]{1,64}$/;
+export const MAPPING_MAX_FIELDS = 50;
+export const MAPPING_MAX_DEPTH = 12;
+
+const safeName = (s: string) => !FORBIDDEN_SEGMENTS.has(s);
+const isPlainObject = (v: unknown): v is Record<string, unknown> => {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+
+const mappingPath = z
+  .string()
+  .max(400)
+  .refine((path) => {
+    const parts = path.split(".");
+    return parts.length <= MAPPING_MAX_DEPTH && parts.every((p) => PATH_SEGMENT.test(p) && safeName(p));
+  }, "Invalid input path");
+
+export const processTargetSchema = z
+  .object({
+    kind: z.literal("process"),
+    processId: z.string().min(1).max(80),
+    // Checked on the raw object too: the record itself would drop an own `__proto__` key without a word.
+    inputMapping: z
+      .custom<Record<string, unknown>>(
+        (raw) =>
+          isPlainObject(raw) &&
+          Object.keys(raw).length <= MAPPING_MAX_FIELDS &&
+          Object.keys(raw).every(safeName),
+        "Invalid input mapping",
+      )
+      .pipe(z.record(z.string().regex(INPUT_FIELD), mappingPath)),
+  })
+  .strict() satisfies z.ZodType<ProcessRoutineTarget>;
+
+/**
+ * A routine's target as it is stored and run: the contract's union plus the process target, which joins
+ * `RoutineTarget` in C0 together with every caller that switches on it (P2). Until then no route writes one, and
+ * `targetOf` keeps reading the narrower union for the callers outside this module.
+ */
+export type StoredTarget = RoutineTarget | ProcessRoutineTarget;
+export type StoredContent = Omit<RoutineContent, "target"> & { target: StoredTarget };
+export type StoredDraft = Omit<RoutineDraft, "target"> & { target: StoredTarget };
+
+export const storedTargetSchema = z.union([targetSchema, processTargetSchema]);
+
+/**
+ * The value as the contract's types carry it. A process target goes out as it is stored, under the narrower type,
+ * until C0 widens the union (P2); nothing writes one before that.
+ */
+const contractView = <T extends { target: StoredTarget }>(v: T) =>
+  v as unknown as Omit<T, "target"> & { target: RoutineTarget };
 
 /** Only one per routine (`nextFireAt` is its). */
 export const isTimed = (t: RoutineTrigger): t is Extract<RoutineTrigger, { kind: "schedule" | "once" }> =>
@@ -257,9 +343,16 @@ export const emailTrigger = (list: RoutineTrigger[]) =>
   list.find((t): t is Extract<RoutineTrigger, { kind: "email" }> => t.kind === "email") ?? null;
 export const hasWebhook = (list: RoutineTrigger[]) => list.some((t) => t.kind === "webhook");
 
-/** The saved target, read through its schema. */
+/** The saved target, read through its schema (the contract's union: a process target is invalid here, see P2). */
 export function targetOf(row: Pick<RoutineRow, "id" | "target">): RoutineTarget {
   const parsed = targetSchema.safeParse(row.target);
+  if (!parsed.success) throw new Error(`routine ${row.id} has an invalid target`);
+  return parsed.data;
+}
+
+/** The saved target with the process target too: what this module runs. */
+export function storedTargetOf(row: Pick<RoutineRow, "id" | "target">): StoredTarget {
+  const parsed = storedTargetSchema.safeParse(row.target);
   if (!parsed.success) throw new Error(`routine ${row.id} has an invalid target`);
   return parsed.data;
 }
@@ -408,21 +501,21 @@ async function withMailStatus(db: Db, rows: RoutineRow[]): Promise<Map<string, R
   return out;
 }
 
-export const contentOf = (row: RoutineRow): RoutineContent => ({
+export const contentOf = (row: RoutineRow): StoredContent => ({
   name: row.name,
   prompt: row.prompt,
   agentId: row.agentId,
-  target: targetOf(row),
+  target: storedTargetOf(row),
   triggers: triggersOf(row),
   policy: policyOf(row),
 });
 
 /** The saved draft; one that fails its schemas reads as none. */
-export function draftOf(row: Pick<RoutineRow, "draft">): RoutineDraft | null {
-  const d = row.draft as Partial<RoutineDraft> | null;
+export function draftOf(row: Pick<RoutineRow, "draft">): StoredDraft | null {
+  const d = row.draft as Partial<StoredDraft> | null;
   if (!d) return null;
   const triggers = triggersSchema.safeParse(d.triggers);
-  const target = targetSchema.safeParse(d.target);
+  const target = storedTargetSchema.safeParse(d.target);
   if (!triggers.success || !target.success || typeof d.prompt !== "string") return null;
   return {
     name: String(d.name ?? ""),
@@ -439,11 +532,40 @@ export function draftOf(row: Pick<RoutineRow, "draft">): RoutineDraft | null {
 }
 
 /**
- * Who changes the routine (and sees its draft and its test runs): among those who see it, whoever created it or
- * an admin.
+ * Who changes, runs and holds the secret of the routine (and sees its draft and its test runs), among those who see
+ * it: an admin, or its creator, who for a routine in a sector must still lead it (`leadsSector`, which
+ * `editsRoutine` reads). It runs as its creator, so another lead never puts their text in the creator's name, and a
+ * creator demoted or taken out of the sector no longer operates it.
  */
-export const canEditRoutine = (me: WorkspaceMember, row: Pick<RoutineRow, "createdBy">) =>
-  row.createdBy === me.userId || can(me.role, "configure");
+export const canEditRoutine = (
+  me: WorkspaceMember,
+  row: Pick<RoutineRow, "createdBy" | "sectorId">,
+  leadsSector = false,
+) => can(me.role, "configure") || (row.createdBy === me.userId && (!row.sectorId || leadsSector));
+
+/** `canEditRoutine`, with whether the person leads the routine's sector read from the database. */
+export async function editsRoutine(
+  db: Db,
+  me: WorkspaceMember,
+  row: Pick<RoutineRow, "createdBy" | "sectorId">,
+): Promise<boolean> {
+  if (can(me.role, "configure") || !row.sectorId || row.createdBy !== me.userId)
+    return canEditRoutine(me, row);
+  return canEditRoutine(me, row, (await sectorRole(db, me.workspaceId, row.sectorId, me.userId)) === "lead");
+}
+
+/**
+ * Who stops the routine (turns it off or deletes it), among those who see it: whoever changes it, its creator
+ * always (demoted or out of the sector, they can still stop what runs in their name), and any lead of its sector.
+ */
+export async function stopsRoutine(
+  db: Db,
+  me: WorkspaceMember,
+  row: Pick<RoutineRow, "createdBy" | "sectorId">,
+): Promise<boolean> {
+  if (can(me.role, "configure") || row.createdBy === me.userId) return true;
+  return !!row.sectorId && (await sectorRole(db, me.workspaceId, row.sectorId, me.userId)) === "lead";
+}
 
 /**
  * The routines as the person sees them: their recent runs only as far as `visibleRunsSql` lets, and the draft only
@@ -461,7 +583,7 @@ export async function toRoutines(
     deps.now(),
   );
   const triggers = await withMailStatus(deps.db, rows);
-  const drafts = new Map<string, RoutineDraft>();
+  const drafts = new Map<string, StoredDraft>();
   for (const row of rows) {
     const d = draftOf(row);
     if (d && (await readsContent(deps, viewer, row, d.target))) drafts.set(row.id, d);
@@ -474,17 +596,19 @@ export async function toRoutines(
   return rows.map((row) => {
     const recent = (byRoutine.get(row.id) ?? []).map((r) => ({ at: r.at.toISOString(), status: r.status }));
     const list = triggers.get(row.id) ?? triggersOf(row);
+    const draft = drafts.get(row.id);
     return {
       id: row.id,
       name: row.name,
       prompt: row.prompt,
       agentId: row.agentId,
-      target: targetOf(row),
+      target: contractView({ target: storedTargetOf(row) }).target,
       trigger: list[0] ?? triggerOf(row),
       triggers: list,
       policy: policyOf(row),
       version: row.version,
-      draft: drafts.get(row.id) ?? null,
+      draft: draft ? contractView(draft) : null,
+      sectorId: row.sectorId,
       active: row.active,
       pausedReason: row.pausedReason === "failures" ? "failures" : null,
       running: running.has(row.id),
@@ -568,6 +692,18 @@ interface Outcome {
   wouldDo?: RoutineWouldDo[];
 }
 
+/**
+ * A process launch checked and built inside the execution, still to be sent to the motor (`sendLaunch`). The motor
+ * may start a DBOS workflow, which DBOS refuses inside a step, so the routine's workflow sends it from its body.
+ */
+interface PendingLaunch {
+  launch: ProcessLaunchInput;
+  missing: string[];
+}
+
+/** What `execute` hands back: the run's outcome, or a process launch still to send. */
+type Executed = Outcome | PendingLaunch;
+
 const fail = (
   summaryKey: string,
   summary: string,
@@ -609,6 +745,13 @@ export interface RoutineContext {
   untrusted?: string;
   /** The channel the text comes from: checked again when the run starts, since the target may have changed. */
   channelId?: string;
+  /** The sector the event came from: checked again when the run starts, since the creator may have left it. */
+  sectorId?: string;
+  /**
+   * The fire's structured payload (`event`, `webhook`, a test's sample), within FIRE_DATA_CHARS: what a process
+   * target's `inputMapping` reads (`fireRoot`).
+   */
+  data?: Record<string, unknown>;
 }
 
 /**
@@ -682,7 +825,9 @@ async function fireChannel(
   const test = fire?.trigger === "test";
   const tested = test ? fire?.params?.content : undefined;
   const row = typeof tested === "string" ? withContent(published, tested) : published;
-  const target = targetOf(row);
+  const target = storedTargetOf(row);
+  // A process run has no conversation: the run follows the routine's own visibility.
+  if (target.kind === "process") return null;
   if (target.kind === "channel" && !test) return target.channelId;
   if (test || target.kind === "dm" || target.kind === "conversation" || target.kind === "channel") {
     const dm = {
@@ -906,10 +1051,14 @@ async function routineWorkflowFn(executionId: string): Promise<string> {
       name: "routine_claim",
     });
     if (!claimed.run) return claimed.status;
-    const outcome = await DBOS.runStep(() => stepExecuteRoutine(getDurableDeps(), executionId), {
+    const executed = await DBOS.runStep(() => stepExecuteRoutine(getDurableDeps(), executionId), {
       name: "routine_execute",
     });
-    if (!outcome) return "already_finished";
+    if (!executed) return "already_finished";
+    // The motor may start the process run's own workflow, which DBOS refuses inside a step: the launch checked
+    // and built in `routine_execute` goes out from here. A replay after a fall sends it again with the same
+    // dedupe key, and the motor answers with the run it already started.
+    const outcome = "launch" in executed ? await sendLaunch(getDurableDeps(), executed) : executed;
     const debateId =
       outcome.status === "ok" && typeof outcome.summaryVars?.debateId === "string"
         ? outcome.summaryVars.debateId
@@ -942,7 +1091,7 @@ export function registerRoutineWorkflow() {
 
 const recordedFileSchema = z.object({ fileId: z.string(), title: z.string(), runId: z.string() });
 
-function applyRoutineContent(row: RoutineRow, content: RoutineContent, version: number): RoutineRow {
+function applyRoutineContent(row: RoutineRow, content: StoredContent, version: number): RoutineRow {
   return {
     ...row,
     name: content.name,
@@ -1071,7 +1220,7 @@ async function stepClaimRoutine(
   return { run: false, status: claimed.kind === "skipped" ? claimed.row.status : current.status };
 }
 
-async function stepExecuteRoutine(deps: AppDeps, executionId: string): Promise<Outcome | null> {
+async function stepExecuteRoutine(deps: AppDeps, executionId: string): Promise<Executed | null> {
   const loaded = await loadRunningContext(deps, executionId);
   if (loaded?.run.status !== "running") return null;
   try {
@@ -1177,6 +1326,23 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
           summary: "The routine was paused",
           summaryKey: "routines.run.paused",
           dedupeKey: null,
+        },
+        [mine.status],
+      );
+      return { kind: "skipped" as const, row: skipped ?? mine };
+    }
+    // The sector's kill switch stops every run of its routines, asked for or not (a test too). The key stays: a
+    // redelivered event doesn't run it again once the sector resumes.
+    const stopped = await sectorStop(tx, fresh.workspaceId, fresh.sectorId, { lock: true });
+    if (stopped) {
+      const skipped = await finishRun(
+        scoped,
+        mine,
+        {
+          status: "skipped",
+          reason: stopped,
+          summary: stopped === "sector_paused" ? "The sector is paused" : "The sector was archived",
+          summaryKey: `routines.run.${stopped}`,
         },
         [mine.status],
       );
@@ -1296,7 +1462,8 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
   if (!running) return registered;
   let outcome: Outcome;
   try {
-    outcome = await execute(deps, routine, running, policy);
+    const executed = await execute(deps, routine, running, policy);
+    outcome = "launch" in executed ? await sendLaunch(deps, executed) : executed;
   } catch (err) {
     log.error("routine.failed", { routineId: routine.id, err });
     outcome = fail("routines.run.error", err instanceof Error ? err.message : String(err), "error");
@@ -1308,14 +1475,7 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
 }
 
 async function askedExplicitly(deps: AppDeps, run: ExecutionRow): Promise<boolean> {
-  let trigger = run.trigger;
-  if (trigger === "retry" && run.retryOf) {
-    const [root] = await deps.db
-      .select({ trigger: routineExecutions.trigger })
-      .from(routineExecutions)
-      .where(eq(routineExecutions.id, run.retryOf));
-    trigger = root?.trigger ?? null;
-  }
+  const { trigger } = await originOf(deps, run);
   return trigger === "manual" || trigger === "once" || trigger === "test" || trigger === "replay";
 }
 
@@ -1403,7 +1563,7 @@ async function afterRun(
   run: ExecutionRow,
 ): Promise<{ notice: Parameters<typeof notify>[1] | null; failed?: { paused: boolean } } | null> {
   const { db } = deps;
-  const target = targetOf(routine);
+  const target = storedTargetOf(routine);
   // A test run shows its result in the history: no retry, no notice, and it doesn't count toward the pause.
   if (run.trigger === "test") return null;
   if (run.status === "failed" && RETRYABLE.has(run.reason ?? "") && run.attempt <= policy.retries) {
@@ -1510,7 +1670,7 @@ async function alertFailure(
     .from(agents)
     .where(and(eq(agents.id, routine.agentId), isNull(agents.archivedAt)));
   if (!agent) return;
-  const target = targetOf(routine);
+  const target = storedTargetOf(routine);
   const channelId =
     policy.alert === "channel" && target.kind === "channel"
       ? target.channelId
@@ -1743,6 +1903,374 @@ async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[]
   }
 }
 
+// ---- Process target ----
+
+const launchers = new WeakMap<object, ProcessLaunchPort>();
+
+/**
+ * Binds the process motor that process routines start runs with. The binding follows `deps.config`, which every
+ * copy of the deps keeps (a transaction's, the durable workflow's), so the DBOS step finds it too. C0 binds the
+ * real `ProcessMotor` at startup; without one, a process routine fails with `process_unavailable`.
+ */
+export function bindRoutineProcessLaunch(deps: Pick<AppDeps, "config">, port: ProcessLaunchPort | null) {
+  if (port) launchers.set(deps.config, port);
+  else launchers.delete(deps.config);
+}
+
+/**
+ * Reads a dot path (`event.payload.rowId`, `webhook.body.items.0.sku`) from the fire's payload. Only own keys of
+ * plain objects and array indexes are followed, never a prototype: a path through `__proto__`, `constructor` or
+ * `prototype`, a malformed or too deep path, or one that runs out reads as missing (`undefined`).
+ */
+export function readPath(root: unknown, path: string): unknown {
+  const parts = path.split(".");
+  if (parts.length > MAPPING_MAX_DEPTH) return undefined;
+  let at: unknown = root;
+  for (const part of parts) {
+    if (!PATH_SEGMENT.test(part) || FORBIDDEN_SEGMENTS.has(part)) return undefined;
+    if (Array.isArray(at)) {
+      if (!/^\d{1,6}$/.test(part)) return undefined;
+      at = at[Number(part)];
+    } else if (isPlainObject(at) && Object.hasOwn(at, part)) at = at[part];
+    else return undefined;
+  }
+  return at;
+}
+
+/**
+ * The run's input: each field read from its path, in field order, as plain JSON. A path that reads nothing leaves
+ * its field out (the process's own input schema decides whether it was required) and is listed in `missing`.
+ */
+export function mapProcessInput(
+  mapping: Record<string, string>,
+  root: unknown,
+): { input: Record<string, unknown>; missing: string[] } {
+  const input: Record<string, unknown> = {};
+  const missing: string[] = [];
+  for (const field of Object.keys(mapping).sort().slice(0, MAPPING_MAX_FIELDS)) {
+    const path = mapping[field];
+    if (!INPUT_FIELD.test(field) || FORBIDDEN_SEGMENTS.has(field) || typeof path !== "string") continue;
+    const value = readPath(root, path);
+    if (value === undefined) missing.push(field);
+    else input[field] = JSON.parse(JSON.stringify(value)) as unknown;
+  }
+  return { input, missing };
+}
+
+/** The most a fire keeps of its structured payload (`RoutineContext.data`); past it, the payload is left out. */
+export const FIRE_DATA_CHARS = 16_000;
+
+/** The payload as plain JSON within FIRE_DATA_CHARS, or null when it doesn't fit (or isn't an object). */
+export function fireData(value: unknown): Record<string, unknown> | null {
+  let text: string;
+  try {
+    text = JSON.stringify(value) ?? "";
+  } catch {
+    return null;
+  }
+  if (text.length > FIRE_DATA_CHARS) return null;
+  const parsed = JSON.parse(text || "null") as unknown;
+  return isPlainObject(parsed) ? parsed : null;
+}
+
+/** What fired a retry chain first, and when: a retry answers with its first attempt's trigger and times. */
+interface Origin {
+  trigger: string | null;
+  at: Date;
+  scheduledFor: Date | null;
+}
+
+/**
+ * What a process routine's `inputMapping` reads from: the fire's structured payload (`event`, `webhook`, a test's
+ * sample) under the fire's own facts, which the payload can't overwrite: `trigger`, `firedAt` and `scheduledFor`
+ * (of the chain's first attempt, so a retry maps the same input), `routine` and `text` (the context the agent
+ * would read).
+ */
+function fireRoot(
+  row: RoutineRow,
+  origin: Origin,
+  context: RoutineContext | undefined,
+): Record<string, unknown> {
+  const root: Record<string, unknown> = {};
+  if (isPlainObject(context?.data))
+    for (const [key, value] of Object.entries(context.data))
+      if (!FORBIDDEN_SEGMENTS.has(key)) root[key] = value;
+  return Object.assign(root, {
+    trigger: origin.trigger,
+    firedAt: origin.at.toISOString(),
+    scheduledFor: iso(origin.scheduledFor),
+    routine: { id: row.id, name: row.name },
+    text: context?.text ?? null,
+  });
+}
+
+/** What fired the execution first: a retry answers for the attempt it retries (its trigger and its times). */
+async function originOf(deps: AppDeps, run: ExecutionRow): Promise<Origin> {
+  if (run.trigger !== "retry" || !run.retryOf)
+    return { trigger: run.trigger, at: run.at, scheduledFor: run.scheduledFor };
+  const [root] = await deps.db
+    .select({
+      trigger: routineExecutions.trigger,
+      at: routineExecutions.at,
+      scheduledFor: routineExecutions.scheduledFor,
+    })
+    .from(routineExecutions)
+    .where(eq(routineExecutions.id, run.retryOf));
+  return root ?? { trigger: null, at: run.at, scheduledFor: null };
+}
+
+/**
+ * Whoever a routine runs as (its creator, or the tester of a process's dry run) may still run it: a member of the
+ * workspace, and for a routine in a sector an admin or the sector's lead (who may scope a routine to it). A creator
+ * demoted or taken out of the sector keeps no way to run it, not even through a webhook secret they already hold.
+ */
+export async function launchAuthority(
+  db: Db,
+  row: Pick<RoutineRow, "workspaceId" | "sectorId">,
+  userId: string,
+): Promise<"creator_gone" | "sector_authority_lost" | null> {
+  const role = await memberRole(db, row.workspaceId, userId);
+  if (!role) return "creator_gone";
+  if (!row.sectorId || can(role, "configure")) return null;
+  return (await sectorRole(db, row.workspaceId, row.sectorId, userId)) === "lead"
+    ? null
+    : "sector_authority_lost";
+}
+
+const authorityFailure = (authority: "creator_gone" | "sector_authority_lost"): Outcome =>
+  authority === "creator_gone"
+    ? fail("routines.run.creator_gone", "Who runs this routine left the workspace", "creator_gone")
+    : fail(
+        "routines.run.sector_authority_lost",
+        "Who runs this routine no longer leads its sector",
+        "sector_authority_lost",
+      );
+
+/**
+ * Checks and builds the process launch; `sendLaunch` sends it. A test run starts a dry run (its writes become
+ * "would do" in the process run). The launch key is the retry chain's first execution, so a retried attempt gets
+ * the run the first one started. Whoever starts it must still hold the sector (`launchAuthority`), and the process
+ * must still be live and of the routine's sector: a process archived or moved since the routine was saved, or a
+ * routine moved to another sector, fails without a retry. Only a real event's run carries its id
+ * (`sourceEventId`), never a test's sample.
+ */
+async function prepareLaunch(
+  deps: AppDeps,
+  row: RoutineRow,
+  run: ExecutionRow,
+  target: ProcessRoutineTarget,
+  context: RoutineContext | undefined,
+): Promise<Executed> {
+  if (!launchers.get(deps.config))
+    return fail(
+      "routines.run.process_unavailable",
+      "This server can't start processes yet",
+      "process_unavailable",
+    );
+  const test = run.trigger === "test";
+  const startedBy = test ? testerOf(row, run.summaryVars) : row.createdBy;
+  const authority = await launchAuthority(deps.db, row, startedBy);
+  if (authority) return authorityFailure(authority);
+  const [process] = await deps.db
+    .select({ sectorId: processes.sectorId, status: processes.status })
+    .from(processes)
+    .where(and(eq(processes.workspaceId, row.workspaceId), eq(processes.id, target.processId)));
+  if (!process || process.status === "archived")
+    return fail("routines.run.process_not_found", "The process no longer exists", "process_not_found");
+  if (process.sectorId !== row.sectorId)
+    return fail(
+      "routines.run.process_sector_mismatch",
+      "The process is no longer of the routine's sector",
+      "process_sector_mismatch",
+    );
+  const origin = await originOf(deps, run);
+  const { input, missing } = mapProcessInput(target.inputMapping, fireRoot(row, origin, context));
+  const event = isPlainObject(context?.data?.event) ? context.data.event : null;
+  const fromEvent = !test && (origin.trigger === "event" || origin.trigger === "replay");
+  return {
+    launch: {
+      workspaceId: row.workspaceId,
+      processId: target.processId,
+      input,
+      mode: test ? "dry_run" : "live",
+      trigger: origin.trigger === "event" ? "event" : "routine",
+      dedupeKey: `routine_exec:${run.retryOf ?? run.id}`,
+      routineId: row.id,
+      routineExecutionId: run.id,
+      sourceEventId: fromEvent && typeof event?.id === "string" ? event.id : null,
+      startedBy: { type: "person", id: startedBy },
+    },
+    missing,
+  };
+}
+
+/**
+ * Sends a prepared launch to the motor and maps its answer. A paused sector or process and an exhausted budget skip
+ * (no retry, and they don't count toward the routine's pause after failures); a process gone or never published
+ * fails, as a broken routine does; a motor that throws fails with a retry.
+ */
+async function sendLaunch(deps: AppDeps, { launch, missing }: PendingLaunch): Promise<Outcome> {
+  const port = launchers.get(deps.config);
+  if (!port)
+    return fail(
+      "routines.run.process_unavailable",
+      "This server can't start processes yet",
+      "process_unavailable",
+    );
+  const test = launch.mode === "dry_run";
+  let result: ProcessLaunchResult;
+  try {
+    result = await port.launch(launch);
+  } catch (err) {
+    log.error("routine.process_launch_failed", { routineId: launch.routineId, err });
+    return fail("routines.run.error", err instanceof Error ? err.message : String(err), "error");
+  }
+  if (result.ok)
+    return {
+      status: "ok",
+      summary: `${test ? "Dry run" : "Run"} ${result.run.id} of the process`,
+      summaryKey: test ? "routines.run.processDryRun" : "routines.run.process",
+      summaryVars: {
+        processId: result.run.processId,
+        processRunId: result.run.id,
+        // Not `version`: a test run keeps the routine's tested version under that name.
+        processVersion: result.run.version,
+        ...(result.duplicate ? { duplicate: 1 } : {}),
+        ...(missing.length ? { missing: missing.join(",") } : {}),
+      },
+    };
+  switch (result.reason) {
+    case "sector_paused":
+      return {
+        status: "skipped",
+        reason: result.reason,
+        summary: "The sector is paused",
+        summaryKey: "routines.run.sector_paused",
+      };
+    case "process_paused":
+      return {
+        status: "skipped",
+        reason: result.reason,
+        summary: "The process is paused",
+        summaryKey: "routines.run.process_paused",
+      };
+    case "budget":
+      return {
+        status: "skipped",
+        reason: "budget",
+        summary: "The sector's budget is used up",
+        summaryKey: "routines.run.budget",
+      };
+    case "not_found":
+      return fail("routines.run.process_not_found", "The process no longer exists", "process_not_found");
+    case "not_published":
+      return fail(
+        "routines.run.process_not_published",
+        "The process has no published version",
+        "process_not_published",
+      );
+  }
+}
+
+// ---- Sectors ----
+
+async function memberRole(db: Db, workspaceId: string, userId: string): Promise<Role | null> {
+  const [m] = await db
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, userId)));
+  return m?.role ?? null;
+}
+
+async function sectorRole(
+  db: Db,
+  workspaceId: string,
+  sectorId: string,
+  userId: string,
+): Promise<SectorMemberRole | null> {
+  const [m] = await db
+    .select({ role: sectorMembers.role })
+    .from(sectorMembers)
+    .where(
+      and(
+        eq(sectorMembers.workspaceId, workspaceId),
+        eq(sectorMembers.sectorId, sectorId),
+        eq(sectorMembers.userId, userId),
+      ),
+    );
+  return m?.role ?? null;
+}
+
+/** Whether a person reads a sector's work: an admin, or one of its members. */
+async function readsSector(db: Db, workspaceId: string, userId: string, sectorId: string): Promise<boolean> {
+  const role = await memberRole(db, workspaceId, userId);
+  if (!role) return false;
+  return can(role, "configure") || (await sectorRole(db, workspaceId, sectorId, userId)) !== null;
+}
+
+/**
+ * Why the routine's sector keeps it from running now, or null. With `lock`, the sector's row is read `FOR SHARE`:
+ * a pause committed first is seen, and one that comes later waits for the claim. A sector row that is gone counts
+ * as archived (the foreign key clears `sector_id` first, so it shouldn't happen).
+ */
+export async function sectorStop(
+  db: Db,
+  workspaceId: string,
+  sectorId: string | null,
+  { lock = false }: { lock?: boolean } = {},
+): Promise<"sector_archived" | "sector_paused" | null> {
+  if (!sectorId) return null;
+  const query = db
+    .select({ status: sectors.status, pausedAt: sectors.pausedAt, archivedAt: sectors.archivedAt })
+    .from(sectors)
+    .where(and(eq(sectors.workspaceId, workspaceId), eq(sectors.id, sectorId)));
+  const [sector] = lock ? await query.for("share") : await query;
+  if (!sector || sector.archivedAt) return "sector_archived";
+  return sector.status === "paused" || sector.pausedAt ? "sector_paused" : null;
+}
+
+/**
+ * A sector a person may scope a routine to: in the workspace, not archived, and one they manage (its lead, or an
+ * admin), as the sectors module rules for the sector's own settings.
+ */
+export async function requireRoutineSector(
+  db: Db,
+  me: WorkspaceMember,
+  sectorId: string,
+  /** `allowArchived`: the sector a routine leaves, so an archived sector doesn't trap its routines. */
+  { allowArchived = false }: { allowArchived?: boolean } = {},
+): Promise<void> {
+  const [sector] = await db
+    .select({ archivedAt: sectors.archivedAt })
+    .from(sectors)
+    .where(and(eq(sectors.workspaceId, me.workspaceId), eq(sectors.id, sectorId)));
+  if (!sector || (sector.archivedAt && !allowArchived)) throw notFound("Sector not found");
+  if (can(me.role, "configure")) return;
+  if ((await sectorRole(db, me.workspaceId, sectorId, me.userId)) !== "lead")
+    throw forbidden("Only the sector's lead or an admin can attach a routine to it");
+}
+
+/** The process a routine may start: in the workspace, not archived, and of the routine's own sector. */
+export async function requireRoutineProcess(
+  db: Db,
+  workspaceId: string,
+  target: ProcessRoutineTarget,
+  sectorId: string | null,
+): Promise<void> {
+  const [process] = await db
+    .select({ sectorId: processes.sectorId, status: processes.status })
+    .from(processes)
+    .where(and(eq(processes.workspaceId, workspaceId), eq(processes.id, target.processId)));
+  if (!process || process.status === "archived") throw notFound("Process not found");
+  if (process.sectorId !== sectorId)
+    throw new HttpError(
+      400,
+      "routine.process_sector",
+      "A routine that starts a process belongs to the process's sector",
+      { sectorId: process.sectorId },
+    );
+}
+
 /** What the model receives in a routine that writes a document (the cost estimate starts from the same text). */
 export function fileRoutineSystem(agent: Pick<AgentRow, "name" | "handle" | "instructions">): string {
   return (
@@ -1757,9 +2285,10 @@ async function execute(
   run: ExecutionRow,
   policy: RoutinePolicy,
   opts?: { deferDebateAdvance?: boolean },
-): Promise<Outcome> {
+): Promise<Executed> {
   const { db } = deps;
-  const context = run.payload ?? undefined;
+  // The column's type predates `data`; the row holds a whole `RoutineContext`.
+  const context = (run.payload as RoutineContext | null) ?? undefined;
   const [agent] = await db
     .select()
     .from(agents)
@@ -1769,7 +2298,7 @@ async function execute(
   const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;
   if (planOwner !== null && planOwner !== row.createdBy)
     return fail("routines.run.personal_plan", `${agent.name} ${PERSONAL_PLAN_TEXT}`, "personal_plan");
-  const target = targetOf(row);
+  const target = storedTargetOf(row);
   // A run waiting (queued, retrying) when its routine was pointed elsewhere doesn't carry a private channel's text there.
   if (context?.channelId && !(await contextReaches(db, row, context.channelId)))
     return fail(
@@ -1777,6 +2306,24 @@ async function execute(
       "The routine now answers where the event's channel can't be read",
       "private_context",
     );
+  // Nor a sector's event to a creator who no longer reads that sector, or to a routine moved out of it.
+  if (
+    context?.sectorId &&
+    ((row.sectorId && row.sectorId !== context.sectorId) ||
+      !(await readsSector(db, row.workspaceId, row.createdBy, context.sectorId)))
+  )
+    return fail(
+      "routines.run.sector_context",
+      "Who created the routine no longer reads the event's sector",
+      "sector_context",
+    );
+  if (target.kind === "process") return prepareLaunch(deps, row, run, target, context);
+  // A sector's routine runs as its creator only while they still hold the sector, whatever fired it (a held webhook
+  // secret, a schedule set before they were demoted).
+  if (row.sectorId) {
+    const authority = await launchAuthority(db, row, row.createdBy);
+    if (authority) return authorityFailure(authority);
+  }
   const prompt = context
     ? `${row.prompt}${CONTEXT_SEPARATOR}${context.text.slice(0, ROUTINE_CONTEXT_CHARS)}`
     : row.prompt;
@@ -2540,6 +3087,162 @@ export async function fireRoutineEvent(
   return triggered;
 }
 
+// ---- Domain events ----
+
+/**
+ * Whether a routine produced the event, directly or through a process run it started, or an agent did: such an
+ * event fires no routine, or two routines could feed each other forever (the oldest events' rule: only what people
+ * do fires one). People, outside content (a desk's customer) and the system itself (a calendar reminder) fire.
+ */
+async function routineMade(db: Db, event: DomainEvent): Promise<boolean> {
+  if (event.actor?.type === "agent") return true;
+  if (event.source?.startsWith("routine:")) return true;
+  const p = event.payload;
+  if (typeof p.routineId === "string" || typeof p.routineExecutionId === "string") return true;
+  if (isPlainObject(p.origin) && p.origin.kind === "routine") return true;
+  const processRunId =
+    event.subjectKind === "process_run" && event.subjectId
+      ? event.subjectId
+      : typeof p.processRunId === "string"
+        ? p.processRunId
+        : null;
+  if (!processRunId) return false;
+  const [run] = await db
+    .select({ routineId: processRuns.routineId })
+    .from(processRuns)
+    .where(and(eq(processRuns.workspaceId, event.workspaceId), eq(processRuns.id, processRunId)));
+  return !!run?.routineId;
+}
+
+/**
+ * Whether the event may reach this routine. Whoever created the routine must still be in the workspace. A sector's
+ * event reaches only its own sector's routines, or a routine with no sector, and only while the creator reads that
+ * sector. A routine in a sector hears nothing once its creator no longer reads the sector, or while the sector is
+ * paused or archived (its runs would only skip).
+ */
+async function eventReaches(db: Db, row: RoutineRow, event: DomainEvent): Promise<boolean> {
+  if (!(await memberRole(db, row.workspaceId, row.createdBy))) return false;
+  if (event.sectorId && row.sectorId && event.sectorId !== row.sectorId) return false;
+  const sectorId = row.sectorId ?? event.sectorId;
+  if (sectorId && !(await readsSector(db, row.workspaceId, row.createdBy, sectorId))) return false;
+  return (await sectorStop(db, row.workspaceId, row.sectorId)) === null;
+}
+
+/**
+ * The channel an event's content comes from: the payload's `channelId`, else, for an issue's event (B3 puts the
+ * channel on `issue.created` only), the issue's own channel, read here and not from the payload.
+ */
+async function eventChannel(db: Db, event: DomainEvent): Promise<string | null> {
+  if (typeof event.payload.channelId === "string") return event.payload.channelId;
+  if (event.subjectKind !== "issue" || !event.subjectId) return null;
+  const [issue] = await db
+    .select({ channelId: schema.issues.channelId })
+    .from(schema.issues)
+    .where(and(eq(schema.issues.workspaceId, event.workspaceId), eq(schema.issues.id, event.subjectId)));
+  return issue?.channelId ?? null;
+}
+
+const textField = (v: unknown) => (typeof v === "string" ? v : "");
+
+/** What a trigger's filter looks at in a domain event: its actor, the payload's labels and its text fields. */
+function domainEventFacts(event: DomainEvent): EventFacts {
+  const p = event.payload;
+  const labels = Array.isArray(p.labels) ? p.labels.filter((l): l is string => typeof l === "string") : [];
+  const text = ["title", "name", "description", "body", "text", "summary"]
+    .map((k) => textField(p[k]))
+    .filter(Boolean)
+    .join("\n");
+  return { author: event.actor, labels, text: text.slice(0, EVENT_MATCH_CHARS) };
+}
+
+/**
+ * The fire of a domain event: the agent reads the event as context (marked as outside data when the event carries
+ * outside content, flag A, with its source), and a process target maps its input from `event`.
+ */
+function domainEventContext(event: DomainEvent, channelId: string | null): RoutineContext {
+  const meta = {
+    id: event.id,
+    type: event.type,
+    occurredAt: event.occurredAt,
+    sectorId: event.sectorId,
+    subjectKind: event.subjectKind,
+    subjectId: event.subjectId,
+    actor: event.actor,
+    source: event.source,
+    untrusted: event.untrusted,
+  };
+  const data =
+    fireData({ event: { ...meta, payload: event.payload } }) ??
+    fireData({ event: { ...meta, payload: null } });
+  const subject = event.subjectKind
+    ? ` (${[event.subjectKind, event.subjectId].filter(Boolean).join(" ")})`
+    : "";
+  return {
+    text: `Event ${event.type}${subject}\n${JSON.stringify(event.payload, null, 1) ?? ""}`,
+    ...(event.untrusted ? { untrusted: event.source ?? `event ${event.type}` } : {}),
+    ...(channelId ? { channelId } : {}),
+    ...(event.sectorId ? { sectorId: event.sectorId } : {}),
+    ...(data ? { data } : {}),
+  };
+}
+
+/**
+ * The domain event subscriber: fires the active routines of the event's workspace with an event trigger on its type,
+ * whose filters (authors, labels, expression) pass. `issue.created` and `debate.concluded` keep their own producers
+ * (`fireRoutineEvent`), whose visibility rules know their content; every other type comes here. The fire's key is
+ * the event's id, so a redelivered event (the bus delivers at least once) runs each routine once. An event a
+ * routine or an agent made fires nothing (`routineMade`); a private channel's event (`eventChannel`) reaches
+ * only the routines `keptInChannel` lets it; and a sector's event stays within what `eventReaches` allows.
+ * `processLaunch` binds the process motor for these deps (`bindRoutineProcessLaunch`).
+ */
+export async function handleDomainEventForRoutines(
+  deps: AppDeps,
+  event: DomainEvent,
+  opts?: { processLaunch?: ProcessLaunchPort; deferStart?: boolean },
+): Promise<ExecutionRow[]> {
+  if (opts?.processLaunch) bindRoutineProcessLaunch(deps, opts.processLaunch);
+  if ((ROUTINE_EVENTS as readonly string[]).includes(event.type) || !EVENT_TYPE.test(event.type)) return [];
+  if (await routineMade(deps.db, event)) return [];
+  const probe = JSON.stringify([{ kind: "event", event: event.type }]);
+  const candidates = await deps.db
+    .select()
+    .from(routines)
+    .where(
+      and(
+        eq(routines.workspaceId, event.workspaceId),
+        eq(routines.active, true),
+        sql`((${routines.trigger}->>'kind' = 'event' and ${routines.trigger}->>'event' = ${event.type}) or ${routines.extraTriggers} @> ${probe}::jsonb)`,
+      ),
+    );
+  const channelId = await eventChannel(deps.db, event);
+  const rows = await keptInChannel(deps.db, candidates, channelId);
+  const facts = domainEventFacts(event);
+  const context = domainEventContext(event, channelId);
+  const triggered: ExecutionRow[] = [];
+  for (const row of rows) {
+    if (!(await eventReaches(deps.db, row, event))) continue;
+    const mine = triggersOf(row).filter(
+      (t): t is Extract<RoutineTrigger, { kind: "event" }> => t.kind === "event" && t.event === event.type,
+    );
+    let pass = false;
+    for (const t of mine) {
+      pass = await eventMatches(deps.db, t.filter, facts);
+      if (pass) break;
+    }
+    if (!pass) continue;
+    const reg = await registerFire(deps, row.id, {
+      trigger: "event",
+      key: `event:${event.type}:${event.id}`,
+      context,
+    });
+    if (!reg.duplicate) {
+      triggered.push(reg.run);
+      if (!opts?.deferStart) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.domain_event");
+    } else if (opts?.deferStart && reg.run?.status === "pending") triggered.push(reg.run);
+  }
+  return triggered;
+}
+
 /**
  * The routines an event's context may reach. A public channel's (or no channel's) reaches them all. A private
  * channel's or a DM's reaches only a routine whose creator reads that channel and that answers back in it or in
@@ -2556,20 +3259,34 @@ async function keptInChannel(db: Db, rows: RoutineRow[], channelId: string | nul
 async function contextReaches(db: Db, row: RoutineRow, channelId: string): Promise<boolean> {
   const channel = await channelInWorkspace(db, row.workspaceId, channelId);
   if (channel?.kind === "channel" && channel.visibility === "public") return true;
-  const target = targetOf(row);
+  const target = storedTargetOf(row);
   const ownDm = target.kind === "dm" || target.kind === "conversation";
   if (!ownDm && !(target.kind === "channel" && target.channelId === channelId)) return false;
   return canReadChannel(db, { workspaceId: row.workspaceId, userId: row.createdBy, channelId });
 }
 
 /**
- * Who sees it and its runs: whoever created it; and everyone who reads the target channel or sees the workspace's
- * Drive and debates. A routine that answers in its creator's DM with the agent (`dm`, `conversation`) is the
- * creator's alone. Configuring the workspace doesn't open another person's DM or a private channel one doesn't read.
+ * Who sees it and its runs: whoever created it (one that starts a sector's process, while they still read the
+ * sector; any other stays theirs to see and stop); and everyone who reads the target channel or sees the
+ * workspace's Drive and debates. A routine that answers in its creator's DM with the agent (`dm`, `conversation`)
+ * is the creator's alone. Configuring the workspace doesn't open
+ * another person's DM or a private channel one doesn't read. A routine that starts a process is seen by whoever
+ * reads its sector's work (its members, and the admins).
  */
 export async function canSeeRoutine(deps: AppDeps, me: WorkspaceMember, row: RoutineRow): Promise<boolean> {
-  if (row.createdBy === me.userId) return true;
-  const target = targetOf(row);
+  const target = storedTargetOf(row);
+  if (
+    row.createdBy === me.userId &&
+    (!row.sectorId ||
+      target.kind !== "process" ||
+      (await readsSector(deps.db, me.workspaceId, me.userId, row.sectorId)))
+  )
+    return true;
+  if (target.kind === "process")
+    return (
+      can(me.role, "configure") ||
+      (!!row.sectorId && (await sectorRole(deps.db, me.workspaceId, row.sectorId, me.userId)) !== null)
+    );
   if (target.kind === "channel")
     return canReadChannel(deps.db, {
       workspaceId: me.workspaceId,
@@ -2601,10 +3318,12 @@ export async function insertRoutine(
   deps: AppDeps,
   values: {
     workspaceId: string;
-    content: RoutineContent;
+    content: StoredContent;
     active: boolean;
     createdBy: string;
     author: ActorRef;
+    /** The sector it runs for (the caller checked it: `requireRoutineSector`). */
+    sectorId?: string | null;
   },
 ): Promise<RoutineRow> {
   const now = deps.now();
@@ -2625,6 +3344,7 @@ export async function insertRoutine(
         nextFireAt: values.active ? nextRunToActivate(content.triggers, now, now) : null,
         hookId: hasWebhook(content.triggers) ? newId("hook") : null,
         version: 1,
+        sectorId: values.sectorId ?? null,
         createdBy: values.createdBy,
         createdAt: now,
       })
@@ -2643,7 +3363,7 @@ export async function insertRoutine(
 }
 
 export interface RoutineEdit {
-  content: RoutineContent;
+  content: StoredContent;
   active: boolean;
   /** A person's explicit pause: no reason is left over (a fire recorded at the series' end doesn't run). */
   paused?: boolean;
@@ -2651,6 +3371,8 @@ export interface RoutineEdit {
   restart: boolean;
   restoredFrom?: number | null;
   clearDraft?: boolean;
+  /** Another sector (null: none); left out, it stays. A setting of the routine, outside its versions. */
+  sectorId?: string | null;
 }
 
 /** Equal regardless of key order (Postgres' jsonb reorders what the screen sent). */
@@ -2662,11 +3384,7 @@ export const sameTriggers = (a: RoutineTrigger[], b: RoutineTrigger[]) => sameJs
  * E13: a draft kept over a newer version carries only the fields (each policy setting on its own) it changed from
  * its base; the rest stay current.
  */
-export function rebased(
-  base: RoutineContent,
-  draft: RoutineContent,
-  current: RoutineContent,
-): RoutineContent {
+export function rebased(base: StoredContent, draft: StoredContent, current: StoredContent): StoredContent {
   const fields = ["name", "prompt", "agentId", "target", "triggers"] as const;
   const untouched = fields.filter((field) => sameJson(draft[field], base[field]));
   const policy = { ...draft.policy };
@@ -2686,6 +3404,13 @@ export async function saveRoutine(
   edit: RoutineEdit,
   author: ActorRef,
 ): Promise<RoutineRow> {
+  // An agent's tool can't tell who in the sector asked (or whether anyone did): a sector's routine changes over HTTP.
+  // Load `ToolInputError` lazily to avoid a `content-undo -> routines -> runtime/tools -> control -> content-undo`
+  // module cycle while still reporting a clean tool error instead of failing the run as internal.
+  if (row.sectorId && author.type === "agent") {
+    const { ToolInputError } = await import("./runtime/tools");
+    throw new ToolInputError("Sector routines cannot be modified by an agent tool");
+  }
   const now = deps.now();
   const before = contentOf(row);
   const { content } = edit;
@@ -2719,6 +3444,7 @@ export async function saveRoutine(
         // Another inbox or folder: the cursor starts again (the first check only marks the position).
         ...(sameJson(emailTrigger(before.triggers), emailTrigger(content.triggers)) ? {} : { cursor: null }),
         ...(edit.clearDraft ? { draft: null } : {}),
+        ...(edit.sectorId !== undefined ? { sectorId: edit.sectorId } : {}),
       })
       .where(and(eq(routines.id, row.id), eq(routines.version, row.version)))
       .returning();
@@ -2763,7 +3489,7 @@ export async function saveRoutine(
   });
 }
 
-function versionContent(raw: Record<string, unknown>, routineId: string): RoutineContent {
+function versionContent(raw: Record<string, unknown>, routineId: string): StoredContent {
   const d = draftOf({ draft: { ...raw, updatedBy: "", updatedAt: "" } });
   if (!d) throw new Error(`routine ${routineId} has an invalid version`);
   const { updatedBy: _by, updatedAt: _at, baseVersion: _base, revision: _rev, ...content } = d;
@@ -2778,9 +3504,12 @@ export async function readsContent(
   deps: AppDeps,
   viewer: WorkspaceMember,
   row: RoutineRow,
-  target: RoutineTarget,
+  target: StoredTarget,
 ) {
-  return canEditRoutine(viewer, row) && canSeeRoutine(deps, viewer, { ...row, target: json(target) });
+  return (
+    (await editsRoutine(deps.db, viewer, row)) &&
+    (await canSeeRoutine(deps, viewer, { ...row, target: json(target) }))
+  );
 }
 
 /** The versions, newest first (a routine from before versions shows the one in effect). */
@@ -2793,7 +3522,7 @@ export async function versionsOf(db: Db, row: RoutineRow): Promise<RoutineVersio
     .limit(100);
   const list: RoutineVersion[] = rows.map((v) => ({
     n: v.n,
-    content: versionContent(v.content, row.id),
+    content: contractView(versionContent(v.content, row.id)),
     author: v.author,
     restoredFrom: v.restoredFrom,
     createdAt: v.createdAt.toISOString(),
@@ -2801,7 +3530,7 @@ export async function versionsOf(db: Db, row: RoutineRow): Promise<RoutineVersio
   if (!list.some((v) => v.n === row.version))
     list.unshift({
       n: row.version,
-      content: contentOf(row),
+      content: contractView(contentOf(row)),
       author: { type: "person", id: row.createdBy },
       restoredFrom: null,
       createdAt: row.createdAt.toISOString(),
@@ -2820,7 +3549,7 @@ export async function listedVersionOf(db: Db, row: RoutineRow, n: number): Promi
       n: v.n,
       author: v.author,
       restoredFrom: v.restoredFrom,
-      content: versionContent(v.content, row.id),
+      content: contractView(versionContent(v.content, row.id)),
       createdAt: v.createdAt.toISOString(),
     };
   // A current version saved before versions were stored is the one the list makes up first.
@@ -2829,7 +3558,7 @@ export async function listedVersionOf(db: Db, row: RoutineRow, n: number): Promi
   throw notFound("Version not found");
 }
 
-export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<RoutineContent> {
+export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<StoredContent> {
   if (n === row.version) return contentOf(row);
   const [v] = await db
     .select()
@@ -2843,11 +3572,11 @@ export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<Rou
 export async function saveDraft(
   deps: AppDeps,
   row: RoutineRow,
-  content: RoutineContent,
+  content: StoredContent,
   userId: string,
   baseVersion?: number,
 ) {
-  const draft: RoutineDraft = {
+  const draft: StoredDraft = {
     ...content,
     baseVersion: baseVersion ?? draftOf(row)?.baseVersion ?? row.version,
     revision: newId("rdr"),
