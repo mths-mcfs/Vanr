@@ -187,6 +187,35 @@ describe("process spec validation", () => {
     expect(codes({ ...discount, steps: withInput({ a: [1, "b", null, { c: true }] }) })).toEqual([]);
   });
 
+  test("a payload with a cycle or too deep is a schema issue; a shared object is fine", () => {
+    const withInput = (input: unknown) => ({
+      ...discount,
+      steps: discount.steps.map((s) => (s.id === "apply" ? { ...s, config: { ...s.config, input } } : s)),
+    });
+    const loop: Record<string, unknown> = {};
+    loop.next = loop;
+    expect(codes(withInput({ loop }))).toEqual(["schema"]);
+    expect(codes(withInput(loop))).toEqual(["schema"]);
+    const shared = { a: 1 };
+    expect(codes(withInput({ x: shared, y: [shared, { z: shared }] }))).toEqual([]);
+    const nested = `${"[".repeat(7500)}0${"]".repeat(7500)}`;
+    const deep = JSON.parse(nested);
+    expect(codes(withInput({ deep }))).toEqual(["schema"]);
+    const stub = specToCodeStub(discount).replace('"field": "discount"', `"field": ${nested}`);
+    expect(applyCodeEditToSpec(discount, stub)).toEqual({
+      spec: discount,
+      issues: [expect.objectContaining({ code: "schema" })],
+    });
+    const bare = specToCodeStub(discount).replace(
+      /export default [\s\S]* satisfies/,
+      `export default ${nested} satisfies`,
+    );
+    expect(applyCodeEditToSpec(discount, bare)).toEqual({
+      spec: discount,
+      issues: [expect.objectContaining({ code: "schema" })],
+    });
+  });
+
   test("two branches with different labels may join the same step; the same labelled edge twice may not", () => {
     const review = {
       id: "review",

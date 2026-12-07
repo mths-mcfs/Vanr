@@ -37,17 +37,37 @@ const matchFields = z.record(
   z.string().min(1).max(64),
   z.union([z.string().max(500), z.number(), z.boolean()]),
 );
+const MAX_JSON_DEPTH = 32;
+
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-const jsonValue: z.ZodType<JsonValue> = z.lazy(() =>
-  z.union([
-    z.string(),
-    z.number(),
-    z.boolean(),
-    z.null(),
-    z.array(jsonValue),
-    z.record(z.string(), jsonValue),
-  ]),
-);
+
+/**
+ * Plain JSON data: finite numbers, arrays and plain objects, no cycle, at most `MAX_JSON_DEPTH` levels. Walks
+ * with its own stack, so a deep value is refused instead of overflowing the call stack. An object shared by
+ * two branches is fine; only one that contains itself is a cycle.
+ */
+function isJsonValue(root: unknown): boolean {
+  const path = new Set<object>();
+  const stack: { value: unknown; depth: number; leave?: true }[] = [{ value: root, depth: 0 }];
+  for (let top = stack.pop(); top !== undefined; top = stack.pop()) {
+    const { value, depth } = top;
+    if (top.leave) path.delete(value as object);
+    else if (typeof value === "number") {
+      if (!Number.isFinite(value)) return false;
+    } else if (value !== null && typeof value !== "string" && typeof value !== "boolean") {
+      if (typeof value !== "object" || depth >= MAX_JSON_DEPTH || path.has(value)) return false;
+      const proto = Object.getPrototypeOf(value);
+      if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return false;
+      path.add(value);
+      stack.push({ value, depth, leave: true });
+      for (const child of Object.values(value)) stack.push({ value: child, depth: depth + 1 });
+    }
+  }
+  return true;
+}
+const jsonValue = z.custom<JsonValue>(isJsonValue, {
+  message: `Expected plain JSON with no cycle and at most ${MAX_JSON_DEPTH} levels`,
+});
 const payload = z.record(z.string().min(1).max(64), jsonValue);
 const timeoutMs = z.number().int().positive().max(MAX_WAIT_MS);
 
