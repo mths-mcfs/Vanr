@@ -72,9 +72,16 @@ export function HomeScreen() {
             agents: t("home.agents", { count: agentCount }),
           })}{" "}
           {working.length === 0 ? t("home.idle") : t("home.working", { count: working.length, names })}
-          {waiting.state === "ready" && waiting.count > 0 && (
-            <> {t("home.waiting", { count: waiting.count })}</>
-          )}
+          {waiting.state === "ready" &&
+            (waiting.truncated ? (
+              waiting.count === 0 ? (
+                <> {t("home.waitingUnchecked")}</>
+              ) : (
+                <> {t("home.waitingAtLeast", { count: waiting.count })}</>
+              )
+            ) : (
+              waiting.count > 0 && <> {t("home.waiting", { count: waiting.count })}</>
+            ))}
         </p>
       </div>
       <StatusCards
@@ -206,7 +213,7 @@ function DecisionsCard({ workspaceId, waiting }: { workspaceId: string; waiting:
   const common = useMessages("common");
   const { locale } = useLocale();
   const number = new Intl.NumberFormat(locale);
-  const hasWaiting = waiting.state === "ready" && waiting.count > 0;
+  const hasWaiting = waiting.state === "ready" && (waiting.count > 0 || waiting.truncated);
   return (
     <Surface as="li" className="home__card">
       <p className="home__card-label">
@@ -222,15 +229,32 @@ function DecisionsCard({ workspaceId, waiting }: { workspaceId: string; waiting:
             {common("action.retry")}
           </button>
         </p>
+      ) : waiting.truncated && waiting.count === 0 ? (
+        <p className="home__quiet">{t("home.decisions.truncatedZero")}</p>
       ) : (
         <p className="home__card-value">
-          <strong>{waiting.count > 99 ? "99+" : number.format(waiting.count)}</strong>{" "}
+          <strong>
+            {waiting.count > 99
+              ? "99+"
+              : waiting.truncated
+                ? `${number.format(waiting.count)}+`
+                : number.format(waiting.count)}
+          </strong>{" "}
           <span>{t("home.decisions.unit", { count: waiting.count })}</span>
         </p>
       )}
       <div className="home__card-foot">
         {waiting.state === "ready" &&
-          (waiting.count === 0 ? (
+          (waiting.truncated ? (
+            waiting.count > 0 &&
+            (waiting.urgent > 0 ? (
+              <span className="home__urgent">
+                {t("home.decisions.urgentAtLeast", { count: waiting.urgent })}
+              </span>
+            ) : (
+              <span>{t("home.decisions.truncatedMore")}</span>
+            ))
+          ) : waiting.count === 0 ? (
             <span>{t("home.decisions.none")}</span>
           ) : (
             waiting.urgent > 0 && (

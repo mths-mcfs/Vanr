@@ -13,6 +13,7 @@ import { Rail } from "./Rail.tsx";
 import { Shortcut } from "./Shortcut.tsx";
 import { SECTIONS, sectionOf } from "./sections.ts";
 import { WaitingList } from "./WaitingList.tsx";
+import { type NavCount, navCountState } from "./waiting.ts";
 
 type AreaId = (typeof SECTIONS)[number]["areas"][number];
 
@@ -20,7 +21,7 @@ export type SidebarProps = {
   me: Me;
   workspace: WorkspaceSummary;
   /** Counts shown beside an area, when there is something waiting. */
-  counts: Partial<Record<AreaId, number | "loading" | "failed">>;
+  counts: Partial<Record<AreaId, NavCount | "loading" | "failed">>;
   onRetryCounts: () => void;
   /** The list column is collapsed: only the rail shows. */
   collapsed: boolean;
@@ -40,18 +41,35 @@ function SidebarChannels() {
   return List === undefined ? <p className="side__quiet">{t("channels.reserved")}</p> : <List />;
 }
 
-function AreaLink({ area, workspaceId, count }: { area: AreaId; workspaceId: string; count: number }) {
+function AreaLink({ area, workspaceId, count: raw }: { area: AreaId; workspaceId: string; count: NavCount }) {
   const t = useMessages("shell");
   const label = t(`route.${area}`);
+  const { count, atLeast, active } = navCountState(raw);
+  const ariaLabel = !active
+    ? undefined
+    : atLeast
+      ? count === 0
+        ? t("nav.countUnchecked", { label })
+        : t("nav.countAtLeast", { label, count })
+      : t("nav.count", { label, count });
+  const badge = !active
+    ? null
+    : atLeast && count === 0
+      ? "…"
+      : count > 99
+        ? "99+"
+        : atLeast
+          ? `${count}+`
+          : count;
   return (
     <AppLink
       className="side__link"
       route={area}
       params={{ workspaceId }}
-      {...(count > 0 && { "aria-label": t("nav.count", { label, count }) })}
+      {...(ariaLabel !== undefined && { "aria-label": ariaLabel })}
     >
       <span>{label}</span>
-      {count > 0 && <span className="side__count">{count > 99 ? "99+" : count}</span>}
+      {badge !== null && <span className="side__count">{badge}</span>}
     </AppLink>
   );
 }
@@ -84,9 +102,9 @@ export function Sidebar({
       (sum, channel) => sum + (channel.isMember && !direct.has(channel.id) ? channel.unreadCount : 0),
       0,
     );
-  const countOf = (area: AreaId) => {
+  const countOf = (area: AreaId): NavCount => {
     const count = counts[area];
-    return typeof count === "number" ? count : 0;
+    return count === undefined || count === "loading" || count === "failed" ? 0 : count;
   };
   const links = (areas: readonly AreaId[]) =>
     areas.map((area) => (

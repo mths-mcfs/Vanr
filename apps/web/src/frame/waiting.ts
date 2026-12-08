@@ -16,27 +16,48 @@ const WAITING_CAP = OPEN_DECISIONS.limit;
 const MAX_PAGES = 10;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** A count shown on the rail or sidebar: exact, or a lower bound when older queue pages were not scanned. */
+export type NavCount = number | { readonly count: number; readonly atLeast: true };
+
+export function navCountState(value: NavCount | undefined): {
+  count: number;
+  atLeast: boolean;
+  active: boolean;
+} {
+  if (value === undefined) return { count: 0, atLeast: false, active: false };
+  if (typeof value === "number") return { count: value, atLeast: false, active: value > 0 };
+  return { count: value.count, atLeast: value.atLeast, active: value.count > 0 || value.atLeast };
+}
+
 export type WaitingState =
   | { state: "loading"; retry: () => void }
   | { state: "failed"; retry: () => void }
-  | { state: "ready"; count: number; urgent: number; retry: () => void };
+  | { state: "ready"; count: number; urgent: number; truncated: boolean; retry: () => void };
+
+type CandidateScan = {
+  readonly items: readonly DecisionItem[];
+  /** True when open queue pages remain beyond the scan cutoff (so counts and urgency are lower bounds). */
+  readonly truncated: boolean;
+};
 
 const isForbidden = (error: unknown) => isApiError(error) && error.status === 403;
 
 /**
  * Collects open non-approval items the viewer may be able to resolve across queue pages. Approvals are
  * counted from `myApprovalQueue` and skipped here without triggering overflow, so a page full of read-only
- * approvals never invents a "99+" badge.
+ * approvals never invents a "99+" badge. If scanning stops while `nextCursor` is still present, `truncated`
+ * stays true so callers never mistake an incomplete scan for an exact count or empty queue.
  */
 async function fetchCandidateDecisions(
   client: VanrClient,
   workspaceId: string,
   admin: boolean,
   signal: AbortSignal,
-): Promise<DecisionItem[]> {
+): Promise<CandidateScan> {
   const seenIds = new Set<string>();
   const seenCursors = new Set<string>();
   const items: DecisionItem[] = [];
+  let truncated = false;
   let cursor: string | undefined;
   for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
     const page = await client.call(
@@ -51,12 +72,19 @@ async function fetchCandidateDecisions(
       seenIds.add(item.id);
       items.push(item);
     }
-    if (admin && items.length >= WAITING_CAP) break;
-    if (page.nextCursor === null || seenCursors.has(page.nextCursor)) break;
+    if (page.nextCursor === null) break;
+    if (
+      seenCursors.has(page.nextCursor) ||
+      (admin && items.length >= WAITING_CAP) ||
+      pageIndex === MAX_PAGES - 1
+    ) {
+      truncated = true;
+      break;
+    }
     seenCursors.add(page.nextCursor);
     cursor = page.nextCursor;
   }
-  return items;
+  return { items, truncated };
 }
 
 /** Keeps only the open non-approval items this viewer may actually resolve. */
@@ -117,7 +145,7 @@ export function useWaitingDecisions(
   const sectorIds = useMemo(() => {
     if (admin || decisions.data === undefined) return [];
     const ids = new Set<string>();
-    for (const item of decisions.data) {
+    for (const item of decisions.data.items) {
       if (item.sectorId !== null) ids.add(item.sectorId);
     }
     return [...ids].sort();
@@ -167,11 +195,12 @@ export function useWaitingDecisions(
   if (pendingMembers) return { state: "loading", retry };
   if (failedMembers) return { state: "failed", retry };
 
-  const resolvable = resolvableDecisions(decisions.data, admin, ledSectors);
+  const resolvable = resolvableDecisions(decisions.data.items, admin, ledSectors);
   return {
     state: "ready",
     count: waitingDecisions(myApprovalQueue, resolvable),
     urgent: urgentDecisions(myApprovalQueue, resolvable, Date.now()),
+    truncated: decisions.data.truncated,
     retry,
   };
 }

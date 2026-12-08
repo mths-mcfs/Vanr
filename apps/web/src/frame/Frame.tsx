@@ -300,7 +300,9 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
             ? "failed"
             : overview.isPending || waiting.state === "loading"
               ? "loading"
-              : waiting.count,
+              : waiting.truncated
+                ? { count: waiting.count, atLeast: true }
+                : waiting.count,
       }}
       onRetryCounts={() => {
         void notices.refetch();

@@ -627,15 +627,84 @@ describe("the home of a workspace", () => {
     expect(await both("Decisions, 2 waiting")).toHaveLength(2);
   });
 
-  test("100 resolvable decisions show 99+ on Home and 100 waiting in navigation", async () => {
+  test("100 resolvable decisions announce a lower bound when more pages remain, and exact 100 when done", async () => {
     const page1 = Array.from({ length: 100 }, (_, i) => item(`dec_gap_${i}`, "knowledge_gap"));
-    const server = answering({
+    const truncatedServer = answering({
       "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
       "/decisions": () => ({ decisions: page1, nextCursor: "p2" }),
     });
-    await open(HOME, { server });
-    expect((await card("Waiting for your decision")).textContent).toContain("99+ decisions");
+    const app = await open(HOME, { server: truncatedServer });
+    expect(await screen.findByText(/At least 100 decisions are waiting for you\./)).toBeDefined();
+    expect((await card("Waiting for your decision")).textContent).toBe(
+      "Waiting for your decision99+ decisionsOlder items in the queue were not checked.Open the queue",
+    );
+    expect(await both("Decisions, 100 or more waiting")).toHaveLength(2);
+    app.unmount();
+
+    const exactServer = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": () => ({ decisions: page1, nextCursor: null }),
+    });
+    await open(HOME, { server: exactServer });
+    expect(await screen.findByText(/100 decisions are waiting for you\./)).toBeDefined();
+    expect((await card("Waiting for your decision")).textContent).toBe(
+      "Waiting for your decision99+ decisionsOpen the queue",
+    );
     expect(await both("Decisions, 100 waiting")).toHaveLength(2);
+  });
+
+  test("hitting the scan limit with unread pages never claims Nothing to decide or hides the nav cue", async () => {
+    const server = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": (_body, url) => {
+        const page = Number(url.searchParams.get("cursor") ?? "1");
+        return {
+          decisions: [item(`dec_sales_p${page}`, "knowledge_gap", null, "sec_sales")],
+          nextCursor: String(page + 1),
+        };
+      },
+      "/sectors/sec_sales/members": () => ({
+        members: [{ createdAt: AT, role: "member", sectorId: "sec_sales", userId: "usr_iris" }],
+      }),
+    });
+    await open(HOME, { server, signedInAs: "usr_iris" });
+    const decisionsCard = await card("Waiting for your decision");
+    await within(decisionsCard).findByText("Older open items were not checked here.");
+    expect(within(decisionsCard).queryByText("Nothing to decide") === null).toBe(true);
+    expect(decisionsCard.querySelector(".side__decision") !== null).toBe(true);
+    expect(await screen.findByText(/Older open items could not all be checked here\./)).toBeDefined();
+    expect(await both("Decisions, older items not checked")).toHaveLength(2);
+  });
+
+  test("a 403 membership check settles as not a lead, while a 500 fails the decisions card and retries", async () => {
+    const decisions = [item("dec_print", "knowledge_gap", null, "sec_print")];
+    const forbiddenServer = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": () => ({ decisions, nextCursor: null }),
+    });
+    forbiddenServer.force("listSectorMembers", { kind: "error", status: 403, code: "forbidden" });
+    const first = await open(HOME, { server: forbiddenServer, signedInAs: "usr_iris" });
+    const firstCard = await card("Waiting for your decision");
+    await within(firstCard).findByText("Nothing to decide");
+    expect(within(firstCard).queryByRole("alert") === null).toBe(true);
+    first.unmount();
+
+    const failingServer = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": () => ({ decisions, nextCursor: null }),
+      "/sectors/sec_print/members": () => ({
+        members: [{ createdAt: AT, role: "lead", sectorId: "sec_print", userId: "usr_iris" }],
+      }),
+    });
+    failingServer.force("listSectorMembers", { kind: "error", status: 500, code: "internal" });
+    const second = await open(HOME, { server: failingServer, signedInAs: "usr_iris" });
+    expect(await card("Principal Agent")).toBeDefined();
+    const alert = await within(await card("Waiting for your decision")).findByRole("alert");
+    expect(alert.textContent).toContain("The waiting decisions could not be loaded.");
+    await second.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(async () =>
+      expect((await card("Waiting for your decision")).textContent).toContain("1 decision"),
+    );
   });
 
   test("a plain member only counts non-approval items from sectors they lead, and hides admin-only links", async () => {
