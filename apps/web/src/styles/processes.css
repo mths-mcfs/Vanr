@@ -1,0 +1,408 @@
+/*
+ * The processes area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file
+ * too).
+ *
+ * The list reads as cards, one per process. The editor is one column: the title and its actions, what keeps the
+ * process from being published, then the view picked (a document of step cards, the flow canvas or the code).
+ * A step waiting on a person, and the run waiting on one, carry the amber rail of every decision.
+ */
+@layer vanr.app {
+  .processes__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--vr-space-4);
+  }
+
+  .processes__lead {
+    min-width: 0;
+    max-width: 44rem;
+  }
+
+  .processes__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  .processes__crumbs {
+    margin-block-end: var(--vr-space-2);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+  }
+
+  .processes__tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-4);
+    margin-block: var(--vr-space-4);
+  }
+
+  .processes__search {
+    flex: 1 1 16rem;
+    min-width: 0;
+  }
+
+  .processes__select {
+    min-height: var(--vr-control-md);
+    padding: 0 var(--vr-space-2);
+    color: var(--vr-fg);
+    background-color: var(--vr-bg-raised);
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-2);
+    font: inherit;
+  }
+
+  .processes__select:focus-visible {
+    border-color: var(--vr-focus);
+    outline: var(--vr-border) solid var(--vr-focus);
+  }
+
+  .processes__list,
+  .processes__run-list,
+  .processes__steps,
+  .processes__plain,
+  .processes__timeline {
+    display: grid;
+    gap: var(--vr-space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .processes__row-card,
+  .processes__card,
+  .processes__run {
+    display: grid;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-4);
+    background-color: var(--vr-bg-raised);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+    box-shadow: var(--vr-shadow-card);
+  }
+
+  .processes__row-head,
+  .processes__step-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .processes__row-title {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+    text-decoration: none;
+  }
+
+  .processes__row-title:hover {
+    text-decoration: underline;
+  }
+
+  .processes__row-text {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .processes__meta {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .processes__note {
+    color: var(--vr-fg-muted);
+  }
+
+  .processes__state[data-status="active"] {
+    color: var(--vr-success-fg);
+    background-color: var(--vr-success-wash);
+  }
+
+  .processes__state[data-status="paused"] {
+    color: var(--vr-warning-fg);
+    background-color: var(--vr-warning-wash);
+  }
+
+  .processes__mode-switch {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .processes__figure {
+    margin: 0;
+  }
+
+  .processes__row,
+  .processes__mode-switch {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .processes__form,
+  .processes__document,
+  .processes__drafter,
+  .processes__draft,
+  .processes__sim,
+  .processes__versions,
+  .processes__runs,
+  .processes__config {
+    display: grid;
+    gap: var(--vr-space-3);
+  }
+
+  .processes__draft {
+    padding: var(--vr-space-3);
+    background-color: var(--vr-bg-sunken);
+    border-radius: var(--vr-radius-2);
+  }
+
+  .processes__draft-name,
+  .processes__card-title {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    font-weight: var(--vr-weight-strong);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .processes__draft-steps {
+    margin: 0;
+    padding-inline-start: var(--vr-space-5);
+  }
+
+  .processes__kind {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+  }
+
+  .processes__id {
+    color: var(--vr-fg-subtle);
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+  }
+
+  .processes__entry {
+    padding: 0 var(--vr-space-2);
+    color: var(--vr-accent-fg);
+    background-color: var(--vr-accent-wash);
+    border-radius: var(--vr-radius-pill);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .processes__ok {
+    margin: 0;
+    color: var(--vr-success-fg);
+  }
+
+  .processes__issues {
+    display: grid;
+    gap: var(--vr-space-1);
+    margin: 0;
+    padding-inline-start: var(--vr-space-5);
+    color: var(--vr-danger-fg);
+  }
+
+  .processes__error {
+    margin: 0;
+    color: var(--vr-danger-fg);
+  }
+
+  .processes__summary {
+    margin-block: var(--vr-space-3);
+  }
+
+  .processes__modes {
+    display: grid;
+    gap: var(--vr-space-3);
+    margin-block: var(--vr-space-3);
+  }
+
+  .processes__mode {
+    min-height: var(--vr-control-sm);
+    padding: 0 var(--vr-space-3);
+    color: var(--vr-fg-muted);
+    background-color: transparent;
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-pill);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .processes__mode[aria-pressed="true"] {
+    color: var(--vr-fg);
+    background-color: var(--vr-bg-active);
+    border-color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .processes__mode:disabled {
+    color: var(--vr-fg-disabled);
+    cursor: not-allowed;
+  }
+
+  .processes__mode:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+  }
+
+  .processes__step[data-invalid] {
+    border-color: var(--vr-danger-fg);
+  }
+
+  .processes__step:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+  }
+
+  .processes__step-n {
+    color: var(--vr-fg-subtle);
+  }
+
+  .processes__step-tools {
+    display: flex;
+    gap: var(--vr-space-1);
+    margin-inline-start: auto;
+  }
+
+  .processes__reads,
+  .processes__next,
+  .processes__answers {
+    display: grid;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+  }
+
+  .processes__arrow {
+    min-width: 8rem;
+  }
+
+  .processes__inline-drafter > summary {
+    cursor: pointer;
+    color: var(--vr-accent-fg);
+  }
+
+  .processes__canvas {
+    min-height: 28rem;
+  }
+
+  .processes__code {
+    display: grid;
+    gap: var(--vr-space-2);
+  }
+
+  .processes__code-label {
+    margin: 0;
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .processes__code-editor {
+    padding: var(--vr-space-3);
+    background-color: var(--vr-bg-sunken);
+    border: var(--vr-border) solid var(--vr-line-control);
+    border-radius: var(--vr-radius-2);
+  }
+
+  .processes__code-editor:focus-within {
+    border-color: var(--vr-focus);
+  }
+
+  .processes__code-verdict {
+    margin: 0;
+    color: var(--vr-fg);
+  }
+
+  .processes__pre {
+    overflow: auto;
+    max-height: 20rem;
+    margin: 0;
+    padding: var(--vr-space-3);
+    color: var(--vr-fg);
+    background-color: var(--vr-bg-sunken);
+    border-radius: var(--vr-radius-2);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .processes__timeline-item {
+    display: grid;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-inline-start: var(--vr-ring) solid var(--vr-line);
+  }
+
+  .processes__timeline-item p {
+    margin: 0;
+  }
+
+  .processes__timeline-item[data-status="succeeded"] {
+    border-inline-start-color: var(--vr-success-fg);
+  }
+
+  .processes__timeline-item[data-status="failed"] {
+    border-inline-start-color: var(--vr-danger-fg);
+  }
+
+  .processes__timeline-item[data-status="waiting"] {
+    border-inline-start-color: var(--vr-decision);
+    background-color: var(--vr-decision-wash);
+  }
+
+  .processes__timeline-name {
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .processes__timeline-status {
+    color: var(--vr-fg-muted);
+  }
+
+  .processes__table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--vr-text-sm);
+  }
+
+  .processes__table th,
+  .processes__table td {
+    padding: var(--vr-space-1) var(--vr-space-2);
+    text-align: start;
+    border-block-end: var(--vr-border) solid var(--vr-line);
+  }
+
+  .processes__table td[data-decision="deny"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .processes__table td[data-decision="ask"] {
+    color: var(--vr-warning-fg);
+  }
+
+  .processes__facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: var(--vr-space-1) var(--vr-space-4);
+    margin: 0;
+  }
+
+  .processes__facts dt {
+    color: var(--vr-fg-muted);
+  }
+
+  .processes__facts dd {
+    margin: 0;
+  }
+
+  .processes__label {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+  }
+}

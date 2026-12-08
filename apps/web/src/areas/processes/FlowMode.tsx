@@ -1,0 +1,93 @@
+// The flow view of a spec: each step a card on the canvas, each edge an arrow labeled with its branch. Dragging,
+// adding a step from the palette, connecting two cards and removing one all go back to the working copy through
+// `graphToSpec`, which keeps every field the canvas does not show. The graph the canvas emitted is handed back
+// as it came while the spec is the one it made, so the canvas's own Undo and Redo keep working.
+import { useMemo, useRef, useState } from "react";
+import { useMessages } from "../../i18n/react.tsx";
+import { GraphCanvas, type GraphEditConfig } from "../work/GraphCanvas.tsx";
+import { useStepMaker } from "./DocumentMode.tsx";
+import { graphToSpec, type ProcessGraph, type StepCardData, specToGraph } from "./graph.ts";
+import type { ProcessSpec, ProcessStep } from "./spec.ts";
+
+/** The canvas's palette, by the step kinds a person adds most; the document view offers every kind. */
+const PALETTE_KINDS = [
+  "agent_task",
+  "wait_decision",
+  "business_ci",
+  "connector_action",
+  "deterministic_code",
+] as const;
+
+export function FlowMode({
+  spec,
+  onChange,
+  onOpenStep,
+}: {
+  spec: ProcessSpec;
+  onChange: (spec: ProcessSpec) => void;
+  /** Opens a step in the document view, to set it up. */
+  onOpenStep: (id: string) => void;
+}) {
+  const t = useMessages("processes");
+  const make = useStepMaker();
+  const open = useRef(onOpenStep);
+  open.current = onOpenStep;
+  const [emitted, setEmitted] = useState<{ spec: ProcessSpec; graph: ProcessGraph } | null>(null);
+
+  const card = useMemo(
+    () =>
+      (step: ProcessStep, entry: boolean): StepCardData => ({
+        title: step.title || step.id,
+        eyebrow: t(`kind.${step.kind}`),
+        ...(entry ? { badge: t("flow.entry") } : {}),
+        awaitingDecision: step.kind === "wait_decision",
+        tone: step.kind === "wait_decision" ? "warning" : step.kind === "agent_task" ? "accent" : "neutral",
+        details: [
+          { label: t("flow.detail.id"), value: step.id },
+          { label: t("flow.detail.kind"), value: t(`kind.${step.kind}`) },
+        ],
+        action: { label: t("flow.openInDocument"), onActivate: () => open.current(step.id) },
+      }),
+    [t],
+  );
+  const projected = useMemo(() => specToGraph(spec, card), [spec, card]);
+  const graph = emitted !== null && emitted.spec === spec ? emitted.graph : projected;
+
+  const editable = useMemo<GraphEditConfig>(
+    () => ({
+      palette: PALETTE_KINDS.map((kind) => ({
+        kind,
+        label: t(`kind.${kind}`),
+        data: { title: t(`kind.${kind}`), eyebrow: t(`kind.${kind}`), stepKind: kind } satisfies StepCardData,
+      })),
+      labels: {
+        addFirst: t("flow.addFirst"),
+        toolbar: t("flow.toolbar"),
+        undo: t("flow.undo"),
+        redo: t("flow.redo"),
+        remove: t("flow.remove"),
+      },
+      onGraphChange: (nodes, edges) => {
+        const next = graphToSpec(spec, nodes, edges, (id, kind) => make(kind, id)).spec;
+        setEmitted({ spec: next, graph: { nodes, edges } });
+        onChange(next);
+      },
+    }),
+    [spec, t, make, onChange],
+  );
+
+  return (
+    <div className="processes__flow">
+      <p className="page__muted">{t("flow.hint")}</p>
+      <GraphCanvas
+        ariaLabel={t("flow.label")}
+        className="processes__canvas"
+        nodes={graph.nodes}
+        edges={graph.edges}
+        layout="dagre"
+        direction="LR"
+        editable={editable}
+      />
+    </div>
+  );
+}
