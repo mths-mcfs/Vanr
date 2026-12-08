@@ -24,7 +24,7 @@ import type { AgentRow } from "../agents";
 import { openDm } from "../channels";
 import { postMessage } from "../messages";
 import type { RunningServer } from "../server";
-import { type CoordinatorPorts, coordinatorTools, PROCESS_INPUT_MAX_CHARS } from "./coordinator-tools";
+import { type CoordinatorPorts, coordinatorTools, PROCESS_INPUT_MAX_CHARS } from "./coordinator";
 import type { ToolDef } from "./tools";
 
 const { agents, sectors, sectorMembers, processes, processVersions, processRuns } = schema;

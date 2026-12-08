@@ -24,7 +24,7 @@ import { coverageFor } from "../decisions/coverage";
 import { environmentToolsFor } from "../runners/agent-tools";
 import { cloudToolsFor } from "../runners/cloud-tools";
 import { AGENT_TOOLS } from "../runtime/content-tools";
-import { type CoordinatorPorts, coordinatorTools } from "../runtime/coordinator-tools";
+import { type CoordinatorPorts, coordinatorTools } from "../runtime/coordinator";
 import { DRAFT_REFUSAL, define, type ToolContext, type ToolDef, ToolInputError } from "../runtime/tools";
 import { sectorBudget, sectorCredentials } from "../sectors";
 import {
@@ -766,7 +766,7 @@ export async function toolsFor(
   const assignmentNames = new Set(assignment.map((t) => t.name));
   const out = [...tools.filter((t) => !assignmentNames.has(t.name)), ...assignment];
   if (await hasDatabases(run)) out.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
-  // The Principal Agent coordinates the sectors over the server's motor (coordinator-tools.ts).
+  // The Principal Agent coordinates the sectors over the server's motor (runtime/coordinator/).
   const motor = deps.processes;
   if (agent.isPrimary && motor) {
     const ports: CoordinatorPorts = {
