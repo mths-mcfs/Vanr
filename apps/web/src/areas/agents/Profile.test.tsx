@@ -617,7 +617,9 @@ describe("the Principal Agent", () => {
   });
 
   test("an admin names it after confirming, and the change asks only for the role", async () => {
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
+    const server = newServer();
+    for (const agent of server.agents) agent.isPrimary = false;
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
     const section = await screen.findByRole("region", { name: "Principal Agent" });
     const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
     await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());

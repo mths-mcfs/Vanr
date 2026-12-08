@@ -673,7 +673,8 @@ export class FakeServer {
     this.agentAccess.seed();
     this.runnerWork.seed();
     this.agents = [
-      agent("agt_scout", "workspace_birchwood", "Scout", "usr_ana"),
+      // Scout is Birchwood's Principal Agent, the one the rail's agent place talks to.
+      { ...agent("agt_scout", "workspace_birchwood", "Scout", "usr_ana"), isPrimary: true },
       agent("agt_ledger", "workspace_birchwood", "Ledger", "usr_ana"),
       agent("agt_tally", "workspace_birchwood", "Tally", "usr_jonas"),
       agent("agt_fjell", "workspace_nightshift", "Fjell", "usr_jonas"),

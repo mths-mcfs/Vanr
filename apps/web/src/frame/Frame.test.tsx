@@ -24,12 +24,13 @@ afterEach(() => {
 });
 
 describe("navigation", () => {
-  test("the rail leads to the eight places, and says which one the open screen is in", async () => {
+  test("the rail leads to the nine places, and says which one the open screen is in", async () => {
     await open(`${HOME}/wiki`);
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
     const links = within(rail()).getAllByRole("link");
     expect(links.map((link) => link.getAttribute("aria-label")?.split(",")[0])).toEqual([
       "Home",
+      "Principal Agent",
       "Decisions",
       "Sectors",
       "Chat",
@@ -63,12 +64,46 @@ describe("navigation", () => {
           (link) => link.getAttribute("href") === href && !rail().contains(link),
         ).length;
         const onRail = links.some((link) => link.getAttribute("href") === href && rail().contains(link));
-        // Home, Desk and Agents are places themselves: the rail has them, and the list does not repeat them.
-        const railOnly = area === "home" || area === "desk" || area === "agents";
+        // Home, the Principal Agent, Desk and Agents are places themselves: the rail has them, and the
+        // list does not repeat them.
+        const railOnly = SECTIONS.some((section) => section.route === area && !section.areas.includes(area));
         expect(listed, `${area} in ${id}`).toBe(railOnly ? 0 : 1);
         if (railOnly) expect(onRail).toBe(true);
       }
     }
+  });
+
+  test("the Principal Agent's place lists its threads in place of the channels, and + starts a new one", async () => {
+    const app = await open(`${HOME}/agent/thread_1`);
+    await screen.findByRole("heading", { level: 1, name: "Principal Agent thread" });
+    const place = within(rail()).getByRole("link", { name: "Principal Agent" });
+    expect(place.getAttribute("href")).toBe(`${HOME}/agent`);
+    expect(place.hasAttribute("aria-current")).toBe(true);
+    // Until chat builds the list of threads, its band says so, and nothing breaks.
+    const threads = within(sidebar()).getByRole("region", { name: "Threads" });
+    expect(
+      await within(threads).findByText("The Principal Agent's threads are not part of this build yet."),
+    ).toBeDefined();
+    expect(within(sidebar()).queryByRole("region", { name: "Channels" })).toBeNull();
+    expect(within(sidebar()).queryByRole("button", { name: "New tab" })).toBeNull();
+    await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
+    await screen.findByRole("heading", { level: 1, name: "Principal Agent" });
+    expect(app.address()).toBe(`${HOME}/agent`);
+  });
+
+  test("the agents' own screens stay in the Agents place, beside the Principal Agent's", async () => {
+    const app = await open(`${HOME}/skills`);
+    await screen.findByRole("heading", { level: 1, name: "Skills" });
+    const current = () =>
+      within(rail())
+        .getAllByRole("link")
+        .filter((link) => link.hasAttribute("aria-current"))
+        .map((link) => link.getAttribute("aria-label"));
+    expect(current()).toEqual(["Agents"]);
+    await act(() => app.runtime.router.navigate({ to: `${HOME}/agents` }));
+    await screen.findByRole("heading", { level: 1, name: "Agents" });
+    expect(current()).toEqual(["Agents"]);
+    expect(within(sidebar()).getByRole("region", { name: "Channels" })).toBeDefined();
   });
 
   test("Home is not marked as open on the screens under it", async () => {
@@ -527,7 +562,7 @@ describe("the home of a workspace", () => {
     ).toBeDefined();
     expect(await cards()).toEqual([
       "Waiting for your decision2 decisions2 due within a dayOpen the queue",
-      "Principal AgentNone yetName one in Agents",
+      "Principal AgentScout at workMessage ScoutSee its profile",
       "Running now2 runs",
       "Agent budget38% of this month's budget spentSee usage",
     ]);
@@ -725,6 +760,8 @@ describe("the home of a workspace", () => {
         members: [{ createdAt: AT, role: "member", sectorId: "sec_sales", userId: "usr_iris" }],
       }),
     });
+    // Without a Principal Agent yet, a plain member is not told to name one.
+    for (const agent of memberServer.agents) agent.isPrimary = false;
     const app = await open(HOME, { server: memberServer, signedInAs: "usr_iris" });
     const decisionsCard = await card("Waiting for your decision");
     await within(decisionsCard).findByText("Nothing to decide");
@@ -801,6 +838,13 @@ describe("the home of a workspace", () => {
         .getAllByRole("link")
         .map((link) => [link.textContent, link.getAttribute("href")]),
     ).toEqual([["See its profile", `${HOME}/agents/agt_scout`]]);
+  });
+
+  test("with no Principal Agent, an admin's card says so and leads to naming one in Agents", async () => {
+    const server = newServer();
+    for (const agent of server.agents) agent.isPrimary = false;
+    await open(HOME, { server });
+    expect((await card("Principal Agent")).textContent).toBe("Principal AgentNone yetName one in Agents");
   });
 
   test("with no sector yet, the pulse says what one is and leads to setting one up", async () => {

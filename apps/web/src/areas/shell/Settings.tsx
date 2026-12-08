@@ -21,6 +21,7 @@ const SECTION_PERMISSION: { readonly [S in SettingsSection]: Parameters<typeof c
   profile: "read",
   members: "read",
   storage: "configure",
+  agent: "manage_agents",
   runners: "read",
   connectors: "configure",
   "data-sources": "configure",

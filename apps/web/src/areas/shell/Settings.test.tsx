@@ -18,6 +18,13 @@ describe("the settings frame", () => {
     await renderApp({ path: at("general"), signedInAs: "usr_jonas" });
     await screen.findByRole("heading", { level: 2, name: "General" });
     expect(sections()).toContain("Storage");
+    expect(sections()).toContain("Principal Agent");
+  });
+
+  test("the Principal Agent's section is for admins: a member who opens its address is told so", async () => {
+    await renderApp({ path: at("agent"), signedInAs: "usr_iris" });
+    expect(await screen.findByText("This section is for admins")).toBeDefined();
+    expect(sections()).not.toContain("Principal Agent");
   });
 
   test("a member does not get Storage in the list, and its address says why", async () => {

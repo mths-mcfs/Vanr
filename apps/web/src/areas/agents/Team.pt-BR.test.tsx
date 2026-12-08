@@ -15,9 +15,11 @@ test("the team, in Portuguese", async () => {
     "listitem",
   );
   expect(rows.map((row) => row.textContent)).toEqual([
-    "Scout@scoutEm atividadeDrafting the release notes",
     "Ledger@ledgerEm atividadeReconciling the October invoices",
   ]);
+  // Scout, the sample's Principal Agent, stands above the owners' groups.
+  const principal = screen.getByRole("region", { name: "Agente Principal" });
+  expect(within(principal).getByRole("link", { name: "Conversar com Scout" })).toBeDefined();
   expect(screen.getByRole("list", { name: "Delegações de hoje" }).textContent).toContain(
     "Scout delegou a Ledger",
   );

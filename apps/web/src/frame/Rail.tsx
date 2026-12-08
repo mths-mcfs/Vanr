@@ -1,4 +1,4 @@
-// The rail: the workspace, its eight places, how the interface looks and the person. Always on screen
+// The rail: the workspace, its nine places, how the interface looks and the person. Always on screen
 // beside the content; on a narrow window it opens with the list, in the drawer.
 import { useApiQuery } from "@vanr/client/react";
 import type { Me, WorkspaceSummary } from "@vanr/contract";
