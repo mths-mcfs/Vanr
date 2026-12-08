@@ -260,15 +260,17 @@ test("a Base row that breaks a watched premise challenges the official page and 
     .getByRole("textbox", { name: t("decisions", "answer.note") })
     .fill("Spring promo exceeded the 10% cap; bring it back within policy.");
   await answer.getByRole("button", { name: t("decisions", "answer.submit") }).click();
-  await expect(page.getByText(t("decisions", "status.resolved"), { exact: true })).toBeVisible();
+  const outcome = page.getByRole("region", { name: t("decisions", "outcome.title") });
+  await expect(outcome.getByText(t("decisions", "preset.update_page"))).toBeVisible();
+  await expect(
+    page.getByRole("main").getByText(t("decisions", "status.resolved"), { exact: true }),
+  ).toBeVisible();
 
   // After a reload the resolved decision stays closed on the server with the chosen preset.
   await page.reload();
-  await expect(page.getByText(t("decisions", "status.resolved"), { exact: true })).toBeVisible();
   await expect(
-    page
-      .getByRole("region", { name: t("decisions", "outcome.title") })
-      .getByText(t("decisions", "preset.update_page")),
+    page.getByRole("main").getByText(t("decisions", "status.resolved"), { exact: true }),
   ).toBeVisible();
+  await expect(outcome.getByText(t("decisions", "preset.update_page"))).toBeVisible();
   await expect(answer).toHaveCount(0);
 });
