@@ -597,10 +597,18 @@ export function takeSnapshot(
   };
 
   const walk = (srcDir: string, outDir: string) => {
-    mkdirSync(outDir, { mode: 0o700 });
-    dirs.push(outDir);
-    const opened = openDirectorySafe(root, srcDir, relative(root, srcDir) || ".");
+    let opened: ReturnType<typeof openDirectorySafe>;
     try {
+      opened = openDirectorySafe(root, srcDir, relative(root, srcDir) || ".");
+    } catch (err) {
+      // A folder removed after its parent was listed (a staging's rollback removes the folders it made) is not
+      // in the snapshot. The root itself must exist.
+      if (srcDir !== root && err instanceof RunnerError && err.code === "not_found") return;
+      throw err;
+    }
+    try {
+      mkdirSync(outDir, { mode: 0o700 });
+      dirs.push(outDir);
       const entries: Dirent[] = readdirSync(opened.anchor, { withFileTypes: true });
       entries.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
       for (const e of entries) {
@@ -628,6 +636,7 @@ export function takeSnapshot(
           }
         } else if (e.isFile()) {
           const content = readFileAt(join(opened.anchor, e.name), rel);
+          if (content === GONE) continue;
           if (content === null) excluded.push({ path: rel, reason: "special_file" });
           else if (!maskBytes(content.bytes, masks).equals(content.bytes))
             excluded.push({ path: rel, reason: "secret_content" });
@@ -648,12 +657,22 @@ export function takeSnapshot(
   return { sha256: hashTree(dest), files, bytes, excluded };
 }
 
-function readFileAt(path: string, rel: string): { bytes: Buffer; executable: boolean } | null {
+/** A file removed between the listing of its folder and its open. */
+const GONE = Symbol("gone");
+
+/**
+ * The file's bytes; `null` for a special file or a link put in its place; `GONE` when it no longer exists: a
+ * staging's promote in the same folder moves its temporary files away while the snapshot is taken, and a file that
+ * is gone is not in the snapshot.
+ */
+function readFileAt(path: string, rel: string): { bytes: Buffer; executable: boolean } | null | typeof GONE {
   let fd: number;
   try {
     fd = openSync(path, READ_FLAGS);
   } catch (err) {
-    if ((err as { code?: string }).code === "ELOOP") return null;
+    const code = (err as { code?: string }).code;
+    if (code === "ELOOP") return null;
+    if (code === "ENOENT") return GONE;
     throw new RunnerError("not_allowed", `Could not read ${rel} for the snapshot`);
   }
   try {
