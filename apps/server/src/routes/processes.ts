@@ -10,6 +10,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
+import { log } from "../logger";
 import { type BuilderCompleter, type BuilderContext, draftProcess } from "../processes/builder";
 import {
   allowedServicesFor,
@@ -92,19 +93,27 @@ function launchError(result: Extract<ProcessLaunchResult, { ok: false }>): HttpE
 type Row = { id: string; workspaceId: string; sectorId: string };
 type RunRef = { id: string; workspaceId: string; processId: string; sectorId: string; status: string };
 
-/** Tells the sector's members and workspace admins the process changed, and hands the row on. */
+/** Tells the sector's members and workspace admins the process changed, without failing a committed write. */
 async function changed<R extends Row>(c: Ctx, row: R): Promise<R> {
-  await processChanged(c.get("deps"), row.workspaceId, { processId: row.id, sectorId: row.sectorId });
+  try {
+    await processChanged(c.get("deps"), row.workspaceId, { processId: row.id, sectorId: row.sectorId });
+  } catch (err) {
+    log.warn("realtime.signal_failed", { type: "process.updated", processId: row.id, err });
+  }
   return row;
 }
 
 async function runChanged<R extends RunRef>(c: Ctx, run: R): Promise<R> {
-  await processRunChanged(c.get("deps"), run.workspaceId, {
-    processId: run.processId,
-    runId: run.id,
-    sectorId: run.sectorId,
-    status: run.status,
-  });
+  try {
+    await processRunChanged(c.get("deps"), run.workspaceId, {
+      processId: run.processId,
+      runId: run.id,
+      sectorId: run.sectorId,
+      status: run.status,
+    });
+  } catch (err) {
+    log.warn("realtime.signal_failed", { type: "process.run_updated", runId: run.id, err });
+  }
   return run;
 }
 

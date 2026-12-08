@@ -780,8 +780,9 @@ export async function toolPoliciesFor(
 }
 
 /**
- * The connector services the sector holds a live grant to act with (`use` or `write`, as `sectorCredentials` reads
- * them): the destinations its runs may reach. A `read` grant reaches nothing.
+ * The connector services the sector holds a live grant to write with (`use` or `write`): the destinations
+ * allowed for writes when simulating or when no effect policy is wired. A `read` grant allows read-only
+ * calls through `sectorCredentials` and `processEffectPolicy`, never writes.
  */
 export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]> {
   const rows = await db

@@ -10,13 +10,14 @@ import { and, eq } from "drizzle-orm";
 import { fromKnowledgeGap } from "../src/decisions/projectors";
 import { enqueueDecision } from "../src/decisions/service";
 import { DomainEventBus } from "../src/events/bus";
+import { browserSignals } from "../src/events/subscribers";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { memberOf, seedWorkspace } from "./seed";
 
-const { decisionItems, domainEvents, knowledgePages, memories, sectorMembers } = schema;
+const { decisionItems, domainEvents, knowledgePages, members, memories, processes, sectorMembers } = schema;
 
 const TARGETS = [
   { name: "PGlite", postgres: false, engine: "local" },
@@ -255,6 +256,108 @@ for (const target of TARGETS) {
         expect(runRecipients.length).toBeGreaterThan(0);
         expect(runRecipients.every((p) => p.target.startsWith(`user:${workspaceId}:`))).toBe(true);
         expect(runRecipients.some((p) => p.target === `user:${workspaceId}:${outsider.user.id}`)).toBe(false);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "a failed realtime recipient lookup after commit never turns a committed HTTP write into 500, while the bus subscriber still throws for retry (S10)",
+      async () => {
+        const { row: item } = await enqueueDecision(
+          server.deps.db,
+          fromKnowledgeGap({
+            workspaceId,
+            sectorId,
+            gap: "gap_criterion",
+            question: "Should a realtime lookup failure fail the HTTP response?",
+            subjectKind: "test",
+            subjectId: `s10:${target.engine}`,
+          }),
+        );
+        const origSelect = server.deps.db.select.bind(server.deps.db);
+        let tripped = 0;
+        const failSignalLookup = () => {
+          server.deps.db.select = ((...args: Parameters<typeof origSelect>) => {
+            const fields = args[0] as Record<string, unknown> | undefined;
+            if (fields && Object.keys(fields).length === 1 && fields.userId === members.userId) {
+              tripped++;
+              return {
+                from: () => ({
+                  where: () => Promise.reject(new Error("simulated recipient lookup failure")),
+                }),
+              };
+            }
+            return origSelect(...args);
+          }) as typeof server.deps.db.select;
+        };
+
+        failSignalLookup();
+        try {
+          const beforeCreate = tripped;
+          const created = await owner.browser.json(api("/processes"), "POST", {
+            sectorId,
+            name: "Signal Resilient",
+            spec: {
+              version: 1,
+              name: "Signal Resilient",
+              triggers: [{ kind: "manual" }],
+              entry: "calc",
+              steps: [
+                { id: "calc", title: "calc", kind: "deterministic_code", config: { source: '{"ok":true}' } },
+              ],
+              edges: [],
+            },
+          });
+          expect(created.status).toBe(201);
+          expect(tripped).toBeGreaterThan(beforeCreate);
+          const processId: string = (await body(created)).process.id;
+          const [procRow] = await origSelect({ id: processes.id })
+            .from(processes)
+            .where(eq(processes.id, processId));
+          expect(procRow?.id).toBe(processId);
+
+          const publishedRes = await owner.browser.json(api(`/processes/${processId}/publish`), "POST", {});
+          expect(publishedRes.status).toBe(201);
+
+          const beforeLaunch = tripped;
+          const launched = await owner.browser.json(api(`/processes/${processId}/runs`), "POST", {
+            input: {},
+          });
+          expect(launched.status).toBe(201);
+          expect(tripped).toBeGreaterThan(beforeLaunch);
+
+          const beforeDismiss = tripped;
+          const dismissed = await owner.browser.json(api(`/decisions/${item.id}/dismiss`), "POST", {
+            note: "Not needed",
+          });
+          expect(dismissed.status).toBe(200);
+          expect(tripped).toBeGreaterThan(beforeDismiss);
+          const [decRow] = await origSelect({ status: decisionItems.status })
+            .from(decisionItems)
+            .where(eq(decisionItems.id, item.id));
+          expect(decRow?.status).toBe("dismissed");
+
+          // The DomainEventBus subscriber intentionally lets lookup errors surface so the bus retries delivery.
+          await expect(
+            browserSignals(server.deps).handle({
+              id: "evt_s10",
+              workspaceId,
+              sectorId,
+              actor: null,
+              occurredAt: new Date().toISOString(),
+              source: null,
+              type: "knowledge.premise_challenged",
+              subjectKind: "knowledge_watcher",
+              subjectId: "w_s10",
+              payload: { watcherId: "w_s10", pageId: null },
+              untrusted: false,
+              attempt: 1,
+              dedupeKey: null,
+            }),
+          ).rejects.toThrow("simulated recipient lookup failure");
+        } finally {
+          server.deps.db.select = origSelect;
+        }
       },
       SERVER_TEST_MS,
     );

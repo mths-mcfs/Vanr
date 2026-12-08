@@ -602,10 +602,12 @@ export function sectorBudget(db: Db): SectorBudgetPort {
 /**
  * Connector credentials by precedence (P10), on the connector boundary's own sets (`integrations/access.ts`): the
  * workspace's accounts without the wiki's internal one, and the agent's own. The identity comes first and hides the
- * others for the service, as `credentialsFor` does: with a sector, its granted accounts (`use` or `write`), else the
- * agent's own, else the workspace's; without one, the agent's own, else the workspace's. Then whether it can act: the
- * account active (one needing a new sign-in hides the others and yields nothing), and a workspace account granted to
- * the agent (`agent_grants`); without an agent, only a sector's account can act.
+ * others for the service, as `credentialsFor` does: with a sector, its granted accounts (`read`, `use` or `write`;
+ * `use`/`write` rank ahead of `read` inside the sector tier, and a sector `read` grant still hides an agent's own
+ * write account under the most-specific-identity rule), else the agent's own, else the workspace's; without one,
+ * the agent's own, else the workspace's. Then whether it can act: the account active (one needing a new sign-in
+ * hides the others and yields nothing), and a workspace account granted to the agent (`agent_grants`); without an
+ * agent, only a sector's account can act.
  *
  * Strict: a sector of another workspace, a paused or archived one, an agent of another workspace or archived, and an
  * agent the sector was not granted all get none, so a continuation queued before any of those changes fails its
@@ -663,6 +665,11 @@ export function sectorCredentials(db: Db): SectorCredentialPort {
       .map((r) => ({ ...r, sectorGranted: granted.has(r.id) }));
     return rankCredentials(rows, { agentId, sectorId })
       .filter((r) => r.status === "active" && (r.tier !== "workspace" || !!allow?.connection(r)))
+      .sort((a, b) =>
+        a.tier === "sector" && b.tier === "sector"
+          ? Number(granted.get(a.id) === "read") - Number(granted.get(b.id) === "read")
+          : 0,
+      )
       .map((r) => {
         const mode = r.tier === "sector" ? granted.get(r.id) : undefined;
         return {

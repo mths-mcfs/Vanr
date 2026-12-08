@@ -5,7 +5,7 @@
 import { can, type DecisionItem, type KnowledgeCoverage } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
-import type { AppEnv } from "../context";
+import type { AppEnv, Ctx } from "../context";
 import { coverageFor } from "../decisions/coverage";
 import {
   type DecisionPorts,
@@ -15,6 +15,7 @@ import {
   seesSector,
 } from "../decisions/service";
 import { forbidden, param, readJson, readQuery } from "../http";
+import { log } from "../logger";
 import { decisionChanged } from "../realtime/signals";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
@@ -74,6 +75,18 @@ const resolveBody = z
 const dismissBody = z.object({ note: z.string().trim().max(2000).optional() }).strict();
 
 /** The server binds the wiki's and memory's writers (`ports`) when it mounts these routes. */
+async function notifyDecision(
+  c: Ctx,
+  workspaceId: string,
+  item: Pick<DecisionItem, "id" | "sectorId">,
+): Promise<void> {
+  try {
+    await decisionChanged(c.get("deps"), workspaceId, { decisionId: item.id, sectorId: item.sectorId });
+  } catch (err) {
+    log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: item.id, err });
+  }
+}
+
 export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
   app.get(`${WORKSPACE}/decisions`, async (c) => {
     const me = requireMember(c);
@@ -119,7 +132,7 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
       ...(body.wiki ? { wiki: body.wiki } : {}),
       ...(body.precedent ? { precedent: body.precedent } : {}),
     });
-    await decisionChanged(c.get("deps"), me.workspaceId, { decisionId: item.id, sectorId: item.sectorId });
+    await notifyDecision(c, me.workspaceId, item);
     return c.json(item satisfies DecisionItem);
   });
 
@@ -131,7 +144,7 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
       choice: "dismiss",
       note: body.note ?? null,
     });
-    await decisionChanged(c.get("deps"), me.workspaceId, { decisionId: item.id, sectorId: item.sectorId });
+    await notifyDecision(c, me.workspaceId, item);
     return c.json(item satisfies DecisionItem);
   });
 }

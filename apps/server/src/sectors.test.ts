@@ -440,6 +440,50 @@ describe("sectors: credentials by precedence", () => {
     expect(await tiers(s.id, null)).toEqual([`sector:${sales}`]);
   });
 
+  test("within a sector's grants, use/write accounts rank ahead of an older read account (A16)", async () => {
+    const s = await sector("Two accounts");
+    const lia = await agent(ws, "lia-two");
+    const olderRead = await connection(ws, "Older Read Linear", null, { connector: "linear" });
+    const newerWrite = await connection(ws, "Newer Write Linear", null, { connector: "linear" });
+    await connection(ws, "Lia Own Linear", lia, { connector: "linear" });
+    await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, { resourceKind: "agent", resourceId: lia });
+    const readGrant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
+      resourceKind: "connection",
+      resourceId: olderRead,
+      mode: "read",
+    });
+    const port = sectorCredentials(opened.db);
+    // Sole sector read grant still takes precedence over the agent's own account.
+    expect(
+      await port.candidates({ workspaceId: ws, sectorId: s.id, agentId: lia, service: "linear" }),
+    ).toEqual([expect.objectContaining({ id: olderRead, owner: "sector", mode: "read" })]);
+    // Adding a newer write grant ranks it ahead of the older read grant for both chat and processes.
+    const writeGrant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
+      resourceKind: "connection",
+      resourceId: newerWrite,
+      mode: "write",
+    });
+    const both = await port.candidates({ workspaceId: ws, sectorId: s.id, agentId: lia, service: "linear" });
+    expect(both.map((c) => `${c.id}:${c.mode}`)).toEqual([`${newerWrite}:write`, `${olderRead}:read`]);
+    const procBoth = await port.candidates({
+      workspaceId: ws,
+      sectorId: s.id,
+      agentId: null,
+      service: "linear",
+    });
+    expect(procBoth.map((c) => `${c.id}:${c.mode}`)).toEqual([`${newerWrite}:write`, `${olderRead}:read`]);
+    // Revoking write falls back cleanly to the read account.
+    await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${writeGrant.json.grant.id}`);
+    expect(readGrant.status).toBe(201);
+    const readOnly = await port.candidates({
+      workspaceId: ws,
+      sectorId: s.id,
+      agentId: lia,
+      service: "linear",
+    });
+    expect(readOnly.map((c) => `${c.id}:${c.mode}`)).toEqual([`${olderRead}:read`]);
+  });
+
   test("an own account that needs a new sign-in hides the workspace's: no silent switch of identity", async () => {
     const lia = await agent(ws, "lia-reauth");
     const shop = await connection(ws, "Reauth shop", null, { connector: "notion" });
