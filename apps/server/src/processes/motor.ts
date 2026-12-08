@@ -30,7 +30,10 @@
 //   A workspace write runs in the same transaction as its key and the step's success, and a timed-out one never
 //   retries (its transaction may still commit).
 // - A check or a person's decision goes the main way only on a yes: a refusal, a dismissal or a blocked verdict
-//   fails the step unless an edge is labeled for it (simulate.ts).
+//   fails the step unless an edge is labeled for it (simulate.ts). No person releases a blocked verdict (a paused
+//   sector, a spent budget, a policy that forbids it). A Business CI gap or a sector's non-blocking objection that no
+//   edge routes waits for a person in the queue instead, one item per attempt, and goes on only on their yes: a gap
+//   runs Business CI again first, with the policies the decision brought.
 // - A step's agent run and decision item carry the run's id (`runs.process_run_id`, `decision_items.process_run_id`)
 //   before the step row points at them: the composite FKs refuse anything else.
 // - A step waiting on a decision reads the committed `decision_items` row every time it starts or resumes, so a
@@ -62,11 +65,16 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { type GateCall, gate, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { type ProcessSpec, type ProcessStep, validateProcessSpec } from "@vanr/engine/process-spec";
-import { and, eq, inArray, isNull, notInArray, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { isPublicChannel } from "../channels";
 import type { AppDeps } from "../context";
 import { pgCode } from "../db-errors";
-import { fromProcessAsk } from "../decisions/projectors";
+import {
+  type DecisionInput,
+  fromCrossSectorDebate,
+  fromKnowledgeGap,
+  fromProcessAsk,
+} from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
 import {
   canUseDurable,
@@ -78,6 +86,7 @@ import {
 import type { BusEvent, Subscriber, WakeTarget } from "../events/bus";
 import { conflict } from "../http";
 import { log } from "../logger";
+import { MAX_EVIDENCE_RETRIES, missingEvidence } from "../runtime/business-ci";
 import { sectorStopped } from "../sectors";
 import { canReadPage, type WikiViewer } from "../wiki-access";
 import { type ProcessRunRow, type ProcessRunStepRow, stillManages, type Tx, versionOf } from "./service";
@@ -189,20 +198,52 @@ export interface QueryBasePort {
  */
 export interface AgentTaskPort {
   run(
-    ctx: StepContext & { instructions: string; agentId: string | null; idempotencyKey: string },
+    ctx: StepContext & {
+      instructions: string;
+      agentId: string | null;
+      /** The step's model profile; null: the sector's or the product's. */
+      model?: ProcessStep["model"] | null;
+      idempotencyKey: string;
+    },
   ): Promise<StepResult & { agentRunId: string | null }>;
+}
+
+/**
+ * What a `business_ci` step asks its port to look up when a rule's fact is missing, before a person decides: at
+ * most `MAX_EVIDENCE_RETRIES` lookups per attempt.
+ */
+export interface EvidenceLookup {
+  /** The rules' missing facts, as the verdict worded them. */
+  missing: string[];
+  /** Where to look besides the sector's own Bases: the Bases and pages the step's context names. */
+  sources: { bases: string[]; wikiPages: string[] };
+  /** This lookup's number, from 1 to `maxLookups`. */
+  lookup: number;
+  maxLookups: number;
 }
 
 /** The semantic stage of Business CI. Without one, the deterministic stage decides and text-only policies fail closed. */
 export interface BusinessCiPort {
   evaluate(
-    ctx: StepContext & { action: string; policyPageIds: string[] },
-  ): Promise<{ outcome: BusinessCIOutcome; findings: unknown[]; costUsd?: number }>;
+    ctx: StepContext & { action: string; policyPageIds: string[]; evidence?: EvidenceLookup },
+  ): Promise<CiVerdict>;
 }
 
-/** A debate across sectors; `output.outcome` is its verdict (`approved` lets the run go on). */
+type CiVerdict = { outcome: BusinessCIOutcome; findings: unknown[]; costUsd?: number };
+
+/**
+ * A debate across sectors; `output.outcome` is its verdict (`approved` lets the run go on), and
+ * `output.strongestObjection` and `output.synthesis` what a person reads when it doesn't.
+ */
 export interface DebateCheckPort {
-  check(ctx: StepContext & { question: string; sectorIds: string[] }): Promise<StepResult>;
+  check(
+    ctx: StepContext & {
+      question: string;
+      sectorIds: string[];
+      /** The step's model profile; null: the sector's or the product's. */
+      model?: ProcessStep["model"] | null;
+    },
+  ): Promise<StepResult>;
 }
 
 /**
@@ -733,14 +774,22 @@ export async function policiesFor(
   spec: ProcessSpec,
   viewer: WikiViewer | null,
 ): Promise<ScopedPolicy[]> {
-  const ids = [
-    ...new Set(spec.steps.flatMap((s) => (s.kind === "business_ci" ? s.config.policyPageIds : []))),
-  ];
+  const ids = spec.steps.flatMap((s) => (s.kind === "business_ci" ? s.config.policyPageIds : []));
+  return policiesById(db, scope, ids, viewer);
+}
+
+/** The official policy pages among `ids` in the run's scope, as `policiesFor` reads them. */
+async function policiesById(
+  db: Db,
+  scope: Scope,
+  ids: readonly string[],
+  viewer: WikiViewer | null,
+): Promise<ScopedPolicy[]> {
   if (ids.length === 0) return [];
   const rows = await db
     .select({ id: knowledgePages.id, spec: knowledgePages.policySpec, access: knowledgePages.access })
     .from(knowledgePages)
-    .where(and(officialPolicyIn(scope), inArray(knowledgePages.id, ids)));
+    .where(and(officialPolicyIn(scope), inArray(knowledgePages.id, [...new Set(ids)])));
   return scoped(db, scope.workspaceId, rows, viewer);
 }
 
@@ -983,17 +1032,7 @@ async function settleWait(
     const d = await decisionOf(db, run, row.decisionItemId);
     if (d?.status === "pending") return waitFor("decision");
     if (d?.status === "resolved" && d.resolution?.choice === "approve") {
-      // The step goes back to `exec` and the run leaves `waiting` together, or neither does.
-      await db.transaction(async (tx) => {
-        await tx
-          .update(processRunSteps)
-          .set({ status: "pending" })
-          .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")));
-        await tx
-          .update(processRuns)
-          .set({ status: "running", wait: null, waitUntil: null, updatedAt: deps.now() })
-          .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
-      });
+      await reopenStep(deps, run, row);
       return null;
     }
     await failStep(
@@ -1002,6 +1041,32 @@ async function settleWait(
       row,
       new StepError("process.effect_rejected", "A person did not approve the action"),
     );
+    return null;
+  }
+
+  // A check a person settles: a Business CI gap or a sector's objection. Only a yes goes on (S4); a no, a
+  // dismissal or a cancel fails the step, whatever edge the spec labels.
+  if (step.kind === "business_ci" || step.kind === "debate_check") {
+    const d = await decisionOf(db, run, row.decisionItemId);
+    if (d?.status === "pending") return waitFor("decision");
+    if (d?.status !== "resolved" || d.resolution?.choice !== "approve") {
+      await failStep(
+        deps,
+        run,
+        row,
+        new StepError("process.decision_rejected", `${step.title}: a person did not approve going on`),
+      );
+      return null;
+    }
+    // Business CI runs again on `exec`, with the policies the decision brought (`approvedGap`).
+    if (step.kind === "business_ci") await reopenStep(deps, run, row);
+    else
+      await succeedWait(deps, run, row, {
+        ...row.output,
+        outcome: "approved",
+        objection: outcomeOf(row.output),
+        note: d.resolution?.note ?? null,
+      });
     return null;
   }
 
@@ -1065,6 +1130,19 @@ async function settleWait(
   await failStep(deps, run, row, new StepError("process.bad_wait", `A ${step.kind} step can't wait`));
   return null;
 }
+
+/** A waiting step goes back to `exec` and the run leaves `waiting` together, or neither does. */
+const reopenStep = (deps: AppDeps, run: RunRow, row: StepRow) =>
+  deps.db.transaction(async (tx) => {
+    await tx
+      .update(processRunSteps)
+      .set({ status: "pending" })
+      .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")));
+    await tx
+      .update(processRuns)
+      .set({ status: "running", wait: null, waitUntil: null, updatedAt: deps.now() })
+      .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
+  });
 
 async function succeedWaitIn(
   tx: Tx,
@@ -1300,48 +1378,17 @@ async function runKind(
         ...ctx,
         instructions: step.config.instructions,
         agentId: step.config.agentId ?? null,
+        model: step.model ?? null,
         // An agent run is no outside effect: each attempt starts its own.
         idempotencyKey: `process:${run.id}:${step.id}:${row.attempt}`,
       });
       if (res.agentRunId) await requireLinkedAgentRun(deps.db, run, res.agentRunId);
       return res;
     }
-    case "business_ci": {
-      let verdict: { outcome: BusinessCIOutcome; findings: unknown[]; costUsd?: number };
-      if (ex.businessCi)
-        verdict = await ex.businessCi.evaluate({
-          ...ctx,
-          action: step.config.action,
-          policyPageIds: step.config.policyPageIds,
-        });
-      else {
-        // The policies run on the effects this check gates, as the gate will see them.
-        const calls = await Promise.all(
-          gatedEffects(spec, step.id).map(async (s) =>
-            effectCall(s, await effectContextFor(deps, cfg, run, s)),
-          ),
-        );
-        const scope = { workspaceId: run.workspaceId, sectorId: run.sectorId };
-        verdict = businessCiVerdict(step, ctx, await policiesFor(deps.db, scope, spec, null), risk, calls);
-      }
-      const out: StepResult = {
-        output: { outcome: verdict.outcome, findings: verdict.findings },
-        ...(typeof verdict.costUsd === "number" ? { costUsd: verdict.costUsd } : {}),
-      };
-      blockUnlessRouted(spec, step, verdict.outcome, "business_ci");
-      return out;
-    }
-    case "debate_check": {
-      if (!ex.debate) throw missing("debate runner");
-      const res = await ex.debate.check({
-        ...ctx,
-        question: step.config.question,
-        sectorIds: step.config.sectorIds ?? [],
-      });
-      const outcome = outcomeOf(res.output) ?? "approved";
-      blockUnlessRouted(spec, step, outcome, "debate");
-      return { ...res, output: { ...res.output, outcome } };
-    }
+    case "business_ci":
+      return businessCiStep(deps, cfg, run, spec, step, row, ctx, risk);
+    case "debate_check":
+      return debateStep(deps, cfg, run, spec, step, row, ctx);
     case "connector_action":
       return connectorEffect(deps, cfg, run, spec, step, row, ctx, risk, effect);
     case "mutate_workspace":
@@ -1353,13 +1400,255 @@ async function runKind(
   }
 }
 
+/** The error of a check whose outcome stops the run. */
+const checkFailed = (step: ProcessStep, outcome: string, what: string) =>
+  new StepError(`${what}.${outcome.slice(0, 60)}`, `${step.title}: ${outcome.slice(0, 200)}`);
+
+type CiStep = Extract<ProcessStep, { kind: "business_ci" }>;
+type DebateStep = Extract<ProcessStep, { kind: "debate_check" }>;
+
+const isGap = (outcome: string): outcome is "gap_criterion" | "gap_evidence" =>
+  outcome === "gap_criterion" || outcome === "gap_evidence";
+
+/** The verdict on the step's policies: the port's, or the deterministic stage on the effects the check gates. */
+async function ciVerdict(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  spec: ProcessSpec,
+  step: CiStep,
+  ctx: StepContext,
+  risk: RiskTracker,
+  evidence: EvidenceLookup | null,
+): Promise<CiVerdict> {
+  const port = cfg.executors.businessCi;
+  if (port)
+    return port.evaluate({
+      ...ctx,
+      action: step.config.action,
+      policyPageIds: step.config.policyPageIds,
+      ...(evidence ? { evidence } : {}),
+    });
+  // The policies run on the effects this check gates, as the gate will see them.
+  const calls = await Promise.all(
+    gatedEffects(spec, step.id).map(async (s) => effectCall(s, await effectContextFor(deps, cfg, run, s))),
+  );
+  const scope = { workspaceId: run.workspaceId, sectorId: run.sectorId };
+  return businessCiVerdict(
+    step,
+    ctx,
+    await policiesById(deps.db, scope, step.config.policyPageIds, null),
+    risk,
+    calls,
+  );
+}
+
 /**
- * A check that didn't approve stops the run, unless the spec routes that outcome somewhere (`when: "blocked"`); a
- * routed one goes only that way (the walk takes unlabeled edges on a yes alone).
+ * The official policies a person's yes to this attempt's gap brought: the page their decision wrote, and every
+ * official policy of the run's scope changed since the gap opened (a rule written straight in the wiki). Null when
+ * the attempt asked no one. Pages that aren't official policies don't count: their gap stays open.
  */
-function blockUnlessRouted(spec: ProcessSpec, step: ProcessStep, outcome: string, what: string) {
-  if (!checkRouted(spec, step, outcome))
-    throw new StepError(`${what}.${outcome.slice(0, 60)}`, `${step.title}: ${outcome.slice(0, 200)}`);
+async function approvedGap(deps: AppDeps, run: RunRow, row: StepRow): Promise<string[] | null> {
+  if (!row.decisionItemId) return null;
+  const [d] = await deps.db
+    .select({
+      status: decisionItems.status,
+      resolution: decisionItems.resolution,
+      at: decisionItems.createdAt,
+    })
+    .from(decisionItems)
+    .where(and(eq(decisionItems.workspaceId, run.workspaceId), eq(decisionItems.id, row.decisionItemId)));
+  if (d?.status !== "resolved" || d.resolution?.choice !== "approve")
+    throw new StepError("process.decision_rejected", "A person did not approve going on");
+  const written = d.resolution.wikiPageId ?? null;
+  const pages = await deps.db
+    .select({ id: knowledgePages.id })
+    .from(knowledgePages)
+    .where(
+      and(
+        officialPolicyIn(run),
+        written
+          ? or(eq(knowledgePages.id, written), gte(knowledgePages.updatedAt, d.at))
+          : gte(knowledgePages.updatedAt, d.at),
+      ),
+    );
+  return pages.map((p) => p.id);
+}
+
+/** The finding messages a queue item shows: the verdict's own lines (a restricted policy's are generic already). */
+function findingText(findings: readonly unknown[], fallback: string): string {
+  const lines = findings.flatMap((f) =>
+    typeof f === "object" && f !== null && typeof (f as { message?: unknown }).message === "string"
+      ? [(f as { message: string }).message]
+      : [],
+  );
+  return ([...new Set(lines)].join("; ") || fallback).slice(0, 2_000);
+}
+
+/**
+ * A `business_ci` step. An outcome the spec routes goes that way. A block it doesn't route fails the step: no person
+ * releases one (S4). A rule's missing fact gets up to `MAX_EVIDENCE_RETRIES` lookups through the port first. A gap
+ * still open asks a person (`knowledge_gap`, one per attempt) and the step waits; on their yes it runs again with the
+ * policies the yes brought (`approvedGap`), and a gap still open then fails it instead of asking again.
+ */
+async function businessCiStep(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  spec: ProcessSpec,
+  step: CiStep,
+  row: StepRow,
+  ctx: StepContext,
+  risk: RiskTracker,
+): Promise<KindResult> {
+  const brought = await approvedGap(deps, run, row);
+  const checked: CiStep = brought?.length
+    ? {
+        ...step,
+        config: { ...step.config, policyPageIds: [...new Set([...step.config.policyPageIds, ...brought])] },
+      }
+    : step;
+  let verdict = await ciVerdict(deps, cfg, run, spec, checked, ctx, risk, null);
+  let costUsd = verdict.costUsd;
+  let lookups = 0;
+  while (
+    cfg.executors.businessCi &&
+    verdict.outcome === "gap_evidence" &&
+    lookups < MAX_EVIDENCE_RETRIES &&
+    !checkRouted(spec, step, verdict.outcome)
+  ) {
+    const missing = missingEvidence(verdict.findings);
+    if (missing.length === 0) break;
+    lookups++;
+    verdict = await ciVerdict(deps, cfg, run, spec, checked, ctx, risk, {
+      missing,
+      sources: { bases: step.context?.bases ?? [], wikiPages: step.context?.wikiPages ?? [] },
+      lookup: lookups,
+      maxLookups: MAX_EVIDENCE_RETRIES,
+    });
+    if (typeof verdict.costUsd === "number") costUsd = (costUsd ?? 0) + verdict.costUsd;
+  }
+  const output = {
+    outcome: verdict.outcome,
+    findings: verdict.findings,
+    ...(lookups > 0 ? { evidenceLookups: lookups } : {}),
+  };
+  if (checkRouted(spec, step, verdict.outcome))
+    return { output, ...(typeof costUsd === "number" ? { costUsd } : {}) };
+  if (!isGap(verdict.outcome)) throw checkFailed(step, verdict.outcome, "business_ci");
+  if (brought)
+    throw new StepError(
+      "business_ci.gap_unresolved",
+      `${step.title}: still ${verdict.outcome} after a person approved; write the missing policy or fact as official`,
+    );
+  tooLarge(output);
+  return suspendStep(
+    deps,
+    run,
+    row,
+    ctx,
+    fromKnowledgeGap({
+      workspaceId: run.workspaceId,
+      sectorId: run.sectorId,
+      processRunId: run.id,
+      processId: run.processId,
+      gap: verdict.outcome,
+      question: `${step.title}: ${verdict.outcome === "gap_evidence" ? "a fact is missing" : "no policy decides this"}`,
+      detail: findingText(verdict.findings, verdict.outcome),
+      subjectKind: "process_step",
+      subjectId: step.id,
+      attempt: row.attempt,
+    }),
+    output,
+  );
+}
+
+/**
+ * A `debate_check` step, its seats on the step's model. An outcome the spec routes goes that way. A block fails the
+ * step: a paused or spent sector, or a policy a sector says forbids it, is no objection a person settles (S4). Any
+ * other objection asks a person (`cross_sector_debate`, one per attempt) and the step waits for their yes.
+ */
+async function debateStep(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  spec: ProcessSpec,
+  step: DebateStep,
+  row: StepRow,
+  ctx: StepContext,
+): Promise<KindResult> {
+  const port = cfg.executors.debate;
+  if (!port) throw missing("debate runner");
+  const sectorIds = step.config.sectorIds ?? [];
+  const res = await port.check({
+    ...ctx,
+    question: step.config.question,
+    sectorIds,
+    model: step.model ?? null,
+  });
+  const outcome = outcomeOf(res.output) ?? "approved";
+  const result = { ...res, output: { ...res.output, outcome } };
+  if (checkRouted(spec, step, outcome)) return result;
+  if (outcome === "blocked") throw checkFailed(step, outcome, "debate");
+  tooLarge(result.output);
+  const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  return suspendStep(
+    deps,
+    run,
+    row,
+    ctx,
+    fromCrossSectorDebate({
+      subjectKind: "process_step",
+      workspaceId: run.workspaceId,
+      sectorId: run.sectorId,
+      processRunId: run.id,
+      processId: run.processId,
+      stepId: step.id,
+      attempt: row.attempt,
+      question: step.config.question,
+      synthesis: text(res.output.synthesis).slice(0, 4_000),
+      objection: (text(res.output.strongestObjection) || outcome).slice(0, 2_000),
+      sectors: sectorIds.length > 0 ? sectorIds : [run.sectorId],
+    }),
+    result.output,
+  );
+}
+
+/**
+ * Hands the running attempt to a person, in one transaction: the decision item first (the step points at it), the
+ * step `waiting` with `output` (what the person decides on), and the run waiting on it. A run that ended opens
+ * nothing, nor does an attempt whose time ran out: its row already failed, and the next attempt asks instead.
+ */
+async function suspendStep(
+  deps: AppDeps,
+  run: RunRow,
+  row: StepRow,
+  ctx: StepContext,
+  item: DecisionInput,
+  output?: Record<string, unknown>,
+): Promise<"waiting"> {
+  if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
+  await deps.db.transaction(async (tx) => {
+    if (!(await lockLiveRun(tx, run.id))) throw new StepError("process.run_ended", "The run ended");
+    const [mine] = await tx
+      .update(processRunSteps)
+      .set({ status: "waiting", ...(output ? { output } : {}) })
+      .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "running")))
+      .returning({ id: processRunSteps.id });
+    if (!mine) throw new StepError("process.step_timeout", "The step ran past its limit", true);
+    const { row: queued } = await enqueueDecision(tx, item);
+    await tx.update(processRunSteps).set({ decisionItemId: queued.id }).where(eq(processRunSteps.id, row.id));
+    await tx
+      .update(processRuns)
+      .set({
+        status: "waiting",
+        wait: { kind: "decision", stepId: row.stepId, decisionItemId: queued.id, until: null },
+        waitUntil: null,
+        updatedAt: deps.now(),
+      })
+      .where(and(eq(processRuns.id, run.id), notInArray(processRuns.status, [...TERMINAL])));
+  });
+  return "waiting";
 }
 
 async function requireLinkedAgentRun(db: Db, run: RunRow, agentRunId: string) {
@@ -1475,54 +1764,31 @@ async function gateEffect(
     if (d?.status === "pending") return null;
     throw new StepError("process.effect_rejected", "A person did not approve the action");
   }
-  const at = deps.now();
   const destination = call.destination.kind === "external" ? call.destination.target : call.destination.kind;
-  if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
-  await deps.db.transaction(async (tx) => {
-    // A run canceled meanwhile opens no approval.
-    if (!(await lockLiveRun(tx, run.id))) throw new StepError("process.run_ended", "The run ended");
-    // Nor does an attempt whose time ran out: its row already failed, and the next attempt asks instead.
-    const [mine] = await tx
-      .update(processRunSteps)
-      .set({ status: "waiting" })
-      .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "running")))
-      .returning({ id: processRunSteps.id });
-    if (!mine) throw new StepError("process.step_timeout", "The step ran past its limit", true);
-    const { row: item } = await enqueueDecision(tx, {
-      ...fromProcessAsk({
-        workspaceId: run.workspaceId,
-        sectorId: run.sectorId,
-        processRunId: run.id,
-        stepId: step.id,
-        attempt: row.attempt,
-        question: `Approve: ${step.title}`,
-        options: ["approve", "reject"],
-      }),
-      summary: `${call.tool} → ${destination}`,
-      effect: decision.effect,
-      payload: {
-        stepId: step.id,
-        attempt: row.attempt,
-        options: ["approve", "reject"],
-        allowFreeText: false,
-        payloadHash: decision.payloadHash,
-        reason: decision.reason,
-        flags: decision.flags,
-        tool: call.tool,
-        destination,
-        preview: decision.preview,
-      },
-    });
-    await tx.update(processRunSteps).set({ decisionItemId: item.id }).where(eq(processRunSteps.id, row.id));
-    await tx
-      .update(processRuns)
-      .set({
-        status: "waiting",
-        wait: { kind: "decision", stepId: step.id, decisionItemId: item.id, until: null },
-        waitUntil: null,
-        updatedAt: at,
-      })
-      .where(and(eq(processRuns.id, run.id), notInArray(processRuns.status, [...TERMINAL])));
+  await suspendStep(deps, run, row, ctx, {
+    ...fromProcessAsk({
+      workspaceId: run.workspaceId,
+      sectorId: run.sectorId,
+      processRunId: run.id,
+      stepId: step.id,
+      attempt: row.attempt,
+      question: `Approve: ${step.title}`,
+      options: ["approve", "reject"],
+    }),
+    summary: `${call.tool} → ${destination}`,
+    effect: decision.effect,
+    payload: {
+      stepId: step.id,
+      attempt: row.attempt,
+      options: ["approve", "reject"],
+      allowFreeText: false,
+      payloadHash: decision.payloadHash,
+      reason: decision.reason,
+      flags: decision.flags,
+      tool: call.tool,
+      destination,
+      preview: decision.preview,
+    },
   });
   return null;
 }

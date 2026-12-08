@@ -147,6 +147,25 @@ describe("an item's page, by kind", () => {
     );
   });
 
+  test("a process step's objection links to its run, never to a debate page (G13)", async () => {
+    await openItem("dec_debate", {
+      setup: ({ state }) => {
+        const debate = state.items.find((each) => each.id === "dec_debate");
+        if (debate)
+          Object.assign(debate, {
+            subjectKind: "process_step",
+            subjectId: "step_check",
+            processRunId: "prun_7",
+            payload: { ...debate.payload, processId: "prc_rush", stepId: "step_check", attempt: 2 },
+          });
+      },
+    });
+    expect(screen.queryByRole("link", { name: "Debate" }) === null).toBe(true);
+    expect(
+      within(screen.getByRole("main")).getByRole("link", { name: "Processes" }).getAttribute("href"),
+    ).toBe(`/workspace/${WORKSPACE}/processes/prc_rush/runs/prun_7`);
+  });
+
   test("a contradicted page shows the fact that contradicts it", async () => {
     await openItem("dec_premise");
     expect(screen.getByText("What the data shows now")).toBeDefined();

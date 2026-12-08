@@ -2674,14 +2674,15 @@ const VERIFICATION_LABEL_CHARS = 200;
 
 export interface VerificationSeat {
   sectorId: string;
-  /** The agent that speaks for the sector; it needs an active grant there. Null: the product model, no agent. */
-  agentId: string | null;
+  /** The agent that speaks for the sector; it needs an active grant there. Absent or null: the sector speaks. */
+  agentId?: string | null;
 }
 
 /** One model call of a verification. The caller binds it (the sector's spend, the model). */
 export interface VerificationCall {
   sectorId: string;
   sectorName: string;
+  /** The seat's agent, or null when the sector speaks with no agent. */
   agentId: string | null;
   system: string;
   prompt: string;
@@ -2763,7 +2764,7 @@ async function seatCheck(
     .from(schema.sectors)
     .where(and(eq(schema.sectors.workspaceId, workspaceId), eq(schema.sectors.id, seat.sectorId)));
   if (!sector) return { refusal: `Sector ${seat.sectorId} is not in this workspace` };
-  if (seat.agentId === null) return sector;
+  if (seat.agentId === undefined || seat.agentId === null) return sector;
   const [granted] = await db
     .select({ id: agents.id })
     .from(agents)
@@ -2836,7 +2837,7 @@ export async function runHeadlessVerificationDebate(
         answer = await input.ask({
           sectorId: seat.sectorId,
           sectorName,
-          agentId: seat.agentId,
+          agentId: seat.agentId ?? null,
           system: VERIFICATION_SYSTEM,
           prompt: verificationPrompt(sectorName, input.material),
           what: `Business CI verification (${sectorName})`,

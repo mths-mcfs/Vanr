@@ -121,7 +121,7 @@ function fakePorts(
         await ports.model({
           stage: "debate",
           sectorId: seat.sectorId,
-          agentId: seat.agentId,
+          agentId: seat.agentId ?? null,
           system: "",
           prompt: "",
           what: "",

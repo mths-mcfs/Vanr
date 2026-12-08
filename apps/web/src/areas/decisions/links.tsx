@@ -1,5 +1,6 @@
-// Where an item came from, as links: its sector, the process that waits on it, the conversation it was
-// raised in, the debate, the desk conversation, the approvals list. Only what the item names is shown.
+// Where an item came from, as links: its sector, the process run that waits on it, the conversation it was
+// raised in, the debate, the desk conversation, the approvals list. Only what the item names is shown. A process
+// step's item (a Business CI gap, a `debate_check` objection) links to its run: it has no page of its own.
 import type { DecisionItem } from "@vanr/contract";
 import type { ReactNode } from "react";
 import { AppLink } from "../../app/navigation.tsx";
@@ -26,15 +27,22 @@ export function OriginLinks({
         </AppLink>
       ),
     });
-  if (item.processRunId !== null)
+  if (item.processRunId !== null) {
+    const processId = typeof item.payload.processId === "string" ? item.payload.processId : null;
     links.push({
       key: "process",
-      node: (
-        <AppLink route="processes" params={{ workspaceId }}>
-          {t("link.process")}
-        </AppLink>
-      ),
+      node:
+        processId !== null ? (
+          <AppLink route="processRun" params={{ workspaceId, processId, runId: item.processRunId }}>
+            {t("link.process")}
+          </AppLink>
+        ) : (
+          <AppLink route="processes" params={{ workspaceId }}>
+            {t("link.process")}
+          </AppLink>
+        ),
     });
+  }
   if (view.kind === "knowledge_gap" && view.channelId !== null)
     links.push({
       key: "channel",
