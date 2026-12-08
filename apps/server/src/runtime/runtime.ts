@@ -3803,9 +3803,11 @@ export class AgentRuntime implements RuntimePort {
               ? "run.sessionBudgetExhausted"
               : channelOut
                 ? "run.channelBudgetExhausted"
-                : budgetOut
-                  ? "run.budgetExhausted"
-                  : "run.failed",
+                : sectorOut
+                  ? "run.sectorStopped"
+                  : budgetOut
+                    ? "run.budgetExhausted"
+                    : "run.failed",
           templateVars: { code },
         },
         { status: "failed", error: errorText, errorCode: code },

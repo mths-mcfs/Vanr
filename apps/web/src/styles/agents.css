@@ -51,6 +51,89 @@
     list-style: none;
   }
 
+  /* The Principal Agent stands above the gallery: wider, raised, edged in the accent. */
+  .team-principal {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: start;
+    gap: var(--vr-space-4);
+    padding: var(--vr-space-5);
+    border: var(--vr-border) solid var(--vr-accent);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+  }
+
+  .team-principal__text {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  .team-principal__text .page__heading,
+  .team-principal__text .page__muted {
+    margin: 0;
+  }
+
+  .team-principal__actions {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  @media (max-width: 40rem) {
+    .team-principal {
+      grid-template-columns: auto minmax(0, 1fr);
+    }
+
+    .team-principal__actions {
+      grid-column: 1 / -1;
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+  }
+
+  .team__intro {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+  }
+
+  .team__intro .page__muted,
+  .team__no-principal {
+    margin: 0;
+  }
+
+  /* The sectors an agent's budget and connectors belong to: a line, then their links. */
+  .agent-sectors {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .agent-sectors .page__muted {
+    margin: 0;
+  }
+
+  .agent-sectors__list {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2) var(--vr-space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .agent-sectors__link {
+    color: inherit;
+    text-decoration: none;
+  }
+
   .team-agent {
     position: relative;
     display: flex;

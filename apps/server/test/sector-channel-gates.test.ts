@@ -481,6 +481,11 @@ for (const target of TARGETS) {
         const { run, lines } = await mention(w, '[[tool:create_issue {"title":"From a paused sector"}]]');
         expect(run).toMatchObject({ status: "failed", sectorId: w.sectorId });
         expect(lines).toEqual([]);
+        const posted = await server.deps.db
+          .select({ meta: schema.messages.meta })
+          .from(schema.messages)
+          .where(and(eq(schema.messages.channelId, w.channelId), eq(schema.messages.authorKind, "agent")));
+        expect(posted.map((m) => m.meta?.bodyTemplate)).toContain("run.sectorStopped");
         const made = await server.deps.db
           .select()
           .from(issues)

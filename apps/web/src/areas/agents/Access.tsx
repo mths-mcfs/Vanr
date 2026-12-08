@@ -4,7 +4,8 @@
 // them, in one channel the agent is in. The server answers with the rules on channels this person may
 // read and keeps the others as they are, so a member never sees the rules of a private channel they are
 // not in: this screen shows and replaces exactly what came back. Whoever edits the agent changes them;
-// everyone else reads them. The connector screens themselves are the workspace settings'.
+// everyone else reads them. The connector screens themselves are the workspace settings'; the
+// operational connectors a sector's work runs on are granted to the sector, so this screen links there.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, ChannelAccessLevel, ChannelAccessRule, Connection } from "@vanr/contract";
 import {
@@ -25,6 +26,7 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { MailInbox } from "./MailInbox.tsx";
 import { Reach } from "./Reach.tsx";
+import { SectorLinks } from "./SectorLinks.tsx";
 import { Sources } from "./Sources.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
@@ -73,6 +75,9 @@ export function Access(props: Props) {
   }
   return (
     <>
+      <Section title={t("sectors.title")}>
+        <SectorLinks workspaceId={props.workspaceId} text={t("sectors.access")} />
+      </Section>
       <Section title={t("reach.title")} help={t("reach.help")}>
         <Reach {...props} />
       </Section>
