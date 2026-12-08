@@ -1128,15 +1128,19 @@ export default {
   "recur.form.processTitle": "O processo que ela inicia",
   "recur.form.processPick": "Escolha um processo",
   "recur.form.processOption": "{name} · {sector} · {status}",
-  "recur.form.noProcess": "Ainda não há processo que você possa ler. Quem lidera um setor cria em Processos.",
+  "recur.form.noProcess":
+    "Nenhum processo de um setor que você lidera. Só quem lidera o setor ou um admin pode fazer uma rotina iniciar os processos dele.",
   "recur.form.processGone": "Este processo foi arquivado ou está fora do seu alcance. Escolha outro.",
-  "recur.form.processNotActive":
-    "Este processo não está rodando agora: os disparos da rotina esperam até que rode.",
+  "recur.form.processInactive.paused":
+    "Este processo está pausado: cada disparo da rotina é pulado enquanto isso, e não fica guardado para depois.",
+  "recur.form.processInactive.draft":
+    "Este processo não está publicado: cada disparo da rotina falha até ele ter uma versão publicada.",
+  "recur.form.processInactive.archived": "Este processo está arquivado: cada disparo da rotina falha.",
   "recur.form.processMoves":
     "Este processo é de outro setor: publicar leva a rotina para ele, e um rascunho não. Só quem lidera esse setor ou um admin pode.",
   "recur.form.mapping": "A entrada da execução",
   "recur.form.mappingHint":
-    "Cada campo da entrada lê um caminho no que disparou a rotina, por exemplo event.payload.rowId. Deixe vazio para iniciar a execução sem entrada.",
+    "Cada campo da entrada lê um caminho no que disparou a rotina, por exemplo event.subjectId (a linha num evento de linha de uma Base) ou event.payload.processRunId. Deixe vazio para iniciar a execução sem entrada.",
   "recur.form.mappingField": "Campo da entrada",
   "recur.form.mappingPath": "Lido de",
   "recur.form.mappingFieldWrong": "Comece com uma letra ou _, depois letras, números ou _.",
@@ -1159,6 +1163,8 @@ export default {
   "recur.linked.mapped": "{field} ← {path}",
   "recur.linked.events": "Eventos do workspace que ela espera",
   "recur.linked.eventType": "evento",
+  "error.routine.sector_creator":
+    "Quem criou esta rotina também precisa liderar esse setor, senão ela não conseguiria rodar lá. Peça a essa pessoa ou a um admin.",
   "error.routine.process_sector":
     "Uma rotina que inicia um processo pertence ao setor desse processo. Publique para levá-la até lá.",
 } satisfies TranslationOf<typeof en>;

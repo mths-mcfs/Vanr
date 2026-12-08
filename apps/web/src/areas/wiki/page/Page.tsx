@@ -397,6 +397,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const editable = canWrite && source?.kind === "live";
   mayWrite.current = mayEdit;
   const dirty = live.touched || p.draft?.dirty === true;
+  // Changes in the shared draft not published yet, or still on their way: the page's status waits for them.
+  const unpublished = dirty || live.unsynced > 0;
   const agentName = (id: string) => agents.data?.find((agent) => agent.id === id)?.name;
 
   /** Runs one action of the page at a time, shows its failure, and reads the wiki again after it. */
@@ -488,6 +490,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         // so what this person added and removed is applied to the fresh list, never the old one.
         const fresh = (await page.refetch()).data;
         if (fresh === undefined) throw error;
+        // Where the page stands (its status, kind or sector) was decided on what this person saw: on a newer
+        // version they look again at where it stands now and choose again, never sent over it unseen.
+        if (write.docStatus !== undefined || write.docKind !== undefined || write.sectorId !== undefined)
+          throw new Error(t("governance.changed"));
         const rebase = (
           before: readonly string[],
           after: readonly string[] | undefined,
@@ -675,8 +681,11 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           <GovernanceBar
             workspaceId={workspaceId}
             page={p}
+            role={role}
+            userId={userId}
             editable={canWrite}
             governs={governs}
+            unpublished={unpublished}
             busy={busy.has("meta")}
             onMeta={writeMeta}
             onPromote={() => setPromoting(true)}
@@ -846,13 +855,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             onDraftDone={() => setAnchor(null)}
             review={review}
           />
-          <Watchers
-            workspaceId={workspaceId}
-            page={p}
-            userId={userId}
-            governs={governs}
-            editable={canWrite}
-          />
+          <Watchers workspaceId={workspaceId} page={p} role={role} userId={userId} editable={canWrite} />
         </SidePanel>
       </div>
       {sharing && (
@@ -882,6 +885,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         <PromotionDrawer
           workspaceId={workspaceId}
           page={p}
+          unpublished={unpublished}
           onClose={() => setPromoting(false)}
           onDone={() => void refresh()}
         />

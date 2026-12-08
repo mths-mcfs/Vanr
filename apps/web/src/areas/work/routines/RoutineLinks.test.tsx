@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 process.env.TZ = "UTC";
 
 import { screen, waitFor, within } from "@testing-library/react";
-import type { Process, Routine, Sector } from "@vanr/contract";
+import type { Process, Routine, RoutineTarget, Sector, SectorMember } from "@vanr/contract";
 import type { FakeServer } from "../../../../dev/fake-server.ts";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 import { buildRoutineGraph, type RoutineGraphLabels } from "./RoutineGraph.tsx";
@@ -48,8 +48,8 @@ const PROCESSES = [
   process_("prc_old", "Old intake", "sec_ops", "archived"),
 ];
 
-/** Answers the processes and sectors reads the fake server doesn't know. */
-function withProcesses(server: FakeServer) {
+/** Answers the processes, sectors and sectors' members reads the fake server doesn't know. */
+function withProcesses(server: FakeServer, members: SectorMember[] = []) {
   const original = server.fetch.bind(server);
   server.fetch = (jar) => {
     const inner = original(jar);
@@ -59,11 +59,20 @@ function withProcesses(server: FakeServer) {
         return Response.json({ processes: PROCESSES });
       if ((init.method ?? "GET") === "GET" && path.endsWith("/sectors"))
         return Response.json({ sectors: SECTORS });
+      const sectorMembers = /\/sectors\/([^/]+)\/members$/.exec(path);
+      if ((init.method ?? "GET") === "GET" && sectorMembers !== null)
+        return Response.json({ members: members.filter((each) => each.sectorId === sectorMembers[1]) });
       return inner(url, init);
     };
   };
   return server;
 }
+
+const processTarget = (processId: string): RoutineTarget => ({
+  kind: "process",
+  processId,
+  inputMapping: {},
+});
 
 async function openEditor(app: Awaited<ReturnType<typeof renderApp>>, name: string) {
   await screen.findByRole("article", { name });
@@ -105,7 +114,11 @@ describe("a routine that starts a process", () => {
     expect(dialog.getByRole("button", { name: "Publish" }).hasAttribute("disabled")).toBe(true);
     await app.user.clear(field);
     await app.user.type(field, "rowId");
-    await app.user.type(dialog.getByRole("textbox", { name: "Read from" }), "event.payload.rowId");
+    const path = dialog.getByRole("textbox", { name: "Read from" });
+    // The example is the path a Base's row event really carries its row in.
+    expect(path.getAttribute("placeholder")).toBe("event.subjectId");
+    expect(dialog.getByText(/like event\.subjectId/)).toBeDefined();
+    await app.user.type(path, "event.subjectId");
     await app.user.click(dialog.getByRole("button", { name: "Publish" }));
 
     expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
@@ -113,7 +126,7 @@ describe("a routine that starts a process", () => {
     expect(sent?.params.target).toEqual({
       kind: "process",
       processId: "prc_onboard",
-      inputMapping: { rowId: "event.payload.rowId" },
+      inputMapping: { rowId: "event.subjectId" },
     });
     expect(sent?.params.sectorId).toBe("sec_ops");
     expect(sent?.params.policy).toMatchObject({ review: false });
@@ -134,7 +147,10 @@ describe("a routine that starts a process", () => {
     expect(dialog.getByRole("button", { name: "Save draft" }).hasAttribute("disabled")).toBe(true);
     // The routine's own sector's process saves as a draft, with no sector in it.
     await chooseOption(app, process, "Refunds · Sales · Paused");
-    expect(dialog.getByText(/isn't running now/)).toBeDefined();
+    // A paused process skips the routine's fires: they aren't kept for later.
+    expect(
+      dialog.getByText(/each fire of the routine is skipped while it is, not kept for later/),
+    ).toBeDefined();
     expect(dialog.queryByText(/a draft can't/) === null).toBe(true);
     await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
     expect(await screen.findByText("Draft of Morning digest saved")).toBeDefined();
@@ -150,7 +166,7 @@ describe("a routine that starts a process", () => {
     digest.target = {
       kind: "process",
       processId: "prc_onboard",
-      inputMapping: { rowId: "event.payload.rowId" },
+      inputMapping: { rowId: "event.subjectId" },
     };
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     await screen.findByRole("article", { name: "Morning digest" });
@@ -161,7 +177,7 @@ describe("a routine that starts a process", () => {
     expect(linked.getByText("Operations")).toBeDefined();
     expect(linked.getByText("Running")).toBeDefined();
     expect(linked.getByText("rowId")).toBeDefined();
-    expect(linked.getByText("event.payload.rowId")).toBeDefined();
+    expect(linked.getByText("event.subjectId")).toBeDefined();
 
     const dialog = await openEditor(app, "Morning digest");
     expect((dialog.getByRole("textbox", { name: "Input field" }) as HTMLInputElement).value).toBe("rowId");
@@ -172,6 +188,85 @@ describe("a routine that starts a process", () => {
     expect(await screen.findByText("Morning digest! published as version 2")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "updateRoutine");
     expect(sent?.params.target).toEqual(digest.target);
+    expect("sectorId" in (sent?.params ?? {})).toBe(false);
+  });
+});
+
+describe("who a routine's process is offered to", () => {
+  test("a member is offered only the processes of a sector they lead", async () => {
+    const server = withProcesses(newServer(), [
+      { sectorId: "sec_ops", userId: "usr_iris", role: "member", createdAt: "2026-11-01T10:00:00.000Z" },
+      { sectorId: "sec_sales", userId: "usr_iris", role: "lead", createdAt: "2026-11-01T10:00:00.000Z" },
+    ]);
+    digestOf(server).createdBy = "usr_iris";
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_iris", server });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.click(dialog.getByRole("combobox", { name: "Where it answers" }));
+    await app.user.click(await screen.findByRole("option", { name: "Process" }));
+    await app.user.click(await dialog.findByRole("combobox", { name: "Process" }));
+    await waitFor(async () =>
+      expect((await screen.findAllByRole("option")).map((option) => option.textContent)).toEqual([
+        "Refunds · Sales · Paused",
+      ]),
+    );
+  });
+
+  test("a member who leads no sector is told why there's no process to pick", async () => {
+    const server = withProcesses(newServer(), [
+      { sectorId: "sec_ops", userId: "usr_iris", role: "member", createdAt: "2026-11-01T10:00:00.000Z" },
+    ]);
+    digestOf(server).createdBy = "usr_iris";
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_iris", server });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.click(dialog.getByRole("combobox", { name: "Where it answers" }));
+    await app.user.click(await screen.findByRole("option", { name: "Process" }));
+    expect(await dialog.findByText(/No process of a sector you lead/)).toBeDefined();
+  });
+});
+
+describe("a kept draft and the routine's sector", () => {
+  test("the sector follows the target the server keeps once it rebases the draft, not the draft's own", async () => {
+    const server = withProcesses(newServer());
+    const digest = digestOf(server);
+    const first = server.work.versions.find((each) => each.routineId === "rtn_digest");
+    const content = first?.content;
+    if (first === undefined || content == null) throw new Error("no first version in the seed");
+    // Version 1 started Onboarding (Operations); a draft over it only renamed the routine. Someone then
+    // published version 2, which starts Refunds and moved the routine to Sales.
+    first.content = { ...content, target: processTarget("prc_onboard") };
+    digest.draft = {
+      ...digest,
+      target: processTarget("prc_onboard"),
+      name: "My name",
+      updatedAt: "2026-11-14T10:00:00.000Z",
+      updatedBy: "usr_ana",
+      baseVersion: 1,
+      revision: "rdr_1",
+    };
+    server.work.versions.push({
+      ...first,
+      n: 2,
+      content: { ...content, target: processTarget("prc_refund") },
+    });
+    digest.version = 2;
+    digest.target = processTarget("prc_refund");
+    digest.sectorId = "sec_sales";
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    await waitFor(() =>
+      expect((dialog.getByRole("button", { name: "Keep my draft" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+    await app.user.click(dialog.getByRole("button", { name: "Keep my draft" }));
+    // The target the draft didn't change becomes Refunds again: nothing moves, and a draft may be saved.
+    await waitFor(() =>
+      expect((dialog.getByRole("button", { name: "Save draft" }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(dialog.queryByText(/publishing moves the routine to it/) === null).toBe(true);
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("My name published as version 3")).toBeDefined();
+    const sent = app.server.calls.find((call) => call.method === "updateRoutine");
     expect("sectorId" in (sent?.params ?? {})).toBe(false);
   });
 });
@@ -187,10 +282,20 @@ describe("a routine that waits for a domain event", () => {
       await screen.findByRole("option", { name: "When something changes in the workspace" }),
     );
     await chooseOption(app, second.getByRole("combobox", { name: "What changes" }), "a process run fails");
-    await app.user.type(
-      second.getByRole("textbox", { name: "Only when the title or text matches" }),
-      "refund",
+    // A run's event carries no labels or text: only who did it can filter it.
+    expect(second.getByRole("combobox", { name: "Only when done by" })).toBeDefined();
+    expect(second.queryByRole("textbox", { name: "Only when the title or text matches" }) === null).toBe(
+      true,
     );
+    expect(second.queryByRole("textbox", { name: "Only with one of the labels" }) === null).toBe(true);
+    // Nor does a challenged premise have anyone behind it.
+    await chooseOption(
+      app,
+      second.getByRole("combobox", { name: "What changes" }),
+      "a premise of the wiki stops holding",
+    );
+    expect(second.queryByRole("combobox", { name: "Only when done by" }) === null).toBe(true);
+    await chooseOption(app, second.getByRole("combobox", { name: "What changes" }), "a process run fails");
 
     await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
     const third = within(dialog.getAllByRole("listitem")[2] as HTMLElement);
@@ -209,17 +314,22 @@ describe("a routine that waits for a domain event", () => {
     expect(dialog.getByRole("button", { name: "Publish" }).hasAttribute("disabled")).toBe(true);
     await app.user.clear(type);
     await app.user.type(type, "invoice.paid");
+    // An event typed in may carry any of them.
+    await app.user.type(
+      third.getByRole("textbox", { name: "Only when the title or text matches" }),
+      "refund",
+    );
 
     await app.user.click(dialog.getByRole("button", { name: "Publish" }));
     expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "updateRoutine");
     expect((sent?.params.triggers as unknown[] | undefined)?.slice(1)).toEqual([
-      { kind: "event", event: "process.run_failed", filter: { match: "refund" } },
-      { kind: "event", event: "invoice.paid" },
+      { kind: "event", event: "process.run_failed" },
+      { kind: "event", event: "invoice.paid", filter: { match: "refund" } },
     ]);
     expect(
       await card("Morning digest").findByText(
-        "Every day at 09:00; When a process run fails, filtered; When invoice.paid happens",
+        "Every day at 09:00; When a process run fails; When invoice.paid happens, filtered",
       ),
     ).toBeDefined();
   });
@@ -273,18 +383,18 @@ describe("the routine's graph", () => {
     eventTypeLabel: "event",
     processDetails: [
       { label: "Sector", value: "Operations" },
-      { label: "Input", value: "rowId ← event.payload.rowId" },
+      { label: "Input", value: "rowId ← event.subjectId" },
     ],
   };
 
-  test("draws the domain event's type on its trigger and the process with its sector and input", () => {
+  test("draws the domain event's type on its trigger and the process it starts straight from it", () => {
     const routine = {
       ...digestOf(newServer()),
       triggers: [{ kind: "event" as const, event: "process.run_failed", filter: { match: "refund" } }],
       target: {
         kind: "process" as const,
         processId: "prc_onboard",
-        inputMapping: { rowId: "event.payload.rowId" },
+        inputMapping: { rowId: "event.subjectId" },
       },
     };
     const { nodes, edges } = buildRoutineGraph(routine, labels);
@@ -297,10 +407,9 @@ describe("the routine's graph", () => {
     const target = nodes.find((node) => node.id.startsWith("target:"));
     expect(target?.data.title).toBe("Starts the process Onboarding");
     expect(target?.data.details).toEqual(labels.processDetails);
-    expect(edges.map((edge) => edge.id)).toEqual([
-      "edge:trigger:0->agent:agt_scout",
-      `edge:agent:agt_scout->target:${routine.id}`,
-    ]);
+    // The server launches the process from the fire: no agent or instruction between them.
+    expect(nodes.some((node) => node.id.startsWith("agent:"))).toBe(false);
+    expect(edges.map((edge) => edge.id)).toEqual([`edge:trigger:0->target:${routine.id}`]);
   });
 
   test("an issue event has no type line, and a channel target no process details", () => {
@@ -309,7 +418,11 @@ describe("the routine's graph", () => {
       triggers: [{ kind: "event" as const, event: "issue.created" }],
       target: { kind: "dm" as const },
     };
-    const { nodes } = buildRoutineGraph(routine, { ...labels, targetLabel: "In a DM" });
+    const { nodes, edges } = buildRoutineGraph(routine, { ...labels, targetLabel: "In a DM" });
+    expect(edges.map((edge) => edge.id)).toEqual([
+      "edge:trigger:0->agent:agt_scout",
+      `edge:agent:agt_scout->target:${routine.id}`,
+    ]);
     expect(nodes.find((node) => node.id === "trigger:0")?.data.details).toBeUndefined();
     expect(nodes.find((node) => node.id.startsWith("target:"))?.data.details).toBeUndefined();
   });

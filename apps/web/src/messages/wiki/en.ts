@@ -434,6 +434,21 @@ export default {
   "governance.archive": "Archive",
   "governance.onlyAdmins": "Only an admin can make the workspace's pages official.",
   "governance.onlyLeads": "Only the sector's lead or an admin can make its pages official.",
+  "governance.publishFirst":
+    "Publish or discard the unpublished changes first: where the page stands changes only on its published version.",
+  "governance.changed": "Someone changed the page meanwhile. Look at where it stands now and choose again.",
+  "governance.confirm.archiveTitle": "Archive {title}?",
+  "governance.confirm.archiveBody":
+    "An archived page leaves Business CI and the customer FAQ. It can go back to draft and be made official again through a new check.",
+  "governance.confirm.draftTitle": "Take {title} back to draft?",
+  "governance.confirm.draftBody":
+    "It stops being official: Business CI and the customer FAQ stop reading it, and whoever writes the page can change its text again. It is official again only through a new check.",
+  "governance.confirm.changeTitle": "Change the official page {title}?",
+  "governance.confirm.kindBody":
+    "It becomes a {kind}. Business CI and the customer FAQ read official pages by their kind, so this applies to them at once.",
+  "governance.confirm.scopeBody":
+    "It will belong to {scope}. Business CI reads official pages by their sector, so this applies to it at once.",
+  "governance.confirm.change": "Change it",
   "promotion.title": "Make {title} official",
   "promotion.checking": "Checking the page against the official pages…",
   "promotion.checkFailed": "The check could not run",
@@ -447,6 +462,12 @@ export default {
   "promotion.stale":
     "Someone saved a newer version, or the official pages changed. Check what the page is now.",
   "promotion.checkAgain": "Check again",
+  "promotion.unpublishedTitle": "The page has unpublished changes",
+  "promotion.unpublished":
+    "Only the published version is made official, and the changes in the shared draft would be lost. Publish or discard them, then check again.",
+  "promotion.approved": "What becomes official",
+  "promotion.limits": "Limits Business CI enforces",
+  "promotion.noLimits": "None: Business CI reads only its text.",
   "promotion.clear": "Nothing blocks it",
   "promotion.clearBody": "No official page contradicts it and its links lead somewhere.",
   "promotion.resolve": "What to do",
@@ -579,6 +600,7 @@ export default {
   "watchers.op.eq": "exactly",
   "watchers.op.neq": "anything but",
   "watchers.threshold": "This number",
+  "watchers.baseFailed": "The Base could not be read, so the premise can't be saved now.",
   "error.wiki.official.governor": "Only the sector's lead or an admin can change its official pages.",
   "error.wiki.official.already": "The page is already official.",
   "error.wiki.official.changed": "The official pages changed. Check the page again.",

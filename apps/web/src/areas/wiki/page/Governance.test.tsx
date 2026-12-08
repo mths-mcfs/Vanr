@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import type { WikiPromotionReport } from "@vanr/client";
-import type { KnowledgeWatcher, Sector, SectorMember } from "@vanr/contract";
+import type { KnowledgeWatcher, Sector, SectorMember, WikiDraft } from "@vanr/contract";
 import type { FakeServer } from "../../../../dev/fake-server.ts";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 
@@ -58,8 +58,15 @@ type Call = { verb: string; path: string; body: Record<string, unknown> };
 type Answer = { status?: number; body: unknown };
 type Options = {
   meta?: { docKind?: string; docStatus?: string; sectorId?: string | null };
+  /** The page's shared draft as the server reads it. */
+  draft?: WikiDraft;
+  /** Members of the sectors: each sector's list holds its own. */
   members?: SectorMember[];
   check?: () => WikiPromotionReport;
+  /** Whether the nth check (from 1) fails. */
+  checkFails?: (n: number) => boolean;
+  /** The first write of the page's fields answers that someone saved in between. */
+  metaConflict?: boolean;
   /** The promotion's answer; `page` reads the page as it is now (for a promoted outcome). */
   promote?: (body: Record<string, unknown>, page: () => Promise<unknown>) => Answer;
   watchers?: KnowledgeWatcher[];
@@ -71,12 +78,14 @@ function governed(server: FakeServer, options: Options = {}) {
   const meta = { docKind: "doc", docStatus: "draft", sectorId: null as string | null, ...options.meta };
   const watchers = [...(options.watchers ?? [])];
   const calls: Call[] = [];
+  let checks = 0;
+  let conflicted = false;
   const original = server.fetch.bind(server);
   server.fetch = (jar) => {
     const inner = original(jar);
     const readPage = async (url: string) => {
       const res = await inner(url, { method: "GET" });
-      return { ...((await res.json()) as object), ...meta };
+      return { ...((await res.json()) as object), ...meta, ...(options.draft && { draft: options.draft }) };
     };
     return async (url, init) => {
       const target = new URL(url, "https://vanr.test");
@@ -93,6 +102,13 @@ function governed(server: FakeServer, options: Options = {}) {
         return json({ body: await readPage(target.href) });
       if (verb === "PATCH" && path === "/wiki/pages/press-checklist/meta") {
         record();
+        if (options.metaConflict && !conflicted) {
+          conflicted = true;
+          return json({
+            status: 409,
+            body: { error: { code: "wiki.version_conflict", message: "Someone saved a newer version" } },
+          });
+        }
         const res = await inner(url, init);
         if (!res.ok) return res;
         for (const key of ["docKind", "docStatus", "sectorId"] as const)
@@ -100,10 +116,17 @@ function governed(server: FakeServer, options: Options = {}) {
         return json({ body: await readPage(pageUrl) });
       }
       if (verb === "GET" && path === "/sectors") return json({ body: { sectors: SECTORS } });
-      if (verb === "GET" && /^\/sectors\/[^/]+\/members$/.test(path))
-        return json({ body: { members: options.members ?? [] } });
+      if (verb === "GET" && /^\/sectors\/[^/]+\/members$/.test(path)) {
+        const sectorId = path.split("/")[2];
+        return json({
+          body: { members: (options.members ?? []).filter((member) => member.sectorId === sectorId) },
+        });
+      }
       if (verb === "POST" && path === "/wiki/pages/press-checklist/promotion/check") {
         record();
+        checks += 1;
+        if (options.checkFails?.(checks))
+          return json({ status: 500, body: { error: { code: "internal", message: "down" } } });
         return json({ body: (options.check ?? (() => report()))() });
       }
       if (verb === "POST" && path === "/wiki/pages/press-checklist/promote") {
@@ -175,6 +198,21 @@ async function open(options: Options = {}, signedInAs = "usr_ana") {
   return { app, bar, ...state };
 }
 
+const member = (sectorId: string, userId: string, role: SectorMember["role"]): SectorMember => ({
+  sectorId,
+  userId,
+  role,
+  createdAt: "2026-11-01T10:00:00.000Z",
+});
+
+/** The options of an open select, by their names. */
+async function optionsOf(app: App, combobox: HTMLElement) {
+  await app.user.click(combobox);
+  const names = (await screen.findAllByRole("option")).map((option) => option.textContent);
+  await app.user.keyboard("{Escape}");
+  return names;
+}
+
 async function startPromotion(app: App, bar: ReturnType<typeof within>) {
   await app.user.click(bar.getByRole("button", { name: "Make official" }));
   const drawer = within(await screen.findByRole("dialog", { name: "Make Press checklist official" }));
@@ -207,9 +245,12 @@ describe("where a wiki page stands", () => {
     );
   });
 
-  test("archived and back to draft through the page's fields, never official", async () => {
+  test("archived (once confirmed) and back to draft through the page's fields, never official", async () => {
     const { app, bar, calls } = await open();
     await app.user.click(bar.getByRole("button", { name: "Archive" }));
+    const confirm = within(await screen.findByRole("alertdialog", { name: "Archive Press checklist?" }));
+    expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
+    await app.user.click(confirm.getByRole("button", { name: "Archive" }));
     await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Archived"));
     await app.user.click(bar.getByRole("button", { name: "Back to draft" }));
     await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Draft"));
@@ -247,6 +288,82 @@ describe("where a wiki page stands", () => {
     expect(official.bar.queryByRole("button", { name: "Back to draft" }) === null).toBe(true);
     expect(official.bar.getByText("Policy")).toBeDefined();
     expect(official.bar.getByLabelText("Belongs to Operations")).toBeDefined();
+  });
+});
+
+describe("who changes where a page stands", () => {
+  test("a member doesn't archive, nor change an archived page, and puts a page only in their own sectors", async () => {
+    const iris = [member("sec_ops", "usr_iris", "member")];
+    const draft = await open({ members: iris }, "usr_iris");
+    // Archiving is the governor's: the server refuses it to anyone else.
+    expect(draft.bar.queryByRole("button", { name: "Archive" }) === null).toBe(true);
+    const scope = draft.bar.getByRole("combobox", { name: "Belongs to" });
+    await waitFor(async () =>
+      expect(await optionsOf(draft.app, scope)).toEqual(["The whole workspace", "Operations"]),
+    );
+    draft.app.unmount();
+
+    const archived = await open(
+      { meta: { sectorId: "sec_ops", docStatus: "archived", docKind: "policy" }, members: iris },
+      "usr_iris",
+    );
+    expect(archived.bar.getByRole("note").textContent).toBe("Archived");
+    expect(archived.bar.queryByRole("button", { name: "Back to draft" }) === null).toBe(true);
+    expect(archived.bar.queryByRole("combobox", { name: "Kind" }) === null).toBe(true);
+    expect(archived.bar.getByText("Policy")).toBeDefined();
+  });
+
+  test("a draft in a sector this person isn't in stays where it is for them", async () => {
+    const { bar } = await open(
+      { meta: { sectorId: "sec_sales" }, members: [member("sec_ops", "usr_iris", "member")] },
+      "usr_iris",
+    );
+    const scope = bar.getByRole("combobox", { name: "Belongs to" });
+    await waitFor(() => expect(scope.hasAttribute("disabled")).toBe(true));
+    expect(scope.textContent).toBe("Sales");
+  });
+
+  test("a change to an official page is confirmed first; cancelled, nothing is written", async () => {
+    const { app, bar, calls } = await open({ meta: { docStatus: "official", docKind: "policy" } });
+    await chooseOption(app, bar.getByRole("combobox", { name: "Kind" }), "Document");
+    const ask = within(
+      await screen.findByRole("alertdialog", { name: "Change the official page Press checklist?" }),
+    );
+    expect(ask.getByText(/It becomes a Document/)).toBeDefined();
+    await app.user.click(ask.getByRole("button", { name: "Cancel" }));
+    expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
+
+    await app.user.click(bar.getByRole("button", { name: "Back to draft" }));
+    const demote = within(
+      await screen.findByRole("alertdialog", { name: "Take Press checklist back to draft?" }),
+    );
+    await app.user.click(demote.getByRole("button", { name: "Back to draft" }));
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Draft"));
+    expect(calls.filter((call) => call.verb === "PATCH").map((call) => call.body)).toEqual([
+      { parentVersion: 2, docStatus: "draft" },
+    ]);
+  });
+
+  test("a status, kind or sector decided on an older version is never sent again over a newer one", async () => {
+    const { app, bar, calls } = await open({ metaConflict: true });
+    await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "Operations");
+    expect(
+      await screen.findByText(
+        "Someone changed the page meanwhile. Look at where it stands now and choose again.",
+      ),
+    ).toBeDefined();
+    expect(calls.filter((call) => call.verb === "PATCH").length).toBe(1);
+    expect(bar.getByRole("combobox", { name: "Belongs to" }).textContent).toBe("The whole workspace");
+  });
+
+  test("with unpublished changes in the shared draft, the page is neither made official nor archived", async () => {
+    const { bar } = await open({
+      meta: { docKind: "policy" },
+      draft: { dirty: true, editedAt: "2026-11-14T12:00:00.000Z", editors: [], parentVersion: 2 },
+    });
+    expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true);
+    expect(bar.getByRole("button", { name: "Archive" }).hasAttribute("disabled")).toBe(true);
+    expect(bar.getByText(/Publish or discard the unpublished changes first/)).toBeDefined();
   });
 });
 
@@ -384,6 +501,75 @@ describe("making a page official", () => {
   });
 });
 
+describe("the promotion's check on what the page is now", () => {
+  test("the governor sees what becomes official: its kind, its scope and the policy's limits", async () => {
+    const { app, bar } = await open({
+      check: () =>
+        report({ document: { docKind: "policy", sectorId: "sec_ops", policySpec: { discountMaxPct: 90 } } }),
+    });
+    const drawer = await startPromotion(app, bar);
+    const approved = within(drawer.getByRole("region", { name: "What becomes official" }));
+    expect(approved.getByText("Policy")).toBeDefined();
+    expect(await approved.findByText("Operations")).toBeDefined();
+    expect(approved.getByText("discountMaxPct")).toBeDefined();
+    expect(approved.getByText("90")).toBeDefined();
+  });
+
+  test("a check again that fails keeps the promotion out of reach until one succeeds", async () => {
+    const { app, bar, calls } = await open({
+      checkFails: (n) => n === 2,
+      check: () => report(),
+      promote: () => ({
+        status: 409,
+        body: { error: { code: "wiki.official.changed", message: "The official pages changed" } },
+      }),
+    });
+    const drawer = await startPromotion(app, bar);
+    await app.user.click(drawer.getByRole("button", { name: "Make official" }));
+    expect(await drawer.findByText("The page changed")).toBeDefined();
+    await app.user.click(drawer.getByRole("button", { name: "Check again" }));
+    // The check failed: the old report stays on screen, but nothing promotes it.
+    await waitFor(() =>
+      expect(calls.filter((call) => call.path.endsWith("/promotion/check")).length).toBe(2),
+    );
+    expect(await drawer.findByText("The page changed")).toBeDefined();
+    expect(drawer.queryByRole("button", { name: "Make official" }) === null).toBe(true);
+    await app.user.click(drawer.getByRole("button", { name: "Check again" }));
+    expect(await drawer.findByRole("button", { name: "Make official" })).toBeDefined();
+    expect(drawer.queryByText("The page changed") === null).toBe(true);
+  });
+
+  test("no conflicts any more asks for the check again, and an old exception's reason doesn't carry over", async () => {
+    const { app, bar } = await open({
+      check: () => CONFLICT,
+      promote: () => ({
+        status: 409,
+        body: { error: { code: "wiki.official.no_conflicts", message: "No page contradicts it" } },
+      }),
+    });
+    const drawer = await startPromotion(app, bar);
+    await app.user.click(drawer.getByRole("radio", { name: "Make it official anyway" }));
+    await app.user.type(
+      drawer.getByRole("textbox", { name: "Why it is official over the conflicts" }),
+      "The supplier page is outdated.",
+    );
+    await app.user.click(drawer.getByRole("button", { name: "Make official with an exception" }));
+    await app.user.click(await drawer.findByRole("button", { name: "Check again" }));
+    await drawer.findByText("Contradicts 1 official page");
+    expect(
+      (drawer.getByRole("radio", { name: "Make it official anyway" }) as HTMLElement).getAttribute(
+        "aria-checked",
+      ),
+    ).toBe("false");
+    expect(drawer.queryByRole("button", { name: "Make official with an exception" }) === null).toBe(true);
+    await app.user.click(drawer.getByRole("radio", { name: "Make it official anyway" }));
+    expect(
+      (drawer.getByRole("textbox", { name: "Why it is official over the conflicts" }) as HTMLTextAreaElement)
+        .value,
+    ).toBe("");
+  });
+});
+
 describe("premises watched against a Base", () => {
   test("a watcher is made on the page, checked now, changed, paused and deleted", async () => {
     const { app, calls, watchers } = await open({ watcherValue: 12 });
@@ -429,11 +615,10 @@ describe("premises watched against a Base", () => {
     await app.user.clear(limit);
     await app.user.type(limit, "20");
     await app.user.click(edit.getByRole("button", { name: "Save" }));
+    // Only what changed is sent: the same query would re-arm nothing, but it isn't sent either.
     await waitFor(() =>
-      expect(calls.find((call) => call.verb === "PATCH")?.body).toMatchObject({
-        name: "Open hours",
+      expect(calls.find((call) => call.verb === "PATCH")?.body).toEqual({
         assertion: { op: "lt", value: 20 },
-        query: { agg: "sum", prop: "hours" },
       }),
     );
     expect(await item.findByText("Sum of Hours in Tasks stays under 20")).toBeDefined();
@@ -474,5 +659,81 @@ describe("premises watched against a Base", () => {
     expect(item.queryByRole("button", { name: "Delete Few refunds" }) === null).toBe(true);
     await app.user.click(item.getByRole("button", { name: "Check Few refunds now" }));
     expect(await item.findByText("Holding: the number is 3 now.")).toBeDefined();
+  });
+});
+
+describe("editing a watched premise", () => {
+  const tasksOf = (server: FakeServer) => {
+    const tasks = server.bases.bases.find((base) => base.title === "Tasks");
+    if (tasks === undefined) throw new Error("no Tasks base in the seed");
+    return tasks.id;
+  };
+  const watcherOn = (databaseId: string, over: Partial<KnowledgeWatcher> = {}): KnowledgeWatcher => ({
+    id: "kw_1",
+    name: "Few open tasks",
+    databaseId,
+    pageId: "kp_press",
+    sectorId: null,
+    query: { agg: "count", filter: { prop: "status", op: "eq", value: "todo" } },
+    assertion: { op: "lt", value: 5 },
+    status: "active",
+    fireCount: 0,
+    lastCheckedAt: null,
+    lastFiredAt: null,
+    createdAt: "2026-11-14T12:00:00.000Z",
+    updatedAt: "2026-11-14T12:00:00.000Z",
+    createdBy: { type: "person", id: "usr_ana" },
+    ...over,
+  });
+
+  async function openWith(
+    watcher: (databaseId: string) => KnowledgeWatcher,
+    options: Options = {},
+    as = "usr_ana",
+  ) {
+    const server = newServer();
+    const made = watcher(tasksOf(server));
+    const state = governed(server, { ...options, watchers: [made] });
+    const app = await renderApp({ path: PAGE, signedInAs: as, server });
+    const item = within(await screen.findByRole("listitem", { name: made.name }));
+    return { app, item, ...state };
+  }
+
+  test("a rename keeps a filter the form can't show (a Status column) and sends only the name", async () => {
+    const { app, item, calls } = await openWith((id) => watcherOn(id));
+    await app.user.click(item.getByRole("button", { name: "Edit Few open tasks" }));
+    const edit = within(await screen.findByRole("dialog", { name: "Edit Few open tasks" }));
+    expect(await edit.findByText("Only the rows its saved filter keeps.")).toBeDefined();
+    const name = edit.getByRole("textbox", { name: "Name" });
+    await app.user.clear(name);
+    await app.user.type(name, "Open tasks");
+    await app.user.click(edit.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(calls.find((call) => call.verb === "PATCH")?.body).toEqual({ name: "Open tasks" }),
+    );
+  });
+
+  test("nothing is saved while the Base can't be read", async () => {
+    const { app, item, calls } = await openWith((_id) => watcherOn("db_gone"));
+    await app.user.click(item.getByRole("button", { name: "Edit Few open tasks" }));
+    const edit = within(await screen.findByRole("dialog", { name: "Edit Few open tasks" }));
+    expect(
+      await edit.findByText("The Base could not be read, so the premise can't be saved now."),
+    ).toBeDefined();
+    await app.user.type(edit.getByRole("textbox", { name: "Name" }), "!");
+    expect(edit.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true);
+    expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
+  });
+
+  test("the lead of the watcher's own sector manages it, on a page of the whole workspace", async () => {
+    const { item } = await openWith(
+      (id) => watcherOn(id, { sectorId: "sec_sales" }),
+      {
+        members: [member("sec_sales", "usr_iris", "lead")],
+      },
+      "usr_iris",
+    );
+    expect(await item.findByRole("button", { name: "Edit Few open tasks" })).toBeDefined();
+    expect(item.getByRole("button", { name: "Delete Few open tasks" })).toBeDefined();
   });
 });

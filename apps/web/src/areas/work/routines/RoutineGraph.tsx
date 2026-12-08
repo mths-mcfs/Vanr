@@ -1,6 +1,6 @@
 // Visual graph view of a routine: models ONLY the actual contract flow
-// triggers -> agent -> target channel/destination or the process it starts
-// (packages/contract/src/routines.ts), with zero invented multi-step chains.
+// triggers -> agent -> target channel/destination, or triggers -> the process it starts (the server launches the
+// process straight from the fire, with no agent or instruction between), with zero invented multi-step chains.
 import { useApiQuery } from "@vanr/client/react";
 import type { Routine, RoutineTrigger } from "@vanr/contract";
 import { useMemo } from "react";
@@ -60,7 +60,7 @@ function triggerDetails(trigger: RoutineTrigger, eventTypeLabel?: string): Graph
   return out;
 }
 
-/** Pure derivation of triggers -> agent -> target from Routine contract fields only. */
+/** Pure derivation of triggers -> agent -> target (or triggers -> process) from Routine contract fields only. */
 export function buildRoutineGraph(
   routine: Routine,
   labels: RoutineGraphLabels,
@@ -71,6 +71,9 @@ export function buildRoutineGraph(
   const triggers = routine.triggers.length > 0 ? routine.triggers : [routine.trigger];
   const agentNodeId = `agent:${routine.agentId}`;
   const targetNodeId = `target:${routine.id}`;
+  // A process is started by the fire itself: the agent and its instruction play no part.
+  const direct = routine.target.kind === "process";
+  const firstHop = direct ? targetNodeId : agentNodeId;
 
   triggers.forEach((trigger, index) => {
     const id = `trigger:${index}`;
@@ -86,32 +89,15 @@ export function buildRoutineGraph(
       },
     });
     edges.push({
-      id: `edge:${id}->${agentNodeId}`,
+      id: `edge:${id}->${firstHop}`,
       source: id,
-      target: agentNodeId,
+      target: firstHop,
       label: labels.triggersEdge,
       tone: "info",
     });
   });
 
-  const agentDetails: GraphCardDetail[] = [
-    { label: labels.instructionLabel, value: routine.prompt },
-    ...(routine.policy.review ? [{ label: labels.policyLabel, value: labels.reviewOnLabel }] : []),
-  ];
-
-  nodes.push({
-    id: agentNodeId,
-    data: {
-      eyebrow: labels.agent,
-      title: labels.agentName,
-      subtitle: `${routine.name} · ${labels.versionLabel}`,
-      badge: labels.statusLabel,
-      agent: { id: routine.agentId, name: labels.agentName },
-      tone: routine.pausedReason === "failures" ? "danger" : routine.active ? "accent" : "neutral",
-      awaitingDecision: false,
-      details: agentDetails,
-    },
-  });
+  if (!direct) pushAgent(nodes, routine, labels, agentNodeId);
 
   const targetDetails: GraphCardDetail[] = [];
   if (routine.target.kind === "debate") {
@@ -132,15 +118,38 @@ export function buildRoutineGraph(
     },
   });
 
-  edges.push({
-    id: `edge:${agentNodeId}->${targetNodeId}`,
-    source: agentNodeId,
-    target: targetNodeId,
-    label: labels.deliversEdge,
-    tone: "success",
-  });
+  if (!direct)
+    edges.push({
+      id: `edge:${agentNodeId}->${targetNodeId}`,
+      source: agentNodeId,
+      target: targetNodeId,
+      label: labels.deliversEdge,
+      tone: "success",
+    });
 
   return { nodes, edges };
+}
+
+/** The agent's card: who runs the routine, with its instruction. */
+function pushAgent(nodes: GraphNodeInput[], routine: Routine, labels: RoutineGraphLabels, id: string) {
+  const agentDetails: GraphCardDetail[] = [
+    { label: labels.instructionLabel, value: routine.prompt },
+    ...(routine.policy.review ? [{ label: labels.policyLabel, value: labels.reviewOnLabel }] : []),
+  ];
+
+  nodes.push({
+    id,
+    data: {
+      eyebrow: labels.agent,
+      title: labels.agentName,
+      subtitle: `${routine.name} · ${labels.versionLabel}`,
+      badge: labels.statusLabel,
+      agent: { id: routine.agentId, name: labels.agentName },
+      tone: routine.pausedReason === "failures" ? "danger" : routine.active ? "accent" : "neutral",
+      awaitingDecision: false,
+      details: agentDetails,
+    },
+  });
 }
 
 export default function RoutineGraph({

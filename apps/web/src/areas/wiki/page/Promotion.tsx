@@ -3,10 +3,12 @@
 // Nothing found, the governor promotes it. Something found blocks it until the governor picks a way out:
 // cancel (nothing is written), promote anyway with an exception and its reason, or propose changes to the
 // pages in conflict (each a proposal their editors review). A newer version saved meanwhile, or official pages
-// that changed, ask for the check again on what the page is now.
+// that changed, ask for the check again on what the page is now: nothing is promoted until a fresh check passes.
+// The drawer shows what the governor approves (the kind, the scope and a policy's limits Business CI enforces),
+// and promotes only the published version: with unpublished changes in the shared draft, it waits.
 import type { WikiPromotionOutcome, WikiPromotionReport } from "@vanr/client";
 import { isApiError } from "@vanr/client";
-import { useVanrClient } from "@vanr/client/react";
+import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
 import {
   Button,
@@ -37,7 +39,12 @@ const EDITS_MAX = 20;
 const REASON_MAX = 1000;
 const NOTE_MAX = 2000;
 /** Errors after which the check is run again on what the page and the official pages are now. */
-const STALE = new Set(["wiki.stale_draft", "wiki.official.changed", "wiki.official.moved"]);
+const STALE = new Set([
+  "wiki.stale_draft",
+  "wiki.official.changed",
+  "wiki.official.moved",
+  "wiki.official.no_conflicts",
+]);
 
 let nextEdit = 0;
 const blankEdit = (): Edit => ({ id: nextEdit++, oldStr: "", newStr: "" });
@@ -51,11 +58,14 @@ export const blocks = (report: WikiPromotionReport) =>
 export function PromotionDrawer({
   workspaceId,
   page,
+  unpublished,
   onClose,
   onDone,
 }: {
   workspaceId: string;
   page: WikiPage;
+  /** The shared draft has changes not published yet: nothing is promoted until they are published or discarded. */
+  unpublished: boolean;
   onClose: () => void;
   /** The promotion wrote something (the page, proposals): the page is read again. */
   onDone: () => void;
@@ -81,11 +91,15 @@ export function PromotionDrawer({
     const ask = ++asked.current;
     setChecking(true);
     setFailure(null);
-    setStale(false);
+    // A way out chosen for the findings before is no choice for the new ones.
+    setResolution(null);
+    setReason("");
     try {
       const fresh = await api.checkWikiPagePromotion({ workspaceId, pageId: page.slug });
       if (ask !== asked.current) return;
       setReport(fresh);
+      // Out of date until a check on what the page is now succeeds.
+      setStale(false);
     } catch (error) {
       if (ask === asked.current) setFailure(error);
     } finally {
@@ -156,8 +170,11 @@ export function PromotionDrawer({
           onClose();
           return;
         default:
-          // Something new blocks it since the check on screen: the new findings take its place.
+          // Something new blocks it since the check on screen: the new findings take its place, and the way
+          // out chosen for the old ones is chosen again.
           setReport(outcome.report);
+          setResolution(null);
+          setReason("");
           setFailure(new Error(t("promotion.newFindings")));
       }
     } catch (error) {
@@ -236,6 +253,12 @@ export function PromotionDrawer({
                   {t("promotion.stale")}
                 </Callout>
               )}
+              {unpublished && (
+                <Callout tone="warning" role="alert" title={t("promotion.unpublishedTitle")}>
+                  {t("promotion.unpublished")}
+                </Callout>
+              )}
+              <Approved workspaceId={workspaceId} document={report.document} />
               <Findings workspaceId={workspaceId} report={report} />
               {!blocked ? (
                 <Callout tone="success" title={t("promotion.clear")}>
@@ -380,7 +403,7 @@ export function PromotionDrawer({
           </Button>
           {report !== null && !checking && !stale && (
             <>
-              {!blocked && (
+              {!blocked && !unpublished && (
                 <Button
                   variant="primary"
                   icon={<Icon icon={BadgeCheck} />}
@@ -395,7 +418,7 @@ export function PromotionDrawer({
                   {t("promotion.confirmCancel")}
                 </Button>
               )}
-              {blocked && resolution === "override" && (
+              {blocked && !unpublished && resolution === "override" && (
                 <Button
                   variant="primary"
                   loading={sending}
@@ -405,7 +428,7 @@ export function PromotionDrawer({
                   {t("promotion.confirmOverride")}
                 </Button>
               )}
-              {blocked && resolution === "propose" && (
+              {blocked && !unpublished && resolution === "propose" && (
                 <Button
                   variant="primary"
                   loading={sending}
@@ -420,6 +443,53 @@ export function PromotionDrawer({
         </footer>
       </DrawerContent>
     </Drawer>
+  );
+}
+
+/** What becomes official: the kind, whose it is and, for a policy, the limits Business CI enforces with it. */
+function Approved({
+  workspaceId,
+  document,
+}: {
+  workspaceId: string;
+  document: WikiPromotionReport["document"];
+}) {
+  const t = useMessages("wiki");
+  const sectors = useApiQuery("listSectors", { workspaceId }, { retry: false });
+  const scope =
+    document.sectorId === null
+      ? t("governance.global")
+      : (sectors.data?.find((sector) => sector.id === document.sectorId)?.name ??
+        t("governance.sectorHidden"));
+  const limits = Object.entries(document.policySpec ?? {});
+  return (
+    <section className="wiki-promotion__section" aria-label={t("promotion.approved")}>
+      <h3 className="wiki-promotion__subhead">{t("promotion.approved")}</h3>
+      <dl className="wiki-promotion__facts">
+        <dt>{t("governance.kind")}</dt>
+        <dd>{t(`governance.kind.${document.docKind}`)}</dd>
+        <dt>{t("governance.scope")}</dt>
+        <dd>{scope}</dd>
+        {(document.docKind === "policy" || limits.length > 0) && (
+          <>
+            <dt>{t("promotion.limits")}</dt>
+            <dd>
+              {limits.length === 0 ? (
+                t("promotion.noLimits")
+              ) : (
+                <ul className="wiki-promotion__list">
+                  {limits.map(([key, value]) => (
+                    <li key={key}>
+                      <code>{key}</code>: <code>{JSON.stringify(value)}</code>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </dd>
+          </>
+        )}
+      </dl>
+    </section>
   );
 }
 

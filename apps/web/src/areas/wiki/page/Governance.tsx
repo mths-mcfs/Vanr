@@ -2,18 +2,24 @@
 // of page it is (a document, a policy Business CI checks actions against, an FAQ for customer channels) and its
 // status. A draft or an archived page becomes official only through the promotion's check (Promotion.tsx),
 // which only who governs the page's official pages runs: an admin, or the lead of the page's sector. Scope,
-// kind, archiving and going back to draft are fields of the page, written like its other properties.
-import { useApiQuery } from "@vanr/client/react";
+// kind, archiving and going back to draft are fields of the page, written like its other properties, by the
+// server's rules: a draft's fields are its writers', anything else (archiving, an official or archived page) the
+// governor's, and a page goes into or out of a sector only by someone in it. Archiving, and any change to an
+// official page, is confirmed first: Business CI and the customer FAQ read official pages.
+import { useQueries } from "@tanstack/react-query";
+import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import {
   can,
   type Role,
   type Sector,
+  type SectorMemberRole,
   type WikiDocKind,
   type WikiDocStatus,
   type WikiPage,
 } from "@vanr/contract";
-import { Button, Field, Icon, SECTOR_TONES, SectorBadge, Select, SelectItem } from "@vanr/ui";
+import { Button, ConfirmDialog, Field, Icon, SECTOR_TONES, SectorBadge, Select, SelectItem } from "@vanr/ui";
 import { Archive, BadgeCheck, FilePen, Undo2 } from "lucide-react";
+import { useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { MetaWrite } from "./Props.tsx";
 
@@ -51,39 +57,134 @@ export function useGoverns(
   return members.data?.some((member) => member.userId === userId && member.role === "lead") === true;
 }
 
+/**
+ * This person's role in each of the sectors, read from each sector's members (the server lists them only to
+ * who is in it): a sector missing from the map is one they aren't in. Undefined until every read is done.
+ */
+export function useSectorRoles(
+  workspaceId: string,
+  sectorIds: readonly string[],
+  userId: string | undefined,
+  enabled: boolean,
+): ReadonlyMap<string, SectorMemberRole> | undefined {
+  const client = useVanrClient();
+  const asked = enabled && userId !== undefined ? sectorIds : [];
+  return useQueries({
+    queries: asked.map((sectorId) => ({
+      queryKey: queryKey(client, "listSectorMembers", { workspaceId, sectorId }),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        client.call("listSectorMembers", { workspaceId, sectorId }, { signal }),
+      retry: false,
+    })),
+    combine: (results) => {
+      if (results.some((result) => result.isPending)) return undefined;
+      const roles = new Map<string, SectorMemberRole>();
+      results.forEach((result, index) => {
+        const role = result.data?.find((member) => member.userId === userId)?.role;
+        const sectorId = asked[index];
+        if (role !== undefined && sectorId !== undefined) roles.set(sectorId, role);
+      });
+      return roles;
+    },
+  });
+}
+
 export function GovernanceBar({
   workspaceId,
   page,
+  role,
+  userId,
   editable,
   governs,
+  unpublished,
   busy,
   onMeta,
   onPromote,
 }: {
   workspaceId: string;
   page: WikiPage;
+  role: Role;
+  userId: string | undefined;
   /** The page's fields may be changed by this person now. */
   editable: boolean;
-  /** This person may make the page official (and change an official page's status). */
+  /** This person may make the page official (and change an official or archived page). */
   governs: boolean;
+  /**
+   * The shared draft has changes not published yet. A status change writes a version over it, and once a policy
+   * isn't a draft the server keeps only the published text: so it waits until the draft is published or discarded.
+   */
+  unpublished: boolean;
   busy: boolean;
   onMeta: (write: MetaWrite) => Promise<unknown>;
   onPromote: () => void;
 }) {
   const t = useMessages("wiki");
+  const common = useMessages("common");
   const sectors = useApiQuery("listSectors", { workspaceId }, { retry: false });
   const kind = docKindOf(page);
   const status = docStatusOf(page);
   const sectorId = page.sectorId ?? null;
+  const admin = can(role, "configure");
+  // A change waiting for its confirmation.
+  const [confirming, setConfirming] = useState<MetaWrite | null>(null);
   // A page's sector stays listed even if this person doesn't read it among the sectors.
   const listed: Pick<Sector, "id" | "name">[] = sectors.data ?? [];
   const known = sectorId === null ? undefined : listed.find((sector) => sector.id === sectorId);
-  const options =
-    sectorId === null || known !== undefined
-      ? listed
-      : [...listed, { id: sectorId, name: t("governance.sectorHidden") }];
-  // An official page is the governors' to change: the others read where it stands.
-  const fieldsEditable = editable && (status !== "official" || governs);
+  // A draft's fields are its writers'; an official or archived page's, the governor's (the server's rule).
+  const fieldsEditable = editable && (status === "draft" || governs);
+  const roles = useSectorRoles(
+    workspaceId,
+    listed.map((sector) => sector.id),
+    userId,
+    fieldsEditable && !admin,
+  );
+  // Where this person may put the page: a sector they are in (leaving the current one takes being in it too),
+  // and for a page that isn't a draft, one they govern as well.
+  const mayPut = (id: string | null) =>
+    admin ||
+    (id === null
+      ? status === "draft"
+      : status === "draft"
+        ? roles?.has(id) === true
+        : roles?.get(id) === "lead");
+  const scopeEditable = fieldsEditable && (sectorId === null || mayPut(sectorId));
+  const options = [
+    ...listed.filter((sector) => sector.id === sectorId || mayPut(sector.id)),
+    ...(sectorId === null || known !== undefined
+      ? []
+      : [{ id: sectorId, name: t("governance.sectorHidden") }]),
+  ];
+  const sectorName = (id: string) => listed.find((sector) => sector.id === id)?.name;
+  const official = status === "official";
+  /** Archiving and any change to an official page are confirmed first; the rest is written at once. */
+  const write = (change: MetaWrite) => {
+    if (official || change.docStatus === "archived") setConfirming(change);
+    else void onMeta(change);
+  };
+  const confirmText = (change: MetaWrite) =>
+    change.docStatus === "archived"
+      ? {
+          title: t("governance.confirm.archiveTitle", { title: page.title }),
+          body: t("governance.confirm.archiveBody"),
+        }
+      : change.docStatus === "draft"
+        ? {
+            title: t("governance.confirm.draftTitle", { title: page.title }),
+            body: t("governance.confirm.draftBody"),
+          }
+        : {
+            title: t("governance.confirm.changeTitle", { title: page.title }),
+            body:
+              change.docKind !== undefined
+                ? t("governance.confirm.kindBody", { kind: t(`governance.kind.${change.docKind}`) })
+                : t("governance.confirm.scopeBody", {
+                    scope:
+                      change.sectorId == null
+                        ? t("governance.global")
+                        : (sectorName(change.sectorId) ?? t("governance.sectorHidden")),
+                  }),
+          };
+  const pending = confirming === null ? null : confirmText(confirming);
 
   return (
     <section className="wiki-governance" aria-label={t("governance.label")} data-status={status}>
@@ -96,13 +197,15 @@ export function GovernanceBar({
           <Field label={t("governance.scope")}>
             <Select
               value={sectorId ?? GLOBAL}
-              disabled={busy}
+              disabled={busy || !scopeEditable}
               onValueChange={(value) => {
                 const next = value === GLOBAL ? null : value;
-                if (next !== sectorId) void onMeta({ sectorId: next });
+                if (next !== sectorId) write({ sectorId: next });
               }}
             >
-              <SelectItem value={GLOBAL}>{t("governance.global")}</SelectItem>
+              {(sectorId === null || mayPut(null)) && (
+                <SelectItem value={GLOBAL}>{t("governance.global")}</SelectItem>
+              )}
               {options.map((sector) => (
                 <SelectItem key={sector.id} value={sector.id}>
                   {sector.name}
@@ -116,7 +219,7 @@ export function GovernanceBar({
               disabled={busy}
               onValueChange={(value) => {
                 const next = DOC_KINDS.find((each) => each === value);
-                if (next !== undefined && next !== kind) void onMeta({ docKind: next });
+                if (next !== undefined && next !== kind) write({ docKind: next });
               }}
             >
               {DOC_KINDS.map((each) => (
@@ -143,38 +246,66 @@ export function GovernanceBar({
       )}
       <span className="wiki-governance__actions">
         {status !== "official" && governs && editable && (
-          <Button size="sm" variant="primary" icon={<Icon icon={BadgeCheck} />} onClick={onPromote}>
+          <Button
+            size="sm"
+            variant="primary"
+            icon={<Icon icon={BadgeCheck} />}
+            disabled={unpublished}
+            onClick={onPromote}
+          >
             {t("governance.promote")}
           </Button>
         )}
-        {fieldsEditable && status !== "draft" && (
+        {governs && editable && status !== "draft" && (
           <Button
             size="sm"
             variant="ghost"
             icon={<Icon icon={Undo2} />}
             disabled={busy}
-            onClick={() => void onMeta({ docStatus: "draft" })}
+            onClick={() => write({ docStatus: "draft" })}
           >
             {t("governance.toDraft")}
           </Button>
         )}
-        {fieldsEditable && status !== "archived" && (
+        {governs && editable && status !== "archived" && (
           <Button
             size="sm"
             variant="ghost"
             icon={<Icon icon={Archive} />}
-            disabled={busy}
-            onClick={() => void onMeta({ docStatus: "archived" })}
+            disabled={busy || unpublished}
+            onClick={() => write({ docStatus: "archived" })}
           >
             {t("governance.archive")}
           </Button>
         )}
       </span>
+      {governs && editable && unpublished && (
+        <p className="wiki-governance__note">{t("governance.publishFirst")}</p>
+      )}
       {status !== "official" && !governs && editable && (
         <p className="wiki-governance__note">
           {sectorId === null ? t("governance.onlyAdmins") : t("governance.onlyLeads")}
         </p>
       )}
+      <ConfirmDialog
+        open={confirming !== null}
+        onOpenChange={(open) => !open && setConfirming(null)}
+        tone={confirming?.docStatus === undefined ? "default" : "danger"}
+        title={pending?.title ?? ""}
+        description={pending?.body ?? ""}
+        confirmLabel={
+          confirming?.docStatus === "archived"
+            ? t("governance.archive")
+            : confirming?.docStatus === "draft"
+              ? t("governance.toDraft")
+              : t("governance.confirm.change")
+        }
+        cancelLabel={common("action.cancel")}
+        onConfirm={() => {
+          if (confirming !== null) void onMeta(confirming);
+          setConfirming(null);
+        }}
+      />
     </section>
   );
 }

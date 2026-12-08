@@ -1129,14 +1129,19 @@ export default {
   "recur.form.processTitle": "The process it starts",
   "recur.form.processPick": "Pick a process",
   "recur.form.processOption": "{name} · {sector} · {status}",
-  "recur.form.noProcess": "No process you can read yet. A sector's lead makes them in Processes.",
+  "recur.form.noProcess":
+    "No process of a sector you lead. Only a sector's lead or an admin can have a routine start its processes.",
   "recur.form.processGone": "This process is archived or out of your reach. Pick another.",
-  "recur.form.processNotActive": "This process isn't running now: the routine's fires wait until it is.",
+  "recur.form.processInactive.paused":
+    "This process is paused: each fire of the routine is skipped while it is, not kept for later.",
+  "recur.form.processInactive.draft":
+    "This process isn't published: each fire of the routine fails until it has a published version.",
+  "recur.form.processInactive.archived": "This process is archived: each fire of the routine fails.",
   "recur.form.processMoves":
     "This process belongs to another sector: publishing moves the routine to it, and a draft can't. Only that sector's lead or an admin can.",
   "recur.form.mapping": "The run's input",
   "recur.form.mappingHint":
-    "Each field of the run's input reads a path in what fired the routine, like event.payload.rowId. Leave it empty to start the run with no input.",
+    "Each field of the run's input reads a path in what fired the routine, like event.subjectId (the row of a Base's row event) or event.payload.processRunId. Leave it empty to start the run with no input.",
   "recur.form.mappingField": "Input field",
   "recur.form.mappingPath": "Read from",
   "recur.form.mappingFieldWrong": "Start with a letter or _, then letters, digits or _.",
@@ -1159,6 +1164,8 @@ export default {
   "recur.linked.mapped": "{field} ← {path}",
   "recur.linked.events": "Workspace events it waits for",
   "recur.linked.eventType": "event",
+  "error.routine.sector_creator":
+    "Who created this routine must lead that sector too, or the routine couldn't run there. Ask them, or an admin.",
   "error.routine.process_sector":
     "A routine that starts a process belongs to that process's sector. Publish it to move it there.",
 } as const satisfies Catalog;

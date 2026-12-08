@@ -1113,6 +1113,22 @@
     list-style: none;
   }
 
+  .wiki-promotion__facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: var(--vr-space-1) var(--vr-space-3);
+    margin: 0;
+  }
+
+  .wiki-promotion__facts dt {
+    color: var(--vr-fg-muted);
+  }
+
+  .wiki-promotion__facts dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
   .wiki-promotion__finding {
     padding: var(--vr-space-2) var(--vr-space-3);
     border-left: 3px solid var(--vr-danger-fg);

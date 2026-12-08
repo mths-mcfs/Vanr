@@ -2,7 +2,9 @@
 // least or the most of a number column, optionally over the rows one condition keeps) and the condition it keeps
 // while the page holds ("fewer than 15 open orders"). The server checks them as the rows change; "Check now"
 // reads the number at once and says whether the premise holds or is challenged. Who made a watcher, an admin or
-// the lead of its sector changes, pauses or deletes it.
+// the lead of the watcher's own sector (a global page may watch a sector's Base) changes, pauses or deletes it.
+// Editing sends only what changed: a filter the form can't show stays exactly as saved, and a new condition
+// (which the server checks at once) is never sent by a rename.
 import type { KnowledgeWatcherCheck, WikiWatcherAssertion, WikiWatcherQuery } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
@@ -11,6 +13,7 @@ import type {
   BaseFilterCondition,
   BasePropDef,
   KnowledgeWatcher,
+  Role,
   WikiPage,
 } from "@vanr/contract";
 import {
@@ -31,6 +34,7 @@ import { useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
+import { useGoverns } from "./Governance.tsx";
 
 export const AGGS = ["count", "sum", "avg", "min", "max"] as const satisfies readonly BaseChartAgg[];
 export const ASSERT_OPS = ["lt", "lte", "gt", "gte", "eq", "neq"] as const;
@@ -72,6 +76,26 @@ function assertionOf(watcher: KnowledgeWatcher): WikiWatcherAssertion {
   };
 }
 
+/** Equal whatever the order of their keys. */
+const sameJson = (a: unknown, b: unknown) => canonical(a) === canonical(b);
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (typeof value === "object" && value !== null)
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`)
+      .join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
+/** A query as the form sends it: the column only for a number other than the count, the filter always. */
+const queryFor = (q: WikiWatcherQuery): WikiWatcherQuery => ({
+  agg: q.agg,
+  ...(q.tableId !== undefined && { tableId: q.tableId }),
+  ...(q.agg !== "count" && q.prop !== undefined && { prop: q.prop }),
+  filter: q.filter ?? null,
+});
+
 /** A filter the form can show and change: one condition on a column. */
 const simpleCondition = (filter: BaseFilter | null | undefined): BaseFilterCondition | undefined =>
   filter != null && "prop" in filter ? filter : undefined;
@@ -87,15 +111,14 @@ function readNumber(text: string): number | undefined {
 export function Watchers({
   workspaceId,
   page,
+  role,
   userId,
-  governs,
   editable,
 }: {
   workspaceId: string;
   page: WikiPage;
+  role: Role;
   userId: string | undefined;
-  /** This person governs the page's sector (or is an admin): they manage every watcher of it. */
-  governs: boolean;
   /** This person may write the page: they may add a watcher to it. */
   editable: boolean;
 }) {
@@ -136,7 +159,8 @@ export function Watchers({
               key={watcher.id}
               workspaceId={workspaceId}
               watcher={watcher}
-              manages={governs || (watcher.createdBy.type === "person" && watcher.createdBy.id === userId)}
+              role={role}
+              userId={userId}
               onEdit={() => setEditing(watcher)}
             />
           ))}
@@ -203,14 +227,19 @@ function useRuleText(workspaceId: string, watcher: KnowledgeWatcher) {
 function WatcherItem({
   workspaceId,
   watcher,
-  manages,
+  role,
+  userId,
   onEdit,
 }: {
   workspaceId: string;
   watcher: KnowledgeWatcher;
-  manages: boolean;
+  role: Role;
+  userId: string | undefined;
   onEdit: () => void;
 }) {
+  // Who made it, or who governs the watcher's own sector (the server's rule), whatever the page's sector is.
+  const governs = useGoverns(workspaceId, watcher.sectorId, role, userId);
+  const manages = governs || (watcher.createdBy.type === "person" && watcher.createdBy.id === userId);
   const t = useMessages("wiki");
   const common = useMessages("common");
   const { locale } = useLocale();
@@ -350,14 +379,13 @@ function WatcherDialog({
   const start = watcher === undefined ? undefined : queryOf(watcher);
   const startAssertion = watcher === undefined ? undefined : assertionOf(watcher);
   const startCondition = simpleCondition(start?.filter);
+  const savedFilter = start?.filter ?? null;
   const [name, setName] = useState(watcher?.name ?? "");
   const [baseId, setBaseId] = useState(watcher?.databaseId ?? "");
   const [agg, setAgg] = useState<BaseChartAgg>(start?.agg ?? "count");
   const [prop, setProp] = useState(start?.prop ?? "");
-  // A filter the form can't show (several conditions) stays as saved until removed.
-  const [keptFilter, setKeptFilter] = useState(
-    start?.filter != null && startCondition === undefined ? start.filter : undefined,
-  );
+  // The saved filter goes back exactly as it is until the person changes the rows here.
+  const [filterTouched, setFilterTouched] = useState(false);
   const [filterProp, setFilterProp] = useState(startCondition?.prop ?? "");
   const [filterOp, setFilterOp] = useState<string>(startCondition?.op ?? "eq");
   const [filterValue, setFilterValue] = useState(
@@ -383,26 +411,34 @@ function WatcherDialog({
   const ops: readonly FilterOp[] = filterKind === undefined ? [] : FILTER_OPS[filterKind];
   const unary = UNARY.includes(filterOp);
   const filterNumber = filterKind === "number" && !unary ? readNumber(filterValue) : undefined;
-  const filter: BaseFilter | null | undefined =
-    keptFilter !== undefined
-      ? keptFilter
-      : filterDef === undefined
-        ? null
-        : {
-            prop: filterDef.id,
-            op: filterOp,
-            ...(!unary && filterKind === "number" && filterNumber !== undefined && { value: filterNumber }),
-            ...(!unary && filterKind === "text" && { value: filterValue }),
-          };
+  // The saved condition the form can show: one on a text or number column, with a condition it writes. Any other
+  // (several conditions, a Status column, a column gone) stays as saved until removed.
+  const startDef = filterable.find((def) => def.id === startCondition?.prop);
+  const startKind = startDef === undefined ? undefined : kindOf(startDef);
+  const startShown =
+    startKind !== undefined && FILTER_OPS[startKind].some((each) => each === startCondition?.op);
+  const kept = !filterTouched && savedFilter !== null && !startShown;
+  const formFilter: BaseFilter | null =
+    filterDef === undefined
+      ? null
+      : {
+          prop: filterDef.id,
+          op: filterOp,
+          ...(!unary && filterKind === "number" && filterNumber !== undefined && { value: filterNumber }),
+          ...(!unary && filterKind === "text" && { value: filterValue }),
+        };
+  const filter = filterTouched ? formFilter : savedFilter;
   const filterValid =
-    keptFilter !== undefined ||
+    !filterTouched ||
     filterDef === undefined ||
     (ops.some((each) => each === filterOp) &&
       (unary || (filterKind === "number" ? filterNumber !== undefined : filterValue.trim() !== "")));
+  const touchFilter = () => setFilterTouched(true);
   const value = readNumber(threshold);
+  // The Base's columns are what the form is checked against: nothing is saved before they are read.
   const ready =
     name.trim() !== "" &&
-    baseId !== "" &&
+    base.isSuccess &&
     (agg === "count" || prop !== "") &&
     filterValid &&
     value !== undefined &&
@@ -411,19 +447,28 @@ function WatcherDialog({
 
   const submit = () => {
     if (!ready || value === undefined) return;
-    const query: WikiWatcherQuery = {
+    const query = queryFor({
       agg,
       ...(start?.tableId !== undefined && { tableId: start.tableId }),
       ...(agg !== "count" && { prop }),
-      ...(filter !== null && filter !== undefined ? { filter } : { filter: null }),
-    };
+      filter,
+    });
     const assertion: WikiWatcherAssertion = { op, value };
-    if (watcher === undefined)
+    if (watcher === undefined) {
       create.mutate({
         workspaceId,
         body: { name: name.trim(), databaseId: baseId, pageId: page.slug, query, assertion },
       });
-    else update.mutate({ workspaceId, watcherId: watcher.id, body: { name: name.trim(), query, assertion } });
+      return;
+    }
+    // Only what changed: a new condition re-arms the watcher and is checked at once on the server.
+    const body = {
+      ...(name.trim() !== watcher.name && { name: name.trim() }),
+      ...(start !== undefined && !sameJson(query, queryFor(start)) && { query }),
+      ...(!sameJson(assertion, startAssertion) && { assertion }),
+    };
+    if (Object.keys(body).length === 0) onClose();
+    else update.mutate({ workspaceId, watcherId: watcher.id, body });
   };
 
   return (
@@ -477,6 +522,7 @@ function WatcherDialog({
                 setBaseId(next);
                 setProp("");
                 setFilterProp("");
+                touchFilter();
               }}
             >
               {(bases.data ?? []).map((each) => (
@@ -521,10 +567,17 @@ function WatcherDialog({
           </div>
           <fieldset className="wiki-watcher-form__filter">
             <legend className="wiki-watcher-form__legend">{t("watchers.filter")}</legend>
-            {keptFilter !== undefined ? (
+            {kept ? (
               <p className="wiki-watcher-form__lead">
                 {t("watchers.filterSaved")}{" "}
-                <Button size="sm" variant="ghost" onClick={() => setKeptFilter(undefined)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    touchFilter();
+                    setFilterProp("");
+                  }}
+                >
                   {t("watchers.filterRemove")}
                 </Button>
               </p>
@@ -534,6 +587,7 @@ function WatcherDialog({
                   <Select
                     value={filterProp === "" ? NONE : filterProp}
                     onValueChange={(next) => {
+                      touchFilter();
                       setFilterProp(next === NONE ? "" : next);
                       setFilterOp("eq");
                       setFilterValue("");
@@ -550,7 +604,13 @@ function WatcherDialog({
                 {filterDef !== undefined && (
                   <>
                     <Field label={t("watchers.filterOpLabel")}>
-                      <Select value={filterOp} onValueChange={setFilterOp}>
+                      <Select
+                        value={filterOp}
+                        onValueChange={(next) => {
+                          touchFilter();
+                          setFilterOp(next);
+                        }}
+                      >
                         {ops.map((each) => (
                           <SelectItem key={each} value={each}>
                             {t(`watchers.filterOp.${each}`)}
@@ -568,7 +628,10 @@ function WatcherDialog({
                         <Input
                           value={filterValue}
                           inputMode={filterKind === "number" ? "decimal" : "text"}
-                          onChange={(changed) => setFilterValue(changed.target.value)}
+                          onChange={(changed) => {
+                            touchFilter();
+                            setFilterValue(changed.target.value);
+                          }}
                         />
                       </Field>
                     )}
@@ -601,6 +664,18 @@ function WatcherDialog({
               />
             </Field>
           </div>
+          {baseId !== "" && base.isError && (
+            <Callout
+              tone="danger"
+              role="alert"
+              title={t("watchers.baseFailed")}
+              actions={
+                <Button size="sm" onClick={() => void base.refetch()}>
+                  {common("action.retry")}
+                </Button>
+              }
+            />
+          )}
           {failure != null && (
             <Callout tone="danger" role="alert">
               {describe(failure)}

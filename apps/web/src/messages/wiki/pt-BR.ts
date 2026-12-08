@@ -443,6 +443,21 @@ export default {
   "governance.archive": "Arquivar",
   "governance.onlyAdmins": "Só um admin pode tornar oficiais as páginas do workspace.",
   "governance.onlyLeads": "Só quem lidera o setor ou um admin pode tornar oficiais as páginas dele.",
+  "governance.publishFirst":
+    "Publique ou descarte as alterações não publicadas antes: a situação da página muda só na versão publicada.",
+  "governance.changed": "Alguém mudou a página enquanto isso. Veja a situação dela agora e escolha de novo.",
+  "governance.confirm.archiveTitle": "Arquivar {title}?",
+  "governance.confirm.archiveBody":
+    "Uma página arquivada sai do Business CI e do FAQ para clientes. Ela pode voltar a rascunho e ficar oficial de novo por uma nova checagem.",
+  "governance.confirm.draftTitle": "Voltar {title} a rascunho?",
+  "governance.confirm.draftBody":
+    "Ela deixa de ser oficial: o Business CI e o FAQ para clientes param de lê-la, e quem escreve na página pode mudar o texto de novo. Ela só volta a ser oficial por uma nova checagem.",
+  "governance.confirm.changeTitle": "Mudar a página oficial {title}?",
+  "governance.confirm.kindBody":
+    "Ela passa a ser do tipo {kind}. O Business CI e o FAQ para clientes leem as páginas oficiais pelo tipo, então isso vale para eles na hora.",
+  "governance.confirm.scopeBody":
+    "Ela vai pertencer a {scope}. O Business CI lê as páginas oficiais pelo setor, então isso vale para ele na hora.",
+  "governance.confirm.change": "Mudar",
   "promotion.title": "Tornar {title} oficial",
   "promotion.checking": "Conferindo a página com as páginas oficiais…",
   "promotion.checkFailed": "Não foi possível fazer a checagem",
@@ -457,6 +472,12 @@ export default {
   "promotion.stale":
     "Alguém salvou uma versão mais nova, ou as páginas oficiais mudaram. Confira como a página está agora.",
   "promotion.checkAgain": "Conferir de novo",
+  "promotion.unpublishedTitle": "A página tem alterações não publicadas",
+  "promotion.unpublished":
+    "Só a versão publicada fica oficial, e as alterações do rascunho compartilhado se perderiam. Publique ou descarte essas alterações e confira de novo.",
+  "promotion.approved": "O que fica oficial",
+  "promotion.limits": "Limites que o Business CI aplica",
+  "promotion.noLimits": "Nenhum: o Business CI lê só o texto.",
   "promotion.clear": "Nada impede",
   "promotion.clearBody": "Nenhuma página oficial a contradiz e os links dela levam a algum lugar.",
   "promotion.resolve": "O que fazer",
@@ -590,6 +611,7 @@ export default {
   "watchers.op.eq": "exatamente",
   "watchers.op.neq": "qualquer coisa menos",
   "watchers.threshold": "Este número",
+  "watchers.baseFailed": "Não foi possível ler a Base, então a premissa não pode ser salva agora.",
   "error.wiki.official.governor": "Só quem lidera o setor ou um admin pode mudar as páginas oficiais dele.",
   "error.wiki.official.already": "A página já é oficial.",
   "error.wiki.official.changed": "As páginas oficiais mudaram. Confira a página de novo.",
