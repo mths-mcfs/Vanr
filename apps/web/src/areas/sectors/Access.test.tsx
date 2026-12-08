@@ -311,7 +311,11 @@ describe("an archived sector's access", () => {
     server.force("listConnectors", { kind: "error", status: 500, code: "internal" }, 4);
     const grantForm = within(tab.getByRole("form", { name: "Grant" }));
     await chooseOption(app, grantForm.getByRole("combobox", { name: "Kind" }), "Connector");
-    expect(await grantForm.findByRole("textbox", { name: "Resource" })).toBeDefined();
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "listConnectors").length).toBe(4),
+    );
+    await waitFor(() => expect(app.runtime.queryClient.isFetching()).toBe(0));
+    expect(grantForm.getByRole("textbox", { name: "Resource" })).toBeDefined();
     expect(grantForm.queryByRole("combobox", { name: "Resource" }) === null).toBe(true);
   });
 });

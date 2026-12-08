@@ -292,6 +292,45 @@ describe("a sector's tabs", () => {
     expect(tab.queryByText("Nothing settled yet.") === null).toBe(true);
   });
 
+  test("decisions: revocation waits for a fresh response even if an earlier grant populated the outside cache", async () => {
+    const { server, sectors } = setup();
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_tomas", server });
+    const tab = await openTab(app, "Decisions");
+    expect(
+      await tab.findByText("The sector's decisions are shown to its members and the workspace's admins."),
+    ).toBeDefined();
+
+    // Grant membership on the server and refetch decisions BEFORE sector.updated updates membership,
+    // so the sector-only decision is stored under the earlier "outside" scope.
+    sectors.members.push({ sectorId: "sec_print", userId: "usr_tomas", role: "member", createdAt: "" });
+    await app.runtime.queryClient.invalidateQueries({
+      predicate: (query) => query.queryKey.includes("listDecisions"),
+    });
+    expect(await tab.findByRole("article", { name: "Can we print on recycled card?" })).toBeDefined();
+
+    // Now the grant's sector.updated arrives and switches the tab to the member scope.
+    server.emit(WORKSPACE, { type: "sector.updated", sectorId: "sec_print" });
+    await waitFor(() => expect(app.runtime.queryClient.isFetching()).toBe(0));
+    expect(tab.getByRole("article", { name: "Can we print on recycled card?" })).toBeDefined();
+
+    // Hold the post-revocation decisions fetch and revoke membership.
+    const heldDecisions = server.hold("listDecisions");
+    sectors.members = sectors.members.filter(
+      (each) => !(each.sectorId === "sec_print" && each.userId === "usr_tomas"),
+    );
+    server.emit(WORKSPACE, { type: "sector.updated", sectorId: "sec_print" });
+
+    // While the post-revocation decision request is still pending, cached sector-only rows must not show.
+    await waitFor(() =>
+      expect(tab.queryByRole("article", { name: "Can we print on recycled card?" }) === null).toBe(true),
+    );
+    heldDecisions.release();
+    expect(
+      await tab.findByText("The sector's decisions are shown to its members and the workspace's admins."),
+    ).toBeDefined();
+    expect(tab.queryByRole("article", { name: "Can we print on recycled card?" }) === null).toBe(true);
+  });
+
   test("decisions: an outsider who owns an agent still sees its approval in the sector", async () => {
     const { server, sectors } = setup();
     const tally = server.agents.find((agent) => agent.id === "agt_tally");

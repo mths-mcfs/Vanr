@@ -1,11 +1,11 @@
 // The sector's decisions: what waits on a person first, each on the decision rail, then the settled ones.
 // Both come newest raised first, the order the server pages them in, with more on request. Each opens on
 // the decision's own page, where it is answered. The server lists a sector's decisions only to its members.
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { type QueryClient, useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { queryKey, shouldRetry, useVanrClient } from "@vanr/client/react";
 import type { DecisionItem } from "@vanr/contract";
 import { Button, Callout, DecisionRailCard, EmptyState } from "@vanr/ui";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -17,11 +17,39 @@ import { MembersOnly, TabState } from "./TabState.tsx";
 const PAGE = 20;
 
 type Status = "open" | "closed";
+type AccessScope = "member" | "outside";
+
+/**
+ * Tracks a monotonic generation per QueryClient + viewer + sector so an access transition
+ * ("outside" <-> "member") never reuses an earlier cached response from the previous scope.
+ */
+const scopeGenerations = new WeakMap<QueryClient, Map<string, { scope: AccessScope; gen: number }>>();
+
+function scopeGeneration(queryClient: QueryClient, key: string, scope: AccessScope): number {
+  let bySector = scopeGenerations.get(queryClient);
+  if (bySector === undefined) {
+    bySector = new Map();
+    scopeGenerations.set(queryClient, bySector);
+  }
+  const previous = bySector.get(key);
+  if (previous === undefined) {
+    bySector.set(key, { scope, gen: 0 });
+    return 0;
+  }
+  if (previous.scope !== scope) {
+    const next = { scope, gen: previous.gen + 1 };
+    bySector.set(key, next);
+    return next.gen;
+  }
+  return previous.gen;
+}
 
 export function DecisionsTab({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
+  const queryClient = useQueryClient();
   const outside = access.known && !access.member;
-  const scope = outside ? "outside" : "member";
+  const scope: AccessScope = outside ? "outside" : "member";
+  const generation = scopeGeneration(queryClient, `${workspaceId}:${sector.id}:${access.me}`, scope);
   return (
     <section className="sector-tab" aria-label={t("tab.decisions")}>
       <div className="sector-tab__head">
@@ -36,6 +64,7 @@ export function DecisionsTab({ workspaceId, sector, access }: SectorTabProps) {
         sectorId={sector.id}
         status="open"
         scope={scope}
+        generation={generation}
         label={t("decisions.pending")}
         empty={
           outside ? (
@@ -54,6 +83,7 @@ export function DecisionsTab({ workspaceId, sector, access }: SectorTabProps) {
         sectorId={sector.id}
         status="closed"
         scope={scope}
+        generation={generation}
         label={t("decisions.closed")}
         heading={
           <>
@@ -75,6 +105,7 @@ function DecisionList({
   sectorId,
   status,
   scope,
+  generation,
   label,
   heading,
   hideHeadingWhenEmpty = false,
@@ -85,7 +116,9 @@ function DecisionList({
   sectorId: string;
   status: Status;
   /** Separates member and outsider caches so revoking sector access immediately clears sector-only items. */
-  scope: "member" | "outside";
+  scope: AccessScope;
+  /** Monotonic transition counter so returning to a prior scope waits for a fresh response. */
+  generation: number;
   label: string;
   heading?: ReactNode;
   hideHeadingWhenEmpty?: boolean;
@@ -95,9 +128,21 @@ function DecisionList({
   const t = useMessages("sectors");
   const describe = useErrorMessage("sectors");
   const client = useVanrClient();
+  const queryClient = useQueryClient();
   const query = { sectorId, status, limit: PAGE };
+  const baseKey = [...queryKey(client, "listDecisions", { workspaceId, query }), "pages"] as const;
+  useEffect(() => {
+    if (generation === 0) return;
+    queryClient.removeQueries({
+      queryKey: [
+        ...queryKey(client, "listDecisions", { workspaceId, query: { sectorId, status, limit: PAGE } }),
+        "pages",
+      ],
+      predicate: (entry) => entry.queryKey.at(-1) !== generation,
+    });
+  }, [client, generation, queryClient, sectorId, status, workspaceId]);
   const pages = useInfiniteQuery({
-    queryKey: [...queryKey(client, "listDecisions", { workspaceId, query }), "pages", scope],
+    queryKey: [...baseKey, scope, generation],
     queryFn: ({ pageParam, signal }) =>
       client.call(
         "listDecisions",
