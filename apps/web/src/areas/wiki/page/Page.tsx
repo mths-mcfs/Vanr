@@ -68,7 +68,7 @@ import {
   useReview,
 } from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
-import { GovernanceBar, useGoverns } from "./Governance.tsx";
+import { GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
 import { HistoryDialog } from "./History.tsx";
 import { PromotionDrawer } from "./Promotion.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
@@ -133,6 +133,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const pending = useRef(new Set<Exclude<Busy, null>>());
   const queue = useRef<Promise<void>>(Promise.resolve());
   const mayWrite = useRef(true);
+  const unpublishedNow = useRef(false);
   const { at } = useSearch(PageAddress, NO_ANCHOR);
   /** The `?at=` heading the live editor reached: a new one in the address is sought again. */
   const reachedAnchor = useRef<string | null>(null);
@@ -399,6 +400,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const dirty = live.touched || p.draft?.dirty === true;
   // Changes in the shared draft not published yet, or still on their way: the page's status waits for them.
   const unpublished = dirty || live.unsynced > 0;
+  unpublishedNow.current = unpublished;
   const agentName = (id: string) => agents.data?.find((agent) => agent.id === id)?.name;
 
   /** Runs one action of the page at a time, shows its failure, and reads the wiki again after it. */
@@ -476,13 +478,27 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         toast.push({ tone: "warning", title: t("page.relinkSkipped", { count: skipped, title: p.title }) });
     });
 
-  const writeMeta = (write: MetaWrite) =>
+  /**
+   * Right before a write after which the server keeps only the published text (a promotion, archiving, a policy's
+   * kind or scope), the page is read again: someone's text may have reached the shared draft since it was read,
+   * and the page may be on a newer version than the one decided on.
+   */
+  const confirmPublished = async (version: number) => {
+    if (unpublishedNow.current) throw new Error(t("governance.publishFirst"));
+    const fresh = await api.getWikiPage({ workspaceId, pageId: slug });
+    if (fresh.draft?.dirty === true || unpublishedNow.current) throw new Error(t("governance.publishFirst"));
+    if (fresh.version !== version) throw new Error(t("governance.changed"));
+  };
+
+  /** Writes the page's fields over `decidedOn`, the version on screen when the change was decided. */
+  const writeMeta = (write: MetaWrite, decidedOn = p.version) =>
     run("meta", async () => {
+      if (waitsForDraft(p, write)) await confirmPublished(decidedOn);
       try {
         await api.updateWikiPageMeta({
           workspaceId,
           pageId: slug,
-          body: { parentVersion: p.version, ...write },
+          body: { parentVersion: decidedOn, ...write },
         });
       } catch (error) {
         if (!(isApiError(error) && error.status === 409)) throw error;
@@ -886,6 +902,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           workspaceId={workspaceId}
           page={p}
           unpublished={unpublished}
+          confirmPublished={confirmPublished}
           onClose={() => setPromoting(false)}
           onDone={() => void refresh()}
         />

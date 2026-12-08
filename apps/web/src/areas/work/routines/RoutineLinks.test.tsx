@@ -334,6 +334,41 @@ describe("a routine that waits for a domain event", () => {
     ).toBeDefined();
   });
 
+  test("a listed event typed in by its name gets the same filters as picked from the list", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
+    const second = within(dialog.getAllByRole("listitem")[1] as HTMLElement);
+    await app.user.click(second.getByRole("combobox", { name: "Runs" }));
+    await app.user.click(
+      await screen.findByRole("option", { name: "When something changes in the workspace" }),
+    );
+    await chooseOption(
+      app,
+      second.getByRole("combobox", { name: "What changes" }),
+      "Another event, by its name",
+    );
+    // A text filter written while the name is still unknown…
+    await app.user.type(
+      second.getByRole("textbox", { name: "Only when the title or text matches" }),
+      "refund",
+    );
+    await app.user.type(second.getByRole("textbox", { name: "Event name" }), " process.run_failed ");
+    // …goes once the name is a run's event, whose payload carries no text: it would never let the routine run.
+    expect(second.queryByRole("textbox", { name: "Only when the title or text matches" }) === null).toBe(
+      true,
+    );
+    expect(second.queryByRole("textbox", { name: "Only with one of the labels" }) === null).toBe(true);
+    expect(second.getByRole("combobox", { name: "Only when done by" })).toBeDefined();
+
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
+    const sent = app.server.calls.find((call) => call.method === "updateRoutine");
+    expect((sent?.params.triggers as unknown[] | undefined)?.slice(1)).toEqual([
+      { kind: "event", event: "process.run_failed" },
+    ]);
+  });
+
   test("a saved domain event opens as one, and the details list it with its filter", async () => {
     const server = newServer();
     const digest = digestOf(server);

@@ -30,6 +30,24 @@ const GLOBAL = "global";
 export const docKindOf = (page: Pick<WikiPage, "docKind">): WikiDocKind => page.docKind ?? "doc";
 export const docStatusOf = (page: Pick<WikiPage, "docStatus">): WikiDocStatus => page.docStatus ?? "draft";
 
+/**
+ * Whether a write leaves the server keeping only the page's published text: archiving it, or changing the kind or
+ * scope of a page that isn't a draft (an official or archived policy drops other people's unpublished text). Such a
+ * write waits until the shared draft is published or discarded.
+ */
+export const waitsForDraft = (page: Pick<WikiPage, "docStatus">, write: MetaWrite) =>
+  write.docStatus === "archived" ||
+  (docStatusOf(page) !== "draft" && (write.docKind !== undefined || write.sectorId !== undefined));
+
+/** A change waiting for its confirmation, and where the page stood when it was asked. */
+type Confirming = {
+  write: MetaWrite;
+  version: number;
+  status: WikiDocStatus;
+  kind: WikiDocKind;
+  sectorId: string | null;
+};
+
 /** A sector's badge tone, the same for the same sector everywhere on the screen. */
 export function sectorTone(id: string) {
   let hash = 0;
@@ -115,7 +133,8 @@ export function GovernanceBar({
    */
   unpublished: boolean;
   busy: boolean;
-  onMeta: (write: MetaWrite) => Promise<unknown>;
+  /** Writes the change over `parentVersion`, the version this person decided on. */
+  onMeta: (write: MetaWrite, parentVersion: number) => Promise<unknown>;
   onPromote: () => void;
 }) {
   const t = useMessages("wiki");
@@ -125,8 +144,7 @@ export function GovernanceBar({
   const status = docStatusOf(page);
   const sectorId = page.sectorId ?? null;
   const admin = can(role, "configure");
-  // A change waiting for its confirmation.
-  const [confirming, setConfirming] = useState<MetaWrite | null>(null);
+  const [confirming, setConfirming] = useState<Confirming | null>(null);
   // A page's sector stays listed even if this person doesn't read it among the sectors.
   const listed: Pick<Sector, "id" | "name">[] = sectors.data ?? [];
   const known = sectorId === null ? undefined : listed.find((sector) => sector.id === sectorId);
@@ -156,12 +174,26 @@ export function GovernanceBar({
   ];
   const sectorName = (id: string) => listed.find((sector) => sector.id === id)?.name;
   const official = status === "official";
-  /** Archiving and any change to an official page are confirmed first; the rest is written at once. */
+  // The page changed while its confirmation was open (someone else's write): what was asked is no longer what
+  // the page is, so it is never sent, and the person looks at the page again.
+  const outdated =
+    confirming !== null &&
+    (confirming.version !== page.version ||
+      confirming.status !== status ||
+      confirming.kind !== kind ||
+      confirming.sectorId !== sectorId);
+  // Kind and scope of a page that isn't a draft wait for the shared draft, as archiving and promoting do.
+  const held = unpublished && status !== "draft";
+  /**
+   * Archiving, and any change to an official page or to an archived page's fields, is confirmed first; the rest
+   * is written at once. Either way over the version on screen when it was decided.
+   */
   const write = (change: MetaWrite) => {
-    if (official || change.docStatus === "archived") setConfirming(change);
-    else void onMeta(change);
+    const asked = official || change.docStatus === "archived" || (status === "archived" && !change.docStatus);
+    setConfirming(asked ? { write: change, version: page.version, status, kind, sectorId } : null);
+    if (!asked) void onMeta(change, page.version);
   };
-  const confirmText = (change: MetaWrite) =>
+  const confirmText = ({ write: change, status: was }: Confirming) =>
     change.docStatus === "archived"
       ? {
           title: t("governance.confirm.archiveTitle", { title: page.title }),
@@ -173,7 +205,14 @@ export function GovernanceBar({
             body: t("governance.confirm.draftBody"),
           }
         : {
-            title: t("governance.confirm.changeTitle", { title: page.title }),
+            title: t(
+              was === "archived"
+                ? "governance.confirm.changeArchivedTitle"
+                : "governance.confirm.changeTitle",
+              {
+                title: page.title,
+              },
+            ),
             body:
               change.docKind !== undefined
                 ? t("governance.confirm.kindBody", { kind: t(`governance.kind.${change.docKind}`) })
@@ -197,7 +236,7 @@ export function GovernanceBar({
           <Field label={t("governance.scope")}>
             <Select
               value={sectorId ?? GLOBAL}
-              disabled={busy || !scopeEditable}
+              disabled={busy || held || !scopeEditable}
               onValueChange={(value) => {
                 const next = value === GLOBAL ? null : value;
                 if (next !== sectorId) write({ sectorId: next });
@@ -216,7 +255,7 @@ export function GovernanceBar({
           <Field label={t("governance.kind")}>
             <Select
               value={kind}
-              disabled={busy}
+              disabled={busy || held}
               onValueChange={(value) => {
                 const next = DOC_KINDS.find((each) => each === value);
                 if (next !== undefined && next !== kind) write({ docKind: next });
@@ -282,27 +321,32 @@ export function GovernanceBar({
       {governs && editable && unpublished && (
         <p className="wiki-governance__note">{t("governance.publishFirst")}</p>
       )}
+      {outdated && (
+        <p className="wiki-governance__note" role="alert">
+          {t("governance.changed")}
+        </p>
+      )}
       {status !== "official" && !governs && editable && (
         <p className="wiki-governance__note">
           {sectorId === null ? t("governance.onlyAdmins") : t("governance.onlyLeads")}
         </p>
       )}
       <ConfirmDialog
-        open={confirming !== null}
+        open={confirming !== null && !outdated}
         onOpenChange={(open) => !open && setConfirming(null)}
-        tone={confirming?.docStatus === undefined ? "default" : "danger"}
+        tone={confirming?.write.docStatus === undefined ? "default" : "danger"}
         title={pending?.title ?? ""}
         description={pending?.body ?? ""}
         confirmLabel={
-          confirming?.docStatus === "archived"
+          confirming?.write.docStatus === "archived"
             ? t("governance.archive")
-            : confirming?.docStatus === "draft"
+            : confirming?.write.docStatus === "draft"
               ? t("governance.toDraft")
               : t("governance.confirm.change")
         }
         cancelLabel={common("action.cancel")}
         onConfirm={() => {
-          if (confirming !== null) void onMeta(confirming);
+          if (confirming !== null && !outdated) void onMeta(confirming.write, confirming.version);
           setConfirming(null);
         }}
       />

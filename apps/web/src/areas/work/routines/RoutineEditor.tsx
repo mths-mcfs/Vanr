@@ -169,12 +169,20 @@ const listOf = (text: string) =>
     .filter((each) => each !== "");
 
 /**
- * What a trigger's filter can meet in a listed domain event: their payloads carry no labels or text, and a
- * challenged premise has no actor. An issue's or debate's event, or one typed in, may carry any.
+ * What a trigger's filter can meet in a listed domain event, picked from the list or typed in by its name: their
+ * payloads carry no labels or text, and a challenged premise has no actor. An issue's or debate's event, or any
+ * other typed in, may carry any.
  */
-function filtersOf(row: Pick<TriggerDraft, "kind" | "custom" | "event">) {
-  if (row.kind !== "domain" || row.custom) return { authors: true, text: true };
-  return { authors: row.event !== "knowledge.premise_challenged", text: false };
+function filtersOf(row: Pick<TriggerDraft, "kind" | "event">) {
+  const event = row.event.trim();
+  if (row.kind !== "domain" || !(DOMAIN_EVENTS as readonly string[]).includes(event))
+    return { authors: true, text: true };
+  return { authors: event !== "knowledge.premise_challenged", text: false };
+}
+/** Moving to an event that can't meet a filter drops it: it would never let the routine run. */
+function unmetFilters(event: string): Partial<TriggerDraft> {
+  const next = filtersOf({ kind: "domain", event });
+  return { ...(!next.authors && { authors: [] }), ...(!next.text && { labels: "", match: "" }) };
 }
 
 /** One field of a process run's input and the path in what fired the routine it is read from. */
@@ -344,13 +352,24 @@ export function RoutineEditor({
         const labels = listOf(row.labels);
         // A field left as it opened goes back exactly as saved (a label with a comma, a match with spaces).
         const kept = row.saved?.kind === "event" ? row.saved.filter : undefined;
-        const filter: RoutineEventFilter = {
+        const asked: RoutineEventFilter = {
           ...(row.authors.length > 0 && { authors: row.authors }),
           ...(labels.length > 0 && { labels }),
           ...(row.match.trim() !== "" && { match: row.match.trim() }),
           ...(kept?.labels !== undefined && row.labels === kept.labels.join(", ") && { labels: kept.labels }),
           ...(kept?.match !== undefined && row.match === kept.match && { match: kept.match }),
         };
+        // A field the event can't meet is never sent anew: only one saved on this same event, left as it was,
+        // goes back as it is (shown, to be seen and cleared).
+        const meets = filtersOf(row);
+        const asSaved = row.saved?.kind === "event" && row.saved.event === event ? kept : undefined;
+        const filter = Object.fromEntries(
+          Object.entries(asked).filter(
+            ([key, value]) =>
+              (key === "authors" ? meets.authors : meets.text) ||
+              canonical(value) === canonical(asSaved?.[key as keyof RoutineEventFilter]),
+          ),
+        ) as RoutineEventFilter;
         return { kind: "event", event, ...(Object.keys(filter).length > 0 && { filter }) };
       }
       case "email": {
@@ -938,14 +957,7 @@ function EventFields({
                   onChange({ custom: true, event: "" });
                   return;
                 }
-                // Moving to an event that can't meet a filter drops it: it would never let the routine run.
-                const next = filtersOf({ kind: "domain", custom: false, event: value });
-                onChange({
-                  custom: false,
-                  event: value,
-                  ...(!next.authors && { authors: [] }),
-                  ...(!next.text && { labels: "", match: "" }),
-                });
+                onChange({ custom: false, event: value, ...unmetFilters(value) });
               }}
             >
               {DOMAIN_EVENTS.map((each) => (
@@ -966,7 +978,9 @@ function EventFields({
                 value={row.event}
                 maxLength={EVENT_TYPE_MAX}
                 spellCheck={false}
-                onChange={(changed) => onChange({ event: changed.target.value })}
+                onChange={(changed) =>
+                  onChange({ event: changed.target.value, ...unmetFilters(changed.target.value) })
+                }
               />
             </Field>
           )}

@@ -59,6 +59,7 @@ export function PromotionDrawer({
   workspaceId,
   page,
   unpublished,
+  confirmPublished,
   onClose,
   onDone,
 }: {
@@ -66,6 +67,8 @@ export function PromotionDrawer({
   page: WikiPage;
   /** The shared draft has changes not published yet: nothing is promoted until they are published or discarded. */
   unpublished: boolean;
+  /** Reads the page again right before the promotion: refuses when its draft has changes or it moved past `version`. */
+  confirmPublished: (version: number) => Promise<void>;
   onClose: () => void;
   /** The promotion wrote something (the page, proposals): the page is read again. */
   onDone: () => void;
@@ -136,6 +139,8 @@ export function PromotionDrawer({
     setSending(true);
     setFailure(null);
     try {
+      // Cancelling writes nothing; anything else makes the checked version official over the shared draft.
+      if (how !== "cancel") await confirmPublished(report.version);
       const outcome: WikiPromotionOutcome = await api.promoteWikiPage({
         workspaceId,
         pageId: page.slug,

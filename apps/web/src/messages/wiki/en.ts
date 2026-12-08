@@ -444,6 +444,7 @@ export default {
   "governance.confirm.draftBody":
     "It stops being official: Business CI and the customer FAQ stop reading it, and whoever writes the page can change its text again. It is official again only through a new check.",
   "governance.confirm.changeTitle": "Change the official page {title}?",
+  "governance.confirm.changeArchivedTitle": "Change the archived page {title}?",
   "governance.confirm.kindBody":
     "It becomes a {kind}. Business CI and the customer FAQ read official pages by their kind, so this applies to them at once.",
   "governance.confirm.scopeBody":

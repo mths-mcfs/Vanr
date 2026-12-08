@@ -2,12 +2,14 @@
 // status, the promotion's check with each way out of its findings, and the premises watched against a Base.
 // The fake server keeps none of the document fields, the check, the promotion, sectors or watchers: this file
 // answers those, over the fake's own page reads and writes.
-import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, test } from "bun:test";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import type { WikiPromotionReport } from "@vanr/client";
 import type { KnowledgeWatcher, Sector, SectorMember, WikiDraft } from "@vanr/contract";
+import * as Y from "yjs";
 import type { FakeServer } from "../../../../dev/fake-server.ts";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
+import { FakeCollabSocket, seedBlocks } from "../../../../test/live-socket.ts";
 
 const PAGE = "/workspace/workspace_birchwood/wiki/press-checklist";
 type App = Awaited<ReturnType<typeof renderApp>>;
@@ -71,6 +73,8 @@ type Options = {
   promote?: (body: Record<string, unknown>, page: () => Promise<unknown>) => Answer;
   watchers?: KnowledgeWatcher[];
   watcherValue?: number;
+  /** The page's live document syncs over a socket that speaks the server's protocol. */
+  live?: boolean;
 };
 
 /** Answers what the fake server doesn't keep, and records each such call. */
@@ -193,10 +197,51 @@ function governed(server: FakeServer, options: Options = {}) {
 async function open(options: Options = {}, signedInAs = "usr_ana") {
   const server = newServer();
   const state = governed(server, options);
-  const app = await renderApp({ path: PAGE, signedInAs, server });
+  const app = await renderApp({
+    path: PAGE,
+    signedInAs,
+    server,
+    ...(options.live && { wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket }),
+  });
   const bar = within(await screen.findByRole("region", { name: "Where this page stands" }));
+  if (options.live) await screen.findByText("Version 2 published");
   return { app, bar, ...state };
 }
+
+const DOC_NAME = "wiki/workspace_birchwood/press-checklist";
+const DIRTY: WikiDraft = { dirty: true, editedAt: "2026-11-14T12:00:00.000Z", editors: [], parentVersion: 2 };
+
+/** Someone else's text reaching the live document from the server, as the Hocuspocus sync update carries it. */
+async function remoteEdit(text: string) {
+  const other = new Y.Doc();
+  seedBlocks([{ type: "paragraph", text }])(other);
+  const out: number[] = [];
+  const uint = (n: number) => {
+    let rest = n;
+    while (rest > 0x7f) {
+      out.push(0x80 | (rest & 0x7f));
+      rest = Math.floor(rest / 128);
+    }
+    out.push(rest);
+  };
+  const bytes = (data: Uint8Array) => {
+    uint(data.length);
+    out.push(...data);
+  };
+  bytes(new TextEncoder().encode(DOC_NAME));
+  uint(0); // Sync
+  uint(2); // Update
+  bytes(Y.encodeStateAsUpdate(other));
+  const socket = FakeCollabSocket.instances.at(-1) as unknown as {
+    emit: (type: string, event: unknown) => void;
+  };
+  await act(async () => socket.emit("message", { data: new Uint8Array(out) }));
+}
+
+beforeEach(() => {
+  FakeCollabSocket.instances = [];
+  FakeCollabSocket.seed = null;
+});
 
 const member = (sectorId: string, userId: string, role: SectorMember["role"]): SectorMember => ({
   sectorId,
@@ -364,6 +409,100 @@ describe("who changes where a page stands", () => {
     expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true);
     expect(bar.getByRole("button", { name: "Archive" }).hasAttribute("disabled")).toBe(true);
     expect(bar.getByText(/Publish or discard the unpublished changes first/)).toBeDefined();
+  });
+});
+
+describe("where a page stands waits for everyone's unpublished text", () => {
+  test("someone else's live edit holds the promotion already open: nothing is promoted over it", async () => {
+    const { app, bar, calls } = await open({ meta: { docKind: "policy" }, live: true });
+    const drawer = await startPromotion(app, bar);
+    expect(drawer.getByRole("button", { name: "Make official" })).toBeDefined();
+    await remoteEdit("Jonas: rollers are cleaned twice a day.");
+    expect(await drawer.findByText("The page has unpublished changes")).toBeDefined();
+    expect(drawer.queryByRole("button", { name: "Make official" }) === null).toBe(true);
+    // Behind the drawer, the page's own controls wait too.
+    const hidden = { hidden: true };
+    expect(bar.getByRole("button", { name: "Make official", ...hidden }).hasAttribute("disabled")).toBe(true);
+    expect(bar.getByRole("button", { name: "Archive", ...hidden }).hasAttribute("disabled")).toBe(true);
+    expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
+  });
+
+  test("a draft the server saved since the page was read stops the promotion when it's sent", async () => {
+    const options: Options = { meta: { docKind: "policy" } };
+    const { app, bar, calls } = await open(options);
+    const drawer = await startPromotion(app, bar);
+    // A member's text reached the shared draft; this screen hasn't read the page since.
+    options.draft = DIRTY;
+    await app.user.click(drawer.getByRole("button", { name: "Make official" }));
+    expect(await drawer.findByText(/Publish or discard the unpublished changes first/)).toBeDefined();
+    expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
+  });
+
+  test("an official page's kind and scope wait for the shared draft: a policy never drops it", async () => {
+    const held = await open({ meta: { docStatus: "official", docKind: "doc" }, draft: DIRTY });
+    expect(held.bar.getByRole("combobox", { name: "Kind" }).hasAttribute("disabled")).toBe(true);
+    expect(held.bar.getByRole("combobox", { name: "Belongs to" }).hasAttribute("disabled")).toBe(true);
+    held.app.unmount();
+
+    // Someone else's live edit holds them as well.
+    const live = await open({ meta: { docStatus: "official", docKind: "doc" }, live: true });
+    await remoteEdit("Iris: a new step.");
+    await waitFor(() =>
+      expect(live.bar.getByRole("combobox", { name: "Kind" }).hasAttribute("disabled")).toBe(true),
+    );
+    live.app.unmount();
+
+    // A draft saved since the page was read stops the change when it's confirmed: nothing is written.
+    const options: Options = { meta: { docStatus: "official", docKind: "doc" } };
+    const { app, bar, calls } = await open(options);
+    options.draft = DIRTY;
+    await chooseOption(app, bar.getByRole("combobox", { name: "Kind" }), "Policy");
+    const ask = within(
+      await screen.findByRole("alertdialog", { name: "Change the official page Press checklist?" }),
+    );
+    await app.user.click(ask.getByRole("button", { name: "Change it" }));
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole("alert").some((alert) => /Publish or discard/.test(alert.textContent ?? "")),
+      ).toBe(true),
+    );
+    expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
+  });
+
+  test("an archived page's kind is confirmed before it changes", async () => {
+    const { app, bar, calls } = await open({ meta: { docStatus: "archived", docKind: "doc" } });
+    await chooseOption(app, bar.getByRole("combobox", { name: "Kind" }), "Policy");
+    const ask = within(
+      await screen.findByRole("alertdialog", { name: "Change the archived page Press checklist?" }),
+    );
+    expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
+    await app.user.click(ask.getByRole("button", { name: "Change it" }));
+    await waitFor(() =>
+      expect(calls.filter((call) => call.verb === "PATCH").map((call) => call.body)).toEqual([
+        { parentVersion: 2, docKind: "policy" },
+      ]),
+    );
+  });
+
+  test("a confirmation open when someone else changes the page closes, and nothing is written", async () => {
+    const { app, bar, calls, meta } = await open({ live: true });
+    await app.user.click(bar.getByRole("button", { name: "Archive" }));
+    await screen.findByRole("alertdialog", { name: "Archive Press checklist?" });
+    // Another governor makes it official as version 3, and the page hears of it.
+    const page = app.server.wiki.pages.find((each) => each.slug === "press-checklist");
+    const last = page?.versions.at(-1);
+    if (page === undefined || last === undefined) throw new Error("no page");
+    page.versions.push({ ...last, version: 3, author: { type: "person", id: "usr_jonas" } });
+    meta.docStatus = "official";
+    await act(async () =>
+      FakeCollabSocket.instances.at(-1)?.pushStateless(DOC_NAME, { type: "published", version: 3 }),
+    );
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Official"));
+    expect(screen.queryByRole("alertdialog", { name: "Archive Press checklist?" }) === null).toBe(true);
+    expect(
+      bar.getByText("Someone changed the page meanwhile. Look at where it stands now and choose again."),
+    ).toBeDefined();
+    expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
   });
 });
 

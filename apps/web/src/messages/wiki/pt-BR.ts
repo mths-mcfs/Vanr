@@ -453,6 +453,7 @@ export default {
   "governance.confirm.draftBody":
     "Ela deixa de ser oficial: o Business CI e o FAQ para clientes param de lê-la, e quem escreve na página pode mudar o texto de novo. Ela só volta a ser oficial por uma nova checagem.",
   "governance.confirm.changeTitle": "Mudar a página oficial {title}?",
+  "governance.confirm.changeArchivedTitle": "Mudar a página arquivada {title}?",
   "governance.confirm.kindBody":
     "Ela passa a ser do tipo {kind}. O Business CI e o FAQ para clientes leem as páginas oficiais pelo tipo, então isso vale para eles na hora.",
   "governance.confirm.scopeBody":
