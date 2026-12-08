@@ -1,0 +1,105 @@
+// The decision queue, its coverage and the workspace's sectors for the area's tests, served under the web's
+// fake server. The fake server routes an operation it has no handler for to its client fake (`inner`): this
+// wraps that fetch, so `force`, `hold` and `calls` keep working for these operations too.
+import type { KnowledgeCoverage, SectorMember } from "@vanr/contract";
+import { newServer } from "../../../test/app.tsx";
+import { sector, seedItems } from "./fixtures.ts";
+
+export const WORKSPACE = "workspace_birchwood";
+const W = `/api/v1/workspaces/${WORKSPACE}`;
+const AT = "2026-11-14T10:00:00.000Z";
+
+type Answer = { status: number; body: unknown };
+const ok = (body: unknown): Answer => ({ status: 200, body });
+const fail = (status: number, code: string, message = code): Answer => ({
+  status,
+  body: { error: { code, message } },
+});
+
+export function decisionsServer() {
+  const server = newServer();
+  const state = {
+    items: seedItems(),
+    sectors: [sector("sec_print", "Print room"), sector("sec_sales", "Sales")],
+    members: [] as SectorMember[],
+    /** The hash each approval expects when approved; a different one answers 409. */
+    hashes: new Map<string, string>([["apr_post", "hash_post_1"]]),
+    coverage: (query: URLSearchParams): Answer =>
+      ok({
+        automatic: 12,
+        blocked: 2,
+        gaps: 6,
+        sectorId: query.get("sectorId"),
+        total: 20,
+        window: query.get("window") === "30d" ? "30d" : "7d",
+      } satisfies KnowledgeCoverage),
+    /** The bodies the resolve route received, in order. */
+    resolved: [] as { decisionId: string; body: Record<string, unknown> }[],
+    dismissed: [] as { decisionId: string; body: Record<string, unknown> }[],
+  };
+
+  const route = (verb: string, path: string, query: URLSearchParams, body: Record<string, unknown>) => {
+    if (verb === "GET" && path === `${W}/sectors`) return ok({ sectors: state.sectors });
+    const members = path.match(new RegExp(`^${W}/sectors/([^/]+)/members$`));
+    if (verb === "GET" && members)
+      return ok({ members: state.members.filter((member) => member.sectorId === members[1]) });
+    if (verb === "GET" && path === `${W}/decisions/coverage`) return state.coverage(query);
+    if (verb === "GET" && path === `${W}/decisions`) {
+      const status = query.get("status");
+      const rows = state.items.filter(
+        (row) =>
+          (status === null || (status === "open") === (row.status === "pending")) &&
+          (query.get("kind") === null || row.kind === query.get("kind")) &&
+          (query.get("sectorId") === null || row.sectorId === query.get("sectorId")),
+      );
+      const from = Number(query.get("cursor") ?? "0");
+      const limit = Number(query.get("limit") ?? "50");
+      const page = rows.slice(from, from + limit);
+      return ok({ decisions: page, nextCursor: from + limit < rows.length ? String(from + limit) : null });
+    }
+    const one = path.match(new RegExp(`^${W}/decisions/([^/]+)(/resolve|/dismiss)?$`));
+    if (!one) return null;
+    const row = state.items.find((each) => each.id === one[1]);
+    if (row === undefined) return fail(404, "not_found", "Decision not found");
+    if (verb === "GET" && one[2] === undefined) return ok(row);
+    if (verb !== "POST") return null;
+    if (row.status !== "pending") return fail(409, "decision.already_resolved", "Already decided");
+    if (one[2] === "/dismiss") {
+      state.dismissed.push({ decisionId: row.id, body });
+      Object.assign(row, {
+        status: "dismissed",
+        resolution: { choice: "dismiss", note: typeof body.note === "string" ? body.note : null },
+        resolvedAt: AT,
+        resolvedBy: "usr_ana",
+      });
+      return ok(row);
+    }
+    state.resolved.push({ decisionId: row.id, body });
+    const expected = row.approvalId === null ? undefined : state.hashes.get(row.approvalId);
+    if (body.choice === "approve" && expected !== undefined && body.payloadHash !== expected)
+      return fail(409, "approval.changed", "What would run is not what you saw");
+    Object.assign(row, {
+      status: "resolved",
+      resolution: {
+        choice: body.choice,
+        note: typeof body.note === "string" ? body.note : null,
+        precedentId: body.precedent === undefined ? null : "mem_new",
+        wikiPageId: body.wiki === undefined ? null : "pg_new",
+      },
+      resolvedAt: AT,
+      resolvedBy: "usr_ana",
+    });
+    return ok(row);
+  };
+
+  const inner = server.inner.fetch;
+  server.inner.fetch = async (url, init) => {
+    const target = new URL(url, "http://vanr.test");
+    let body: Record<string, unknown> = {};
+    if (typeof init?.body === "string" && init.body !== "") body = JSON.parse(init.body);
+    const answer = route((init?.method ?? "GET").toUpperCase(), target.pathname, target.searchParams, body);
+    if (answer === null) return inner(url, init);
+    return Response.json(answer.body, { status: answer.status });
+  };
+  return { server, state };
+}

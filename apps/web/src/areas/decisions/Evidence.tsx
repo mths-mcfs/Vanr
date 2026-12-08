@@ -1,0 +1,50 @@
+// What the decision is about, as the work left it: the tool results of the run that asked (base rows,
+// code output, search hits), the receipt of what an approved action changed, and, when the item names a
+// pending change to an agent's instructions, its test run. Each block stays out of the way while it has
+// nothing to show.
+import { useApiQuery } from "@vanr/client/react";
+import { useMemo } from "react";
+import { stepsOf } from "../../frame/RunStepsView.tsx";
+import { ToolOutputCards } from "../chat/ToolCards.tsx";
+import { ActionReceipt, useDirectory, useMe } from "../control/cards.ts";
+import { ProposalEval } from "../control/proposals/ProposalEval.tsx";
+
+/** The run's saved tool steps, drawn as the conversation draws them. */
+export function RunEvidence({ workspaceId, runId }: { workspaceId: string; runId: string }) {
+  const run = useApiQuery("getRun", { workspaceId, runId }, { retry: false });
+  const steps = useMemo(() => (run.data === undefined ? [] : stepsOf(run.data.steps)), [run.data]);
+  if (steps.length === 0) return null;
+  return <ToolOutputCards steps={steps} />;
+}
+
+/** What the approved run changed: its answer in the conversation carries the receipt. */
+export function RunReceipt({
+  workspaceId,
+  channelId,
+  threadId,
+  runId,
+}: {
+  workspaceId: string;
+  channelId: string;
+  threadId: string | null;
+  runId: string;
+}) {
+  const me = useMe(workspaceId);
+  const directory = useDirectory(workspaceId);
+  const messages = useApiQuery(
+    "listChannelMessages",
+    { workspaceId, channelId, query: threadId === null ? {} : { threadId } },
+    { retry: false },
+  );
+  const answer = messages.data?.find((message) => message.runId === runId && message.actions.length > 0);
+  if (answer === undefined) return null;
+  return <ActionReceipt workspaceId={workspaceId} message={answer} me={me} directory={directory} />;
+}
+
+/** The pending change to an agent's instructions the item names, with its before-and-after test run. */
+export function LinkedProposal({ workspaceId, proposalId }: { workspaceId: string; proposalId: string }) {
+  const proposals = useApiQuery("listProposals", { workspaceId }, { retry: false });
+  const proposal = proposals.data?.find((each) => each.id === proposalId);
+  if (proposal === undefined) return null;
+  return <ProposalEval workspaceId={workspaceId} proposal={proposal} />;
+}
