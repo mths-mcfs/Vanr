@@ -169,6 +169,8 @@ export class FakeProcesses {
   runs: ProcessRun[] = [];
   steps: ProcessRunStep[] = [];
   calls: Call[] = [];
+  /** Reads answered with a server error instead, while they are in it. */
+  failing = new Set<string>();
   /** What the drafter answers. */
   draft: (body: Record<string, unknown>) => unknown = (body) => ({
     spec: { ...invoiceSpec(), name: typeof body.name === "string" ? body.name : "Pay supplier invoices" },
@@ -233,6 +235,15 @@ export class FakeProcesses {
   }
 
   respond(url: string, init: RequestInit): Answer | undefined {
+    const before = this.calls.length;
+    const answer = this.answer(url, init);
+    const method = this.calls.length > before ? this.calls.at(-1)?.method : undefined;
+    return method !== undefined && this.failing.has(method)
+      ? { status: 500, body: { error: { code: "internal", message: "Something went wrong" } } }
+      : answer;
+  }
+
+  private answer(url: string, init: RequestInit): Answer | undefined {
     const target = new URL(url, "http://vanr.test");
     const verb = (init.method ?? "GET").toUpperCase();
     const path = target.pathname.replace(/^\/api\/v1\/workspaces\/[^/]+/, "");
@@ -252,7 +263,10 @@ export class FakeProcesses {
 
     if (verb === "GET" && path === "/sectors") {
       route("listSectors");
-      return ok({ sectors: this.sectors });
+      // Like the server, archived sectors only when asked for.
+      return ok({
+        sectors: this.sectors.filter((each) => query.archived === "1" || each.archivedAt === null),
+      });
     }
     const membersMatch = /^\/sectors\/([^/]+)\/members$/.exec(path);
     if (verb === "GET" && membersMatch !== null) {

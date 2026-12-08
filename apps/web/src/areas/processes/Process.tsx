@@ -2,8 +2,10 @@
 // from being published, and its life: save, publish, dry run, start a run, pause, archive, delete, its versions
 // and its runs. Switching views never loses an edit: the code view keeps the person until its text is a spec,
 // and keeps that text while they look at another panel. The editor starts from what the server holds when the
-// screen opens and follows it while there is nothing unsaved. Only a sector lead or a workspace admin is offered
-// the changes; anyone else reads.
+// screen opens and follows it while there is nothing unsaved. What would replace or leave unsaved changes (code
+// that is not a spec yet included) asks first: opening or restoring a version, starting a run. Only a sector
+// lead or a workspace admin is offered the changes, while the process is not archived; anyone else reads, with
+// every view locked.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, Tabs, TabsContent, TabsList, TabsTrigger } from "@vanr/ui";
@@ -37,6 +39,9 @@ type Panel = (typeof PANELS)[number];
 /** What the server holds for the editor: the draft, else the version runs use; `at` is the process's update. */
 type Source = { spec: unknown; at: string };
 
+/** Something that replaces or leaves the working copy, held until the person says to go on. */
+type Leaving = { proceed: () => void } & ({ action: "start" } | { action: "open" | "restore"; n: number });
+
 export function ProcessScreen() {
   const { workspaceId, processId } = useRouteParams("process");
   return (
@@ -56,9 +61,10 @@ function ProcessLoader({ workspaceId, processId }: { workspaceId: string; proces
     published === null ? undefined : { workspaceId, processId, n: String(published) },
     { enabled: published !== null },
   );
-  // Read after the screen opened: a copy cached from an earlier visit never seeds the editor.
+  // Read after the screen opened, and read well: a copy cached from an earlier visit never seeds the editor, even
+  // when the read that should replace it fails.
   const current: Source | null =
-    process === undefined || !query.isFetchedAfterMount
+    process === undefined || !query.isFetchedAfterMount || query.isError
       ? null
       : process.draftSpec !== null
         ? { spec: process.draftSpec, at: process.updatedAt }
@@ -75,7 +81,7 @@ function ProcessLoader({ workspaceId, processId }: { workspaceId: string; proces
   )
     setSource(current);
   useDocumentTitle(process?.name ?? shell("route.process"));
-  if (process === undefined && !query.isPending)
+  if (source === null && query.isError)
     return (
       <div className="page">
         <h1 className="page__title">{shell("route.process")}</h1>
@@ -131,7 +137,7 @@ function ProcessEditor({
   const [codeKey, setCodeKey] = useState(0);
   const [focus, setFocus] = useState<string | null>(null);
   const [opened, setOpened] = useState<number | null>(null);
-  const [opening, setOpening] = useState<{ spec: ProcessSpec; n: number } | null>(null);
+  const [leaving, setLeaving] = useState<Leaving | null>(null);
   const [dialog, setDialog] = useState<"publish" | "simulate" | "start" | "archive" | "delete" | null>(null);
   const issues = useMemo(() => issuesOf(spec), [spec]);
   const dirty = saved === null || !sameSpec(spec, saved);
@@ -161,7 +167,13 @@ function ProcessEditor({
   const sector = sectors.sector(process.sectorId);
   const sectorHalted = sector !== undefined && (sector.status === "paused" || sector.archivedAt !== null);
 
+  // Changes not saved: edits, or code that is not a spec yet. Only a person who may change the process has any.
+  const unsaved = changeable && (dirty || broken !== null);
+  /** Goes on at once with nothing unsaved; else asks first. */
+  const guard = (next: Leaving) => (unsaved ? setLeaving(next) : next.proceed());
+
   const edit = (next: ProcessSpec) => {
+    if (!changeable) return;
     setSpec(next);
     setOpened(null);
   };
@@ -199,7 +211,6 @@ function ProcessEditor({
   const openVersion = (next: ProcessSpec, n: number) => {
     take(next);
     setOpened(n);
-    setOpening(null);
     setPanel("edit");
   };
 
@@ -233,7 +244,7 @@ function ProcessEditor({
           <p className="processes__meta">
             <ProcessState process={process} /> ·{" "}
             {process.version === null ? t("row.unpublished") : t("row.version", { n: process.version })}
-            {dirty && changeable
+            {unsaved
               ? ` · ${t("process.unsaved")}`
               : process.draftSpec !== null
                 ? ` · ${t("row.draft")}`
@@ -276,7 +287,7 @@ function ProcessEditor({
               <Button
                 icon={<Play size={16} aria-hidden="true" />}
                 disabled={!runnable}
-                onClick={() => setDialog("start")}
+                onClick={() => guard({ action: "start", proceed: () => setDialog("start") })}
               >
                 {t("process.start")}
               </Button>
@@ -331,16 +342,18 @@ function ProcessEditor({
       )}
       {readable === null && <Callout tone="warning">{t("process.unreadable")}</Callout>}
       {opened !== null && <Callout tone="info">{t("process.opened", { n: opened })}</Callout>}
-      <section className="processes__summary" aria-label={t("process.issues")}>
-        {issues.length === 0 ? (
-          <p className="processes__ok">{t("process.ready")}</p>
-        ) : (
-          <details>
-            <summary>{t("process.issueCount", { count: issues.length })}</summary>
-            <IssueList issues={issues} label={t("process.issues")} />
-          </details>
-        )}
-      </section>
+      {changeable && (
+        <section className="processes__summary" aria-label={t("process.issues")}>
+          {issues.length === 0 ? (
+            <p className="processes__ok">{t("process.ready")}</p>
+          ) : (
+            <details>
+              <summary>{t("process.issueCount", { count: issues.length })}</summary>
+              <IssueList issues={issues} label={t("process.issues")} />
+            </details>
+          )}
+        </section>
+      )}
 
       <Tabs
         value={panel}
@@ -394,15 +407,24 @@ function ProcessEditor({
               workspaceId={workspaceId}
               sectorId={process.sectorId}
               spec={spec}
-              issues={issues}
+              issues={changeable ? issues : []}
               focus={focus}
-              drafting={changeable}
+              readOnly={!changeable}
               onChange={edit}
             />
           )}
-          {mode === "flow" && <FlowMode spec={spec} onChange={edit} onOpenStep={openStep} />}
+          {mode === "flow" && (
+            <FlowMode spec={spec} readOnly={!changeable} onChange={edit} onOpenStep={openStep} />
+          )}
           {mode === "code" && (
-            <CodeMode key={codeKey} spec={spec} broken={broken} onChange={edit} onBlocked={setBroken} />
+            <CodeMode
+              key={codeKey}
+              spec={spec}
+              broken={broken}
+              readOnly={!changeable}
+              onChange={edit}
+              onBlocked={setBroken}
+            />
           )}
         </TabsContent>
         <TabsContent value="runs">
@@ -414,8 +436,8 @@ function ProcessEditor({
             process={process}
             versions={versions.data ?? []}
             changeable={changeable}
-            dirty={dirty}
-            onOpen={(next, n) => (dirty ? setOpening({ spec: next, n }) : openVersion(next, n))}
+            onOpen={(next, n) => guard({ action: "open", n, proceed: () => openVersion(next, n) })}
+            beforeRestore={(n, proceed) => guard({ action: "restore", n, proceed })}
             onRestored={(next) => {
               take(next);
               setSaved(next);
@@ -441,7 +463,7 @@ function ProcessEditor({
           workspaceId={workspaceId}
           process={process}
           versions={versions.data ?? []}
-          dirty={dirty && changeable}
+          dirty={unsaved}
           onClose={() => setDialog(null)}
         />
       )}
@@ -449,14 +471,30 @@ function ProcessEditor({
         <StartRunDialog workspaceId={workspaceId} process={process} onClose={() => setDialog(null)} />
       )}
       <ConfirmDialog
-        open={opening !== null}
-        onOpenChange={(open) => !open && setOpening(null)}
+        open={leaving !== null}
+        onOpenChange={(open) => !open && setLeaving(null)}
         tone="danger"
-        title={t("open.title")}
-        description={t("open.body", { n: opening?.n ?? 0 })}
-        confirmLabel={t("open.confirm", { n: opening?.n ?? 0 })}
+        title={leaving?.action === "start" ? t("start.leave.title") : t("open.title")}
+        description={
+          leaving?.action === "start"
+            ? t("start.leave.body")
+            : leaving?.action === "restore"
+              ? t("restore.leave.body", { n: leaving.n })
+              : t("open.body", { n: leaving?.n ?? 0 })
+        }
+        confirmLabel={
+          leaving?.action === "start"
+            ? t("start.leave.confirm")
+            : leaving?.action === "restore"
+              ? t("restore.leave.confirm", { n: leaving.n })
+              : t("open.confirm", { n: leaving?.n ?? 0 })
+        }
         cancelLabel={common("action.cancel")}
-        onConfirm={() => opening !== null && openVersion(opening.spec, opening.n)}
+        onConfirm={() => {
+          const held = leaving;
+          setLeaving(null);
+          held?.proceed();
+        }}
       />
       <ConfirmDialog
         open={dialog === "archive"}

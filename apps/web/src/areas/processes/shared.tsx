@@ -50,9 +50,12 @@ export function useOutcome(workspaceId: string, processId: string) {
   };
 }
 
-/** The sectors of the workspace, a sector by id and its name. */
+/**
+ * The sectors of the workspace, archived ones included so a process in one still finds its sector, a sector by
+ * id and its name. `live` leaves the archived ones out, for the pickers.
+ */
 export function useSectors(workspaceId: string) {
-  const query = useApiQuery("listSectors", { workspaceId });
+  const query = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
   return useMemo(() => {
     const live = (query.data ?? []).filter((sector) => sector.archivedAt === null);
     const byId = new Map((query.data ?? []).map((sector) => [sector.id, sector]));

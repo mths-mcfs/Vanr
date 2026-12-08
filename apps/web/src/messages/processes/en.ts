@@ -124,6 +124,13 @@ export default {
   "open.title": "Replace your unsaved changes?",
   "open.body": "Opening version {n} replaces the changes you have not saved. They cannot be brought back.",
   "open.confirm": "Open version {n}",
+  "restore.leave.body":
+    "Restoring version {n} replaces the changes you have not saved, code that is not a process yet included. They cannot be brought back.",
+  "restore.leave.confirm": "Restore version {n}",
+  "start.leave.title": "Leave your unsaved changes?",
+  "start.leave.body":
+    "Starting a run opens it and leaves the editor: the changes you have not saved, code that is not a process yet included, are lost. Save the draft first to keep them.",
+  "start.leave.confirm": "Start a run anyway",
   "process.issues": "What keeps it from being published",
   "process.issueCount": {
     one: "{count} thing keeps it from being published",
@@ -158,6 +165,7 @@ export default {
   "doc.trigger.remove": "Remove trigger {n}",
   "doc.steps": "Steps",
   "doc.steps.empty": "No steps yet. Add the first one.",
+  "doc.steps.none": "No steps yet.",
   "doc.entry": "First step",
   "doc.entry.none": "Not chosen",
   "doc.entryMark": "First",
@@ -213,6 +221,7 @@ export default {
   "flow.label": "Process flow",
   "flow.hint": "Drag steps to arrange them, join two steps to link them, and pick one to see it.",
   "flow.addFirst": "Add the first step",
+  "flow.empty": "No steps yet.",
   "flow.toolbar": "Edit steps",
   "flow.undo": "Undo",
   "flow.redo": "Redo",
@@ -311,8 +320,6 @@ export default {
     "Version {n} is published again as version {next}, and the saved draft is put away. Its runs and the versions after it stay.",
   "restore.confirm": "Restore",
   "restore.done": "Version {n} restored as version {next}",
-  "restore.unsaved":
-    "The editor then shows the restored version: the changes you have not saved are dropped.",
 
   "archive.title": "Archive {name}?",
   "archive.body":

@@ -59,21 +59,37 @@ export function specToGraph(
 }
 
 /**
+ * What a graph is made of for its entry: its cards and its arrows, in order, positions aside. Undo and Redo bring
+ * back a graph of the same shape, so its entry can be looked up by it.
+ */
+export function graphShape(nodes: readonly GraphNodeInput[], edges: readonly GraphEdgeInput[]): string {
+  return JSON.stringify([
+    nodes.map((node) => node.id),
+    edges.map((edge) => [edge.source, edge.target, edge.label ?? ""]),
+  ]);
+}
+
+/**
  * Applies the canvas's graph to the spec. A card the spec does not know is the step it was drawn from (one the
  * canvas's Undo brought back) or, failing that, a new step `make` builds of the palette's kind; a card with
- * neither is dropped with its edges. The entry stays the spec's while that step exists, unless a card brought
- * back was the entry when it was drawn. The result is the edited spec with what still keeps it from being
- * published.
+ * neither is dropped with its edges. The entry is `entry` when the graph had one before (Undo and Redo bring
+ * back a graph the canvas already showed, palette cards included), else the step of a card brought back that was
+ * the entry when it was drawn, else the spec's while that step exists. The result is the edited spec with what
+ * still keeps it from being published.
  */
 export function graphToSpec(
   base: ProcessSpec,
   nodes: readonly GraphNodeInput[],
   edges: readonly GraphEdgeInput[],
   make: (id: string, kind: StepKind) => ProcessStep,
+  entry?: string,
 ): { spec: ProcessSpec; issues: ProcessSpecIssue[] } {
   const known = new Map(base.steps.map((step) => [step.id, step]));
   const back = nodes.filter((node) => !known.has(node.id) && drawnStep(node) !== undefined);
-  const entry = back.find((node) => node.data.entry === true)?.id ?? base.entry;
+  const first =
+    (entry !== undefined && nodes.some((node) => node.id === entry) ? entry : undefined) ??
+    back.find((node) => node.data.entry === true)?.id ??
+    base.entry;
   const flow: FlowGraph["nodes"] = [];
   for (const node of nodes) {
     const kind = node.data.stepKind;
@@ -81,7 +97,7 @@ export function graphToSpec(
     if (step === undefined) continue;
     flow.push({
       id: node.id,
-      entry: node.id === entry,
+      entry: node.id === first,
       step,
       ...(node.position === undefined ? {} : { position: { x: node.position.x, y: node.position.y } }),
     });

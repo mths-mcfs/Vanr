@@ -128,7 +128,9 @@
     background-color: var(--vr-warning-wash);
   }
 
-  .processes__mode-switch {
+  .processes__mode-switch,
+  .processes__document {
+    min-inline-size: 0;
     margin: 0;
     padding: 0;
     border: 0;

@@ -124,6 +124,13 @@ export default {
   "open.title": "Trocar as alterações não salvas?",
   "open.body": "Abrir a versão {n} troca as alterações que você não salvou. Não dá para recuperá-las.",
   "open.confirm": "Abrir a versão {n}",
+  "restore.leave.body":
+    "Restaurar a versão {n} troca as alterações que você não salvou, inclusive um código que ainda não é um processo. Não dá para recuperá-las.",
+  "restore.leave.confirm": "Restaurar a versão {n}",
+  "start.leave.title": "Deixar as alterações não salvas?",
+  "start.leave.body":
+    "Iniciar uma execução abre a execução e sai do editor: as alterações que você não salvou, inclusive um código que ainda não é um processo, se perdem. Salve o rascunho antes para mantê-las.",
+  "start.leave.confirm": "Iniciar mesmo assim",
   "process.issues": "O que impede a publicação",
   "process.issueCount": {
     one: "{count} item impede a publicação",
@@ -158,6 +165,7 @@ export default {
   "doc.trigger.remove": "Remover gatilho {n}",
   "doc.steps": "Etapas",
   "doc.steps.empty": "Nenhuma etapa ainda. Adicione a primeira.",
+  "doc.steps.none": "Nenhuma etapa ainda.",
   "doc.entry": "Primeira etapa",
   "doc.entry.none": "Não escolhida",
   "doc.entryMark": "Primeira",
@@ -213,6 +221,7 @@ export default {
   "flow.label": "Fluxo do processo",
   "flow.hint": "Arraste as etapas para organizar, ligue duas etapas para conectá-las e escolha uma para ver.",
   "flow.addFirst": "Adicione a primeira etapa",
+  "flow.empty": "Nenhuma etapa ainda.",
   "flow.toolbar": "Editar etapas",
   "flow.undo": "Desfazer",
   "flow.redo": "Refazer",
@@ -313,8 +322,6 @@ export default {
     "A versão {n} é publicada de novo como versão {next}, e o rascunho salvo é descartado. As execuções dela e as versões depois dela continuam.",
   "restore.confirm": "Restaurar",
   "restore.done": "Versão {n} restaurada como versão {next}",
-  "restore.unsaved":
-    "Depois o editor mostra a versão restaurada: as alterações que você não salvou se perdem.",
 
   "archive.title": "Arquivar {name}?",
   "archive.body":

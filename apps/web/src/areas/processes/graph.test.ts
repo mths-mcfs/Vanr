@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { validateProcessSpec } from "@vanr/engine/process-spec";
-import { graphToSpec, type StepCardData, specToGraph } from "./graph.ts";
+import { graphShape, graphToSpec, type StepCardData, specToGraph } from "./graph.ts";
 import { addEdge, addStep, labelEdge, moveStep, newStep, removeStep, setEntry } from "./spec.ts";
 import { invoiceSpec } from "./testing.test.ts";
 
@@ -105,6 +105,34 @@ describe("the spec on the canvas and back", () => {
     const back = graphToSpec(removed, graph.nodes, graph.edges, make);
     expect(back.issues).toEqual([]);
     expect(back.spec).toEqual(spec);
+  });
+
+  test("palette cards brought back by Undo take back the entry their graph had", () => {
+    const empty = { ...invoiceSpec(), entry: undefined, steps: [], edges: [] };
+    const palette = (id: string) => ({ id, data: { title: "Agent task", stepKind: "agent_task" as const } });
+    const nodes = [palette("a-1"), palette("a-2")];
+    const edges = [{ id: "edge-1", source: "a-1", target: "a-2" }];
+    const linked = graphToSpec(empty, nodes, edges, make).spec;
+    expect(linked.entry).toBe("a-1");
+    const removed = graphToSpec(linked, nodes.slice(1), [], make).spec;
+    expect(removed.entry).toBe("a-2");
+    // Without the entry recalled, the card comes back under the step that took its place.
+    expect(graphToSpec(removed, nodes, edges, make).issues.map((issue) => issue.code)).toContain(
+      "entry_has_incoming",
+    );
+    const back = graphToSpec(removed, nodes, edges, make, "a-1");
+    expect(back.issues).toEqual([]);
+    expect(back.spec.entry).toBe("a-1");
+    // The shape leaves positions aside and tells arrows apart by their branch.
+    expect(graphShape(nodes, edges)).toBe(
+      graphShape(
+        nodes.map((node) => ({ ...node, position: { x: 9, y: 9 } })),
+        edges,
+      ),
+    );
+    expect(graphShape(nodes, edges)).not.toBe(
+      graphShape(nodes, [{ id: "edge-1", source: "a-1", target: "a-2", label: "yes" }]),
+    );
   });
 
   test("an arrow to a card that is gone, or a card of no known kind, is dropped instead of breaking the spec", () => {

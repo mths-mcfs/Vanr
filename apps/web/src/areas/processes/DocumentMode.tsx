@@ -1,6 +1,7 @@
 // The document view of a spec: what starts the process, which step comes first, then one card per step in the
 // spec's order with what it does and where it goes next. Every change goes straight to the working copy, and
-// what keeps the process from being published shows next to the step it is about.
+// what keeps the process from being published shows next to the step it is about. For a person who may not
+// change the process every control is disabled and nothing offers to add.
 import { Button, Callout, Checkbox, Input } from "@vanr/ui";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useEffect, useId, useState } from "react";
@@ -47,7 +48,7 @@ export function DocumentMode({
   spec,
   issues,
   focus,
-  drafting,
+  readOnly,
   onChange,
 }: {
   workspaceId: string;
@@ -56,8 +57,8 @@ export function DocumentMode({
   issues: readonly ProcessSpecIssue[];
   /** A step to bring into view, e.g. picked on the canvas. */
   focus: string | null;
-  /** Whether the person may ask the drafter for steps: only one who may change the process. */
-  drafting: boolean;
+  /** For a person who may not change the process: shown, not edited, and no drafter. */
+  readOnly: boolean;
   onChange: (spec: ProcessSpec) => void;
 }) {
   const t = useMessages("processes");
@@ -78,7 +79,7 @@ export function DocumentMode({
   const replaceWithDraft = (draft: Draft) => onChange({ ...draft.spec, name: spec.name });
 
   return (
-    <div className="processes__document">
+    <fieldset className="processes__document" disabled={readOnly}>
       <section className="processes__card" aria-label={t("doc.about")}>
         <h2 className="processes__card-title">{t("doc.about")}</h2>
         <TextField
@@ -97,7 +98,7 @@ export function DocumentMode({
             onChange(description === "" ? rest : { ...spec, description });
           }}
         />
-        {drafting && (
+        {!readOnly && (
           <details className="processes__inline-drafter">
             <summary>{t("doc.drafter")}</summary>
             <p className="page__muted">{t("doc.drafter.hint")}</p>
@@ -165,19 +166,21 @@ export function DocumentMode({
             </li>
           ))}
         </ul>
-        <Button
-          size="sm"
-          icon={<Plus size={14} aria-hidden="true" />}
-          onClick={() => onChange(setTriggers(spec, [...spec.triggers, newTrigger("manual")]))}
-        >
-          {t("doc.trigger.add")}
-        </Button>
+        {!readOnly && (
+          <Button
+            size="sm"
+            icon={<Plus size={14} aria-hidden="true" />}
+            onClick={() => onChange(setTriggers(spec, [...spec.triggers, newTrigger("manual")]))}
+          >
+            {t("doc.trigger.add")}
+          </Button>
+        )}
       </section>
 
       <section className="processes__card" aria-label={t("doc.steps")}>
         <h2 className="processes__card-title">{t("doc.steps")}</h2>
         {spec.steps.length === 0 ? (
-          <p className="page__muted">{t("doc.steps.empty")}</p>
+          <p className="page__muted">{readOnly ? t("doc.steps.none") : t("doc.steps.empty")}</p>
         ) : (
           <ChoiceField
             label={t("doc.entry")}
@@ -189,28 +192,30 @@ export function DocumentMode({
             onChange={(entry) => entry !== "" && onChange(setEntry(spec, entry))}
           />
         )}
-        <div className="processes__row">
-          <ChoiceField label={t("doc.addKind")} value={kind} options={kindOptions} onChange={setKind} />
-          <Button
-            icon={<Plus size={16} aria-hidden="true" />}
-            onClick={() =>
-              onChange(
-                addStep(
-                  spec,
-                  make(
-                    kind,
-                    freshStepId(
+        {!readOnly && (
+          <div className="processes__row">
+            <ChoiceField label={t("doc.addKind")} value={kind} options={kindOptions} onChange={setKind} />
+            <Button
+              icon={<Plus size={16} aria-hidden="true" />}
+              onClick={() =>
+                onChange(
+                  addStep(
+                    spec,
+                    make(
                       kind,
-                      spec.steps.map((s) => s.id),
+                      freshStepId(
+                        kind,
+                        spec.steps.map((s) => s.id),
+                      ),
                     ),
                   ),
-                ),
-              )
-            }
-          >
-            {t("doc.addStep")}
-          </Button>
-        </div>
+                )
+              }
+            >
+              {t("doc.addStep")}
+            </Button>
+          </div>
+        )}
         {general.length > 0 && (
           <Callout tone="warning">
             <IssueList issues={general} label={t("doc.issues")} />
@@ -235,7 +240,7 @@ export function DocumentMode({
           </li>
         ))}
       </ol>
-    </div>
+    </fieldset>
   );
 }
 

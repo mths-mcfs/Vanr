@@ -4,7 +4,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import { newServer, renderApp } from "../../../test/app.tsx";
 import { givenAnswers } from "./Simulate.tsx";
-import { invoiceSpec, WORKSPACE, withProcesses } from "./testing.test.ts";
+import { invoiceSpec, sector, WORKSPACE, withProcesses } from "./testing.test.ts";
 
 const EDITOR = `/workspace/${WORKSPACE}/processes/prc_invoices`;
 
@@ -38,6 +38,8 @@ function holdSaves(server: FakeServer): () => void {
   };
   return () => release();
 }
+
+const ONBOARD = `/workspace/${WORKSPACE}/processes/prc_onboard`;
 
 const mode = (name: "Document" | "Flow" | "Code") =>
   within(screen.getByRole("group", { name: "View" })).getByRole("button", { name });
@@ -147,6 +149,47 @@ describe("the process editor's three views", () => {
   });
 });
 
+describe("the canvas's Undo", () => {
+  test("two steps from the palette, linked, the first removed and brought back: it is the first step again", async () => {
+    const { app } = await openEditor(undefined, "usr_ana", ONBOARD, "Onboard a client");
+    await app.user.click(mode("Flow"));
+    const canvas = await screen.findByRole("region", { name: "Process flow" });
+    await app.user.click(
+      within(screen.getByRole("group", { name: "Add the first step" })).getByRole("button", {
+        name: "Agent task",
+      }),
+    );
+    const toolbar = within(await screen.findByRole("toolbar", { name: "Edit steps" }));
+    await app.user.click(toolbar.getByRole("button", { name: "Agent task" }));
+    const card = (id: string) => {
+      const found = canvas.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`);
+      if (found === null) throw new Error(`no card ${id}`);
+      return found;
+    };
+    const handle = (id: string, side: string) => {
+      const found = card(id).querySelector<HTMLElement>(`.react-flow__handle[data-handleid="${side}"]`);
+      if (found === null) throw new Error(`no handle ${side} on ${id}`);
+      return found;
+    };
+    await app.user.click(handle("agent_task-1", "source-right"));
+    await app.user.click(handle("agent_task-2", "target-left"));
+    expect(await screen.findByText("Ready to publish.")).toBeDefined();
+
+    card("agent_task-1").focus();
+    await app.user.keyboard("{Enter}");
+    await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(canvas.querySelector('.react-flow__node[data-id="agent_task-1"]')).toBeNull());
+    await app.user.click(toolbar.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(card("agent_task-1")).toBeDefined());
+    expect(await screen.findByText("Ready to publish.")).toBeDefined();
+
+    await app.user.click(mode("Code"));
+    const spec = JSON.parse(code());
+    expect(spec.entry).toBe("agent_task-1");
+    expect(spec.edges).toEqual([{ from: "agent_task-1", to: "agent_task-2" }]);
+  });
+});
+
 describe("saving, publishing and the versions", () => {
   test("save sends the working copy; publish asks for a note and makes the next version", async () => {
     const { app, fake } = await openEditor();
@@ -212,6 +255,9 @@ describe("saving, publishing and the versions", () => {
         name: "Restore",
       }),
     );
+    // The opened version is a working copy not saved, so restoring asks first.
+    const ask = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
+    await app.user.click(ask.getByRole("button", { name: "Restore version 1" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Restore version 1" }));
     expect(dialog.getByText(/published again as version 3/)).toBeDefined();
     await app.user.click(dialog.getByRole("button", { name: "Restore" }));
@@ -339,7 +385,7 @@ describe("what the editor never loses or overwrites", () => {
     );
     const dialog = within(await screen.findByRole("dialog", { name: "Restore version 1" }));
     expect(dialog.getByText(/the saved draft is put away/)).toBeDefined();
-    expect(dialog.queryByText(/changes you have not saved are dropped/)).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     await app.user.click(dialog.getByRole("button", { name: "Restore" }));
     expect(await screen.findByText("Version 1 restored as version 3")).toBeDefined();
 
@@ -353,18 +399,80 @@ describe("what the editor never loses or overwrites", () => {
     expect(sent.steps.map((each) => each.id)).toEqual(["check"]);
   });
 
-  test("restoring over unsaved changes says they are dropped", async () => {
+  test("restoring over unsaved changes asks first", async () => {
     const { app } = await openEditor();
     await app.user.type(step("Check the invoice").getByRole("textbox", { name: "Title" }), "!");
     await app.user.click(screen.getByRole("tab", { name: "Versions" }));
     await app.user.selectOptions(await screen.findByRole("combobox", { name: "Version" }), "1");
+    const restore = async () =>
+      app.user.click(
+        within(await screen.findByRole("article", { name: "Version 1" })).getByRole("button", {
+          name: "Restore",
+        }),
+      );
+    await restore();
+    const ask = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
+    expect(ask.getByText(/Restoring version 1 replaces the changes you have not saved/)).toBeDefined();
+    await app.user.click(ask.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Restore version 1" })).toBeNull();
+
+    await restore();
+    const again = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
+    await app.user.click(again.getByRole("button", { name: "Restore version 1" }));
+    expect(await screen.findByRole("dialog", { name: "Restore version 1" })).toBeDefined();
+  });
+
+  test("opening a version over code that is not a process yet asks first, and keeps the code", async () => {
+    const { app } = await openEditor();
+    await app.user.click(mode("Code"));
+    const broken = code().replace('"Check the invoice",', '"Check the invoice"');
+    await setCode(broken);
+    await screen.findByText(/This is not a process yet/);
+    // The spec under the code is still the clean one: only the code is not saved.
+    expect(screen.getByRole("button", { name: "Save draft" })).toHaveProperty("disabled", true);
+
+    await app.user.click(screen.getByRole("tab", { name: "Versions" }));
+    await app.user.selectOptions(await screen.findByRole("combobox", { name: "Version" }), "1");
     await app.user.click(
       within(await screen.findByRole("article", { name: "Version 1" })).getByRole("button", {
-        name: "Restore",
+        name: "Open in the editor",
       }),
     );
-    const dialog = within(await screen.findByRole("dialog", { name: "Restore version 1" }));
-    expect(dialog.getByText(/changes you have not saved are dropped/)).toBeDefined();
+    const ask = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
+    await app.user.click(ask.getByRole("button", { name: "Cancel" }));
+    await app.user.click(screen.getByRole("tab", { name: "Edit" }));
+    expect(code()).toBe(broken);
+    expect(screen.queryByText(/Version 1 is open as the working copy/)).toBeNull();
+  });
+
+  test("starting a run over unsaved changes asks first", async () => {
+    const { app } = await openEditor();
+    await app.user.type(step("Check the invoice").getByRole("textbox", { name: "Title" }), "!");
+    const toolbar = within(screen.getByRole("toolbar", { name: "Process actions" }));
+    await app.user.click(toolbar.getByRole("button", { name: "Start a run" }));
+    const ask = within(await screen.findByRole("alertdialog", { name: "Leave your unsaved changes?" }));
+    await app.user.click(ask.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Start a run" })).toBeNull();
+    expect(step("Check the invoice!").getByRole("textbox", { name: "Title" })).toHaveProperty(
+      "value",
+      "Check the invoice!",
+    );
+
+    await app.user.click(toolbar.getByRole("button", { name: "Start a run" }));
+    const again = within(await screen.findByRole("alertdialog", { name: "Leave your unsaved changes?" }));
+    await app.user.click(again.getByRole("button", { name: "Start a run anyway" }));
+    expect(await screen.findByRole("dialog", { name: "Start a run" })).toBeDefined();
+  });
+
+  test("with nothing unsaved, starting a run opens its dialog at once", async () => {
+    const { app } = await openEditor();
+    await app.user.click(
+      within(screen.getByRole("toolbar", { name: "Process actions" })).getByRole("button", {
+        name: "Start a run",
+      }),
+    );
+    expect(await screen.findByRole("dialog", { name: "Start a run" })).toBeDefined();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
   test("opening an older version over unsaved changes asks first", async () => {
@@ -419,6 +527,36 @@ describe("what the editor never loses or overwrites", () => {
     expect(screen.queryByText(/unsaved changes/)).toBeNull();
   });
 
+  test("a cached process whose fresh read fails shows the failure, never the old copy to edit", async () => {
+    const { app, fake } = await openEditor();
+    expect(screen.getByRole("region", { name: "Finance signs off" })).toBeDefined();
+    await app.user.click(
+      within(screen.getByRole("navigation", { name: "Where you are" })).getByRole("link", {
+        name: "Processes",
+      }),
+    );
+    await screen.findByRole("heading", { level: 1, name: "Processes" });
+    const invoices = fake.processes[0];
+    if (invoices === undefined) throw new Error("no invoices process");
+    fake.processes[0] = {
+      ...invoices,
+      draftSpec: { ...invoiceSpec(), steps: invoiceSpec().steps.slice(0, 1), edges: [] },
+      updatedAt: "2026-11-15T09:00:00.000Z",
+    };
+    fake.failing.add("getProcess");
+    await app.user.click(await screen.findByRole("link", { name: "Pay supplier invoices" }));
+    expect(await screen.findByText("The process could not be loaded")).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Finance signs off" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Check the invoice" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save draft" })).toBeNull();
+
+    fake.failing.delete("getProcess");
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("region", { name: "Check the invoice" })).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Finance signs off" })).toBeNull();
+    expect(screen.queryByText(/unsaved changes/)).toBeNull();
+  });
+
   test("a version that could not be read is said so, never shown as an empty process", async () => {
     let all: ReturnType<typeof withProcesses>["versions"] = [];
     const { app, fake } = await openEditor((fake) => {
@@ -458,6 +596,36 @@ describe("who may change a process", () => {
     expect(screen.queryByText("Redraft from a description")).toBeNull();
   });
 
+  test("a plain member cannot change the document, the canvas or the code", async () => {
+    const { app } = await openEditor(undefined, "usr_iris");
+    await screen.findByText(/You can read this process/);
+    await expectLocked(app);
+  });
+
+  test("a plain member reading an unpublished process sees no steps, with nothing to add or fix", async () => {
+    const { app } = await openEditor(
+      (fake) => {
+        fake.processes = fake.processes.map((each) =>
+          each.id === "prc_onboard" ? { ...each, sectorId: "sec_finance" } : each,
+        );
+      },
+      "usr_iris",
+      ONBOARD,
+      "Onboard a client",
+    );
+    await screen.findByText(/You can read this process/);
+    expect(screen.getByText("No steps yet.")).toBeDefined();
+    expect(screen.queryByText(/Add the first one/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add step" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "What keeps it from being published" })).toBeNull();
+    expect(screen.queryByText(/keeps it from being published/)).toBeNull();
+
+    await app.user.click(mode("Flow"));
+    expect(await screen.findByText("No steps yet.")).toBeDefined();
+    expect(screen.queryByRole("group", { name: "Add the first step" })).toBeNull();
+    expect(screen.queryByRole("toolbar", { name: "Edit steps" })).toBeNull();
+  });
+
   test("the sector's lead gets the changes", async () => {
     await openEditor(undefined, "usr_tomas");
     const toolbar = within(screen.getByRole("toolbar", { name: "Process actions" }));
@@ -482,6 +650,79 @@ describe("who may change a process", () => {
     expect(toolbar.queryByRole("button", { name: "Save draft" })).toBeNull();
     expect(toolbar.getByRole("button", { name: "Start a run" })).toHaveProperty("disabled", true);
     expect(toolbar.getByRole("button", { name: "Archive" })).toHaveProperty("disabled", true);
+  });
+
+  test("an archived process cannot be changed in the document, the canvas or the code", async () => {
+    const { app } = await openEditor(
+      (fake) => {
+        fake.processes = fake.processes.map((each) =>
+          each.id === "prc_old" ? { ...each, draftSpec: { ...invoiceSpec(), name: "Old payroll" } } : each,
+        );
+      },
+      "usr_ana",
+      `/workspace/${WORKSPACE}/processes/prc_old`,
+      "Old payroll",
+    );
+    await screen.findByText(/This process is archived/);
+    await expectLocked(app);
+  });
+});
+
+/** Every view of the invoice spec is shown but takes no change, and nothing is left unsaved. */
+async function expectLocked(app: Awaited<ReturnType<typeof openEditor>>["app"]) {
+  const title = step("Check the invoice").getByRole("textbox", { name: "Title" });
+  expect(title.closest("fieldset[disabled]")).not.toBeNull();
+  await app.user.type(title, "!");
+  expect(title).toHaveProperty("value", "Check the invoice");
+  await app.user.click(step("Check the invoice").getByRole("button", { name: "Remove Check the invoice" }));
+  expect(screen.getByRole("region", { name: "Check the invoice" })).toBeDefined();
+  expect(screen.queryByRole("button", { name: "Add step" })).toBeNull();
+  expect(screen.queryByText("Redraft from a description")).toBeNull();
+
+  await app.user.click(mode("Flow"));
+  await screen.findByRole("region", { name: "Process flow" });
+  expect(screen.queryByRole("toolbar", { name: "Edit steps" })).toBeNull();
+  expect(document.querySelector(".work-graph--editable")).toBeNull();
+
+  await app.user.click(mode("Code"));
+  expect(codeView().contentDOM.getAttribute("contenteditable")).toBe("false");
+  await setCode(code().replace('"Check the invoice",', '"Check the invoice"'));
+  expect(screen.queryByText("Fix the code before leaving it")).toBeNull();
+  await app.user.click(mode("Document"));
+  expect(screen.getByRole("region", { name: "Finance signs off" })).toBeDefined();
+  expect(screen.queryByText(/unsaved changes/)).toBeNull();
+}
+
+describe("a paused or archived sector", () => {
+  test("a paused sector says so and offers no run", async () => {
+    await openEditor((fake) => {
+      fake.sectors = [
+        sector("sec_finance", "Finance", { status: "paused" }),
+        sector("sec_ops", "Operations"),
+      ];
+    });
+    expect(
+      await screen.findByText(
+        "The Finance sector is paused: no run of this process starts until it is resumed.",
+      ),
+    ).toBeDefined();
+    const toolbar = within(screen.getByRole("toolbar", { name: "Process actions" }));
+    expect(toolbar.getByRole("button", { name: "Start a run" })).toHaveProperty("disabled", true);
+  });
+
+  test("an archived sector, which the server lists only when asked, says so and offers no run", async () => {
+    const { fake } = await openEditor((fake) => {
+      fake.sectors = [
+        sector("sec_finance", "Finance", { archivedAt: "2026-11-12T09:00:00.000Z" }),
+        sector("sec_ops", "Operations"),
+      ];
+    });
+    expect(
+      await screen.findByText("The Finance sector is archived: no run of this process starts."),
+    ).toBeDefined();
+    const toolbar = within(screen.getByRole("toolbar", { name: "Process actions" }));
+    expect(toolbar.getByRole("button", { name: "Start a run" })).toHaveProperty("disabled", true);
+    expect(fake.callsOf("listSectors").every((call) => call.query.archived === "1")).toBe(true);
   });
 });
 
