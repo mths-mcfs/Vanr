@@ -5,7 +5,7 @@
 // any conversation.
 import "../../styles/chat.css";
 import { useApiQuery, useRealtime } from "@vanr/client/react";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { stepsOf } from "../../frame/RunStepsView.tsx";
 import { useChannelSubscription } from "../../realtime/react.tsx";
 import { ToolOutputCards } from "../chat/ToolCards.tsx";
@@ -30,15 +30,20 @@ export function RunReceipt({
   channelId,
   threadId,
   runId,
+  onSubscribed,
 }: {
   workspaceId: string;
   channelId: string;
   threadId: string | null;
   runId: string;
+  /** Called once the channel subscription is active, so related approval state catches up too. */
+  onSubscribed?: () => void;
 }) {
   const me = useMe(workspaceId);
   const directory = useDirectory(workspaceId);
   const realtime = useRealtime();
+  const onSubscribedRef = useRef(onSubscribed);
+  onSubscribedRef.current = onSubscribed;
   const messages = useApiQuery(
     "listChannelMessages",
     { workspaceId, channelId, query: threadId === null ? {} : { threadId } },
@@ -50,14 +55,18 @@ export function RunReceipt({
   const { refetch } = messages;
   useEffect(() => {
     if (!readable || realtime === null) return;
-    // The initial read ran before subscribing. Re-read once the server acknowledges the subscription
-    // so a receipt posted between the first snapshot and `subscribed` is never missed.
-    if (realtime.isChannelSubscribed(channelId)) {
+    const sync = () => {
       void refetch();
+      onSubscribedRef.current?.();
+    };
+    // The initial reads ran before subscribing. Re-read once the server acknowledges the subscription
+    // so a receipt or approval outcome posted between the first snapshot and `subscribed` is never missed.
+    if (realtime.isChannelSubscribed(channelId)) {
+      sync();
       return;
     }
     return realtime.onChannelSubscribed((subscribedId) => {
-      if (subscribedId === channelId) void refetch();
+      if (subscribedId === channelId) sync();
     });
   }, [readable, realtime, channelId, refetch]);
   const answer = messages.data?.find((message) => message.runId === runId && message.actions.length > 0);

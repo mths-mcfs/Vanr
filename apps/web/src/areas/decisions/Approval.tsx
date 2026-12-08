@@ -38,7 +38,13 @@ export function ApprovalView({
       {a.status === "approved" && <ApprovalResult approval={a} />}
       {a.runId !== null && <RunEvidence workspaceId={workspaceId} runId={a.runId} />}
       {a.status === "approved" && a.channelId !== null && a.runId !== null && (
-        <RunReceipt workspaceId={workspaceId} channelId={a.channelId} threadId={a.threadId} runId={a.runId} />
+        <RunReceipt
+          workspaceId={workspaceId}
+          channelId={a.channelId}
+          threadId={a.threadId}
+          runId={a.runId}
+          onSubscribed={() => void approval.refetch()}
+        />
       )}
       {isOpen(item) && a.status === "pending" && <ApprovalDecide approval={a} decide={decide} />}
     </>

@@ -480,4 +480,57 @@ describe("who answers", () => {
       fake.server.calls.filter((call) => call.method === "listChannelMessages").length,
     ).toBeGreaterThanOrEqual(2);
   });
+
+  test("S12: a read-only viewer sees a failed approval outcome posted between the first read and subscribed ack", async () => {
+    const fake = decisionsServer();
+    const item = fake.state.items.find((each) => each.id === "dec_approval");
+    if (item) {
+      item.status = "resolved";
+      item.resolvedAt = "2026-11-14T11:00:00.000Z";
+      item.resolvedBy = "usr_ana";
+      item.resolution = { choice: "approve", note: null };
+    }
+    editApproval(fake, (approval) => ({
+      ...approval,
+      status: "approved",
+      channelId: "ch_general",
+      threadId: null,
+      runId: "run_fail_gap",
+      appliedAt: null,
+      result: null,
+    }));
+
+    const originalFactory = fake.server.socketFactory.bind(fake.server);
+    let failedBeforeSubscribed = false;
+    fake.server.socketFactory = (jar) => {
+      const inner = originalFactory(jar);
+      return (url) => {
+        const socket = inner(url);
+        const origSend = socket.send.bind(socket);
+        socket.send = (data: string) => {
+          const parsed = JSON.parse(data) as { type?: string; channelId?: string };
+          if (parsed.type === "subscribe" && parsed.channelId === "ch_general" && !failedBeforeSubscribed) {
+            failedBeforeSubscribed = true;
+            editApproval(fake, (approval) => ({
+              ...approval,
+              appliedAt: "2026-11-14T11:00:06.000Z",
+              result: { ok: false, text: "Gateway down" },
+            }));
+          }
+          origSend(data);
+        };
+        return socket;
+      };
+    };
+
+    // Signed in as usr_iris (read-only viewer of the approval, member of #general).
+    await renderApp({ path: page("dec_approval"), signedInAs: "usr_iris", server: fake.server });
+    await waitFor(() => expect(failedBeforeSubscribed).toBe(true));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Gateway down");
+    expect(screen.queryByText("Running now.") === null).toBe(true);
+    expect(fake.server.calls.filter((call) => call.method === "getApproval").length).toBeGreaterThanOrEqual(
+      2,
+    );
+  });
 });
