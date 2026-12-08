@@ -439,7 +439,7 @@ export async function resolveDecision(
       const page = await ports.wiki.writePage(tx, {
         actor,
         workspaceId: me.workspaceId,
-        sectorId: locked.sectorId,
+        ...(input.wiki.pageId === null ? { sectorId: locked.sectorId } : {}),
         pageId: input.wiki.pageId,
         title: input.wiki.title,
         body: input.wiki.body,

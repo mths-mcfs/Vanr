@@ -91,6 +91,8 @@ export interface BusinessCIPolicy {
   id: string;
   /** The page's `policy_spec_json`. Null on a text-only policy, which only the semantic stage reads. */
   spec: unknown;
+  /** Figures resolved from this policy's own `baseQueries`; present keys take precedence over shared `baseFacts`. */
+  baseFacts?: Readonly<Record<string, number | undefined>>;
 }
 
 export interface BusinessCIAction extends GateCall {
@@ -171,8 +173,15 @@ export function evaluateDeterministicPolicies(input: {
   if (decision.kind === "deny")
     find("blocked", null, null, `Effect gate denied the call: ${decision.reason}`);
 
-  const read = (o: Operand): number | undefined => {
-    const v = "value" in o ? o.value : "fact" in o ? action.facts?.[o.fact] : input.baseFacts?.[o.base];
+  const read = (o: Operand, ownBase?: Readonly<Record<string, number | undefined>>): number | undefined => {
+    const v =
+      "value" in o
+        ? o.value
+        : "fact" in o
+          ? action.facts?.[o.fact]
+          : ownBase && Object.hasOwn(ownBase, o.base)
+            ? ownBase[o.base]
+            : input.baseFacts?.[o.base];
     return typeof v === "number" && Number.isFinite(v) ? v : undefined;
   };
   const label = (o: Operand) =>
@@ -200,8 +209,8 @@ export function evaluateDeterministicPolicies(input: {
         if (rank(action.effect) > rank(rule.max)) find("blocked", policy.id, rule.id, rule.message);
         continue;
       }
-      const left = read(rule.left);
-      const right = read(rule.right);
+      const left = read(rule.left, policy.baseFacts);
+      const right = read(rule.right, policy.baseFacts);
       if (left === undefined || right === undefined) {
         const missing = [
           left === undefined ? label(rule.left) : "",

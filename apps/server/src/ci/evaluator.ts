@@ -233,21 +233,22 @@ function withFiniteFacts(action: BusinessCIAction): BusinessCIAction {
 }
 
 /**
- * The Base figures to read: the caller's and those the policies name. A name two of them define differently is
- * read by none, so its rule fails closed to `gap_evidence`.
+ * Unique Base queries from one list: a name defined more than once in the same policy (or in the caller's list)
+ * is dropped so its rule fails closed to `gap_evidence` without affecting any other policy.
  */
-function baseQueriesOf(
-  policies: readonly ReviewPolicy[],
-  explicit: readonly BaseFactQuery[],
-): BaseFactQuery[] {
+function uniqueBaseQueries(queries: readonly BaseFactQuery[]): {
+  queries: BaseFactQuery[];
+  declared: string[];
+} {
   const byName = new Map<string, BaseFactQuery | null>();
-  const fromPolicies = policies.flatMap((p) => policySpecSchema.safeParse(p.spec).data?.baseQueries ?? []);
-  for (const q of [...explicit, ...fromPolicies]) {
-    const seen = byName.get(q.name);
-    if (seen === undefined) byName.set(q.name, q);
-    else if (seen && canonicalJson(seen) !== canonicalJson(q)) byName.set(q.name, null);
+  for (const q of queries) {
+    if (!byName.has(q.name)) byName.set(q.name, q);
+    else byName.set(q.name, null);
   }
-  return [...byName.values()].filter((q): q is BaseFactQuery => q !== null);
+  return {
+    queries: [...byName.values()].filter((q): q is BaseFactQuery => q !== null),
+    declared: [...byName.keys()],
+  };
 }
 
 /** What a caller who can't read a restricted policy sees in place of anything that came from it. */
@@ -350,8 +351,21 @@ export async function evaluateBusinessCI(
     runsWithoutPerson: runsWithoutPerson(verdict),
     hasRestrictedPolicy: policies.some((p) => p.restricted || !p.readable),
   });
-  const deterministicOf = (baseFacts?: Record<string, number>) =>
-    shield(evaluateDeterministicPolicies({ run: input.run, action, policies: shown, baseFacts }));
+  const deterministicOf = (
+    baseFacts?: Record<string, number>,
+    policyFacts?: Map<string, Record<string, number | undefined>>,
+  ) =>
+    shield(
+      evaluateDeterministicPolicies({
+        run: input.run,
+        action,
+        policies: shown.map((p) => {
+          const own = policyFacts?.get(p.id);
+          return own ? { ...p, baseFacts: own } : p;
+        }),
+        baseFacts,
+      }),
+    );
   // Whether each involved sector can take `estimate` now: the first that can't, as a reason.
   const budgetStop = async (estimate: number): Promise<string | null> => {
     for (const sectorId of involved) {
@@ -373,13 +387,39 @@ export async function evaluateBusinessCI(
   const stopped = await budgetStop(0);
   if (stopped)
     return result(refused(deterministicOf(), stopped), "deterministic", { policyHash: hashOf([]) });
-  const queries = baseQueriesOf(policies, input.baseQueries ?? []);
-  const baseFacts = queries.length
-    ? await ports.baseFacts({ workspaceId, sectorIds: involved, actor: input.actor, at, queries })
+  const explicit = uniqueBaseQueries(input.baseQueries ?? []);
+  const explicitFacts = explicit.queries.length
+    ? await ports.baseFacts({
+        workspaceId,
+        sectorIds: involved,
+        actor: input.actor,
+        at,
+        queries: explicit.queries,
+      })
     : {};
-  const deterministic = deterministicOf(baseFacts);
+  const policyFacts = new Map<string, Record<string, number | undefined>>();
+  const reviewBaseFacts: Record<string, number> = { ...explicitFacts };
+  for (const p of policies) {
+    const parsed = policySpecSchema.safeParse(p.spec);
+    if (!parsed.success) continue;
+    const spec = parsed.data;
+    if (spec.appliesTo && !spec.appliesTo.tools.includes(action.tool)) continue;
+    if (!spec.baseQueries?.length) continue;
+    const { queries, declared } = uniqueBaseQueries(spec.baseQueries);
+    const loaded = queries.length
+      ? await ports.baseFacts({ workspaceId, sectorIds: involved, actor: input.actor, at, queries })
+      : {};
+    const own: Record<string, number | undefined> = {};
+    for (const name of declared) {
+      const value = loaded[name];
+      own[name] = value;
+      if (typeof value === "number" && Number.isFinite(value)) reviewBaseFacts[`${p.id}:${name}`] = value;
+    }
+    policyFacts.set(p.id, own);
+  }
+  const deterministic = deterministicOf(explicitFacts, policyFacts);
   if (deterministic.outcome !== "approved")
-    return result(deterministic, "deterministic", { policyHash: hashOf([], baseFacts) });
+    return result(deterministic, "deterministic", { policyHash: hashOf([], reviewBaseFacts) });
 
   // ---- Stage 2: blind semantic review ----
   const precedents = await ports.precedents.find({
@@ -390,9 +430,9 @@ export async function evaluateBusinessCI(
     at,
     limit: BUSINESS_CI_PRECEDENTS,
   });
-  const reviewInput = review(precedents, baseFacts);
+  const reviewInput = review(precedents, reviewBaseFacts);
   const verifies = needsVerification(action, involved.length);
-  const material = verifies ? verificationMaterial(policies, precedents, baseFacts, action) : [];
+  const material = verifies ? verificationMaterial(policies, precedents, reviewBaseFacts, action) : [];
   // Both stages' material checked whole before either calls a model.
   if (!businessCIReviewFits(reviewInput) || !verificationMaterialFits(material)) {
     const gap: SemanticVerdict = {

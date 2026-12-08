@@ -5,6 +5,7 @@
 // postgres job gives one.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { fromKnowledgeGap } from "../src/decisions/projectors";
 import { enqueueDecision } from "../src/decisions/service";
@@ -140,6 +141,49 @@ for (const target of TARGETS) {
           .where(and(eq(memories.sectorId, sectorId), eq(memories.source, "precedent")));
         expect(precedents.map((m) => m.text)).toEqual(["Discounts up to 15% are fine for leads."]);
         expect(sent("decision.updated", "decisionId", item.id)).toBe(true);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "resolving a sector decision by editing a company-wide official policy keeps it company-wide (A10)",
+      async () => {
+        const pageId = newId("pg");
+        await server.deps.db.insert(knowledgePages).values({
+          id: pageId,
+          workspaceId,
+          sectorId: null,
+          slug: `global-privacy-${target.engine}`,
+          title: "Global Privacy",
+          body: "Never share customer emails.",
+          updatedBy: { type: "person", id: owner.user.id },
+          docKind: "policy",
+          docStatus: "official",
+        });
+        const { row: item } = await enqueueDecision(
+          server.deps.db,
+          fromKnowledgeGap({
+            workspaceId,
+            sectorId,
+            gap: "gap_criterion",
+            question: "May support export emails?",
+            subjectKind: "test",
+            subjectId: `a10:${target.engine}`,
+          }),
+        );
+        const res = await owner.browser.json(api(`/decisions/${item.id}/resolve`), "POST", {
+          choice: "approve",
+          wiki: { pageId, title: "Global Privacy", body: "Never share customer emails without consent." },
+        });
+        expect(res.status).toBe(200);
+        const [after] = await server.deps.db
+          .select({ sectorId: knowledgePages.sectorId, body: knowledgePages.body })
+          .from(knowledgePages)
+          .where(eq(knowledgePages.id, pageId));
+        expect(after).toEqual({
+          sectorId: null,
+          body: "Never share customer emails without consent.",
+        });
       },
       SERVER_TEST_MS,
     );

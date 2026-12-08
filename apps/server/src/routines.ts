@@ -3080,7 +3080,7 @@ export async function fireRoutineEvent(
       context: {
         text: input.context,
         ...(input.channelId ? { channelId: input.channelId } : {}),
-        ...(input.data ? { data: input.data } : {}),
+        ...(row.target.kind === "process" && input.data ? { data: input.data } : {}),
       },
     });
     if (!reg.duplicate) {

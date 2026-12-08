@@ -16,8 +16,18 @@ import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
-const { channels, dbDatabases, dbRows, dbTables, decisionItems, issues, knowledgePages, runs, sectors } =
-  schema;
+const {
+  channels,
+  dbDatabases,
+  dbRows,
+  dbTables,
+  debates,
+  decisionItems,
+  issues,
+  knowledgePages,
+  runs,
+  sectors,
+} = schema;
 const { sectorMembers, usageLines } = schema;
 
 const TARGETS = [
@@ -35,6 +45,17 @@ const discount = define({
   async run(_ctx, input: { amount: number }) {
     given.push(input.amount);
     return "Discount given";
+  },
+});
+
+const orderDiscount = define({
+  name: "give_order_discount",
+  description: "Gives an order a discount",
+  input: z.object({ order: z.object({ amount: z.number() }) }).passthrough(),
+  effect: "K1",
+  async run(_ctx, input: { order: { amount: number } }) {
+    given.push(input.order.amount);
+    return "Order discount given";
   },
 });
 
@@ -87,11 +108,17 @@ for (const target of TARGETS) {
       });
       await db.update(channels).set({ sectorId }).where(eq(channels.id, channelId));
       const agent = await seedAgent(server, workspaceId, ana, { channels: [channelId] });
-      const run = await toolRun(server, { workspaceId, agent, channelId, asker: ana, tools: [discount] });
+      const run = await toolRun(server, {
+        workspaceId,
+        agent,
+        channelId,
+        asker: ana,
+        tools: [discount, orderDiscount],
+      });
       return { sectorId, channelId, agent, run };
     }
 
-    async function policy(sectorId: string, values: Partial<typeof knowledgePages.$inferInsert> = {}) {
+    async function policy(sectorId: string | null, values: Partial<typeof knowledgePages.$inferInsert> = {}) {
       const id = newId("wiki");
       await server.deps.db.insert(knowledgePages).values({
         id,
@@ -200,6 +227,94 @@ for (const target of TARGETS) {
         const over = await w.run.call("give_discount", { amount: 80, customer: "ACME" }, noAsk);
         expect(over.content).toContain("The discount is above the cap");
         expect(given).toEqual([40]);
+
+        // An unrelated tool's policy reusing `discount_cap` with a different query must not discard this one (S6).
+        const otherDbId = newId("db");
+        const otherTableId = newId("dbt");
+        await db.insert(dbDatabases).values({ id: otherDbId, workspaceId, title: "MailCaps", createdBy: by });
+        await db.insert(dbTables).values({
+          id: otherTableId,
+          workspaceId,
+          databaseId: otherDbId,
+          name: "MailCaps",
+          titlePropId: "p_name",
+          defs: [
+            { id: "p_name", name: "Name", type: "text" },
+            { id: "p_cap", name: "Cap", type: "number" },
+          ],
+        });
+        await db.insert(dbRows).values({
+          id: newId("dbr"),
+          workspaceId,
+          tableId: otherTableId,
+          position: "a0",
+          props: { p_name: "High", p_cap: 1000 },
+          createdBy: by,
+          editedBy: by,
+        });
+        await policy(w.sectorId, {
+          policySpec: {
+            version: 1,
+            appliesTo: { tools: ["mail_send"] },
+            rules: [capRule({ base: "discount_cap" })],
+            baseQueries: [
+              { name: "discount_cap", databaseId: otherDbId, tableId: otherTableId, agg: "max", y: "p_cap" },
+            ],
+          } as never,
+        });
+        expect((await w.run.call("give_discount", { amount: 40, customer: "ACME" }, noAsk)).isError).toBe(
+          false,
+        );
+        // Even an applicable sector policy reusing the same query name with a looser Base cannot weaken a
+        // global policy's deterministic block into a gap or approval (A11).
+        await policy(w.sectorId, {
+          policySpec: {
+            version: 1,
+            appliesTo: { tools: ["give_discount"] },
+            rules: [capRule({ base: "discount_cap" })],
+            baseQueries: [
+              { name: "discount_cap", databaseId: otherDbId, tableId: otherTableId, agg: "max", y: "p_cap" },
+            ],
+          } as never,
+        });
+        const stillBlocked = await w.run.call("give_discount", { amount: 500, customer: "ACME" }, noAsk);
+        expect(stillBlocked.isError).toBe(true);
+        expect(stillBlocked.content).toContain("Business CI blocked give_discount");
+        expect(given).toEqual([40, 40]);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "a flat dotted key cannot overwrite a nested numeric fact (A12)",
+      async () => {
+        const w = await sectorWorld();
+        const pageId = await policy(w.sectorId, {
+          policySpec: {
+            version: 1,
+            appliesTo: { tools: ["give_order_discount"] },
+            rules: [
+              {
+                kind: "compare",
+                id: "order-cap",
+                left: { fact: "order.amount" },
+                op: "<=",
+                right: { value: 100 },
+                message: "Order discount exceeds cap",
+              },
+            ],
+          } as never,
+        });
+        reviewer = approves(pageId);
+        given.length = 0;
+        const forged = await w.run.call(
+          "give_order_discount",
+          { order: { amount: 5000 }, "order.amount": 1 } as never,
+          noAsk,
+        );
+        expect(forged.isError).toBe(true);
+        expect(forged.content).toContain("Order discount exceeds cap");
+        expect(given).toEqual([]);
       },
       SERVER_TEST_MS,
     );
@@ -373,6 +488,62 @@ for (const target of TARGETS) {
           .where(and(eq(usageLines.agentId, w.agent.id), eq(usageLines.source, "review")));
         expect(review.length).toBe(1);
         expect(review[0]?.sectorId).toBe(w.sectorId);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "debates in a sector's channel respect pause and cap and charge spend to the sector (A13)",
+      async () => {
+        const runDebate = async (w: Awaited<ReturnType<typeof sectorWorld>>) => {
+          const opened = await call(ana, "POST", `${ws(workspaceId)}/debates`, {
+            title: "Pricing check",
+            goal: "Confirm whether to keep the floor.",
+            agentIds: [w.agent.id],
+            rounds: 1,
+            channelId: w.channelId,
+          });
+          expect(opened.status).toBe(201);
+          const debateId: string = opened.body.id;
+          const deadline = Date.now() + 10_000;
+          while (Date.now() < deadline) {
+            const [row] = await server.deps.db
+              .select({ status: debates.status })
+              .from(debates)
+              .where(eq(debates.id, debateId));
+            if (row && row.status !== "open") break;
+            await Bun.sleep(40);
+          }
+          await settle(server);
+          const { db } = server.deps;
+          const debateRuns = await db.select().from(runs).where(eq(runs.debateId, debateId));
+          const lines = await db
+            .select()
+            .from(usageLines)
+            .where(and(eq(usageLines.agentId, w.agent.id), eq(usageLines.source, "debate")));
+          return { debateRuns, lines };
+        };
+
+        const paused = await sectorWorld();
+        await server.deps.db
+          .update(sectors)
+          .set({ status: "paused", pausedAt: new Date() })
+          .where(eq(sectors.id, paused.sectorId));
+        const pausedRes = await runDebate(paused);
+        expect(pausedRes.debateRuns).toEqual([]);
+        expect(pausedRes.lines).toEqual([]);
+
+        const capped = await sectorWorld({ cap: 0.000001 });
+        const cappedRes = await runDebate(capped);
+        expect(cappedRes.debateRuns).toEqual([]);
+        expect(cappedRes.lines).toEqual([]);
+
+        const active = await sectorWorld();
+        const activeRes = await runDebate(active);
+        expect(activeRes.debateRuns.length).toBeGreaterThan(0);
+        expect(activeRes.debateRuns.every((r) => r.sectorId === active.sectorId)).toBe(true);
+        expect(activeRes.lines.length).toBeGreaterThan(0);
+        expect(activeRes.lines.every((l) => l.sectorId === active.sectorId)).toBe(true);
       },
       SERVER_TEST_MS,
     );

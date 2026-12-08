@@ -856,11 +856,22 @@ export class AgentRuntime implements RuntimePort {
     if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
     const model = input.model ? utilityModel(provider.kind, input.model) : agent.model;
     const channelId = input.channelId ?? null;
+    const sectorChannel = channelId ?? input.sourceChannelId ?? null;
+    const sectorId =
+      input.sectorId ??
+      (sectorChannel && !input.scopes?.some((s) => s.kind === "sector")
+        ? ((
+            await db
+              .select({ sectorId: channels.sectorId })
+              .from(channels)
+              .where(eq(channels.id, sectorChannel))
+          )[0]?.sectorId ?? null)
+        : null);
     const held = await this.reserveCall({
       agent,
       model,
       channelId,
-      sectorId: input.sectorId,
+      sectorId,
       scopes: input.scopes,
       promptBytes:
         utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS,
@@ -904,7 +915,7 @@ export class AgentRuntime implements RuntimePort {
         sourceChannelId: input.sourceChannelId ?? null,
         debateId: input.debateId ?? null,
         processRunId: input.processRunId ?? null,
-        sectorId: input.sectorId ?? null,
+        sectorId,
         status: "running",
         what: whatOf(input.what),
         model,
