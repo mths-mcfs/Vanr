@@ -26,7 +26,7 @@ export default {
   "team.delegation.new": "New",
   "team.someAgent": "An agent",
   "team.specialists":
-    "The other agents are optional: specialists and conversation partners. Sectors own the budgets, processes and connectors.",
+    "The other agents are optional: specialists and conversation partners. Operational budgets, processes and connectors live in sectors.",
   "principal.title": "Principal Agent",
   "principal.badge": "Principal Agent",
   "principal.body": "Coordinates the work across every sector of the workspace.",
@@ -53,7 +53,7 @@ export default {
   "principal.newNo": "No",
   "sectors.title": "Budget and connectors",
   "sectors.settings":
-    "Operational budgets and connectors live in each sector this agent works for. If this agent has its own monthly cap, that cap still applies.",
+    "Operational budgets and connectors live in each sector this agent works for. This agent's monthly cap (its own or the workspace default) still applies.",
   "sectors.access":
     "A sector's operational connectors are granted to the sector, not to each agent. This tab keeps only the agent's own reach and accounts.",
   "sectors.open": "Open sectors",

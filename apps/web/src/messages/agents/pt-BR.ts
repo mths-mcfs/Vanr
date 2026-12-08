@@ -29,7 +29,7 @@ export default {
   "team.delegation.new": "Nova",
   "team.someAgent": "Um agente",
   "team.specialists":
-    "Os outros agentes são opcionais: especialistas e parceiros de conversa. Os orçamentos, processos e conectores são dos setores.",
+    "Os outros agentes são opcionais: especialistas e parceiros de conversa. Os orçamentos operacionais, processos e conectores ficam nos setores.",
   "principal.title": "Agente Principal",
   "principal.badge": "Agente Principal",
   "principal.body": "Coordena o trabalho entre todos os setores do espaço de trabalho.",
@@ -56,7 +56,7 @@ export default {
   "principal.newNo": "Não",
   "sectors.title": "Orçamento e conectores",
   "sectors.settings":
-    "Os orçamentos e conectores operacionais ficam em cada setor em que este agente trabalha. Se este agente tiver um teto mensal próprio, ele continua valendo.",
+    "Os orçamentos e conectores operacionais ficam em cada setor em que este agente trabalha. O teto mensal deste agente (próprio ou padrão do espaço de trabalho) continua valendo.",
   "sectors.access":
     "Os conectores operacionais de um setor são concedidos ao setor, não a cada agente. Esta aba guarda só o alcance e as contas do próprio agente.",
   "sectors.open": "Abrir setores",

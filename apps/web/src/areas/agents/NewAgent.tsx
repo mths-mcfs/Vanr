@@ -78,10 +78,10 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
   const members = useApiQuery("listMembers", { workspaceId });
   const agents = useApiQuery("listAgents", { workspaceId });
   const create = useApiMutation("createAgent", {
-    invalidates: () => [
+    invalidates: (args) => [
       { method: "listAgents", args: { workspaceId } },
       { method: "getTeam", args: { workspaceId } },
-      ...(makePrincipal ? [{ method: "getAgent" as const, args: { workspaceId } }] : []),
+      ...(args.body.isPrimary === true ? [{ method: "getAgent" as const, args: { workspaceId } }] : []),
     ],
   });
 

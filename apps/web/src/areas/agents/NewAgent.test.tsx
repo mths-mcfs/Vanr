@@ -244,4 +244,45 @@ describe("adding an agent", () => {
     const sent = server.calls.filter((call) => call.method === "createAgent").at(-1)?.params ?? {};
     expect(sent.isPrimary).toBe(true);
   });
+
+  test("clearing the Principal checkbox while creation is pending still invalidates the former Principal's cache (S4)", async () => {
+    const server = newServer();
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.isPrimary = true;
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/agents/agt_scout",
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Scout" });
+    const scoutQuery = () =>
+      app.runtime.queryClient.getQueryCache().findAll({
+        predicate: (query) =>
+          query.queryKey[2] === "getAgent" &&
+          (query.queryKey[3] as { agentId?: string } | undefined)?.agentId === "agt_scout",
+      })[0];
+    expect(scoutQuery()?.state.isInvalidated).toBe(false);
+    await act(() => app.runtime.router.navigate({ to: PATH }));
+    await form("Role");
+    await next(app);
+    await app.user.type(await screen.findByLabelText("Name"), "Conductor");
+    await next(app);
+    await form("Instructions");
+    await next(app);
+    await form("Channels");
+    await next(app);
+    await form("Model and access");
+    await app.user.click(screen.getByRole("checkbox", { name: "Make it the workspace's Principal Agent" }));
+    await waitFor(() => expect(screen.getByLabelText("Model").textContent).toContain("Claude Haiku 5.5"));
+    await next(app);
+    await form("Review");
+    const held = server.hold("createAgent");
+    await app.user.click(screen.getByRole("button", { name: "Create the agent" }));
+    await app.user.click(screen.getByRole("button", { name: "Back" }));
+    await form("Model and access");
+    await app.user.click(screen.getByRole("checkbox", { name: "Make it the workspace's Principal Agent" }));
+    held.release();
+    await screen.findByRole("heading", { name: "Conductor is ready" });
+    expect(scoutQuery()?.state.isInvalidated).toBe(true);
+  });
 });

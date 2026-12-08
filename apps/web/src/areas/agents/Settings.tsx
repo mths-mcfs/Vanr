@@ -165,11 +165,11 @@ function Principal({ agent, workspaceId, rights }: Props) {
   const otherPrincipal = (agents.data ?? []).find(
     (other) => other.isPrimary === true && other.id !== agent.id,
   );
-  const [confirming, setConfirming] = useState<{
+  const [open, setOpen] = useState(false);
+  const [dialog, setDialog] = useState<{
     naming: boolean;
-    replacingId: string | null;
     replacingName: string | null;
-  } | null>(null);
+  }>({ naming: !primary, replacingName: null });
   const save = useApiMutation("updateAgent", {
     invalidates: () => [
       { method: "getAgent" as const, args: { workspaceId } },
@@ -179,29 +179,31 @@ function Principal({ agent, workspaceId, rights }: Props) {
   });
   if (!primary && !change) return null;
   const naming = !primary;
-  const dialog = confirming ?? { naming, replacingId: null, replacingName: null };
+  const waitingForAgents = naming && agents.isPending;
   return (
     <Section title={t("principal.title")} help={t(primary ? "principal.isThis" : "principal.makeHelp")}>
       {change && (
         <div>
           <Button
             variant={naming ? "primary" : "secondary"}
-            onClick={() =>
-              setConfirming({
+            loading={waitingForAgents}
+            onClick={() => {
+              if (waitingForAgents) return;
+              setDialog({
                 naming,
-                replacingId: naming ? (otherPrincipal?.id ?? null) : null,
                 replacingName: naming ? (otherPrincipal?.name ?? null) : null,
-              })
-            }
+              });
+              setOpen(true);
+            }}
           >
             {t(naming ? "principal.make" : "principal.unset", { name: agent.name })}
           </Button>
         </div>
       )}
       <ConfirmDialog
-        open={confirming !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirming(null);
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) setOpen(false);
         }}
         tone={dialog.naming ? "default" : "danger"}
         title={t(dialog.naming ? "principal.makeTitle" : "principal.unsetTitle", { name: agent.name })}
@@ -216,19 +218,18 @@ function Principal({ agent, workspaceId, rights }: Props) {
         cancelLabel={t("instructions.discard")}
         confirming={save.isPending}
         onConfirm={() => {
-          const action = confirming;
-          if (action === null) return;
+          const action = dialog;
           save.mutate(
             { workspaceId, agentId: agent.id, body: { isPrimary: action.naming } },
             {
               onSuccess: () => {
-                setConfirming(null);
+                setOpen(false);
                 outcome.done(
                   t(action.naming ? "principal.made" : "principal.unsetDone", { name: agent.name }),
                 );
               },
               onError: (error) => {
-                setConfirming(null);
+                setOpen(false);
                 outcome.failed(error);
               },
             },

@@ -619,7 +619,9 @@ describe("the Principal Agent", () => {
   test("an admin names it after confirming, and the change asks only for the role", async () => {
     const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
     const section = await screen.findByRole("region", { name: "Principal Agent" });
-    await app.user.click(within(section).getByRole("button", { name: "Make Tally the Principal Agent" }));
+    const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
+    await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());
+    await app.user.click(button);
     const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
     expect(within(dialog).getByText(/goes back to being a regular one/)).toBeDefined();
     await app.user.click(within(dialog).getByRole("button", { name: "Make Tally the Principal Agent" }));
@@ -654,17 +656,47 @@ describe("the Principal Agent", () => {
     expect("audience" in sent).toBe(false);
   });
 
-  test("replacing an existing Principal Agent names who loses the role and invalidates its cached profile (S3, A5)", async () => {
+  test("replacing an existing Principal Agent names who loses the role and invalidates its cached profile (S3, A5, A8)", async () => {
     const server = newServer();
     const scout = server.agents.find((agent) => agent.id === "agt_scout");
     if (scout !== undefined) scout.isPrimary = true;
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
+    const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_jonas", server });
+    await screen.findByRole("heading", { level: 1, name: "Scout" });
+    const scoutQuery = () =>
+      app.runtime.queryClient.getQueryCache().findAll({
+        predicate: (query) =>
+          query.queryKey[2] === "getAgent" &&
+          (query.queryKey[3] as { agentId?: string } | undefined)?.agentId === "agt_scout",
+      })[0];
+    expect(scoutQuery()?.state.isInvalidated).toBe(false);
+    await act(() => app.runtime.router.navigate({ to: path("agt_tally", "settings") }));
     const section = await screen.findByRole("region", { name: "Principal Agent" });
-    await app.user.click(within(section).getByRole("button", { name: "Make Tally the Principal Agent" }));
+    const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
+    await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());
+    await app.user.click(button);
     const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
     expect(within(dialog).getByText(/Scout will go back to being a regular agent/)).toBeDefined();
     await app.user.click(within(dialog).getByRole("button", { name: "Make Tally the Principal Agent" }));
     expect(await screen.findByText("Tally is now the Principal Agent")).toBeDefined();
+    expect(scoutQuery()?.state.isInvalidated).toBe(true);
+  });
+
+  test("promoting waits for the agent list so the confirmation names the outgoing Principal (S5)", async () => {
+    const server = newServer();
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.isPrimary = true;
+    const held = server.hold("listAgents");
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
+    const section = await screen.findByRole("region", { name: "Principal Agent" });
+    const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    await app.user.click(button);
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
+    held.release();
+    await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());
+    await app.user.click(button);
+    const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
+    expect(within(dialog).getByText(/Scout will go back to being a regular agent/)).toBeDefined();
   });
 
   test("an admin may take the role away from the agent that holds it", async () => {
