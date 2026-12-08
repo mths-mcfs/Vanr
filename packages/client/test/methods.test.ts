@@ -134,6 +134,8 @@ const EXTRAS: Record<string, string> = {
   retryDeskMessage: "retries a failed outbound Atendimento message (#228 PR-3H-1); after the table",
   createDeskDraft:
     "generates an agent draft reply in Atendimento without sending (#228 PR-3H-1); after the table",
+  getDeskSectorResources:
+    "the FAQ pages, member calendars and reachable Bases of a desk bridge's sector (#253 PR-C5); after the table",
 };
 
 const rows: Row[] = table.methods;

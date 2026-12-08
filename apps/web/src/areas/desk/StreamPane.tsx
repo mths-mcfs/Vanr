@@ -10,6 +10,7 @@ import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMediaQuery } from "../../frame/hooks.ts";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { ConversationStatusChips } from "./ConversationStatusChips.tsx";
 import { PlatformIcon } from "./PlatformIcon.tsx";
 
 const PAGE_LIMIT = 30;
@@ -332,6 +333,9 @@ export function StreamPane({
     reconcileAfterLatestRef.current = true;
     void reconcileOlderMessages();
   });
+  // A handoff or a run of this conversation changes its status chips; their signals don't name the conversation.
+  useRealtimeEvent("decision.updated", () => void convQuery.refetch());
+  useRealtimeEvent("process.run_updated", () => void convQuery.refetch());
 
   useLayoutEffect(() => {
     const el = timelineRef.current;
@@ -621,6 +625,7 @@ export function StreamPane({
               onClick={() => setContextOpen((o) => !o)}
             />
           </div>
+          <ConversationStatusChips workspaceId={workspaceId} conversation={conv} />
           <div className="desk-stream__controls">
             {selects.map(([lbl, val, onChange, opts]) => (
               <UI.Select key={lbl} size="sm" aria-label={lbl} value={val} onValueChange={onChange}>

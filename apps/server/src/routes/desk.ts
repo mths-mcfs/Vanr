@@ -9,6 +9,7 @@ import {
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
+import { deskConversationRuntime, deskSectorResources } from "../desk";
 import { errorBody, HttpError, param, readJson, readQuery } from "../http";
 import * as desk from "../integrations/desk-bridges";
 import { deskConfigBody, deskPersonaBody } from "../integrations/desk-compiler";
@@ -53,7 +54,11 @@ const createBridgeBody = z
   })
   .strict() satisfies z.ZodType<T.CreateDeskBridgeInput>;
 const updateBridgeBody = z
-  .object({ ...bridgeBase, clientToken: bridgeBase.clientToken.nullable() })
+  .object({
+    ...bridgeBase,
+    clientToken: bridgeBase.clientToken.nullable(),
+    expectedVersion: z.number().int().nonnegative(),
+  })
   .partial()
   .strict() satisfies z.ZodType<T.UpdateDeskBridgeInput>;
 const rotateBody = z
@@ -198,6 +203,12 @@ export function registerDesk(app: Hono<AppEnv>) {
     ),
   );
 
+  // What the sector a bridge is bound (or about to be bound) to answers from and may reach.
+  app.get(
+    `${WORKSPACE}/desk/sectors/:sectorId/resources`,
+    adm(async (d, me, c) => c.json(await deskSectorResources(d, me, param(c, "sectorId")))),
+  );
+
   app.get(
     C,
     mem(async (d, me, c) => {
@@ -221,13 +232,15 @@ export function registerDesk(app: Hono<AppEnv>) {
   );
   app.get(
     `${C}/:conversationId`,
-    mem(async (d, me, c) =>
-      c.json({
-        conversation: desk.toDeskConversation(
-          await desk.deskConversationById(d.db, me.workspaceId, param(c, "conversationId")),
-        ),
-      }),
-    ),
+    mem(async (d, me, c) => {
+      const row = await desk.deskConversationById(d.db, me.workspaceId, param(c, "conversationId"));
+      return c.json({
+        conversation: {
+          ...desk.toDeskConversation(row),
+          runtime: await deskConversationRuntime(d.db, me, row),
+        },
+      });
+    }),
   );
   app.patch(
     `${C}/:conversationId`,

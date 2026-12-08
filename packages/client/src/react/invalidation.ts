@@ -305,7 +305,10 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("createBaseTableAggregate", { baseId: p.baseId }),
     ],
   },
-  "desk.bridge_updated": { keys: (_p, ctx) => [ws(ctx)("listDeskBridges")] },
+  "desk.bridge_updated": {
+    // A rebind or a pause changes what an open conversation's header says about its sector and replies.
+    keys: (_p, ctx) => [ws(ctx)("listDeskBridges"), ws(ctx)("getDeskConversation")],
+  },
   "desk.conversation_updated": {
     keys: (p, ctx) => [
       ws(ctx)("listDeskConversations"),
@@ -333,6 +336,9 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("listSectorGrants", { sectorId }),
         // A paused or archived sector changes what its processes may do.
         k("listProcesses"),
+        // ...whether its desk conversations reply on their own, and what a bridge bound to it may reach.
+        k("getDeskConversation"),
+        k("getDeskSectorResources", { sectorId }),
       ];
     },
   },
@@ -1145,7 +1151,7 @@ export async function invalidateForEvent(
   await Promise.all(
     keysForEvent(event, workspaceId).map((p) => {
       const queryKey = prefixKey(client, p);
-      return p.method === "listChannelMessages"
+      return p.method === "listChannelMessages" || p.method === "getDeskConversation"
         ? invalidatePrefixReconcilingInFlight(qc, queryKey)
         : qc.invalidateQueries({ queryKey });
     }),

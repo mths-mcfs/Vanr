@@ -18,6 +18,11 @@ export const desk = {
   }>(),
   pauseDeskBridge: e("POST", `${B}/:bridgeId/pause`, s.field("bridge", C.DeskBridge)),
   resumeDeskBridge: e("POST", `${B}/:bridgeId/resume`, s.field("bridge", C.DeskBridge)),
+  getDeskSectorResources: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/desk/sectors/:sectorId/resources",
+    C.DeskSectorResources,
+  ),
   listDeskConversations: e("GET", C0, s.field("conversations", s.array(C.DeskConversation))).query<{
     platform?: T.DeskPlatform;
     bridgeId?: string;

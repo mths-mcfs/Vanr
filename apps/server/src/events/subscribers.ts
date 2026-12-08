@@ -8,7 +8,9 @@
 //   and any event a `wait_event` step waits for reaches its run (`processEventWaits`).
 // - A Base's row writes check the knowledge watchers that read that Base.
 // - A process run's start and end, and a challenged premise, reach the workspace's browsers as id-only signals.
+// - The desk runtime's handoff queues a decision, and its process request starts the intake process (desk.ts).
 import type { AppDeps } from "../context";
+import { deskOutcomes } from "../desk";
 import { issueRoutines } from "../issues";
 import { type ProcessMotor, processEventWaits } from "../processes/motor";
 import { premiseChallenged, processRunChanged } from "../realtime/signals";
@@ -93,5 +95,6 @@ export function serverSubscribers(deps: AppDeps, motor: ProcessMotor): Subscribe
     processEventWaits(motor, () => deps.db),
     baseWatchers(deps),
     browserSignals(deps),
+    deskOutcomes(deps, motor),
   ];
 }

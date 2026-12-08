@@ -532,14 +532,13 @@ export function faqCompiler(deps: AppDeps): FaqCompilerPort {
 }
 
 /**
- * The official `faq_external` pages a customer channel answers from: the workspace's, then the sector's, each
- * by slug, as one text and its SHA-256 (the cache key). A restricted page never goes out to a customer. The
- * same pages give the same text and hash; only `compiledAt` changes.
+ * The official `faq_external` pages a customer channel answers from, in the compiled order: the workspace's, then
+ * the sector's, each by slug. A restricted page never goes out to a customer. Each body is trimmed as compiled.
  */
-export async function compileExternalFaqPackage(
+export async function externalFaqPages(
   deps: AppDeps,
   input: { workspaceId: string; sectorId: string | null },
-): Promise<CompiledFaqPackage> {
+): Promise<{ id: string; title: string; body: string }[]> {
   if (input.sectorId) {
     const [sector] = await deps.db
       .select({ id: sectors.id })
@@ -569,14 +568,25 @@ export async function compileExternalFaqPackage(
       ),
     );
   const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-  const ordered = rows.sort(
-    (a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug) || cmp(a.id, b.id),
-  );
-  const text = ordered.map((p) => `## ${p.title}\n\n${p.body.trim()}`).join("\n\n");
+  return rows
+    .sort((a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug) || cmp(a.id, b.id))
+    .map((p) => ({ id: p.id, title: p.title, body: p.body.trim() }));
+}
+
+/**
+ * The sector's `externalFaqPages` as one text and its SHA-256 (the cache key). The same pages give the same text
+ * and hash; only `compiledAt` changes.
+ */
+export async function compileExternalFaqPackage(
+  deps: AppDeps,
+  input: { workspaceId: string; sectorId: string | null },
+): Promise<CompiledFaqPackage> {
+  const pages = await externalFaqPages(deps, input);
+  const text = pages.map((p) => `## ${p.title}\n\n${p.body}`).join("\n\n");
   return {
     workspaceId: input.workspaceId,
     sectorId: input.sectorId,
-    pageIds: ordered.map((p) => p.id),
+    pageIds: pages.map((p) => p.id),
     text,
     hash: createHash("sha256").update(text).digest("hex"),
     compiledAt: deps.now(),
