@@ -28,6 +28,9 @@ export type SectorAccess = {
   member: boolean;
   /** Whether the person's place in the sector is known yet: until then `manage` and `member` say no. */
   known: boolean;
+  /** Non-403 error from checking sector membership, with a retry callback. */
+  error: unknown;
+  retry: () => void;
   /** Sees what the sector spends: `view_usage`. */
   seesSpend: boolean;
 };
@@ -43,12 +46,15 @@ export function useSectorAccess(workspaceId: string, sectorId: string): SectorAc
   // A refusal is the answer: someone just taken out of the sector keeps no lead controls from the cached list.
   const refused = isForbidden(members.error);
   const mine = refused ? undefined : members.data?.find((member) => member.userId === me.id);
+  const failed = !admin && members.isError && !refused;
   return {
     me: me.id,
     admin,
     manage: admin || mine?.role === "lead",
     member: admin || mine !== undefined,
     known: admin || refused || members.data !== undefined,
+    error: failed ? members.error : null,
+    retry: () => void members.refetch(),
     seesSpend: can(me.role, "view_usage"),
   };
 }

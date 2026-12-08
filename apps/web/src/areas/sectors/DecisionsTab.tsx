@@ -29,36 +29,34 @@ export function DecisionsTab({ workspaceId, sector, access }: SectorTabProps) {
           {t("decisions.all")}
         </AppLink>
       </div>
-      {outside ? (
-        <MembersOnly body={t("decisions.forbidden")} />
-      ) : (
-        <>
-          <h3 className="sector-tab__title">{t("decisions.pending")}</h3>
-          <DecisionList
-            workspaceId={workspaceId}
-            sectorId={sector.id}
-            status="open"
-            label={t("decisions.pending")}
-            empty={
-              <EmptyState
-                title={t("decisions.pending.empty.title")}
-                description={t("decisions.pending.empty.body")}
-              />
-            }
-            row={(decision) => <PendingDecision workspaceId={workspaceId} decision={decision} />}
-          />
-          <h3 className="sector-tab__title">{t("decisions.closed")}</h3>
-          <p className="sector-tab__note">{t("decisions.closed.order")}</p>
-          <DecisionList
-            workspaceId={workspaceId}
-            sectorId={sector.id}
-            status="closed"
-            label={t("decisions.closed")}
-            empty={<p className="sector-tab__note">{t("decisions.closed.empty")}</p>}
-            row={(decision) => <ClosedDecision workspaceId={workspaceId} decision={decision} />}
-          />
-        </>
-      )}
+      <h3 className="sector-tab__title">{t("decisions.pending")}</h3>
+      <DecisionList
+        workspaceId={workspaceId}
+        sectorId={sector.id}
+        status="open"
+        label={t("decisions.pending")}
+        empty={
+          outside ? (
+            <MembersOnly body={t("decisions.forbidden")} />
+          ) : (
+            <EmptyState
+              title={t("decisions.pending.empty.title")}
+              description={t("decisions.pending.empty.body")}
+            />
+          )
+        }
+        row={(decision) => <PendingDecision workspaceId={workspaceId} decision={decision} />}
+      />
+      <h3 className="sector-tab__title">{t("decisions.closed")}</h3>
+      <p className="sector-tab__note">{t("decisions.closed.order")}</p>
+      <DecisionList
+        workspaceId={workspaceId}
+        sectorId={sector.id}
+        status="closed"
+        label={t("decisions.closed")}
+        empty={<p className="sector-tab__note">{t("decisions.closed.empty")}</p>}
+        row={(decision) => <ClosedDecision workspaceId={workspaceId} decision={decision} />}
+      />
     </section>
   );
 }

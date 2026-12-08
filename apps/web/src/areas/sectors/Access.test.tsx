@@ -266,4 +266,43 @@ describe("an archived sector's access", () => {
     await waitFor(() => expect(tab.queryByRole("article", { name: "Jonas Lind" })).toBeNull());
     expect(sectors.members.some((each) => each.sectorId === "sec_wholesale")).toBe(false);
   });
+
+  test("in-flight add person and add grant lock their pickers, Escape restores focus, and catalog connectors survive custom failure", async () => {
+    const { app, server, tab } = await openAccess("usr_ana", () => {});
+    // Escape returns focus to the Remove trigger.
+    const people = within(await tab.findByRole("list", { name: "People" }));
+    const removeBtn = people.getByRole("button", { name: "Remove Íris Valença" });
+    await app.user.click(removeBtn);
+    await screen.findByRole("alertdialog", { name: "Remove Íris Valença from the sector?" });
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(removeBtn));
+
+    // Escape returns focus to the Revoke trigger.
+    const grants = within(await tab.findByRole("list", { name: "Connectors and resources" }));
+    const revokeBtn = grants.getByRole("button", { name: "Revoke Scout" });
+    await app.user.click(revokeBtn);
+    await screen.findByRole("alertdialog", { name: "Revoke Scout?" });
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(revokeBtn));
+
+    // In-flight Add person locks the person picker so the failure is not lost.
+    const addForm = within(tab.getByRole("form", { name: "Add person" }));
+    const personSelect = addForm.getByRole("combobox", { name: "Person" });
+    await chooseOption(app, personSelect, "Tomás Eriksen");
+    const heldAdd = server.hold("setSectorMember");
+    server.force("setSectorMember", { kind: "error", status: 500, code: "internal" });
+    await app.user.click(addForm.getByRole("button", { name: "Add person" }));
+    expect(
+      personSelect.hasAttribute("disabled") || personSelect.getAttribute("aria-disabled") === "true",
+    ).toBe(true);
+    heldAdd.release();
+    await addForm.findByText(/The server ran into a problem/i);
+
+    // A failed custom connector fetch keeps the loaded catalog connectors selectable.
+    server.force("getConnectorCustom", { kind: "error", status: 500, code: "internal" }, 4);
+    const grantForm = within(tab.getByRole("form", { name: "Grant" }));
+    await chooseOption(app, grantForm.getByRole("combobox", { name: "Kind" }), "Connector");
+    expect(await grantForm.findByRole("combobox", { name: "Resource" })).toBeDefined();
+    expect(grantForm.queryByRole("textbox", { name: "Resource" }) === null).toBe(true);
+  });
 });

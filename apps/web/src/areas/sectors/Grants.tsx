@@ -4,7 +4,7 @@
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorGrant, SectorGrantKind, SectorGrantMode } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, EmptyState, Field, Input, Select, SelectItem } from "@vanr/ui";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
@@ -77,6 +77,7 @@ function GrantRow({
   const describe = useErrorMessage("sectors");
   const when = useRelativeTime();
   const [asking, setAsking] = useState(false);
+  const revokeTrigger = useRef<HTMLButtonElement>(null);
   const revoke = useApiMutation("revokeSectorGrant", {
     invalidates: () => [{ method: "listSectorGrants", args: { workspaceId, sectorId: grant.sectorId } }],
   });
@@ -104,6 +105,7 @@ function GrantRow({
       {revocable && (
         <div className="sector-row__side">
           <Button
+            ref={revokeTrigger}
             size="sm"
             variant="ghost"
             aria-label={t("grants.revokeOf", { name })}
@@ -123,6 +125,7 @@ function GrantRow({
         cancelLabel={common("action.cancel")}
         tone="danger"
         confirming={revoke.isPending}
+        returnFocus={() => revokeTrigger.current?.focus()}
         onConfirm={doRevoke}
       />
     </article>
@@ -174,7 +177,9 @@ function AddGrant({
       <Field label={t("grants.kind")}>
         <Select
           value={kind}
+          disabled={add.isPending}
           onValueChange={(value) => {
+            if (add.isPending) return;
             onKind(GRANT_KINDS.find((each) => each === value) ?? "agent");
             setResourceId("");
             add.reset();
@@ -189,9 +194,18 @@ function AddGrant({
       </Field>
       <Field label={t("grants.resource")} {...(hint !== undefined && { hint })}>
         {options === null ? (
-          <Input value={resourceId} onChange={(event) => setResourceId(event.target.value)} />
+          <Input
+            value={resourceId}
+            disabled={add.isPending}
+            onChange={(event) => setResourceId(event.target.value)}
+          />
         ) : (
-          <Select value={resourceId} onValueChange={setResourceId} placeholder={t("grants.resource.pick")}>
+          <Select
+            value={resourceId}
+            disabled={add.isPending}
+            onValueChange={setResourceId}
+            placeholder={t("grants.resource.pick")}
+          >
             {options.map((each) => (
               <SelectItem key={each.id} value={each.id}>
                 {each.name}
@@ -203,6 +217,7 @@ function AddGrant({
       <Field label={t("grants.mode")}>
         <Select
           value={mode}
+          disabled={add.isPending}
           onValueChange={(value) => setMode(GRANT_MODES.find((each) => each === value) ?? "use")}
         >
           {GRANT_MODES.map((each) => (

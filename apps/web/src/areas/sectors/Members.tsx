@@ -7,7 +7,7 @@ import type { ApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorMember, SectorMemberRole } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, EmptyState, Field, Select, SelectItem } from "@vanr/ui";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import type { SectorTabProps } from "./access.ts";
@@ -92,6 +92,7 @@ function MemberRow({
   const common = useMessages("common");
   const describe = useErrorMessage("sectors");
   const [asking, setAsking] = useState(false);
+  const removeTrigger = useRef<HTMLButtonElement>(null);
   const changed = () => [{ method: "listSectorMembers" as const, args: { workspaceId, sectorId } }];
   const set = useApiMutation("setSectorMember", { invalidates: changed });
   const remove = useApiMutation("deleteSectorMember", { invalidates: changed });
@@ -132,6 +133,7 @@ function MemberRow({
         )}
         {manage && (
           <Button
+            ref={removeTrigger}
             size="sm"
             variant="ghost"
             aria-label={t("members.removeOf", { name })}
@@ -151,6 +153,7 @@ function MemberRow({
         cancelLabel={common("action.cancel")}
         tone="danger"
         confirming={remove.isPending}
+        returnFocus={() => removeTrigger.current?.focus()}
         onConfirm={doRemove}
       />
     </article>
@@ -185,7 +188,9 @@ function AddMember({
       <Field label={t("members.person")}>
         <Select
           value={userId}
+          disabled={add.isPending}
           onValueChange={(value) => {
+            if (add.isPending) return;
             add.reset();
             setUserId(value);
           }}
@@ -199,7 +204,7 @@ function AddMember({
         </Select>
       </Field>
       <Field label={t("members.role")}>
-        <Select value={role} onValueChange={(value) => setRole(asRole(value))}>
+        <Select value={role} disabled={add.isPending} onValueChange={(value) => setRole(asRole(value))}>
           {ROLES.map((each) => (
             <SelectItem key={each} value={each}>
               {t(`role.${each}`)}

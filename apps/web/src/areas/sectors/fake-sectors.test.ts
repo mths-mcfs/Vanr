@@ -448,13 +448,28 @@ export class FakeSectors {
         return reply(200, { process: row });
       }, true),
       // Newest raised first, a page at a time; the cursor is the last id of the page before.
+      // Mirrors decisions/service.ts:158: an outsider still sees action_approval items for their own agents.
       listDecisions: within((scope, params) => {
         const open = params.status === "open";
         const limit = Math.min(Math.max(Number(params.limit ?? 50) || 50, 1), 100);
+        const ownsApproval = (each: T.DecisionItem) => {
+          if (each.kind !== "action_approval") return false;
+          const approval =
+            each.approvalId === null
+              ? undefined
+              : this.server.control.approvals.find((entry) => entry.approval.id === each.approvalId)
+                  ?.approval;
+          if (approval !== undefined) return approval.ownerUserId === scope.userId;
+          const agentId = typeof each.payload.agentId === "string" ? each.payload.agentId : null;
+          return (
+            agentId !== null &&
+            this.server.agents.some((agent) => agent.id === agentId && agent.ownerUserId === scope.userId)
+          );
+        };
         const all = this.decisions
           .filter(
             (each) =>
-              (each.sectorId === null || this.access(scope, each.sectorId).member) &&
+              (each.sectorId === null || this.access(scope, each.sectorId).member || ownsApproval(each)) &&
               (params.sectorId === undefined || each.sectorId === params.sectorId) &&
               (params.status === undefined || (each.status === "pending") === open),
           )

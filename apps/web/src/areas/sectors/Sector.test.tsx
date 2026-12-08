@@ -269,6 +269,38 @@ describe("a sector's tabs", () => {
     expect(decisions.queryByText("Nothing waits on a person")).toBeNull();
   });
 
+  test("decisions: an outsider who owns an agent still sees its approval in the sector", async () => {
+    const { server, sectors } = setup();
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) tally.ownerUserId = "usr_tomas";
+    sectors.decisions.push({
+      ...(sectors.decisions[0] as (typeof sectors.decisions)[number]),
+      id: "dec_tomas_apr",
+      kind: "action_approval",
+      sectorId: "sec_print",
+      title: "Send proof to customer",
+      summary: "Tally asks to send the proof.",
+      payload: { agentId: "agt_tally" },
+    });
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_tomas", server });
+    const tab = await openTab(app, "Decisions");
+    const pending = within(await tab.findByRole("list", { name: "Waiting on someone" }));
+    expect(pending.getByRole("article", { name: "Send proof to customer" })).toBeDefined();
+    // Sector-only decisions remain hidden from outsiders.
+    expect(pending.queryByRole("article", { name: "Can we print on recycled card?" })).toBeNull();
+  });
+
+  test("overview: a failed membership check surfaces an error with Retry instead of Counting forever", async () => {
+    const { server } = setup();
+    server.force("listSectorMembers", { kind: "error", status: 500, code: "internal" }, 4);
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_iris", server });
+    const coverage = within(await screen.findByRole("region", { name: "Knowledge coverage" }));
+    const retry = await coverage.findByRole("button", { name: "Retry" });
+    expect(coverage.queryByText("Counting…") === null).toBe(true);
+    await app.user.click(retry);
+    expect(await coverage.findByText("10 decisions counted.")).toBeDefined();
+  });
+
   test("processes: in an archived sector a paused one is not resumed", async () => {
     const { server, sectors } = setup();
     sectors.processes.push({

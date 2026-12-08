@@ -88,6 +88,18 @@ function KillSwitch({ workspaceId, sector, access }: SectorTabProps) {
       {!archived && access.known && !access.manage && (
         <p className="sector-block__note">{t("killSwitch.readOnly")}</p>
       )}
+      {!archived && !access.known && access.error !== null && (
+        <Callout
+          tone="danger"
+          actions={
+            <Button size="sm" onClick={access.retry}>
+              {common("action.retry")}
+            </Button>
+          }
+        >
+          {describe(access.error)}
+        </Callout>
+      )}
       {resume.isError && <Callout tone="danger">{describe(resume.error)}</Callout>}
       {asking === "pause" && (
         <PauseDialog
@@ -223,6 +235,7 @@ const WINDOWS: readonly CoverageWindow[] = ["7d", "30d"];
 
 function Coverage({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
+  const common = useMessages("common");
   const describe = useErrorMessage("sectors");
   const [span, setSpan] = useState<CoverageWindow>("7d");
   // The server shows a sector's numbers to its members and to whoever sees the workspace's usage.
@@ -234,6 +247,7 @@ function Coverage({ workspaceId, sector, access }: SectorTabProps) {
   );
   const data = coverage.data;
   const refused = (access.known && !allowed) || isForbidden(coverage.error);
+  const membershipFailed = !allowed && !refused && access.error !== null;
   return (
     <Surface as="section" variant="panel" className="sector-block" aria-label={t("coverage.title")}>
       <div className="sector-block__row">
@@ -256,6 +270,17 @@ function Coverage({ workspaceId, sector, access }: SectorTabProps) {
       <p className="sector-block__intro">{t("coverage.intro")}</p>
       {refused ? (
         <p className="sector-block__note">{t("coverage.forbidden")}</p>
+      ) : membershipFailed ? (
+        <Callout
+          tone="danger"
+          actions={
+            <Button size="sm" onClick={access.retry}>
+              {common("action.retry")}
+            </Button>
+          }
+        >
+          {describe(access.error)}
+        </Callout>
       ) : data === undefined ? (
         <p className="sector-block__note">
           {coverage.isError ? describe(coverage.error) : t("coverage.loading")}

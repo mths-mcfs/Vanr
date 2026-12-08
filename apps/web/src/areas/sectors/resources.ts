@@ -49,15 +49,21 @@ export function useResources(workspaceId: string, wanted: ReadonlySet<SectorGran
   const lists: Record<SectorGrantKind, Known[] | undefined> = {
     agent: agents.data?.map((agent) => ({ id: agent.id, name: agent.name, live: agent.archivedAt === null })),
     connection:
-      connections.data === undefined || custom.data === undefined
+      (connections.data === undefined && custom.data === undefined) ||
+      (connections.isPending && !custom.isError) ||
+      (custom.isPending && !connections.isError)
         ? undefined
         : [
-            ...connections.data.map((each) => ({
+            ...(connections.data ?? []).map((each) => ({
               id: each.id,
               name: each.label || each.connector,
               live: true,
             })),
-            ...custom.data.map((each) => ({ id: each.id, name: each.label || each.serverUrl, live: true })),
+            ...(custom.data ?? []).map((each) => ({
+              id: each.id,
+              name: each.label || each.serverUrl,
+              live: true,
+            })),
           ],
     credential: credentials.data?.map((each) => ({
       id: each.id,
