@@ -12,7 +12,7 @@
 // - mutate_workspace writes a wiki page or a precedent inside the motor's transaction; other targets fail.
 // The effect policy narrows the gate with the same connection: its tool's class, an `approval` tool asks a person,
 // and a destination is only one the sector holds a credential for.
-import type { ActorRef, EffectClass, MemoryKind, SectorBudgetPort } from "@vanr/contract";
+import type { ActorRef, EffectClass, MemoryKind, SectorBudgetPort, SectorGrantMode } from "@vanr/contract";
 import { effectiveFilter } from "@vanr/engine/bases/view";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
@@ -29,7 +29,7 @@ import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { mcpFor, secretsSentBy } from "../integrations/connectors";
 import { redactToolOutput } from "../integrations/tools";
 import { REVIEWER_MODEL } from "../runtime/reviewer";
-import { sectorCredentials, sectorIn, sectorScope } from "../sectors";
+import { sectorCredentials, sectorIn, sectorScope, sectorStopped } from "../sectors";
 import { wikiTxWriter } from "../wiki-official";
 import {
   type AgentTaskPort,
@@ -57,7 +57,7 @@ async function sectorConnection(
   db: Db,
   where: { workspaceId: string; sectorId: string },
   service: string,
-): Promise<ConnectionRow | null> {
+): Promise<{ row: ConnectionRow; mode: SectorGrantMode } | null> {
   const picks = await sectorCredentials(db).candidates({ ...where, agentId: null, service });
   const pick = picks.find((c) => c.kind === "connection");
   if (!pick) return null;
@@ -71,7 +71,7 @@ async function sectorConnection(
         isNull(connections.revokedAt),
       ),
     );
-  return row ?? null;
+  return row ? { row, mode: pick.mode ?? "use" } : null;
 }
 
 const toolOf = (row: ConnectionRow, action: string) =>
@@ -87,8 +87,8 @@ function splitTool(tool: string): { service: string; action: string } | null {
 export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
   return {
     async classify({ workspaceId, sectorId, service, action }): Promise<EffectClass | null> {
-      const row = await sectorConnection(getDeps().db, { workspaceId, sectorId }, service);
-      const tool = row ? toolOf(row, action) : null;
+      const picked = await sectorConnection(getDeps().db, { workspaceId, sectorId }, service);
+      const tool = picked ? toolOf(picked.row, action) : null;
       if (!tool) return null;
       if (SENSITIVE_TOOL.test(tool.name)) return "K3";
       return tool.access === "read" ? "K0" : "K2";
@@ -100,8 +100,8 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
       if (tool.startsWith("workspace.")) return null;
       const parts = splitTool(tool);
       if (!parts) return null;
-      const row = await sectorConnection(getDeps().db, { workspaceId, sectorId }, parts.service);
-      return row && toolOf(row, parts.action)?.access === "approval" ? "ask" : null;
+      const picked = await sectorConnection(getDeps().db, { workspaceId, sectorId }, parts.service);
+      return picked && toolOf(picked.row, parts.action)?.access === "approval" ? "ask" : null;
     },
   };
 }
@@ -110,14 +110,17 @@ function connectorPort(getDeps: () => AppDeps): ConnectorActionPort {
   return {
     async execute(ctx) {
       const deps = getDeps();
-      const row = await sectorConnection(deps.db, ctx, ctx.service);
-      if (row?.status !== "active")
+      const picked = await sectorConnection(deps.db, ctx, ctx.service);
+      const row = picked?.row;
+      if (!picked || row?.status !== "active")
         throw new EffectNotSent(`The sector holds no active ${ctx.service} connection`);
       const tool = toolOf(row, ctx.action);
       if (!tool || tool.access === "off")
         throw new EffectNotSent(`${row.label}: "${ctx.action}" is off for this workspace`);
       if (tool.access === "read" && ctx.effect !== "K0")
         throw new EffectNotSent(`${row.label}: "${ctx.action}" only reads`);
+      if (picked.mode === "read" && (tool.access !== "read" || ctx.effect !== "K0"))
+        throw new EffectNotSent(`${row.label}: the sector grant only reads`);
       let client: Awaited<ReturnType<typeof mcpFor>>;
       try {
         client = await mcpFor(deps, row);
@@ -297,6 +300,21 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
     async check(ctx) {
       const deps = getDeps();
       const sectorIds = ctx.sectorIds.length ? ctx.sectorIds : [ctx.sectorId];
+      // Every consulted sector must be active (not paused or archived), while the calling process's own sector pays.
+      const callerBudget: SectorBudgetPort = {
+        status: (q) => budget.status(q),
+        async check(q) {
+          if (q.sectorId !== ctx.sectorId) {
+            const target = await budget.status({
+              workspaceId: q.workspaceId,
+              sectorId: q.sectorId,
+              at: q.at,
+            });
+            if (target.paused) return { ok: false, reason: "paused", status: target };
+          }
+          return budget.check({ ...q, sectorId: ctx.sectorId });
+        },
+      };
       const result = await runHeadlessVerificationDebate(deps.db, {
         workspaceId: ctx.workspaceId,
         seats: sectorIds.map((sectorId) => ({ sectorId, agentId: null })),
@@ -307,15 +325,22 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
         policyIds: [],
         at: deps.now(),
         estimateUsd: BUSINESS_CI_ESTIMATE_USD,
-        budget,
+        budget: callerBudget,
         async ask(call) {
           // A seat without its own agent speaks through the sector's Principal Agent on the product model.
           const speaker = await sectorAgent(deps.db, { ...ctx, sectorId: call.sectorId }, call.agentId).catch(
             () => null,
           );
           if (!speaker) return { ok: false, error: `No agent speaks for ${call.sectorName}` };
-          const sector = await sectorIn(deps.db, ctx.workspaceId, call.sectorId);
-          const scope = sector ? sectorScope(sector) : null;
+          if (call.sectorId !== ctx.sectorId) {
+            const consulted = await sectorIn(deps.db, ctx.workspaceId, call.sectorId);
+            if (!consulted || sectorStopped(consulted))
+              return { ok: false, error: `${call.sectorName} is paused or archived` };
+          }
+          const payer = await sectorIn(deps.db, ctx.workspaceId, ctx.sectorId);
+          if (!payer || sectorStopped(payer))
+            return { ok: false, error: "The calling sector is paused or archived" };
+          const scope = sectorScope(payer);
           const res = await deps.runtime.complete({
             agent: speaker,
             initiatedBy: personOf(ctx.actor),
@@ -325,9 +350,8 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
             source: "debate",
             model: REVIEWER_MODEL,
             ...(scope ? { scopes: [scope] } : {}),
-            // Only the run's own sector's seat links its run row to the process run (runs_process_run_sector_fk).
-            ...(call.sectorId === ctx.sectorId ? { processRunId: ctx.runId } : {}),
-            sectorId: call.sectorId,
+            processRunId: ctx.runId,
+            sectorId: ctx.sectorId,
           });
           return res.ok ? { ok: true, text: res.text } : { ok: false, error: res.error };
         },

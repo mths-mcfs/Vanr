@@ -6,7 +6,7 @@ import { can } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
-import { param, readJson, readQuery } from "../http";
+import { forbidden, param, readJson, readQuery } from "../http";
 import { sectorChanged } from "../realtime/signals";
 import {
   archiveSector,
@@ -159,8 +159,9 @@ export function registerSectors(app: Hono<AppEnv>) {
   });
 
   app.get(`${SECTOR}/members`, async (c) => {
-    const { sector } = await access(c);
-    return c.json({ members: (await membersOf(c.get("deps").db, sector)).map(toSectorMember) });
+    const a = await access(c);
+    if (!a.member) throw forbidden();
+    return c.json({ members: (await membersOf(c.get("deps").db, a.sector)).map(toSectorMember) });
   });
 
   app.put(`${SECTOR}/members/:userId`, async (c) => {
@@ -185,9 +186,10 @@ export function registerSectors(app: Hono<AppEnv>) {
   });
 
   app.get(`${SECTOR}/grants`, async (c) => {
-    const { sector } = await access(c);
+    const a = await access(c);
+    if (!a.member) throw forbidden();
     const { revoked } = readQuery(c, z.object({ revoked: z.enum(["0", "1"]).optional() }));
-    const rows = await grantsOf(c.get("deps").db, sector, { revoked: revoked === "1" });
+    const rows = await grantsOf(c.get("deps").db, a.sector, { revoked: revoked === "1" });
     return c.json({ grants: rows.map(toSectorGrant) });
   });
 

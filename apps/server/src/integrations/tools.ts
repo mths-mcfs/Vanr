@@ -621,8 +621,8 @@ async function candidatesOf(deps: AppDeps, agent: AgentRow) {
 
 type Candidate = Awaited<ReturnType<typeof candidatesOf>>[number];
 
-/** A connection the run may use, and whether the sector's grant is what lends it. */
-type CredentialPick = Candidate & { sectorOwned: boolean };
+/** A connection the run may use, and its sector grant's mode when the sector's grant is what lends it. */
+type CredentialPick = Candidate & { sectorGrantMode: "read" | "use" | "write" | null };
 
 /**
  * The connection each service's calls go out under (P10). In a sector's channel the sector's credential port picks
@@ -636,7 +636,7 @@ async function picksOf(
   candidates: readonly Candidate[],
 ): Promise<CredentialPick[]> {
   if (sectorId === null)
-    return credentialsFor(candidates, agent.id).map((c) => ({ ...c, sectorOwned: false }));
+    return credentialsFor(candidates, agent.id).map((c) => ({ ...c, sectorGrantMode: null }));
   const port = sectorCredentials(deps.db);
   const out: CredentialPick[] = [];
   for (const service of new Set(candidates.map((c) => c.key))) {
@@ -647,7 +647,7 @@ async function picksOf(
       service,
     });
     const conn = pick && candidates.find((c) => c.id === pick.id);
-    if (conn) out.push({ ...conn, sectorOwned: pick.owner === "sector" });
+    if (conn) out.push({ ...conn, sectorGrantMode: pick.owner === "sector" ? (pick.mode ?? "use") : null });
   }
   return out;
 }
@@ -665,8 +665,15 @@ function levelIn(
   channelId: string,
 ) {
   if (conn.status !== "active") return null;
-  // The sector's `use`/`write` grant lends the account; the tool's own access still decides what it may do.
-  const granted = conn.sectorOwned || conn.agentId === agent.id ? "write" : allow.connection(conn);
+  // A sector grant maps its own mode (`read` -> read-only, `use`/`write` -> write); the tool's access still applies.
+  const granted =
+    conn.sectorGrantMode !== null
+      ? conn.sectorGrantMode === "read"
+        ? "read"
+        : "write"
+      : conn.agentId === agent.id
+        ? "write"
+        : allow.connection(conn);
   const sameService = candidates.filter((c) => c.key === conn.key).map((c) => c.id);
   return effectiveLevel(granted, rules, channelId, sameService);
 }
@@ -716,7 +723,7 @@ export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAcces
   if (!(eff.level === "write" || (eff.level === "read" && now.access === "read")))
     return { ok: false, why: "off" };
   if (now.access !== use.access || (eff.ask && !use.asks)) return { ok: false, why: "changed" };
-  const { key: _, sectorOwned: __, ...row } = conn;
+  const { key: _, sectorGrantMode: __, ...row } = conn;
   return { ok: true, row };
 }
 
@@ -741,7 +748,7 @@ export async function toolsFor(
   const candidates = await candidatesOf(deps, agent);
   for (const conn of await picksOf(deps, agent, where.channel.sectorId, candidates)) {
     const eff = levelIn(agent, conn, candidates, allow, rules, where.channel.id);
-    const { key: _, sectorOwned: __, ...row } = conn;
+    const { key: _, sectorGrantMode: __, ...row } = conn;
     if (eff)
       tools.push(...connectionTools(deps, agent, row, eff.level, taken, clients, allow.denied, eff.ask));
   }

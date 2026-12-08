@@ -12,9 +12,20 @@ import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { type Person, seedWorkspace } from "./seed";
 import { seedAgent } from "./tool-run";
 
-const { dbDatabases, dbRows, dbTables, dbViews, knowledgePages, processes, processRuns, processRunSteps } =
-  schema;
-const { processVersions, sectorGrants, sectors } = schema;
+const {
+  agents,
+  connections,
+  dbDatabases,
+  dbRows,
+  dbTables,
+  dbViews,
+  decisionItems,
+  knowledgePages,
+  processes,
+  processRuns,
+  processRunSteps,
+} = schema;
+const { processVersions, runs, sectorGrants, sectors, usageLines } = schema;
 
 let server: RunningServer;
 let motor: ProcessMotor;
@@ -253,5 +264,136 @@ describe("agent_task (A9)", () => {
     expect(prompt).toBeDefined();
     expect(prompt?.match(/<\/data/gi)).toHaveLength(1);
     expect(prompt?.trimEnd().endsWith("</data>")).toBe(true);
+  });
+});
+
+describe("cross-sector debate_check billing (C0-D4)", () => {
+  test("consulting another active sector bills the calling sector and refuses paused sectors", async () => {
+    const { db } = server.deps;
+    const legalId = newId("sec");
+    // Legal has a tiny cap that cannot fund a model call, proving Sales (the caller) pays for every seat.
+    await db.insert(sectors).values({
+      id: legalId,
+      workspaceId,
+      name: "Legal",
+      slug: `legal-${++n}`,
+      budgetPerMonthUsd: 0.000001,
+    });
+    const principal = await seedAgent(server, workspaceId, ana, { name: `Principal${++n}` });
+    await db.update(agents).set({ isPrimary: true }).where(eq(agents.id, principal.id));
+    await db.insert(sectorGrants).values([
+      {
+        id: newId("sgr"),
+        workspaceId,
+        sectorId,
+        resourceKind: "agent",
+        resourceId: principal.id,
+        mode: "use",
+      },
+      {
+        id: newId("sgr"),
+        workspaceId,
+        sectorId: legalId,
+        resourceKind: "agent",
+        resourceId: principal.id,
+        mode: "use",
+      },
+    ]);
+    const step = {
+      kind: "debate_check",
+      config: { question: "May Sales grant a 15% discount?", sectorIds: [sectorId, legalId] },
+    };
+    const active = await runStep(step);
+    const runId = active.run?.id;
+    if (!runId) throw new Error("no run");
+    // Both seats ran through the real runtime and ledger, billed to Sales (Legal's $0.000001 cap was untouched).
+    const billedRuns = await db.select().from(runs).where(eq(runs.processRunId, runId));
+    expect(billedRuns.length).toBeGreaterThanOrEqual(2);
+    expect(billedRuns.every((r) => r.sectorId === sectorId)).toBe(true);
+    const legalRuns = await db.select().from(runs).where(eq(runs.sectorId, legalId));
+    expect(legalRuns).toEqual([]);
+    const legalLines = await db.select().from(usageLines).where(eq(usageLines.sectorId, legalId));
+    expect(legalLines).toEqual([]);
+    const salesLines = await db
+      .select()
+      .from(usageLines)
+      .where(and(eq(usageLines.sectorId, sectorId), eq(usageLines.source, "debate")));
+    expect(salesLines.length).toBeGreaterThanOrEqual(2);
+
+    // Pausing Legal refuses the cross-sector consultation before calling Legal's model.
+    await db.update(sectors).set({ status: "paused", pausedAt: new Date() }).where(eq(sectors.id, legalId));
+    const beforeCount = prompts.length;
+    const paused = await runStep(step);
+    expect(paused.run?.status).toBe("failed");
+    expect(paused.run?.errorCode).toBe("debate.blocked");
+    expect(prompts.length).toBe(beforeCount);
+  });
+});
+
+describe("connector_action read-only sector grant (C0-D3)", () => {
+  test("a read-only sector connection grant refuses write actions even after approval", async () => {
+    const { db } = server.deps;
+    const connId = newId("conn");
+    await db.insert(connections).values({
+      id: connId,
+      workspaceId,
+      connector: "linear",
+      label: "Read-only Linear",
+      authKind: "none",
+      status: "active",
+      serverUrl: "https://mcp.linear.test/mcp",
+      secret: server.deps.sealer.seal(JSON.stringify({ token: "tok" })),
+      tools: [
+        {
+          name: "list_issues",
+          description: "List",
+          label: "",
+          access: "read",
+          proposedAccess: "read",
+          readOnlyHint: true,
+          inputSchema: {},
+          confirmed: true,
+        },
+        {
+          name: "create_issue",
+          description: "Create",
+          label: "",
+          access: "write",
+          proposedAccess: "write",
+          readOnlyHint: false,
+          inputSchema: {},
+          confirmed: true,
+        },
+      ],
+    });
+    await db.insert(sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId,
+      sectorId,
+      resourceKind: "connection",
+      resourceId: connId,
+      mode: "read",
+    });
+    const waiting = await runStep({
+      kind: "connector_action",
+      config: { service: "linear", action: "create_issue", effect: "K2", input: { title: "Blocked" } },
+    });
+    expect(waiting.run?.status).toBe("waiting");
+    const runId = waiting.run?.id;
+    if (!runId) throw new Error("no run");
+    const [decision] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, runId));
+    if (!decision) throw new Error("no decision");
+    const approved = await ana.browser.json(
+      `/api/v1/workspaces/${workspaceId}/decisions/${decision.id}/resolve`,
+      "POST",
+      { choice: "approve" },
+    );
+    expect(approved.status).toBe(200);
+    await motor.wake(runId, "decision");
+    await motor.idle();
+    const [afterRun] = await db.select().from(processRuns).where(eq(processRuns.id, runId));
+    const [afterStep] = await db.select().from(processRunSteps).where(eq(processRunSteps.runId, runId));
+    expect(afterRun?.status).toBe("failed");
+    expect(afterStep?.error).toContain("only reads");
   });
 });

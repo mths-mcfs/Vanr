@@ -181,6 +181,8 @@ export interface SectorAccess {
   sector: SectorRow;
   /** Workspace admin or owner. */
   admin: boolean;
+  /** A member or lead of the sector, or an admin. */
+  member: boolean;
   /** The sector's lead, or an admin. */
   manage: boolean;
 }
@@ -189,12 +191,12 @@ export async function sectorAccess(db: Db, me: WorkspaceMember, sectorId: string
   const sector = await sectorIn(db, me.workspaceId, sectorId);
   if (!sector) throw sectorNotFound();
   const admin = can(me.role, "configure");
-  if (admin) return { sector, admin, manage: true };
+  if (admin) return { sector, admin, member: true, manage: true };
   const [m] = await db
     .select({ role: sectorMembers.role })
     .from(sectorMembers)
     .where(and(eq(sectorMembers.sectorId, sector.id), eq(sectorMembers.userId, me.userId)));
-  return { sector, admin, manage: m?.role === "lead" };
+  return { sector, admin, member: m !== undefined, manage: m?.role === "lead" };
 }
 
 // ---- Writing ----
@@ -617,24 +619,29 @@ export function sectorCredentials(db: Db): SectorCredentialPort {
     service: string;
   }): Promise<CredentialCandidate[]> => {
     const { workspaceId, sectorId, agentId } = input;
-    let granted = new Set<string>();
+    let granted = new Map<string, SectorGrantMode>();
     if (sectorId !== null) {
       const sector = await sectorIn(db, workspaceId, sectorId);
       if (!sector || sectorStopped(sector)) return [];
       const grants = await db
-        .select({ kind: sectorGrants.resourceKind, id: sectorGrants.resourceId })
+        .select({ kind: sectorGrants.resourceKind, id: sectorGrants.resourceId, mode: sectorGrants.mode })
         .from(sectorGrants)
         .where(
           and(
             eq(sectorGrants.workspaceId, workspaceId),
             eq(sectorGrants.sectorId, sectorId),
             isNull(sectorGrants.revokedAt),
-            inArray(sectorGrants.mode, ["use", "write"]),
             inArray(sectorGrants.resourceKind, ["agent", "connection"]),
           ),
         );
-      if (agentId !== null && !grants.some((g) => g.kind === "agent" && g.id === agentId)) return [];
-      granted = new Set(grants.filter((g) => g.kind === "connection").map((g) => g.id));
+      if (
+        agentId !== null &&
+        !grants.some(
+          (g) => g.kind === "agent" && g.id === agentId && (g.mode === "use" || g.mode === "write"),
+        )
+      )
+        return [];
+      granted = new Map(grants.filter((g) => g.kind === "connection").map((g) => [g.id, g.mode]));
     }
     let allow: ReturnType<typeof allowance> | null = null;
     if (agentId !== null) {
@@ -656,14 +663,29 @@ export function sectorCredentials(db: Db): SectorCredentialPort {
       .map((r) => ({ ...r, sectorGranted: granted.has(r.id) }));
     return rankCredentials(rows, { agentId, sectorId })
       .filter((r) => r.status === "active" && (r.tier !== "workspace" || !!allow?.connection(r)))
-      .map((r) => ({ id: r.id, kind: "connection", label: r.label, owner: r.tier, service: input.service }));
+      .map((r) => {
+        const mode = r.tier === "sector" ? granted.get(r.id) : undefined;
+        return {
+          id: r.id,
+          kind: "connection",
+          label: r.label,
+          ...(mode ? { mode } : {}),
+          owner: r.tier,
+          service: input.service,
+        };
+      });
   };
   return {
     candidates,
     async revalidate({ workspaceId, sectorId, agentId, credential }) {
       if (credential.kind !== "connection") return false;
       const now = await candidates({ workspaceId, sectorId, agentId, service: credential.service });
-      return now.some((c) => c.id === credential.id && c.owner === credential.owner);
+      return now.some(
+        (c) =>
+          c.id === credential.id &&
+          c.owner === credential.owner &&
+          (!credential.mode || c.mode === credential.mode),
+      );
     },
   };
 }

@@ -65,7 +65,7 @@ export function browserSignals(deps: AppDeps): Subscriber {
       if (event.type === "knowledge.premise_challenged") {
         const watcherId = str(p.watcherId);
         if (watcherId)
-          premiseChallenged(deps, event.workspaceId, {
+          await premiseChallenged(deps, event.workspaceId, {
             watcherId,
             pageId: str(p.pageId),
             sectorId: event.sectorId,
@@ -75,7 +75,7 @@ export function browserSignals(deps: AppDeps): Subscriber {
       const runId = str(p.processRunId);
       const processId = str(p.processId);
       if (!runId || !processId) return;
-      processRunChanged(deps, event.workspaceId, {
+      await processRunChanged(deps, event.workspaceId, {
         processId,
         runId,
         sectorId: event.sectorId,

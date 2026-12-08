@@ -14,9 +14,9 @@ import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
-import { seedWorkspace } from "./seed";
+import { memberOf, seedWorkspace } from "./seed";
 
-const { decisionItems, domainEvents, knowledgePages, memories } = schema;
+const { decisionItems, domainEvents, knowledgePages, memories, sectorMembers } = schema;
 
 const TARGETS = [
   { name: "PGlite", postgres: false, engine: "local" },
@@ -29,21 +29,26 @@ for (const target of TARGETS) {
   describe.skipIf(skip)(skip ? `${target.name} (skipped: ${NO_POSTGRES})` : target.name, () => {
     let server: RunningServer;
     let owner: Awaited<ReturnType<typeof signedIn>>;
+    let insider: Awaited<ReturnType<typeof memberOf>>;
+    let outsider: Awaited<ReturnType<typeof memberOf>>;
     let workspaceId: string;
     let sectorId: string;
-    const published: RealtimeEvent[] = [];
+    const published: { target: string; event: RealtimeEvent }[] = [];
     const api = (path: string) => `/api/v1/workspaces/${workspaceId}${path}`;
-    const sent = (type: string, key: string, value: string) =>
-      published.some((e) => e.type === type && e[key] === value);
+    const eventsFor = (type: string, key: string, value: string) =>
+      published.filter((p) => p.event.type === type && p.event[key] === value);
+    const sent = (type: string, key: string, value: string) => eventsFor(type, key, value).length > 0;
 
     beforeAll(async () => {
       const env: Record<string, string> = target.postgres
         ? { DATABASE_URL: await testDatabaseUrl(target.engine === "dbos" ? "wiring_dbos" : "wiring") }
         : {};
       server = await startTestServer({ env, engine: target.engine });
-      server.deps.hub.onPublish((_target, event) => published.push(event));
+      server.deps.hub.onPublish((t, event) => published.push({ target: t, event }));
       owner = await signedIn(server, "Ana", `ana.${target.engine}@example.com`);
       ({ workspaceId } = await seedWorkspace(server, owner));
+      insider = await memberOf(server, workspaceId, "Bia", `bia.${target.engine}@example.com`);
+      outsider = await memberOf(server, workspaceId, "Caio", `caio.${target.engine}@example.com`);
     }, SERVER_TEST_MS * 2);
 
     afterAll(async () => {
@@ -63,8 +68,13 @@ for (const target of TARGETS) {
         const created = await owner.browser.json(api("/sectors"), "POST", { name: "Sales" });
         expect(created.status).toBe(201);
         sectorId = (await body(created)).sector.id;
-        // The write tells the workspace's browsers, by id only.
-        expect(sent("sector.updated", "sectorId", sectorId)).toBe(true);
+        await server.deps.db
+          .insert(sectorMembers)
+          .values({ workspaceId, sectorId, userId: insider.user.id, role: "member" });
+        // Sector directory changes go to the workspace (C0-D2).
+        expect(eventsFor("sector.updated", "sectorId", sectorId).map((p) => p.target)).toContain(
+          `workspace:${workspaceId}`,
+        );
       },
       SERVER_TEST_MS,
     );
@@ -89,6 +99,14 @@ for (const target of TARGETS) {
           return row?.status === "delivered";
         });
         expect(sent("knowledge.premise_challenged", "watcherId", "watcher_wiring")).toBe(true);
+        // Sector-owned watcher signals reach only workspace admins and sector members, never outsiders (C0-D2).
+        const watcherRecipients = eventsFor("knowledge.premise_challenged", "watcherId", "watcher_wiring");
+        expect(watcherRecipients.map((p) => p.target).sort()).toEqual(
+          [`user:${workspaceId}:${owner.user.id}`, `user:${workspaceId}:${insider.user.id}`].sort(),
+        );
+        expect(watcherRecipients.some((p) => p.target === `user:${workspaceId}:${outsider.user.id}`)).toBe(
+          false,
+        );
       },
       SERVER_TEST_MS,
     );
@@ -141,6 +159,10 @@ for (const target of TARGETS) {
           .where(and(eq(memories.sectorId, sectorId), eq(memories.source, "precedent")));
         expect(precedents.map((m) => m.text)).toEqual(["Discounts up to 15% are fine for leads."]);
         expect(sent("decision.updated", "decisionId", item.id)).toBe(true);
+        const decisionRecipients = eventsFor("decision.updated", "decisionId", item.id);
+        expect(decisionRecipients.map((p) => p.target).sort()).toEqual(
+          [`user:${workspaceId}:${owner.user.id}`, `user:${workspaceId}:${insider.user.id}`].sort(),
+        );
       },
       SERVER_TEST_MS,
     );
@@ -222,6 +244,17 @@ for (const target of TARGETS) {
           expect(launched.status).toBe(201);
         }
         expect((await owner.browser.fetch(api("/sectors"))).status).toBe(200);
+        const procRecipients = eventsFor("process.updated", "processId", processId);
+        expect(procRecipients.length).toBeGreaterThan(0);
+        expect(procRecipients.every((p) => p.target.startsWith(`user:${workspaceId}:`))).toBe(true);
+        expect(procRecipients.some((p) => p.target === `user:${workspaceId}:${outsider.user.id}`)).toBe(
+          false,
+        );
+        expect(procRecipients.some((p) => p.target === `user:${workspaceId}:${insider.user.id}`)).toBe(true);
+        const runRecipients = eventsFor("process.run_updated", "processId", processId);
+        expect(runRecipients.length).toBeGreaterThan(0);
+        expect(runRecipients.every((p) => p.target.startsWith(`user:${workspaceId}:`))).toBe(true);
+        expect(runRecipients.some((p) => p.target === `user:${workspaceId}:${outsider.user.id}`)).toBe(false);
       },
       SERVER_TEST_MS,
     );

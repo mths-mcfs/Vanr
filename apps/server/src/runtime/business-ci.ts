@@ -19,7 +19,6 @@ import type { ToolContext } from "./tools";
 /** Verdicts by policy hash, shared by every run of this server: a key names the model, the policies and the action. */
 const cache = new BusinessCIReviewCache();
 
-const FACT_KEY = /^[a-z][a-z0-9_]{0,63}$/;
 const FACT_NAME = /^[a-z][a-z0-9_.]{0,63}$/;
 const FACT_DEPTH = 4;
 
@@ -34,10 +33,9 @@ const plain = (v: unknown): v is Record<string, unknown> =>
 export function factsOf(input: unknown, prefix = "", depth = 1, out: Record<string, number> = {}) {
   if (!plain(input)) return out;
   for (const [k, v] of Object.entries(input)) {
-    if (!FACT_KEY.test(k)) continue;
+    if (!k || k.includes(".")) continue;
     const name = `${prefix}${k}`;
-    if (!FACT_NAME.test(name)) continue;
-    if (typeof v === "number" && Number.isFinite(v)) out[name] = v;
+    if (typeof v === "number" && Number.isFinite(v) && FACT_NAME.test(name)) out[name] = v;
     else if (plain(v) && depth < FACT_DEPTH) factsOf(v, `${name}.`, depth + 1, out);
   }
   return out;

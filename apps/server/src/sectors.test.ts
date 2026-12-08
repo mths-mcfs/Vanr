@@ -228,9 +228,13 @@ describe("sectors: routes and access", () => {
       (await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${caio.id}`, { role: "member" })).status,
     ).toBe(404);
     expect(recheckedUsers).toEqual([]);
+    // Non-members of the sector cannot read its members or grants (C0-D5).
+    expect((await call(bia, "GET", `${ws}/sectors/${s.id}/members`)).status).toBe(403);
+    expect((await call(ana, "GET", `${ws}/sectors/${s.id}/members`)).status).toBe(200);
     await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
     expect(recheckedUsers).toEqual([{ workspaceId: ws, userId: bia.id }]);
     const list = await call(bia, "GET", `${ws}/sectors/${s.id}/members`);
+    expect(list.status).toBe(200);
     expect(list.json.members.map((m: { userId: string }) => m.userId)).toEqual([bia.id]);
     expect((await call(ana, "DELETE", `${ws}/sectors/${s.id}/members/${bia.id}`)).status).toBe(204);
     expect(recheckedUsers).toEqual([
@@ -261,7 +265,12 @@ describe("sectors: routes and access", () => {
     expect((await grant("runner_folder", "rn_missing:/srv")).status).toBe(404);
     const revoked = await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${made.json.grant.id}`);
     expect(revoked.json.grant.revokedAt).toBe(at.toISOString());
+    // Non-members cannot read a sector's grants; admins and sector members can (C0-D5).
+    expect((await call(bia, "GET", `${ws}/sectors/${s.id}/grants`)).status).toBe(403);
+    expect((await call(ana, "GET", `${ws}/sectors/${s.id}/grants`)).status).toBe(200);
+    await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
     const live = await call(bia, "GET", `${ws}/sectors/${s.id}/grants`);
+    expect(live.status).toBe(200);
     expect(live.json.grants.map((g: { resourceId: string }) => g.resourceId)).toEqual([lia]);
     expect((await call(bia, "GET", `${ws}/sectors/${s.id}/grants?revoked=1`)).json.grants).toHaveLength(2);
     // Granted again after the revoke.
