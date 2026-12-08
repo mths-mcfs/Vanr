@@ -1189,6 +1189,48 @@ jobs:
       - run: bun test apps/server/test/post-bots-wiring.test.ts
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      # The post-bots modules joined: a waiting run's decision resolved twice at once writes one page, one precedent
+      # and one wake, and the run resumes once; role and sector member changes, decisions and reservations at the
+      # sector's cap never deadlock nor overspend; and a sector's pause leaves no run launched after it.
+      - run: bun test apps/server/test/post-bots-joined-locks.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      - name: The forced joined tests fail without the locks
+        run: |
+          set +e
+          bun test apps/server/test/post-bots-joined-locks.test.ts --test-name-pattern forced > forced-joined.log 2>&1
+          status=$?
+          cat forced-joined.log
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the forced joined tests passed without the locks"
+            exit 1
+          fi
+          for broken in LOCK_WAIT_TIMEOUT CONNECTION_CLOSED "Unhandled error" "timed out"; do
+            if grep -aqF "$broken" forced-joined.log; then
+              echo "::error::the forced joined tests broke ($broken) instead of failing on their outcome"
+              exit 1
+            fi
+          done
+          set -- joined-decision-wake joined-pause-reserve joined-pause-launch
+          for label in "$@"; do
+            if ! grep -aqF "LOCK_OUTCOME_MISMATCH($label)" forced-joined.log; then
+              echo "::error::the forced $label test did not fail on its outcome without the lock"
+              exit 1
+            fi
+          done
+          failed=$(grep -a '^(fail) ' forced-joined.log | sed -E 's/^\(fail\) //; s/ \[[0-9.]+m?s\]$//' | sort -u)
+          if printf '%s\n' "$failed" | grep -qv forced; then
+            echo "::error::a test outside the forced ones failed without the locks: $failed"
+            exit 1
+          fi
+          count=$(printf '%s\n' "$failed" | grep -c .)
+          if [ "$count" -ne "$#" ]; then
+            echo "::error::$count distinct forced tests failed without the locks, expected $#"
+            exit 1
+          fi
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+          VANR_TEST_DROP_LOCKS: "1"
 
   sandbox:
     # The runner's real sandbox (bubblewrap + socat): the attack tests of the isolation of the agent's
@@ -1215,9 +1257,11 @@ jobs:
       # validate-run: the validator's own bubblewrap (no network, no Unix socket, read-only snapshot) next to
       # normal srt work; staging: promote with competing edits, interruptions and a killed process.
       # sector-scope: one sector's folders, browser profile, CLI state and secrets stay out of another's.
+      # post-bots-sandbox-stress: validators, promotions and sandboxed work of several sectors all at once.
       - run: >-
           bun test apps/runner/src/sandbox.test.ts apps/runner/src/cli-state.test.ts apps/runner/src/net-mode.test.ts
           apps/runner/src/validate-run.test.ts apps/runner/src/staging.test.ts apps/runner/src/sector-scope.test.ts
+          apps/runner/src/post-bots-sandbox-stress.test.ts
           --reporter=junit --reporter-outfile=sandbox-junit.xml
         env:
           # Makes the test fail if any real srt test would be skipped.
