@@ -87,6 +87,12 @@ async function fetchCandidateDecisions(
   return { items, truncated };
 }
 
+/** A debate that names a sector besides the item's: only an admin settles it, as the server decides. */
+export const namesOtherSector = (item: Pick<DecisionItem, "kind" | "payload" | "sectorId">) =>
+  item.kind === "cross_sector_debate" &&
+  Array.isArray(item.payload.sectors) &&
+  item.payload.sectors.some((id) => id !== item.sectorId);
+
 /** Keeps only the open non-approval items this viewer may actually resolve. */
 export function resolvableDecisions(
   items: readonly DecisionItem[],
@@ -95,7 +101,8 @@ export function resolvableDecisions(
 ): DecisionItem[] {
   return items.filter(
     (item) =>
-      item.kind !== "action_approval" && (admin || (item.sectorId !== null && ledSectors.has(item.sectorId))),
+      item.kind !== "action_approval" &&
+      (admin || (item.sectorId !== null && ledSectors.has(item.sectorId) && !namesOtherSector(item))),
   );
 }
 

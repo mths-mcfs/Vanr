@@ -6,8 +6,10 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import type { CompleteInput } from "../src/context";
+import { resolveDecision } from "../src/decisions/service";
 import type { ProcessMotor } from "../src/processes/motor";
 import type { RunningServer } from "../src/server";
+import { wikiTxWriter } from "../src/wiki-official";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { type Person, seedWorkspace } from "./seed";
 import { seedAgent } from "./tool-run";
@@ -395,5 +397,155 @@ describe("connector_action read-only sector grant (C0-D3)", () => {
     const [afterStep] = await db.select().from(processRunSteps).where(eq(processRunSteps.runId, runId));
     expect(afterRun?.status).toBe("failed");
     expect(afterStep?.error).toContain("only reads");
+  });
+});
+
+describe("business_ci on the server's evaluator (S2)", () => {
+  test("a gap answered with a text-only policy is checked by the model on it; a model's block fails the run", async () => {
+    const { db } = server.deps;
+    const ops = newId("sec");
+    await db.insert(sectors).values({ id: ops, workspaceId, name: "Ops", slug: `ops-${++n}` });
+    const [primary] = await db
+      .select()
+      .from(agents)
+      .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true)));
+    const principal = primary ?? (await seedAgent(server, workspaceId, ana, { name: `Principal${++n}` }));
+    await db.update(agents).set({ isPrimary: true }).where(eq(agents.id, principal.id));
+    await db.insert(sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId,
+      sectorId: ops,
+      resourceKind: "agent",
+      resourceId: principal.id,
+      mode: "use",
+    });
+    const base = newId("wiki");
+    await db.insert(knowledgePages).values({
+      id: base,
+      workspaceId,
+      sectorId: ops,
+      slug: `refunds-${n}`,
+      title: "Refunds",
+      body: "Refunds follow the receipt.",
+      updatedBy: by(),
+      docKind: "policy",
+      docStatus: "official",
+    });
+    // Only the reviewer's model is fake: it decides on what the prompt shows it.
+    const reviews: string[] = [];
+    const complete = server.deps.runtime.complete;
+    server.deps.runtime.complete = async (input: CompleteInput) => {
+      if (input.source !== "review") return complete(input);
+      reviews.push(input.prompt);
+      const cited = [...input.prompt.matchAll(/wiki_[a-z0-9]+/g)].map((m) => m[0]);
+      const answer = input.prompt.includes("without a receipt")
+        ? { outcome: "blocked", reason: "Refunds need the receipt", citations: [base] }
+        : input.prompt.includes("Refunds abroad need a manager")
+          ? { outcome: "approved", reason: "The new policy covers it", citations: [...new Set(cited)] }
+          : { outcome: "gap_criterion", reason: "No policy covers refunds abroad", citations: [] };
+      return { ok: true, text: JSON.stringify(answer), runId: "run_review" };
+    };
+    try {
+      const launch = async (action: string, policyPageIds = [base]) => {
+        const processId = newId("proc");
+        await db.insert(processes).values({
+          id: processId,
+          workspaceId,
+          sectorId: ops,
+          name: `P${++n}`,
+          status: "active",
+          version: 1,
+        });
+        await db.insert(processVersions).values({
+          id: newId("pver"),
+          workspaceId,
+          processId,
+          n: 1,
+          spec: {
+            version: 1,
+            name: `P${n}`,
+            triggers: [{ kind: "manual" }],
+            entry: "ci",
+            steps: [
+              { id: "ci", title: "CI", kind: "business_ci", config: { action, policyPageIds } },
+              { id: "pay", title: "Pay", kind: "deterministic_code", config: { source: '{"paid":true}' } },
+            ],
+            edges: [{ from: "ci", to: "pay" }],
+          },
+          specHash: "0",
+          author: by(),
+        });
+        const launched = await motor.launch({
+          workspaceId,
+          processId,
+          input: {},
+          startedBy: by(),
+          trigger: "manual",
+        });
+        if (!launched.ok) throw new Error(`launch: ${launched.reason}`);
+        return launched.run.id;
+      };
+      const runOf = async (id: string) =>
+        (await db.select().from(processRuns).where(eq(processRuns.id, id)))[0];
+      const settled = async (id: string, status: string) => {
+        for (let i = 0; i < 500 && (await runOf(id))?.status !== status; i++) await Bun.sleep(10);
+        return runOf(id);
+      };
+
+      // (a) The reviewer finds no policy for refunds abroad: the step waits on a gap.
+      const id = await launch("Refund an order shipped abroad");
+      expect((await settled(id, "waiting"))?.status).toBe("waiting");
+      const [gap] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, id));
+      if (!gap) throw new Error("no gap");
+      const me = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+      const noMemory = {
+        writePrecedent: async (): Promise<never> => {
+          throw new Error("no precedent here");
+        },
+      };
+      // The person approves and writes the missing rule as a text-only policy, as the queue's form does.
+      const resolved = await resolveDecision(
+        server.deps,
+        { wiki: wikiTxWriter(server.deps), memory: noMemory },
+        me,
+        gap.id,
+        {
+          outcome: "resolved",
+          choice: "approve",
+          note: null,
+          wiki: {
+            pageId: null,
+            title: "Refunds abroad",
+            body: "Refunds abroad need a manager.",
+            docKind: "policy",
+          },
+        },
+      );
+      const written = await pageRow(resolved.resolution?.wikiPageId ?? "");
+      expect(written).toMatchObject({
+        docKind: "policy",
+        docStatus: "official",
+        sectorId: ops,
+        policySpec: null,
+      });
+      await motor.wake(id, "decision");
+      expect((await settled(id, "succeeded"))?.status).toBe("succeeded");
+      expect(reviews.at(-1)).toContain("Refunds abroad need a manager.");
+
+      // (c) A named page that isn't an official policy is a gap before any model call.
+      const before = reviews.length;
+      const gone = await launch("Refund a gift card", [base, "wiki_gone"]);
+      expect((await settled(gone, "waiting"))?.status).toBe("waiting");
+      expect(reviews.length).toBe(before);
+
+      // (b) The reviewer blocks: the run fails closed, nothing is queued.
+      const blocked = await launch("Refund an order without a receipt");
+      expect(await settled(blocked, "failed")).toMatchObject({ errorCode: "business_ci.blocked" });
+      expect(await db.select().from(decisionItems).where(eq(decisionItems.processRunId, blocked))).toEqual(
+        [],
+      );
+    } finally {
+      server.deps.runtime.complete = complete;
+    }
   });
 });

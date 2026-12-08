@@ -227,7 +227,15 @@ export interface EvidenceLookup {
 /** The semantic stage of Business CI. Without one, the deterministic stage decides and text-only policies fail closed. */
 export interface BusinessCiPort {
   evaluate(
-    ctx: StepContext & { action: string; policyPageIds: string[]; evidence?: EvidenceLookup },
+    ctx: StepContext & {
+      action: string;
+      policyPageIds: string[];
+      evidence?: EvidenceLookup;
+      /** The effects the check gates, as the gate sees them (none: the check gates nothing). */
+      calls?: readonly GateCall[];
+      /** The step's model profile; null: the reviewer's. */
+      model?: ProcessStep["model"] | null;
+    },
   ): Promise<CiVerdict>;
 }
 
@@ -1458,18 +1466,20 @@ async function ciVerdict(
   risk: RiskTracker,
   evidence: EvidenceLookup | null,
 ): Promise<CiVerdict> {
+  // The policies run on the effects this check gates, as the gate will see them.
+  const calls = await Promise.all(
+    gatedEffects(spec, step.id).map(async (s) => effectCall(s, await effectContextFor(deps, cfg, run, s))),
+  );
   const port = cfg.executors.businessCi;
   if (port)
     return port.evaluate({
       ...ctx,
       action: step.config.action,
       policyPageIds: step.config.policyPageIds,
+      calls,
+      model: step.model ?? null,
       ...(evidence ? { evidence } : {}),
     });
-  // The policies run on the effects this check gates, as the gate will see them.
-  const calls = await Promise.all(
-    gatedEffects(spec, step.id).map(async (s) => effectCall(s, await effectContextFor(deps, cfg, run, s))),
-  );
   const scope = { workspaceId: run.workspaceId, sectorId: run.sectorId };
   return businessCiVerdict(
     step,

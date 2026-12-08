@@ -370,6 +370,37 @@ describe("who answers", () => {
     expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
   });
 
+  test("a debate naming another sector: the calling sector's lead reads it without the form, an admin answers", async () => {
+    const lead = {
+      sectorId: "sec_print",
+      userId: "usr_iris",
+      role: "lead" as const,
+      createdAt: "2026-11-01T00:00:00Z",
+    };
+    const { app } = await openItem("dec_debate", {
+      as: "usr_iris",
+      setup: ({ state }) => state.members.push(lead),
+    });
+    expect(
+      await screen.findByText("Only the sector's leads and workspace admins decide this."),
+    ).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Decide" }) === null).toBe(true);
+    cleanup();
+    // The same debate kept to the lead's own sector is theirs to answer.
+    await openItem("dec_debate", {
+      as: "usr_iris",
+      setup: ({ state }) => {
+        state.members.push(lead);
+        const debate = state.items.find((each) => each.id === "dec_debate");
+        if (debate) debate.payload = { ...debate.payload, sectors: ["sec_print"] };
+      },
+    });
+    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
+    cleanup();
+    await openItem("dec_debate");
+    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
+  });
+
   test("a lead of the item's sector answers it", async () => {
     await openItem("dec_gap", {
       as: "usr_iris",
