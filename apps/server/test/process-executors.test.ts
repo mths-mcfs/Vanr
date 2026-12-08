@@ -15,6 +15,7 @@ import { type Person, principalIn, seedWorkspace } from "./seed";
 import { seedAgent } from "./tool-run";
 
 const {
+  agents,
   connections,
   dbDatabases,
   dbRows,
