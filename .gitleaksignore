@@ -4,3 +4,5 @@ e4b78f929ffbbb3cd6278d864c8e657854f58804:apps/server/test/connectors.test.ts:gen
 9bbfa2969f6a7387b519d9aeff9a14dc55bd5222:apps/web/src/areas/control/cards/cards.test.tsx:generic-api-key:214
 # Fake secret from the evaluator's masking test (code-eval.test.ts), renamed to a non-secret value in the next commit.
 863cfb303d78d0c662dfa14f60d0875768957ad5:apps/runner/src/code-eval.test.ts:generic-api-key:20
+# Fake sentinel prefix from the runner sandbox stress test (post-bots-sandbox-stress.test.ts), renamed to a non-secret value in the next commit.
+526f46361d98e9c9e2078ec592fb1d52e6933e9c:apps/runner/src/post-bots-sandbox-stress.test.ts:generic-api-key:55

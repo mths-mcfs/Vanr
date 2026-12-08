@@ -4,7 +4,7 @@
 // domain-events-lock, routines-process) cover one lock at a time; these cover what only holds when they run together:
 //
 // - A waiting run's decision resolved by two people at once writes one wiki page, one precedent and one wake intent,
-//   and the bus wakes the run once.
+//   and the bus wakes the run once, on the local motor and on the DBOS-backed one.
 // - Role changes, sector member changes, decisions writing pages and precedents, and reservations at the sector's
 //   monthly cap, all at once: no deadlock, the cap is never overspent and the counter matches the ledger.
 // - A sector's pause racing launches that domain events trigger: a run committed before the pause, or none at all.
@@ -76,10 +76,17 @@ interface World {
   sectorId: string;
 }
 
-/** A server on its own database (the local motor and the bus running), a workspace and a sector capped at $10. */
-async function withWorld(prefix: string, run: (w: World) => Promise<void>) {
+/**
+ * A server on its own database (the motor, local unless `engine` says `dbos`, and the bus running), a workspace and
+ * a sector capped at $10.
+ */
+async function withWorld(
+  prefix: string,
+  run: (w: World) => Promise<void>,
+  opts: { engine?: "dbos" | "local" } = {},
+) {
   const url = await testDatabaseUrl(prefix);
-  const server = await startTestServer({ env: { DATABASE_URL: url } });
+  const server = await startTestServer({ env: { DATABASE_URL: url }, engine: opts.engine ?? "local" });
   const admin = postgres(url, { max: 1, onnotice: () => {} });
   try {
     const ana = await signedIn(server, "Ana", `ana@${prefix.replaceAll("_", "-")}.test`);
@@ -91,8 +98,11 @@ async function withWorld(prefix: string, run: (w: World) => Promise<void>) {
     const me: WorkspaceMember = { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" };
     await run({ server, admin, ana, me, sectorId });
   } finally {
-    await server.stop();
-    await admin.end({ timeout: 5 });
+    try {
+      await server.stop();
+    } finally {
+      await admin.end({ timeout: 5 });
+    }
   }
 }
 
@@ -319,6 +329,42 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             return rows.length === 1 && rows[0]?.status === "delivered";
           });
         });
+      },
+      TEST_MS,
+    );
+
+    test(
+      "two people resolve a waiting run's decision at once on the DBOS motor: one wins, the DBOS workflow resumes the run once and it finishes",
+      async () => {
+        await withWorld(
+          "jl_dbos",
+          async (w) => {
+            expect(w.server.deps.processes?.kind).toBe("dbos");
+            expect(w.server.deps.processes?.live).toBe(true);
+            const processId = await published(w, ASK);
+            const { runId, itemId } = await waitingRun(w, processId);
+            const ports = realPorts(w.server.deps);
+            const results = await Promise.all(
+              ["A", "B"].map((side) =>
+                settled(side, resolveDecision(w.server.deps, ports, w.me, itemId, answer(side))),
+              ),
+            );
+            expect(results.map((r) => r.split(":")[1]).sort()).toEqual(["409", "resolved"]);
+            const winner = results.find((r) => r.endsWith(":resolved"))?.split(":")[0] ?? "";
+            expect(await written(w, processId)).toEqual({
+              pages: [`Refund rule ${winner}`],
+              precedents: [`Refunded 80 (${winner})`],
+              wakes: 1,
+            });
+            expect(await resumedOnce(w, runId)).toEqual({
+              status: "succeeded",
+              steps: ["ask:succeeded", "done:succeeded"],
+            });
+            const run = await runOf(w.server.deps.db, runId);
+            expect({ wait: run.wait, errorCode: run.errorCode }).toEqual({ wait: null, errorCode: null });
+          },
+          { engine: "dbos" },
+        );
       },
       TEST_MS,
     );
@@ -691,15 +737,16 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           const EVENTS = 12;
           const executions = () =>
             db.select().from(routineExecutions).where(eq(routineExecutions.routineId, routine.id));
-          // Half the events go out first; the pause comes as soon as the first of them fires, with the rest of
-          // their launches in flight. The other half goes out after the pause committed.
+          // Half the events go out first; the pause comes as soon as the first of them has launched a run, with the
+          // rest of their launches in flight. The other half goes out after the pause committed.
           const before = Promise.all(Array.from({ length: EVENTS / 2 }, (_, i) => emit(i)));
-          await until("the first fire", async () => (await executions()).length > 0);
+          await until("the first launch", async () => (await runCount()) > 0);
           const access = await sectorAccess(db, w.me, w.sectorId);
           await pauseSector(db, access, { by: w.me.userId, reason: "kill switch", at: new Date() });
           // A launch that read the sector before the pause committed held its row: the pause waited for it. So
           // every run that will ever exist is here now.
           const atPause = await runCount();
+          expect(atPause).toBeGreaterThanOrEqual(1);
           await before;
           await Promise.all(Array.from({ length: EVENTS / 2 }, (_, i) => emit(EVENTS / 2 + i)));
           // A paused sector's routines take no event, so the events after the pause fire nothing at all.
