@@ -38,6 +38,7 @@ import {
 import { ShortcutsDialog } from "./ShortcutsDialog.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 import { TabBar } from "./TabBar.tsx";
+import { OPEN_DECISIONS, waitingDecisions } from "./waiting.ts";
 
 const FloatingRunPanel = lazy(() => import("./FloatingRunPanel.tsx"));
 
@@ -187,6 +188,12 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   });
   const overview = useApiQuery("getOverview", scope, { staleTime: OVERVIEW_FRESH_MS });
   const notices = useApiQuery("listNotificationCounts", scope, { staleTime: OVERVIEW_FRESH_MS });
+  // The decision events refetch the queue on their own (the client's table).
+  const decisions = useApiQuery(
+    "listDecisions",
+    { workspaceId, query: OPEN_DECISIONS },
+    { staleTime: OVERVIEW_FRESH_MS },
+  );
   // The client's table leaves these overview updates to the shell.
   useInvalidateOn("approval.requested", { method: "getOverview", args: scope });
   useInvalidateOn("approval.resolved", { method: "getOverview", args: scope });
@@ -287,15 +294,17 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
       workspace={workspace}
       counts={{
         notifications: notices.isError ? "failed" : notices.isPending ? "loading" : notices.data.badge,
-        approvals: overview.isError
-          ? "failed"
-          : overview.isPending
-            ? "loading"
-            : overview.data.myApprovalQueue,
+        decisions:
+          overview.isError || decisions.isError
+            ? "failed"
+            : overview.isPending || decisions.isPending
+              ? "loading"
+              : waitingDecisions(overview.data.myApprovalQueue, decisions.data),
       }}
       onRetryCounts={() => {
         void notices.refetch();
         void overview.refetch();
+        void decisions.refetch();
       }}
       collapsed={docked && hidden}
       onSearch={togglePalette}

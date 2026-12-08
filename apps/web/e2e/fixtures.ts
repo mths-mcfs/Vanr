@@ -37,12 +37,20 @@ import controlEn from "../src/messages/control/en.ts";
 import controlPt from "../src/messages/control/pt-BR.ts";
 import debatesEn from "../src/messages/debates/en.ts";
 import debatesPt from "../src/messages/debates/pt-BR.ts";
+import decisionsEn from "../src/messages/decisions/en.ts";
+import decisionsPt from "../src/messages/decisions/pt-BR.ts";
+import deskEn from "../src/messages/desk/en.ts";
+import deskPt from "../src/messages/desk/pt-BR.ts";
 import errorsEn from "../src/messages/errors/en.ts";
 import errorsPt from "../src/messages/errors/pt-BR.ts";
 import filesEn from "../src/messages/files/en.ts";
 import filesPt from "../src/messages/files/pt-BR.ts";
 import inboxEn from "../src/messages/inbox/en.ts";
 import inboxPt from "../src/messages/inbox/pt-BR.ts";
+import processesEn from "../src/messages/processes/en.ts";
+import processesPt from "../src/messages/processes/pt-BR.ts";
+import sectorsEn from "../src/messages/sectors/en.ts";
+import sectorsPt from "../src/messages/sectors/pt-BR.ts";
 import settingsEn from "../src/messages/settings/en.ts";
 import settingsPt from "../src/messages/settings/pt-BR.ts";
 import shellEn from "../src/messages/shell/en.ts";
@@ -64,11 +72,15 @@ const CATALOGS = {
     common: commonEn,
     control: controlEn,
     debates: debatesEn,
+    decisions: decisionsEn,
+    desk: deskEn,
     errors: errorsEn,
     files: filesEn,
     shell: shellEn,
     settings: settingsEn,
     inbox: inboxEn,
+    processes: processesEn,
+    sectors: sectorsEn,
     wiki: wikiEn,
     work: workEn,
   },
@@ -79,11 +91,15 @@ const CATALOGS = {
     common: commonPt,
     control: controlPt,
     debates: debatesPt,
+    decisions: decisionsPt,
+    desk: deskPt,
     errors: errorsPt,
     files: filesPt,
     shell: shellPt,
     settings: settingsPt,
     inbox: inboxPt,
+    processes: processesPt,
+    sectors: sectorsPt,
     wiki: wikiPt,
     work: workPt,
   },

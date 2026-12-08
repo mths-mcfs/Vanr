@@ -156,9 +156,10 @@ const base: AppNotification = {
 describe("where a notice leads", () => {
   const ws = "workspace_birchwood";
   test("each source to its screen", () => {
-    expect(destinationOf({ ...base, kind: "approval", source: { approvalId: "a" } }, ws)?.route).toBe(
-      "approvals",
-    );
+    expect(destinationOf({ ...base, kind: "approval", source: { approvalId: "a" } }, ws)).toEqual({
+      route: "decisions",
+      params: { workspaceId: ws },
+    });
     expect(destinationOf({ ...base, source: { debateId: "d" } }, ws)).toEqual({
       route: "debate",
       params: { workspaceId: ws, debateId: "d" },

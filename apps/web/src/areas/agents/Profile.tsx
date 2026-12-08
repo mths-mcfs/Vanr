@@ -414,7 +414,7 @@ function Overview({
       </Section>
       <Section title={t("overview.forYou")}>
         {agent.queuedApprovals > 0 && (
-          <AppLink className="app-link" route="approvals" params={{ workspaceId }}>
+          <AppLink className="app-link" route="decisions" params={{ workspaceId }}>
             {t("overview.approvals", { count: agent.queuedApprovals })}
           </AppLink>
         )}

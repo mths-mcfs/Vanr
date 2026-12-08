@@ -101,7 +101,7 @@ describe("signing out ends the generation", () => {
 
   test("after signing out nothing is left in the cache, and no call of the workspace leaves", async () => {
     const app = await renderApp({ path: HOME, signedInAs: "usr_ana" });
-    await screen.findByText(/2 approvals are waiting for you/);
+    await screen.findByText(/2 decisions are waiting for you/);
     await app.user.click(screen.getByRole("button", { name: "Ana Beatriz Souza, account menu" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Sign out" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
@@ -157,7 +157,7 @@ describe("two tabs of one browser", () => {
 
   test("someone else signing in from the other tab: this one drops the first person's data and drafts", async () => {
     const app = await renderApp({ path: HOME, signedInAs: "usr_ana" });
-    await screen.findByText(/2 approvals are waiting for you/);
+    await screen.findByText(/2 decisions are waiting for you/);
     app.runtime.drafts.write("note", "Ana's half sentence");
     await act(() => app.runtime.router.navigate({ to: "/onboarding" }));
     await app.user.type(await screen.findByLabelText("Workspace name"), "Private workspace");
@@ -178,7 +178,7 @@ describe("two tabs of one browser", () => {
     expect(screen.getByLabelText<HTMLTextAreaElement>("What does this team do?").value).toBe("");
     await act(() => app.runtime.router.navigate({ to: HOME }));
     await screen.findByRole("button", { name: "Jonas Lind, account menu" });
-    await waitFor(() => expect(screen.queryByText(/approvals are waiting for you/)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/decisions are waiting for you/)).toBeNull());
   });
 });
 

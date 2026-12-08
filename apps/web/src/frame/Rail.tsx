@@ -1,4 +1,4 @@
-// The rail: the workspace, its six places, how the interface looks and the person. Always on screen
+// The rail: the workspace, its eight places, how the interface looks and the person. Always on screen
 // beside the content; on a narrow window it opens with the list, in the drawer.
 import { useApiQuery } from "@vanr/client/react";
 import type { Me, WorkspaceSummary } from "@vanr/contract";
@@ -197,7 +197,9 @@ export function Rail({ me, workspace, counts, focusContent }: RailProps) {
               children: (
                 <>
                   <Icon icon={icon} />
-                  {count > 0 && <span className="rail__dot" data-decision={id === "control" || undefined} />}
+                  {count > 0 && (
+                    <span className="rail__dot" data-decision={id === "decisions" || undefined} />
+                  )}
                 </>
               ),
             };

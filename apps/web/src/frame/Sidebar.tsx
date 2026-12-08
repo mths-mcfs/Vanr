@@ -103,7 +103,7 @@ export function Sidebar({
           home: countOf("notifications"),
           chat: unread,
           desk: deskUnread,
-          control: countOf("approvals"),
+          decisions: countOf("decisions"),
         }}
         focusContent={focusContent}
       />
