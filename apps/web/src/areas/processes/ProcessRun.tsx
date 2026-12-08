@@ -1,6 +1,6 @@
 // One run of a process: how it started and where it stands, what it was given and what it gave back, then each
 // step in order with how long it took and what it made, and the decision a waiting step is waiting on. A run that
-// has not ended can be canceled; a paused one can go on.
+// has not ended can be canceled and a paused one asked to go on, by a lead of its sector or a workspace admin.
 import { type KeyPrefix, useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { ProcessRun, ProcessRunStep } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog } from "@vanr/ui";
@@ -9,7 +9,15 @@ import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { WouldDoTable } from "./Simulate.tsx";
-import { JsonView, RunState, runOpen, useDateTime, useDuration, useOutcome } from "./shared.tsx";
+import {
+  JsonView,
+  RunState,
+  runOpen,
+  useDateTime,
+  useDuration,
+  useManagedSectors,
+  useOutcome,
+} from "./shared.tsx";
 import { STEP_KINDS } from "./spec.ts";
 
 export function ProcessRunScreen() {
@@ -45,6 +53,7 @@ function RunView({
   const cancel = useApiMutation("cancelProcessRun", { invalidates: reads });
   const resume = useApiMutation("resumeProcessRun", { invalidates: reads });
   const [canceling, setCanceling] = useState(false);
+  const access = useManagedSectors(workspaceId, query.data === undefined ? [] : [query.data.sectorId]);
   useDocumentTitle(t("run.name", { id: runId }));
 
   if (query.isPending) return <ScreenLoading />;
@@ -61,6 +70,7 @@ function RunView({
       </div>
     );
   const run = query.data;
+  const manage = access.manages(run.sectorId);
 
   return (
     <div className="page page--wide processes processes--run">
@@ -82,7 +92,7 @@ function RunView({
           </p>
         </div>
         <div className="processes__actions" role="toolbar" aria-label={t("run.actions")}>
-          {run.status === "paused" && (
+          {manage && run.status === "paused" && (
             <Button
               variant="primary"
               loading={resume.isPending}
@@ -96,7 +106,7 @@ function RunView({
               {t("run.resume")}
             </Button>
           )}
-          {runOpen(run.status) && (
+          {manage && runOpen(run.status) && (
             <Button variant="danger" onClick={() => setCanceling(true)}>
               {t("run.cancel")}
             </Button>

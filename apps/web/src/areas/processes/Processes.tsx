@@ -1,5 +1,6 @@
 // The workspace's processes: the live ones or the archived ones, narrowed to a sector or by words. Each row says
-// its sector, its state and the version runs start with. A new process starts blank or from plain words.
+// its sector, its state and the version runs start with. A new process starts blank or from plain words, offered
+// only to a person who manages a sector.
 import { useApiQuery } from "@vanr/client/react";
 import type { Process } from "@vanr/contract";
 import { Button, EmptyState, Field, Input, Tabs, TabsList, TabsTrigger } from "@vanr/ui";
@@ -10,7 +11,7 @@ import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { NAME_MAX, NewProcessDialog } from "./NewProcess.tsx";
-import { ProcessState, useSectors } from "./shared.tsx";
+import { ProcessState, useManagedSectors, useSectors } from "./shared.tsx";
 
 const SHELVES = ["live", "archived"] as const;
 type Shelf = (typeof SHELVES)[number];
@@ -25,6 +26,11 @@ function ProcessesView({ workspaceId }: { workspaceId: string }) {
   const shell = useMessages("shell");
   const id = useId();
   const sectors = useSectors(workspaceId);
+  const access = useManagedSectors(
+    workspaceId,
+    sectors.live.map((sector) => sector.id),
+  );
+  const mayCreate = sectors.live.some((sector) => access.manages(sector.id));
   const [shelf, setShelf] = useState<Shelf>("live");
   const [sectorId, setSectorId] = useState("");
   const [text, setText] = useState("");
@@ -38,11 +44,11 @@ function ProcessesView({ workspaceId }: { workspaceId: string }) {
     },
   });
 
-  const start = (
+  const start = mayCreate ? (
     <Button variant="primary" icon={<Plus size={16} />} onClick={() => setCreating(true)}>
       {t("list.new")}
     </Button>
-  );
+  ) : undefined;
   const needle = text.trim().toLocaleLowerCase();
   const matches = (process: Process) =>
     needle === "" ||
@@ -131,7 +137,7 @@ function ProcessesView({ workspaceId }: { workspaceId: string }) {
           ))}
         </ul>
       )}
-      {creating && (
+      {creating && mayCreate && (
         <NewProcessDialog
           workspaceId={workspaceId}
           sectorId={sectorId === "" ? undefined : sectorId}

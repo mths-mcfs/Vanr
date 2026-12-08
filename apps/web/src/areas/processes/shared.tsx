@@ -1,12 +1,20 @@
 // What the process screens share: the reads a change makes stale, the state badges of a process and a run, the
-// text of a spec issue, a JSON object typed in a box, and the sectors by name.
-import { useQueryClient } from "@tanstack/react-query";
-import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
-import type { Process, ProcessRunStatus, ProcessStatus } from "@vanr/contract";
+// text of a spec issue, a JSON object typed in a box, the sectors by name and which of them the person manages.
+import { useQueries, useQueryClient } from "@tanstack/react-query";
+import {
+  type KeyPrefix,
+  prefixKey,
+  queryKey,
+  shouldRetry,
+  useApiQuery,
+  useVanrClient,
+} from "@vanr/client/react";
+import { can, type Process, type ProcessRunStatus, type ProcessStatus } from "@vanr/contract";
 import { Chip, StatusBadge, useToast, type WorkStatus } from "@vanr/ui";
 import { useCallback, useMemo } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
+import { useSession } from "../../session/react.tsx";
 import type { ProcessSpec, ProcessSpecIssue } from "./spec.ts";
 
 /** The reads a change to one process makes stale. */
@@ -42,14 +50,55 @@ export function useOutcome(workspaceId: string, processId: string) {
   };
 }
 
-/** The sectors of the workspace, and a sector's name by id. */
+/** The sectors of the workspace, a sector by id and its name. */
 export function useSectors(workspaceId: string) {
   const query = useApiQuery("listSectors", { workspaceId });
   return useMemo(() => {
     const live = (query.data ?? []).filter((sector) => sector.archivedAt === null);
-    const names = new Map((query.data ?? []).map((sector) => [sector.id, sector.name]));
-    return { live, name: (id: string) => names.get(id) ?? id, query };
+    const byId = new Map((query.data ?? []).map((sector) => [sector.id, sector]));
+    return {
+      live,
+      sector: (id: string) => byId.get(id),
+      name: (id: string) => byId.get(id)?.name ?? id,
+      query,
+    };
   }, [query]);
+}
+
+/**
+ * Which sectors' processes the signed-in person may change: all of them for a workspace admin, else the sectors
+ * they lead, the server's own rule (`sectorProcessAccess`). The server decides every write; this only hides the
+ * controls that would be refused. A sector whose members cannot be read counts as not managed.
+ */
+export function useManagedSectors(workspaceId: string, sectorIds: readonly string[]) {
+  const { me } = useSession();
+  const client = useVanrClient();
+  const userId = me?.user.id ?? "";
+  const role = me?.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? "member";
+  const admin = can(role, "configure");
+  const leads = useQueries({
+    queries: (admin ? [] : sectorIds).map((sectorId) => {
+      const args = { workspaceId, sectorId };
+      return {
+        queryKey: queryKey(client, "listSectorMembers", args),
+        queryFn: ({ signal }: { signal: AbortSignal }) => client.call("listSectorMembers", args, { signal }),
+        retry: shouldRetry,
+      };
+    }),
+  });
+  const led = new Set<string>();
+  let settled = true;
+  (admin ? [] : sectorIds).forEach((sectorId, index) => {
+    const read = leads[index];
+    if (read?.isPending) settled = false;
+    if (read?.data?.some((member) => member.userId === userId && member.role === "lead")) led.add(sectorId);
+  });
+  return {
+    admin,
+    /** Whether every membership needed has been read. */
+    settled,
+    manages: (sectorId: string) => admin || led.has(sectorId),
+  };
 }
 
 export function ProcessState({ process }: { process: Pick<Process, "status"> }) {

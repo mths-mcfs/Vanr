@@ -4,7 +4,14 @@
 //   const server = newServer();
 //   const fake = withProcesses(server);
 //   await renderApp({ path: "/workspace/workspace_birchwood/processes", signedInAs: "usr_ana", server });
-import type { Process, ProcessRun, ProcessRunStep, ProcessVersion, Sector } from "@vanr/contract";
+import type {
+  Process,
+  ProcessRun,
+  ProcessRunStep,
+  ProcessVersion,
+  Sector,
+  SectorMember,
+} from "@vanr/contract";
 import { validateProcessSpec } from "@vanr/engine/process-spec";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import type { ProcessSpec } from "./spec.ts";
@@ -126,6 +133,11 @@ type Answer = { status: number; body: unknown };
 
 export class FakeProcesses {
   sectors: Sector[] = [sector("sec_finance", "Finance"), sector("sec_ops", "Operations")];
+  /** Tomas leads Finance and Iris is a plain member of it; the owner Ana manages every sector as an admin. */
+  members: SectorMember[] = [
+    { createdAt: AT, role: "lead", sectorId: "sec_finance", userId: "usr_tomas" },
+    { createdAt: AT, role: "member", sectorId: "sec_finance", userId: "usr_iris" },
+  ];
   processes: Process[] = [
     process("prc_invoices", "Pay supplier invoices", {
       version: 2,
@@ -241,6 +253,11 @@ export class FakeProcesses {
     if (verb === "GET" && path === "/sectors") {
       route("listSectors");
       return ok({ sectors: this.sectors });
+    }
+    const membersMatch = /^\/sectors\/([^/]+)\/members$/.exec(path);
+    if (verb === "GET" && membersMatch !== null) {
+      route("listSectorMembers");
+      return ok({ members: this.members.filter((each) => each.sectorId === membersMatch[1]) });
     }
     if (verb === "GET" && path === "/processes") {
       route("listProcesses");

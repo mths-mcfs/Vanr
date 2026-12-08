@@ -90,6 +90,23 @@ describe("the spec on the canvas and back", () => {
     expect(back.issues).toEqual([]);
   });
 
+  test("a card removed and brought back by Undo comes back as its whole step, with the entry and its arrows", () => {
+    const spec = invoiceSpec();
+    const graph = specToGraph(spec, card);
+    const removed = graphToSpec(
+      spec,
+      graph.nodes.filter((node) => node.id !== "check"),
+      graph.edges.filter((edge) => edge.source !== "check"),
+      make,
+    ).spec;
+    expect(removed.steps.map((step) => step.id)).toEqual(["approve", "pay"]);
+    expect(removed.entry).toBe("approve");
+    // Undo hands back the graph from before the removal, each card with the data it was drawn with.
+    const back = graphToSpec(removed, graph.nodes, graph.edges, make);
+    expect(back.issues).toEqual([]);
+    expect(back.spec).toEqual(spec);
+  });
+
   test("an arrow to a card that is gone, or a card of no known kind, is dropped instead of breaking the spec", () => {
     const spec = invoiceSpec();
     const graph = specToGraph(spec, card);

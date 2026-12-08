@@ -1,5 +1,6 @@
 // The dry run: the server walks the saved draft or a published version with an input and, for each decision it
-// meets, the answer the person picks. Nothing is written, called or sent; the dialog shows each step as it would
+// meets, the answer the person picks. The decisions offered are the walked spec's own, the saved draft's and not
+// the working copy's, so an answer always reaches the step it was typed for. Nothing is written, called or sent; the dialog shows each step as it would
 // go, the gates' decisions and every write the run would make.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process, ProcessVersion } from "@vanr/contract";
@@ -45,18 +46,28 @@ export function readSimulation(simulation: {
   };
 }
 
+/** The answers typed so far, by step id; a step id is never read off the object's prototype. */
+export type Answers = ReadonlyMap<string, string>;
+
+/** The answers to send: the ones typed for the spec's decisions, trimmed, none left empty. */
+export function givenAnswers(spec: ProcessSpec | null, answers: Answers): Record<string, string> {
+  const given: Record<string, string> = Object.create(null);
+  for (const step of spec === null ? [] : decisionSteps(spec)) {
+    const answer = answers.get(step.id)?.trim() ?? "";
+    if (answer !== "") given[step.id] = answer;
+  }
+  return { ...given };
+}
+
 export function SimulateDialog({
   workspaceId,
   process,
-  draft,
   versions,
   dirty,
   onClose,
 }: {
   workspaceId: string;
   process: Process;
-  /** The working copy: its decision steps are the ones a draft run meets. */
-  draft: ProcessSpec | null;
   versions: readonly ProcessVersion[];
   dirty: boolean;
   onClose: () => void;
@@ -70,7 +81,7 @@ export function SimulateDialog({
     hasDraft || process.version === null ? "draft" : String(process.version),
   );
   const [input, setInput] = useState("{}");
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [answers, setAnswers] = useState<Answers>(() => new Map());
   const run = useApiMutation("simulateProcess");
   const version = source === "draft" ? null : source;
   const pinned = useApiQuery(
@@ -78,19 +89,15 @@ export function SimulateDialog({
     version === null ? undefined : { workspaceId, processId: process.id, n: version },
     { enabled: version !== null },
   );
-  const spec = version === null ? draft : readSpec(pinned.data?.spec);
+  // The saved draft is what the server walks; the working copy may have renamed or added decisions since.
+  const spec = readSpec(version === null ? process.draftSpec : pinned.data?.spec);
   const decisions = spec === null ? [] : decisionSteps(spec);
   const parsed = readJsonObject(input);
   const result = run.data === undefined ? null : readSimulation(run.data);
 
   const simulate = () => {
     if (!parsed.ok) return;
-    const given = Object.fromEntries(
-      decisions.flatMap((step) => {
-        const answer = answers[step.id]?.trim() ?? "";
-        return answer === "" ? [] : [[step.id, answer]];
-      }),
-    );
+    const given = givenAnswers(spec, answers);
     run.mutate({
       workspaceId,
       processId: process.id,
@@ -158,9 +165,12 @@ export function SimulateDialog({
               {decisions.map((step) => (
                 <Field key={step.id} label={step.title || step.id}>
                   <Input
-                    value={answers[step.id] ?? ""}
+                    value={answers.get(step.id) ?? ""}
                     placeholder={t("sim.answers.default")}
-                    onChange={(event) => setAnswers((all) => ({ ...all, [step.id]: event.target.value }))}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      setAnswers((all) => new Map(all).set(step.id, value));
+                    }}
                   />
                 </Field>
               ))}

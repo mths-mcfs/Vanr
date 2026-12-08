@@ -47,6 +47,7 @@ export function DocumentMode({
   spec,
   issues,
   focus,
+  drafting,
   onChange,
 }: {
   workspaceId: string;
@@ -55,6 +56,8 @@ export function DocumentMode({
   issues: readonly ProcessSpecIssue[];
   /** A step to bring into view, e.g. picked on the canvas. */
   focus: string | null;
+  /** Whether the person may ask the drafter for steps: only one who may change the process. */
+  drafting: boolean;
   onChange: (spec: ProcessSpec) => void;
 }) {
   const t = useMessages("processes");
@@ -94,16 +97,18 @@ export function DocumentMode({
             onChange(description === "" ? rest : { ...spec, description });
           }}
         />
-        <details className="processes__inline-drafter">
-          <summary>{t("doc.drafter")}</summary>
-          <p className="page__muted">{t("doc.drafter.hint")}</p>
-          <Drafter
-            workspaceId={workspaceId}
-            sectorId={sectorId}
-            keepLabel={t("doc.drafter.replace")}
-            onKeep={replaceWithDraft}
-          />
-        </details>
+        {drafting && (
+          <details className="processes__inline-drafter">
+            <summary>{t("doc.drafter")}</summary>
+            <p className="page__muted">{t("doc.drafter.hint")}</p>
+            <Drafter
+              workspaceId={workspaceId}
+              sectorId={sectorId}
+              keepLabel={t("doc.drafter.replace")}
+              onKeep={replaceWithDraft}
+            />
+          </details>
+        )}
       </section>
 
       <section className="processes__card" aria-label={t("doc.triggers")}>
@@ -374,7 +379,8 @@ function Transitions({
       ) : (
         <ul className="processes__plain" aria-label={t("doc.next.list", { step: from })}>
           {outgoing.map(({ edge, index }) => (
-            <li key={`${edge.to}:${edge.when ?? ""}:${index}`} className="processes__row">
+            // Keyed by the edge's place and target, never by its label: typing a label must keep the field.
+            <li key={`${index}:${edge.to}`} className="processes__row">
               <span className="processes__arrow">→ {name(edge.to)}</span>
               <Input
                 size="sm"

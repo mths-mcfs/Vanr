@@ -1,9 +1,11 @@
 // Publishing a draft as the next version, with an optional note, and starting a run of the published version
 // with an input, live or as a dry run, optionally with a key that keeps a repeat from starting a second run.
+// A publish that saves first goes on only while its dialog is still open: closing it while the save is under
+// way leaves the draft saved and unpublished.
 import { useApiMutation } from "@vanr/client/react";
 import type { Process, ProcessRunMode } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Field, Input, Radio, RadioGroup, Textarea } from "@vanr/ui";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { processKeys, readJsonObject, useOutcome } from "./shared.tsx";
@@ -32,11 +34,24 @@ export function PublishDialog({
     invalidates: () => processKeys(workspaceId, process.id),
   });
   const next = (process.version ?? 0) + 1;
+  // Set once the dialog is closed or gone: a save still under way then publishes nothing.
+  const closed = useRef(false);
+  useEffect(() => {
+    closed.current = false;
+    return () => {
+      closed.current = true;
+    };
+  }, []);
+  const close = (published: boolean) => {
+    closed.current = true;
+    onClose(published);
+  };
 
   const confirm = async () => {
     if (saveFirst !== null) {
       setSaving(true);
       const saved = await saveFirst();
+      if (closed.current) return;
       setSaving(false);
       if (!saved) return;
     }
@@ -45,21 +60,21 @@ export function PublishDialog({
       {
         onSuccess: (result) => {
           outcome.done(t("publish.done", { n: result.version.n }));
-          onClose(true);
+          close(true);
         },
       },
     );
   };
 
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose(false)}>
+    <Dialog open onOpenChange={(open) => !open && close(false)}>
       <DialogContent
         title={t("publish.title", { n: next })}
         description={t("publish.intro")}
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button onClick={() => onClose(false)}>{common("action.cancel")}</Button>
+            <Button onClick={() => close(false)}>{common("action.cancel")}</Button>
             <Button variant="primary" loading={saving || publish.isPending} onClick={() => void confirm()}>
               {saveFirst === null ? t("publish.confirm") : t("publish.saveAndConfirm")}
             </Button>

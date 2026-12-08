@@ -1,5 +1,7 @@
 // The versions of a process, newest first. Picking one shows who published it, why and what it holds; it can be
-// opened into the editor as the working copy, or restored, which publishes it again as the next version.
+// opened into the editor as the working copy, or restored, which publishes it again as the next version, puts
+// the saved draft away and makes the restored spec the editor's. Only a person who may change the process
+// opens or restores one.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process, ProcessVersion } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Field, Textarea } from "@vanr/ui";
@@ -12,13 +14,22 @@ export function VersionsPanel({
   workspaceId,
   process,
   versions,
+  changeable,
+  dirty,
   onOpen,
+  onRestored,
 }: {
   workspaceId: string;
   process: Process;
   versions: readonly ProcessVersion[];
+  /** Whether the person may change the process: a lead or an admin, while it is not archived. */
+  changeable: boolean;
+  /** Whether the working copy has changes not saved, which a restore replaces. */
+  dirty: boolean;
   /** Makes a version's spec the working copy. */
   onOpen: (spec: ProcessSpec, n: number) => void;
+  /** A version was restored: its spec is now what runs use, with no draft over it. */
+  onRestored: (spec: ProcessSpec) => void;
 }) {
   const t = useMessages("processes");
   const id = useId();
@@ -81,21 +92,29 @@ export function VersionsPanel({
             </>
           )}
           <div className="processes__row">
-            <Button disabled={spec === null} onClick={() => spec !== null && onOpen(spec, detail.n)}>
+            <Button
+              disabled={!changeable || spec === null}
+              onClick={() => spec !== null && onOpen(spec, detail.n)}
+            >
               {t("versions.open")}
             </Button>
-            <Button disabled={detail.n === process.version} onClick={() => setRestoring(true)}>
+            <Button
+              disabled={!changeable || spec === null || detail.n === process.version}
+              onClick={() => setRestoring(true)}
+            >
               {t("versions.restore")}
             </Button>
           </div>
         </article>
       )}
-      {restoring && detail !== undefined && (
+      {restoring && detail !== undefined && spec !== null && (
         <RestoreDialog
           workspaceId={workspaceId}
           process={process}
           n={detail.n}
+          dirty={dirty}
           onClose={() => setRestoring(false)}
+          onRestored={() => onRestored(spec)}
         />
       )}
     </section>
@@ -106,12 +125,16 @@ function RestoreDialog({
   workspaceId,
   process,
   n,
+  dirty,
   onClose,
+  onRestored,
 }: {
   workspaceId: string;
   process: Process;
   n: number;
+  dirty: boolean;
   onClose: () => void;
+  onRestored: () => void;
 }) {
   const t = useMessages("processes");
   const common = useMessages("common");
@@ -143,6 +166,7 @@ function RestoreDialog({
                   {
                     onSuccess: (result) => {
                       outcome.done(t("restore.done", { n, next: result.version.n }));
+                      onRestored();
                       onClose();
                     },
                   },
@@ -154,6 +178,7 @@ function RestoreDialog({
           </>
         }
       >
+        {dirty && <Callout tone="warning">{t("restore.unsaved")}</Callout>}
         <Field label={t("publish.note")} hint={t("publish.note.hint")}>
           <Textarea rows={3} maxLength={500} value={note} onChange={(event) => setNote(event.target.value)} />
         </Field>

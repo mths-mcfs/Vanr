@@ -1,6 +1,7 @@
 // The drafter: a person says in plain words what the process does and the server drafts a spec from it. Nothing
 // is saved here; the draft, what it still lacks and the server's summary are shown, and the caller decides
-// whether to keep it.
+// whether to keep it. A draft belongs to the sector it was drafted for: its Bases and policy pages are that
+// sector's, so picking another sector puts it away.
 import { useApiMutation } from "@vanr/client/react";
 import { Button, Callout, Field, Textarea } from "@vanr/ui";
 import { Sparkles } from "lucide-react";
@@ -11,6 +12,8 @@ import { IssueList, useSpecSummary } from "./shared.tsx";
 import { type ProcessSpec, type ProcessSpecIssue, readSpec } from "./spec.ts";
 
 export type Draft = {
+  /** The sector the draft was made for. */
+  sectorId: string;
   spec: ProcessSpec;
   issues: ProcessSpecIssue[];
   summary: string;
@@ -49,6 +52,9 @@ export function Drafter({
   const [malformed, setMalformed] = useState(false);
   const run = useApiMutation("createProcessDraft");
 
+  // A draft made for another sector than the one picked now is not offered.
+  const shown = draft !== null && draft.sectorId === sectorId ? draft : null;
+
   const ask = () => {
     if (sectorId === undefined || description.trim() === "") return;
     setDraft(null);
@@ -70,7 +76,7 @@ export function Drafter({
             setMalformed(true);
             return;
           }
-          setDraft({ spec, issues: result.issues, summary: result.summary, source: result.source });
+          setDraft({ sectorId, spec, issues: result.issues, summary: result.summary, source: result.source });
         },
       },
     );
@@ -120,27 +126,27 @@ export function Drafter({
           {t("drafter.malformed")}
         </Callout>
       )}
-      {draft !== null && (
+      {shown !== null && (
         <section className="processes__draft" aria-label={t("drafter.result")}>
-          <p className="processes__draft-name">{draft.spec.name}</p>
-          <p className="page__muted">{draft.summary}</p>
+          <p className="processes__draft-name">{shown.spec.name}</p>
+          <p className="page__muted">{shown.summary}</p>
           <p className="processes__meta">
-            {summarize(draft.spec)} · {t(`drafter.source.${draft.source}`)}
+            {summarize(shown.spec)} · {t(`drafter.source.${shown.source}`)}
           </p>
           <ol className="processes__draft-steps" aria-label={t("drafter.steps")}>
-            {draft.spec.steps.map((step) => (
+            {shown.spec.steps.map((step) => (
               <li key={step.id}>
                 <span>{step.title}</span> <span className="processes__kind">{t(`kind.${step.kind}`)}</span>
               </li>
             ))}
           </ol>
-          {draft.issues.length > 0 ? (
-            <IssueList issues={draft.issues} label={t("drafter.issues")} />
+          {shown.issues.length > 0 ? (
+            <IssueList issues={shown.issues} label={t("drafter.issues")} />
           ) : (
             <p className="processes__ok">{t("drafter.ready")}</p>
           )}
           <div className="processes__row">
-            <Button variant="primary" onClick={() => onKeep(draft, description.trim())}>
+            <Button variant="primary" onClick={() => onKeep(shown, description.trim())}>
               {keepLabel}
             </Button>
           </div>

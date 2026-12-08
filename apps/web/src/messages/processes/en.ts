@@ -34,7 +34,8 @@ export default {
   "new.title": "New process",
   "new.intro": "A process belongs to one sector and starts as a draft. Nothing runs until you publish it.",
   "new.sector": "Sector",
-  "new.noSectors": "There is no sector to put a process in. Create a sector first.",
+  "new.noSectors":
+    "There is no sector you can put a process in. A workspace admin or a sector's lead makes its processes.",
   "new.name": "Name",
   "new.name.optional": "Optional: the draft brings a name of its own.",
   "new.way": "How to start",
@@ -97,6 +98,13 @@ export default {
   "count.edges": { one: "{count} link", other: "{count} links" },
 
   "process.failed": "The process could not be loaded",
+  "process.versionFailed": "Version {n} of the process could not be loaded",
+  "process.readOnly":
+    "You can read this process. Only the sector's leads and workspace admins change or run it.",
+  "process.archivedNote":
+    "This process is archived: you can read it, its versions and its runs, but not change or run it.",
+  "process.sectorPaused": "The {sector} sector is paused: no run of this process starts until it is resumed.",
+  "process.sectorArchived": "The {sector} sector is archived: no run of this process starts.",
   "process.crumbs": "Where you are",
   "process.actions": "Process actions",
   "process.unsaved": "unsaved changes",
@@ -113,6 +121,9 @@ export default {
   "process.unreadable":
     "The saved draft is not a process the editor can read. It is open in the code view: fix it there.",
   "process.opened": "Version {n} is open as the working copy. Save it to make it the draft.",
+  "open.title": "Replace your unsaved changes?",
+  "open.body": "Opening version {n} replaces the changes you have not saved. They cannot be brought back.",
+  "open.confirm": "Open version {n}",
   "process.issues": "What keeps it from being published",
   "process.issueCount": {
     one: "{count} thing keeps it from being published",
@@ -297,12 +308,15 @@ export default {
   "versions.restore": "Restore",
   "restore.title": "Restore version {n}",
   "restore.intro":
-    "Version {n} is published again as version {next}. Its runs and the versions after it stay.",
+    "Version {n} is published again as version {next}, and the saved draft is put away. Its runs and the versions after it stay.",
   "restore.confirm": "Restore",
   "restore.done": "Version {n} restored as version {next}",
+  "restore.unsaved":
+    "The editor then shows the restored version: the changes you have not saved are dropped.",
 
   "archive.title": "Archive {name}?",
-  "archive.body": "No new runs start. Its versions and runs stay, and you can still read them.",
+  "archive.body":
+    "Runs still under way are canceled and no new run starts. Its versions and runs stay to read. This cannot be undone.",
   "archive.confirm": "Archive",
   "archive.done": "Process archived",
   "delete.title": "Delete {name}?",
@@ -343,7 +357,8 @@ export default {
   "run.cancel.body": "Steps not started are skipped. What finished steps did stays done.",
   "run.canceled": "Run canceled",
   "run.resume": "Resume run",
-  "run.resumed": "The run is going on",
+  "run.resumed":
+    "Asked the run to go on. It stays paused while its process or sector is paused or its budget is used up.",
   "run.status.queued": "Queued",
   "run.status.running": "Running",
   "run.status.waiting": "Waiting",
@@ -370,4 +385,18 @@ export default {
   "duration.min": { one: "{count} minute", other: "{count} minutes" },
   "duration.h": { one: "{count} hour", other: "{count} hours" },
   "duration.d": { one: "{count} day", other: "{count} days" },
+
+  "error.process.archived": "This process is archived: it can't be changed or run.",
+  "error.sector.archived": "This process's sector is archived.",
+  "error.process.invalid_spec": "The process still has problems to fix before this.",
+  "error.process.no_draft": "There is no saved draft to publish.",
+  "error.process.unchanged": "That is already the version in use.",
+  "error.process.not_published": "Publish the process first.",
+  "error.process.has_history": "This process has runs: archive it instead.",
+  "error.process.process_paused": "The process is paused: resume it first.",
+  "error.process.sector_paused": "The sector is paused: no run starts until it is resumed.",
+  "error.process.budget": "The sector's monthly budget is used up.",
+  "error.process.input_too_large": "The input is too large.",
+  "error.process.run_ended": "The run already ended.",
+  "error.process.run_not_paused": "The run is not paused.",
 } as const satisfies Catalog;

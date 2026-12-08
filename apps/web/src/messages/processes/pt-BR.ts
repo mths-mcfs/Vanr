@@ -33,7 +33,8 @@ export default {
   "new.title": "Novo processo",
   "new.intro": "Um processo pertence a um setor e começa como rascunho. Nada roda até você publicar.",
   "new.sector": "Setor",
-  "new.noSectors": "Não há setor onde pôr um processo. Crie um setor primeiro.",
+  "new.noSectors":
+    "Não há setor onde você possa pôr um processo. Quem cria os processos de um setor é um admin do espaço ou um líder do setor.",
   "new.name": "Nome",
   "new.name.optional": "Opcional: o rascunho já vem com um nome.",
   "new.way": "Como começar",
@@ -96,6 +97,14 @@ export default {
   "count.edges": { one: "{count} ligação", other: "{count} ligações" },
 
   "process.failed": "Não foi possível carregar o processo",
+  "process.versionFailed": "Não foi possível carregar a versão {n} do processo",
+  "process.readOnly":
+    "Você pode ler este processo. Só os líderes do setor e os admins do espaço o mudam ou rodam.",
+  "process.archivedNote":
+    "Este processo está arquivado: dá para ler ele, as versões e as execuções, mas não mudar nem rodar.",
+  "process.sectorPaused":
+    "O setor {sector} está pausado: nenhuma execução deste processo começa até ele voltar.",
+  "process.sectorArchived": "O setor {sector} está arquivado: nenhuma execução deste processo começa.",
   "process.crumbs": "Onde você está",
   "process.actions": "Ações do processo",
   "process.unsaved": "alterações não salvas",
@@ -112,6 +121,9 @@ export default {
   "process.unreadable":
     "O rascunho salvo não é um processo que o editor consiga ler. Ele está aberto no código: corrija lá.",
   "process.opened": "A versão {n} está aberta como cópia de trabalho. Salve para torná-la o rascunho.",
+  "open.title": "Trocar as alterações não salvas?",
+  "open.body": "Abrir a versão {n} troca as alterações que você não salvou. Não dá para recuperá-las.",
+  "open.confirm": "Abrir a versão {n}",
   "process.issues": "O que impede a publicação",
   "process.issueCount": {
     one: "{count} item impede a publicação",
@@ -298,12 +310,15 @@ export default {
   "versions.restore": "Restaurar",
   "restore.title": "Restaurar a versão {n}",
   "restore.intro":
-    "A versão {n} é publicada de novo como versão {next}. As execuções dela e as versões depois dela continuam.",
+    "A versão {n} é publicada de novo como versão {next}, e o rascunho salvo é descartado. As execuções dela e as versões depois dela continuam.",
   "restore.confirm": "Restaurar",
   "restore.done": "Versão {n} restaurada como versão {next}",
+  "restore.unsaved":
+    "Depois o editor mostra a versão restaurada: as alterações que você não salvou se perdem.",
 
   "archive.title": "Arquivar {name}?",
-  "archive.body": "Nenhuma execução nova começa. As versões e execuções ficam, e você ainda pode lê-las.",
+  "archive.body":
+    "As execuções em andamento são canceladas e nenhuma nova começa. As versões e execuções ficam para leitura. Não dá para desfazer.",
   "archive.confirm": "Arquivar",
   "archive.done": "Processo arquivado",
   "delete.title": "Apagar {name}?",
@@ -345,7 +360,8 @@ export default {
     "As etapas que não começaram são puladas. O que as etapas concluídas fizeram continua feito.",
   "run.canceled": "Execução cancelada",
   "run.resume": "Retomar execução",
-  "run.resumed": "A execução seguiu",
+  "run.resumed":
+    "Pedido de retomada enviado. A execução fica pausada enquanto o processo ou o setor estiver pausado ou o orçamento tiver acabado.",
   "run.status.queued": "Na fila",
   "run.status.running": "Rodando",
   "run.status.waiting": "Esperando",
@@ -372,4 +388,18 @@ export default {
   "duration.min": { one: "{count} minuto", other: "{count} minutos" },
   "duration.h": { one: "{count} hora", other: "{count} horas" },
   "duration.d": { one: "{count} dia", other: "{count} dias" },
+
+  "error.process.archived": "Este processo está arquivado: não dá para mudar nem rodar.",
+  "error.sector.archived": "O setor deste processo está arquivado.",
+  "error.process.invalid_spec": "O processo ainda tem problemas para corrigir antes disso.",
+  "error.process.no_draft": "Não há rascunho salvo para publicar.",
+  "error.process.unchanged": "Essa já é a versão em uso.",
+  "error.process.not_published": "Publique o processo primeiro.",
+  "error.process.has_history": "Este processo tem execuções: arquive-o em vez de apagar.",
+  "error.process.process_paused": "O processo está pausado: retome-o primeiro.",
+  "error.process.sector_paused": "O setor está pausado: nenhuma execução começa até ele voltar.",
+  "error.process.budget": "O orçamento mensal do setor acabou.",
+  "error.process.input_too_large": "A entrada é grande demais.",
+  "error.process.run_ended": "A execução já terminou.",
+  "error.process.run_not_paused": "A execução não está pausada.",
 } satisfies TranslationOf<typeof en>;

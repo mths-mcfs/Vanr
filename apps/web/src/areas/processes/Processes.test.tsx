@@ -5,10 +5,10 @@ import { invoiceSpec, WORKSPACE, withProcesses } from "./testing.test.ts";
 
 const LIST = `/workspace/${WORKSPACE}/processes`;
 
-async function openList() {
+async function openList(signedInAs = "usr_ana") {
   const server = newServer();
   const fake = withProcesses(server);
-  const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+  const app = await renderApp({ path: LIST, signedInAs, server });
   await screen.findByRole("heading", { level: 1, name: "Processes" });
   return { app, fake };
 }
@@ -107,5 +107,35 @@ describe("the processes", () => {
     expect(created?.sectorId).toBe("sec_finance");
     expect(created?.description).toBe("When an invoice arrives, check it, ask finance and mark it paid.");
     expect((created?.spec as { steps: unknown[] } | undefined)?.steps).toHaveLength(3);
+  });
+
+  test("a draft belongs to the sector it was made for: picking another sector puts it away", async () => {
+    const { app, fake } = await openList();
+    await app.user.click(screen.getByRole("button", { name: "New process" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New process" }));
+    await app.user.click(dialog.getByRole("tab", { name: "From a description" }));
+    await app.user.type(dialog.getByRole("textbox", { name: "What does this process do?" }), "Pay invoices.");
+    await app.user.click(dialog.getByRole("button", { name: "Draft the steps" }));
+    await screen.findByRole("region", { name: "The draft" });
+    expect(fake.callsOf("createProcessDraft")[0]?.body.sectorId).toBe("sec_finance");
+
+    await app.user.selectOptions(dialog.getByRole("combobox", { name: "Sector" }), "Operations");
+    expect(screen.queryByRole("region", { name: "The draft" })).toBeNull();
+    expect(dialog.queryByRole("button", { name: "Create process from this draft" })).toBeNull();
+    expect(fake.callsOf("createProcess")).toEqual([]);
+  });
+
+  test("only a person who manages a sector is offered a new process, in the sectors they manage", async () => {
+    await openList("usr_iris");
+    await screen.findByRole("list", { name: "In use" });
+    expect(screen.queryByRole("button", { name: "New process" })).toBeNull();
+  });
+
+  test("a sector's lead makes processes only in the sectors they lead", async () => {
+    const { app } = await openList("usr_tomas");
+    await app.user.click(await screen.findByRole("button", { name: "New process" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New process" }));
+    const options = within(dialog.getByRole("combobox", { name: "Sector" })).getAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual(["Finance"]);
   });
 });

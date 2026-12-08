@@ -1,7 +1,8 @@
 // The code view of a spec: the spec as JSON in CodeMirror. Each change is read at once: a text that is a spec
 // replaces the working copy, and its problems are underlined where they are and listed under the editor. A text
-// that is not one (broken JSON, a field of the wrong shape) leaves the working copy as it was and tells the
-// screen, which then keeps the person here until they fix it or put the code back.
+// that is not one (broken JSON, a field of the wrong shape) leaves the working copy as it was and hands the
+// screen that text with its problems, which then keeps the person here until they fix it or put the code back.
+// The screen keeps the text, so the view opens on it again after the person looks at another panel.
 import {
   autocompletion,
   type Completion,
@@ -77,15 +78,21 @@ export function completeSpecWord(context: CompletionContext): CompletionResult |
   };
 }
 
+/** A code text that is not a spec, with what is wrong with it. */
+export type BrokenCode = { text: string; problems: CodeProblem[] };
+
 export function CodeMode({
   spec,
+  broken,
   onChange,
   onBlocked,
 }: {
   spec: ProcessSpec;
+  /** The text the view was left with when it was not a spec; the view opens on it instead of `spec`. */
+  broken: BrokenCode | null;
   onChange: (spec: ProcessSpec) => void;
-  /** The problems of a text that is not a spec, or null once the text is one again. */
-  onBlocked: (problems: CodeProblem[] | null) => void;
+  /** The text that is not a spec with its problems, or null once the text is one again. */
+  onBlocked: (broken: BrokenCode | null) => void;
 }) {
   const t = useMessages("processes");
   const issueText = useIssueText();
@@ -96,7 +103,7 @@ export function CodeMode({
   const written = useRef(spec);
   const latest = useRef({ onChange, onBlocked });
   const [reading, setReading] = useState<{ text: string; result: CodeReading }>(() => {
-    const text = specToCode(spec);
+    const text = broken?.text ?? specToCode(spec);
     return { text, result: readCode(text) };
   });
 
@@ -117,7 +124,7 @@ export function CodeMode({
       written.current = result.spec;
       latest.current.onBlocked(null);
       latest.current.onChange(result.spec);
-    } else latest.current.onBlocked(result.problems);
+    } else latest.current.onBlocked({ text, problems: result.problems });
   };
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the editor is made once and holds its own text.

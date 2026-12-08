@@ -5,11 +5,15 @@ import { run, runStep, WORKSPACE, withProcesses } from "./testing.test.ts";
 
 const RUN = `/workspace/${WORKSPACE}/processes/prc_invoices/runs`;
 
-async function openRun(prepare: (fake: ReturnType<typeof withProcesses>) => void, runId = "run_1") {
+async function openRun(
+  prepare: (fake: ReturnType<typeof withProcesses>) => void,
+  runId = "run_1",
+  signedInAs = "usr_ana",
+) {
   const server = newServer();
   const fake = withProcesses(server);
   prepare(fake);
-  const app = await renderApp({ path: `${RUN}/${runId}`, signedInAs: "usr_ana", server });
+  const app = await renderApp({ path: `${RUN}/${runId}`, signedInAs, server });
   await screen.findByRole("heading", { level: 1, name: `Run ${runId}` });
   return { app, fake };
 }
@@ -85,7 +89,7 @@ describe("a process run", () => {
       fake.runs = [run("run_1", { status: "paused" })];
     });
     await app.user.click(screen.getByRole("button", { name: "Resume run" }));
-    expect(await screen.findByText("The run is going on")).toBeDefined();
+    expect(await screen.findByText(/Asked the run to go on/)).toBeDefined();
     expect(fake.callsOf("resumeProcessRun")).toHaveLength(1);
     await waitFor(() => expect(screen.getByText("Running", { selector: ".vr-status span" })).toBeDefined());
     app.unmount();
@@ -140,5 +144,18 @@ describe("a process run", () => {
     expect(row.getByRole("link", { name: "Run run_inv8" }).getAttribute("href")).toBe(`${RUN}/run_inv8`);
     await app.user.selectOptions(screen.getByRole("combobox", { name: "Show" }), "Failed");
     expect(await screen.findByText("No runs yet.")).toBeDefined();
+  });
+
+  test("a plain member of the sector follows a run but is not offered to cancel or resume it", async () => {
+    await openRun(
+      (fake) => {
+        fake.runs = [run("run_1", { status: "paused" })];
+      },
+      "run_1",
+      "usr_iris",
+    );
+    await screen.findByRole("region", { name: "Steps" });
+    expect(screen.queryByRole("button", { name: "Resume run" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel run" })).toBeNull();
   });
 });
