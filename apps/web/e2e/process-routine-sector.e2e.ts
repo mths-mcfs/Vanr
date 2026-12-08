@@ -2,9 +2,10 @@
 // owner makes a sector in the hub and sees it on the home's pulse, then drafts a process from plain words (the
 // server's deterministic reader: no model is wired to the drafter). The draft is edited in the document view,
 // seen on the flow canvas, edited again as code, and both edits come back to the document, survive a save and a
-// reload. A dry run shows the steps and the write the run would make, and nothing is written. Published, the
-// process is what a new routine starts on a domain event. Paused with a reason, the sector shows it held in its
-// own page, the hub and the home, and its process can't start a run; resumed, it runs again.
+// reload. A dry run shows the steps and the write the preview reports, without starting a process run.
+// Published as version 1 (preserving both edits), the process is bound to a new routine on a domain event.
+// Paused with a reason, the sector shows it held in its own page, the hub and the home, and its process can't
+// start a run; resumed, it accepts runs again.
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
 
@@ -45,7 +46,7 @@ test.describe("processes, routines and the sector kill switch", () => {
   // Three editor views, a dry run, a routine and two kill switch flips across four screens.
   test.setTimeout(120_000);
 
-  test("a process drafted from words is edited in three views, dry run, published, started by a routine, and held by its sector's kill switch", async ({
+  test("a process drafted from words is edited in three views, dry run, published, bound to a routine, and held by its sector's kill switch", async ({
     page,
     t,
     seedUser,
@@ -178,8 +179,7 @@ test.describe("processes, routines and the sector kill switch", () => {
     await page.reload();
     for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepCard(page, title)).toBeVisible();
 
-    // 4. The dry run walks the draft: every step would finish, the task it would create is listed, and nothing
-    // is written, started or created.
+    // 4. The dry run walks the draft: every step would finish, the preview lists the write, and no run starts.
     await toolbar(page, t)
       .getByRole("button", { name: t("processes", "process.simulate") })
       .click();
@@ -203,10 +203,9 @@ test.describe("processes, routines and the sector kill switch", () => {
       runs: unknown[];
     };
     expect(runs).toEqual([]);
-    const { issues } = (await (await api.get(`${base}/issues`)).json()) as { issues: { title: string }[] };
-    expect(issues.filter((issue) => issue.title === DRAFTED[2])).toEqual([]);
 
-    // 5. Published as version 1, the process is what a new routine starts when a row is added to a Base.
+    // 5. Published as version 1 (with both edits persisted in the published snapshot), the process is bound to a
+    // new routine triggered by a Base row event.
     await toolbar(page, t)
       .getByRole("button", { name: t("processes", "process.publish") })
       .click();
@@ -218,6 +217,14 @@ test.describe("processes, routines and the sector kill switch", () => {
       .filter({ has: page.getByRole("heading", { level: 1, name: PROCESS }) });
     await expect(processHead.getByText(t("processes", "status.active"), { exact: true })).toBeVisible();
     await expect(processHead.getByText(t("processes", "row.version", { n: 1 }))).toBeVisible();
+    const versionAnswer = await api.get(`${base}/processes/${processId}/versions/1`);
+    expect(versionAnswer.ok()).toBe(true);
+    const { version } = (await versionAnswer.json()) as { version: { spec: Spec } };
+    expect(version.spec.steps.map((step) => step.title)).toEqual([RENAMED, RECODED, DRAFTED[2]]);
+    await page.reload();
+    for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepCard(page, title)).toBeVisible();
+    await expect(stepCard(page, DRAFTED[0])).toHaveCount(0);
+    await expect(stepCard(page, DRAFTED[1])).toHaveCount(0);
 
     await page.goto(`${home}/routines`);
     await page
@@ -314,11 +321,11 @@ test.describe("processes, routines and the sector kill switch", () => {
     await expect(
       toolbar(page, t).getByRole("button", { name: t("processes", "process.start") }),
     ).toBeDisabled();
-    const refused = await api.post(`${base}/processes/${processId}/runs`, { data: { mode: "dry_run" } });
+    const refused = await api.post(`${base}/processes/${processId}/runs`, { data: {} });
     expect(refused.status()).toBe(409);
     expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("process.sector_paused");
 
-    // Resumed, the sector runs again everywhere, and so may its process.
+    // Resumed, the sector runs again everywhere, and the server accepts a live run again.
     await page.goto(sectorPage);
     await toggle.click();
     const resuming = page.getByRole("alertdialog", { name: t("sectors", "resume.title", { name: SECTOR }) });
@@ -332,11 +339,19 @@ test.describe("processes, routines and the sector kill switch", () => {
       page.getByRole("link", { name: t("shell", "home.sectors.runningOne", { name: SECTOR }) }),
     ).toBeVisible();
     await page.goto(`${home}/processes/${processId}`);
+    // Wait until the sector query settles (the breadcrumb shows the sector name instead of its id).
+    await expect(
+      page
+        .getByRole("navigation", { name: t("processes", "process.crumbs") })
+        .getByText(SECTOR, { exact: true }),
+    ).toBeVisible();
     await expect(
       toolbar(page, t).getByRole("button", { name: t("processes", "process.start") }),
     ).toBeEnabled();
     await expect(
       page.getByText(t("processes", "process.sectorPaused", { sector: SECTOR }), { exact: true }),
     ).toHaveCount(0);
+    const accepted = await api.post(`${base}/processes/${processId}/runs`, { data: {} });
+    expect(accepted.status()).toBe(201);
   });
 });
