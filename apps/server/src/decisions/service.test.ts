@@ -1191,3 +1191,96 @@ describe("routes", () => {
     expect(await body(all)).toMatchObject({ sectorId: null, window: "7d" });
   });
 });
+
+describe("a process step's gap or objection (S1, S2, G2)", () => {
+  const stepGap = async () => {
+    const { processId, runId } = await processRun();
+    return (
+      await enqueueDecision(
+        server.deps.db,
+        fromKnowledgeGap({
+          workspaceId: ws,
+          sectorId,
+          processRunId: runId,
+          processId,
+          gap: "gap_criterion",
+          question: "CI: no policy decides this",
+          subjectKind: "process_step",
+          subjectId: "ci",
+          attempt: 1,
+        }),
+      )
+    ).row;
+  };
+  const stepDebate = async (sectors: string[], sector = sectorId) => {
+    const { processId, runId } = await processRun(sector);
+    return (
+      await enqueueDecision(
+        server.deps.db,
+        fromCrossSectorDebate({
+          subjectKind: "process_step",
+          workspaceId: ws,
+          sectorId: sector,
+          processRunId: runId,
+          processId,
+          stepId: "deb",
+          attempt: 1,
+          question: "Ship the discount?",
+          synthesis: "",
+          objection: "Margin",
+          sectors,
+        }),
+      )
+    ).row;
+  };
+  const answer = (choice: string): ResolveInput => ({ outcome: "resolved", choice, note: null });
+
+  test("takes approve or reject only, never free text", async () => {
+    const { ports } = recordingPorts();
+    for (const item of [await stepGap(), await stepDebate([sectorId])]) {
+      expect(await status(resolveDecision(server.deps, ports, people.bia, item.id, answer("ship it")))).toBe(
+        "400:invalid_request",
+      );
+      expect(await status(resolveDecision(server.deps, ports, people.bia, item.id, answer("approve")))).toBe(
+        200,
+      );
+    }
+  });
+
+  test("a gap answered with a policy writes it official, so the waiting check reads it", async () => {
+    const item = await stepGap();
+    const ports: DecisionPorts = { ...recordingPorts().ports, wiki: wikiTxWriter(server.deps) };
+    const out = await resolveDecision(server.deps, ports, people.bia, item.id, {
+      ...answer("approve"),
+      wiki: {
+        pageId: null,
+        title: "Refunds abroad",
+        body: "Refunds abroad need a manager.",
+        docKind: "policy",
+      },
+    });
+    const [page] = await server.deps.db
+      .select()
+      .from(schema.knowledgePages)
+      .where(eq(schema.knowledgePages.id, out.resolution?.wikiPageId ?? ""));
+    expect(page).toMatchObject({ docKind: "policy", docStatus: "official", sectorId });
+  });
+
+  test("a debate naming another sector shows to that sector's members; only an admin settles it", async () => {
+    const { db } = server.deps;
+    // Raised in Sales, with Finance objecting: Finance's members see it.
+    const seen = await stepDebate([otherSectorId, sectorId], otherSectorId);
+    const ids = async (me: WorkspaceMember) =>
+      (await listDecisions(db, me, { status: "open" })).decisions.map((d) => d.id);
+    expect(await ids(people.caio)).toContain(seen.id);
+    // Raised in Finance against Sales: Finance's lead can't overrule Sales; an admin can.
+    const item = await stepDebate([sectorId, otherSectorId]);
+    const { ports } = recordingPorts();
+    expect(await status(resolveDecision(server.deps, ports, people.bia, item.id, answer("approve")))).toBe(
+      "403:forbidden",
+    );
+    expect(await status(resolveDecision(server.deps, ports, people.dani, item.id, answer("approve")))).toBe(
+      200,
+    );
+  });
+});

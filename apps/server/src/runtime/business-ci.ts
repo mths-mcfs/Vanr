@@ -2,8 +2,6 @@
 // precedents, its budget and the Bases it reads judge a write before the effect gate does. It only makes the gate
 // stricter (P11): a blocked verdict refuses the call, a knowledge gap queues a `knowledge_gap` decision and turns
 // the call into a person's approval, and an approved verdict leaves the gate to decide as always (a K3 still asks).
-// A fact a rule needs and the call didn't carry (`gap_evidence`) first refuses the call with what to look up, once
-// per tool and run (`MAX_EVIDENCE_RETRIES`); only a gap still open after that goes to a person.
 // A conversation outside any sector runs no Business CI.
 //
 // The checks read as the agent and, when it acts for a person, as that person too (`actingFor`): a restricted
@@ -46,52 +44,7 @@ export function factsOf(input: unknown, prefix = "", depth = 1, out: Record<stri
 /** What the queue shows of a gap a restricted policy left: nothing from the policy or a model that read it. */
 const RESTRICTED_GAP = "A restricted official policy could not decide this action.";
 
-/** `blocked` refuses the call with `text`: a block, or the evidence the agent must look up before calling again. */
 export type CiGate = { kind: "pass" } | { kind: "blocked"; text: string } | { kind: "ask"; text: string };
-
-/** Evidence lookups a step or a tool gets per run before a missing fact goes to a person. */
-export const MAX_EVIDENCE_RETRIES = 1;
-
-const isFinding = (f: unknown): f is { outcome: unknown; ruleId: unknown; message: unknown } =>
-  typeof f === "object" && f !== null;
-
-/**
- * What a `gap_evidence` verdict misses that a lookup can find: the messages of rules whose fact was missing. A gap
- * with no rule (material past its cap, a restricted policy's generic line) has nothing to look up.
- */
-export function missingEvidence(findings: readonly unknown[]): string[] {
-  const out = findings.flatMap((f) =>
-    isFinding(f) &&
-    f.outcome === "gap_evidence" &&
-    typeof f.ruleId === "string" &&
-    typeof f.message === "string"
-      ? [f.message]
-      : [],
-  );
-  return [...new Set(out)];
-}
-
-/** Lookups taken per run (its risk tracker, one per run) and tool. */
-const evidenceLookups = new WeakMap<object, Map<string, number>>();
-
-/** Takes the run's next evidence lookup for `tool`: its number, or null once `MAX_EVIDENCE_RETRIES` are used. */
-export function takeEvidenceLookup(run: object, tool: string): number | null {
-  const used = evidenceLookups.get(run) ?? new Map<string, number>();
-  evidenceLookups.set(run, used);
-  const n = (used.get(tool) ?? 0) + 1;
-  if (n > MAX_EVIDENCE_RETRIES) return null;
-  used.set(tool, n);
-  return n;
-}
-
-/** The refusal that tells the agent which facts to find and to call again with them in the input. */
-export function evidenceDirective(tool: string, missing: readonly string[], lookup: number): string {
-  return [
-    `Not done yet: Business CI needs evidence before ${tool}: ${missing.join("; ")}.`,
-    `Find these figures in the sector's Bases or official pages, then call ${tool} again with them in its input`,
-    `(evidence lookup ${lookup} of ${MAX_EVIDENCE_RETRIES}; after that a person decides).`,
-  ].join(" ");
-}
 
 /** The resolved model of the reviewer's calls, as `runtime.complete` will pick it (the workspace's provider). */
 async function reviewerModelId(ctx: ToolContext): Promise<string | null> {
@@ -139,12 +92,6 @@ export async function businessCiGate(ctx: ToolContext, call: GateCall): Promise<
   if (verdict.outcome === "approved") return { kind: "pass" };
   if (verdict.outcome === "blocked")
     return { kind: "blocked", text: `Not done: Business CI blocked ${call.tool}. ${why}`.trim() };
-  // A missing fact the agent can find: it looks it up and calls again, a bounded number of times.
-  if (verdict.outcome === "gap_evidence" && !evaluation.hasRestrictedPolicy) {
-    const missing = missingEvidence(verdict.findings);
-    const lookup = missing.length > 0 ? takeEvidenceLookup(ctx.risk, call.tool) : null;
-    if (lookup !== null) return { kind: "blocked", text: evidenceDirective(call.tool, missing, lookup) };
-  }
   // A gap: the official knowledge can't decide. A person decides this call, and the gap waits in the queue for
   // whoever writes the missing rule or fact.
   try {

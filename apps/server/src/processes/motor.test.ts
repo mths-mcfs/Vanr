@@ -8,9 +8,11 @@ import type { BusinessCIOutcome } from "@vanr/engine/business-ci";
 import { insertDomainEvent, type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { ProcessSpec } from "@vanr/engine/process-spec";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
+import { resolveDecision } from "../decisions/service";
 import { createWorkspace } from "../members";
+import { wikiTxWriter } from "../wiki-official";
 import {
   EffectNotSent,
   type ProcessExecutors,
@@ -1914,6 +1916,8 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     const id = runId(await launch(pid));
     await until(async () => (await runOf(id)).status === "waiting");
     const item = await itemOf(id);
+    // An official policy edited meanwhile for something else is not what the person brought (S5).
+    await policyPage("pg_unrelated", { version: 1, rules: [] });
     await deps.db
       .update(decisionItems)
       .set({ status: "resolved", resolution: { choice: "approve", note: null, wikiPageId: "pg_draft_rule" } })
@@ -2017,6 +2021,7 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
               outcome: "gap_criterion",
               strongestObjection: "Margin under 20%",
               synthesis: "Ops: gap",
+              positions: [{ sectorId: sector, outcome: "gap_criterion" }],
             },
           };
         },
@@ -2072,6 +2077,112 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     await until(async () => (await runOf(id)).status === "failed");
     expect((await runOf(id)).errorCode).toBe("debate.blocked");
     expect(await itemsOfRun(id)).toEqual([]);
+  });
+
+  test("a gap no sector argued, or an outcome that is no gap, fails closed with no item (S3, G4)", async () => {
+    let out: Record<string, unknown> = {};
+    await restart({ debate: { check: async () => ({ output: out }) } });
+    const pid = await published({
+      entry: "deb",
+      steps: [debate(), code("ship", { shipped: true })],
+      edges: [{ from: "deb", to: "ship" }],
+    });
+    const spoke = [{ sectorId: sector, outcome: "gap_criterion" }];
+    for (const [output, code] of [
+      // The material was too long to show: no sector spoke.
+      [{ outcome: "gap_evidence", strongestObjection: "Too long", positions: [] }, "debate.gap_evidence"],
+      [{ outcome: "gap_criterion", strongestObjection: "No policy" }, "debate.gap_criterion"],
+      [{ outcome: "rejected", strongestObjection: "No", positions: spoke }, "debate.rejected"],
+    ] as const) {
+      out = output;
+      const id = runId(await launch(pid));
+      await until(async () => (await runOf(id)).status === "failed");
+      expect((await runOf(id)).errorCode).toBe(code);
+      expect(await itemsOfRun(id)).toEqual([]);
+    }
+  });
+
+  test("a yes to an objection after a consulted sector paused fails as blocked (S4)", async () => {
+    await deps.db
+      .insert(schema.sectors)
+      .values({ id: "sec_fin", workspaceId: ws, name: "Finance", slug: "finance" })
+      .onConflictDoNothing();
+    await restart({
+      debate: {
+        check: async () => ({
+          output: {
+            outcome: "gap_criterion",
+            strongestObjection: "Margin",
+            positions: [{ sectorId: "sec_fin" }],
+          },
+        }),
+      },
+    });
+    const pid = await published({
+      entry: "deb",
+      steps: [
+        debate({ config: { question: "Discount?", sectorIds: [sector, "sec_fin"] } }),
+        code("ship", {}),
+      ],
+      edges: [{ from: "deb", to: "ship" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    await deps.db.update(schema.sectors).set({ status: "paused" }).where(eq(schema.sectors.id, "sec_fin"));
+    try {
+      await resolveWait(id, "resolved", "approve");
+      await until(async () => (await runOf(id)).status === "failed");
+      expect((await runOf(id)).errorCode).toBe("debate.blocked");
+    } finally {
+      await deps.db.update(schema.sectors).set({ status: "active" }).where(eq(schema.sectors.id, "sec_fin"));
+    }
+  });
+
+  test("resolving the gap by writing a policy through the queue makes it official and the check passes (S2)", async () => {
+    await restart({
+      businessCi: {
+        async evaluate(ctx) {
+          const official = await deps.db
+            .select({ id: schema.knowledgePages.id })
+            .from(schema.knowledgePages)
+            .where(
+              and(
+                inArray(schema.knowledgePages.id, ctx.policyPageIds),
+                eq(schema.knowledgePages.docStatus, "official"),
+              ),
+            );
+          return official.some((p) => p.id !== "pg_refunds")
+            ? { outcome: "approved", findings: [] }
+            : gapOf("gap_criterion");
+        },
+      },
+    });
+    const pid = await published({
+      entry: "ci",
+      steps: [ci(), code("pay", { paid: true })],
+      edges: [{ from: "ci", to: "pay" }],
+    });
+    const id = runId(await launch(pid));
+    await until(async () => (await runOf(id)).status === "waiting");
+    const item = await itemOf(id);
+    const noMemory = {
+      writePrecedent: async (): Promise<never> => {
+        throw new Error("no precedent here");
+      },
+    };
+    await resolveDecision(deps, { wiki: wikiTxWriter(deps), memory: noMemory }, me, item.id, {
+      outcome: "resolved",
+      choice: "approve",
+      note: null,
+      wiki: {
+        pageId: null,
+        title: "Refunds abroad",
+        body: "Refunds abroad need a manager.",
+        docKind: "policy",
+      },
+    });
+    await motor.wake(id, "decision");
+    await until(async () => (await runOf(id)).status === "succeeded");
   });
 
   test("an agent step gets the step's model profile", async () => {

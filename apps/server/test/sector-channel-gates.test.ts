@@ -360,6 +360,36 @@ for (const target of TARGETS) {
     );
 
     test(
+      "a missing fact goes to a person: the agent is never told to supply the number itself (S6)",
+      async () => {
+        const w = await sectorWorld();
+        await policy(w.sectorId, {
+          policySpec: {
+            version: 1,
+            appliesTo: { tools: ["give_discount"] },
+            rules: [{ ...capRule({ value: 100 }), id: "tier", left: { fact: "tier" } }],
+          } as never,
+        });
+        const asked: string[] = [];
+        const res = await w.run.call(
+          "give_discount",
+          { amount: 5, customer: "ACME" },
+          {
+            async requestApproval(req) {
+              asked.push(req.tool);
+              return { id: "apv_t", decision: "rejected", reason: null, byName: "Ana" };
+            },
+          },
+        );
+        expect(res.isError).toBe(true);
+        expect(asked).toEqual(["give_discount"]);
+        const [gap] = await gapsFor(w.sectorId);
+        expect(gap?.payload).toMatchObject({ gap: "gap_evidence" });
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
       "a gap raised in a private channel shows only to the channel's readers (A2)",
       async () => {
         const w = await sectorWorld({ private: true });

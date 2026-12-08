@@ -65,7 +65,7 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { type GateCall, gate, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { type ProcessSpec, type ProcessStep, validateProcessSpec } from "@vanr/engine/process-spec";
-import { and, eq, gte, inArray, isNull, notInArray, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { isPublicChannel } from "../channels";
 import type { AppDeps } from "../context";
 import { pgCode } from "../db-errors";
@@ -86,7 +86,6 @@ import {
 import type { BusEvent, Subscriber, WakeTarget } from "../events/bus";
 import { conflict } from "../http";
 import { log } from "../logger";
-import { MAX_EVIDENCE_RETRIES, missingEvidence } from "../runtime/business-ci";
 import { sectorStopped } from "../sectors";
 import { canReadPage, type WikiViewer } from "../wiki-access";
 import { type ProcessRunRow, type ProcessRunStepRow, stillManages, type Tx, versionOf } from "./service";
@@ -130,6 +129,9 @@ const {
   issues,
   debates,
 } = schema;
+
+/** Evidence lookups a `business_ci` step's port gets per attempt before a missing fact goes to a person. */
+export const MAX_EVIDENCE_RETRIES = 1;
 
 /** The persisted DBOS queue the active steps run on, partitioned by sector. */
 export const PROCESS_QUEUE = "vanr_process_steps";
@@ -233,7 +235,8 @@ type CiVerdict = { outcome: BusinessCIOutcome; findings: unknown[]; costUsd?: nu
 
 /**
  * A debate across sectors; `output.outcome` is its verdict (`approved` lets the run go on), and
- * `output.strongestObjection` and `output.synthesis` what a person reads when it doesn't.
+ * `output.strongestObjection` and `output.synthesis` what a person reads when it doesn't. `output.positions` lists
+ * the sectors that spoke: a gap with none goes to no person, it fails the step.
  */
 export interface DebateCheckPort {
   check(
@@ -625,7 +628,7 @@ export async function stepNext(deps: AppDeps, cfg: MotorConfig, runId: string): 
 
     const waiting = rows.find((r) => r.status === "waiting");
     if (waiting) {
-      const res = await settleWait(deps, run, spec, waiting);
+      const res = await settleWait(deps, cfg, run, spec, waiting);
       if (res) return res;
       continue;
     }
@@ -1008,6 +1011,7 @@ async function decisionOf(db: Db | Tx, run: RunRow, id: string | null) {
 /** Settles the waiting step from the committed state, or returns the wait to go on with (null: it settled). */
 async function settleWait(
   deps: AppDeps,
+  cfg: MotorConfig,
   run: RunRow,
   spec: ProcessSpec,
   row: StepRow,
@@ -1058,8 +1062,16 @@ async function settleWait(
       );
       return null;
     }
-    // Business CI runs again on `exec`, with the policies the decision brought (`approvedGap`).
+    // Business CI runs again on `exec`, with the policy the decision brought (`approvedGap`).
     if (step.kind === "business_ci") await reopenStep(deps, run, row);
+    else if (await consultedStopped(deps, cfg, run, step))
+      // A sector that paused or spent its budget while the person decided is a block again (S4).
+      await failStep(
+        deps,
+        run,
+        row,
+        new StepError("debate.blocked", `${step.title}: a consulted sector is paused or out of budget`),
+      );
     else
       await succeedWait(deps, run, row, {
         ...row.output,
@@ -1129,6 +1141,31 @@ async function settleWait(
 
   await failStep(deps, run, row, new StepError("process.bad_wait", `A ${step.kind} step can't wait`));
   return null;
+}
+
+/** Whether a sector the debate consulted is archived, paused or out of budget now. */
+async function consultedStopped(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  step: Extract<ProcessStep, { kind: "debate_check" }>,
+): Promise<boolean> {
+  const ids = step.config.sectorIds?.length ? step.config.sectorIds : [run.sectorId];
+  for (const sectorId of ids) {
+    const [row] = await deps.db
+      .select({ status: sectors.status, archivedAt: sectors.archivedAt })
+      .from(sectors)
+      .where(and(eq(sectors.workspaceId, run.workspaceId), eq(sectors.id, sectorId)));
+    if (!row || sectorStopped(row)) return true;
+    const check = await cfg.budget.check({
+      workspaceId: run.workspaceId,
+      sectorId,
+      estimateUsd: 0,
+      at: deps.now(),
+    });
+    if (!check.ok) return true;
+  }
+  return false;
 }
 
 /** A waiting step goes back to `exec` and the run leaves `waiting` together, or neither does. */
@@ -1444,35 +1481,35 @@ async function ciVerdict(
 }
 
 /**
- * The official policies a person's yes to this attempt's gap brought: the page their decision wrote, and every
- * official policy of the run's scope changed since the gap opened (a rule written straight in the wiki). Null when
- * the attempt asked no one. Pages that aren't official policies don't count: their gap stays open.
+ * The official policy a person's yes to this attempt's gap brought: the page their decision wrote, when it is an
+ * official policy of the run's scope. Null when the attempt asked no one. Other pages don't count: the gap stays.
  */
 async function approvedGap(deps: AppDeps, run: RunRow, row: StepRow): Promise<string[] | null> {
   if (!row.decisionItemId) return null;
   const [d] = await deps.db
-    .select({
-      status: decisionItems.status,
-      resolution: decisionItems.resolution,
-      at: decisionItems.createdAt,
-    })
+    .select({ status: decisionItems.status, resolution: decisionItems.resolution })
     .from(decisionItems)
     .where(and(eq(decisionItems.workspaceId, run.workspaceId), eq(decisionItems.id, row.decisionItemId)));
   if (d?.status !== "resolved" || d.resolution?.choice !== "approve")
     throw new StepError("process.decision_rejected", "A person did not approve going on");
-  const written = d.resolution.wikiPageId ?? null;
+  const written = d.resolution.wikiPageId;
+  if (!written) return [];
   const pages = await deps.db
     .select({ id: knowledgePages.id })
     .from(knowledgePages)
-    .where(
-      and(
-        officialPolicyIn(run),
-        written
-          ? or(eq(knowledgePages.id, written), gte(knowledgePages.updatedAt, d.at))
-          : gte(knowledgePages.updatedAt, d.at),
-      ),
-    );
+    .where(and(officialPolicyIn(run), eq(knowledgePages.id, written)));
   return pages.map((p) => p.id);
+}
+
+/** What a `gap_evidence` verdict misses that a lookup can find: the messages of rules whose fact was missing. */
+function missingEvidence(findings: readonly unknown[]): string[] {
+  const out = findings.flatMap((f) => {
+    const x = (typeof f === "object" && f !== null ? f : {}) as Record<string, unknown>;
+    return x.outcome === "gap_evidence" && typeof x.ruleId === "string" && typeof x.message === "string"
+      ? [x.message]
+      : [];
+  });
+  return [...new Set(out)];
 }
 
 /** The finding messages a queue item shows: the verdict's own lines (a restricted policy's are generic already). */
@@ -1489,7 +1526,7 @@ function findingText(findings: readonly unknown[], fallback: string): string {
  * A `business_ci` step. An outcome the spec routes goes that way. A block it doesn't route fails the step: no person
  * releases one (S4). A rule's missing fact gets up to `MAX_EVIDENCE_RETRIES` lookups through the port first. A gap
  * still open asks a person (`knowledge_gap`, one per attempt) and the step waits; on their yes it runs again with the
- * policies the yes brought (`approvedGap`), and a gap still open then fails it instead of asking again.
+ * policy the yes brought (`approvedGap`), and a gap still open then fails it instead of asking again.
  */
 async function businessCiStep(
   deps: AppDeps,
@@ -1589,7 +1626,10 @@ async function debateStep(
   const outcome = outcomeOf(res.output) ?? "approved";
   const result = { ...res, output: { ...res.output, outcome } };
   if (checkRouted(spec, step, outcome)) return result;
-  if (outcome === "blocked") throw checkFailed(step, outcome, "debate");
+  // Only a gap a sector actually argued goes to a person: a block, any other outcome, or a refusal before any
+  // sector spoke (material too long to show whole) fails closed.
+  const spoke = Array.isArray(res.output.positions) && res.output.positions.length > 0;
+  if (!isGap(outcome) || !spoke) throw checkFailed(step, outcome, "debate");
   tooLarge(result.output);
   const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
   return suspendStep(

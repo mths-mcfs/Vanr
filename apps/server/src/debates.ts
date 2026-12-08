@@ -2794,9 +2794,9 @@ const refusedVerification = (
 });
 
 /**
- * Runs the verification. Material that can't be shown whole is `gap_evidence` with no call. Every seat is
- * checked before any call: a sector outside the workspace, an agent not granted to its sector, or a sector paused
- * or out of budget refuses the whole verification as `blocked`, with no model call. Each seat then answers once,
+ * Runs the verification. Every seat is checked before any call: a sector outside the workspace, an agent not
+ * granted to its sector, or a sector paused or out of budget refuses the whole verification as `blocked`, with no
+ * model call. Then material that can't be shown whole is `gap_evidence` with no call (no `positions`). Each seat then answers once,
  * blind to the others; an answer off format, citing a policy it was not shown, approving without citing one, or
  * a failed call counts as `blocked`. The outcome is the worst position.
  */
@@ -2809,8 +2809,6 @@ export async function runHeadlessVerificationDebate(
   if (seats.length === 0) return refusedVerification("No sector to verify with");
   if (seats.length > VERIFICATION_SEATS)
     return refusedVerification(`At most ${VERIFICATION_SEATS} sectors verify one action`);
-  if (!verificationMaterialFits(input.material))
-    return refusedVerification(BUSINESS_CI_TOO_LONG, "gap_evidence");
   const names = new Map<string, string>();
   for (const seat of seats) {
     const checked = await seatCheck(db, input.workspaceId, seat);
@@ -2829,6 +2827,9 @@ export async function runHeadlessVerificationDebate(
       );
     names.set(seat.sectorId, checked.name);
   }
+  // After the seats: a paused or spent sector stays a block whatever the material's size.
+  if (!verificationMaterialFits(input.material))
+    return refusedVerification(BUSINESS_CI_TOO_LONG, "gap_evidence");
   const positions = await Promise.all(
     seats.map(async (seat): Promise<VerificationPosition> => {
       const sectorName = names.get(seat.sectorId) ?? seat.sectorId;

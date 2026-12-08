@@ -42,7 +42,7 @@ export function AnswerForm({
   const [tried, setTried] = useState(false);
 
   const options = view.kind === "process_ask" ? view.options : [];
-  const presets = presetsOf(item.kind);
+  const presets = presetsOf(item);
   const withOptions = options.length > 0 || presets !== null;
   const takesFree =
     view.kind === "process_ask" ? options.length === 0 || view.allowFreeText : presets === null;

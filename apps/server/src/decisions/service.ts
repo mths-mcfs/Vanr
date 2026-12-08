@@ -133,8 +133,19 @@ export async function seesSector(db: Db, me: WorkspaceMember, sectorId: string):
   return (await sectorRoles(db, me)).has(sectorId);
 }
 
+/** Another sector's objection is no lead's to overrule: only an admin settles a debate that names one. */
+const namesOtherSector = (row: DecisionRow) =>
+  row.kind === "cross_sector_debate" &&
+  Array.isArray(row.payload.sectors) &&
+  row.payload.sectors.some((id) => id !== row.sectorId);
+
 const mayResolve = (me: WorkspaceMember, roles: Map<string, SectorMemberRole>, row: DecisionRow) =>
-  can(me.role, "configure") || (row.sectorId !== null && roles.get(row.sectorId) === "lead");
+  can(me.role, "configure") ||
+  (row.sectorId !== null && roles.get(row.sectorId) === "lead" && !namesOtherSector(row));
+
+/** A process step's gap or objection: the step goes on only on `approve`, so a person answers that or `reject`. */
+const stepCheck = (row: DecisionRow) =>
+  row.subjectKind === "process_step" && (row.kind === "knowledge_gap" || row.kind === "cross_sector_debate");
 
 type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork: boolean };
 
@@ -147,9 +158,10 @@ type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork: boolea
 function visibleSql(me: WorkspaceMember): SQL {
   const admin = can(me.role, "configure");
   const mySectors = sql`(select ${sectorMembers.sectorId} from ${sectorMembers} where ${sectorMembers.workspaceId} = ${me.workspaceId} and ${sectorMembers.userId} = ${me.userId})`;
+  // A debate's item shows to the members of every sector it names too: the objecting sector sees its objection.
   const inSector = admin
     ? sql`true`
-    : sql`(${decisionItems.sectorId} is null or ${decisionItems.sectorId} in ${mySectors})`;
+    : sql`(${decisionItems.sectorId} is null or ${decisionItems.sectorId} in ${mySectors} or (${decisionItems.kind} = 'cross_sector_debate' and exists (select 1 from jsonb_array_elements_text(coalesce(${decisionItems.payload}->'sectors', '[]'::jsonb)) as s(id) where s.id in ${mySectors})))`;
   const readsPage = sql`(${decisionItems.subjectKind} is distinct from 'page' or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.subjectId} and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
   // A challenged premise on a Base hosted inside another wiki page requires read access to that host page too.
   const readsHostPage = sql`(${decisionItems.payload}->>'hostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'hostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
@@ -406,8 +418,14 @@ export async function resolveDecision(
     throw badRequest("A precedent needs the item's sector", { field: "precedent" });
   if (input.precedent?.scope === "process" && !row.processRunId)
     throw badRequest("Only an item of a process run keeps a process precedent", { field: "precedent" });
-  // A process question with options takes one of them, unless it also allows a free answer.
-  const options = row.kind === "process_ask" && Array.isArray(row.payload.options) ? row.payload.options : [];
+  // A process question with options takes one of them, unless it also allows a free answer; a step's gap or
+  // objection takes approve or reject.
+  const options =
+    row.kind === "process_ask" && Array.isArray(row.payload.options)
+      ? row.payload.options
+      : stepCheck(row)
+        ? ["approve", "reject"]
+        : [];
   const choice = input.choice.trim();
   if (
     input.outcome === "resolved" &&
@@ -446,6 +464,11 @@ export async function resolveDecision(
         title: input.wiki.title,
         body: input.wiki.body,
         ...(input.wiki.docKind ? { docKind: input.wiki.docKind } : {}),
+        // A gap's answer written as a policy is the rule Business CI was missing: official, under the wiki's own
+        // governor check, so the check that waits on it reads it.
+        ...(locked.kind === "knowledge_gap" && input.wiki.docKind === "policy" && input.outcome === "resolved"
+          ? { docStatus: "official" as const }
+          : {}),
         ...(input.wiki.version !== undefined ? { version: input.wiki.version } : {}),
       });
       after.push(page.afterCommit);

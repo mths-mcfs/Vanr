@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import { renderApp } from "../../../test/app.tsx";
 import { decisionsServer, WORKSPACE } from "./testing.test.ts";
 
@@ -164,6 +164,37 @@ describe("an item's page, by kind", () => {
     expect(
       within(screen.getByRole("main")).getByRole("link", { name: "Processes" }).getAttribute("href"),
     ).toBe(`/workspace/${WORKSPACE}/processes/prc_rush/runs/prun_7`);
+    // An empty process id names no run: the link falls back to the processes list (G5).
+    cleanup();
+    await openItem("dec_gap", {
+      setup: ({ state }) => {
+        const gap = state.items.find((each) => each.id === "dec_gap");
+        if (gap) gap.payload = { ...gap.payload, processId: "" };
+      },
+    });
+    expect(
+      within(screen.getByRole("main")).getByRole("link", { name: "Processes" }).getAttribute("href"),
+    ).toBe(`/workspace/${WORKSPACE}/processes`);
+  });
+
+  test("a process step's gap or objection offers approve or reject only (S1)", async () => {
+    for (const id of ["dec_gap", "dec_debate"]) {
+      const { app, state } = await openItem(id, {
+        setup: ({ state }) => {
+          const each = state.items.find((item) => item.id === id);
+          if (each)
+            Object.assign(each, { subjectKind: "process_step", subjectId: "step_x", processRunId: "prun_7" });
+        },
+      });
+      expect(screen.getByRole("radio", { name: "Approve: the step goes on" })).toBeDefined();
+      expect(screen.getByRole("radio", { name: "Reject: the step stops" })).toBeDefined();
+      expect(screen.queryByRole("textbox", { name: "Decision" }) === null).toBe(true);
+      expect(screen.queryByRole("radio", { name: "Accept the synthesis" }) === null).toBe(true);
+      await app.user.click(screen.getByRole("radio", { name: "Approve: the step goes on" }));
+      await app.user.click(screen.getByRole("button", { name: "Decide" }));
+      await waitFor(() => expect(state.resolved.at(-1)?.body).toMatchObject({ choice: "approve" }));
+      cleanup();
+    }
   });
 
   test("a contradicted page shows the fact that contradicts it", async () => {

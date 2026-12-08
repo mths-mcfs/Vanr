@@ -361,6 +361,7 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
           outcome: result.outcome,
           synthesis: result.synthesis,
           strongestObjection: result.strongestObjection,
+          positions: result.positions,
         },
       };
     },

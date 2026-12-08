@@ -28,7 +28,10 @@ export function OriginLinks({
       ),
     });
   if (item.processRunId !== null) {
-    const processId = typeof item.payload.processId === "string" ? item.payload.processId : null;
+    const processId =
+      typeof item.payload.processId === "string" && item.payload.processId !== ""
+        ? item.payload.processId
+        : null;
     links.push({
       key: "process",
       node:
