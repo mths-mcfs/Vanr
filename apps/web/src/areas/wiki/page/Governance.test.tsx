@@ -60,6 +60,8 @@ type Call = { verb: string; path: string; body: Record<string, unknown> };
 type Answer = { status?: number; body: unknown };
 type Options = {
   meta?: { docKind?: string; docStatus?: string; sectorId?: string | null };
+  /** Overrides the page version returned by `GET /wiki/pages/press-checklist` (for preflight mismatch tests). */
+  version?: number;
   /** The page's shared draft as the server reads it. */
   draft?: WikiDraft;
   /** Members of the sectors: each sector's list holds its own. */
@@ -89,7 +91,12 @@ function governed(server: FakeServer, options: Options = {}) {
     const inner = original(jar);
     const readPage = async (url: string) => {
       const res = await inner(url, { method: "GET" });
-      return { ...((await res.json()) as object), ...meta, ...(options.draft && { draft: options.draft }) };
+      return {
+        ...((await res.json()) as object),
+        ...meta,
+        ...(options.version !== undefined && { version: options.version }),
+        ...(options.draft && { draft: options.draft }),
+      };
     };
     return async (url, init) => {
       const target = new URL(url, "https://vanr.test");
@@ -427,6 +434,38 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
   });
 
+  test("a collaborator's edit present in the first live sync blocks promotion before the server persists dirty", async () => {
+    FakeCollabSocket.seed = seedBlocks([
+      { type: "paragraph", text: "Jonas: rollers are cleaned twice a day." },
+    ]);
+    const server = newServer();
+    const state = governed(server, { meta: { docKind: "policy" }, live: true });
+    await renderApp({
+      path: PAGE,
+      signedInAs: "usr_ana",
+      server,
+      wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+    });
+    const bar = within(await screen.findByRole("region", { name: "Where this page stands" }));
+    await waitFor(() =>
+      expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true),
+    );
+    expect(bar.getByRole("button", { name: "Archive" }).hasAttribute("disabled")).toBe(true);
+    expect(bar.getByText(/Publish or discard the unpublished changes first/)).toBeDefined();
+    expect(state.calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
+  });
+
+  test("a version advance caught by preflight routes the promotion drawer to Check again", async () => {
+    const options: Options = { meta: { docKind: "policy" } };
+    const { app, bar, calls } = await open(options);
+    const drawer = await startPromotion(app, bar);
+    // Page moved to version 3 before the governor clicked Make official.
+    options.version = 3;
+    await app.user.click(drawer.getByRole("button", { name: "Make official" }));
+    expect(await drawer.findByRole("button", { name: "Check again" })).toBeDefined();
+    expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
+  });
+
   test("a draft the server saved since the page was read stops the promotion when it's sent", async () => {
     const options: Options = { meta: { docKind: "policy" } };
     const { app, bar, calls } = await open(options);
@@ -435,6 +474,38 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     options.draft = DIRTY;
     await app.user.click(drawer.getByRole("button", { name: "Make official" }));
     expect(await drawer.findByText(/Publish or discard the unpublished changes first/)).toBeDefined();
+    expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
+  });
+
+  test("a collaborator's edit present in the first live sync blocks promotion before the server persists dirty", async () => {
+    FakeCollabSocket.seed = seedBlocks([
+      { type: "paragraph", text: "Jonas: rollers are cleaned twice a day." },
+    ]);
+    const server = newServer();
+    const state = governed(server, { meta: { docKind: "policy" }, live: true });
+    await renderApp({
+      path: PAGE,
+      signedInAs: "usr_ana",
+      server,
+      wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+    });
+    const bar = within(await screen.findByRole("region", { name: "Where this page stands" }));
+    await waitFor(() =>
+      expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true),
+    );
+    expect(bar.getByRole("button", { name: "Archive" }).hasAttribute("disabled")).toBe(true);
+    expect(bar.getByText(/Publish or discard the unpublished changes first/)).toBeDefined();
+    expect(state.calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
+  });
+
+  test("a version advance caught by preflight routes the promotion drawer to Check again", async () => {
+    const options: Options = { meta: { docKind: "policy" } };
+    const { app, bar, calls } = await open(options);
+    const drawer = await startPromotion(app, bar);
+    // Page moved to version 3 before the governor clicked Make official.
+    options.version = 3;
+    await app.user.click(drawer.getByRole("button", { name: "Make official" }));
+    expect(await drawer.findByRole("button", { name: "Check again" })).toBeDefined();
     expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
   });
 

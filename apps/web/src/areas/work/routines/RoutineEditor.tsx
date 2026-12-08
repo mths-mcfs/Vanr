@@ -939,12 +939,14 @@ function EventFields({
   onChange: (patch: Partial<TriggerDraft>) => void;
 }) {
   const t = useMessages("work");
-  const wrongType = row.custom && row.event.trim() !== "" && !EVENT_TYPE.test(row.event.trim());
-  // A filter the event can't meet isn't offered; one saved before stays shown, to be seen and cleared.
+  const event = row.event.trim();
+  const wrongType = row.custom && event !== "" && !EVENT_TYPE.test(event);
+  // A filter the event can't meet isn't offered; one saved before on this same event stays shown, to be seen and cleared.
   const meets = filtersOf(row);
-  const authors = meets.authors || row.authors.length > 0;
-  const labels = meets.text || row.labels !== "";
-  const match = meets.text || row.match !== "";
+  const saved = row.saved?.kind === "event" && row.saved.event === event ? row.saved.filter : undefined;
+  const authors = meets.authors || (saved?.authors !== undefined && row.authors.length > 0);
+  const labels = meets.text || (saved?.labels !== undefined && row.labels !== "");
+  const match = meets.text || (saved?.match !== undefined && row.match !== "");
   return (
     <>
       {row.kind === "domain" ? (
@@ -978,9 +980,7 @@ function EventFields({
                 value={row.event}
                 maxLength={EVENT_TYPE_MAX}
                 spellCheck={false}
-                onChange={(changed) =>
-                  onChange({ event: changed.target.value, ...unmetFilters(changed.target.value) })
-                }
+                onChange={(changed) => onChange({ event: changed.target.value })}
               />
             </Field>
           )}

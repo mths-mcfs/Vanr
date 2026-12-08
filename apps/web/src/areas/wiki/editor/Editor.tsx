@@ -11,6 +11,7 @@ import {
   Editor as Milkdown,
   parserCtx,
   rootCtx,
+  serializerCtx,
 } from "@milkdown/kit/core";
 import { BlockProvider, block } from "@milkdown/kit/plugin/block";
 import { clipboard } from "@milkdown/kit/plugin/clipboard";
@@ -59,6 +60,11 @@ export type EditorHandle = {
    * line, as a picked passage is reported; null while there is no editor.
    */
   textOf: (markdown: string) => string | null;
+  /**
+   * Whether the synced live document currently differs from the published Markdown (for edits that
+   * arrived in the initial Yjs sync before the server flushed its draft flag).
+   */
+  liveDiffers: (markdown: string) => boolean;
 };
 
 export type EditorSource = { kind: "live"; live: Live } | { kind: "static"; body: string };
@@ -395,6 +401,20 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         text = doc.textBetween(0, doc.content.size, BLOCKS);
       });
       return text;
+    },
+    liveDiffers(markdown) {
+      const current = latest.current.source;
+      if (current.kind !== "live" || current.live.doc.getXmlFragment("prosemirror").length === 0) {
+        return false;
+      }
+      let differs = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const published = ctx.get(parserCtx)(markdown);
+        const serialize = ctx.get(serializerCtx);
+        differs = serialize(view.state.doc).trim() !== serialize(published).trim();
+      });
+      return differs;
     },
   }));
 

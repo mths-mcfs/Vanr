@@ -38,6 +38,9 @@ type Resolution = "cancel" | "override" | "propose";
 const EDITS_MAX = 20;
 const REASON_MAX = 1000;
 const NOTE_MAX = 2000;
+/** Raised by the preflight check when the page's published version advanced since the check ran. */
+export class PageVersionChangedError extends Error {}
+
 /** Errors after which the check is run again on what the page and the official pages are now. */
 const STALE = new Set([
   "wiki.stale_draft",
@@ -183,7 +186,7 @@ export function PromotionDrawer({
           setFailure(new Error(t("promotion.newFindings")));
       }
     } catch (error) {
-      if (isApiError(error) && STALE.has(error.rawCode)) {
+      if (error instanceof PageVersionChangedError || (isApiError(error) && STALE.has(error.rawCode))) {
         setStale(true);
         onDone();
       } else if (how === "cancel") {

@@ -70,7 +70,7 @@ import {
 import { type LiveEvent, settle, useLive } from "./collab.ts";
 import { GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
 import { HistoryDialog } from "./History.tsx";
-import { PromotionDrawer } from "./Promotion.tsx";
+import { PageVersionChangedError, PromotionDrawer } from "./Promotion.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
 import { SidePanel } from "./SidePanel.tsx";
 import { Watchers } from "./Watchers.tsx";
@@ -129,6 +129,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
   const [showProvenance, setShowProvenance] = useState(false);
   const [promoting, setPromoting] = useState(false);
+  const [syncedDirty, setSyncedDirty] = useState(false);
   const editor = useRef<EditorHandle>(null);
   const pending = useRef(new Set<Exclude<Busy, null>>());
   const queue = useRef<Promise<void>>(Promise.resolve());
@@ -182,7 +183,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const onEvent = useCallback(
     (event: LiveEvent) => {
       if (event.type === "conflict") setConflict(event.version);
-      else if (event.type === "published" || event.type === "discarded") setConflict(null);
+      else if (event.type === "published" || event.type === "discarded") {
+        setConflict(null);
+        setSyncedDirty(false);
+      }
       if (event.type === "rights") {
         setConflict(null);
         setDeleting(false);
@@ -322,6 +326,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     [live.live],
   );
   const body = p?.body;
+  const latestBody = useRef(body);
+  latestBody.current = body;
   const staticSource = useMemo<EditorSource | null>(
     () => (body === undefined ? null : { kind: "static", body }),
     [body],
@@ -351,6 +357,15 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       attempt();
     },
     [at],
+  );
+  const onEditorReady = useCallback(
+    (readyKind: EditorSource["kind"]) => {
+      seekAnchor(readyKind);
+      if (readyKind === "live" && latestBody.current !== undefined) {
+        setSyncedDirty(editor.current?.liveDiffers(latestBody.current) === true);
+      }
+    },
+    [seekAnchor],
   );
   // A new `?at=` on the same page (back, forward, a link) is sought in the editor already open.
   const kind = source?.kind;
@@ -397,7 +412,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const canWrite = mayEdit && !restricting;
   const editable = canWrite && source?.kind === "live";
   mayWrite.current = mayEdit;
-  const dirty = live.touched || p.draft?.dirty === true;
+  const dirty = live.touched || syncedDirty || p.draft?.dirty === true;
   // Changes in the shared draft not published yet, or still on their way: the page's status waits for them.
   const unpublished = dirty || live.unsynced > 0;
   unpublishedNow.current = unpublished;
@@ -448,6 +463,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           body: force ? { force } : {},
         });
         setConflict(null);
+        setSyncedDirty(false);
         live.clearTouched();
         toast.push({ tone: "success", title: t("draft.publishedToast", { version: saved.version }) });
       } catch (error) {
@@ -486,8 +502,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const confirmPublished = async (version: number) => {
     if (unpublishedNow.current) throw new Error(t("governance.publishFirst"));
     const fresh = await api.getWikiPage({ workspaceId, pageId: slug });
-    if (fresh.draft?.dirty === true || unpublishedNow.current) throw new Error(t("governance.publishFirst"));
-    if (fresh.version !== version) throw new Error(t("governance.changed"));
+    if (
+      fresh.draft?.dirty === true ||
+      unpublishedNow.current ||
+      editor.current?.liveDiffers(fresh.body) === true
+    )
+      throw new Error(t("governance.publishFirst"));
+    if (fresh.version !== version) throw new PageVersionChangedError(t("governance.changed"));
   };
 
   /** Writes the page's fields over `decidedOn`, the version on screen when the change was decided. */
@@ -852,7 +873,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   />
                 )}
                 onPick={setPicked}
-                onReady={seekAnchor}
+                onReady={onEditorReady}
               />
             )
           )}

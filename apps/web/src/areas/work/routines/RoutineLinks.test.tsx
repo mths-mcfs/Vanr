@@ -369,6 +369,41 @@ describe("a routine that waits for a domain event", () => {
     ]);
   });
 
+  test("typing a custom event name that extends process.run_failed keeps its entered match filter", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await openEditor(app, "Morning digest");
+    await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
+    const second = within(dialog.getAllByRole("listitem")[1] as HTMLElement);
+    await app.user.click(second.getByRole("combobox", { name: "Runs" }));
+    await app.user.click(
+      await screen.findByRole("option", { name: "When something changes in the workspace" }),
+    );
+    await chooseOption(
+      app,
+      second.getByRole("combobox", { name: "What changes" }),
+      "Another event, by its name",
+    );
+    await app.user.type(
+      second.getByRole("textbox", { name: "Only when the title or text matches" }),
+      "refund",
+    );
+    await app.user.type(
+      second.getByRole("textbox", { name: "Event name" }),
+      "process.run_failed.retry_requested",
+    );
+    const matchInput = second.getByRole("textbox", {
+      name: "Only when the title or text matches",
+    }) as HTMLInputElement;
+    expect(matchInput.value).toBe("refund");
+
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
+    const sent = app.server.calls.find((call) => call.method === "updateRoutine");
+    expect((sent?.params.triggers as unknown[] | undefined)?.slice(1)).toEqual([
+      { kind: "event", event: "process.run_failed.retry_requested", filter: { match: "refund" } },
+    ]);
+  });
+
   test("a saved domain event opens as one, and the details list it with its filter", async () => {
     const server = newServer();
     const digest = digestOf(server);
