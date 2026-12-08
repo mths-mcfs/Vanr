@@ -398,6 +398,77 @@
     overflow-wrap: anywhere;
   }
 
+  /* The status chips of a conversation, and the customer-service settings of a bridge. */
+  .desk-chips {
+    gap: var(--vr-space-1);
+  }
+
+  .desk-chip-link {
+    display: inline-flex;
+    color: inherit;
+    text-decoration: none;
+    border-radius: var(--vr-radius-2);
+  }
+
+  .desk-chip-link:focus-visible {
+    outline: var(--vr-border) solid var(--vr-focus);
+    outline-offset: 2px;
+  }
+
+  .desk-chips .vr-chip[data-tone="warn"] {
+    color: var(--vr-warning-fg);
+    background-color: var(--vr-warning-wash);
+  }
+
+  .desk-chips .vr-chip[data-tone="info"] {
+    color: var(--vr-info-fg);
+    background-color: var(--vr-info-wash);
+  }
+
+  .desk-chips .vr-chip[data-tone="ok"] {
+    color: var(--vr-success-fg);
+    background-color: var(--vr-success-wash);
+  }
+
+  .desk-chips .vr-chip[data-tone="bad"] {
+    color: var(--vr-danger-fg);
+    background-color: var(--vr-danger-wash);
+  }
+
+  .desk-runtime {
+    gap: var(--vr-space-5);
+  }
+
+  .desk-fieldset {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .desk-fieldset > legend {
+    padding: 0;
+  }
+
+  .desk-section-title {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .desk-faq,
+  .desk-grant {
+    padding: var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .desk-faq__item + .desk-faq__item {
+    padding-top: var(--vr-space-2);
+    border-top: var(--vr-border) solid var(--vr-line);
+  }
+
   @media (max-width: 860px) {
     .desk {
       grid-template-columns: minmax(0, 1fr);

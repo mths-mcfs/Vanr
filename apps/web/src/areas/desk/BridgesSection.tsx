@@ -3,12 +3,14 @@ import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import { DESK_PLATFORMS } from "@vanr/contract";
 import * as UI from "@vanr/ui";
-import { Copy, KeyRound, type LucideIcon, Pause, Play, Plug, Plus, Trash2 } from "lucide-react";
+import { Copy, Headset, KeyRound, type LucideIcon, Pause, Play, Plug, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
+import { DeskRuntimeDialog } from "./DeskRuntimeDialog.tsx";
 import { PlatformIcon, PROVIDERS_BY_PLATFORM } from "./PlatformIcon.tsx";
+import { UnboundBanner } from "./SectorBinding.tsx";
 
 const NONE = "__none__";
 const SECRET_OPT = { gcTime: 0 } as const;
@@ -116,10 +118,12 @@ export function BridgesSection() {
 
   const bridgesQuery = useApiQuery("listDeskBridges", { workspaceId });
   const agents = (useApiQuery("listAgents", { workspaceId }).data ?? []).filter((a) => a.archivedAt === null);
+  const sectors = useApiQuery("listSectors", { workspaceId }).data ?? [];
   const [dialog, setDialog] = useState<{ open: boolean; bridge: T.DeskBridge | null }>({
     open: false,
     bridge: null,
   });
+  const [runtimeFor, setRuntimeFor] = useState<T.DeskBridge | null>(null);
   const [confirm, setConfirm] = useState<{ kind: "rotate" | "revoke"; bridge: T.DeskBridge } | null>(null);
   const [secrets, setSecrets] = useState<SecretBanner | null>(null);
   const [tests, setTests] = useState<Record<string, T.DeskBridgeTestResult>>({});
@@ -237,6 +241,7 @@ export function BridgesSection() {
         <ul className="desk-list bridges__list" aria-label={t("bridges.listLabel")}>
           {bridgesQuery.data.map((b) => {
             const agentName = agents.find((a) => a.id === b.agentId)?.name;
+            const sectorName = b.sectorId ? (sectors.find((s) => s.id === b.sectorId)?.name ?? null) : null;
             const res = tests[b.id];
             const state = b.enabled ? "active" : "paused";
             return (
@@ -258,9 +263,15 @@ export function BridgesSection() {
                       <span>
                         · {t(b.autoReplyEnabled ? "bridges.autoReply.on" : "bridges.autoReply.off")}
                       </span>
+                      {b.sectorId && (
+                        <span>
+                          · {t("bridges.sector", { name: sectorName ?? t("bridges.sectorUnknown") })}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
+                {b.sectorId == null && <UnboundBanner />}
                 {b.webhookUrl && b.provider !== "email_imap" && (
                   <div className="desk-row desk-wrap desk-sm desk-muted">
                     <span>{t("bridges.webhookUrl")}:</span>
@@ -287,6 +298,12 @@ export function BridgesSection() {
                     onClick={() => onTest(b)}
                   />
                   <Btn label={t("bridges.edit")} onClick={() => setDialog({ open: true, bridge: b })} />
+                  <Btn
+                    icon={Headset}
+                    label={t("bridges.deskRuntime")}
+                    ariaLabel={t("bridges.deskRuntimeFor", { label: b.label })}
+                    onClick={() => setRuntimeFor(b)}
+                  />
                   {b.provider !== "email_imap" && (
                     <Btn
                       icon={KeyRound}
@@ -320,6 +337,14 @@ export function BridgesSection() {
           agents={agents}
           onClose={() => setDialog({ open: false, bridge: null })}
           onSecrets={setSecrets}
+        />
+      )}
+      {runtimeFor && (
+        <DeskRuntimeDialog
+          key={runtimeFor.id}
+          workspaceId={workspaceId}
+          bridge={runtimeFor}
+          onClose={() => setRuntimeFor(null)}
         />
       )}
       {metaRotateBridge && (
