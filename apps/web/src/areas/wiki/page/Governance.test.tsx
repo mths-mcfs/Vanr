@@ -3,9 +3,12 @@
 // The fake server keeps none of the document fields, the check, the promotion, sectors or watchers: this file
 // answers those, over the fake's own page reads and writes.
 import { beforeEach, describe, expect, test } from "bun:test";
+import { Editor as Milkdown, parserCtx } from "@milkdown/kit/core";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { WikiPromotionReport } from "@vanr/client";
 import type { KnowledgeWatcher, Sector, SectorMember, WikiDraft } from "@vanr/contract";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { prosemirrorToYXmlFragment } from "y-prosemirror";
 import * as Y from "yjs";
 import type { FakeServer } from "../../../../dev/fake-server.ts";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
@@ -62,6 +65,8 @@ type Options = {
   meta?: { docKind?: string; docStatus?: string; sectorId?: string | null };
   /** Overrides the page version returned by `GET /wiki/pages/press-checklist` (for preflight mismatch tests). */
   version?: number;
+  /** Overrides the page Markdown body returned by `GET /wiki/pages/press-checklist`. */
+  body?: string;
   /** The page's shared draft as the server reads it. */
   draft?: WikiDraft;
   /** Members of the sectors: each sector's list holds its own. */
@@ -95,6 +100,7 @@ function governed(server: FakeServer, options: Options = {}) {
         ...((await res.json()) as object),
         ...meta,
         ...(options.version !== undefined && { version: options.version }),
+        ...(options.body !== undefined && { body: options.body }),
         ...(options.draft && { draft: options.draft }),
       };
     };
@@ -217,6 +223,23 @@ async function open(options: Options = {}, signedInAs = "usr_ana") {
 
 const DOC_NAME = "wiki/workspace_birchwood/press-checklist";
 const DIRTY: WikiDraft = { dirty: true, editedAt: "2026-11-14T12:00:00.000Z", editors: [], parentVersion: 2 };
+
+/** Seeds a Y.Doc from Markdown via the same Milkdown -> y-prosemirror conversion the server uses. */
+async function seedMarkdown(markdown: string): Promise<(doc: Y.Doc) => void> {
+  const editor = await Milkdown.make().config(configureWikiMarkdown).use(wikiMarkdownPlugins).create();
+  const seeded = new Y.Doc();
+  try {
+    editor.action((ctx) => {
+      const parsed = ctx.get(parserCtx)(markdown);
+      prosemirrorToYXmlFragment(parsed, seeded.getXmlFragment("prosemirror"));
+    });
+    const update = Y.encodeStateAsUpdate(seeded);
+    return (doc: Y.Doc) => Y.applyUpdate(doc, update);
+  } finally {
+    seeded.destroy();
+    await editor.destroy();
+  }
+}
 
 /** Someone else's text reaching the live document from the server, as the Hocuspocus sync update carries it. */
 async function remoteEdit(text: string) {
@@ -477,13 +500,31 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
   });
 
-  test("a collaborator's edit present in the first live sync blocks promotion before the server persists dirty", async () => {
-    FakeCollabSocket.seed = seedBlocks([
-      { type: "paragraph", text: "Jonas: rollers are cleaned twice a day." },
-    ]);
+  test("an untouched page with bold wiki links, wrapped bold, or linked images stays promotable after live sync (R4-1)", async () => {
+    const body =
+      "Check **[[Ink suppliers]]**, **line one\nline two**, and [![press](https://example.com/p.png)](https://example.com).";
+    FakeCollabSocket.seed = await seedMarkdown(body);
+    const { app, bar, calls } = await open({
+      meta: { docKind: "policy" },
+      body,
+      live: true,
+      promote: (_sent, read) => ({
+        body: read().then((page) => ({ outcome: "promoted", page, exception: false })),
+      }),
+    });
+    expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(false);
+    const drawer = await startPromotion(app, bar);
+    await app.user.click(drawer.getByRole("button", { name: "Make official" }));
+    await waitFor(() => expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(true));
+  });
+
+  test("when the first live sync carries a newer published version before HTTP catches up, governance unlocks once HTTP matches", async () => {
+    const publishedV3 = "Published version three text.";
+    FakeCollabSocket.seed = await seedMarkdown(publishedV3);
+    const options: Options = { meta: { docKind: "policy" }, live: true };
     const server = newServer();
-    const state = governed(server, { meta: { docKind: "policy" }, live: true });
-    await renderApp({
+    governed(server, options);
+    const app = await renderApp({
       path: PAGE,
       signedInAs: "usr_ana",
       server,
@@ -493,19 +534,25 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     await waitFor(() =>
       expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true),
     );
-    expect(bar.getByRole("button", { name: "Archive" }).hasAttribute("disabled")).toBe(true);
-    expect(bar.getByText(/Publish or discard the unpublished changes first/)).toBeDefined();
-    expect(state.calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
+    options.version = 3;
+    options.body = publishedV3;
+    await app.runtime.queryClient.invalidateQueries();
+    await waitFor(() =>
+      expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(false),
+    );
   });
 
-  test("a version advance caught by preflight routes the promotion drawer to Check again", async () => {
-    const options: Options = { meta: { docKind: "policy" } };
+  test("when HTTP advances to a clean newer version before the live editor catches up, preflight offers Check again", async () => {
+    const bodyV2 = "Clean version two body.";
+    FakeCollabSocket.seed = await seedMarkdown(bodyV2);
+    const options: Options = { meta: { docKind: "policy" }, body: bodyV2, live: true };
     const { app, bar, calls } = await open(options);
     const drawer = await startPromotion(app, bar);
-    // Page moved to version 3 before the governor clicked Make official.
     options.version = 3;
+    options.body = "Clean version three body.";
     await app.user.click(drawer.getByRole("button", { name: "Make official" }));
     expect(await drawer.findByRole("button", { name: "Check again" })).toBeDefined();
+    expect(drawer.queryByText(/Publish or discard/) === null).toBe(true);
     expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
   });
 

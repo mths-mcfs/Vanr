@@ -372,6 +372,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   useEffect(() => {
     if (kind !== undefined) seekAnchor(kind);
   }, [kind, seekAnchor]);
+  // Clear an initial-sync mismatch once the published HTTP body catches up, without flagging a clean live editor
+  // as dirty merely because HTTP advanced to a newer published version before the Yjs update arrived.
+  useEffect(() => {
+    if (!syncedDirty || body === undefined || source?.kind !== "live" || editor.current === null) return;
+    if (!editor.current.liveDiffers(body)) setSyncedDirty(false);
+  }, [body, source, syncedDirty]);
 
   if (p === undefined) {
     if (gone || (page.isError && isApiError(page.error) && page.error.status === 404))
@@ -500,15 +506,11 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
    * and the page may be on a newer version than the one decided on.
    */
   const confirmPublished = async (version: number) => {
-    if (unpublishedNow.current) throw new Error(t("governance.publishFirst"));
     const fresh = await api.getWikiPage({ workspaceId, pageId: slug });
-    if (
-      fresh.draft?.dirty === true ||
-      unpublishedNow.current ||
-      editor.current?.liveDiffers(fresh.body) === true
-    )
-      throw new Error(t("governance.publishFirst"));
+    if (fresh.draft?.dirty === true) throw new Error(t("governance.publishFirst"));
     if (fresh.version !== version) throw new PageVersionChangedError(t("governance.changed"));
+    if (unpublishedNow.current || editor.current?.liveDiffers(fresh.body) === true)
+      throw new Error(t("governance.publishFirst"));
   };
 
   /** Writes the page's fields over `decidedOn`, the version on screen when the change was decided. */

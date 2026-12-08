@@ -35,7 +35,12 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { relativePositionToAbsolutePosition, ySyncPluginKey } from "y-prosemirror";
+import {
+  prosemirrorToYXmlFragment,
+  relativePositionToAbsolutePosition,
+  ySyncPluginKey,
+  yXmlFragmentToProseMirrorRootNode,
+} from "y-prosemirror";
 import * as Y from "yjs";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Live } from "../page/collab.ts";
@@ -410,9 +415,19 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       let differs = false;
       editorRef.current?.action((ctx) => {
         const view = ctx.get(editorViewCtx);
-        const published = ctx.get(parserCtx)(markdown);
-        const serialize = ctx.get(serializerCtx);
-        differs = serialize(view.state.doc).trim() !== serialize(published).trim();
+        const parsed = ctx.get(parserCtx)(markdown);
+        // Round-trip the published Markdown through a scratch Yjs fragment just like the server does so
+        // formatting y-prosemirror normalizes (bold wiki links, linked images, wrapped marks) never looks dirty.
+        const scratch = new Y.Doc();
+        try {
+          const fragment = scratch.getXmlFragment("prosemirror");
+          prosemirrorToYXmlFragment(parsed, fragment);
+          const published = yXmlFragmentToProseMirrorRootNode(fragment, view.state.schema);
+          const serialize = ctx.get(serializerCtx);
+          differs = serialize(view.state.doc).trim() !== serialize(published).trim();
+        } finally {
+          scratch.destroy();
+        }
       });
       return differs;
     },
