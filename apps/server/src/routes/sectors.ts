@@ -1,8 +1,9 @@
 // Sectors over HTTP: CRUD, the kill switch, members, grants and the month's budget. The rules of who may do what
 // live in sectors.ts; a sector of another workspace answers 404, like one that doesn't exist. The cap, the spend and
 // the holds are for whoever may `view_usage` (admins), as with agents: anyone else reads the cap as null.
-import type { SectorInput, SectorPatch, SectorPolicy } from "@vanr/contract";
+import type { SectorExecutionProfile, SectorInput, SectorPatch, SectorPolicy } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { findModel } from "@vanr/engine/models/catalog";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
@@ -23,6 +24,7 @@ import {
   sectorAccess,
   sectorBudget,
   sectorsOf,
+  setSectorGrantPolicy,
   setSectorMember,
   toSector,
   toSectorGrant,
@@ -42,6 +44,25 @@ const policy = z
     secretAllowlist: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
   })
   .strict() satisfies z.ZodType<SectorPolicy>;
+
+const modelId = z.string().refine((m) => findModel(m) !== null, "Unknown model");
+
+/** How the sector's own calls run. Strict: harness fields are refused, not dropped. */
+const executionProfile = z
+  .object({
+    model: modelId.optional(),
+    fastModel: modelId.optional(),
+    effort: z.enum(["low", "medium", "high"]).optional(),
+    maxTokens: z.number().int().min(1).max(64_000).optional(),
+    credentialId: z.string().min(1).max(64).nullable().optional(),
+    runnerId: z.string().min(1).max(64).nullable().optional(),
+  })
+  .strict() satisfies z.ZodType<SectorExecutionProfile>;
+
+/** A grant's limits (quotas, allowed operations): a JSON object of at most 8 KB. */
+const grantPolicy = z
+  .record(z.string(), z.unknown())
+  .refine((p) => JSON.stringify(p).length <= 8192, "The grant's limits are too large");
 
 const name = z.string().trim().min(1).max(80);
 const description = z.string().max(2000);
@@ -79,6 +100,7 @@ export function registerSectors(app: Hono<AppEnv>) {
           description: description.optional(),
           budgetPerMonthUsd: budget.optional(),
           policy: policy.optional(),
+          executionProfile: executionProfile.optional(),
         })
         .strict() satisfies z.ZodType<SectorInput>,
     );
@@ -103,6 +125,7 @@ export function registerSectors(app: Hono<AppEnv>) {
           description: description.optional(),
           budgetPerMonthUsd: budget.optional(),
           policy: policy.optional(),
+          executionProfile: executionProfile.optional(),
         })
         .strict() satisfies z.ZodType<SectorPatch>,
     );
@@ -204,6 +227,7 @@ export function registerSectors(app: Hono<AppEnv>) {
             "agent",
             "connection",
             "credential",
+            "data_source",
             "database",
             "mail_connection",
             "runner",
@@ -211,6 +235,7 @@ export function registerSectors(app: Hono<AppEnv>) {
           ]),
           resourceId: z.string().min(1).max(1024),
           mode: z.enum(["read", "use", "write"]).default("use"),
+          policy: grantPolicy.optional(),
         })
         .strict(),
     );
@@ -218,6 +243,14 @@ export function registerSectors(app: Hono<AppEnv>) {
     const row = await grantToSector(db, a, { ...input, by: me.userId, at: now() });
     changed(c, a.sector);
     return c.json({ grant: toSectorGrant(row) }, 201);
+  });
+
+  app.patch(`${SECTOR}/grants/:grantId`, async (c) => {
+    const a = await access(c);
+    const { policy } = await readJson(c, z.object({ policy: grantPolicy }).strict());
+    const row = await setSectorGrantPolicy(c.get("deps").db, a, { grantId: param(c, "grantId"), policy });
+    changed(c, a.sector);
+    return c.json({ grant: toSectorGrant(row) });
   });
 
   app.delete(`${SECTOR}/grants/:grantId`, async (c) => {

@@ -19,6 +19,7 @@ import type {
   SectorBudgetPort,
   SectorBudgetStatus,
   SectorCredentialPort,
+  SectorExecutionProfile,
   SectorGrant,
   SectorGrantKind,
   SectorGrantMode,
@@ -231,6 +232,7 @@ export async function createSector(
         description: input.description ?? "",
         budgetPerMonthUsd: input.budgetPerMonthUsd ?? null,
         policy: input.policy ?? {},
+        executionProfile: await nextProfile(db, null, {}, input.executionProfile ?? {}),
         createdBy: input.by,
         createdAt: input.at,
         updatedAt: input.at,
@@ -244,7 +246,47 @@ export async function createSector(
   }
 }
 
-/** Name and description: the lead's. Budget and policy: an admin's. */
+/**
+ * The execution profile a write leaves. Model, fast model, effort and token cap are replaced as sent. The credential and
+ * the runner are an admin's: one left out keeps the current one, null clears it, and one set must be live and granted
+ * to the sector for use (`sectorUses`), or the write is refused (fail closed). A new sector holds no grants yet, so it
+ * starts with neither. The run checks the credential's grant again, so a later revoke still stops it.
+ */
+async function nextProfile(
+  db: Db,
+  access: Pick<SectorAccess, "sector" | "admin"> | null,
+  current: SectorExecutionProfile,
+  asked: SectorExecutionProfile,
+): Promise<SectorExecutionProfile> {
+  const { credentialId, runnerId, ...rest } = asked;
+  if ((credentialId !== undefined || runnerId !== undefined) && access?.admin === false)
+    throw forbidden("Only an admin sets a sector's credential and runner");
+  const granted = async (kind: "credential" | "runner", id: string) => {
+    const sector = access?.sector;
+    if (
+      sector &&
+      (await sectorUses(db, sector, kind, id)) &&
+      (await grantable(db, sector.workspaceId, kind, id))
+    )
+      return;
+    throw new HttpError(400, "sector.not_granted", `Grant the ${kind} to the sector for use first`, {
+      field: `${kind}Id`,
+    });
+  };
+  if (credentialId) await granted("credential", credentialId);
+  if (runnerId) await granted("runner", runnerId);
+  const next: SectorExecutionProfile = { ...rest };
+  const credential = credentialId === undefined ? current.credentialId : credentialId;
+  const runner = runnerId === undefined ? current.runnerId : runnerId;
+  if (credential) next.credentialId = credential;
+  if (runner) next.runnerId = runner;
+  return next;
+}
+
+/**
+ * Name, description and the profile's model, effort and tokens: the lead's. Budget, policy and the profile's credential
+ * and runner: an admin's.
+ */
 export async function updateSector(db: Db, access: SectorAccess, patch: SectorPatch, at: Date) {
   const { sector } = access;
   if (!access.manage) throw forbidden();
@@ -255,6 +297,8 @@ export async function updateSector(db: Db, access: SectorAccess, patch: SectorPa
   if (patch.description !== undefined) set.description = patch.description;
   if (patch.budgetPerMonthUsd !== undefined) set.budgetPerMonthUsd = patch.budgetPerMonthUsd;
   if (patch.policy !== undefined) set.policy = patch.policy satisfies SectorPolicy;
+  if (patch.executionProfile !== undefined)
+    set.executionProfile = await nextProfile(db, access, sector.executionProfile, patch.executionProfile);
   return updateLive(db, sector, set);
 }
 
@@ -518,7 +562,14 @@ async function grantable(
 export async function grantToSector(
   db: Db,
   access: SectorAccess,
-  input: { resourceKind: SectorGrantKind; resourceId: string; mode: SectorGrantMode; by: string; at: Date },
+  input: {
+    resourceKind: SectorGrantKind;
+    resourceId: string;
+    mode: SectorGrantMode;
+    policy?: Record<string, unknown>;
+    by: string;
+    at: Date;
+  },
 ): Promise<GrantRow> {
   if (!access.admin) throw forbidden("Only an admin grants resources to a sector");
   const { sector } = access;
@@ -535,6 +586,7 @@ export async function grantToSector(
           resourceKind: input.resourceKind,
           resourceId: input.resourceId,
           mode: input.mode,
+          policy: input.policy ?? {},
           createdBy: input.by,
           createdAt: input.at,
         })
@@ -547,6 +599,32 @@ export async function grantToSector(
       throw conflict("sector.grant_exists", "The sector already has this resource; revoke it first");
     throw err;
   }
+}
+
+/** A live grant's limits, replaced as sent: an admin's, like the grant itself. */
+export async function setSectorGrantPolicy(
+  db: Db,
+  access: SectorAccess,
+  input: { grantId: string; policy: Record<string, unknown> },
+): Promise<GrantRow> {
+  if (!access.admin) throw forbidden("Only an admin sets a sector grant's limits");
+  const { sector } = access;
+  return inLiveSector(db, sector, async (tx) => {
+    const [row] = await tx
+      .update(sectorGrants)
+      .set({ policy: input.policy })
+      .where(
+        and(
+          eq(sectorGrants.id, input.grantId),
+          eq(sectorGrants.workspaceId, sector.workspaceId),
+          eq(sectorGrants.sectorId, sector.id),
+          isNull(sectorGrants.revokedAt),
+        ),
+      )
+      .returning();
+    if (!row) throw notFound("Grant not found");
+    return row;
+  });
 }
 
 export async function revokeSectorGrant(
