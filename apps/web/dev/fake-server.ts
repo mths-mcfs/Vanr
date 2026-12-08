@@ -37,6 +37,7 @@ export type FakeMethod = MethodName | AuthMethod;
  */
 const NONE_YET: Partial<Record<FakeMethod, unknown>> = {
   listSectors: { sectors: [] },
+  listSectorMembers: { members: [] },
   listDecisions: { decisions: [], nextCursor: null },
 };
 

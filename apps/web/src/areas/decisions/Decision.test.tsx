@@ -316,7 +316,7 @@ describe("who answers", () => {
     expect(screen.queryByText("Only the sector's leads and workspace admins decide this.") === null).toBe(
       true,
     );
-    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    await app.user.click(within(screen.getByRole("main")).getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
   });
 

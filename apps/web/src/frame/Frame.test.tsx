@@ -440,16 +440,18 @@ describe("the home of a workspace", () => {
   const card = async (label: string) => (await screen.findByText(label)).closest("li") as HTMLElement;
   const pulse = () => screen.getByRole("region", { name: "Sectors" });
   /** A server whose answers to the paths ending in a key are what its function makes of them. */
-  const answering = (changes: Record<string, (body: Record<string, unknown>) => unknown>) => {
+  const answering = (changes: Record<string, (body: Record<string, unknown>, url: URL) => unknown>) => {
     const server = newServer();
     const fetch = server.fetch.bind(server);
     server.fetch = (jar) => {
       const send = fetch(jar);
       return async (url, init) => {
         const response = await send(url, init);
-        const path = new URL(url, "http://vanr.test").pathname;
-        const change = Object.entries(changes).find(([end]) => path.endsWith(end))?.[1];
-        return change !== undefined && response.ok ? Response.json(change(await response.json())) : response;
+        const parsed = new URL(url, "http://vanr.test");
+        const change = Object.entries(changes).find(([end]) => parsed.pathname.endsWith(end))?.[1];
+        return change !== undefined && response.ok
+          ? Response.json(change(await response.json(), parsed))
+          : response;
       };
     };
     return server;
@@ -457,7 +459,12 @@ describe("the home of a workspace", () => {
   const withOverview = (change: (overview: Record<string, unknown>) => Record<string, unknown>) =>
     answering({ "/overview": change });
   const AT = "2026-11-14T10:00:00.000Z";
-  const item = (id: string, kind: string, dueAt: string | null = null) => ({
+  const item = (
+    id: string,
+    kind: string,
+    dueAt: string | null = null,
+    sectorId: string | null = "sec_print",
+  ) => ({
     id,
     approvalId: kind === "action_approval" ? `apr_${id}` : null,
     createdAt: AT,
@@ -470,7 +477,7 @@ describe("the home of a workspace", () => {
     resolution: null,
     resolvedAt: null,
     resolvedBy: null,
-    sectorId: "sec_print",
+    sectorId,
     status: "pending",
     subjectId: null,
     subjectKind: null,
@@ -518,7 +525,7 @@ describe("the home of a workspace", () => {
       ),
     ).toBeDefined();
     expect(await cards()).toEqual([
-      "Waiting for your decision2 decisionsOpen the queue",
+      "Waiting for your decision2 decisions2 due within a dayOpen the queue",
       "Principal AgentNone yetName one in Agents",
       "Running now2 runs",
       "Agent budget38% of this month's budget spentSee usage",
@@ -558,7 +565,7 @@ describe("the home of a workspace", () => {
     expect(within(await decisions()).getByRole("link", { name: "Open the queue" })).toBeDefined();
   });
 
-  test("the count adds the approvals the person may answer to every other open item they see", async () => {
+  test("the count adds the approvals the person may answer to every other open item they may resolve", async () => {
     const soon = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     const later = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
     // The approval in the queue is one of the overview's two, or one this person may only read.
@@ -571,24 +578,138 @@ describe("the home of a workspace", () => {
     await open(HOME, { server: answering({ "/decisions": () => ({ decisions, nextCursor: null }) }) });
     expect(await screen.findByText(/5 decisions are waiting for you\./)).toBeDefined();
     expect((await card("Waiting for your decision")).textContent).toBe(
-      "Waiting for your decision5 decisions1 due within a dayOpen the queue",
+      "Waiting for your decision5 decisions3 due within a dayOpen the queue",
     );
     expect(await both("Decisions, 5 waiting")).toHaveLength(2);
   });
 
-  test("past the first page of the queue, the count says 99+", async () => {
-    const decisions = [item("dec_gap", "knowledge_gap")];
-    await open(HOME, { server: answering({ "/decisions": () => ({ decisions, nextCursor: "more" }) }) });
+  test("a page full of read-only approvals does not invent 99+, and paging finds later resolvable items", async () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => item(`dec_ro_${i}`, "action_approval"));
+    const page2 = [item("dec_ro_100", "action_approval")];
+    const server = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": (_body, url) =>
+        url.searchParams.get("cursor") === "p2"
+          ? { decisions: page2, nextCursor: null }
+          : { decisions: page1, nextCursor: "p2" },
+    });
+    const app = await open(HOME, { server });
+    const decisionsCard = await card("Waiting for your decision");
+    await within(decisionsCard).findByText("Nothing to decide");
+    expect(decisionsCard.textContent).toBe(
+      "Waiting for your decision0 decisionsNothing to decideOpen the queue",
+    );
+    expect(screen.queryByRole("link", { name: /Decisions, .* waiting/ }) === null).toBe(true);
+    app.unmount();
+
+    const serverWithLaterGap = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": (_body, url) =>
+        url.searchParams.get("cursor") === "p2"
+          ? {
+              decisions: [
+                item(
+                  "dec_gap_1",
+                  "knowledge_gap",
+                  new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+                ),
+                item("dec_gap_2", "desk_handoff"),
+              ],
+              nextCursor: null,
+            }
+          : { decisions: page1, nextCursor: "p2" },
+    });
+    await open(HOME, { server: serverWithLaterGap });
+    expect(await screen.findByText(/2 decisions are waiting for you\./)).toBeDefined();
+    expect((await card("Waiting for your decision")).textContent).toBe(
+      "Waiting for your decision2 decisionsOpen the queue",
+    );
+    expect(await both("Decisions, 2 waiting")).toHaveLength(2);
+  });
+
+  test("100 resolvable decisions show 99+ on Home and 100 waiting in navigation", async () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => item(`dec_gap_${i}`, "knowledge_gap"));
+    const server = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": () => ({ decisions: page1, nextCursor: "p2" }),
+    });
+    await open(HOME, { server });
     expect((await card("Waiting for your decision")).textContent).toContain("99+ decisions");
     expect(await both("Decisions, 100 waiting")).toHaveLength(2);
   });
 
-  test("the Principal Agent has a card with whether it works, a way to message it and its profile", async () => {
+  test("a plain member only counts non-approval items from sectors they lead, and hides admin-only links", async () => {
+    const soon = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const decisions = [
+      item("dec_print", "knowledge_gap", soon, "sec_print"),
+      item("dec_sales", "knowledge_gap", soon, "sec_sales"),
+      item("dec_global", "premise_challenged", soon, null),
+    ];
+    const memberServer = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": () => ({ decisions, nextCursor: null }),
+      "/sectors/sec_print/members": () => ({
+        members: [{ createdAt: AT, role: "member", sectorId: "sec_print", userId: "usr_iris" }],
+      }),
+      "/sectors/sec_sales/members": () => ({
+        members: [{ createdAt: AT, role: "member", sectorId: "sec_sales", userId: "usr_iris" }],
+      }),
+    });
+    const app = await open(HOME, { server: memberServer, signedInAs: "usr_iris" });
+    const decisionsCard = await card("Waiting for your decision");
+    await within(decisionsCard).findByText("Nothing to decide");
+    expect(decisionsCard.querySelector(".side__decision") === null).toBe(true);
+    expect(screen.queryByText(/waiting for you/) === null).toBe(true);
+    expect(screen.queryByRole("link", { name: /Decisions, .* waiting/ }) === null).toBe(true);
+    // Plain members cannot name a Principal Agent or create a sector.
+    const principalCard = await card("Principal Agent");
+    expect(within(principalCard).queryByRole("link", { name: "Name one in Agents" }) === null).toBe(true);
+    expect(within(principalCard).getByRole("link", { name: "See agents" })).toBeDefined();
+    expect(within(pulse()).queryByRole("link", { name: "Set up a sector" }) === null).toBe(true);
+    app.unmount();
+
+    const leadServer = answering({
+      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
+      "/decisions": () => ({ decisions, nextCursor: null }),
+      "/sectors/sec_print/members": () => ({
+        members: [{ createdAt: AT, role: "lead", sectorId: "sec_print", userId: "usr_iris" }],
+      }),
+      "/sectors/sec_sales/members": () => ({
+        members: [{ createdAt: AT, role: "member", sectorId: "sec_sales", userId: "usr_iris" }],
+      }),
+    });
+    await open(HOME, { server: leadServer, signedInAs: "usr_iris" });
+    expect(await screen.findByText(/1 decision is waiting for you\./)).toBeDefined();
+    expect((await card("Waiting for your decision")).textContent).toBe(
+      "Waiting for your decision1 decision1 due within a dayOpen the queue",
+    );
+    expect(await both("Decisions, 1 waiting")).toHaveLength(2);
+  });
+
+  test("decisions that fail to load leave the rest of the home, and can be retried from the card", async () => {
+    const server = answering({ "/overview": (overview) => ({ ...overview, budgetSpentPct: 38 }) });
+    server.force("listDecisions", { kind: "error", status: 403, code: "forbidden" });
+    const app = await open(HOME, { server });
+    expect(await cards()).toHaveLength(4);
+    expect(await card("Principal Agent")).toBeDefined();
+    expect(await card("Running now")).toBeDefined();
+    expect(await card("Agent budget")).toBeDefined();
+    expect(await within(pulse()).findByText(/^No sectors yet\./)).toBeDefined();
+    const decisionsCard = await card("Waiting for your decision");
+    const alert = await within(decisionsCard).findByRole("alert");
+    expect(alert.textContent).toContain("The waiting decisions could not be loaded.");
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(async () =>
+      expect((await card("Waiting for your decision")).textContent).toContain("2 decisions"),
+    );
+  });
+
+  test("the Principal Agent has a card with whether it works, a way to message it when reachable, and its profile", async () => {
     const server = newServer();
     const scout = server.agents.find((agent) => agent.id === "agt_scout");
     if (scout === undefined) throw new Error("the fake server has no Scout");
     scout.isPrimary = true;
-    await open(HOME, { server });
+    const app = await open(HOME, { server });
     const principal = await card("Principal Agent");
     expect(within(principal).getByText("Scout")).toBeDefined();
     expect(within(principal).getByText("at work")).toBeDefined();
@@ -600,6 +721,16 @@ describe("the home of a workspace", () => {
       ["Message Scout", `${HOME}/dm/agent/agt_scout`],
       ["See its profile", `${HOME}/agents/agt_scout`],
     ]);
+    app.unmount();
+
+    scout.reachable = false;
+    await open(HOME, { server });
+    const unreachable = await card("Principal Agent");
+    expect(
+      within(unreachable)
+        .getAllByRole("link")
+        .map((link) => [link.textContent, link.getAttribute("href")]),
+    ).toEqual([["See its profile", `${HOME}/agents/agt_scout`]]);
   });
 
   test("with no sector yet, the pulse says what one is and leads to setting one up", async () => {

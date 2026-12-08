@@ -17,7 +17,7 @@ import type { ReactNode } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { agentsAtWork } from "../../frame/at-work.ts";
-import { OPEN_DECISIONS, urgentDecisions, waitingDecisions } from "../../frame/waiting.ts";
+import { useWaitingDecisions, type WaitingState } from "../../frame/waiting.ts";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useSession } from "../../session/react.tsx";
 
@@ -32,25 +32,29 @@ export function HomeScreen() {
   const overview = useApiQuery("getOverview", { workspaceId });
   const agents = useApiQuery("listAgents", { workspaceId });
   const runs = useApiQuery("listActiveRuns", { workspaceId });
-  const decisions = useApiQuery("listDecisions", { workspaceId, query: OPEN_DECISIONS });
   const workspace = me?.workspaces.find((candidate) => candidate.id === workspaceId);
+  const waiting = useWaitingDecisions(
+    workspaceId,
+    workspace?.role ?? "member",
+    me?.user.id ?? "",
+    overview.data?.myApprovalQueue,
+    workspace !== undefined && me !== undefined && me !== null,
+  );
   useDocumentTitle(t("route.home"));
 
-  if (overview.isPending || agents.isPending || runs.isPending || decisions.isPending)
-    return <ScreenLoading />;
+  if (overview.isPending || agents.isPending || runs.isPending) return <ScreenLoading />;
   if (overview.isError) return <ScreenError error={overview.error} onRetry={() => void overview.refetch()} />;
   if (agents.isError) return <ScreenError error={agents.error} onRetry={() => void agents.refetch()} />;
   if (runs.isError) return <ScreenError error={runs.error} onRetry={() => void runs.refetch()} />;
-  if (decisions.isError)
-    return <ScreenError error={decisions.error} onRetry={() => void decisions.refetch()} />;
 
   const working = agentsAtWork(agents.data, runs.data);
   const names = new Intl.ListFormat(locale, { type: "conjunction" }).format(
     working.map((agent) => agent.name),
   );
-  const { people, agents: agentCount, myApprovalQueue, budgetSpentPct } = overview.data;
-  const waiting = waitingDecisions(myApprovalQueue, decisions.data);
+  const { people, agents: agentCount, budgetSpentPct } = overview.data;
   const justStarted = people <= 1 || agentCount === 0;
+  const canConfigure = workspace !== undefined && can(workspace.role, "configure");
+  const canNamePrincipal = canConfigure && can(workspace.role, "manage_agents");
   const seesBudget =
     workspace !== undefined &&
     can(workspace.role, "view_usage") &&
@@ -68,19 +72,21 @@ export function HomeScreen() {
             agents: t("home.agents", { count: agentCount }),
           })}{" "}
           {working.length === 0 ? t("home.idle") : t("home.working", { count: working.length, names })}
-          {waiting > 0 && <> {t("home.waiting", { count: waiting })}</>}
+          {waiting.state === "ready" && waiting.count > 0 && (
+            <> {t("home.waiting", { count: waiting.count })}</>
+          )}
         </p>
       </div>
       <StatusCards
         workspaceId={workspaceId}
         budgetSpentPct={seesBudget ? budgetSpentPct : null}
         waiting={waiting}
-        urgent={urgentDecisions(decisions.data, Date.now())}
         principal={principal}
+        canNamePrincipal={canNamePrincipal}
         runs={runs.data}
         working={working}
       />
-      <SectorPulse workspaceId={workspaceId} />
+      <SectorPulse workspaceId={workspaceId} canCreate={canConfigure} />
       {justStarted && (
         <section className="page__section" aria-labelledby="home-start">
           <h2 className="page__heading" id="home-start">
@@ -110,17 +116,17 @@ function StatusCards({
   workspaceId,
   budgetSpentPct,
   waiting,
-  urgent,
   principal,
+  canNamePrincipal,
   runs,
   working,
 }: {
   workspaceId: string;
   /** Null when there is nothing to show this person. */
   budgetSpentPct: number | null;
-  waiting: number;
-  urgent: number;
+  waiting: WaitingState;
   principal: Agent | undefined;
+  canNamePrincipal: boolean;
   runs: readonly WorkingRun[];
   working: readonly Agent[];
 }) {
@@ -130,21 +136,7 @@ function StatusCards({
   const principalWorks = principal !== undefined && working.some((agent) => agent.id === principal.id);
   return (
     <ul className="home__cards" aria-label={t("home.cards")}>
-      <StatusCard
-        label={t("home.decisions.label")}
-        value={waiting > 99 ? "99+" : number.format(waiting)}
-        unit={t("home.decisions.unit", { count: waiting })}
-        decision={waiting > 0}
-      >
-        {waiting === 0 ? (
-          <span>{t("home.decisions.none")}</span>
-        ) : (
-          urgent > 0 && <span className="home__urgent">{t("home.decisions.urgent", { count: urgent })}</span>
-        )}
-        <AppLink className="app-link" route="decisions" params={{ workspaceId }}>
-          {t("home.decisions.link")}
-        </AppLink>
-      </StatusCard>
+      <DecisionsCard workspaceId={workspaceId} waiting={waiting} />
       <StatusCard
         label={t("home.principal.label")}
         value={principal?.name ?? t("home.principal.none")}
@@ -154,7 +146,7 @@ function StatusCards({
       >
         {principal === undefined ? (
           <AppLink className="app-link" route="agents" params={{ workspaceId }}>
-            {t("home.principal.agents")}
+            {t(canNamePrincipal ? "home.principal.agents" : "home.principal.browse")}
           </AppLink>
         ) : (
           <>
@@ -165,9 +157,11 @@ function StatusCards({
               working={principalWorks}
               aria-hidden="true"
             />
-            <AppLink className="app-link" route="dmAgent" params={{ workspaceId, agentId: principal.id }}>
-              {t("home.principal.message", { name: principal.name })}
-            </AppLink>
+            {principal.reachable && (
+              <AppLink className="app-link" route="dmAgent" params={{ workspaceId, agentId: principal.id }}>
+                {t("home.principal.message", { name: principal.name })}
+              </AppLink>
+            )}
             <AppLink className="app-link" route="agent" params={{ workspaceId, agentId: principal.id }}>
               {t("home.principal.profile")}
             </AppLink>
@@ -204,6 +198,50 @@ function StatusCards({
         </StatusCard>
       )}
     </ul>
+  );
+}
+
+function DecisionsCard({ workspaceId, waiting }: { workspaceId: string; waiting: WaitingState }) {
+  const t = useMessages("shell");
+  const common = useMessages("common");
+  const { locale } = useLocale();
+  const number = new Intl.NumberFormat(locale);
+  const hasWaiting = waiting.state === "ready" && waiting.count > 0;
+  return (
+    <Surface as="li" className="home__card">
+      <p className="home__card-label">
+        {t("home.decisions.label")}
+        {hasWaiting && <span className="side__decision" aria-hidden="true" />}
+      </p>
+      {waiting.state === "loading" ? (
+        <Skeleton />
+      ) : waiting.state === "failed" ? (
+        <p className="home__quiet" role="alert">
+          {t("home.decisions.failed")}{" "}
+          <button type="button" className="app-link-button" onClick={waiting.retry}>
+            {common("action.retry")}
+          </button>
+        </p>
+      ) : (
+        <p className="home__card-value">
+          <strong>{waiting.count > 99 ? "99+" : number.format(waiting.count)}</strong>{" "}
+          <span>{t("home.decisions.unit", { count: waiting.count })}</span>
+        </p>
+      )}
+      <div className="home__card-foot">
+        {waiting.state === "ready" &&
+          (waiting.count === 0 ? (
+            <span>{t("home.decisions.none")}</span>
+          ) : (
+            waiting.urgent > 0 && (
+              <span className="home__urgent">{t("home.decisions.urgent", { count: waiting.urgent })}</span>
+            )
+          ))}
+        <AppLink className="app-link" route="decisions" params={{ workspaceId }}>
+          {t("home.decisions.link")}
+        </AppLink>
+      </div>
+    </Surface>
   );
 }
 
@@ -252,7 +290,7 @@ function sectorTone(sectorId: string): SectorTone {
  * The sectors at a glance: how many run and how many their kill switch holds, then each one, paused first.
  * A help beside the cards, never a gate: while it loads or if it fails, the rest of the home stays.
  */
-function SectorPulse({ workspaceId }: { workspaceId: string }) {
+function SectorPulse({ workspaceId, canCreate }: { workspaceId: string; canCreate: boolean }) {
   const t = useMessages("shell");
   const common = useMessages("common");
   const sectors = useApiQuery("listSectors", { workspaceId, query: {} });
@@ -285,10 +323,15 @@ function SectorPulse({ workspaceId }: { workspaceId: string }) {
         </p>
       ) : live.length === 0 ? (
         <p className="home__quiet">
-          {t("home.sectors.empty")}{" "}
-          <AppLink className="app-link" route="sectors" params={{ workspaceId }}>
-            {t("home.sectors.create")}
-          </AppLink>
+          {t("home.sectors.empty")}
+          {canCreate && (
+            <>
+              {" "}
+              <AppLink className="app-link" route="sectors" params={{ workspaceId }}>
+                {t("home.sectors.create")}
+              </AppLink>
+            </>
+          )}
         </p>
       ) : (
         <>
