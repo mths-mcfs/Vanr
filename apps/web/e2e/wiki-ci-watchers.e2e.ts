@@ -1,7 +1,7 @@
 // The wiki's CI and its watchers, in the project's language. A draft is written as freely as any page; making
 // it official runs the promotion check, which names the official page it contradicts, and the owner promotes it
 // with an exception. A premise of an official page, watched against a Base, is challenged when a row of that
-// Base breaks it.
+// Base breaks it, queuing a `premise_challenged` item in Decisions that the owner resolves in the browser.
 //
 // These journeys run on a server of their own (wiki-ci-boot.ts): the same server as the other journeys, with
 // a deterministic embedder and a scripted model that judges the two pages of each check, so the contradiction
@@ -27,7 +27,7 @@ async function startWikiCiServer(webDist: string, logPath: string): Promise<Runn
   const child = spawn("bun", [BOOT], {
     cwd: dir,
     stdio: ["pipe", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, WEB_DIST: webDist },
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, WEB_DIST: webDist, WIKI_CI_SCRATCH_DIR: dir },
   });
   child.stderr?.pipe(log, { end: false });
   const stop = async () => {
@@ -164,19 +164,21 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   await promote.click();
   await expect(drawer).toBeHidden();
   await expect(
-    page.getByText(t("wiki", "promotion.promotedException", { title: DRAFT_TITLE })),
+    page.getByText(t("wiki", "promotion.promotedException", { title: DRAFT_TITLE }), { exact: true }),
   ).toBeVisible();
+  await expect(status("official")).toBeVisible();
+  await page.reload();
   await expect(status("official")).toBeVisible();
 });
 
-test("a Base row that breaks a watched premise challenges the official page", async ({
+test("a Base row that breaks a watched premise challenges the official page and queues a decision", async ({
   page,
   t,
   seedUser,
   signIn,
   apiAs,
 }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(90_000);
   const owner = await seedUser({ workspace: "Corner Bookshop" });
   const api = await apiAs(owner);
   const ws = `/api/v1/workspaces/${owner.workspace.id}`;
@@ -242,4 +244,31 @@ test("a Base row that breaks a watched premise challenges the official page", as
   await expect(watcher.getByText(t("wiki", "watchers.fired", { count: 1 }), { exact: false })).toBeVisible();
   await watcher.getByRole("button", { name: t("wiki", "watchers.checkOne", { name }) }).click();
   await expect(watcher.getByRole("status")).toHaveText(t("wiki", "watchers.challenged", { value: "30" }));
+
+  // The broken premise queued a `premise_challenged` item in Decisions: the owner opens and resolves it.
+  await page.goto(`/workspace/${owner.workspace.id}/decisions`);
+  await expect(page.getByRole("link", { name })).toBeVisible();
+  await page.getByRole("link", { name }).click();
+  await expect(page.getByRole("heading", { level: 1, name })).toBeVisible();
+  await expect(page.getByText(t("decisions", "kind.premise_challenged"))).toBeVisible();
+  await expect(page.getByText(t("decisions", "premise.title"))).toBeVisible();
+  await expect(page.getByText(/= 30 \(expected <= 10\)/)).toBeVisible();
+
+  const answer = page.getByRole("region", { name: t("decisions", "answer.title") });
+  await answer.getByRole("radio", { name: t("decisions", "preset.update_page"), exact: true }).click();
+  await answer
+    .getByRole("textbox", { name: t("decisions", "answer.note") })
+    .fill("Spring promo exceeded the 10% cap; bring it back within policy.");
+  await answer.getByRole("button", { name: t("decisions", "answer.submit") }).click();
+  await expect(page.getByText(t("decisions", "status.resolved"), { exact: true })).toBeVisible();
+
+  // After a reload the resolved decision stays closed on the server with the chosen preset.
+  await page.reload();
+  await expect(page.getByText(t("decisions", "status.resolved"), { exact: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole("region", { name: t("decisions", "outcome.title") })
+      .getByText(t("decisions", "preset.update_page")),
+  ).toBeVisible();
+  await expect(answer).toHaveCount(0);
 });

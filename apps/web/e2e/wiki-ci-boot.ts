@@ -15,6 +15,7 @@
 // not the web's), in the working folder the parent made for it. It prints `{"url": ...}` as one line once the
 // server answers, logs to stderr, and stops the server on SIGTERM or when its parent goes away (stdin closes).
 import { randomBytes } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
 
 type ModelRequest = { system?: string; messages: { content: { type: string; text?: string }[] }[] };
@@ -118,7 +119,8 @@ async function boot(): Promise<Running> {
     try {
       return await startServer({ config, extraOrigins: config.trustedOrigins, modelProvider: scripted });
     } catch (error) {
-      if (attempt === 3 || !String(error).includes("EADDRINUSE")) throw error;
+      const code = (error as { code?: string } | null)?.code;
+      if (attempt === 3 || (code !== "EADDRINUSE" && !String(error).includes("EADDRINUSE"))) throw error;
     }
   }
 }
@@ -131,6 +133,8 @@ if (import.meta.main) {
     if (leaving) return;
     leaving = true;
     await running.stop().catch((error: unknown) => console.error(error));
+    const scratchDir = process.env.WIKI_CI_SCRATCH_DIR;
+    if (scratchDir) await rm(scratchDir, { recursive: true, force: true }).catch(() => {});
     process.exit(0);
   };
   process.on("SIGTERM", leave);
