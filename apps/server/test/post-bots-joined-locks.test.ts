@@ -773,10 +773,24 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           );
           expect(await runCount()).toBe(atPause);
           const rows = await executions();
-          // Each fire either launched a run that committed before the pause, or read the sector paused.
+          // Each pre-pause fire either launched a run that committed before the pause, skipped on overlap (the
+          // routine's queue holds one running + one queued fire), or read the sector paused once the kill switch
+          // committed; no post-pause event ever launched a run.
           const launched = rows.filter((r) => r.status === "ok");
           expect(launched).toHaveLength(atPause);
-          for (const r of rows.filter((r) => r.status !== "ok")) expect(r.reason).toBe("sector_paused");
+          for (const r of rows.filter((r) => r.status !== "ok")) {
+            expect(r.status).toBe("skipped");
+            expect(["sector_paused", "overlap"]).toContain(r.reason ?? "");
+          }
+          const postPauseIds = new Set(Array.from({ length: EVENTS / 2 }, (_, i) => `row_${EVENTS / 2 + i}`));
+          const allRuns = await db
+            .select({ input: processRuns.input })
+            .from(processRuns)
+            .where(eq(processRuns.processId, processId));
+          for (const run of allRuns) {
+            const rowId = (run.input as { rowId?: unknown } | null)?.rowId;
+            expect(postPauseIds.has(String(rowId))).toBe(false);
+          }
           expect(EVENTS - launched.length).toBeGreaterThanOrEqual(EVENTS / 2);
           // A run that committed before the pause either ran its step first or was stopped by the kill switch
           // before running anything: none is left queued or running under the paused sector.
