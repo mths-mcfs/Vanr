@@ -6,10 +6,70 @@
 // not change the process sees the canvas without its editing.
 import { useMemo, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
-import { GraphCanvas, type GraphEditConfig } from "../work/GraphCanvas.tsx";
+import {
+  GraphCanvas,
+  type GraphEdgeInput,
+  type GraphEditConfig,
+  type GraphNodeInput,
+} from "../work/GraphCanvas.tsx";
 import { useStepMaker } from "./DocumentMode.tsx";
-import { graphShape, graphToSpec, type ProcessGraph, type StepCardData, specToGraph } from "./graph.ts";
+import { graphToSpec, type ProcessGraph, type StepCardData, specToGraph } from "./graph.ts";
 import type { ProcessSpec, ProcessStep } from "./spec.ts";
+
+type Snapshot = {
+  nodes: readonly GraphNodeInput[];
+  edges: readonly GraphEdgeInput[];
+  entry: string | undefined;
+};
+
+/** Same nodes (by id and `data` object reference) and edges; a newly added palette step has fresh `data`. */
+function sameStructure(
+  a: Pick<Snapshot, "nodes" | "edges">,
+  nodes: readonly GraphNodeInput[],
+  edges: readonly GraphEdgeInput[],
+): boolean {
+  return (
+    a.nodes.length === nodes.length &&
+    a.edges.length === edges.length &&
+    a.nodes.every((node, index) => {
+      const other = nodes[index];
+      return other !== undefined && node.id === other.id && Object.is(node.data, other.data);
+    }) &&
+    a.edges.every((edge, index) => {
+      const other = edges[index];
+      return (
+        other !== undefined &&
+        edge.source === other.source &&
+        edge.target === other.target &&
+        (edge.label ?? "") === (other.label ?? "")
+      );
+    })
+  );
+}
+
+function samePositions(a: readonly GraphNodeInput[], b: readonly GraphNodeInput[]): boolean {
+  return a.every((node, index) => {
+    const other = b[index];
+    return (
+      node.position !== undefined &&
+      other?.position !== undefined &&
+      Object.is(node.position.x, other.position.x) &&
+      Object.is(node.position.y, other.position.y)
+    );
+  });
+}
+
+function matchesHistoryStep(
+  target: Snapshot,
+  current: Snapshot,
+  nodes: readonly GraphNodeInput[],
+  edges: readonly GraphEdgeInput[],
+): boolean {
+  if (!sameStructure(target, nodes, edges)) return false;
+  // A pure move keeps structure identical: only match an Undo/Redo move when positions match explicitly.
+  if (sameStructure(current, nodes, edges)) return samePositions(target.nodes, nodes);
+  return true;
+}
 
 /** The canvas's palette, by the step kinds a person adds most; the document view offers every kind. */
 const PALETTE_KINDS = [
@@ -38,8 +98,8 @@ export function FlowMode({
   const open = useRef(onOpenStep);
   open.current = onOpenStep;
   const [emitted, setEmitted] = useState<{ spec: ProcessSpec; graph: ProcessGraph } | null>(null);
-  /** The entry of each graph this canvas has shown, by its shape. */
-  const entries = useRef(new Map<string, string>());
+  /** Undo/Redo stack mirroring GraphCanvas history so entry restoration applies only to real Undo/Redo. */
+  const history = useRef<{ spec: ProcessSpec; stack: Snapshot[]; index: number } | null>(null);
 
   const card = useMemo(
     () =>
@@ -59,6 +119,13 @@ export function FlowMode({
   );
   const projected = useMemo(() => specToGraph(spec, card), [spec, card]);
   const graph = emitted !== null && emitted.spec === spec ? emitted.graph : projected;
+  if (history.current === null || (emitted?.spec !== spec && history.current.spec !== spec)) {
+    history.current = {
+      spec,
+      stack: [{ nodes: graph.nodes, edges: graph.edges, entry: spec.entry }],
+      index: 0,
+    };
+  }
 
   const editable = useMemo<GraphEditConfig>(
     () => ({
@@ -75,11 +142,36 @@ export function FlowMode({
         remove: t("flow.remove"),
       },
       onGraphChange: (nodes, edges) => {
-        const shown = entries.current;
-        if (spec.entry !== undefined) shown.set(graphShape(graph.nodes, graph.edges), spec.entry);
-        const shape = graphShape(nodes, edges);
-        const next = graphToSpec(spec, nodes, edges, (id, kind) => make(kind, id), shown.get(shape)).spec;
-        if (next.entry !== undefined) shown.set(shape, next.entry);
+        const track = history.current ?? {
+          spec,
+          stack: [{ nodes: graph.nodes, edges: graph.edges, entry: spec.entry }],
+          index: 0,
+        };
+        const currentSnap = track.stack[track.index] ?? {
+          nodes: graph.nodes,
+          edges: graph.edges,
+          entry: spec.entry,
+        };
+        const prev = track.index > 0 ? track.stack[track.index - 1] : undefined;
+        const ahead = track.index + 1 < track.stack.length ? track.stack[track.index + 1] : undefined;
+        let restored: string | undefined;
+        let nextStack = track.stack;
+        let nextIndex = track.index;
+        if (prev !== undefined && matchesHistoryStep(prev, currentSnap, nodes, edges)) {
+          restored = prev.entry;
+          nextIndex = track.index - 1;
+        } else if (ahead !== undefined && matchesHistoryStep(ahead, currentSnap, nodes, edges)) {
+          restored = ahead.entry;
+          nextIndex = track.index + 1;
+        } else {
+          nextStack = track.stack.slice(0, track.index + 1);
+          nextIndex = nextStack.length;
+        }
+        const next = graphToSpec(spec, nodes, edges, (id, kind) => make(kind, id), restored).spec;
+        if (nextIndex === nextStack.length) {
+          nextStack = [...nextStack, { nodes, edges, entry: next.entry }];
+        }
+        history.current = { spec: next, stack: nextStack, index: nextIndex };
         setEmitted({ spec: next, graph: { nodes, edges } });
         onChange(next);
       },

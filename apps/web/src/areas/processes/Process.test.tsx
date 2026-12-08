@@ -188,6 +188,71 @@ describe("the canvas's Undo", () => {
     expect(spec.entry).toBe("agent_task-1");
     expect(spec.edges).toEqual([{ from: "agent_task-1", to: "agent_task-2" }]);
   });
+
+  test("deleting the entry step and adding a replacement that reuses its ID keeps the surviving step as entry (S1)", async () => {
+    const { app } = await openEditor(
+      (fake) => {
+        const onboard = fake.processes.find((each) => each.id === "prc_onboard");
+        if (onboard === undefined) throw new Error("no prc_onboard");
+        onboard.draftSpec = {
+          version: 1,
+          name: "Onboard a client",
+          triggers: [{ kind: "manual" }],
+          entry: "agent_task-2",
+          steps: [
+            {
+              id: "agent_task-1",
+              kind: "agent_task",
+              title: "First",
+              config: { instructions: "One" },
+              ui: { x: 0, y: 0 },
+            },
+            {
+              id: "agent_task-2",
+              kind: "agent_task",
+              title: "Second",
+              config: { instructions: "Two" },
+              ui: { x: 320, y: 0 },
+            },
+          ],
+          edges: [],
+        };
+      },
+      "usr_ana",
+      ONBOARD,
+      "Onboard a client",
+    );
+    await app.user.click(mode("Flow"));
+    const canvas = await screen.findByRole("region", { name: "Process flow" });
+    const toolbar = within(await screen.findByRole("toolbar", { name: "Edit steps" }));
+    const card = (id: string) => {
+      const found = canvas.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`);
+      if (found === null) throw new Error(`no card ${id}`);
+      return found;
+    };
+    const handle = (id: string, side: string) => {
+      const found = card(id).querySelector<HTMLElement>(`.react-flow__handle[data-handleid="${side}"]`);
+      if (found === null) throw new Error(`no handle ${side} on ${id}`);
+      return found;
+    };
+    card("agent_task-2").focus();
+    await app.user.keyboard("{Enter}");
+    await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(canvas.querySelector('.react-flow__node[data-id="agent_task-2"]') === null).toBe(true),
+    );
+
+    await app.user.click(toolbar.getByRole("button", { name: "Agent task" }));
+    await waitFor(() => expect(card("agent_task-2")).toBeDefined());
+    await app.user.click(handle("agent_task-1", "source-right"));
+    await app.user.click(handle("agent_task-2", "target-left"));
+    expect(await screen.findByText("Ready to publish.")).toBeDefined();
+
+    await app.user.click(mode("Code"));
+    const spec = JSON.parse(code());
+    expect(spec.entry).toBe("agent_task-1");
+    expect(spec.edges).toEqual([{ from: "agent_task-1", to: "agent_task-2" }]);
+  });
 });
 
 describe("saving, publishing and the versions", () => {
