@@ -1,11 +1,14 @@
 // The sectors hub: every part of the business as a card, with whether it runs or its kill switch holds
 // it, and its monthly cap for whoever sees spend. Active and archived sectors are two views; a search
 // narrows either. An admin creates a sector from here.
+//
+// The server's archived list holds every sector, live ones too: the archived view keeps only the archived.
 import { useApiQuery } from "@vanr/client/react";
 import { can, type Sector } from "@vanr/contract";
 import {
   Button,
   EmptyState,
+  ErrorState,
   Field,
   Input,
   SectorBadge,
@@ -17,9 +20,9 @@ import {
   TabsTrigger,
 } from "@vanr/ui";
 import { Plus } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
-import { ScreenError, useDocumentTitle } from "../../app/screens.tsx";
+import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useMe, useMoney } from "./access.ts";
 import { NewSectorDialog } from "./NewSector.tsx";
@@ -42,6 +45,8 @@ function SectorsView({ workspaceId }: { workspaceId: string }) {
   const [view, setView] = useState<View>("active");
   const [search, setSearch] = useState("");
   const [creating, setCreating] = useState(false);
+  // The button that opened the dialog: the focus goes back to it when the dialog closes.
+  const opener = useRef<HTMLElement | null>(null);
   useDocumentTitle(shell("route.sectors"));
   const list = useApiQuery("listSectors", {
     workspaceId,
@@ -49,23 +54,31 @@ function SectorsView({ workspaceId }: { workspaceId: string }) {
   });
 
   const create = admin && (
-    <Button variant="primary" icon={<Plus size={16} />} onClick={() => setCreating(true)}>
+    <Button
+      variant="primary"
+      icon={<Plus size={16} />}
+      onClick={(event) => {
+        opener.current = event.currentTarget;
+        setCreating(true);
+      }}
+    >
       {t("list.create")}
     </Button>
   );
 
   if (list.isError && list.data === undefined) {
     return (
-      <ScreenError
+      <PageError
+        heading={shell("route.sectors")}
         title={t("list.failed")}
         error={list.error}
         onRetry={() => void list.refetch()}
-        namespace="sectors"
       />
     );
   }
 
-  const shown = filterSectors(list.data ?? [], search);
+  const inView = (list.data ?? []).filter((sector) => isArchived(sector) === (view === "archived"));
+  const shown = filterSectors(inView, search);
   return (
     <div className="page page--wide sectors">
       <header className="sectors__head">
@@ -102,7 +115,7 @@ function SectorsView({ workspaceId }: { workspaceId: string }) {
           <Skeleton shape="block" />
           <Skeleton shape="block" />
         </div>
-      ) : list.data.length === 0 ? (
+      ) : inView.length === 0 ? (
         <EmptyState
           className="page__narrow"
           title={t(`list.empty.${view}.title`)}
@@ -120,7 +133,15 @@ function SectorsView({ workspaceId }: { workspaceId: string }) {
           ))}
         </ul>
       )}
-      {creating && <NewSectorDialog workspaceId={workspaceId} onClose={() => setCreating(false)} />}
+      {creating && (
+        <NewSectorDialog
+          workspaceId={workspaceId}
+          onClose={() => setCreating(false)}
+          returnFocus={() => {
+            if (opener.current?.isConnected) opener.current.focus();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -169,6 +190,32 @@ function SectorCard({
         )}
       </dl>
     </Surface>
+  );
+}
+
+/** A screen that could not load, still under its own heading. */
+export function PageError({
+  heading,
+  title,
+  error,
+  onRetry,
+}: {
+  heading: string;
+  title: string;
+  error: unknown;
+  onRetry: () => void;
+}) {
+  const common = useMessages("common");
+  const describe = useErrorMessage("sectors");
+  return (
+    <div className="page">
+      <h1 className="page__title">{heading}</h1>
+      <ErrorState
+        title={title}
+        description={describe(error)}
+        action={<Button onClick={onRetry}>{common("action.retry")}</Button>}
+      />
+    </div>
   );
 }
 

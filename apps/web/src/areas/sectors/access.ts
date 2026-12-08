@@ -24,8 +24,10 @@ export type SectorAccess = {
   admin: boolean;
   /** Pauses, renames and staffs the sector: an admin or the sector's lead. */
   manage: boolean;
-  /** Reads who is in the sector and what it was granted. */
+  /** Reads who is in the sector and what it was granted, and sees its processes and decisions. */
   member: boolean;
+  /** Whether the person's place in the sector is known yet: until then `manage` and `member` say no. */
+  known: boolean;
   /** Sees what the sector spends: `view_usage`. */
   seesSpend: boolean;
 };
@@ -38,12 +40,15 @@ export function useSectorAccess(workspaceId: string, sectorId: string): SectorAc
   const me = useMe(workspaceId);
   const admin = can(me.role, "configure");
   const members = useApiQuery("listSectorMembers", { workspaceId, sectorId });
-  const mine = members.data?.find((member) => member.userId === me.id);
+  // A refusal is the answer: someone just taken out of the sector keeps no lead controls from the cached list.
+  const refused = isForbidden(members.error);
+  const mine = refused ? undefined : members.data?.find((member) => member.userId === me.id);
   return {
     me: me.id,
     admin,
     manage: admin || mine?.role === "lead",
     member: admin || mine !== undefined,
+    known: admin || refused || members.data !== undefined,
     seesSpend: can(me.role, "view_usage"),
   };
 }

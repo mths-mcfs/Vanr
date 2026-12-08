@@ -8,7 +8,16 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { DESCRIPTION_MAX, NAME_MAX, parseBudget } from "./shared.ts";
 
-export function NewSectorDialog({ workspaceId, onClose }: { workspaceId: string; onClose: () => void }) {
+export function NewSectorDialog({
+  workspaceId,
+  onClose,
+  returnFocus,
+}: {
+  workspaceId: string;
+  onClose: () => void;
+  /** Where the focus goes when the dialog closes: the button that opened it. */
+  returnFocus: () => void;
+}) {
   const t = useMessages("sectors");
   const common = useMessages("common");
   const describe = useErrorMessage("sectors");
@@ -47,6 +56,10 @@ export function NewSectorDialog({ workspaceId, onClose }: { workspaceId: string;
         title={t("create.title")}
         description={t("create.intro")}
         closeLabel={common("action.close")}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          returnFocus();
+        }}
         footer={
           <>
             <Button variant="ghost" onClick={onClose}>

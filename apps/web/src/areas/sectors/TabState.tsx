@@ -1,5 +1,4 @@
 // A tab's list on its way, failed, or there. A refusal (403) says who may see it instead of an error.
-import type { UseQueryResult } from "@tanstack/react-query";
 import { Button, Callout, Skeleton } from "@vanr/ui";
 import type { ReactNode } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
@@ -12,7 +11,7 @@ export function TabState<T>({
   forbidden,
   children,
 }: {
-  query: Pick<UseQueryResult<T>, "data" | "error" | "isError" | "refetch">;
+  query: { data: T | undefined; error: unknown; isError: boolean; refetch: () => unknown };
   /** What could not be loaded. */
   failed: string;
   /** What to say when the server refuses the person; left out, a refusal is an error like any other. */
@@ -41,6 +40,16 @@ export function TabState<T>({
       actions={<Button onClick={() => void query.refetch()}>{common("action.retry")}</Button>}
     >
       {describe(query.error)}
+    </Callout>
+  );
+}
+
+/** What a tab says to someone outside the sector, whose lists the server keeps empty. */
+export function MembersOnly({ body }: { body: string }) {
+  const t = useMessages("sectors");
+  return (
+    <Callout tone="info" title={t("access.forbidden.title")}>
+      {body}
     </Callout>
   );
 }

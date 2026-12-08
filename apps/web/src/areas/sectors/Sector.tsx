@@ -6,7 +6,7 @@ import { Banner, SectorBadge, Tabs, TabsContent, TabsList, TabsTrigger } from "@
 import { ArrowLeft } from "lucide-react";
 import { useState } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
-import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
+import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { AccessTab } from "./AccessTab.tsx";
 import { useSectorAccess } from "./access.ts";
@@ -15,7 +15,7 @@ import { DecisionsTab } from "./DecisionsTab.tsx";
 import { KnowledgeTab } from "./KnowledgeTab.tsx";
 import { Overview } from "./Overview.tsx";
 import { ProcessesTab } from "./ProcessesTab.tsx";
-import { SectorState } from "./Sectors.tsx";
+import { PageError, SectorState } from "./Sectors.tsx";
 import { isArchived, isPaused, toneOf } from "./shared.ts";
 
 const TABS = ["overview", "processes", "knowledge", "decisions", "chat", "access"] as const;
@@ -37,11 +37,11 @@ function SectorView({ workspaceId, sectorId }: { workspaceId: string; sectorId: 
   if (query.isPending) return <ScreenLoading />;
   if (query.isError && query.data === undefined) {
     return (
-      <ScreenError
+      <PageError
+        heading={shell("route.sector")}
         title={t("sector.failed")}
         error={query.error}
         onRetry={() => void query.refetch()}
-        namespace="sectors"
       />
     );
   }

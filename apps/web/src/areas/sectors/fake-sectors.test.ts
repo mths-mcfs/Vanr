@@ -1,8 +1,12 @@
 // Sectors for the tests of this area, over the web's fake server: the sectors with their members, grants,
-// budget and coverage, and the processes, decisions and wiki pages that belong to them. The answers follow
-// the server's rules (apps/server/src/sectors.ts): an admin runs every sector, a lead runs theirs, only a
-// member or an admin reads who is in it and what it was granted, only an admin sets a budget, grants,
-// archives or deletes, and a sector with history is never deleted. Never part of the production build.
+// budget and coverage, and the processes, decisions, channels and wiki pages that belong to them. The
+// answers follow the server's rules (apps/server/src/sectors.ts): an admin runs every sector, a lead runs
+// theirs, only a member or an admin reads who is in it and what it was granted, only an admin sets a
+// budget, grants, archives or deletes, and a sector with history is never deleted. An archived sector takes
+// no change but losing a member or a grant (409 `sector.archived`), and the archived list holds every
+// sector, live ones too. Only a sector's members and admins see its processes and decisions; its coverage
+// also shows to whoever sees usage. A grant names a resource the server would find: a live runner, and a
+// runner folder as `<runnerId>:<path>`. A test file only so it never reaches the app's build.
 //
 // The fake server answers only what it was built for; this adds the operations it lacks by name, so its
 // `force`, `hold` and `calls` work on them as on any other.
@@ -168,6 +172,8 @@ export class FakeSectors {
       sectorId: "sec_support",
     }),
   ];
+  /** The channels that belong to a sector; any other is the whole workspace's. */
+  channelSectors = new Map([["ch_print", "sec_print"]]);
   pages: T.WikiPageSummary[] = [
     page({
       slug: "paper-suppliers",
@@ -198,6 +204,24 @@ export class FakeSectors {
       const body = answer.body as { pages: T.WikiPageSummary[] };
       return reply(200, { pages: [...body.pages, ...this.pages] });
     };
+    // The fake chat's channels have no sector either: the list says which sector owns each.
+    own.listChannels = (_params, session) => {
+      const scope = this.scope(session);
+      if ("status" in scope) return scope;
+      const channels = this.server.state.channels
+        .filter(
+          (each) =>
+            each.workspaceId === WORKSPACE &&
+            (each.visibility === "public" || each.memberIds.includes(scope.userId)),
+        )
+        .map(({ workspaceId: _workspace, memberIds, ...channel }) => ({
+          ...channel,
+          isMember: memberIds.includes(scope.userId),
+          unreadCount: 0,
+          sectorId: this.channelSectors.get(channel.id) ?? null,
+        }));
+      return reply(200, { channels });
+    };
   }
 
   private scope(session: string | undefined): Scope | FilesReply {
@@ -216,6 +240,18 @@ export class FakeSectors {
     return { admin, member: admin || mine !== undefined, manage: admin || mine?.role === "lead" };
   }
 
+  /** Whether the server would find the resource to grant: a live runner, and a folder it shares. */
+  private grantable(kind: T.SectorGrantKind, id: string): boolean {
+    if (kind !== "runner" && kind !== "runner_folder") return id !== "";
+    const at = id.indexOf(":");
+    const runnerId = kind === "runner" ? id : at > 0 ? id.slice(0, at) : "";
+    const runner = this.server.runnerWork.runners.find(
+      (each) => each.workspaceId === WORKSPACE && each.id === runnerId && each.revokedAt === null,
+    );
+    if (runner === undefined) return false;
+    return kind === "runner" || runner.access.folders.some((folder) => folder.path === id.slice(at + 1));
+  }
+
   private shown(scope: Scope, row: T.Sector): T.Sector {
     return can(scope.role, "view_usage") ? row : { ...row, budgetPerMonthUsd: null };
   }
@@ -227,32 +263,40 @@ export class FakeSectors {
         const scope = this.scope(session);
         return "status" in scope ? scope : handler(scope, params);
       };
+    /** `live`: the write is refused once the sector is archived, as the server's own check. */
     const onSector = (
       need: keyof Access | null,
       handler: (scope: Scope, row: T.Sector, params: Record<string, unknown>) => FilesReply,
+      live = false,
     ) =>
       within((scope, params) => {
         const row = this.sectors.find((each) => each.id === params.sectorId);
         if (row === undefined) return fail(404, "sector.not_found", "Sector not found");
         if (need !== null && !this.access(scope, row.id)[need]) return fail(403, "forbidden", "Forbidden");
+        if (live && row.archivedAt !== null) return fail(409, "sector.archived", "The sector is archived");
         return handler(scope, row, params);
       });
     const changed = (scope: Scope, row: T.Sector, fields: Partial<T.Sector>) => {
       Object.assign(row, fields, { updatedAt: new Date(Date.parse(row.updatedAt) + 1000).toISOString() });
       return reply(200, { sector: this.shown(scope, row) });
     };
-    const onProcess = (handler: (row: T.Process, params: Record<string, unknown>) => FilesReply) =>
+    const onProcess = (
+      handler: (row: T.Process, params: Record<string, unknown>) => FilesReply,
+      live = false,
+    ) =>
       within((scope, params) => {
         const row = this.processes.find((each) => each.id === params.processId);
         if (row === undefined) return fail(404, "not_found", "Process not found");
         if (!this.access(scope, row.sectorId).manage) return fail(403, "forbidden", "Forbidden");
+        const archived = this.sectors.find((each) => each.id === row.sectorId)?.archivedAt != null;
+        if (live && archived) return fail(409, "sector.archived", "The sector is archived");
         return handler(row, params);
       });
 
     return {
       listSectors: within((scope, params) => {
         const archived = params.archived === "1";
-        const rows = this.sectors.filter((row) => (row.archivedAt !== null) === archived);
+        const rows = this.sectors.filter((row) => archived || row.archivedAt === null);
         return reply(200, { sectors: rows.map((row) => this.shown(scope, row)) });
       }),
       createSector: within((scope, params) => {
@@ -273,17 +317,21 @@ export class FakeSectors {
         return reply(201, { sector: row });
       }),
       getSector: onSector(null, (scope, row) => reply(200, { sector: this.shown(scope, row) })),
-      updateSector: onSector("manage", (scope, row, params) => {
-        if (params.budgetPerMonthUsd !== undefined && !this.access(scope, row.id).admin)
-          return fail(403, "forbidden", "Only an admin sets a sector's budget and policy");
-        return changed(scope, row, {
-          ...(text(params.name) !== undefined && { name: text(params.name) }),
-          ...(text(params.description) !== undefined && { description: text(params.description) }),
-          ...(params.budgetPerMonthUsd !== undefined && {
-            budgetPerMonthUsd: params.budgetPerMonthUsd as number | null,
-          }),
-        });
-      }),
+      updateSector: onSector(
+        "manage",
+        (scope, row, params) => {
+          if (params.budgetPerMonthUsd !== undefined && !this.access(scope, row.id).admin)
+            return fail(403, "forbidden", "Only an admin sets a sector's budget and policy");
+          return changed(scope, row, {
+            ...(text(params.name) !== undefined && { name: text(params.name) }),
+            ...(text(params.description) !== undefined && { description: text(params.description) }),
+            ...(params.budgetPerMonthUsd !== undefined && {
+              budgetPerMonthUsd: params.budgetPerMonthUsd as number | null,
+            }),
+          });
+        },
+        true,
+      ),
       deleteSector: onSector("admin", (_scope, row) => {
         if (this.history.has(row.id))
           return fail(409, "sector.has_history", "This sector has history: archive it instead");
@@ -291,11 +339,16 @@ export class FakeSectors {
         return reply(204, null);
       }),
       archiveSector: onSector("admin", (scope, row) => changed(scope, row, { archivedAt: AT })),
-      pauseSector: onSector("manage", (scope, row, params) =>
-        changed(scope, row, { status: "paused", pausedAt: AT, pausedReason: text(params.reason) ?? null }),
+      pauseSector: onSector(
+        "manage",
+        (scope, row, params) =>
+          changed(scope, row, { status: "paused", pausedAt: AT, pausedReason: text(params.reason) ?? null }),
+        true,
       ),
-      resumeSector: onSector("manage", (scope, row) =>
-        changed(scope, row, { status: "active", pausedAt: null, pausedReason: null }),
+      resumeSector: onSector(
+        "manage",
+        (scope, row) => changed(scope, row, { status: "active", pausedAt: null, pausedReason: null }),
+        true,
       ),
       getSectorBudget: onSector(null, (scope, row) => {
         if (!can(scope.role, "view_usage")) return fail(403, "forbidden", "Forbidden");
@@ -312,19 +365,25 @@ export class FakeSectors {
       listSectorMembers: onSector("member", (_scope, row) =>
         reply(200, { members: this.members.filter((each) => each.sectorId === row.id) }),
       ),
-      setSectorMember: onSector("manage", (_scope, row, params) => {
-        const userId = text(params.userId) ?? "";
-        const role = params.role === "lead" ? "lead" : "member";
-        const found = this.members.find((each) => each.sectorId === row.id && each.userId === userId);
-        const member = found ?? { sectorId: row.id, userId, role, createdAt: AT };
-        member.role = role;
-        if (found === undefined) this.members.push(member);
-        return reply(200, { member });
-      }),
+      setSectorMember: onSector(
+        "manage",
+        (_scope, row, params) => {
+          const userId = text(params.userId) ?? "";
+          const role = params.role === "lead" ? "lead" : "member";
+          const found = this.members.find((each) => each.sectorId === row.id && each.userId === userId);
+          const member = found ?? { sectorId: row.id, userId, role, createdAt: AT };
+          member.role = role;
+          if (found === undefined) this.members.push(member);
+          return reply(200, { member });
+        },
+        true,
+      ),
       deleteSectorMember: onSector("manage", (_scope, row, params) => {
+        const before = this.members.length;
         this.members = this.members.filter(
           (each) => !(each.sectorId === row.id && each.userId === params.userId),
         );
+        if (this.members.length === before) return fail(404, "not_found", "Member not found");
         return reply(204, null);
       }),
       listSectorGrants: onSector("member", (_scope, row) =>
@@ -332,30 +391,51 @@ export class FakeSectors {
           grants: this.grants.filter((each) => each.sectorId === row.id && each.revokedAt === null),
         }),
       ),
-      createSectorGrant: onSector("admin", (scope, row, params) => {
-        const grant: T.SectorGrant = {
-          id: `grt_${this.grants.length + 1}`,
-          sectorId: row.id,
-          resourceKind: params.resourceKind as T.SectorGrantKind,
-          resourceId: text(params.resourceId) ?? "",
-          mode: (params.mode as T.SectorGrantMode | undefined) ?? "use",
-          createdAt: AT,
-          createdBy: scope.userId,
-          revokedAt: null,
-        };
-        this.grants.push(grant);
-        return reply(201, { grant });
-      }),
+      createSectorGrant: onSector(
+        "admin",
+        (scope, row, params) => {
+          const resourceKind = params.resourceKind as T.SectorGrantKind;
+          const resourceId = text(params.resourceId) ?? "";
+          if (!this.grantable(resourceKind, resourceId)) return fail(404, "not_found", "Resource not found");
+          if (
+            this.grants.some(
+              (each) =>
+                each.sectorId === row.id &&
+                each.resourceKind === resourceKind &&
+                each.resourceId === resourceId &&
+                each.revokedAt === null,
+            )
+          )
+            return fail(409, "sector.grant_exists", "The sector already has this resource; revoke it first");
+          const grant: T.SectorGrant = {
+            id: `grt_${this.grants.length + 1}`,
+            sectorId: row.id,
+            resourceKind,
+            resourceId,
+            mode: (params.mode as T.SectorGrantMode | undefined) ?? "use",
+            createdAt: AT,
+            createdBy: scope.userId,
+            revokedAt: null,
+          };
+          this.grants.push(grant);
+          return reply(201, { grant });
+        },
+        true,
+      ),
       revokeSectorGrant: onSector("admin", (_scope, row, params) => {
-        const grant = this.grants.find((each) => each.sectorId === row.id && each.id === params.grantId);
+        const grant = this.grants.find(
+          (each) => each.sectorId === row.id && each.id === params.grantId && each.revokedAt === null,
+        );
         if (grant === undefined) return fail(404, "not_found", "Grant not found");
         grant.revokedAt = AT;
         return reply(200, { grant });
       }),
-      listProcesses: within((_scope, params) =>
+      listProcesses: within((scope, params) =>
         reply(200, {
           processes: this.processes.filter(
-            (each) => params.sectorId === undefined || each.sectorId === params.sectorId,
+            (each) =>
+              (params.sectorId === undefined || each.sectorId === params.sectorId) &&
+              this.access(scope, each.sectorId).member,
           ),
         }),
       ),
@@ -366,18 +446,28 @@ export class FakeSectors {
       resumeProcess: onProcess((row) => {
         Object.assign(row, { status: "active", pausedReason: null });
         return reply(200, { process: row });
-      }),
-      listDecisions: within((_scope, params) => {
+      }, true),
+      // Newest raised first, a page at a time; the cursor is the last id of the page before.
+      listDecisions: within((scope, params) => {
         const open = params.status === "open";
-        const decisions = this.decisions.filter(
-          (each) =>
-            (params.sectorId === undefined || each.sectorId === params.sectorId) &&
-            (params.status === undefined || (each.status === "pending") === open),
-        );
-        return reply(200, { decisions, nextCursor: null });
+        const limit = Math.min(Math.max(Number(params.limit ?? 50) || 50, 1), 100);
+        const all = this.decisions
+          .filter(
+            (each) =>
+              (each.sectorId === null || this.access(scope, each.sectorId).member) &&
+              (params.sectorId === undefined || each.sectorId === params.sectorId) &&
+              (params.status === undefined || (each.status === "pending") === open),
+          )
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+        const from = params.cursor === undefined ? 0 : all.findIndex((each) => each.id === params.cursor) + 1;
+        const decisions = all.slice(from, from + limit);
+        const more = from + limit < all.length;
+        return reply(200, { decisions, nextCursor: more ? (decisions.at(-1)?.id ?? null) : null });
       }),
-      getDecisionCoverage: within((_scope, params) => {
+      getDecisionCoverage: within((scope, params) => {
         const sectorId = text(params.sectorId) ?? null;
+        const allowed = sectorId !== null && this.access(scope, sectorId).member;
+        if (!allowed && !can(scope.role, "view_usage")) return fail(403, "forbidden", "Forbidden");
         const window = params.window === "30d" ? "30d" : "7d";
         const counts = this.coverage.get(`${sectorId}/${window}`) ?? {
           automatic: 0,

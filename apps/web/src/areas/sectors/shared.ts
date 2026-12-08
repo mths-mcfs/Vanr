@@ -31,13 +31,10 @@ export function filterSectors(sectors: readonly Sector[], search: string): Secto
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/**
- * A sector's exception channels: the ones named after its slug, `#<slug>` or `#<slug>-<anything>`.
- * A channel has no sector of its own, so the name is the link.
- */
-export function sectorChannels(channels: readonly Channel[], slug: string): Channel[] {
+/** A sector's exception channels: the ones the server says belong to it, by name. */
+export function sectorChannels(channels: readonly Channel[], sectorId: string): Channel[] {
   return channels
-    .filter((channel) => channel.name === slug || channel.name.startsWith(`${slug}-`))
+    .filter((channel) => channel.sectorId === sectorId)
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 

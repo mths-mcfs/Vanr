@@ -1,5 +1,7 @@
 // The sector's processes: each with its state and the version new runs start with. Whoever runs the
 // sector pauses or resumes one from here; building and running them happens on the processes' own pages.
+// The server lists a sector's processes only to its members: anyone else is told so instead of an empty
+// list. An archived sector's processes can still be paused but never resumed.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process } from "@vanr/contract";
 import { Button, Callout, Chip, EmptyState, StatusBadge } from "@vanr/ui";
@@ -7,11 +9,18 @@ import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import type { SectorTabProps } from "./access.ts";
-import { TabState } from "./TabState.tsx";
+import { isArchived } from "./shared.ts";
+import { MembersOnly, TabState } from "./TabState.tsx";
 
 export function ProcessesTab({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
-  const list = useApiQuery("listProcesses", { workspaceId, query: { sectorId: sector.id } });
+  const outside = access.known && !access.member;
+  const list = useApiQuery(
+    "listProcesses",
+    { workspaceId, query: { sectorId: sector.id } },
+    { enabled: !outside },
+  );
+  const archived = isArchived(sector);
   const all = (
     <AppLink route="processes" params={{ workspaceId }}>
       {t("processes.all")}
@@ -23,25 +32,34 @@ export function ProcessesTab({ workspaceId, sector, access }: SectorTabProps) {
         <p className="sector-tab__intro">{t("processes.intro")}</p>
         {all}
       </div>
-      <TabState query={list} failed={t("processes.failed")}>
-        {(processes) =>
-          processes.length === 0 ? (
-            <EmptyState
-              title={t("processes.empty.title")}
-              description={t("processes.empty.body")}
-              action={all}
-            />
-          ) : (
-            <ul className="sector-rows" aria-label={t("tab.processes")}>
-              {processes.map((process) => (
-                <li key={process.id}>
-                  <ProcessRow workspaceId={workspaceId} process={process} canSteer={access.manage} />
-                </li>
-              ))}
-            </ul>
-          )
-        }
-      </TabState>
+      {outside ? (
+        <MembersOnly body={t("processes.forbidden")} />
+      ) : (
+        <TabState query={list} failed={t("processes.failed")}>
+          {(processes) =>
+            processes.length === 0 ? (
+              <EmptyState
+                title={t("processes.empty.title")}
+                description={t("processes.empty.body")}
+                action={all}
+              />
+            ) : (
+              <ul className="sector-rows" aria-label={t("tab.processes")}>
+                {processes.map((process) => (
+                  <li key={process.id}>
+                    <ProcessRow
+                      workspaceId={workspaceId}
+                      process={process}
+                      canSteer={access.manage}
+                      canResume={!archived}
+                    />
+                  </li>
+                ))}
+              </ul>
+            )
+          }
+        </TabState>
+      )}
     </section>
   );
 }
@@ -50,10 +68,13 @@ function ProcessRow({
   workspaceId,
   process,
   canSteer,
+  canResume,
 }: {
   workspaceId: string;
   process: Process;
   canSteer: boolean;
+  /** False in an archived sector, which the server never starts again. */
+  canResume: boolean;
 }) {
   const t = useMessages("sectors");
   const describe = useErrorMessage("sectors");
@@ -92,16 +113,24 @@ function ProcessRow({
           <Button
             size="sm"
             loading={busy}
-            onClick={() => pause.mutate({ workspaceId, processId: process.id, body: {} })}
+            onClick={() => {
+              if (busy) return;
+              resume.reset();
+              pause.mutate({ workspaceId, processId: process.id, body: {} });
+            }}
           >
             {t("processes.pause")}
           </Button>
         )}
-        {canSteer && process.status === "paused" && (
+        {canSteer && canResume && process.status === "paused" && (
           <Button
             size="sm"
             loading={busy}
-            onClick={() => resume.mutate({ workspaceId, processId: process.id })}
+            onClick={() => {
+              if (busy) return;
+              pause.reset();
+              resume.mutate({ workspaceId, processId: process.id });
+            }}
           >
             {t("processes.resume")}
           </Button>

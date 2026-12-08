@@ -1,11 +1,11 @@
 // Who is in the sector and what it may use. Only its members and the workspace's admins see either list:
 // anyone else is told so once, instead of two errors.
 import { useApiQuery } from "@vanr/client/react";
-import { Callout } from "@vanr/ui";
 import { useMessages } from "../../i18n/react.tsx";
 import { isForbidden, type SectorTabProps } from "./access.ts";
 import { Grants } from "./Grants.tsx";
 import { Members } from "./Members.tsx";
+import { MembersOnly } from "./TabState.tsx";
 
 export function AccessTab(props: SectorTabProps) {
   const t = useMessages("sectors");
@@ -14,9 +14,7 @@ export function AccessTab(props: SectorTabProps) {
   if (isForbidden(members.error)) {
     return (
       <section className="sector-tab" aria-label={t("tab.access")}>
-        <Callout tone="info" title={t("access.forbidden.title")}>
-          {t("access.forbidden.body")}
-        </Callout>
+        <MembersOnly body={t("access.forbidden.body")} />
       </section>
     );
   }

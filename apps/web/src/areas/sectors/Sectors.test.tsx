@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
-import { FakeSectors, WORKSPACE } from "./fake-sectors.ts";
+import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
 import { filterSectors, parseBudget, sectorChannels, sectorPages, toneOf } from "./shared.ts";
 
 const LIST = `/workspace/${WORKSPACE}/sectors`;
@@ -54,6 +54,7 @@ describe("the sectors hub", () => {
     await app.user.click(screen.getByRole("tab", { name: "Archived" }));
     const wholesale = within(await screen.findByRole("article", { name: "Wholesale" }));
     expect(wholesale.getByText("Archived")).toBeDefined();
+    // The server's archived list holds the live sectors too: the view keeps only the archived.
     expect(screen.queryByRole("article", { name: "Print" })).toBeNull();
   });
 
@@ -98,6 +99,17 @@ describe("the sectors hub", () => {
     });
   });
 
+  test("closing the new sector dialog puts the focus back on its button", async () => {
+    const { server } = setup();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    const open = await screen.findByRole("button", { name: "New sector" });
+    await app.user.click(open);
+    await screen.findByRole("dialog", { name: "New sector" });
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(open));
+  });
+
   test("a name another sector uses is refused in the dialog", async () => {
     const { server } = setup();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
@@ -135,8 +147,8 @@ describe("what the sector screens work out", () => {
     expect(parseBudget("ten")).toEqual({ ok: false });
   });
 
-  test("a sector's channels are the ones named after its slug", () => {
-    const channel = (name: string) => ({
+  test("a sector's channels are the ones the server ties to it, by name", () => {
+    const channel = (name: string, sectorId: string | null) => ({
       id: name,
       name,
       topic: "",
@@ -146,11 +158,15 @@ describe("what the sector screens work out", () => {
       visibility: "public" as const,
       budgetPerMonthUsd: null,
       createdAt: "",
+      sectorId,
     });
-    const names = sectorChannels(["printing", "print", "print-queue", "reprint"].map(channel), "print").map(
-      (each) => each.name,
-    );
-    expect(names).toEqual(["print", "print-queue"]);
+    const all = [
+      channel("print-queue", null),
+      channel("urgent", "sec_print"),
+      channel("escalations", "sec_print"),
+      channel("print", "sec_support"),
+    ];
+    expect(sectorChannels(all, "sec_print").map((each) => each.name)).toEqual(["escalations", "urgent"]);
   });
 
   test("a sector's pages are its own, policies first", () => {

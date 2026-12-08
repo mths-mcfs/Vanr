@@ -1,6 +1,5 @@
 // The sector's exception chat. Routine work runs through processes and decisions; a channel is where
-// people sort out what those could not. A channel has no sector of its own: the sector's channels are
-// the ones named after its slug (`#support`, `#support-escalations`).
+// people sort out what those could not. The sector's channels are the ones the server ties to it.
 import { useApiQuery } from "@vanr/client/react";
 import type { Channel } from "@vanr/contract";
 import { Callout, EmptyState } from "@vanr/ui";
@@ -21,12 +20,9 @@ export function ChatTab({ workspaceId, sector }: SectorTabProps) {
       </Callout>
       <TabState query={list} failed={t("chat.failed")}>
         {(all) => {
-          const channels = sectorChannels(all, sector.slug);
+          const channels = sectorChannels(all, sector.id);
           return channels.length === 0 ? (
-            <EmptyState
-              title={t("chat.empty.title")}
-              description={t("chat.empty.body", { slug: sector.slug })}
-            />
+            <EmptyState title={t("chat.empty.title")} description={t("chat.empty.body")} />
           ) : (
             <ul className="sector-rows" aria-label={t("tab.chat")}>
               {channels.map((channel) => (

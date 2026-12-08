@@ -1,6 +1,7 @@
 // A sector's settings: its name and what it is for (its lead or an admin), its monthly cap (an admin),
 // and, for an admin, archiving or deleting it. Only a sector with no history can be deleted; the server
-// answers 409 `sector.has_history` for any other, and the person is offered to archive it instead.
+// answers 409 `sector.has_history` for any other, and the person is offered to archive it instead. An
+// archived sector takes no change, so it shows none of this.
 import { isApiError } from "@vanr/client";
 import { useApiMutation } from "@vanr/client/react";
 import type { SectorPatch } from "@vanr/contract";
@@ -14,24 +15,31 @@ import { DESCRIPTION_MAX, isArchived, NAME_MAX, parseBudget } from "./shared.ts"
 
 export function SectorSettings(props: SectorTabProps) {
   const { access, sector } = props;
-  if (!access.manage) return null;
+  if (!access.manage || isArchived(sector)) return null;
   return (
     <>
-      <SettingsForm key={sector.updatedAt} {...props} />
-      {access.admin && !isArchived(sector) && <DangerZone {...props} />}
+      <SettingsForm {...props} />
+      {access.admin && <DangerZone {...props} />}
     </>
   );
 }
+
+/** What the person typed and not saved yet; a field left out shows the sector as the server has it. */
+type Draft = { name?: string; description?: string; budget?: string };
+
+const budgetText = (usd: number | null) => (usd === null ? "" : String(usd));
 
 function SettingsForm({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
   const describe = useErrorMessage("sectors");
   const toast = useToast();
-  const [name, setName] = useState(sector.name);
-  const [description, setDescription] = useState(sector.description);
-  const [budget, setBudget] = useState(
-    sector.budgetPerMonthUsd === null ? "" : String(sector.budgetPerMonthUsd),
-  );
+  // A change from elsewhere (a pause, another person's rename) shows in the fields not being edited and
+  // never wipes what is being typed.
+  const [draft, setDraft] = useState<Draft>({});
+  const name = draft.name ?? sector.name;
+  const description = draft.description ?? sector.description;
+  const budget = draft.budget ?? budgetText(sector.budgetPerMonthUsd);
+  const edit = (field: keyof Draft) => (value: string) => setDraft((was) => ({ ...was, [field]: value }));
   const update = useApiMutation("updateSector", {
     invalidates: () => sectorChanged(workspaceId, sector.id),
   });
@@ -47,7 +55,12 @@ function SettingsForm({ workspaceId, sector, access }: SectorTabProps) {
     if (!ready) return;
     update.mutate(
       { workspaceId, sectorId: sector.id, body: patch },
-      { onSuccess: () => toast.push({ tone: "success", title: t("settings.saved") }) },
+      {
+        onSuccess: () => {
+          setDraft({});
+          toast.push({ tone: "success", title: t("settings.saved") });
+        },
+      },
     );
   };
   return (
@@ -55,14 +68,14 @@ function SettingsForm({ workspaceId, sector, access }: SectorTabProps) {
       <h2 className="sector-block__title">{t("settings.title")}</h2>
       <form className="sector-form" onSubmit={submit}>
         <Field label={t("field.name")} required>
-          <Input value={name} maxLength={NAME_MAX} onChange={(event) => setName(event.target.value)} />
+          <Input value={name} maxLength={NAME_MAX} onChange={(event) => edit("name")(event.target.value)} />
         </Field>
         <Field label={t("field.description")}>
           <Textarea
             value={description}
             maxLength={DESCRIPTION_MAX}
             rows={3}
-            onChange={(event) => setDescription(event.target.value)}
+            onChange={(event) => edit("description")(event.target.value)}
           />
         </Field>
         {access.admin && (
@@ -71,7 +84,11 @@ function SettingsForm({ workspaceId, sector, access }: SectorTabProps) {
             hint={t("field.budget.hint")}
             {...(!cap.ok && { error: t("field.budget.invalid") })}
           >
-            <Input inputMode="decimal" value={budget} onChange={(event) => setBudget(event.target.value)} />
+            <Input
+              inputMode="decimal"
+              value={budget}
+              onChange={(event) => edit("budget")(event.target.value)}
+            />
           </Field>
         )}
         {update.isError && <Callout tone="danger">{describe(update.error)}</Callout>}

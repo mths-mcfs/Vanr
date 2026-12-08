@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
-import { FakeSectors, WORKSPACE } from "./fake-sectors.ts";
+import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
 
 describe("os setores em português", () => {
   test("o hub e o botão de parada falam a língua da pessoa", async () => {

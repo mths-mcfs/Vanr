@@ -1,35 +1,33 @@
 // What the sector may use: agents, connectors, credentials, bases, mailboxes, runners and their folders,
-// each to read, use or write. Only an admin grants or revokes; members see the list.
+// each to read, use or write. Only an admin grants or revokes, a revoke after a confirmation; members see
+// the list. An archived sector takes no new grant, but its grants can still be revoked.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorGrant, SectorGrantKind, SectorGrantMode } from "@vanr/contract";
-import { Button, Callout, EmptyState, Field, Input, Select, SelectItem } from "@vanr/ui";
+import { Button, Callout, ConfirmDialog, EmptyState, Field, Input, Select, SelectItem } from "@vanr/ui";
 import { type FormEvent, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import type { SectorTabProps } from "./access.ts";
-import { GRANT_KINDS, GRANT_MODES, type Resources, useResources } from "./resources.ts";
+import { GRANT_KINDS, GRANT_MODES, isFolderId, type Resources, useResources } from "./resources.ts";
+import { isArchived } from "./shared.ts";
 import { TabState } from "./TabState.tsx";
 
 export function Grants({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
-  const describe = useErrorMessage("sectors");
   const [kind, setKind] = useState<SectorGrantKind>("agent");
+  const granting = access.admin && !isArchived(sector);
   const grants = useApiQuery("listSectorGrants", { workspaceId, sectorId: sector.id });
   const wanted = new Set<SectorGrantKind>([
     ...(grants.data ?? []).map((grant) => grant.resourceKind),
-    ...(access.admin ? [kind] : []),
+    ...(granting ? [kind] : []),
   ]);
   const resources = useResources(workspaceId, wanted);
-  const revoke = useApiMutation("revokeSectorGrant", {
-    invalidates: () => [{ method: "listSectorGrants", args: { workspaceId, sectorId: sector.id } }],
-  });
 
   return (
     <div className="sector-access">
       <h3 className="sector-tab__title">{t("grants.title")}</h3>
       <p className="sector-tab__intro">{t("grants.intro")}</p>
-      {revoke.isError && <Callout tone="danger">{describe(revoke.error)}</Callout>}
       <TabState query={grants} failed={t("grants.failed")}>
         {(list) =>
           list.length === 0 ? (
@@ -39,13 +37,10 @@ export function Grants({ workspaceId, sector, access }: SectorTabProps) {
               {list.map((grant) => (
                 <li key={grant.id}>
                   <GrantRow
+                    workspaceId={workspaceId}
                     grant={grant}
                     resources={resources}
-                    onRevoke={
-                      access.admin
-                        ? () => revoke.mutate({ workspaceId, sectorId: sector.id, grantId: grant.id })
-                        : undefined
-                    }
+                    revocable={access.admin}
                   />
                 </li>
               ))}
@@ -53,7 +48,7 @@ export function Grants({ workspaceId, sector, access }: SectorTabProps) {
           )
         }
       </TabState>
-      {access.admin && (
+      {granting && (
         <AddGrant
           workspaceId={workspaceId}
           sectorId={sector.id}
@@ -67,17 +62,32 @@ export function Grants({ workspaceId, sector, access }: SectorTabProps) {
 }
 
 function GrantRow({
+  workspaceId,
   grant,
   resources,
-  onRevoke,
+  revocable,
 }: {
+  workspaceId: string;
   grant: SectorGrant;
   resources: Resources;
-  onRevoke: (() => void) | undefined;
+  revocable: boolean;
 }) {
   const t = useMessages("sectors");
+  const common = useMessages("common");
+  const describe = useErrorMessage("sectors");
   const when = useRelativeTime();
+  const [asking, setAsking] = useState(false);
+  const revoke = useApiMutation("revokeSectorGrant", {
+    invalidates: () => [{ method: "listSectorGrants", args: { workspaceId, sectorId: grant.sectorId } }],
+  });
   const name = resources.name(grant.resourceKind, grant.resourceId);
+  const doRevoke = () => {
+    if (revoke.isPending) return;
+    revoke.mutate(
+      { workspaceId, sectorId: grant.sectorId, grantId: grant.id },
+      { onSettled: () => setAsking(false) },
+    );
+  };
   return (
     <article className="sector-row" aria-label={name}>
       <div className="sector-row__main">
@@ -89,14 +99,32 @@ function GrantRow({
             when: when(grant.createdAt),
           })}
         </p>
+        {revoke.isError && <Callout tone="danger">{describe(revoke.error)}</Callout>}
       </div>
-      {onRevoke !== undefined && (
+      {revocable && (
         <div className="sector-row__side">
-          <Button size="sm" variant="ghost" aria-label={t("grants.revokeOf", { name })} onClick={onRevoke}>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={t("grants.revokeOf", { name })}
+            disabled={revoke.isPending}
+            onClick={() => setAsking(true)}
+          >
             {t("grants.revoke")}
           </Button>
         </div>
       )}
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={(open) => !open && setAsking(false)}
+        title={t("grants.revoke.title", { name })}
+        description={t("grants.revoke.body")}
+        confirmLabel={t("grants.revoke")}
+        cancelLabel={common("action.cancel")}
+        tone="danger"
+        confirming={revoke.isPending}
+        onConfirm={doRevoke}
+      />
     </article>
   );
 }
@@ -122,7 +150,17 @@ function AddGrant({
     invalidates: () => [{ method: "listSectorGrants", args: { workspaceId, sectorId } }],
   });
   const options = resources.options(kind);
-  const ready = resourceId.trim() !== "" && !add.isPending;
+  const typed = resourceId.trim();
+  const shaped = kind !== "runner_folder" || options !== null || isFolderId(typed);
+  const ready = typed !== "" && shaped && !add.isPending;
+  const hint =
+    options !== null && options.length === 0
+      ? t("grants.resource.none")
+      : kind === "runner_folder"
+        ? t("grants.resource.folder")
+        : options === null
+          ? t("grants.resource.byId")
+          : undefined;
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!ready) return;
@@ -139,6 +177,7 @@ function AddGrant({
           onValueChange={(value) => {
             onKind(GRANT_KINDS.find((each) => each === value) ?? "agent");
             setResourceId("");
+            add.reset();
           }}
         >
           {GRANT_KINDS.map((each) => (
@@ -148,7 +187,7 @@ function AddGrant({
           ))}
         </Select>
       </Field>
-      <Field label={t("grants.resource")} {...(options === null && { hint: t("grants.resource.byId") })}>
+      <Field label={t("grants.resource")} {...(hint !== undefined && { hint })}>
         {options === null ? (
           <Input value={resourceId} onChange={(event) => setResourceId(event.target.value)} />
         ) : (
