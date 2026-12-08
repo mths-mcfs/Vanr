@@ -58,18 +58,16 @@ export type RoutineTarget =
   | { kind: "dm" }
   | { kind: "file" }
   | { agentIds: string[]; kind: "debate"; roundLimit: number }
-  | { kind: "conversation" };
+  | { kind: "conversation" }
+  | ProcessRoutineTarget;
 
-/**
- * A routine that starts a process run. Not part of `RoutineTarget` yet: the union widens together with every
- * caller that switches on it.
- */
-export interface ProcessRoutineTarget {
+/** A routine that starts a process run of the routine's sector, with an input mapped from the fire. */
+export type ProcessRoutineTarget = {
   /** Run input built from the fire: input field to a path in the fire's payload (`event.payload.rowId`). */
   inputMapping: Record<string, string>;
   kind: "process";
   processId: string;
-}
+};
 
 /**
  * `pending`: registered, waiting its turn; `queued`: waiting for the previous one to finish or for the

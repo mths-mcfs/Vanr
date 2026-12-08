@@ -4,13 +4,15 @@
 // workspace's whole coverage need usage access. A sector the person may not see answers as one that doesn't exist.
 // They answer only in the person's own direct message with the agent, to that person alone: every result, refusals
 // included, is requester-scoped, so compacted history never hands it to someone else.
+// Starting a process takes the same authority as the HTTP route: a lead of the sector or whoever configures the
+// workspace (a plain member reads and simulates only), read again in the launch's transaction (`authorize`).
 // The process launcher, the coverage and the sector budget come in as ports; the server binds the real ones.
 import {
   type ActorRef,
   type CoveragePort,
   can,
   type MessageMeta,
-  type ProcessLaunchPort,
+  type ProcessLaunchInput,
   type ProcessLaunchResult,
   type ProcessRunMode,
   type Role,
@@ -20,6 +22,7 @@ import { schema } from "@vanr/engine/db";
 import { isStorable } from "@vanr/engine/props";
 import { and, count, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import { HttpError } from "../http";
 import { log } from "../logger";
 import { define, type ToolContext, type ToolDef, ToolInputError, type ToolResult } from "./tools";
 
@@ -28,8 +31,12 @@ const { agents, channelMemberships, members, messages, sectors, sectorMembers, p
 
 export interface CoordinatorPorts {
   budget: SectorBudgetPort;
-  coverage: CoveragePort;
-  launch: ProcessLaunchPort;
+  /** The coverage as the person the agent acts for sees it (only the conversations they read count). */
+  coverage(viewer: { workspaceId: string; userId: string }): CoveragePort;
+  /** `authorize`: the person whose authority starts the run, read again inside the launch's transaction. */
+  launch: {
+    launch(input: ProcessLaunchInput & { authorize?: { userId: string } }): Promise<ProcessLaunchResult>;
+  };
 }
 
 /** The biggest process input the agent may send, as JSON. */
@@ -355,6 +362,25 @@ type PlannedStart =
     }
   | { refused: string };
 
+/** Whether the person may start the sector's processes: a lead of it, or whoever configures the workspace. */
+async function startsIn(ctx: ToolContext, r: Requester, sector: SectorRow): Promise<boolean> {
+  if (can(r.role, "configure")) return true;
+  const [m] = await ctx.deps.db
+    .select({ role: sectorMembers.role })
+    .from(sectorMembers)
+    .where(
+      and(
+        eq(sectorMembers.workspaceId, ctx.workspaceId),
+        eq(sectorMembers.sectorId, sector.id),
+        eq(sectorMembers.userId, r.userId),
+      ),
+    );
+  return m?.role === "lead";
+}
+
+const notStarter = (sector: SectorRow) =>
+  `Only ${sector.name}'s leads and workspace admins start its processes; ask one of them.`;
+
 const startable = (sector: SectorRow, process: ProcessRow): string | null => {
   if (sector.status !== "active")
     return `${sector.name} is paused: its processes don't start until it resumes.`;
@@ -364,8 +390,8 @@ const startable = (sector: SectorRow, process: ProcessRow): string | null => {
 };
 
 /**
- * The start the call asks for, by names. Whoever sees the sector may start its processes through the Principal Agent:
- * its members (lead or member) and whoever configures the workspace.
+ * The start the call asks for, by names. Whoever may start it over HTTP may start it through the Principal Agent: the
+ * sector's leads and whoever configures the workspace. A plain member sees the sector and is refused.
  */
 async function planStart(
   ctx: ToolContext,
@@ -381,6 +407,7 @@ async function planStart(
     const process = await findProcess(ctx, sector, input.process);
     const why = startable(sector, process);
     if (why || process.version === null) return { payload: { refused: why ?? "" } };
+    if (!(await startsIn(ctx, r, sector))) return { payload: { refused: notStarter(sector) } };
     const mode = input.dryRun ? "dry_run" : "live";
     // Scoped to the person and the mode: one person's key never hands them another's run, and a dry run never stands
     // in for the live one.
@@ -419,11 +446,12 @@ async function recheckStart(ctx: ToolContext, planned: Exclude<PlannedStart, { r
   if (!process) throw gone;
   const why = startable(sector, process);
   if (why) throw new ToolInputError(why);
+  if (!(await startsIn(ctx, r, sector))) throw new ToolInputError(notStarter(sector));
   if (process.version !== planned.version)
     throw new ToolInputError(
       `"${process.name}" changed (now v${process.version}) since it was planned; ask again.`,
     );
-  return { sector, process };
+  return { sector, process, requester: r };
 }
 
 function launchOutcome(result: ProcessLaunchResult, name: string, sectorName: string) {
@@ -469,7 +497,7 @@ const triggerSectorProcess = (ports: CoordinatorPorts) =>
     async run(ctx, input, planned) {
       const payload = (planned?.payload as PlannedStart | undefined) ?? (await planStart(ctx, input)).payload;
       if ("refused" in payload) throw new ToolInputError(payload.refused);
-      const { sector, process } = await recheckStart(ctx, payload);
+      const { sector, process, requester } = await recheckStart(ctx, payload);
       const startedBy: ActorRef = { type: "agent", id: ctx.agent.id };
       let result: ProcessLaunchResult;
       try {
@@ -481,8 +509,12 @@ const triggerSectorProcess = (ports: CoordinatorPorts) =>
           dedupeKey: payload.dedupeKey,
           startedBy,
           trigger: "coordinator",
+          authorize: { userId: requester.userId },
         });
       } catch (err) {
+        // The person's role, read again in the launch's transaction, no longer lets them start it: nothing started.
+        if (err instanceof HttpError && (err.status === 403 || err.status === 404))
+          throw new ToolInputError(notStarter(sector));
         log.error("coordinator.launch_failed", { processId: process.id, err });
         const failed = new ToolInputError(`"${process.name}" could not start now. Try again later.`);
         // The launch may have started the run before it failed: a retry with the same key finds it.
@@ -513,7 +545,7 @@ const inspectKnowledgeCoverage = (ports: CoordinatorPorts) =>
       if (input.sector) sector = await findSector(ctx, r, input.sector, seesSpend(r));
       else if (!seesSpend(r))
         throw new ToolInputError("The whole workspace's coverage needs usage access; name a sector.");
-      const c = await ports.coverage.coverage({
+      const c = await ports.coverage({ workspaceId: ctx.workspaceId, userId: r.userId }).coverage({
         workspaceId: ctx.workspaceId,
         sectorId: sector?.id ?? null,
         window: input.window,

@@ -147,7 +147,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
     await withSector("sbl_delete", 10, async (db, scope, admin) => {
       const [sector] = await db.select().from(schema.sectors).where(eq(schema.sectors.id, scope.id));
       if (!sector) throw new Error("no sector");
-      const access = { sector, admin: true, manage: true };
+      const access = { sector, admin: true, member: true, manage: true };
       const run = await forcedPair(
         admin,
         "sector-delete",

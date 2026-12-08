@@ -9,10 +9,13 @@ import { bases } from "./bases.ts";
 import { chat } from "./chat.ts";
 import { control } from "./control.ts";
 import { debates } from "./debates.ts";
+import { decisions } from "./decisions.ts";
 import { desk } from "./desk.ts";
 import { files } from "./files.ts";
 import { integrations } from "./integrations.ts";
+import { processes } from "./processes.ts";
 import { runners } from "./runners.ts";
+import { sectors } from "./sectors.ts";
 import { wiki } from "./wiki.ts";
 import { work } from "./work.ts";
 import { workspaces } from "./workspaces.ts";
@@ -33,6 +36,9 @@ export const AREAS = {
   bases,
   assignments,
   work,
+  sectors,
+  processes,
+  decisions,
 } as const;
 
 export type Area = keyof typeof AREAS;
@@ -53,6 +59,9 @@ export const endpoints = {
   ...bases,
   ...assignments,
   ...work,
+  ...sectors,
+  ...processes,
+  ...decisions,
 };
 
 export type Endpoints = typeof endpoints;

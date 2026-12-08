@@ -40,6 +40,8 @@ function fakeCtx(
     risk: new RiskTracker(),
     // The agent is active: `runTool` reads its row before a call runs.
     agent: { id: "agent_gate" },
+    // Outside any sector: Business CI has nothing to judge and the gate decides alone.
+    channel: { id: "channel_gate", sectorId: null },
     deps: { db: { select: () => ({ from: () => ({ where: async () => [{ archivedAt: null }] }) }) } },
     async requestApproval(req: ApprovalRequest) {
       asked.push(req);

@@ -65,7 +65,19 @@ describe("message parity", () => {
   });
 
   test("every area says what it is for", async () => {
-    for (const area of ["chat", "desk", "agents", "wiki", "files", "work", "debates", "control"] as const) {
+    for (const area of [
+      "chat",
+      "desk",
+      "agents",
+      "wiki",
+      "files",
+      "work",
+      "debates",
+      "control",
+      "sectors",
+      "processes",
+      "decisions",
+    ] as const) {
       expect((await loadCatalog(area, "en"))["area.purpose"], area).toBeDefined();
     }
   });

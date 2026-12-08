@@ -15,8 +15,8 @@ import { columnsOf, peopleOf, visibleIssuesSql } from "./issues";
 import { log } from "./logger";
 import {
   anchorOf,
-  canEditRoutine,
   canSeeRoutine,
+  editsRoutine,
   isTimed,
   type RoutineRow,
   seriesRule,
@@ -175,7 +175,9 @@ async function withCosts(
     ),
   );
   const skipped = await skippedRuns(deps, me, ids, from, to);
-  const editable = new Set(shown.filter((r) => canEditRoutine(me, r)).map((r) => r.id));
+  // A sector's routine is editable by its creator only while they lead the sector, as on the routine's routes.
+  const editable = new Set<string>();
+  for (const r of shown) if (await editsRoutine(deps.db, me, r)) editable.add(r.id);
   return list
     .flatMap((x) => {
       const estimate = estimates.get(x.routineId);

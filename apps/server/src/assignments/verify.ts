@@ -134,6 +134,7 @@ export const modelVerifier: Verifier = async (deps, assignment, items) => {
     what: `verify: ${assignment.title}`,
     maxTokens: 2000,
     source: "assignment",
+    sourceChannelId: assignment.channelId,
     scopes: scope ? [scope] : [],
     assignmentId: assignment.id,
   });

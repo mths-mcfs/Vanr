@@ -76,6 +76,7 @@ import {
   waitIntervention,
 } from "./requests";
 import { emitEnvironment, personMayUseRunner, type RunnerRow } from "./runners";
+import { type AuthorizedSectorScope, authorizeSectorScope, type SectorScopeRefusal } from "./sector-scope";
 
 const {
   agents,
@@ -233,6 +234,35 @@ class RunnerToolError extends ToolInputError {
   }
 }
 
+const SECTOR_REFUSED: Record<SectorScopeRefusal, string> = {
+  not_found: "This conversation's sector no longer exists; nothing was done.",
+  archived: "This conversation's sector was archived; nothing was done.",
+  paused: "This conversation's sector is paused; nothing was done until it resumes.",
+  no_agent_grant: "You are not granted to work for this conversation's sector; nothing was done.",
+  no_runner_grant: "This runner is not granted to this conversation's sector; nothing was done.",
+  too_many_grants: "This sector has more runner grants than a request can carry; nothing was done.",
+};
+
+/**
+ * In a sector's channel, every runner request runs for that sector: its folders, browser, CLI state and the secrets
+ * its allowlist names, as `authorizeSectorScope` checks them now (never a sector id from the model).
+ */
+async function sectorScopeFor(
+  ctx: ToolContext,
+  runnerId: string,
+): Promise<AuthorizedSectorScope | undefined> {
+  const sectorId = ctx.channel.sectorId;
+  if (!sectorId) return undefined;
+  const res = await authorizeSectorScope(ctx.deps.db, {
+    workspaceId: ctx.workspaceId,
+    sectorId,
+    agentId: ctx.agent.id,
+    runnerId,
+  });
+  if (!res.ok) throw new ToolInputError(SECTOR_REFUSED[res.reason]);
+  return res.scope;
+}
+
 async function onRunner<O extends RunnerOp, T>(
   ctx: ToolContext,
   op: O,
@@ -247,8 +277,10 @@ async function onRunner<O extends RunnerOp, T>(
   },
 ): Promise<{ runner: RunnerRow; data: T }> {
   const { runner } = opts;
+  const sector = await sectorScopeFor(ctx, runner.id);
   try {
     const data = await ctx.deps.runners.call<O, T>(runner.id, op, args, {
+      ...(sector ? { sector } : {}),
       agent: ref(ctx.agent),
       signal: ctx.signal,
       timeoutMs: opts.timeoutMs,

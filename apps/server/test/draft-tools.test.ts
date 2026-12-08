@@ -404,6 +404,18 @@ describe("runner tools in a private draft", () => {
       const outside = run.ctx({});
       for (const tool of all.filter((tool) => allowedInDraft(tool)))
         await runTool(outside, [tool], tool.name, inputs[tool.name] ?? {}).catch(() => null);
+      // Let setup's domain_events (like `add_wiki_page`'s `wiki.page_updated`) finish delivering before the
+      // snapshot so the background bus poll doesn't flip `domain_events` mid-check.
+      const drainUntil = Date.now() + 5_000;
+      while (Date.now() < drainUntil) {
+        const [pending] = await server.deps.db
+          .select({ id: schema.domainEvents.id })
+          .from(schema.domainEvents)
+          .where(sql`${schema.domainEvents.status} in ('pending', 'processing')`)
+          .limit(1);
+        if (!pending) break;
+        await Bun.sleep(50);
+      }
       const before = await tableDigests();
       const invalid: string[] = [];
       for (const tool of all) {

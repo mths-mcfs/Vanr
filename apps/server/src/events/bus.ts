@@ -127,14 +127,22 @@ async function claim(
   db: Db,
   input: { token: string; leaseMs: number; id?: string; partial?: boolean },
 ): Promise<EventRow | null> {
+  const where: (SQL | undefined)[] = [
+    input.partial
+      ? eq(domainEvents.status, "pending")
+      : inArray(domainEvents.status, ["pending", "processing"]),
+    lte(domainEvents.availableAt, sql`now()`),
+  ];
+  if (input.id) where.push(eq(domainEvents.id, input.id));
+  // An idle poll reads once and opens no transaction. A row seen here may be gone or locked by the time of the
+  // claim: the locked read below decides.
+  const [seen] = await db
+    .select({ id: domainEvents.id })
+    .from(domainEvents)
+    .where(and(...where))
+    .limit(1);
+  if (!seen) return null;
   return db.transaction(async (tx) => {
-    const where: (SQL | undefined)[] = [
-      input.partial
-        ? eq(domainEvents.status, "pending")
-        : inArray(domainEvents.status, ["pending", "processing"]),
-      lte(domainEvents.availableAt, sql`now()`),
-    ];
-    if (input.id) where.push(eq(domainEvents.id, input.id));
     const [due] = await tx
       .select({ id: domainEvents.id })
       .from(domainEvents)

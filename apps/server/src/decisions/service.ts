@@ -141,7 +141,8 @@ type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork: boolea
 /**
  * The items the viewer sees, as one SQL condition, so a limit counts only those. An approval's item: its
  * owner, whoever decides for it, or a reader of its channel. Any other item: the sector's members (admins:
- * every sector) and, when it is about a wiki page, only readers of that page.
+ * every sector), only readers of that page when it is about a wiki page, and only readers of the channel it came
+ * from when it names one.
  */
 function visibleSql(me: WorkspaceMember): SQL {
   const admin = can(me.role, "configure");
@@ -155,7 +156,9 @@ function visibleSql(me: WorkspaceMember): SQL {
     ? sql`or not exists (select 1 from ${members} where ${members.workspaceId} = ${me.workspaceId} and ${members.userId} = ${agents.ownerUserId})`
     : sql``;
   const readsApproval = sql`(${agents.ownerUserId} = ${me.userId} ${ownerLeft} or ${approvals.channelId} is null or ${approvals.channelId} in ${readableChannelsSql(me)})`;
-  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage}) end)`;
+  // An item raised from a channel (a Business CI gap) quotes it: only the channel's readers see it.
+  const readsChannel = sql`(${decisionItems.payload}->>'channelId' is null or ${decisionItems.payload}->>'channelId' in ${readableChannelsSql(me)})`;
+  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsChannel}) end)`;
 }
 
 /** Whether an approval's reader also sees its sector and process run: its owner, the sector, or an admin. */
@@ -414,6 +417,15 @@ export async function resolveDecision(
   const at = deps.now();
   const actor: ActorRef = { type: "person", id: me.userId };
   const { next, after } = await db.transaction(async (tx) => {
+    // The writers lock the workspace's row on their own (the precedent's writer FOR NO KEY UPDATE, before
+    // `members`), after rows whose foreign keys already took KEY SHARE on it. Taking the stronger lock first keeps
+    // that upgrade from queueing behind a role change waiting on our KEY SHARE: the same order as members.ts.
+    if (input.wiki || input.precedent)
+      await tx
+        .select({ id: workspaces.id })
+        .from(workspaces)
+        .where(eq(workspaces.id, me.workspaceId))
+        .for("no key update");
     const [locked] = await tx
       .select()
       .from(decisionItems)
@@ -427,7 +439,7 @@ export async function resolveDecision(
       const page = await ports.wiki.writePage(tx, {
         actor,
         workspaceId: me.workspaceId,
-        sectorId: locked.sectorId,
+        ...(input.wiki.pageId === null ? { sectorId: locked.sectorId } : {}),
         pageId: input.wiki.pageId,
         title: input.wiki.title,
         body: input.wiki.body,

@@ -24,7 +24,7 @@ import postgres from "postgres";
 import type { AppDeps, WorkspaceMember } from "../src/context";
 import { pgCode } from "../src/db-errors";
 import { resolveDecision } from "../src/decisions/service";
-import { durableVersion, getDurableDeps } from "../src/durable";
+import { durableVersion } from "../src/durable";
 import { decisionWakeRelay, toBusEvent } from "../src/events/bus";
 import { HttpError } from "../src/http";
 import { createWorkspace } from "../src/members";
@@ -289,17 +289,20 @@ async function until(check: () => Promise<boolean>, ms = POLL_MS) {
 }
 
 /**
- * The server on `url` with DBOS and a process motor bound before DBOS launches, as the server binds it: the launch
- * resumes pending `proc:` workflows at once.
+ * The server on `url` with DBOS and its own process motor, on these executors: the server binds it before DBOS
+ * launches, so the launch resumes pending `proc:` workflows at once.
  */
 async function durableServer(
   url: string,
   opts: Omit<ProcessMotorOptions, "budget">,
 ): Promise<Omit<Durable, "w">> {
-  const motor = new ProcessMotor(getDurableDeps, { budget, sweepEveryMs: 0, ...opts });
-  motor.register();
-  const server = await startTestServer({ env: { DATABASE_URL: url }, engine: "dbos" });
-  await motor.start();
+  const server = await startTestServer({
+    env: { DATABASE_URL: url },
+    engine: "dbos",
+    processes: { budget, sweepEveryMs: 0, ...opts },
+  });
+  const motor = server.deps.processes;
+  if (!motor) throw new Error("the server has no process motor");
   expect(motor.kind).toBe("dbos");
   return { server, motor };
 }

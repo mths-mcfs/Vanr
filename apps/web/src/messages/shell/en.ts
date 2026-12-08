@@ -183,6 +183,13 @@ export default {
   "route.debate": "Debate",
   "route.approvals": "Approvals",
   "route.proposals": "Proposals",
+  "route.sectors": "Sectors",
+  "route.sector": "Sector",
+  "route.processes": "Processes",
+  "route.process": "Process",
+  "route.processRun": "Process run",
+  "route.decisions": "Decisions",
+  "route.decision": "Decision",
 
   "settings.general": "General",
   "settings.profile": "Profile",

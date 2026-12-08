@@ -39,6 +39,8 @@ const caio = { id: "u_caio", name: "Caio" };
 let ws = "";
 let other = "";
 const recheckedUsers: { workspaceId: string; userId: string }[] = [];
+/** What the routes told the workspace's browsers. */
+const signals: { workspaceId: string; event: { type: string; [k: string]: unknown } }[] = [];
 
 beforeAll(async () => {
   opened = await openDb({ kind: "pglite", dataDir: null });
@@ -53,7 +55,10 @@ beforeAll(async () => {
       recheckedUsers.push({ workspaceId, userId });
     },
   };
-  const deps = { db, now: () => at, ledger, wikiLive } as unknown as AppDeps;
+  const hub = {
+    toWorkspace: (workspaceId: string, event: { type: string }) => signals.push({ workspaceId, event }),
+  };
+  const deps = { db, now: () => at, ledger, wikiLive, hub } as unknown as AppDeps;
   app = new Hono<AppEnv>();
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(errorBody(err.code, err.message, err.params), err.status);
@@ -138,6 +143,8 @@ describe("sectors: routes and access", () => {
   test("an admin creates a sector; the slug comes from the name and is unique among live sectors", async () => {
     const s = await sector("Vendas Óticas", { budgetPerMonthUsd: 50 });
     expect(s.slug).toBe("vendas-oticas");
+    // The workspace's browsers hear of it by id only, and read the sector again over HTTP.
+    expect(signals.at(-1)).toEqual({ workspaceId: ws, event: { type: "sector.updated", sectorId: s.id } });
     const again = await call(ana, "POST", `${ws}/sectors`, { name: "Other", slug: "vendas-oticas" });
     expect(again.status).toBe(409);
     expect(again.json.error.code).toBe("sector.slug_taken");
@@ -221,9 +228,13 @@ describe("sectors: routes and access", () => {
       (await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${caio.id}`, { role: "member" })).status,
     ).toBe(404);
     expect(recheckedUsers).toEqual([]);
+    // Non-members of the sector cannot read its members or grants (C0-D5).
+    expect((await call(bia, "GET", `${ws}/sectors/${s.id}/members`)).status).toBe(403);
+    expect((await call(ana, "GET", `${ws}/sectors/${s.id}/members`)).status).toBe(200);
     await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
     expect(recheckedUsers).toEqual([{ workspaceId: ws, userId: bia.id }]);
     const list = await call(bia, "GET", `${ws}/sectors/${s.id}/members`);
+    expect(list.status).toBe(200);
     expect(list.json.members.map((m: { userId: string }) => m.userId)).toEqual([bia.id]);
     expect((await call(ana, "DELETE", `${ws}/sectors/${s.id}/members/${bia.id}`)).status).toBe(204);
     expect(recheckedUsers).toEqual([
@@ -254,7 +265,12 @@ describe("sectors: routes and access", () => {
     expect((await grant("runner_folder", "rn_missing:/srv")).status).toBe(404);
     const revoked = await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${made.json.grant.id}`);
     expect(revoked.json.grant.revokedAt).toBe(at.toISOString());
+    // Non-members cannot read a sector's grants; admins and sector members can (C0-D5).
+    expect((await call(bia, "GET", `${ws}/sectors/${s.id}/grants`)).status).toBe(403);
+    expect((await call(ana, "GET", `${ws}/sectors/${s.id}/grants`)).status).toBe(200);
+    await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
     const live = await call(bia, "GET", `${ws}/sectors/${s.id}/grants`);
+    expect(live.status).toBe(200);
     expect(live.json.grants.map((g: { resourceId: string }) => g.resourceId)).toEqual([lia]);
     expect((await call(bia, "GET", `${ws}/sectors/${s.id}/grants?revoked=1`)).json.grants).toHaveLength(2);
     // Granted again after the revoke.
@@ -422,6 +438,50 @@ describe("sectors: credentials by precedence", () => {
     expect(await tiers(s.id, await agent(other, "foreign"))).toEqual([]);
     // A sector run with no agent acts only with the sector's account.
     expect(await tiers(s.id, null)).toEqual([`sector:${sales}`]);
+  });
+
+  test("within a sector's grants, use/write accounts rank ahead of an older read account (A16)", async () => {
+    const s = await sector("Two accounts");
+    const lia = await agent(ws, "lia-two");
+    const olderRead = await connection(ws, "Older Read Linear", null, { connector: "linear" });
+    const newerWrite = await connection(ws, "Newer Write Linear", null, { connector: "linear" });
+    await connection(ws, "Lia Own Linear", lia, { connector: "linear" });
+    await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, { resourceKind: "agent", resourceId: lia });
+    const readGrant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
+      resourceKind: "connection",
+      resourceId: olderRead,
+      mode: "read",
+    });
+    const port = sectorCredentials(opened.db);
+    // Sole sector read grant still takes precedence over the agent's own account.
+    expect(
+      await port.candidates({ workspaceId: ws, sectorId: s.id, agentId: lia, service: "linear" }),
+    ).toEqual([expect.objectContaining({ id: olderRead, owner: "sector", mode: "read" })]);
+    // Adding a newer write grant ranks it ahead of the older read grant for both chat and processes.
+    const writeGrant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
+      resourceKind: "connection",
+      resourceId: newerWrite,
+      mode: "write",
+    });
+    const both = await port.candidates({ workspaceId: ws, sectorId: s.id, agentId: lia, service: "linear" });
+    expect(both.map((c) => `${c.id}:${c.mode}`)).toEqual([`${newerWrite}:write`, `${olderRead}:read`]);
+    const procBoth = await port.candidates({
+      workspaceId: ws,
+      sectorId: s.id,
+      agentId: null,
+      service: "linear",
+    });
+    expect(procBoth.map((c) => `${c.id}:${c.mode}`)).toEqual([`${newerWrite}:write`, `${olderRead}:read`]);
+    // Revoking write falls back cleanly to the read account.
+    await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${writeGrant.json.grant.id}`);
+    expect(readGrant.status).toBe(201);
+    const readOnly = await port.candidates({
+      workspaceId: ws,
+      sectorId: s.id,
+      agentId: lia,
+      service: "linear",
+    });
+    expect(readOnly.map((c) => `${c.id}:${c.mode}`)).toEqual([`${olderRead}:read`]);
   });
 
   test("an own account that needs a new sign-in hides the workspace's: no silent switch of identity", async () => {

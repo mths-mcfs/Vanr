@@ -6,7 +6,8 @@ import { can } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
-import { param, readJson, readQuery } from "../http";
+import { forbidden, param, readJson, readQuery } from "../http";
+import { sectorChanged } from "../realtime/signals";
 import {
   archiveSector,
   createSector,
@@ -47,6 +48,12 @@ const description = z.string().max(2000);
 
 const access = (c: Ctx) => sectorAccess(c.get("deps").db, requireMember(c), param(c, "sectorId"));
 
+/** Tells the workspace's browsers the sector changed (its row, members or grants), and hands the row on. */
+function changed(c: Ctx, row: SectorRow): SectorRow {
+  sectorChanged(c.get("deps"), row.workspaceId, row.id);
+  return row;
+}
+
 /** The sector as the caller may see it. */
 const shown = (c: Ctx, row: SectorRow) => ({
   sector: toSector(row, can(requireMember(c).role, "view_usage")),
@@ -77,6 +84,7 @@ export function registerSectors(app: Hono<AppEnv>) {
     );
     const { db, now } = c.get("deps");
     const row = await createSector(db, { ...input, workspaceId: me.workspaceId, by: me.userId, at: now() });
+    sectorChanged(c.get("deps"), row.workspaceId, row.id);
     return c.json(shown(c, row), 201);
   });
 
@@ -99,20 +107,21 @@ export function registerSectors(app: Hono<AppEnv>) {
         .strict() satisfies z.ZodType<SectorPatch>,
     );
     const { db, now } = c.get("deps");
-    return c.json(shown(c, await updateSector(db, a, patch, now())));
+    return c.json(shown(c, changed(c, await updateSector(db, a, patch, now()))));
   });
 
   // Delete only works for a sector with no history (409 `sector.has_history`): archive keeps it.
   app.delete(SECTOR, async (c) => {
     const a = await access(c);
     await deleteSector(c.get("deps").db, a);
+    changed(c, a.sector);
     return c.body(null, 204);
   });
 
   app.post(`${SECTOR}/archive`, async (c) => {
     const a = await access(c);
     const { db, now } = c.get("deps");
-    return c.json(shown(c, await archiveSector(db, a, now())));
+    return c.json(shown(c, changed(c, await archiveSector(db, a, now()))));
   });
 
   app.post(`${SECTOR}/pause`, async (c) => {
@@ -124,13 +133,16 @@ export function registerSectors(app: Hono<AppEnv>) {
     );
     const { db, now } = c.get("deps");
     const row = await pauseSector(db, a, { by: me.userId, reason: reason || null, at: now() });
-    return c.json(shown(c, row));
+    return c.json(shown(c, changed(c, row)));
   });
 
   app.post(`${SECTOR}/resume`, async (c) => {
     const a = await access(c);
-    const { db, now } = c.get("deps");
-    return c.json(shown(c, await resumeSector(db, a, now())));
+    const deps = c.get("deps");
+    const row = await resumeSector(deps.db, a, deps.now());
+    // Committed: the sector's paused process runs look again now, not at their next check.
+    await deps.processes?.resumeSectorPaused(row.workspaceId, row.id);
+    return c.json(shown(c, changed(c, row)));
   });
 
   // The month's spend and holds: whoever sees the workspace's usage.
@@ -147,8 +159,9 @@ export function registerSectors(app: Hono<AppEnv>) {
   });
 
   app.get(`${SECTOR}/members`, async (c) => {
-    const { sector } = await access(c);
-    return c.json({ members: (await membersOf(c.get("deps").db, sector)).map(toSectorMember) });
+    const a = await access(c);
+    if (!a.member) throw forbidden();
+    return c.json({ members: (await membersOf(c.get("deps").db, a.sector)).map(toSectorMember) });
   });
 
   app.put(`${SECTOR}/members/:userId`, async (c) => {
@@ -158,6 +171,7 @@ export function registerSectors(app: Hono<AppEnv>) {
     const targetUserId = param(c, "userId");
     const row = await setSectorMember(db, a, { userId: targetUserId, role, at: now() });
     await wikiLive.recheckUser(a.sector.workspaceId, targetUserId);
+    changed(c, a.sector);
     return c.json({ member: toSectorMember(row) });
   });
 
@@ -167,13 +181,15 @@ export function registerSectors(app: Hono<AppEnv>) {
     const targetUserId = param(c, "userId");
     await removeSectorMember(db, a, targetUserId);
     await wikiLive.recheckUser(a.sector.workspaceId, targetUserId);
+    changed(c, a.sector);
     return c.body(null, 204);
   });
 
   app.get(`${SECTOR}/grants`, async (c) => {
-    const { sector } = await access(c);
+    const a = await access(c);
+    if (!a.member) throw forbidden();
     const { revoked } = readQuery(c, z.object({ revoked: z.enum(["0", "1"]).optional() }));
-    const rows = await grantsOf(c.get("deps").db, sector, { revoked: revoked === "1" });
+    const rows = await grantsOf(c.get("deps").db, a.sector, { revoked: revoked === "1" });
     return c.json({ grants: rows.map(toSectorGrant) });
   });
 
@@ -200,6 +216,7 @@ export function registerSectors(app: Hono<AppEnv>) {
     );
     const { db, now } = c.get("deps");
     const row = await grantToSector(db, a, { ...input, by: me.userId, at: now() });
+    changed(c, a.sector);
     return c.json({ grant: toSectorGrant(row) }, 201);
   });
 
@@ -208,6 +225,7 @@ export function registerSectors(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const { db, now } = c.get("deps");
     const row = await revokeSectorGrant(db, a, { grantId: param(c, "grantId"), by: me.userId, at: now() });
+    changed(c, a.sector);
     return c.json({ grant: toSectorGrant(row) });
   });
 }

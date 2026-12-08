@@ -3,7 +3,16 @@ import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
-import { WikiGraph, WikiImportResult, WikiPageVersionBody, WikiPropSchema } from "./shapes.ts";
+import {
+  ExternalFaqPackage,
+  KnowledgeWatcherCheck,
+  WikiGraph,
+  WikiImportResult,
+  WikiPageVersionBody,
+  WikiPromotionOutcome,
+  WikiPromotionReport,
+  WikiPropSchema,
+} from "./shapes.ts";
 
 /** Where appended text came from (the page links back to it). */
 export type WikiAppendSource =
@@ -12,6 +21,29 @@ export type WikiAppendSource =
   | { kind: "assignment"; assignmentId: string };
 
 const Pages = s.field("pages", s.array(C.WikiPageSummary));
+const WATCHERS = "/api/v1/workspaces/:workspaceId/wiki/watchers" as const;
+
+/** The number a watcher reads from a Base: rows counted, or `agg` over the number column `prop`. */
+export interface WikiWatcherQuery {
+  tableId?: string;
+  filter?: T.BaseFilter | null;
+  agg: T.BaseChartAgg;
+  prop?: string;
+}
+
+/** The condition the number keeps while the page's premise holds. */
+export interface WikiWatcherAssertion {
+  op: "lt" | "lte" | "gt" | "gte" | "eq" | "neq";
+  value: number;
+}
+
+export interface PromoteWikiPageBody {
+  parentVersion: number;
+  /** What to do with the check's findings: nothing written, promote anyway (with `reason`), or propose fixes. */
+  resolution?: "cancel" | "override" | "propose";
+  reason?: string;
+  proposals?: { slug: string; note?: string; edits: { oldStr: string; newStr: string }[] }[];
+}
 
 export const wiki = {
   listWikiPages: e("GET", "/api/v1/workspaces/:workspaceId/wiki/pages", Pages),
@@ -24,6 +56,10 @@ export const wiki = {
     tags?: string[];
     altTitles?: string[];
     props?: Record<string, unknown>;
+    /** A new page is a draft whatever its kind: official only through `promoteWikiPage`. */
+    docKind?: T.WikiDocKind;
+    sectorId?: string | null;
+    policySpec?: T.WikiPolicySpec | null;
   }>(),
   replaceWikiPage: e("PUT", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId", C.WikiPage).body<{
     body: string;
@@ -40,6 +76,11 @@ export const wiki = {
     tags?: string[];
     /** How agents change the page: directly, or only through proposals a person reviews. */
     agentEdits?: "direct" | "propose";
+    docKind?: T.WikiDocKind;
+    /** Official only through `promoteWikiPage`. */
+    docStatus?: "draft" | "archived";
+    sectorId?: string | null;
+    policySpec?: T.WikiPolicySpec | null;
   }>(),
   renameWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/rename", C.WikiPage).body<{
     title: string;
@@ -172,4 +213,40 @@ export const wiki = {
     "/api/v1/workspaces/:workspaceId/wiki/git/sync",
     C.WikiGitSyncResult,
   ).body<T.WikiGitSyncInput>(),
+  /** The promotion's check alone, for the owner to read before promoting. */
+  checkWikiPagePromotion: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promotion/check",
+    WikiPromotionReport,
+  ),
+  /** Draft (or archived) to official; findings block it until the owner overrides or proposes fixes. */
+  promoteWikiPage: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promote",
+    WikiPromotionOutcome,
+  ).body<PromoteWikiPageBody>(),
+  listWikiWatchers: e("GET", WATCHERS, s.field("watchers", s.array(C.KnowledgeWatcher))).query<{
+    pageId?: string;
+    databaseId?: string;
+  }>(),
+  createWikiWatcher: e("POST", WATCHERS, C.KnowledgeWatcher).body<{
+    name: string;
+    databaseId: string;
+    pageId?: string | null;
+    sectorId?: string | null;
+    query: WikiWatcherQuery;
+    assertion: WikiWatcherAssertion;
+  }>(),
+  updateWikiWatcher: e("PATCH", `${WATCHERS}/:watcherId`, C.KnowledgeWatcher).body<{
+    name?: string;
+    status?: T.KnowledgeWatcherStatus;
+    query?: WikiWatcherQuery;
+    assertion?: WikiWatcherAssertion;
+  }>(),
+  deleteWikiWatcher: e("DELETE", `${WATCHERS}/:watcherId`, NOTHING),
+  checkWikiWatcher: e("POST", `${WATCHERS}/:watcherId/check`, KnowledgeWatcherCheck),
+  /** The official external FAQ a customer channel answers from, for the workspace or a sector. */
+  getWikiFaq: e("GET", "/api/v1/workspaces/:workspaceId/wiki/faq", ExternalFaqPackage).query<{
+    sectorId?: string;
+  }>(),
 };

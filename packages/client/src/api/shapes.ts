@@ -226,3 +226,124 @@ export const FileText = s.object({
   pages: s.array(s.object({ page: s.number, markdown: s.string })),
 });
 export type FileText = Infer<typeof FileText>;
+
+/** A sector's month: its cap, what it spent and what runs hold (`SectorBudgetStatus`). */
+export const SectorBudgetStatus = s.object({
+  limitUsd: s.nullable(s.number),
+  paused: s.boolean,
+  period: s.string,
+  remainingUsd: s.nullable(s.number),
+  reservedUsd: s.number,
+  sectorId: s.string,
+  spentUsd: s.number,
+});
+export type SectorBudgetStatus = Infer<typeof SectorBudgetStatus>;
+
+/** What a process spec still needs before it publishes. */
+export const ProcessSpecIssue = s.object({
+  code: s.string,
+  message: s.string,
+  stepIds: s.array(s.string),
+  path: s.optional(s.array(s.union(s.string, s.number))),
+});
+export type ProcessSpecIssue = Infer<typeof ProcessSpecIssue>;
+
+/** A process written or changed, with what its draft still needs. */
+export const ProcessSaved = s.object({ process: C.Process, issues: s.array(ProcessSpecIssue) });
+export type ProcessSaved = Infer<typeof ProcessSaved>;
+
+/** A version published or restored, and the process after it. */
+export const ProcessPublished = s.object({ process: C.Process, version: C.ProcessVersion });
+export type ProcessPublished = Infer<typeof ProcessPublished>;
+
+/** The drafter's spec from a description; nothing is saved until the person creates the process with it. */
+export const ProcessDraft = s.object({
+  spec: C.ProcessSpecDocument,
+  issues: s.array(ProcessSpecIssue),
+  summary: s.string,
+  source: s.literal("model", "rules"),
+});
+export type ProcessDraft = Infer<typeof ProcessDraft>;
+
+/** A dry run's walk of the spec: each step as it would go and each write it would make. */
+export const ProcessSimulation = s.object({
+  mode: s.literal("dry_run"),
+  status: s.literal("failed", "succeeded"),
+  steps: s.array(s.record(s.unknown)),
+  wouldDo: s.array(s.record(s.unknown)),
+  output: s.record(s.record(s.unknown)),
+});
+export type ProcessSimulation = Infer<typeof ProcessSimulation>;
+
+export const ProcessRunPage = s.object({ runs: s.array(C.ProcessRun), nextCursor: s.nullable(s.string) });
+export type ProcessRunPage = Infer<typeof ProcessRunPage>;
+
+export const DecisionPage = s.object({
+  decisions: s.array(C.DecisionItem),
+  nextCursor: s.nullable(s.string),
+});
+export type DecisionPage = Infer<typeof DecisionPage>;
+
+const PageRefShape = { slug: s.string, title: s.string };
+
+/** The check a page passes on its way to official. */
+export const WikiPromotionReport = s.object({
+  pageId: s.string,
+  version: s.number,
+  document: s.object({
+    docKind: C.WikiDocKind,
+    sectorId: s.nullable(s.string),
+    policySpec: s.nullable(C.WikiPolicySpec),
+  }),
+  brokenLinks: s.array(s.object({ target: s.string, state: s.literal("missing", "trashed") })),
+  contradictions: s.array(s.object({ page: s.object(PageRefShape), summary: s.string })),
+  neighbors: s.array(s.object({ ...PageRefShape, docKind: C.WikiDocKind, sectorId: s.nullable(s.string) })),
+  impactedProcesses: s.array(
+    s.object({ id: s.string, name: s.string, sectorId: s.string, status: s.string }),
+  ),
+  impactedBases: s.array(s.object({ id: s.string, title: s.string })),
+  modelChecked: s.boolean,
+  uncheckedNeighbors: s.number,
+  officialSnapshot: s.string,
+  outOfBudget: s.boolean,
+  testModel: s.boolean,
+});
+export type WikiPromotionReport = Infer<typeof WikiPromotionReport>;
+
+export const WikiPromotionOutcome = s.union(
+  s.object({ outcome: s.literal("cancelled") }),
+  s.object({ outcome: s.literal("conflicts"), report: WikiPromotionReport }),
+  s.object({
+    outcome: s.literal("promoted"),
+    report: WikiPromotionReport,
+    exception: s.boolean,
+    page: C.WikiPage,
+  }),
+  s.object({
+    outcome: s.literal("proposed"),
+    report: WikiPromotionReport,
+    proposals: s.array(s.object({ slug: s.string, id: s.string })),
+  }),
+);
+export type WikiPromotionOutcome = Infer<typeof WikiPromotionOutcome>;
+
+/** A watcher checked now: the number it read, whether its premise held, and whether that fired. */
+export const KnowledgeWatcherCheck = s.object({
+  watcher: C.KnowledgeWatcher,
+  value: s.nullable(s.number),
+  holds: s.nullable(s.boolean),
+  fired: s.boolean,
+  skipped: s.nullable(s.literal("inactive", "no_access")),
+});
+export type KnowledgeWatcherCheck = Infer<typeof KnowledgeWatcherCheck>;
+
+/** The official `faq_external` pages a customer channel answers from, compiled into one text. */
+export const ExternalFaqPackage = s.object({
+  compiledAt: s.string,
+  hash: s.string,
+  pageIds: s.array(s.string),
+  sectorId: s.nullable(s.string),
+  text: s.string,
+  workspaceId: s.string,
+});
+export type ExternalFaqPackage = Infer<typeof ExternalFaqPackage>;

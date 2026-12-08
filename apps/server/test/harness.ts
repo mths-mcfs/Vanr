@@ -37,6 +37,8 @@ export interface TestServerOptions {
   modelBaseUrls?: Parameters<typeof startServer>[0]["modelBaseUrls"];
   /** The cloud environment's provider (a fake one); without it the installation has none, as without a key. */
   cloud?: ComputerProvider;
+  /** The process motor's executors, effect policy, slots or sweep (its sweep timer is off by default). */
+  processes?: Parameters<typeof startServer>[0]["processes"];
 }
 
 /**
@@ -79,6 +81,7 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Run
     modelProvider: opts.modelProvider,
     modelBaseUrls: opts.modelBaseUrls,
     cloud: opts.cloud,
+    processes: { sweepEveryMs: 0, ...opts.processes },
     // The runtime's sweep runs only where a test calls `tick()`.
     tickEveryMs: 0,
     // The file services' cycle runs only where a test asks for it: the production period (60 s of real time)

@@ -43,7 +43,7 @@ const email = (who: string) => `${who}${++n}@coordinator-tools.test`;
  * process and key, so a retry with the same key gets the first run back.
  */
 function fakePorts() {
-  const launches: ProcessLaunchInput[] = [];
+  const launches: (ProcessLaunchInput & { authorize?: { userId: string } })[] = [];
   const coverageAsked: (string | null)[] = [];
   const byKey = new Map<string, ProcessRunRef>();
   let launchAnswer: (input: ProcessLaunchInput) => Promise<ProcessLaunchResult> = async (input) => {
@@ -86,7 +86,7 @@ function fakePorts() {
   };
   const ports: CoordinatorPorts = {
     budget,
-    coverage,
+    coverage: () => coverage,
     launch: {
       async launch(input) {
         launches.push(input);
@@ -286,7 +286,7 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
   );
 
   test(
-    "trigger: a sector's member starts its process through the port, once per key",
+    "trigger: a sector's lead starts its process through the port, once per key, under their own authority",
     async () => {
       const w = await world();
       const beto = await w.as(w.beto);
@@ -307,6 +307,7 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
           dedupeKey: `coordinator:${w.beto.user.id}:live:lead-L-1`,
           startedBy: { type: "agent", id: w.lia.id },
           trigger: "coordinator",
+          authorize: { userId: w.beto.user.id },
         },
       ]);
       const again = await beto("trigger_sector_process", {
@@ -356,6 +357,19 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
         process: "Follow up",
       });
       expect(carla.content).toContain("Sector sales not found");
+      // A plain member sees the sector but starts nothing, as over HTTP (D5): only its leads and admins.
+      await join(w.workspaceId, w.sector.sales, w.carla);
+      for (const dryRun of [false, true]) {
+        const member = await (await w.as(w.carla))("trigger_sector_process", {
+          sector: "sales",
+          process: "Follow up",
+          dryRun,
+        });
+        expect(member.isError).toBe(true);
+        expect(member.content).toBe(
+          "Only Sales's leads and workspace admins start its processes; ask one of them.",
+        );
+      }
       // Another workspace's owner, with this workspace's ids.
       const other = await world();
       const across = await (await other.as(other.ana))("trigger_sector_process", {

@@ -73,11 +73,12 @@ import {
   isDurableStopping,
   trackDurableWorkflow,
 } from "./durable";
+import { toBusEvent } from "./events/bus";
 import { notFound } from "./http";
 import { type IssueViewer, visibleIssuesSql } from "./issues";
 import { log } from "./logger";
 import { closeNotifications, notify } from "./notifications";
-import { fireRoutineEvent, registerRoutineWorkflow, routineWorkflowId } from "./routines";
+import { domainEventData, fireRoutineEvent, registerRoutineWorkflow, routineWorkflowId } from "./routines";
 import { BUSINESS_CI_TOO_LONG } from "./runtime/reviewer";
 import { reindex } from "./search-index";
 import { readablePagesSql } from "./wiki-access";
@@ -925,6 +926,16 @@ async function drainConcludedOutbox(
   let triggered: string[] = [];
   // A debate a routine opened doesn't fire a routine again (keeps one from feeding the other forever).
   if (originOf(row)?.kind !== "routine" && (await audience(deps.db, row)) === "workspace") {
+    // The event the conclusion committed: a process target maps its input from it and keeps its id.
+    const [event] = await deps.db
+      .select()
+      .from(schema.domainEvents)
+      .where(
+        and(
+          eq(schema.domainEvents.workspaceId, row.workspaceId),
+          eq(schema.domainEvents.dedupeKey, `debate.concluded:${row.id}`),
+        ),
+      );
     const runs = await fireRoutineEvent(
       deps,
       {
@@ -937,6 +948,7 @@ async function drainConcludedOutbox(
           labels: [],
           text: `${row.title}\n${decision ?? ""}\n${summary}`,
         },
+        data: event ? domainEventData(toBusEvent(event)) : null,
       },
       { deferStart: opts?.deferRoutineStart },
     );

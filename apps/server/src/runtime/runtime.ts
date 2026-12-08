@@ -73,6 +73,8 @@ import {
   UNDO_WINDOW_MS,
 } from "../control";
 import { debateDeadlines, resumeDebates } from "../debates";
+import { fromApproval } from "../decisions/projectors";
+import { enqueueDecision } from "../decisions/service";
 import { toDraft } from "../drafts";
 import { pollConnectorTasks } from "../integrations/connector-tasks";
 import { pollDeskEmailBridges, recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
@@ -271,11 +273,13 @@ class BudgetExhausted extends Error {
         ? "Assignment budget exhausted"
         : scope === "channel"
           ? "Channel monthly budget exhausted"
-          : scope === "routine_run"
-            ? "Routine run spending cap reached"
-            : scope === "issue_session"
-              ? "Issue session spending cap reached"
-              : "Monthly budget exhausted",
+          : scope === "sector"
+            ? "Sector paused or out of budget"
+            : scope === "routine_run"
+              ? "Routine run spending cap reached"
+              : scope === "issue_session"
+                ? "Issue session spending cap reached"
+                : "Monthly budget exhausted",
     );
     this.name = "BudgetExhausted";
   }
@@ -852,10 +856,22 @@ export class AgentRuntime implements RuntimePort {
     if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
     const model = input.model ? utilityModel(provider.kind, input.model) : agent.model;
     const channelId = input.channelId ?? null;
+    const sectorChannel = channelId ?? input.sourceChannelId ?? null;
+    const sectorId =
+      input.sectorId ??
+      (sectorChannel && !input.scopes?.some((s) => s.kind === "sector")
+        ? ((
+            await db
+              .select({ sectorId: channels.sectorId })
+              .from(channels)
+              .where(eq(channels.id, sectorChannel))
+          )[0]?.sectorId ?? null)
+        : null);
     const held = await this.reserveCall({
       agent,
       model,
       channelId,
+      sectorId,
       scopes: input.scopes,
       promptBytes:
         utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS,
@@ -867,6 +883,13 @@ export class AgentRuntime implements RuntimePort {
         await this.channelBudgetCheck(channelId, input.initiatedBy, true);
         return { ok: false, code: "budget", scope, error: "This channel is out of budget this month" };
       }
+      if (scope === "sector")
+        return {
+          ok: false,
+          code: "budget",
+          scope,
+          error: "This sector is paused or out of budget this month",
+        };
       if (scope === "routine_run")
         return {
           ok: false,
@@ -891,6 +914,8 @@ export class AgentRuntime implements RuntimePort {
         agentId: agent.id,
         sourceChannelId: input.sourceChannelId ?? null,
         debateId: input.debateId ?? null,
+        processRunId: input.processRunId ?? null,
+        sectorId,
         status: "running",
         what: whatOf(input.what),
         model,
@@ -2189,6 +2214,7 @@ export class AgentRuntime implements RuntimePort {
         workspaceId: channel.workspaceId,
         agentId: agent.id,
         channelId: channel.id,
+        sectorId: channel.sectorId ?? null,
         threadId: input.threadId,
         sourceMessageId: row.id,
         status: "queued",
@@ -2961,45 +2987,51 @@ export class AgentRuntime implements RuntimePort {
             };
           const created = this.deps.now();
           const title = req.card.title ?? req.preview.title;
-          const [row] = await db
-            .insert(approvals)
-            .values({
-              id: newId("apv"),
-              workspaceId: live.workspaceId,
-              agentId: live.agent.id,
-              channelId: live.channel.id,
-              threadId: live.threadId,
-              runId: live.runId,
-              tool: req.tool,
-              scope: req.card.scope ?? `tool:${req.tool}`,
-              title,
-              // The effect's whole text, uncut: it is what the person approves.
-              detail: req.preview.body ?? "",
-              params: req.card.params ?? {},
-              why: req.card.why ?? "",
-              issue: req.card.issue ?? null,
-              connector: req.card.connector ?? null,
-              linkedAccount: req.card.linkedAccount ?? null,
-              effect: req.effect,
-              gateReason: req.gateReason,
-              flags: req.reasons.map((r) => ({ flag: r.flag, source: r.source })),
-              preview: req.preview,
-              input: req.input,
-              payloadHash: req.payloadHash,
-              editable: req.editable,
-              ruleKey: req.rule?.key ?? null,
-              ruleLabel: req.rule?.label ?? null,
-              requesterUserId: live.trigger.authorId,
-              expiresAt: new Date(created.getTime() + DECISION_TTL_MS),
-              trail: [
-                trailEntry(created, "requested", `${live.agent.name} asked`, { name: live.agent.name }),
-                ...(req.reviewed
-                  ? [trailEntry(created, "reviewed", "The reviewer model asked for a person")]
-                  : []),
-              ],
-            })
-            .returning();
-          if (!row) throw new Error("approval insert returned nothing");
+          // The approval and its item in the decision queue exist together: either entry point decides it once.
+          const row = await db.transaction(async (tx) => {
+            const [row] = await tx
+              .insert(approvals)
+              .values({
+                id: newId("apv"),
+                workspaceId: live.workspaceId,
+                sectorId: live.channel.sectorId ?? null,
+                agentId: live.agent.id,
+                channelId: live.channel.id,
+                threadId: live.threadId,
+                runId: live.runId,
+                tool: req.tool,
+                scope: req.card.scope ?? `tool:${req.tool}`,
+                title,
+                // The effect's whole text, uncut: it is what the person approves.
+                detail: req.preview.body ?? "",
+                params: req.card.params ?? {},
+                why: req.card.why ?? "",
+                issue: req.card.issue ?? null,
+                connector: req.card.connector ?? null,
+                linkedAccount: req.card.linkedAccount ?? null,
+                effect: req.effect,
+                gateReason: req.gateReason,
+                flags: req.reasons.map((r) => ({ flag: r.flag, source: r.source })),
+                preview: req.preview,
+                input: req.input,
+                payloadHash: req.payloadHash,
+                editable: req.editable,
+                ruleKey: req.rule?.key ?? null,
+                ruleLabel: req.rule?.label ?? null,
+                requesterUserId: live.trigger.authorId,
+                expiresAt: new Date(created.getTime() + DECISION_TTL_MS),
+                trail: [
+                  trailEntry(created, "requested", `${live.agent.name} asked`, { name: live.agent.name }),
+                  ...(req.reviewed
+                    ? [trailEntry(created, "reviewed", "The reviewer model asked for a person")]
+                    : []),
+                ],
+              })
+              .returning();
+            if (!row) throw new Error("approval insert returned nothing");
+            await enqueueDecision(tx, fromApproval(row));
+            return row;
+          });
           await this.recordDecision(live, {
             tool: req.tool,
             decision: {
@@ -3729,6 +3761,7 @@ export class AgentRuntime implements RuntimePort {
       }
       const budgetOut = err instanceof BudgetExhausted && err.scope !== "routine_run";
       const channelOut = budgetOut && err.scope === "channel";
+      const sectorOut = budgetOut && err.scope === "sector";
       const assignmentOut = budgetOut && err.scope === "assignment";
       const sessionOut = budgetOut && err.scope === "issue_session";
       const code =
@@ -3758,9 +3791,11 @@ export class AgentRuntime implements RuntimePort {
             ? "I stopped: this issue's spending cap per session ran out."
             : channelOut
               ? "I stopped: this channel's monthly budget ran out."
-              : budgetOut
-                ? "I stopped: my monthly budget ran out."
-                : `I couldn't finish this (${code}).`,
+              : sectorOut
+                ? "I stopped: this sector is paused or its monthly budget ran out."
+                : budgetOut
+                  ? "I stopped: my monthly budget ran out."
+                  : `I couldn't finish this (${code}).`,
         {
           bodyTemplate: assignmentOut
             ? "run.assignmentBudgetExhausted"
@@ -4547,6 +4582,8 @@ export class AgentRuntime implements RuntimePort {
     model?: string;
     /** The spend's channel: the reservation goes into its scope, capped or only counting. */
     channelId?: string | null;
+    /** The spend's sector; without it, the channel's (a paused sector or one past its cap refuses the call). */
+    sectorId?: string | null;
     scopes?: readonly BudgetScope[];
     promptBytes: number;
     maxTokens: number;
@@ -4576,11 +4613,22 @@ export class AgentRuntime implements RuntimePort {
           maxTokens: req.advisor.maxTokens,
           at,
         });
+    const sectorId =
+      req.sectorId ??
+      (req.channelId && !req.scopes?.some((s) => s.kind === "sector")
+        ? ((
+            await this.deps.db
+              .select({ sectorId: channels.sectorId })
+              .from(channels)
+              .where(eq(channels.id, req.channelId))
+          )[0]?.sectorId ?? null)
+        : null);
     const res = await this.deps.ledger.reserve({
       workspaceId: req.agent.workspaceId,
       scopes,
       estimateUsd: estimate,
       at,
+      sectorId,
     });
     return res.ok ? { ok: true, reservation: res.reservation } : { ok: false, scope: res.scope };
   }

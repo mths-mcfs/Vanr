@@ -6,6 +6,7 @@ import type { ActorRef } from "./common.ts";
 import type { CoverageWindow, KnowledgeCoverage } from "./decisions.ts";
 import type { MemoryKind } from "./memory.ts";
 import type { ProcessRunMode, ProcessRunStatus, ProcessRunTrigger } from "./processes.ts";
+import type { SectorGrantMode } from "./sectors.ts";
 import type { WikiDocKind, WikiDocStatus, WikiPolicySpec } from "./wiki.ts";
 
 // ---- Sector budget ----
@@ -48,6 +49,8 @@ export interface CredentialCandidate {
   id: string;
   kind: "connection" | "credential" | "database" | "mailbox";
   label: string;
+  /** The sector grant's mode when `owner === "sector"` (`read` limits connector access to read tools). */
+  mode?: SectorGrantMode;
   owner: CredentialOwner;
   /** The service it reaches (`github`, `gmail`, a database id). */
   service: string;
@@ -86,6 +89,12 @@ export interface ProcessLaunchInput {
   sourceEventId?: string | null;
   startedBy: ActorRef | null;
   trigger: ProcessRunTrigger;
+  /**
+   * Outside content started it (flag A: a webhook, an email, an untrusted event). The run reads it back from what
+   * the launch points at (`sourceEventId`, `routineExecutionId` or a desk trigger), so an untrusted launch without
+   * any of them is refused.
+   */
+  untrusted?: boolean;
   workspaceId: string;
 }
 

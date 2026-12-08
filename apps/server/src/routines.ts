@@ -2098,6 +2098,8 @@ async function prepareLaunch(
       routineId: row.id,
       routineExecutionId: run.id,
       sourceEventId: fromEvent && typeof event?.id === "string" ? event.id : null,
+      // The motor reads flag A back from the fire (`routineExecutionId`): its trigger and its payload's `untrusted`.
+      untrusted: !!context?.untrusted || origin.trigger === "webhook" || origin.trigger === "email",
       startedBy: { type: "person", id: startedBy },
     },
     missing,
@@ -3043,6 +3045,8 @@ export async function fireRoutineEvent(
     channelId?: string | null;
     /** What the filters look at; without it, no author, no labels and the context as the text. */
     facts?: EventFacts;
+    /** The domain event as structured data (`domainEventData`): a process target maps its input from it. */
+    data?: Record<string, unknown> | null;
   },
   opts?: { deferStart?: boolean },
 ): Promise<ExecutionRow[]> {
@@ -3073,7 +3077,11 @@ export async function fireRoutineEvent(
     const reg = await registerFire(deps, row.id, {
       trigger: "event",
       key: `event:${input.event}:${input.eventId}`,
-      context: { text: input.context, ...(input.channelId ? { channelId: input.channelId } : {}) },
+      context: {
+        text: input.context,
+        ...(input.channelId ? { channelId: input.channelId } : {}),
+        ...(row.target.kind === "process" && input.data ? { data: input.data } : {}),
+      },
     });
     if (!reg.duplicate) {
       triggered.push(reg.run);
@@ -3155,11 +3163,8 @@ function domainEventFacts(event: DomainEvent): EventFacts {
   return { author: event.actor, labels, text: text.slice(0, EVENT_MATCH_CHARS) };
 }
 
-/**
- * The fire of a domain event: the agent reads the event as context (marked as outside data when the event carries
- * outside content, flag A, with its source), and a process target maps its input from `event`.
- */
-function domainEventContext(event: DomainEvent, channelId: string | null): RoutineContext {
+/** The event as a fire's data (`{ event }`): what a process target maps its input from, with the run's `sourceEventId`. */
+export function domainEventData(event: DomainEvent): Record<string, unknown> | null {
   const meta = {
     id: event.id,
     type: event.type,
@@ -3171,9 +3176,18 @@ function domainEventContext(event: DomainEvent, channelId: string | null): Routi
     source: event.source,
     untrusted: event.untrusted,
   };
-  const data =
+  return (
     fireData({ event: { ...meta, payload: event.payload } }) ??
-    fireData({ event: { ...meta, payload: null } });
+    fireData({ event: { ...meta, payload: null } })
+  );
+}
+
+/**
+ * The fire of a domain event: the agent reads the event as context (marked as outside data when the event carries
+ * outside content, flag A, with its source), and a process target maps its input from `event`.
+ */
+function domainEventContext(event: DomainEvent, channelId: string | null): RoutineContext {
+  const data = domainEventData(event);
   const subject = event.subjectKind
     ? ` (${[event.subjectKind, event.subjectId].filter(Boolean).join(" ")})`
     : "";

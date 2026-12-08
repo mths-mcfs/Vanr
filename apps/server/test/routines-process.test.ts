@@ -11,12 +11,13 @@ import type {
   ProcessRoutineTarget,
   RoutineTrigger,
 } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import postgres from "postgres";
 import type { AgentRow } from "../src/agents";
 import type { AppDeps } from "../src/context";
+import { concludedEvent, resumeDebates } from "../src/debates";
 import { canUseDurable } from "../src/durable";
 import {
   bindRoutineProcessLaunch,
@@ -40,7 +41,7 @@ import {
 } from "../src/routines";
 import type { RunningServer } from "../src/server";
 import { signWebhook } from "../src/webhook-signature";
-import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { call, seedAgent, ws } from "./route-calls";
@@ -355,6 +356,7 @@ describe("process target", () => {
       routineId: row.id,
       routineExecutionId: run?.id ?? "",
       sourceEventId: null,
+      untrusted: false,
       startedBy: { type: "person", id: ana.user.id },
     });
     expect(run).toMatchObject({
@@ -1312,6 +1314,83 @@ describe("what a launch carries (S3, S4, S5)", () => {
     expect(replay.status).toBe(200);
     await deps.runtime.settle();
     expect(calls.map((c) => c.sourceEventId)).toEqual([event.id, event.id]);
+  });
+
+  const eventMapping = { eventId: "event.id", subjectId: "event.subjectId", title: "event.payload.title" };
+  const eventOf = async (dedupeKey: string) => {
+    const [row] = await deps.db
+      .select({ id: schema.domainEvents.id })
+      .from(schema.domainEvents)
+      .where(
+        and(eq(schema.domainEvents.workspaceId, workspaceId), eq(schema.domainEvents.dedupeKey, dedupeKey)),
+      );
+    if (!row) throw new Error(`no event ${dedupeKey}`);
+    return row.id;
+  };
+
+  test("issue.created maps the event's input and keeps its id, with the per-issue key (S5)", async () => {
+    const { calls } = motor();
+    const row = await processRoutine({
+      triggers: [onEvent("issue.created")],
+      target: processTarget(eventMapping),
+    });
+    const created = await call(ana, "POST", `${ws(workspaceId)}/issues`, { title: "Quote for ACME" });
+    expect(created.status).toBe(201);
+    const issueId: string = created.body.id;
+    await waitFor(async () => calls.length > 0);
+    await deps.runtime.settle();
+    const eventId = await eventOf(`issue.created:${issueId}`);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      input: { eventId, subjectId: issueId, title: "Quote for ACME" },
+      sourceEventId: eventId,
+      trigger: "event",
+    });
+    const [run] = await executionsOf(row.id);
+    expect(run?.dedupeKey).toBe(`event:issue.created:${issueId}`);
+  });
+
+  test("debate.concluded maps the committed event, also from a pending outbox after a crash (S5)", async () => {
+    const { calls } = motor();
+    const row = await processRoutine({
+      triggers: [onEvent("debate.concluded")],
+      target: processTarget(eventMapping),
+    });
+    // A debate that committed `done` and its event, then crashed before the outbox fired the routines.
+    const [debate] = await deps.db
+      .insert(schema.debates)
+      .values({
+        id: newId("deb"),
+        workspaceId,
+        title: "Pricing for Q3",
+        goal: "Decide the price",
+        status: "done",
+        createdBy: { type: "person", id: ana.user.id },
+      })
+      .returning();
+    if (!debate) throw new Error("no debate");
+    await insertDomainEvent(
+      deps.db,
+      concludedEvent(debate, { decision: "Raise 5%", summary: "Agreed" } as never),
+    );
+    await deps.db.insert(schema.effectKeys).values({
+      key: `debate:concluded:${debate.id}`,
+      workspaceId,
+      tool: "debate.concluded",
+      status: "pending",
+      output: { content: JSON.stringify({ decision: "Raise 5%", summary: "Agreed" }), isError: false },
+    });
+    await resumeDebates(deps);
+    await waitFor(async () => calls.length > 0);
+    await deps.runtime.settle();
+    const eventId = await eventOf(`debate.concluded:${debate.id}`);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      input: { eventId, subjectId: debate.id, title: "Pricing for Q3" },
+      sourceEventId: eventId,
+    });
+    const [run] = await executionsOf(row.id);
+    expect(run?.dedupeKey).toBe(`event:debate.concluded:${debate.id}`);
   });
 });
 

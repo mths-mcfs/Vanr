@@ -75,7 +75,12 @@ beforeAll(async () => {
     { workspaceId: ws, sectorId: sales, userId: lia.id, role: "lead" },
     { workspaceId: ws, sectorId: sales, userId: bia.id, role: "member" },
   ]);
-  const deps = { db, now: () => new Date() } as unknown as AppDeps;
+  // The routes' id-only signals to the browsers go nowhere here.
+  const deps = {
+    db,
+    now: () => new Date(),
+    hub: { toWorkspace() {}, toUser() {} },
+  } as unknown as AppDeps;
   motor = new ProcessMotor(() => deps, {
     budget,
     sweepEveryMs: 0,
