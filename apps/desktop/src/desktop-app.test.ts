@@ -866,6 +866,12 @@ describe("tray deep links into the workspace's decisions and sectors", () => {
       tray.simulateAction("decisions.open");
       expect(win.getUrl()).toBe(`${server}/workspace/ws_main/decisions`);
       expect(win.visible && win.focused).toBe(true);
+      const loadsAfterFirstDecisions = win.loadedUrls.length;
+      // Clicking Decisions again still navigates even if the native adapter's last reported URL stayed on Decisions
+      // across in-app SPA history changes.
+      tray.simulateAction("decisions.open");
+      expect(win.loadedUrls).toHaveLength(loadsAfterFirstDecisions + 1);
+      expect(win.loadedUrls.at(-1)).toBe(`${server}/workspace/ws_main/decisions`);
 
       tray.simulateAction("sector:sec_fin");
       expect(win.getUrl()).toBe(`${server}/workspace/ws_main/sectors/sec_fin`);

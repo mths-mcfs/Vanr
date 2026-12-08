@@ -26,8 +26,10 @@ export interface AtWorkSector {
   readonly id: string;
   readonly name: string;
   readonly status: "active" | "paused";
-  /** Running process runs of this sector the person can see. */
-  readonly runningProcessRuns: number;
+  /** Active non-terminal process runs of this sector the person can see; null when process data is unavailable. */
+  readonly runningProcessRuns: number | null;
+  /** True when at least one active process or run page for this sector went unchecked or failed. */
+  readonly processRunsTruncated?: boolean;
 }
 
 /** Decisions waiting on the person: exact, or a lower bound when the open queue was not fully checked. */
@@ -176,6 +178,9 @@ const DECISIONS_PAGE_LIMIT = 100;
 const DECISIONS_MAX_PAGES = 10;
 const MAX_SECTOR_MEMBER_LOOKUPS = 25;
 const MAX_PROCESS_RUN_SCANS = 10;
+/** Non-terminal process run states (`ACTIVE_STATUSES` in apps/server/src/processes/motor.ts). */
+const ACTIVE_PROCESS_RUN_STATUSES = ["queued", "running", "waiting", "paused"] as const;
+const ACTIVE_PROCESS_RUN_STATUS_SET: ReadonlySet<string> = new Set(ACTIVE_PROCESS_RUN_STATUSES);
 const RELEVANT_RUN_EVENTS: ReadonlySet<string> = new Set([
   "run.started",
   "run.status_changed",
@@ -242,6 +247,7 @@ const activeRunsPayloadSchema = z.object({
 });
 
 const idSchema = z.string().min(1).max(128);
+const safeIdSchema = z.string().regex(workspaceIdRe);
 
 const overviewPayloadSchema = z.object({ myApprovalQueue: z.number().int().min(0) });
 
@@ -251,7 +257,7 @@ const mePayloadSchema = z.object({
 });
 
 const decisionsPagePayloadSchema = z.object({
-  decisions: z.array(z.object({ id: idSchema, kind: z.string(), sectorId: idSchema.nullable() })),
+  decisions: z.array(z.object({ id: idSchema, kind: z.string(), sectorId: safeIdSchema.nullable() })),
   nextCursor: z.string().min(1).max(200).nullable(),
 });
 
@@ -262,7 +268,7 @@ const sectorMembersPayloadSchema = z.object({
 const sectorsPayloadSchema = z.object({
   sectors: z.array(
     z.object({
-      id: idSchema,
+      id: safeIdSchema,
       name: z.string(),
       status: z.enum(["active", "paused"]),
       archivedAt: z.string().nullable(),
@@ -271,11 +277,11 @@ const sectorsPayloadSchema = z.object({
 });
 
 const processesPayloadSchema = z.object({
-  processes: z.array(z.object({ id: idSchema, sectorId: idSchema, status: z.string() })),
+  processes: z.array(z.object({ id: safeIdSchema, sectorId: safeIdSchema, status: z.string() })),
 });
 
 const processRunsPayloadSchema = z.object({
-  runs: z.array(z.object({ id: idSchema, sectorId: idSchema, status: z.string() })),
+  runs: z.array(z.object({ id: idSchema, sectorId: safeIdSchema, status: z.string() })),
   nextCursor: z.string().nullable(),
 });
 
@@ -558,11 +564,29 @@ export class HttpAtWorkClient implements AtWorkClient {
 
   async fetchAtWork(signal: AbortSignal): Promise<AtWorkData> {
     const ws = encodeURIComponent(this.workspaceId);
-    const [agentsRaw, runsRaw, operations] = await Promise.all([
-      this.getJson(`/api/v1/workspaces/${ws}/agents`, signal),
-      this.getJson(`/api/v1/workspaces/${ws}/active-runs`, signal),
-      this.fetchOperations(signal),
-    ]);
+    // Cancel sibling fan-out chains (decision paging, member lookups, run scans) as soon as any branch fails.
+    const pollAbort = new AbortController();
+    const onExternalAbort = () => pollAbort.abort(signal.reason);
+    if (signal.aborted) {
+      pollAbort.abort(signal.reason);
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    let agentsRaw: unknown;
+    let runsRaw: unknown;
+    let operations: AtWorkOperations;
+    try {
+      [agentsRaw, runsRaw, operations] = await Promise.all([
+        this.getJson(`/api/v1/workspaces/${ws}/agents`, pollAbort.signal),
+        this.getJson(`/api/v1/workspaces/${ws}/active-runs`, pollAbort.signal),
+        this.fetchOperations(pollAbort.signal),
+      ]);
+    } catch (err) {
+      pollAbort.abort(err);
+      throw err;
+    } finally {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
 
     const parsedAgents = agentsPayloadSchema.safeParse(agentsRaw);
     if (!parsedAgents.success) {
@@ -621,11 +645,13 @@ export class HttpAtWorkClient implements AtWorkClient {
 
     const role: Role | null =
       me.kind === "ok" ? (me.data.workspaces.find((w) => w.id === this.workspaceId)?.role ?? null) : null;
+    const roleKnown = me.kind === "ok" && role !== null;
     const admin = role !== null && can(role, "configure");
-    const scan = await this.scanOpenDecisions(signal, admin);
+    const scan = await this.scanOpenDecisions(signal, admin || !roleKnown);
     if (scan === null) return null;
-    if (me.kind !== "ok" || role === null) {
-      // Without the person's role only their approvals are certain; the rest may or may not be theirs.
+    if (!roleKnown) {
+      // Without the person's role only their approvals are certain; any non-approval item (including sectorless
+      // items an admin could resolve) makes this count a lower bound.
       return { count: approvals, atLeast: scan.truncated || scan.items.length > 0 };
     }
     if (admin) return { count: approvals + scan.items.length, atLeast: scan.truncated };
@@ -705,9 +731,8 @@ export class HttpAtWorkClient implements AtWorkClient {
   }
 
   /**
-   * Lists the workspace's non-archived sectors and counts running process runs. The server lists only the
-   * processes the person may see (their sectors, or all for an admin); runs of the first
-   * `MAX_PROCESS_RUN_SCANS` active processes in non-paused sectors are counted.
+   * Lists the workspace's non-archived sectors and counts active (non-terminal) process runs across
+   * `queued`, `running`, `waiting` and `paused` runs of active processes in non-paused sectors.
    */
   private async fetchSectorActivity(signal: AbortSignal): Promise<Omit<AtWorkOperations, "decisions">> {
     const ws = encodeURIComponent(this.workspaceId);
@@ -722,8 +747,12 @@ export class HttpAtWorkClient implements AtWorkClient {
     if (processesRes.kind !== "ok") {
       return {
         sectors:
-          liveSectors?.map((s) => ({ id: s.id, name: s.name, status: s.status, runningProcessRuns: 0 })) ??
-          null,
+          liveSectors?.map((s) => ({
+            id: s.id,
+            name: s.name,
+            status: s.status,
+            runningProcessRuns: s.status === "paused" ? 0 : null,
+          })) ?? null,
         runningProcessRuns: null,
         processRunsTruncated: false,
       };
@@ -736,26 +765,39 @@ export class HttpAtWorkClient implements AtWorkClient {
       (p) => p.status === "active" && (runnableSectors === null || runnableSectors.has(p.sectorId)),
     );
     const scanned = candidates.slice(0, MAX_PROCESS_RUN_SCANS);
+    const skipped = candidates.slice(MAX_PROCESS_RUN_SCANS);
+    const truncatedSectors = new Set<string>(skipped.map((p) => p.sectorId));
+
+    const queries = scanned.flatMap((process) =>
+      ACTIVE_PROCESS_RUN_STATUSES.map((status) => ({ process, status })),
+    );
     const pages = await Promise.all(
-      scanned.map((p) =>
-        this.getOptionalJson(
-          `/api/v1/workspaces/${ws}/processes/${encodeURIComponent(p.id)}/runs?status=running&limit=100`,
+      queries.map(async ({ process, status }) => ({
+        process,
+        page: await this.getOptionalJson(
+          `/api/v1/workspaces/${ws}/processes/${encodeURIComponent(process.id)}/runs?status=${status}&limit=100`,
           processRunsPayloadSchema,
           signal,
         ),
-      ),
+      })),
     );
     const bySector = new Map<string, number>();
+    const seenRunIds = new Set<string>();
     let total = 0;
-    let truncated = candidates.length > scanned.length;
-    for (const page of pages) {
+    let truncated = skipped.length > 0;
+    for (const { process, page } of pages) {
       if (page.kind !== "ok") {
         truncated = true;
+        truncatedSectors.add(process.sectorId);
         continue;
       }
-      if (page.data.nextCursor !== null) truncated = true;
+      if (page.data.nextCursor !== null) {
+        truncated = true;
+        truncatedSectors.add(process.sectorId);
+      }
       for (const run of page.data.runs) {
-        if (run.status !== "running") continue;
+        if (!ACTIVE_PROCESS_RUN_STATUS_SET.has(run.status) || seenRunIds.has(run.id)) continue;
+        seenRunIds.add(run.id);
         total++;
         bySector.set(run.sectorId, (bySector.get(run.sectorId) ?? 0) + 1);
       }
@@ -767,6 +809,7 @@ export class HttpAtWorkClient implements AtWorkClient {
           name: s.name,
           status: s.status,
           runningProcessRuns: bySector.get(s.id) ?? 0,
+          ...(truncatedSectors.has(s.id) ? { processRunsTruncated: true } : {}),
         })) ?? null,
       runningProcessRuns: total,
       processRunsTruncated: truncated,
@@ -1367,7 +1410,20 @@ function sectorItemLabel(sector: AtWorkSector): string {
   const name = safeLabel(sector.name, 40);
   if (sector.status === "paused") return `⏸ ${name} (paused)`;
   const runs = sector.runningProcessRuns;
+  if (runs === null) return `▶ ${name}: process runs unavailable`;
+  if (sector.processRunsTruncated) return `▶ ${name}: ${runs}+ process runs`;
   return `▶ ${name}: ${runs} process run${runs === 1 ? "" : "s"}`;
+}
+
+function formatProcessRunSummary(
+  runs: number | null,
+  truncated: boolean,
+  hasActiveSectors: boolean,
+): string | null {
+  if (runs === null) return hasActiveSectors ? "process runs unavailable" : null;
+  if (truncated) return `${runs}+ process runs`;
+  if (runs > 0) return `${runs} process run${runs === 1 ? "" : "s"}`;
+  return null;
 }
 
 /** Decisions and sectors menu items; counts only while the AtWork fetch is live. */
@@ -1389,20 +1445,25 @@ function operationsMenu(operations: AtWorkOperations | null | undefined, live: b
 
   let sectorsLabel = "Sectors";
   if (sectors !== null) {
-    const parts = [`${sectors.length - paused.length} active`];
+    const activeSectorsCount = sectors.length - paused.length;
+    const parts = [`${activeSectorsCount} active`];
     if (paused.length > 0) parts.push(`${paused.length} paused`);
-    const runs = ops?.runningProcessRuns ?? null;
-    if (runs !== null && runs > 0) {
-      parts.push(`${runs}${ops?.processRunsTruncated ? "+" : ""} process run${runs === 1 ? "" : "s"}`);
-    }
+    const runSummary = formatProcessRunSummary(
+      ops?.runningProcessRuns ?? null,
+      ops?.processRunsTruncated === true,
+      activeSectorsCount > 0,
+    );
+    if (runSummary !== null) parts.push(runSummary);
     sectorsLabel = `Sectors: ${parts.join(" · ")}`;
   }
   items.push({ type: "normal", id: "sectors.open", label: sectorsLabel, enabled: true });
 
-  // Sectors that need a look: paused ones first, then the ones with process runs going.
+  // Sectors that need a look: paused ones first, then active ones with active or incomplete run scans.
   const notable = [
     ...paused,
-    ...(sectors ?? []).filter((s) => s.status === "active" && s.runningProcessRuns > 0),
+    ...(sectors ?? []).filter(
+      (s) => s.status === "active" && ((s.runningProcessRuns ?? 0) > 0 || s.processRunsTruncated === true),
+    ),
   ];
   for (const sector of notable.slice(0, MAX_TRAY_SECTOR_ITEMS)) {
     items.push({ type: "normal", id: `sector:${sector.id}`, label: sectorItemLabel(sector), enabled: true });
@@ -1449,13 +1510,14 @@ export function buildTrayPresentation(
   if (badge !== null) opsSummary.push(`Decisions: ${badge}`);
   const sectors = operations?.sectors ?? null;
   const pausedSectors = sectors?.filter((s) => s.status === "paused").length ?? 0;
+  const activeSectors = sectors !== null ? sectors.length - pausedSectors : 0;
   if (pausedSectors > 0) opsSummary.push(`${pausedSectors} sector${pausedSectors === 1 ? "" : "s"} paused`);
-  const runs = operations?.runningProcessRuns ?? null;
-  if (runs !== null && runs > 0) {
-    opsSummary.push(
-      `${runs}${operations?.processRunsTruncated ? "+" : ""} process run${runs === 1 ? "" : "s"}`,
-    );
-  }
+  const runSummary = formatProcessRunSummary(
+    operations?.runningProcessRuns ?? null,
+    operations?.processRunsTruncated === true,
+    activeSectors > 0,
+  );
+  if (runSummary !== null) opsSummary.push(runSummary);
   const ops = opsSummary.length > 0 ? ` | ${opsSummary.join(", ")}` : "";
   const tooltip = `${PRODUCT.name}: ${workSummary}${ops} | Runner: ${runnerStateLabel}`;
 

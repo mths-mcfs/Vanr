@@ -271,7 +271,9 @@ export class DesktopApp {
       return this.showWindow();
     }
     if (this.window) {
-      if (this.window.getUrl() !== url) this.window.loadUrl(url);
+      // Always load on a tray deep-link click: SPA pushState/replaceState navigations can move the page away
+      // from the last URL reported to the native adapter, making a getUrl() equality skip land on the wrong screen.
+      this.window.loadUrl(url);
     } else {
       this.window = this.createMainWindow(serverUrl, url);
     }

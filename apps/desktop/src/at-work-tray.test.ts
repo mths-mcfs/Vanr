@@ -1335,7 +1335,7 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
     });
   });
 
-  test("unknown role counts approvals as a lower bound; a failed members lookup leaves the count unknown", async () => {
+  test("unknown role retains sectorless items as a lower bound; a failed members lookup leaves the count unknown", async () => {
     const noMe = client({
       [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 2 }),
       [`${WS}/decisions`]: () =>
@@ -1345,6 +1345,18 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
       count: 2,
       atLeast: true,
     });
+
+    // When /me fails with 0 approvals and an open sectorless item (e.g. admin's knowledge gap), the badge must
+    // stay a lower bound ("…") rather than disappearing as an exact 0.
+    const noMeSectorless = client({
+      [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
+      "/api/v1/me": () => new Response("boom", { status: 500 }),
+      [`${WS}/decisions`]: () =>
+        Response.json({ decisions: [decision("d_gap", "knowledge_gap", null)], nextCursor: null }),
+    });
+    const sectorlessOps = (await noMeSectorless.client.fetchAtWork(new AbortController().signal)).operations;
+    expect(sectorlessOps?.decisions).toEqual({ count: 0, atLeast: true });
+    expect(formatDecisionBadge(sectorlessOps?.decisions)).toBe("…");
 
     const brokenMembers = client({
       [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 2 }),
@@ -1359,14 +1371,76 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
   });
 
   test("a 401 on any new endpoint still ends the session", async () => {
-    const { client: c } = client({ [`${WS}/overview`]: () => new Response("unauthorized", { status: 401 }) });
-    await expect(c.fetchAtWork(new AbortController().signal)).rejects.toMatchObject({
-      name: "AtWorkClientError",
-      code: "auth_required",
-    });
+    const cases: Record<string, () => Response>[] = [
+      { [`${WS}/overview`]: () => new Response("unauthorized", { status: 401 }) },
+      { "/api/v1/me": () => new Response("unauthorized", { status: 401 }) },
+      {
+        [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
+        "/api/v1/me": me("member"),
+        [`${WS}/decisions`]: () => new Response("unauthorized", { status: 401 }),
+      },
+      {
+        [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
+        "/api/v1/me": me("member"),
+        [`${WS}/decisions`]: () =>
+          Response.json({ decisions: [decision("d1", "process_ask", "s1")], nextCursor: null }),
+        [`${WS}/sectors/s1/members`]: () => new Response("unauthorized", { status: 401 }),
+      },
+      { [`${WS}/sectors`]: () => new Response("unauthorized", { status: 401 }) },
+      { [`${WS}/processes`]: () => new Response("unauthorized", { status: 401 }) },
+      {
+        [`${WS}/sectors`]: () =>
+          Response.json({ sectors: [{ id: "s1", name: "Sales", status: "active", archivedAt: null }] }),
+        [`${WS}/processes`]: () =>
+          Response.json({ processes: [{ id: "p1", sectorId: "s1", status: "active" }] }),
+        [`${WS}/processes/p1/runs`]: () => new Response("unauthorized", { status: 401 }),
+      },
+    ];
+    for (const routes of cases) {
+      const { client: c } = client(routes);
+      await expect(c.fetchAtWork(new AbortController().signal)).rejects.toMatchObject({
+        name: "AtWorkClientError",
+        code: "auth_required",
+      });
+    }
   });
 
-  test("lists live sectors and counts running process runs of active processes in active sectors", async () => {
+  test("rejects server-supplied path-traversal sector or process ids and aborts sibling chains when a poll fails", async () => {
+    const { client: badIds, hits } = client({
+      [`${WS}/sectors`]: () =>
+        Response.json({ sectors: [{ id: "..", name: "Bad", status: "active", archivedAt: null }] }),
+      [`${WS}/processes`]: () =>
+        Response.json({ processes: [{ id: "..", sectorId: "s1", status: "active" }] }),
+    });
+    const badData = await badIds.fetchAtWork(new AbortController().signal);
+    expect(badData.operations?.sectors).toBeNull();
+    expect(badData.operations?.runningProcessRuns).toBeNull();
+    expect(hits.has(`${WS}/processes/../runs`)).toBe(false);
+
+    let siblingAborted = false;
+    const mock = serveRoutes({});
+    servers.push(mock.server);
+    const c = new HttpAtWorkClient({
+      serverUrl: mock.url,
+      workspaceId: "ws_ops",
+      fetch: async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path === `${WS}/agents`) return new Response("boom", { status: 500 });
+        if (path === `${WS}/active-runs`) return Response.json({ runs: [] });
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            siblingAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    });
+    await expect(c.fetchAtWork(new AbortController().signal)).rejects.toMatchObject({ code: "http_error" });
+    expect(siblingAborted).toBe(true);
+  });
+
+  test("lists live sectors and counts all non-terminal process runs of active processes in active sectors", async () => {
+    const requestedStatuses = new Set<string>();
     const { client: c, hits } = client({
       [`${WS}/sectors`]: () =>
         Response.json({
@@ -1397,26 +1471,120 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
           ],
         }),
       [`${WS}/processes/p_quote/runs`]: (url) => {
-        expect(url.searchParams.get("status")).toBe("running");
-        return Response.json({
-          runs: [
-            { id: "pr1", sectorId: "s_sales", status: "running", processId: "p_quote" },
-            { id: "pr2", sectorId: "s_sales", status: "running", processId: "p_quote" },
+        const status = url.searchParams.get("status") ?? "";
+        requestedStatuses.add(status);
+        const byStatus: Record<string, { id: string; sectorId: string; status: string }[]> = {
+          queued: [{ id: "pr_q", sectorId: "s_sales", status: "queued" }],
+          running: [
+            { id: "pr_r", sectorId: "s_sales", status: "running" },
+            // Same id as queued (transitioned mid-poll): counted once.
+            { id: "pr_q", sectorId: "s_sales", status: "running" },
           ],
-          nextCursor: null,
-        });
+          waiting: [{ id: "pr_w", sectorId: "s_sales", status: "waiting" }],
+          paused: [
+            { id: "pr_p", sectorId: "s_sales", status: "paused" },
+            { id: "pr_done", sectorId: "s_sales", status: "succeeded" },
+          ],
+        };
+        return Response.json({ runs: byStatus[status] ?? [], nextCursor: null });
       },
     });
     const data = await c.fetchAtWork(new AbortController().signal);
+    expect([...requestedStatuses].sort()).toEqual(["paused", "queued", "running", "waiting"]);
     expect(data.operations?.sectors).toEqual([
-      { id: "s_sales", name: "Sales", status: "active", runningProcessRuns: 2 },
+      { id: "s_sales", name: "Sales", status: "active", runningProcessRuns: 4 },
       { id: "s_fin", name: "Finance", status: "paused", runningProcessRuns: 0 },
     ]);
-    expect(data.operations?.runningProcessRuns).toBe(2);
+    expect(data.operations?.runningProcessRuns).toBe(4);
     expect(data.operations?.processRunsTruncated).toBe(false);
     // Drafts and processes of paused sectors are not scanned.
     expect(hits.has(`${WS}/processes/p_draft/runs`)).toBe(false);
     expect(hits.has(`${WS}/processes/p_close/runs`)).toBe(false);
+  });
+
+  test("marks incomplete or unavailable process run scans per sector and in the tray menu", async () => {
+    // 11 eligible processes: the 11th belongs to s_overflow and goes unscanned -> 0+ process runs + shortcut.
+    const processes = Array.from({ length: 10 }, (_, idx) => ({
+      id: `p_${idx}`,
+      sectorId: "s_base",
+      status: "active",
+    }));
+    processes.push({ id: "p_10", sectorId: "s_overflow", status: "active" });
+    const overflowRoutes: Record<string, (url: URL) => Response> = {
+      [`${WS}/sectors`]: () =>
+        Response.json({
+          sectors: [
+            { id: "s_base", name: "Base", status: "active", archivedAt: null },
+            { id: "s_overflow", name: "Overflow", status: "active", archivedAt: null },
+          ],
+        }),
+      [`${WS}/processes`]: () => Response.json({ processes }),
+    };
+    for (let i = 0; i < 10; i++) {
+      overflowRoutes[`${WS}/processes/p_${i}/runs`] = (url) =>
+        Response.json({
+          runs:
+            i === 0 && url.searchParams.get("status") === "running"
+              ? [{ id: "pr_1", sectorId: "s_base", status: "running" }]
+              : [],
+          nextCursor: i === 0 && url.searchParams.get("status") === "running" ? "cur_more" : null,
+        });
+    }
+    const overflow = await client(overflowRoutes).client.fetchAtWork(new AbortController().signal);
+    expect(overflow.operations?.runningProcessRuns).toBe(1);
+    expect(overflow.operations?.processRunsTruncated).toBe(true);
+    expect(overflow.operations?.sectors).toEqual([
+      { id: "s_base", name: "Base", status: "active", runningProcessRuns: 1, processRunsTruncated: true },
+      {
+        id: "s_overflow",
+        name: "Overflow",
+        status: "active",
+        runningProcessRuns: 0,
+        processRunsTruncated: true,
+      },
+    ]);
+    const overflowPres = buildTrayPresentation(
+      okSnapshot(overflow.operations ?? null),
+      makeRunnerStatus("running"),
+      {
+        notificationsEnabled: true,
+      },
+    );
+    const overflowMenu = new Map(
+      overflowPres.menu.flatMap((item) => (item.type === "divider" ? [] : [[item.id, item]])),
+    );
+    expect(overflowMenu.get("sectors.open")?.label).toBe("Sectors: 2 active · 1+ process runs");
+    expect(overflowMenu.get("sector:s_base")?.label).toBe("▶ Base: 1+ process runs");
+    expect(overflowMenu.get("sector:s_overflow")?.label).toBe("▶ Overflow: 0+ process runs");
+
+    // Failed process list leaves active sector counts null (unavailable), never 0.
+    const failedProcesses = await client({
+      [`${WS}/sectors`]: () =>
+        Response.json({
+          sectors: [
+            { id: "s_ops", name: "Ops", status: "active", archivedAt: null },
+            { id: "s_fin", name: "Finance", status: "paused", archivedAt: null },
+          ],
+        }),
+      [`${WS}/processes`]: () => new Response("boom", { status: 500 }),
+    }).client.fetchAtWork(new AbortController().signal);
+    expect(failedProcesses.operations?.runningProcessRuns).toBeNull();
+    expect(failedProcesses.operations?.sectors).toEqual([
+      { id: "s_ops", name: "Ops", status: "active", runningProcessRuns: null },
+      { id: "s_fin", name: "Finance", status: "paused", runningProcessRuns: 0 },
+    ]);
+    const unavailablePres = buildTrayPresentation(
+      okSnapshot(failedProcesses.operations ?? null),
+      makeRunnerStatus("running"),
+      { notificationsEnabled: true },
+    );
+    expect(unavailablePres.tooltip).toContain("process runs unavailable");
+    const unavailableMenu = new Map(
+      unavailablePres.menu.flatMap((item) => (item.type === "divider" ? [] : [[item.id, item]])),
+    );
+    expect(unavailableMenu.get("sectors.open")?.label).toBe(
+      "Sectors: 1 active · 1 paused · process runs unavailable",
+    );
   });
 
   test("presents decisions, paused sectors and process runs in title, tooltip and menu", () => {
