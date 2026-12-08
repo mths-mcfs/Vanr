@@ -36,7 +36,8 @@ describe("an item's page, by kind", () => {
     expect(effect.getByText("The Hartley proofs are ready for pickup.")).toBeDefined();
     expect(await screen.findByRole("button", { name: "Approve" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Reject" })).toBeDefined();
-    expect(screen.getByRole("link", { name: "Approvals" })).toBeDefined();
+    // The sidebar has an area of that name too: this one is the item's own link.
+    expect(within(screen.getByRole("main")).getByRole("link", { name: "Approvals" })).toBeDefined();
   });
 
   test("A3: a waiting approval shows why the gate asks, the run's risk flags and a misleading link", async () => {
@@ -106,7 +107,8 @@ describe("an item's page, by kind", () => {
     expect(screen.getByRole("link", { name: "Sector" }).getAttribute("href")).toBe(
       `/workspace/${WORKSPACE}/sectors/sec_print`,
     );
-    expect(screen.getByRole("link", { name: "Processes" })).toBeDefined();
+    // The sidebar has an area of that name too: this one is the item's own link.
+    expect(within(screen.getByRole("main")).getByRole("link", { name: "Processes" })).toBeDefined();
   });
 
   test("a process question offers its options only, when it takes no free answer", async () => {
@@ -314,7 +316,7 @@ describe("who answers", () => {
     expect(screen.queryByText("Only the sector's leads and workspace admins decide this.") === null).toBe(
       true,
     );
-    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    await app.user.click(within(screen.getByRole("main")).getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
   });
 

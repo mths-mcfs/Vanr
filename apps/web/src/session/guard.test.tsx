@@ -171,12 +171,12 @@ describe("a session that ends in the middle", () => {
 
   test("what the last person had on screen is not shown to the next one", async () => {
     const app = await renderApp({ path: "/workspace/workspace_birchwood", signedInAs: "usr_ana" });
-    await screen.findByText(/2 approvals are waiting for you/);
+    await screen.findByText(/2 decisions are waiting for you/);
     await app.user.click(screen.getByRole("button", { name: "Ana Beatriz Souza, account menu" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Sign out" }));
     await signIn(app, "jonas@birchwood.example");
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
     await screen.findByRole("button", { name: "Jonas Lind, account menu" });
-    expect(screen.queryByText(/approvals are waiting for you/)).toBeNull();
+    expect(screen.queryByText(/decisions are waiting for you/)).toBeNull();
   });
 });

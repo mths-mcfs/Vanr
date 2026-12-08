@@ -30,6 +30,17 @@ import { FakeWork } from "./fake-work.ts";
 /** Any operation the web calls: one of the client's, or one of the sign-in service's. */
 export type FakeMethod = MethodName | AuthMethod;
 
+/**
+ * What the frame and the home read on every screen and this fake keeps none of: a workspace with no
+ * sectors and nothing open in its decision queue. An area's tests put their own answers in front (see
+ * `areas/decisions/testing.test.ts` and `areas/sectors/fake-sectors.test.ts`).
+ */
+const NONE_YET: Partial<Record<FakeMethod, unknown>> = {
+  listSectors: { sectors: [] },
+  listSectorMembers: { members: [] },
+  listDecisions: { decisions: [], nextCursor: null },
+};
+
 type Account = { password: string; emailVerified: boolean };
 type FakeAgent = T.Agent & { workspaceId: string };
 type FakeRun = T.WorkingRun & { workspaceId: string };
@@ -1163,6 +1174,11 @@ export class FakeServer {
     // Everything else is the client fake's, acting as whoever this browser is signed in as.
     this.inner.signIn(this.userOf(jar.session)?.id ?? null);
     const answer = await this.inner.fetch(url, init);
+    const none = NONE_YET[route.name];
+    if (answer.status === 501 && none !== undefined) {
+      const scope = this.scope(params, jar.session);
+      return "status" in scope ? this.send(scope, jar) : Response.json(none);
+    }
     if (route.name !== "getAuthConfig" || !answer.ok) return answer;
     // The client's fake always says sign-up is open; this one can be closed.
     const config: unknown = await answer.json();

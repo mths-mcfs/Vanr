@@ -1,4 +1,4 @@
-// The rail: the workspace, its six places, how the interface looks and the person. Always on screen
+// The rail: the workspace, its eight places, how the interface looks and the person. Always on screen
 // beside the content; on a narrow window it opens with the list, in the drawer.
 import { useApiQuery } from "@vanr/client/react";
 import type { Me, WorkspaceSummary } from "@vanr/contract";
@@ -25,12 +25,13 @@ import { useSignOut } from "../session/react.tsx";
 import { useCurrentRouteId } from "./hooks.ts";
 import { PersonalizarPopover } from "./PersonalizarPopover.tsx";
 import { SECTIONS, type SectionId, sectionOf } from "./sections.ts";
+import { type NavCount, navCountState } from "./waiting.ts";
 
 export type RailProps = {
   me: Me;
   workspace: WorkspaceSummary;
   /** What waits for the person in a place; nothing while it is not known. */
-  counts: Partial<Record<SectionId, number>>;
+  counts: Partial<Record<SectionId, NavCount>>;
   /** Moves focus to the open screen: where it goes after a menu sent the person somewhere. */
   focusContent: () => void;
 };
@@ -189,15 +190,22 @@ export function Rail({ me, workspace, counts, focusContent }: RailProps) {
         <ul className="rail__places">
           {SECTIONS.map(({ id, icon, route }) => {
             const label = t(`rail.${id}`);
-            const count = counts[id] ?? 0;
+            const { count, atLeast, active } = navCountState(counts[id]);
+            const ariaLabel = !active
+              ? label
+              : atLeast
+                ? count === 0
+                  ? t("nav.countUnchecked", { label })
+                  : t("nav.countAtLeast", { label, count })
+                : t("nav.count", { label, count });
             const place = {
               className: "rail__place",
-              "aria-label": count > 0 ? t("nav.count", { label, count }) : label,
+              "aria-label": ariaLabel,
               "aria-current": open?.id === id ? ("true" as const) : undefined,
               children: (
                 <>
                   <Icon icon={icon} />
-                  {count > 0 && <span className="rail__dot" data-decision={id === "control" || undefined} />}
+                  {active && <span className="rail__dot" data-decision={id === "decisions" || undefined} />}
                 </>
               ),
             };

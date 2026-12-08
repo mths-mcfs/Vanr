@@ -1,6 +1,9 @@
-// The seven places of the rail and the areas under each one. Home, Desk and Agents are areas
-// themselves; the others gather a few, which the list column links to.
+// The eight places of the rail and the areas under each one. Home, Desk and Agents are areas
+// themselves; the others gather a few, which the list column links to. Decisions and Sectors come
+// right after Home: the queue of what waits on a person and the parts of the business are where work
+// is run from, and chat is where the exceptions are talked through.
 import {
+  Blocks,
   BookOpen,
   Bot,
   Headset,
@@ -8,14 +11,18 @@ import {
   ListChecks,
   type LucideIcon,
   MessageCircle,
-  ShieldCheck,
+  Scale,
 } from "lucide-react";
 import type { RouteId } from "../routes.ts";
 
 type AreaRoute =
   | "home"
   | "notifications"
+  | "decisions"
   | "approvals"
+  | "proposals"
+  | "sectors"
+  | "processes"
   | "threads"
   | "desk"
   | "assignments"
@@ -26,10 +33,9 @@ type AreaRoute =
   | "files"
   | "bases"
   | "debates"
-  | "agents"
-  | "proposals";
+  | "agents";
 
-export type SectionId = "home" | "chat" | "desk" | "agents" | "work" | "knowledge" | "control";
+export type SectionId = "home" | "decisions" | "sectors" | "chat" | "desk" | "agents" | "work" | "knowledge";
 
 type Section = {
   readonly id: SectionId;
@@ -49,6 +55,21 @@ export const SECTIONS: readonly Section[] = [
     route: "home",
     areas: ["notifications"],
     inside: ["home", "notificationSettings", "search"],
+  },
+  {
+    id: "decisions",
+    icon: Scale,
+    route: "decisions",
+    // The approvals list stays for its "always allow" rules and the gate's numbers.
+    areas: ["decisions", "approvals", "proposals"],
+    inside: ["decision"],
+  },
+  {
+    id: "sectors",
+    icon: Blocks,
+    route: "sectors",
+    areas: ["sectors", "processes"],
+    inside: ["sector", "process", "processRun"],
   },
   {
     id: "chat",
@@ -84,13 +105,6 @@ export const SECTIONS: readonly Section[] = [
     route: "wiki",
     areas: ["wiki", "files", "bases", "debates"],
     inside: ["wikiPage", "base", "baseRow", "debate"],
-  },
-  {
-    id: "control",
-    icon: ShieldCheck,
-    route: "approvals",
-    areas: ["approvals", "proposals"],
-    inside: [],
   },
 ];
 

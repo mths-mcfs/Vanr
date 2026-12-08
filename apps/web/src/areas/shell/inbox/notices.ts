@@ -9,8 +9,9 @@ export type Destination = { [Id in RouteId]: { route: Id; params: ParamsOf<Id> }
 export function destinationOf(notice: AppNotification, workspaceId: string): Destination | undefined {
   const source = notice.source;
   const actor = notice.actors[0];
+  // An approval is one item of the decision queue, answered there with everything else that waits.
   if (notice.kind === "approval" || source.approvalId !== undefined) {
-    return { route: "approvals", params: { workspaceId } };
+    return { route: "decisions", params: { workspaceId } };
   }
   if (source.debateId !== undefined)
     return { route: "debate", params: { workspaceId, debateId: source.debateId } };
