@@ -644,7 +644,8 @@ function copyTree(
     try {
       opened = openDirectorySafe(root, srcDir, relDir);
     } catch (err) {
-      if (srcDir !== root && err instanceof RunnerError && err.code === "not_found") throw new Vanished(err);
+      if (srcDir !== root && err instanceof RunnerError && err.code === "not_found")
+        throw new Vanished(new RunnerError("not_allowed", `Could not read ${relDir} for the snapshot`));
       throw err;
     }
     try {

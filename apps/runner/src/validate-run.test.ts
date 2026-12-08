@@ -253,6 +253,34 @@ describe("snapshot while the tree changes", () => {
     expect(passes).toBe(SNAPSHOT_ATTEMPTS);
     expect(existsSync(dest)).toBe(false);
   });
+
+  test("a directory that vanishes on every pass fails closed with not_allowed, never not_found or a partial snapshot", () => {
+    const root = fresh("flapping-dir");
+    writeFileSync(join(root, "a.txt"), "a");
+    mkdirSync(join(root, "sub"));
+    writeFileSync(join(root, "sub/x.txt"), "x");
+    const dest = join(fresh("snap"), "s");
+    let passes = 0;
+    let caught: unknown = null;
+    try {
+      withSnapshotEntryHookForTests(
+        (rel) => {
+          if (rel !== "a.txt") return;
+          passes++;
+          const [from, to] = existsSync(join(root, "sub")) ? ["sub", "sub2"] : ["sub2", "sub"];
+          renameSync(join(root, from), join(root, to));
+        },
+        () => takeSnapshot(root, dest, plain),
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(RunnerError);
+    expect((caught as RunnerError).code).toBe("not_allowed");
+    expect((caught as RunnerError).message).toMatch(/Could not read sub2? for the snapshot/);
+    expect(passes).toBe(SNAPSHOT_ATTEMPTS);
+    expect(existsSync(dest)).toBe(false);
+  });
 });
 
 describe("process lifetime", () => {
