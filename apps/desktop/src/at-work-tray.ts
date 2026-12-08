@@ -178,7 +178,7 @@ const DECISIONS_PAGE_LIMIT = 100;
 const DECISIONS_MAX_PAGES = 10;
 const MAX_SECTOR_MEMBER_LOOKUPS = 25;
 const MAX_PROCESS_RUN_SCANS = 10;
-/** Non-terminal process run states (`ACTIVE_STATUSES` in apps/server/src/processes/motor.ts). */
+/** Non-terminal process run states (`ACTIVE` in apps/server/src/processes/motor.ts). */
 const ACTIVE_PROCESS_RUN_STATUSES = ["queued", "running", "waiting", "paused"] as const;
 const ACTIVE_PROCESS_RUN_STATUS_SET: ReadonlySet<string> = new Set(ACTIVE_PROCESS_RUN_STATUSES);
 const RELEVANT_RUN_EVENTS: ReadonlySet<string> = new Set([
@@ -582,7 +582,7 @@ export class HttpAtWorkClient implements AtWorkClient {
         this.fetchOperations(pollAbort.signal),
       ]);
     } catch (err) {
-      pollAbort.abort(err);
+      pollAbort.abort();
       throw err;
     } finally {
       signal.removeEventListener("abort", onExternalAbort);
@@ -1458,11 +1458,13 @@ function operationsMenu(operations: AtWorkOperations | null | undefined, live: b
   }
   items.push({ type: "normal", id: "sectors.open", label: sectorsLabel, enabled: true });
 
-  // Sectors that need a look: paused ones first, then active ones with active or incomplete run scans.
+  // Sectors that need a look: paused ones first, then active ones with active, incomplete, or unavailable run scans.
   const notable = [
     ...paused,
     ...(sectors ?? []).filter(
-      (s) => s.status === "active" && ((s.runningProcessRuns ?? 0) > 0 || s.processRunsTruncated === true),
+      (s) =>
+        s.status === "active" &&
+        (s.runningProcessRuns === null || s.runningProcessRuns > 0 || s.processRunsTruncated === true),
     ),
   ];
   for (const sector of notable.slice(0, MAX_TRAY_SECTOR_ITEMS)) {

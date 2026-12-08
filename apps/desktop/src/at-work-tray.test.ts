@@ -1585,6 +1585,8 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
     expect(unavailableMenu.get("sectors.open")?.label).toBe(
       "Sectors: 1 active · 1 paused · process runs unavailable",
     );
+    expect(unavailableMenu.get("sector:s_ops")?.label).toBe("▶ Ops: process runs unavailable");
+    expect(unavailableMenu.get("sector:s_fin")?.label).toBe("⏸ Finance (paused)");
   });
 
   test("presents decisions, paused sectors and process runs in title, tooltip and menu", () => {
