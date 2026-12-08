@@ -132,7 +132,8 @@ describe("workspaces", () => {
       myApprovalQueue: 0,
       budgetSpentPct: 0,
       people: 1,
-      agents: 0,
+      // The workspace's own Principal Agent.
+      agents: 1,
     });
     // The overview counts the viewer's own approval queue: no cache keeps it.
     expect((await browser.fetch(`${ws(id)}/overview`)).headers.get("cache-control")).toBe("no-store");
@@ -142,7 +143,16 @@ describe("workspaces", () => {
       spendUsd: 0,
       since: "2026-10-01T00:00:00.000Z",
       perKind: [],
-      agents: [],
+      agents: [
+        {
+          agentId: expect.any(String),
+          name: "Principal",
+          costUsd: 0,
+          budgetPerMonthUsd: 35,
+          budgetInherited: true,
+          budgetSpentPct: 0,
+        },
+      ],
     });
   });
 
@@ -915,7 +925,13 @@ describe("workspace route rules", () => {
         server.deps.db
           .insert(schema.runs)
           .values({ id: newId("run"), workspaceId, agentId, model: "claude-haiku-5-5", costUsd, createdAt });
-      const cleo = await agent(id, "Cleo", 10);
+      // Cleo is the workspace's own Principal Agent, renamed and with a budget of its own.
+      const [cleoRow] = await server.deps.db
+        .update(schema.agents)
+        .set({ name: "Cleo", budgetPerMonthUsd: 10 })
+        .where(and(eq(schema.agents.workspaceId, id), eq(schema.agents.isPrimary, true)))
+        .returning({ id: schema.agents.id });
+      const cleo = cleoRow?.id ?? "";
       const dino = await agent(id, "Dino", null);
       const gone = await agent(id, "Gone", 10);
       await server.deps.db

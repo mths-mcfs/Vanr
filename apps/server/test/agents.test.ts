@@ -181,7 +181,8 @@ describe("agent registry", () => {
       expect((await create(beto, { name: "B", handle: "bia", role: "custom" })).status).toBe(403);
 
       const list = await ok<{ agents: Agent[] }>(call(beto, "GET", `${ws(workspaceId)}/agents`));
-      expect(list.agents.map((a) => a.handle)).toEqual(["lia"]);
+      // Lia and the workspace's own Principal Agent, by name.
+      expect(list.agents.map((a) => a.handle)).toEqual(["lia", "principal"]);
       // Spend and budget follow GET /usage: a member without view_usage gets nulls.
       expect(await ok<AgentDetail>(call(beto, "GET", agentPath(workspaceId, lia.id)))).toMatchObject({
         budgetPerMonthUsd: null,
@@ -237,9 +238,12 @@ describe("agent registry", () => {
 
       expect((await call(beto, "DELETE", agentPath(workspaceId, lia.id))).status).toBe(403);
       expect((await call(ana, "DELETE", agentPath(workspaceId, lia.id))).status).toBe(204);
-      expect((await ok<{ agents: Agent[] }>(call(ana, "GET", `${ws(workspaceId)}/agents`))).agents).toEqual(
-        [],
-      );
+      // Only the workspace's Principal Agent is left in the list.
+      expect(
+        (await ok<{ agents: Agent[] }>(call(ana, "GET", `${ws(workspaceId)}/agents`))).agents.map(
+          (a) => a.handle,
+        ),
+      ).toEqual(["principal"]);
       expect(
         (await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).archivedAt,
       ).not.toBeNull();
@@ -834,10 +838,10 @@ describe("appearance", () => {
         const res = await create(bad, `rui${i}`);
         expect([res.status, res.body.error.code]).toEqual([400, "invalid_request"]);
       }
-      // None of the rejected ones was created.
+      // None of the rejected ones was created: Lia and the workspace's Principal Agent only.
       expect(
         (await ok<{ agents: Agent[] }>(call(ana, "GET", `${ws(workspaceId)}/agents`))).agents,
-      ).toHaveLength(1);
+      ).toHaveLength(2);
       const full: AgentAppearance = { ...base, body: "cloud", mouth: "grin", extra: "scarf" };
       expect((await ok<Agent>(create(full, "rui"), 201)).appearance).toEqual(full);
 

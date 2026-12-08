@@ -223,6 +223,9 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "POST /messages/:messageId/feedback": { checked: "agent-access: browser, environment and memory writes" },
   "POST /runs/:runId/skill-draft": { checked: "agent-access: doesn't draft a skill from its run" },
   "POST /issues/:issueId/ask-agent": { checked: "issues: an archived agent answers as missing" },
+  "POST /agents/principal/threads": {
+    none: "reaches only the active Principal Agent (principalOf skips archived)",
+  },
   "POST /runners/:runnerId/move-agents": { checked: "moves only active agents (the race is #121)" },
   "POST /approvals/:approvalId/approve": { checked: "agent-archive: approving ... refuses with 409" },
   "POST /approvals/:approvalId/edit": { checked: "agent-archive: approving ... refuses with 409" },
