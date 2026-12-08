@@ -84,7 +84,7 @@ describe("the sectors own an agent's budget and connectors", () => {
       server: withSectors(newServer(), SECTORS),
     });
     const { section, list } = await linksIn("Budget and connectors");
-    expect(within(section).getByText(/Sectors set this agent's budget/)).toBeDefined();
+    expect(within(section).getByText(/Operational budgets and connectors live in each sector/)).toBeDefined();
     expect(within(list).getAllByRole("link")).toHaveLength(3);
   });
 

@@ -81,6 +81,7 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
     invalidates: () => [
       { method: "listAgents", args: { workspaceId } },
       { method: "getTeam", args: { workspaceId } },
+      ...(makePrincipal ? [{ method: "getAgent" as const, args: { workspaceId } }] : []),
     ],
   });
 
@@ -400,7 +401,13 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
                 {rights.principal && (
                   <>
                     <dt>{t("principal.title")}</dt>
-                    <dd>{t(makePrincipal ? "principal.newYes" : "principal.newNo")}</dd>
+                    <dd>
+                      {makePrincipal
+                        ? currentPrincipal !== undefined
+                          ? t("principal.newYesReplaces", { name: currentPrincipal.name })
+                          : t("principal.newYes")
+                        : t("principal.newNo")}
+                    </dd>
                   </>
                 )}
               </dl>

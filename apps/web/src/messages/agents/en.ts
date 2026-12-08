@@ -38,6 +38,8 @@ export default {
   "principal.makeTitle": "Make {name} the Principal Agent?",
   "principal.makeBody":
     "It will coordinate the work across every sector. If another agent holds the role, that agent goes back to being a regular one.",
+  "principal.makeBodyReplace":
+    "It will coordinate the work across every sector. {name} will go back to being a regular agent.",
   "principal.made": "{name} is now the Principal Agent",
   "principal.unset": "Remove the role from {name}",
   "principal.unsetTitle": "Remove the Principal Agent role from {name}?",
@@ -47,10 +49,11 @@ export default {
   "principal.newHint": "It will coordinate the work across every sector.",
   "principal.newReplaces": "It will coordinate the work across every sector, in place of {name}.",
   "principal.newYes": "Yes",
+  "principal.newYesReplaces": "Yes (replaces {name})",
   "principal.newNo": "No",
   "sectors.title": "Budget and connectors",
   "sectors.settings":
-    "Sectors set this agent's budget and the connectors its work runs on, in each sector it works for.",
+    "Operational budgets and connectors live in each sector this agent works for. If this agent has its own monthly cap, that cap still applies.",
   "sectors.access":
     "A sector's operational connectors are granted to the sector, not to each agent. This tab keeps only the agent's own reach and accounts.",
   "sectors.open": "Open sectors",
@@ -211,7 +214,8 @@ export default {
   "overview.month": "This month",
   "overview.runs": "Runs",
   "overview.spent": "Spent",
-  "overview.budgetBySectors": "Sectors set the budgets.",
+  "overview.budget": "Budget",
+  "overview.budgetBySectors": "Operational budgets live in Sectors.",
   "overview.where": "Channels it is in",
   "overview.noChannels": "It is not in any channel yet.",
   "overview.privateChannel": "A private channel",

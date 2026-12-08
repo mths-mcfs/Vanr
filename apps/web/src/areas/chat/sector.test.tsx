@@ -1,11 +1,11 @@
 // A channel that belongs to a sector: its sector beside the topic, a paused one saying what that means
-// here, and an agent's "budget ran out" note read as the pause when the sector is paused.
+// here, and persisted sector-stopped notes rendering consistently without rewriting historical budget notes.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Channel, Message, Sector } from "@vanr/contract";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import { type App, newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
-import { channelSectorId, pausedTemplate } from "./sector.tsx";
+import { channelSectorId } from "./sector.tsx";
 
 const WS = "workspace_birchwood";
 
@@ -67,6 +67,14 @@ const budgetNote: Message = {
   usage: null,
 };
 
+/** A persisted note that a run stopped because its sector was paused or out of budget. */
+const sectorStoppedNote: Message = {
+  ...budgetNote,
+  id: "msg_sector_stopped",
+  createdAt: new Date(TEST_NOW.getTime() - 30_000).toISOString(),
+  meta: { bodyTemplate: "run.sectorStopped", templateVars: { code: "budget_exhausted" } },
+};
+
 /** The channel as a server that sends its sector would: #general belongs to `sectorId`. */
 async function inSector(app: App, sectorId: string) {
   const client = app.runtime.queryClient;
@@ -84,14 +92,14 @@ async function inSector(app: App, sectorId: string) {
 
 async function open() {
   const server = withSectors(newServer());
-  server.state.messages.push(budgetNote);
+  server.state.messages.push(budgetNote, sectorStoppedNote);
   const app = await renderApp({ path: `/workspace/${WS}/channel/ch_general`, server, signedInAs: "usr_ana" });
   await screen.findByText("I stopped because I spent my budget for the month.");
   return app;
 }
 
 describe("a channel's sector", () => {
-  test("a paused sector shows beside the topic, says why agents are quiet, and rewords the budget note", async () => {
+  test("a paused sector shows beside the topic, says why agents are quiet, and keeps historical budget notes intact", async () => {
     const app = await open();
     await inSector(app, "sec_ops");
     const main = screen.getByRole("main");
@@ -101,19 +109,22 @@ describe("a channel's sector", () => {
     expect(
       within(main).getByText(/Operations is paused: its agents won't answer or use tools/),
     ).toBeDefined();
-    expect(await within(main).findByText("I stopped because the Operations sector is paused.")).toBeDefined();
-    expect(within(main).queryByText("I stopped because I spent my budget for the month.") === null).toBe(
-      true,
-    );
+    expect(
+      within(main).getByText("I stopped because this sector is paused or spent its budget for the month."),
+    ).toBeDefined();
+    expect(within(main).getByText("I stopped because I spent my budget for the month.")).toBeDefined();
   });
 
-  test("an active sector is only a quiet link, and the budget note keeps its words", async () => {
+  test("an active sector is only a quiet link, and persisted sector-stopped and budget notes keep their words", async () => {
     const app = await open();
     await inSector(app, "sec_sales");
     const main = screen.getByRole("main");
     const link = await within(main).findByRole("link", { name: "Sector: Sales" });
     expect(link.getAttribute("href")).toBe(`/workspace/${WS}/sectors/sec_sales`);
     expect(within(main).queryByText(/is paused: its agents/) === null).toBe(true);
+    expect(
+      within(main).getByText("I stopped because this sector is paused or spent its budget for the month."),
+    ).toBeDefined();
     expect(within(main).getByText("I stopped because I spent my budget for the month.")).toBeDefined();
   });
 
@@ -129,16 +140,7 @@ describe("a channel's sector", () => {
   });
 });
 
-describe("which words a stopped run's note takes", () => {
-  test("a budget note in a paused sector's channel is the pause", () => {
-    expect(pausedTemplate("run.budgetExhausted", { status: "paused" })).toBe("run.sectorPaused");
-    expect(pausedTemplate("run.budgetExhausted", { status: "active" })).toBe("run.budgetExhausted");
-    expect(pausedTemplate("run.budgetExhausted", null)).toBe("run.budgetExhausted");
-    expect(pausedTemplate("run.channelBudgetExhausted", { status: "paused" })).toBe(
-      "run.channelBudgetExhausted",
-    );
-  });
-
+describe("reading a channel's sector id", () => {
   test("a channel's sector is read only when the server sends one", () => {
     const channel = { id: "ch_general" } as Channel;
     expect(channelSectorId(channel)).toBe(null);

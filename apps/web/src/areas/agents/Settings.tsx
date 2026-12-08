@@ -57,7 +57,7 @@ function Form({ agent, workspaceId, rights }: Props) {
     name.trim() !== agent.name ||
     role !== agent.role ||
     owner !== agent.ownerUserId ||
-    JSON.stringify(audience) !== JSON.stringify(agent.audience) ||
+    (rights.editScope && JSON.stringify(audience) !== JSON.stringify(agent.audience)) ||
     !sameLook(appearance, agent.appearance);
 
   return (
@@ -75,7 +75,9 @@ function Form({ agent, workspaceId, rights }: Props) {
               agentId: agent.id,
               body: rights.editAll
                 ? { name: name.trim(), role, ownerUserId: owner, appearance, audience }
-                : { appearance, audience },
+                : rights.editScope
+                  ? { appearance, audience }
+                  : { appearance },
             },
             { onSuccess: () => outcome.done(t("settings.saved")), onError: outcome.failed },
           );
@@ -127,7 +129,7 @@ function Form({ agent, workspaceId, rights }: Props) {
               value={audience}
               onChange={setAudience}
               people={members.data ?? []}
-              disabled={!rights.editLook || save.isPending}
+              disabled={!rights.editScope || save.isPending}
             />
           </>
         )}
@@ -157,51 +159,81 @@ function Form({ agent, workspaceId, rights }: Props) {
 function Principal({ agent, workspaceId, rights }: Props) {
   const t = useMessages("agents");
   const outcome = useOutcome();
-  const [asking, setAsking] = useState(false);
+  const primary = agent.isPrimary === true;
+  const change = rights.principal && agent.archivedAt === null;
+  const agents = useApiQuery("listAgents", { workspaceId }, { enabled: change });
+  const otherPrincipal = (agents.data ?? []).find(
+    (other) => other.isPrimary === true && other.id !== agent.id,
+  );
+  const [confirming, setConfirming] = useState<{
+    naming: boolean;
+    replacingId: string | null;
+    replacingName: string | null;
+  } | null>(null);
   const save = useApiMutation("updateAgent", {
     invalidates: () => [
-      { method: "getAgent" as const, args: { workspaceId, agentId: agent.id } },
+      { method: "getAgent" as const, args: { workspaceId } },
       { method: "getTeam" as const, args: { workspaceId } },
       { method: "listAgents" as const, args: { workspaceId } },
     ],
   });
-  const primary = agent.isPrimary === true;
-  const change = rights.principal && agent.archivedAt === null;
   if (!primary && !change) return null;
   const naming = !primary;
+  const dialog = confirming ?? { naming, replacingId: null, replacingName: null };
   return (
     <Section title={t("principal.title")} help={t(primary ? "principal.isThis" : "principal.makeHelp")}>
       {change && (
         <div>
-          <Button variant={naming ? "primary" : "secondary"} onClick={() => setAsking(true)}>
+          <Button
+            variant={naming ? "primary" : "secondary"}
+            onClick={() =>
+              setConfirming({
+                naming,
+                replacingId: naming ? (otherPrincipal?.id ?? null) : null,
+                replacingName: naming ? (otherPrincipal?.name ?? null) : null,
+              })
+            }
+          >
             {t(naming ? "principal.make" : "principal.unset", { name: agent.name })}
           </Button>
         </div>
       )}
       <ConfirmDialog
-        open={asking}
-        onOpenChange={setAsking}
-        tone={naming ? "default" : "danger"}
-        title={t(naming ? "principal.makeTitle" : "principal.unsetTitle", { name: agent.name })}
-        description={t(naming ? "principal.makeBody" : "principal.unsetBody")}
-        confirmLabel={t(naming ? "principal.make" : "principal.unset", { name: agent.name })}
+        open={confirming !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirming(null);
+        }}
+        tone={dialog.naming ? "default" : "danger"}
+        title={t(dialog.naming ? "principal.makeTitle" : "principal.unsetTitle", { name: agent.name })}
+        description={
+          dialog.naming
+            ? dialog.replacingName !== null
+              ? t("principal.makeBodyReplace", { name: dialog.replacingName })
+              : t("principal.makeBody")
+            : t("principal.unsetBody")
+        }
+        confirmLabel={t(dialog.naming ? "principal.make" : "principal.unset", { name: agent.name })}
         cancelLabel={t("instructions.discard")}
         confirming={save.isPending}
-        onConfirm={() =>
+        onConfirm={() => {
+          const action = confirming;
+          if (action === null) return;
           save.mutate(
-            { workspaceId, agentId: agent.id, body: { isPrimary: naming } },
+            { workspaceId, agentId: agent.id, body: { isPrimary: action.naming } },
             {
               onSuccess: () => {
-                setAsking(false);
-                outcome.done(t(naming ? "principal.made" : "principal.unsetDone", { name: agent.name }));
+                setConfirming(null);
+                outcome.done(
+                  t(action.naming ? "principal.made" : "principal.unsetDone", { name: agent.name }),
+                );
               },
               onError: (error) => {
-                setAsking(false);
+                setConfirming(null);
                 outcome.failed(error);
               },
             },
-          )
-        }
+          );
+        }}
       />
     </Section>
   );

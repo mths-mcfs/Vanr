@@ -327,7 +327,7 @@ function Overview({
   return (
     <div className="agent-grid">
       {/* The month's spend comes only to whoever may view usage: for the others the server sends nulls. */}
-      {(agent.monthRuns !== null || agent.costThisMonthUsd !== null) && (
+      {(agent.monthRuns !== null || agent.costThisMonthUsd !== null || agent.budgetPerMonthUsd !== null) && (
         <Section title={t("overview.month")}>
           <dl className="agent-facts">
             {agent.monthRuns !== null && (
@@ -340,6 +340,12 @@ function Overview({
               <>
                 <dt>{t("overview.spent")}</dt>
                 <dd>{money.format(agent.costThisMonthUsd)}</dd>
+              </>
+            )}
+            {agent.budgetPerMonthUsd !== null && (
+              <>
+                <dt>{t("overview.budget")}</dt>
+                <dd>{money.format(agent.budgetPerMonthUsd)}</dd>
               </>
             )}
           </dl>
@@ -380,7 +386,7 @@ function Overview({
                       {channels.isPending ? "…" : t("overview.privateChannel")}
                     </span>
                   )}
-                  {rights.editLook && name !== undefined ? (
+                  {rights.editScope && name !== undefined ? (
                     <ChannelMode
                       channel={channel}
                       name={name}

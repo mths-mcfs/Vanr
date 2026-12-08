@@ -41,6 +41,8 @@ export default {
   "principal.makeTitle": "Tornar {name} o Agente Principal?",
   "principal.makeBody":
     "Ele vai coordenar o trabalho entre todos os setores. Se outro agente tiver esse papel, ele volta a ser um agente comum.",
+  "principal.makeBodyReplace":
+    "Ele vai coordenar o trabalho entre todos os setores. {name} volta a ser um agente comum.",
   "principal.made": "{name} agora é o Agente Principal",
   "principal.unset": "Tirar o papel de {name}",
   "principal.unsetTitle": "Tirar de {name} o papel de Agente Principal?",
@@ -50,10 +52,11 @@ export default {
   "principal.newHint": "Ele vai coordenar o trabalho entre todos os setores.",
   "principal.newReplaces": "Ele vai coordenar o trabalho entre todos os setores, no lugar de {name}.",
   "principal.newYes": "Sim",
+  "principal.newYesReplaces": "Sim (substitui {name})",
   "principal.newNo": "Não",
   "sectors.title": "Orçamento e conectores",
   "sectors.settings":
-    "Os setores definem o orçamento deste agente e os conectores que o trabalho dele usa, em cada setor para o qual ele trabalha.",
+    "Os orçamentos e conectores operacionais ficam em cada setor em que este agente trabalha. Se este agente tiver um teto mensal próprio, ele continua valendo.",
   "sectors.access":
     "Os conectores operacionais de um setor são concedidos ao setor, não a cada agente. Esta aba guarda só o alcance e as contas do próprio agente.",
   "sectors.open": "Abrir setores",
@@ -210,7 +213,8 @@ export default {
   "overview.month": "Este mês",
   "overview.runs": "Execuções",
   "overview.spent": "Gasto",
-  "overview.budgetBySectors": "Os setores definem os orçamentos.",
+  "overview.budget": "Orçamento",
+  "overview.budgetBySectors": "Os orçamentos operacionais ficam nos setores.",
   "overview.where": "Canais em que está",
   "overview.noChannels": "Ainda não está em nenhum canal.",
   "overview.privateChannel": "Um canal privado",

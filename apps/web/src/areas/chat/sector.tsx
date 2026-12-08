@@ -1,6 +1,5 @@
 // The sector a channel belongs to (its exception chat), and whether that sector is paused. While its kill
-// switch holds, the sector's agents don't answer or use tools there, so the channel says so at the top and
-// an agent's "budget ran out" note reads as the pause it really is.
+// switch holds, the sector's agents don't answer or use tools there, so the channel says so at the top.
 import { useApiQuery } from "@vanr/client/react";
 import type { Channel, Sector } from "@vanr/contract";
 import { SECTOR_TONES, SectorBadge, type SectorTone } from "@vanr/ui";
@@ -20,14 +19,6 @@ export function useChannelSector(workspaceId: string, channel: Channel | undefin
   const sectors = useApiQuery("listSectors", { workspaceId, query: {} }, { enabled: sectorId !== null });
   if (sectorId === null) return null;
   return sectors.data?.find((sector) => sector.id === sectorId) ?? null;
-}
-
-/**
- * The template an agent's note is read with. The server writes "my monthly budget ran out" for a run its
- * sector stopped too (paused or over its budget); in a channel whose sector is paused, that is the pause.
- */
-export function pausedTemplate(template: string, sector: Pick<Sector, "status"> | null): string {
-  return template === "run.budgetExhausted" && sector?.status === "paused" ? "run.sectorPaused" : template;
 }
 
 /** A sector's tone, the same on every screen: picked from its id. */

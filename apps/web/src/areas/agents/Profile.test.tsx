@@ -100,13 +100,13 @@ describe("an agent's profile", () => {
     expect(screen.queryByText("Spent") === null).toBe(true);
   });
 
-  test("an admin sees the month's runs and spend; the budget is the sectors'", async () => {
+  test("an admin sees the month's runs, spend, any active agent cap, and the link to sectors", async () => {
     await renderApp({ path: path("agt_scout"), signedInAs: "usr_jonas" });
     expect(await screen.findByRole("heading", { name: "This month" })).toBeDefined();
     expect(screen.getByText("Spent")).toBeDefined();
-    expect(screen.queryByText("Budget") === null).toBe(true);
+    expect(screen.getByText("Budget")).toBeDefined();
     const month = screen.getByRole("region", { name: "This month" });
-    expect(within(month).getByText(/Sectors set the budgets/)).toBeDefined();
+    expect(within(month).getByText(/Operational budgets live in Sectors/)).toBeDefined();
     expect(within(month).getByRole("link", { name: "Open sectors" }).getAttribute("href")).toBe(
       "/workspace/workspace_birchwood/sectors",
     );
@@ -627,6 +627,44 @@ describe("the Principal Agent", () => {
     const sent = app.server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
     expect(sent.isPrimary).toBe(true);
     expect(Object.keys(sent).sort()).toEqual(["agentId", "isPrimary", "workspaceId"]);
+  });
+
+  test("a non-admin owner of the Principal Agent cannot edit its audience or channels, and saves appearance alone (A2)", async () => {
+    const server = newServer();
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) {
+      tally.isPrimary = true;
+      tally.ownerUserId = "usr_iris";
+    }
+    const app = await renderApp({ path: path("agt_tally"), signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Tally" });
+    const where = screen.getByRole("region", { name: "Channels it is in" });
+    expect(within(where).queryByRole("combobox") === null).toBe(true);
+    await app.user.click(screen.getByRole("tab", { name: "Settings" }));
+    const form = await screen.findByRole("form", { name: "Settings" });
+    const radios = within(form).getAllByRole("radio");
+    expect(radios.length).toBeGreaterThan(0);
+    for (const radio of radios) {
+      expect(radio.hasAttribute("disabled") || radio.getAttribute("aria-disabled") === "true").toBe(true);
+    }
+    await app.user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await screen.findByText("Settings saved");
+    const sent = server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
+    expect(sent.appearance).toBeDefined();
+    expect("audience" in sent).toBe(false);
+  });
+
+  test("replacing an existing Principal Agent names who loses the role and invalidates its cached profile (S3, A5)", async () => {
+    const server = newServer();
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.isPrimary = true;
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
+    const section = await screen.findByRole("region", { name: "Principal Agent" });
+    await app.user.click(within(section).getByRole("button", { name: "Make Tally the Principal Agent" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
+    expect(within(dialog).getByText(/Scout will go back to being a regular agent/)).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Make Tally the Principal Agent" }));
+    expect(await screen.findByText("Tally is now the Principal Agent")).toBeDefined();
   });
 
   test("an admin may take the role away from the agent that holds it", async () => {

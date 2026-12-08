@@ -238,7 +238,7 @@ describe("adding an agent", () => {
     await next(app);
     await form("Review");
     const review = screen.getByLabelText("What will be created");
-    expect(review.textContent).toContain("Principal AgentYes");
+    expect(review.textContent).toContain("Principal AgentYes (replaces Scout)");
     await app.user.click(screen.getByRole("button", { name: "Create the agent" }));
     await screen.findByRole("heading", { name: "Maestro is ready" });
     const sent = server.calls.filter((call) => call.method === "createAgent").at(-1)?.params ?? {};

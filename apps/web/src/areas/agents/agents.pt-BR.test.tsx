@@ -76,8 +76,8 @@ test("o dinheiro do mês no formato do português", async () => {
   await screen.findByRole("heading", { level: 1, name: "Scout" });
   const month = screen.getByRole("region", { name: "Este mês" });
   expect(month.textContent?.replace(/\s/g, " ")).toContain("US$ 5,00");
-  // O orçamento é dos setores: o perfil só aponta para eles.
-  expect(month.textContent?.replace(/\s/g, " ")).not.toContain("US$ 50,00");
+  // O teto próprio do agente aparece quando configurado, junto com o link para os setores.
+  expect(month.textContent?.replace(/\s/g, " ")).toContain("US$ 50,00");
   expect(within(month).getByRole("link", { name: "Abrir setores" }).getAttribute("href")).toBe(
     `${BASE}/sectors`,
   );
