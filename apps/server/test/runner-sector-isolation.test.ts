@@ -290,9 +290,9 @@ describe("two sectors on one runner", () => {
         agentId: t.agentId,
         sectorId,
       });
-      expect((await policyFor(server.deps, scope(t.A), t.runnerId, "agent")).sites).toEqual(
-        policy.browser.sites,
-      );
+      expect((await policyFor(server.deps, scope(t.A), t.runnerId, "agent")).sites).toEqual([
+        { pattern: "api.example.com", access: "write" },
+      ]);
       expect((await policyFor(server.deps, scope(t.B), t.runnerId, "agent")).sites).toEqual([]);
       expect((await policyFor(server.deps, scope(null), t.runnerId, "agent")).sites).toEqual([]);
       expect((await approvalPolicyFor(server.deps, scope(t.A), true)).mode).toBe("manual");
