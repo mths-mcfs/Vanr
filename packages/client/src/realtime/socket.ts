@@ -191,6 +191,8 @@ export class RealtimeClient {
   private cancelStable: (() => void) | null = null;
   private lastFrameAt = 0;
   private readonly channels = new Set<string>();
+  /** Channels whose subscription the server has acknowledged on the current socket. */
+  private readonly confirmedChannels = new Set<string>();
   /** Last confirmed contiguous sequence number per channel, sent as `afterSeq` on reconnect. */
   private readonly channelSeq = new Map<string, number>();
   /** Stream generation/epoch per channel from the server's `subscribed` ack, sent on reconnect. */
@@ -234,6 +236,7 @@ export class RealtimeClient {
   private readonly statusListeners = new Set<(s: RealtimeStatus) => void>();
   private readonly reconnectListeners = new Set<() => void>();
   private readonly resyncListeners = new Set<(channelId: string, reason: ChannelResyncReason) => void>();
+  private readonly subscribedListeners = new Set<(channelId: string) => void>();
   private readonly clock: Clock;
   private readonly random: () => number;
   private readonly createSocket: (url: string) => SocketLike;
@@ -259,6 +262,7 @@ export class RealtimeClient {
   /** Closes the connection and stops reconnecting (the app unmounted or switched workspace). */
   stop(): void {
     this.clearTimers();
+    this.confirmedChannels.clear();
     const socket = this.socket;
     this.socket = null;
     if (socket) {
@@ -276,6 +280,7 @@ export class RealtimeClient {
 
   unsubscribe(channelId: string): void {
     this.channels.delete(channelId);
+    this.confirmedChannels.delete(channelId);
     this.channelSeq.delete(channelId);
     this.channelEpoch.delete(channelId);
     this.pendingResume.delete(channelId);
@@ -353,6 +358,17 @@ export class RealtimeClient {
     return () => this.resyncListeners.delete(listener);
   }
 
+  /** Whether the server has acknowledged subscribing to `channelId` on the current connection. */
+  isChannelSubscribed(channelId: string): boolean {
+    return this.confirmedChannels.has(channelId);
+  }
+
+  /** Called when the server acknowledges subscribing to a channel (`subscribed`). */
+  onChannelSubscribed(listener: (channelId: string) => void): () => void {
+    this.subscribedListeners.add(listener);
+    return () => this.subscribedListeners.delete(listener);
+  }
+
   private sendSubscribe(channelId: string) {
     const afterSeq = this.channelSeq.get(channelId);
     const epoch = this.channelEpoch.get(channelId);
@@ -416,6 +432,7 @@ export class RealtimeClient {
     socket.onclose = (ev) => {
       if (this.socket !== socket) return;
       this.socket = null;
+      this.confirmedChannels.clear();
       this.clearTimers();
       if (ev.code === CLOSE_SESSION_ENDED || ev.code === CLOSE_REMOVED) {
         const ended = ev.code === CLOSE_SESSION_ENDED ? "signed_out" : "removed";
@@ -445,6 +462,7 @@ export class RealtimeClient {
       if (this.clock.now() - this.lastFrameAt >= SILENCE_LIMIT_MS) {
         // Half-open connection: nothing arrives and no close event will. Replace it.
         this.socket = null;
+        this.confirmedChannels.clear();
         socket.onclose = null;
         socket.close(4000, "silent");
         this.scheduleReconnect();
@@ -489,6 +507,7 @@ export class RealtimeClient {
         return;
       }
       case "unsubscribed": {
+        this.confirmedChannels.delete(frame.channelId);
         this.channelSeq.delete(frame.channelId);
         this.channelEpoch.delete(frame.channelId);
         this.pendingResume.delete(frame.channelId);
@@ -503,6 +522,7 @@ export class RealtimeClient {
       }
       case "error":
         if (frame.code === "forbidden" && frame.channelId) {
+          this.confirmedChannels.delete(frame.channelId);
           this.channelSeq.delete(frame.channelId);
           this.channelEpoch.delete(frame.channelId);
           this.pendingResume.delete(frame.channelId);
@@ -514,6 +534,10 @@ export class RealtimeClient {
       case "subscribed": {
         const prevEpoch = this.channelEpoch.get(frame.channelId);
         if (frame.epoch !== undefined) this.channelEpoch.set(frame.channelId, frame.epoch);
+        const notifySubscribed = () => {
+          this.confirmedChannels.add(frame.channelId);
+          for (const l of this.subscribedListeners) l(frame.channelId);
+        };
         if (frame.resync === true) {
           const reason: ChannelResyncReason = frame.reason ?? "evicted";
           this.pendingResume.delete(frame.channelId);
@@ -521,6 +545,7 @@ export class RealtimeClient {
           else this.channelSeq.delete(frame.channelId);
           this.options.onChannelResync?.(frame.channelId, reason);
           for (const l of this.resyncListeners) l(frame.channelId, reason);
+          notifySubscribed();
           return;
         }
         const resume = this.pendingResume.get(frame.channelId);
@@ -534,6 +559,7 @@ export class RealtimeClient {
           if (resume.remainingReplay <= 0) {
             this.finishResume(frame.channelId, resume);
           }
+          notifySubscribed();
           return;
         }
         // Fresh subscribe (no prior cursor): initialize cursor when no replay frames follow.
@@ -544,6 +570,7 @@ export class RealtimeClient {
         ) {
           this.channelSeq.set(frame.channelId, frame.seq);
         }
+        notifySubscribed();
         return;
       }
       case "event":

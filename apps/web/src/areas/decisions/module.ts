@@ -1,5 +1,11 @@
-// The decisions area: one queue for what waits on a person.
-// Its screens come with the area's own PR; until then each route shows what the area is for.
+// The decisions area: one queue for everything that waits on a person, with the knowledge coverage on top,
+// and one item's page, shaped by its kind.
+import "../../styles/decisions.css";
 import type { AreaModule } from "../../app/areas.ts";
+import { DecisionScreen } from "./Decision.tsx";
+import { DecisionsScreen } from "./Queue.tsx";
 
-export const screens: AreaModule<"decisions">["screens"] = {};
+export const screens: AreaModule<"decisions">["screens"] = {
+  decisions: DecisionsScreen,
+  decision: DecisionScreen,
+};

@@ -15,6 +15,7 @@ import { isUniqueViolation } from "../db-errors";
 import { errorBody, HttpError } from "../http";
 import { registerDecisions } from "../routes/decisions";
 import type { RunningServer } from "../server";
+import { wikiTxWriter } from "../wiki-official";
 import { coverageFor } from "./coverage";
 import {
   fromApproval,
@@ -972,24 +973,28 @@ describe("coverage", () => {
 describe("routes", () => {
   let app: Hono<AppEnv>;
   let as: WorkspaceMember;
-  beforeAll(() => {
-    // The routes as the server mounts them, behind a stand-in for the session and workspace middleware.
-    app = new Hono<AppEnv>();
-    app.onError((err, c) =>
+  /** The routes as the server mounts them, behind a stand-in for the session and workspace middleware. */
+  const mount = (ports: DecisionPorts) => {
+    const mounted = new Hono<AppEnv>();
+    mounted.onError((err, c) =>
       err instanceof HttpError
         ? c.json(errorBody(err.code, err.message, err.params), err.status)
         : c.json(errorBody("internal", String(err)), 500),
     );
-    app.use("*", async (c, next) => {
+    mounted.use("*", async (c, next) => {
       c.set("deps", server.deps);
       c.set("member", as);
       await next();
     });
-    registerDecisions(app, recordingPorts().ports);
+    registerDecisions(mounted, ports);
+    return mounted;
+  };
+  beforeAll(() => {
+    app = mount(recordingPorts().ports);
   });
-  const call = (me: WorkspaceMember, path: string, json?: unknown) => {
+  const call = (me: WorkspaceMember, path: string, json?: unknown, on = app) => {
     as = me;
-    return app.request(`/api/v1/workspaces/${ws}${path}`, {
+    return on.request(`/api/v1/workspaces/${ws}${path}`, {
       method: json === undefined ? "GET" : "POST",
       ...(json === undefined
         ? {}
@@ -1018,6 +1023,113 @@ describe("routes", () => {
     const { item: other } = await askItem("dismissed");
     const dismissed = await call(people.bia, `/decisions/${other.id}/dismiss`, { note: "dup" });
     expect(await body(dismissed)).toMatchObject({ status: "dismissed", resolution: { note: "dup" } });
+  });
+
+  test("A1/S9: a gap answered with a wiki edit binds to the immutable page id and resists slug reuse", async () => {
+    const real = mount({ wiki: wikiTxWriter(server.deps), memory: recordingPorts().ports.memory });
+    const { db } = server.deps;
+    const slug = "press-checklist";
+    const pageId = newId("pg");
+    await db.insert(schema.knowledgePages).values({
+      id: pageId,
+      workspaceId: ws,
+      slug,
+      title: "Press checklist",
+      body: "Old text",
+      sectorId,
+      updatedBy: { type: "person", id: people.ana.userId },
+    });
+    const gap = async (subjectId: string) =>
+      (
+        await enqueueDecision(
+          db,
+          fromKnowledgeGap({
+            workspaceId: ws,
+            sectorId,
+            gap: "gap_criterion",
+            question: "Who signs the press run?",
+            subjectKind: "test",
+            subjectId,
+          }),
+        )
+      ).row.id;
+    const edit = (ref: string, version: number, text: string) => ({
+      choice: "The lead signs it",
+      wiki: { pageId: ref, title: "Press checklist", body: text, docKind: "doc", version },
+    });
+    const page = async (id = pageId) => {
+      const [row] = await db.select().from(schema.knowledgePages).where(eq(schema.knowledgePages.id, id));
+      return row;
+    };
+
+    // A stale version: nothing is written, the item stays open.
+    const stale = await gap(newId("subj"));
+    const refused = await call(
+      people.bia,
+      `/decisions/${stale}/resolve`,
+      edit(pageId, 7, "Stale text"),
+      real,
+    );
+    expect(refused.status).toBe(409);
+    expect((await itemRow(stale)).status).toBe("pending");
+    expect(await page()).toMatchObject({ body: "Old text", version: 1 });
+
+    // Resolving with the page's immutable id commits both together and keeps the page's sector.
+    const open = await gap(newId("subj"));
+    const resolved = await call(
+      people.bia,
+      `/decisions/${open}/resolve`,
+      edit(pageId, 1, "The lead signs it"),
+      real,
+    );
+    expect(resolved.status).toBe(200);
+    expect(await body(resolved)).toMatchObject({ status: "resolved", resolution: { wikiPageId: pageId } });
+    expect(await page()).toMatchObject({ body: "The lead signs it", version: 2, sectorId });
+
+    // Passing a slug instead of the immutable page id is rejected (404), and a reused slug after restricting
+    // the original page can never redirect an edit onto the new page at that slug.
+    await db
+      .update(schema.knowledgePages)
+      .set({
+        slug: `${slug}-restricted`,
+        access: { kind: "private", principals: [`user:${people.ana.userId}`] } as never,
+      })
+      .where(eq(schema.knowledgePages.id, pageId));
+    const replacementId = newId("pg");
+    await db.insert(schema.knowledgePages).values({
+      id: replacementId,
+      workspaceId: ws,
+      slug,
+      title: "New press checklist",
+      body: "Fresh page at reused slug",
+      version: 2,
+      sectorId,
+      updatedBy: { type: "person", id: people.ana.userId },
+    });
+
+    const bySlug = await gap(newId("subj"));
+    expect(
+      (await call(people.bia, `/decisions/${bySlug}/resolve`, edit(slug, 2, "Overwrite via slug"), real))
+        .status,
+    ).toBe(404);
+    expect((await itemRow(bySlug)).status).toBe("pending");
+    expect(await page(replacementId)).toMatchObject({ body: "Fresh page at reused slug", version: 2 });
+
+    // Even using the original immutable id after restriction, a non-reader gets 404 and touches neither page.
+    const byRestrictedId = await gap(newId("subj"));
+    expect(
+      (
+        await call(
+          people.bia,
+          `/decisions/${byRestrictedId}/resolve`,
+          edit(pageId, 2, "Overwrite restricted"),
+          real,
+        )
+      ).status,
+    ).toBe(404);
+    expect((await itemRow(byRestrictedId)).status).toBe("pending");
+    expect(await page(pageId)).toMatchObject({ body: "The lead signs it", version: 2 });
+    expect(await page(replacementId)).toMatchObject({ body: "Fresh page at reused slug", version: 2 });
   });
 
   test("S4: resolving or dismissing a promotion conflict answers without the pages the caller does not read", async () => {
