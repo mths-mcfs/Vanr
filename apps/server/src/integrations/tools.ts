@@ -703,6 +703,8 @@ export type ToolAccess =
 export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAccess> {
   const [agent] = await deps.db.select().from(schema.agents).where(eq(schema.agents.id, use.agentId));
   if (!agent || agent.archivedAt) return { ok: false, why: "archived" };
+  // The Principal Agent never calls a connector (`toolsFor`): a continuation queued before it took the role stops.
+  if (agent.isPrimary) return { ok: false, why: "off" };
   const allow = allowance(await grantsOf(deps.db, agent.id));
   const rules = await channelRulesOf(deps.db, agent.workspaceId, agent.id);
   const candidates = await candidatesOf(deps, agent);
@@ -744,20 +746,25 @@ export async function toolsFor(
   const tools = AGENT_TOOLS.filter((t) => allow.builtin(t.name));
   const taken = new Set(tools.map((t) => t.name));
   const clients = new Map<string, McpSession>();
-  const rules = await channelRulesOf(deps.db, workspaceId, agent.id);
-  const candidates = await candidatesOf(deps, agent);
-  for (const conn of await picksOf(deps, agent, where.channel.sectorId, candidates)) {
-    const eff = levelIn(agent, conn, candidates, allow, rules, where.channel.id);
-    const { key: _, sectorGrantMode: __, ...row } = conn;
-    if (eff)
-      tools.push(...connectionTools(deps, agent, row, eff.level, taken, clients, allow.denied, eff.ask));
-  }
   const run = { deps, agent, workspaceId, channel: where.channel };
-  for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
-  for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
-  // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
-  for (const t of [...(await environmentToolsFor(run)), ...(where.cloud ? await cloudToolsFor(run) : [])])
-    if (!allow.denied(t.name)) tools.push(t);
+  // The Principal Agent is the workspace's control plane: it never gets a connector, a mailbox or an inbox, a runner or
+  // the cloud, nor an external database. That work runs in the sectors, under their grants.
+  const external = !agent.isPrimary;
+  if (external) {
+    const rules = await channelRulesOf(deps.db, workspaceId, agent.id);
+    const candidates = await candidatesOf(deps, agent);
+    for (const conn of await picksOf(deps, agent, where.channel.sectorId, candidates)) {
+      const eff = levelIn(agent, conn, candidates, allow, rules, where.channel.id);
+      const { key: _, sectorGrantMode: __, ...row } = conn;
+      if (eff)
+        tools.push(...connectionTools(deps, agent, row, eff.level, taken, clients, allow.denied, eff.ask));
+    }
+    for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
+    for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
+    // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
+    for (const t of [...(await environmentToolsFor(run)), ...(where.cloud ? await cloudToolsFor(run) : [])])
+      if (!allow.denied(t.name)) tools.push(t);
+  }
   // In an assignment's conversation, the plan is the assignment's (`update_plan` with deliverables): it takes the
   // place of the run's short plan, which has the same name.
   const assignment = (await assignmentToolsFor(deps, agent, where.threadId)).filter(
@@ -765,7 +772,7 @@ export async function toolsFor(
   );
   const assignmentNames = new Set(assignment.map((t) => t.name));
   const out = [...tools.filter((t) => !assignmentNames.has(t.name)), ...assignment];
-  if (await hasDatabases(run)) out.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
+  if (external && (await hasDatabases(run))) out.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
   // The Principal Agent coordinates the sectors over the server's motor (runtime/coordinator/).
   const motor = deps.processes;
   if (agent.isPrimary && motor) {
