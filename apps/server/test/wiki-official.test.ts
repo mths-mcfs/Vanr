@@ -293,6 +293,126 @@ describe("promotion", () => {
     });
   });
 
+  test("a contradicted promotion waits in Decisions once per version; each reader sees only pages they read; going official closes it", async () => {
+    const { workspaceId, ana, beto, caio } = await team();
+    const wiki = wikiApi(ana.browser);
+    await wiki.createWikiPage(workspaceId, {
+      title: "Refund rule",
+      body: "Refunds are accepted within 30 days of purchase. [[reply:Refund rule says 30 days; the draft says 7 days]]",
+    });
+    await official(workspaceId, "refund-rule");
+    const hidden = await wiki.createWikiPage(workspaceId, {
+      title: "Board refunds",
+      body: "Refunds within days of purchase, board only. [[reply:Board says otherwise]]",
+    });
+    await wiki.setWikiPageAccess(workspaceId, hidden.slug, { kind: "private", userIds: [], agentIds: [] });
+    const hiddenSlug =
+      (await wiki.listWikiPages(workspaceId)).find((p) => p.title === "Board refunds")?.slug ?? "";
+    await official(workspaceId, hiddenSlug);
+    const draft = await wiki.createWikiPage(workspaceId, {
+      title: "Refund window",
+      body: "Refunds are accepted within 7 days of purchase.",
+    });
+    const draftId = (await rowOf(workspaceId, draft.slug)).id;
+    const ids = {
+      rule: (await rowOf(workspaceId, "refund-rule")).id,
+      hidden: (await rowOf(workspaceId, hiddenSlug)).id,
+    };
+    const P = `${W(workspaceId)}/pages/${draft.slug}`;
+    const D = `/api/v1/workspaces/${workspaceId}/decisions`;
+    const published: { type: string; decisionId?: string }[] = [];
+    const stop = server.deps.hub.onPublish((_, e) => published.push(e as never));
+    const conflictItems = async (who: Person) =>
+      (await call(who, "GET", `${D}?kind=wiki_promote_conflict`)).body.decisions as {
+        id: string;
+        status: string;
+        title: string;
+        subjectId: string;
+        payload: { version: number; conflicts: { pageId: string; title: string }[] };
+        resolution: { choice: string; note: string | null } | null;
+      }[];
+
+    // The report answers as before, and the conflict now waits in Decisions with its realtime signal.
+    const blocked = await call(ana, "POST", `${P}/promote`, { parentVersion: 1 });
+    expect(blocked.status).toBe(200);
+    expect(blocked.body.outcome).toBe("conflicts");
+    expect(Object.keys(blocked.body).sort()).toEqual(["outcome", "report"]);
+    const [item, ...more] = await conflictItems(ana);
+    expect(more).toEqual([]);
+    expect(item).toMatchObject({ status: "pending", title: "Refund window", subjectId: draftId });
+    expect(item?.payload.version).toBe(1);
+    expect(item?.payload.conflicts.map((c) => c.pageId).sort()).toEqual([ids.hidden, ids.rule].sort());
+    expect(published.filter((e) => e.type === "decision.updated" && e.decisionId === item?.id).length).toBe(
+      1,
+    );
+
+    // The same version checked again is the same item, and no new signal.
+    expect((await call(ana, "POST", `${P}/promote`, { parentVersion: 1 })).body.outcome).toBe("conflicts");
+    expect((await conflictItems(ana)).map((d) => d.id)).toEqual([item?.id ?? ""]);
+    expect(published.filter((e) => e.type === "decision.updated" && e.decisionId === item?.id).length).toBe(
+      1,
+    );
+
+    // Beto, an admin who doesn't read the board's page, sees the item without it; Caio reads neither conflict
+    // page's secret either.
+    await db()
+      .update(schema.members)
+      .set({ role: "admin" })
+      .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+    const asBeto = await call(beto, "GET", `${D}/${item?.id}`);
+    expect(asBeto.body.payload.conflicts.map((c: { pageId: string }) => c.pageId)).toEqual([ids.rule]);
+    expect(JSON.stringify(asBeto.body)).not.toContain("Board");
+    expect(JSON.stringify(await conflictItems(caio))).not.toContain("Board");
+
+    // Override: the page goes official and its waiting conflict closes with the reason, signalled again.
+    const forced = await call(ana, "POST", `${P}/promote`, {
+      parentVersion: 1,
+      resolution: "override",
+      reason: "The board approved the shorter window",
+    });
+    expect(forced.body.outcome).toBe("promoted");
+    const [closed] = await conflictItems(ana);
+    expect(closed).toMatchObject({
+      id: item?.id,
+      status: "resolved",
+      resolution: { choice: "promoted", note: "The board approved the shorter window" },
+    });
+    expect(published.filter((e) => e.type === "decision.updated" && e.decisionId === item?.id).length).toBe(
+      2,
+    );
+    stop();
+  });
+
+  test("a promotion conflict on a restricted page shows only to the page's readers, and leaves with it to the trash", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const wiki = wikiApi(ana.browser);
+    await wiki.createWikiPage(workspaceId, {
+      title: "Refund rule",
+      body: "Refunds are accepted within 30 days of purchase. [[reply:Refund rule says 30 days; the draft says 7 days]]",
+    });
+    await official(workspaceId, "refund-rule");
+    const draft = await wiki.createWikiPage(workspaceId, {
+      title: "Secret refund window",
+      body: "Refunds are accepted within 7 days of purchase.",
+    });
+    await wiki.setWikiPageAccess(workspaceId, draft.slug, { kind: "private", userIds: [], agentIds: [] });
+    const slug =
+      (await wiki.listWikiPages(workspaceId)).find((p) => p.title === "Secret refund window")?.slug ?? "";
+    const blocked = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promote`, {
+      parentVersion: (await rowOf(workspaceId, slug)).version,
+    });
+    expect(blocked.body.outcome).toBe("conflicts");
+    const D = `/api/v1/workspaces/${workspaceId}/decisions?kind=wiki_promote_conflict`;
+    expect((await call(ana, "GET", D)).body.decisions.length).toBe(1);
+    await db()
+      .update(schema.members)
+      .set({ role: "admin" })
+      .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
+    expect((await call(beto, "GET", D)).body.decisions).toEqual([]);
+    await wiki.deleteWikiPage(workspaceId, slug);
+    expect((await call(ana, "GET", D)).body.decisions).toEqual([]);
+  });
+
   test("two owners override blocked promotions of pages that link each other at the same time: both commit", async () => {
     const { workspaceId, ana, beto } = await team();
     const ops = await sector(workspaceId, "Ops", [{ who: beto, role: "lead" }]);

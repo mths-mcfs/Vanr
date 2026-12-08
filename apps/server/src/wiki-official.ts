@@ -7,8 +7,9 @@
 // in a sector (or taking it out) takes being in that sector. A change of kind, sector or limits is a new
 // version, so a promotion of the version the governor read never carries a change made after. A promotion
 // never waits on someone else: the owner sees the report and cancels, promotes with an exception (recorded as
-// `wiki.promotion_overridden`) or opens proposals on the pages in conflict and keeps the draft. Promotions of
-// one workspace commit one at a time and only over the official pages their check saw.
+// `wiki.promotion_overridden`) or opens proposals on the pages in conflict and keeps the draft. A promotion that
+// official pages contradict also waits in Decisions (`wiki_promote_conflict`) until the page goes official.
+// Promotions of one workspace commit one at a time and only over the official pages their check saw.
 import { createHash } from "node:crypto";
 import type {
   ActorRef,
@@ -23,7 +24,11 @@ import { newId } from "@vanr/engine/ids";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
+import { type DecisionRow, fromWikiPromoteConflict } from "./decisions/projectors";
+import { enqueueDecision } from "./decisions/service";
 import { forbidden, HttpError, notFound } from "./http";
+import { log } from "./logger";
+import { decisionChanged } from "./realtime/signals";
 import {
   afterWrite,
   bypassesLock,
@@ -52,7 +57,7 @@ import { MAX_HUNKS } from "./wiki-annotations";
 import { logChange } from "./wiki-changes";
 import { blocksPromotion, checkWikiPromotion, officialSnapshot, type PromotionReport } from "./wiki-checks";
 
-const { sectors, sectorGrants, agents, knowledgePages, pageAnnotations } = schema;
+const { sectors, sectorGrants, agents, knowledgePages, pageAnnotations, decisionItems } = schema;
 
 /** The largest policy spec a page keeps (it is read on every Business CI check). */
 export const MAX_POLICY_SPEC_BYTES = 32 * 1024;
@@ -295,10 +300,14 @@ export async function promotePage(
     return { outcome: "proposed", report, proposals };
   }
   const blocked = blocksPromotion(report);
-  if (blocked && input.resolution !== "override") return { outcome: "conflicts", report };
+  if (blocked && input.resolution !== "override") {
+    await queueConflicts(deps, row, me, report);
+    return { outcome: "conflicts", report };
+  }
   const reason = input.reason?.trim() ?? "";
   if (blocked && !reason)
     throw new HttpError(400, "wiki.official.reason", "Say why the page is promoted over its conflicts");
+  let closed: DecisionRow[] = [];
   const page = await writeTx(deps.db, async (tx) => {
     // One promotion of the workspace at a time, so the official pages it compares against are the committed
     // ones: a draft promoted meanwhile changes them, and this one has to be checked again.
@@ -336,6 +345,7 @@ export async function promotePage(
       },
       deps.now(),
     );
+    closed = await closeConflicts(tx, updated, me, blocked ? reason : null, deps.now());
     if (blocked)
       await insertDomainEvent(tx, {
         workspaceId: updated.workspaceId,
@@ -357,7 +367,83 @@ export async function promotePage(
   });
   await afterWrite(deps, page, "api");
   await deps.wikiLive.recheckPage(page);
+  for (const item of closed) await signalDecision(deps, item);
   return { outcome: "promoted", report, exception: blocked, page };
+}
+
+async function signalDecision(deps: AppDeps, item: DecisionRow) {
+  await decisionChanged(deps, item.workspaceId, { decisionId: item.id, sectorId: item.sectorId }).catch(
+    (err) => log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: item.id, err }),
+  );
+}
+
+/**
+ * A promotion blocked by official pages that contradict it waits in Decisions for the page's governor: one item
+ * per checked version, the same one when the check runs again. The item names the conflicting pages by id, and
+ * the queue shows each only to whoever reads it (`withoutUnreadPages`).
+ */
+async function queueConflicts(deps: AppDeps, row: WikiRow, me: WorkspaceMember, report: PromotionReport) {
+  if (!report.contradictions.length) return;
+  const slugs = [...new Set(report.contradictions.map((c) => c.page.slug))];
+  const ids = new Map(
+    (
+      await deps.db
+        .select({ id: knowledgePages.id, slug: knowledgePages.slug })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, row.workspaceId),
+            inArray(knowledgePages.slug, slugs),
+            isNull(knowledgePages.deletedAt),
+          ),
+        )
+    ).map((p) => [p.slug, p.id]),
+  );
+  const conflicts = report.contradictions.flatMap((c) => {
+    const pageId = ids.get(c.page.slug);
+    return pageId ? [{ pageId, title: c.page.title, reason: c.summary }] : [];
+  });
+  if (!conflicts.length) return;
+  const queued = await enqueueDecision(
+    deps.db,
+    fromWikiPromoteConflict({
+      workspaceId: row.workspaceId,
+      sectorId: row.sectorId,
+      pageId: row.id,
+      pageTitle: row.title,
+      version: row.version,
+      conflicts,
+      createdBy: { type: "person", id: me.userId },
+    }),
+  ).catch((err) => {
+    // Resolved between the insert and the read: the report still answers, and the next check queues again.
+    if (err instanceof HttpError && err.code === "decision.changed") return null;
+    throw err;
+  });
+  if (queued?.queued) await signalDecision(deps, queued.row);
+}
+
+/** The page went official: its promotion conflicts still waiting close with it, as the governor's answer. */
+async function closeConflicts(tx: Tx, page: WikiRow, me: WorkspaceMember, reason: string | null, at: Date) {
+  return tx
+    .update(decisionItems)
+    .set({
+      status: "resolved",
+      resolution: { choice: "promoted", note: reason },
+      resolvedBy: me.userId,
+      resolvedAt: at,
+      updatedAt: at,
+    })
+    .where(
+      and(
+        eq(decisionItems.workspaceId, page.workspaceId),
+        eq(decisionItems.kind, "wiki_promote_conflict"),
+        eq(decisionItems.subjectKind, "page"),
+        eq(decisionItems.subjectId, page.id),
+        eq(decisionItems.status, "pending"),
+      ),
+    )
+    .returning();
 }
 
 /**

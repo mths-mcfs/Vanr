@@ -25,7 +25,7 @@ import { handleDomainEventForRoutines } from "../routines";
 import { checkWatchersForDatabase } from "../wiki-watchers";
 import { decisionWakeRelay, type Subscriber } from "./bus";
 
-const { dbDatabases, decisionItems, knowledgePages, knowledgeWatchers } = schema;
+const { dbDatabases, dbTables, decisionItems, knowledgePages, knowledgeWatchers } = schema;
 
 /** The row writes of a Base, one event per row and one per import. */
 export const BASE_ROW_EVENTS = [
@@ -76,7 +76,8 @@ const ASSERTION_SYMBOL: Record<string, string> = {
   neq: "!=",
 };
 
-function formatObservedPremise(payload: Record<string, unknown>): string {
+/** `min(Margin) = 12 (expected >= 30)`: the column by its name (`columnName`), its id only once it is gone. */
+function formatObservedPremise(payload: Record<string, unknown>, columnName: string | null): string {
   const agg = str(payload.agg);
   const value = num(payload.value);
   const assertion =
@@ -86,9 +87,22 @@ function formatObservedPremise(payload: Record<string, unknown>): string {
   const op = assertion ? str(assertion.op) : null;
   const expected = assertion ? num(assertion.value) : null;
   if (!agg || value === null || !op || expected === null) return "";
-  const prop = str(payload.prop);
+  const prop = columnName ?? str(payload.prop);
   const metric = prop ? `${agg}(${prop})` : agg;
   return `${metric} = ${value} (expected ${ASSERTION_SYMBOL[op] ?? op} ${expected})`;
+}
+
+/** The name the watched column has now in the table the check read (null: no column, or it was removed). */
+async function columnName(deps: AppDeps, workspaceId: string, payload: Record<string, unknown>) {
+  const tableId = str(payload.tableId);
+  const prop = str(payload.prop);
+  if (!tableId || !prop) return null;
+  const [table] = await deps.db
+    .select({ defs: dbTables.defs })
+    .from(dbTables)
+    .where(and(eq(dbTables.workspaceId, workspaceId), eq(dbTables.id, tableId)))
+    .limit(1);
+  return table?.defs.find((d) => d.id === prop)?.name ?? null;
 }
 
 /** Opens one `premise_challenged` Decision item per `knowledge.premise_challenged` domain event. */
@@ -147,7 +161,10 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
       const subjectPage = watchedPage ?? hostPage;
       const hostPageId = hostPage && subjectPage && hostPage.id !== subjectPage.id ? hostPage.id : null;
       const title = watcher.name.trim() || subjectPage?.title || "Premise challenged";
-      const observed = formatObservedPremise(event.payload);
+      const observed = formatObservedPremise(
+        event.payload,
+        await columnName(deps, event.workspaceId, event.payload),
+      );
       const input =
         subjectPage !== null
           ? fromPremiseChallenged({
