@@ -30,6 +30,8 @@ const KINDS = [
 ] as const;
 
 const id = z.string().trim().min(1).max(64);
+/** A wiki page by its id or its slug: a slug takes 80 characters, a restricted page's 9 more. */
+const pageRef = z.string().trim().min(1).max(200);
 
 const listQuery = z.object({
   status: z.enum(["open", "closed"]).optional(),
@@ -51,7 +53,7 @@ const resolveBody = z
     payloadHash: z.string().trim().min(1).max(128).optional(),
     wiki: z
       .object({
-        pageId: id.nullable(),
+        pageId: pageRef.nullable(),
         title: z.string().trim().min(1).max(300),
         body: z.string().max(200_000),
         docKind: z.enum(["doc", "faq_external", "policy"]).optional(),

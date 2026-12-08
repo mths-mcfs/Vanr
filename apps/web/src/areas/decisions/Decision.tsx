@@ -3,19 +3,21 @@
 // answered with a note and, if the person wants, a precedent or a wiki page written in the same
 // transaction. A closed item, or one the person may not answer, reads only. A 409 says the item moved
 // since it was opened, with a way to reload it.
+
+import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
-import { useApiQuery } from "@vanr/client/react";
+import { prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { DecisionItem } from "@vanr/contract";
-import { Button, Callout, Chip, DecisionRailCard } from "@vanr/ui";
+import { Button, Callout, Chip, DecisionRailCard, ErrorState, Skeleton } from "@vanr/ui";
 import { ArrowLeft } from "lucide-react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
-import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
+import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useLookup, useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useDirectory } from "../control/cards.ts";
 import { AnswerForm } from "./Answer.tsx";
 import { ApprovalView } from "./Approval.tsx";
-import { type Decide, useDecide } from "./decide.ts";
+import { type Decide, reloadAfterConflict, useDecide } from "./decide.ts";
 import { LinkedProposal } from "./Evidence.tsx";
 import { contextShowsSummary, KindContext } from "./kinds.tsx";
 import { OriginLinks } from "./links.tsx";
@@ -31,30 +33,44 @@ export function DecisionScreen() {
 
 function DecisionView({ workspaceId, decisionId }: { workspaceId: string; decisionId: string }) {
   const t = useMessages("decisions");
+  const describe = useErrorMessage("decisions");
   const query = useApiQuery("getDecision", { workspaceId, decisionId });
   useDocumentTitle(query.data?.title ?? t("item.title"));
-  if (query.isPending) return <ScreenLoading />;
-  if (query.data === undefined)
-    return (
-      <ScreenError
-        title={isApiError(query.error) && query.error.status === 404 ? t("item.missing") : t("item.failed")}
-        error={query.error}
-        onRetry={() => void query.refetch()}
-        namespace="decisions"
-      />
-    );
-  return <ItemPage workspaceId={workspaceId} item={query.data} reload={() => query.refetch()} />;
+  if (query.data !== undefined) return <ItemPage workspaceId={workspaceId} item={query.data} />;
+  // Until the item arrives (or when it can't), the page still says what it is.
+  return (
+    <div className="page decision" aria-busy={query.isPending || undefined}>
+      <BackLink workspaceId={workspaceId} />
+      <h1 className="page__title">{t("item.title")}</h1>
+      {query.isPending ? (
+        <>
+          <span className="vr-visually-hidden" role="status">
+            {t("item.loading")}
+          </span>
+          <Skeleton shape="block" />
+        </>
+      ) : (
+        <ErrorState
+          title={isApiError(query.error) && query.error.status === 404 ? t("item.missing") : t("item.failed")}
+          description={describe(query.error)}
+          action={<Button onClick={() => void query.refetch()}>{t("action.retry")}</Button>}
+        />
+      )}
+    </div>
+  );
 }
 
-function ItemPage({
-  workspaceId,
-  item,
-  reload,
-}: {
-  workspaceId: string;
-  item: DecisionItem;
-  reload: () => Promise<unknown>;
-}) {
+function BackLink({ workspaceId }: { workspaceId: string }) {
+  const t = useMessages("decisions");
+  return (
+    <AppLink route="decisions" params={{ workspaceId }} className="decision__back">
+      <ArrowLeft size={16} aria-hidden="true" />
+      {t("item.back")}
+    </AppLink>
+  );
+}
+
+function ItemPage({ workspaceId, item }: { workspaceId: string; item: DecisionItem }) {
   const t = useMessages("decisions");
   const sectors = useSectors(workspaceId);
   const decide = useDecide(workspaceId, item);
@@ -63,10 +79,7 @@ function ItemPage({
 
   return (
     <div className="page decision">
-      <AppLink route="decisions" params={{ workspaceId }} className="decision__back">
-        <ArrowLeft size={16} aria-hidden="true" />
-        {t("item.back")}
-      </AppLink>
+      <BackLink workspaceId={workspaceId} />
       <DecisionRailCard
         className="decision__card"
         data-status={item.status}
@@ -86,7 +99,7 @@ function ItemPage({
         <ItemTiming item={item} />
       </DecisionRailCard>
       <OriginLinks workspaceId={workspaceId} item={item} view={view} />
-      {decide.conflict !== null && <StaleCallout decide={decide} reload={reload} />}
+      {decide.conflict !== null && <StaleCallout workspaceId={workspaceId} item={item} decide={decide} />}
       <KindContext item={item} view={view} sectors={sectors} />
       {proposalId !== null && <LinkedProposal workspaceId={workspaceId} proposalId={proposalId} />}
       {item.kind === "action_approval" ? (
@@ -113,29 +126,52 @@ function Answerable({
 }) {
   const t = useMessages("decisions");
   const may = useMayResolve(workspaceId, item);
-  if (!may) return <p className="decision-readonly">{t("answer.notYours")}</p>;
+  if (may.state === "loading")
+    return (
+      <p className="decision-readonly" role="status">
+        {t("answer.checking")}
+      </p>
+    );
+  if (may.state === "failed")
+    return (
+      <Callout
+        tone="warning"
+        title={t("answer.checkFailed")}
+        actions={<Button onClick={may.retry}>{t("action.retry")}</Button>}
+      />
+    );
+  if (may.state === "no") return <p className="decision-readonly">{t("answer.notYours")}</p>;
   return <AnswerForm workspaceId={workspaceId} item={item} view={view} decide={decide} />;
 }
 
-/** The item moved since it was opened: nothing was written, and reloading shows it as it is now. */
-function StaleCallout({ decide, reload }: { decide: Decide; reload: () => Promise<unknown> }) {
+/**
+ * The item moved since it was opened: nothing was written. Reloading reads again the item, the approval
+ * behind it and the wiki pages an edit was drafted over, so the next attempt is made on what is there now.
+ */
+function StaleCallout({
+  workspaceId,
+  item,
+  decide,
+}: {
+  workspaceId: string;
+  item: DecisionItem;
+  decide: Decide;
+}) {
   const t = useMessages("decisions");
   const describe = useErrorMessage("decisions");
+  const client = useVanrClient();
+  const queryClient = useQueryClient();
+  const reload = () => {
+    decide.clearConflict();
+    for (const prefix of reloadAfterConflict(workspaceId, item))
+      void queryClient.invalidateQueries({ queryKey: prefixKey(client, prefix) });
+  };
   return (
     <Callout
       tone="warning"
       role="alert"
       title={t("stale.title")}
-      actions={
-        <Button
-          onClick={() => {
-            decide.clearConflict();
-            void reload();
-          }}
-        >
-          {t("stale.reload")}
-        </Button>
-      }
+      actions={<Button onClick={reload}>{t("stale.reload")}</Button>}
     >
       {describe(decide.conflict)}
     </Callout>

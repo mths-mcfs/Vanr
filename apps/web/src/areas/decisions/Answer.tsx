@@ -130,6 +130,7 @@ export function DismissButton({ decide }: { decide: Decide }) {
             <Button
               variant="primary"
               loading={decide.pending}
+              // A 409 closes the dialog too: the page says what moved and offers to reload.
               onClick={() => decide.dismiss(note, () => setOpen(false))}
             >
               {t("dismiss.confirm")}

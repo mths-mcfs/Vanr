@@ -177,9 +177,10 @@ export function captureProblem(
     if (length === 0 || length > PRECEDENT_MAX) return "precedent";
   }
   if (wiki !== null) {
+    // An edit with no page loaded has no title to check yet.
+    if (wiki.pageId === "") return "wikiPage";
     const length = [...wiki.title.trim()].length;
     if (length === 0 || length > TITLE_MAX) return "wikiTitle";
-    if (wiki.pageId === "") return "wikiPage";
   }
   return null;
 }

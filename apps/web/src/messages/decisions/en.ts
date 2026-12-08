@@ -35,6 +35,7 @@ export default {
   "item.back": "All decisions",
   "item.missing": "This decision does not exist, or you can't see it",
   "item.failed": "The decision could not be loaded",
+  "item.loading": "Loading the decision",
 
   "queue.intro":
     "What waits on a person, from every part of the work. Decide it here, and write the rule down so the next case decides itself.",
@@ -117,6 +118,8 @@ export default {
   "answer.note.hint": "Optional. Why you decided this way.",
   "answer.submit": "Decide",
   "answer.notYours": "Only the sector's leads and workspace admins decide this.",
+  "answer.checking": "Checking whether you decide this…",
+  "answer.checkFailed": "Could not check whether you decide this.",
 
   "preset.accept_synthesis": "Accept the synthesis",
   "preset.uphold_objection": "Uphold the objection",
@@ -158,6 +161,9 @@ export default {
   "wiki.page.placeholder": "Pick a page",
   "wiki.page.loading": "Loading the page…",
   "wiki.page.failed": "The pages could not be loaded.",
+  "wiki.page.unavailable": "This page could not be loaded. Pick it again or pick another.",
+  "wiki.page.refreshed":
+    "The page changed since you started. The changes below compare your text with its latest version.",
   "wiki.title": "Title",
   "wiki.docKind": "Kind of page",
   "wiki.docKind.doc": "Document",

@@ -5,7 +5,7 @@
 import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem, WikiDocKind } from "@vanr/contract";
 import { Checkbox, Field, Input, Radio, RadioGroup, Select, SelectItem, Textarea } from "@vanr/ui";
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import {
   DOC_KINDS,
@@ -21,16 +21,33 @@ import { WikiDiff } from "./WikiDiff.tsx";
 
 type Target = "new" | "existing";
 
+export type WikiFields = { title: string; body: string; docKind: WikiDocKind };
+export type LoadedPage = WikiFields & { slug: string; version: number };
+
 export type Capture = {
   precedentOn: boolean;
   precedent: PrecedentDraft;
   wikiOn: boolean;
   target: Target;
-  /** The new page, or the edit of the chosen one. */
-  wiki: { title: string; body: string; docKind: WikiDocKind };
-  /** The chosen page: its address, and its text and version as loaded (the diff's left side). */
-  page: { slug: string; body: string; version: number | null } | null;
+  /** The new page's draft. It never takes text from a page picked to edit, which may be restricted. */
+  fresh: WikiFields;
+  /** The page picked to edit, by slug. */
+  picked: string | null;
+  /** The picked page as loaded (the diff's left side and the version the edit is made over); null until then. */
+  page: LoadedPage | null;
+  /** The edit of the loaded page. It never goes to a new page. */
+  edit: WikiFields;
+  /** The page moved while the person was editing it: the edit is kept, compared with the newer version. */
+  refreshed: boolean;
 };
+
+const fieldsOf = (page: WikiFields): WikiFields => ({
+  title: page.title,
+  body: page.body,
+  docKind: page.docKind,
+});
+const sameFields = (a: WikiFields, b: WikiFields) =>
+  a.title === b.title && a.body === b.body && a.docKind === b.docKind;
 
 export function newCapture(item: Pick<DecisionItem, "title">): Capture {
   return {
@@ -38,23 +55,30 @@ export function newCapture(item: Pick<DecisionItem, "title">): Capture {
     precedent: { text: "", kind: "decision", path: "", scope: "sector" },
     wikiOn: false,
     target: "new",
-    wiki: { title: item.title, body: "", docKind: "policy" },
+    fresh: { title: item.title, body: "", docKind: "policy" },
+    picked: null,
     page: null,
+    edit: { title: "", body: "", docKind: "doc" },
+    refreshed: false,
   };
 }
 
+/** The picked page, once the page loaded is that one: an edit is made over nothing else. */
+const editedPage = (capture: Capture): LoadedPage | null =>
+  capture.page !== null && capture.page.slug === capture.picked ? capture.page : null;
+
 /** The drafts to send: null for what is not ticked. */
 export function draftsOf(capture: Capture): { precedent: PrecedentDraft | null; wiki: WikiDraft | null } {
+  const page = editedPage(capture);
   const wiki: WikiDraft | null = !capture.wikiOn
     ? null
     : capture.target === "new"
-      ? { pageId: null, ...capture.wiki, version: null }
-      : {
-          // The wiki addresses a page by its slug; an edit with no page chosen yet is held back.
-          pageId: capture.page?.slug ?? "",
-          ...capture.wiki,
-          version: capture.page?.version ?? null,
-        };
+      ? { pageId: null, ...capture.fresh, version: null }
+      : page === null
+        ? // No page picked, or the picked one has not loaded: held back.
+          { pageId: "", ...capture.edit, version: null }
+        : // The wiki addresses a page by its slug.
+          { pageId: page.slug, ...capture.edit, version: page.version };
   return { precedent: capture.precedentOn ? capture.precedent : null, wiki };
 }
 
@@ -73,7 +97,20 @@ export function GapResolver({
   const set = (next: Partial<Capture>) => onChange({ ...capture, ...next });
   const setPrecedent = (next: Partial<PrecedentDraft>) =>
     set({ precedent: { ...capture.precedent, ...next } });
-  const setWiki = (next: Partial<Capture["wiki"]>) => set({ wiki: { ...capture.wiki, ...next } });
+  const draft = capture.target === "new" ? capture.fresh : capture.edit;
+  const setWiki = (next: Partial<WikiFields>) =>
+    capture.target === "new"
+      ? set({ fresh: { ...capture.fresh, ...next } })
+      : set({ edit: { ...capture.edit, ...next } });
+  const page = editedPage(capture);
+  /** A page arrived for the picked slug: the first load fills the edit; a newer version keeps the person's. */
+  const loaded = (next: LoadedPage) => {
+    const current = editedPage(capture);
+    if (current === null || current.slug !== next.slug)
+      return set({ page: next, edit: fieldsOf(next), refreshed: false });
+    const untouched = sameFields(capture.edit, current);
+    set({ page: next, ...(untouched ? { edit: fieldsOf(next), refreshed: false } : { refreshed: true }) });
+  };
   // A precedent lives in a sector's memory: an item with no sector can't keep one.
   const precedentAllowed = item.sectorId !== null;
   const mode =
@@ -165,29 +202,33 @@ export function GapResolver({
           {capture.target === "existing" && (
             <PagePicker
               workspaceId={workspaceId}
-              slug={capture.page?.slug ?? null}
-              onLoaded={(page) =>
-                set({
-                  page: { slug: page.slug, body: page.body, version: page.version },
-                  // An edit keeps the page's kind unless the person changes it.
-                  wiki: { title: page.title, body: page.body, docKind: page.docKind },
-                })
+              picked={capture.picked}
+              page={capture.page}
+              // A new pick empties the editor until that page loads: nothing of the last one is sent.
+              onPick={(slug) =>
+                set({ picked: slug, page: null, edit: newCapture({ title: "" }).edit, refreshed: false })
               }
+              onLoaded={loaded}
             />
           )}
-          {(capture.target === "new" || capture.page !== null) && (
+          {capture.target === "existing" && page !== null && capture.refreshed && (
+            <p className="decision-capture__mode" role="status">
+              {t("wiki.page.refreshed")}
+            </p>
+          )}
+          {(capture.target === "new" || page !== null) && (
             <>
               <div className="decision-capture__row">
                 <Field label={t("wiki.title")}>
                   <Input
-                    value={capture.wiki.title}
+                    value={draft.title}
                     maxLength={TITLE_MAX}
                     onChange={(event) => setWiki({ title: event.target.value })}
                   />
                 </Field>
                 <Field label={t("wiki.docKind")}>
                   <Select
-                    value={capture.wiki.docKind}
+                    value={draft.docKind}
                     size="sm"
                     onValueChange={(value) =>
                       setWiki({ docKind: DOC_KINDS.find((kind) => kind === value) ?? "doc" })
@@ -205,14 +246,11 @@ export function GapResolver({
                 <Textarea
                   mono
                   rows={8}
-                  value={capture.wiki.body}
+                  value={draft.body}
                   onChange={(event) => setWiki({ body: event.target.value })}
                 />
               </Field>
-              <WikiDiff
-                before={capture.target === "existing" ? (capture.page?.body ?? "") : ""}
-                after={capture.wiki.body}
-              />
+              <WikiDiff before={capture.target === "existing" ? (page?.body ?? "") : ""} after={draft.body} />
             </>
           )}
         </div>
@@ -221,54 +259,58 @@ export function GapResolver({
   );
 }
 
-/** The page to edit, from the pages the person reads; its text loads into the editor once chosen. */
+/**
+ * The page to edit, from the pages the person reads. Its text loads into the editor once chosen, and again
+ * when a reload brings a newer version of it. A page that fails to load leaves nothing to send.
+ */
 function PagePicker({
   workspaceId,
-  slug,
+  picked,
+  page,
+  onPick,
   onLoaded,
 }: {
   workspaceId: string;
-  slug: string | null;
-  onLoaded: (page: {
-    slug: string;
-    title: string;
-    body: string;
-    version: number;
-    docKind: WikiDocKind;
-  }) => void;
+  picked: string | null;
+  page: LoadedPage | null;
+  onPick: (slug: string) => void;
+  onLoaded: (page: LoadedPage) => void;
 }) {
   const t = useMessages("decisions");
   const pages = useApiQuery("listWikiPages", { workspaceId });
-  const [picked, setPicked] = useState<string | null>(slug);
-  const page = useApiQuery(
+  const read = useApiQuery(
     "getWikiPage",
     { workspaceId, pageId: picked ?? "" },
-    { enabled: picked !== null },
+    { enabled: picked !== null, retry: false },
   );
-  const loaded = page.data;
+  const data = read.data;
   useEffect(() => {
-    if (loaded === undefined || loaded.slug === slug) return;
+    if (data === undefined || data.slug !== picked) return;
+    if (page !== null && page.slug === data.slug && page.version === data.version) return;
     onLoaded({
-      slug: loaded.slug,
-      title: loaded.title,
-      body: loaded.body,
-      version: loaded.version,
-      docKind: loaded.docKind ?? "doc",
+      slug: data.slug,
+      title: data.title,
+      body: data.body,
+      version: data.version,
+      docKind: data.docKind ?? "doc",
     });
-  }, [loaded, slug, onLoaded]);
+  }, [data, picked, page, onLoaded]);
   const list = pages.data ?? [];
+  const waiting = picked !== null && (page === null || page.slug !== picked);
   return (
     <Field
       label={t("wiki.page")}
       hint={
         pages.isError
           ? t("wiki.page.failed")
-          : picked !== null && loaded === undefined
-            ? t("wiki.page.loading")
-            : undefined
+          : waiting && read.isError
+            ? t("wiki.page.unavailable")
+            : waiting
+              ? t("wiki.page.loading")
+              : undefined
       }
     >
-      <Select value={picked ?? undefined} onValueChange={setPicked} placeholder={t("wiki.page.placeholder")}>
+      <Select value={picked ?? undefined} onValueChange={onPick} placeholder={t("wiki.page.placeholder")}>
         {list.map((each) => (
           <SelectItem key={each.slug} value={each.slug}>
             {each.title}

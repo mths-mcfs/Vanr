@@ -111,7 +111,11 @@ function QueueView({ workspaceId }: { workspaceId: string }) {
   );
 }
 
-/** The pages loaded so far: the first, then one more per "Load more", each from the cursor before it. */
+/**
+ * The pages loaded so far: the first, then one more per "Load more". Each page reads from the cursor the page
+ * before it answers now, not the one it answered when it was added: after a refetch (an item resolved,
+ * dismissed or queued) the chain walks again from the first page, so no row shows twice and none is skipped.
+ */
 function Pages({
   workspaceId,
   filter,
@@ -122,20 +126,17 @@ function Pages({
   sectors: ReturnType<typeof useSectors>;
 }) {
   const t = useMessages("decisions");
-  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  const [count, setCount] = useState(1);
   return (
     <ul className="decisions__list" aria-label={t(`list.${filter.status}`)}>
-      {cursors.map((cursor, index) => (
-        <QueuePage
-          key={cursor ?? "first"}
-          workspaceId={workspaceId}
-          filter={filter}
-          cursor={cursor}
-          sectors={sectors}
-          first={index === 0}
-          onMore={index === cursors.length - 1 ? (next) => setCursors((current) => [...current, next]) : null}
-        />
-      ))}
+      <QueuePage
+        workspaceId={workspaceId}
+        filter={filter}
+        cursor={null}
+        sectors={sectors}
+        left={count - 1}
+        onMore={() => setCount((current) => current + 1)}
+      />
     </ul>
   );
 }
@@ -145,15 +146,16 @@ function QueuePage({
   filter,
   cursor,
   sectors,
-  first,
+  left,
   onMore,
 }: {
   workspaceId: string;
   filter: Filter;
   cursor: string | null;
   sectors: ReturnType<typeof useSectors>;
-  first: boolean;
-  onMore: ((cursor: string) => void) | null;
+  /** How many more pages to chain after this one; the last page offers "Load more". */
+  left: number;
+  onMore: () => void;
 }) {
   const t = useMessages("decisions");
   const describe = useErrorMessage("decisions");
@@ -189,7 +191,7 @@ function QueuePage({
   const { decisions, nextCursor } = page.data;
   return (
     <>
-      {first && decisions.length === 0 && (
+      {cursor === null && decisions.length === 0 && (
         <li>
           <EmptyState
             title={filter.status === "open" ? t("list.empty.open") : t("list.empty.closed")}
@@ -202,11 +204,22 @@ function QueuePage({
           <ItemCard workspaceId={workspaceId} item={item} sectors={sectors} />
         </li>
       ))}
-      {onMore !== null && nextCursor !== null && (
-        <li className="decisions__more">
-          <Button onClick={() => onMore(nextCursor)}>{t("list.more")}</Button>
-        </li>
-      )}
+      {nextCursor !== null &&
+        (left > 0 ? (
+          <QueuePage
+            key={nextCursor}
+            workspaceId={workspaceId}
+            filter={filter}
+            cursor={nextCursor}
+            sectors={sectors}
+            left={left - 1}
+            onMore={onMore}
+          />
+        ) : (
+          <li className="decisions__more">
+            <Button onClick={onMore}>{t("list.more")}</Button>
+          </li>
+        ))}
     </>
   );
 }

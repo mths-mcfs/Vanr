@@ -52,10 +52,13 @@ export function decisionsServer() {
           (query.get("kind") === null || row.kind === query.get("kind")) &&
           (query.get("sectorId") === null || row.sectorId === query.get("sectorId")),
       );
-      const from = Number(query.get("cursor") ?? "0");
+      // A keyset cursor, as the server's: the rows after the last one a page held (in id order, as the
+      // tests that page lay their items out), so a row that leaves an earlier page moves the next one.
+      const after = query.get("cursor");
+      const rest = after === null ? rows : rows.filter((row) => row.id > after);
       const limit = Number(query.get("limit") ?? "50");
-      const page = rows.slice(from, from + limit);
-      return ok({ decisions: page, nextCursor: from + limit < rows.length ? String(from + limit) : null });
+      const page = rest.slice(0, limit);
+      return ok({ decisions: page, nextCursor: rest.length > limit ? (page.at(-1)?.id ?? null) : null });
     }
     const one = path.match(new RegExp(`^${W}/decisions/([^/]+)(/resolve|/dismiss)?$`));
     if (!one) return null;

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, renderApp } from "../../../test/app.tsx";
-import { decisionsServer, WORKSPACE } from "./testing.ts";
+import { decisionsServer, WORKSPACE } from "./testing.test.ts";
 
 async function openGap() {
   const fake = decisionsServer();
@@ -135,6 +135,105 @@ describe("the gap resolver", () => {
       body: "# Before a run\n\nClean the rollers and check the [[Ink suppliers]].\n\n## After\n\nCover the press.\nRefund misprints at half.",
       docKind: "doc",
       version: 2,
+    });
+  });
+
+  test("S7/A6: while a newly picked page loads, or when it fails to, nothing of the last page is sent", async () => {
+    const { app, server, state } = await openGap();
+    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
+    const picker = capture().getByRole("combobox", { name: "Page to edit" });
+    await chooseOption(app, picker, "Press checklist");
+    await waitFor(() =>
+      expect((capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement).value).toContain(
+        "Clean the rollers",
+      ),
+    );
+
+    const held = server.hold("getWikiPage");
+    await chooseOption(app, picker, "Ink suppliers");
+    expect(capture().getByText("Loading the page…")).toBeDefined();
+    expect(capture().queryByRole("textbox", { name: "Text" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Pick the page to edit.");
+    expect(state.resolved.length).toBe(0);
+    held.release();
+    // The held answer lands: the editor holds that page now.
+    await waitFor(() =>
+      expect((capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement).value).toBe(
+        "Two suppliers in Porto.",
+      ),
+    );
+
+    server.force("getWikiPage", { kind: "error", status: 404, code: "not_found" });
+    await chooseOption(app, picker, "Holidays");
+    expect(
+      await capture().findByText("This page could not be loaded. Pick it again or pick another."),
+    ).toBeDefined();
+    expect(capture().queryByRole("textbox", { name: "Text" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    expect(state.resolved.length).toBe(0);
+  });
+
+  test("A7: a new page and the edit of a page keep their own drafts", async () => {
+    const { app, state } = await openGap();
+    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
+    await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
+    const text = () => capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement;
+    await waitFor(() => expect(text().value).toContain("Clean the rollers"));
+
+    // The page's text does not follow the person to a new page.
+    await app.user.click(capture().getByRole("radio", { name: "A new page" }));
+    expect((capture().getByRole("textbox", { name: "Title" }) as HTMLInputElement).value).toBe(
+      "Do we refund a misprinted rush order?",
+    );
+    expect(text().value).toBe("");
+    await app.user.type(text(), "Brand new text");
+
+    // Nor does the new page's text go over the page.
+    await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
+    expect(text().value).toContain("Clean the rollers");
+    expect(text().value).not.toContain("Brand new text");
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    await waitFor(() => expect(state.resolved.length).toBe(1));
+    expect(state.resolved[0]?.body.wiki).toMatchObject({
+      pageId: "press-checklist",
+      title: "Press checklist",
+    });
+    expect(JSON.stringify(state.resolved[0]?.body.wiki)).not.toContain("Brand new text");
+  });
+
+  test("S4/A4: Reload after a stale edit reads the page again; the edit stays, made over the new version", async () => {
+    const { app, server, state } = await openGap();
+    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
+    await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
+    const text = () => capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement;
+    await waitFor(() => expect(text().value).toContain("Clean the rollers"));
+    await app.user.type(text(), "{enter}Refund misprints at half.");
+
+    // Someone saved the page meanwhile: the decision is refused and the page moves to version 3.
+    server.force("resolveDecision", { kind: "error", status: 409, code: "wiki.stale_draft" });
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    const callout = await screen.findByRole("alert");
+    const page = server.wiki.pages.find((each) => each.slug === "press-checklist");
+    const last = page?.versions.at(-1);
+    if (page === undefined || last === undefined) throw new Error("no press-checklist");
+    page.versions.push({ ...last, version: last.version + 1, body: `${last.body}\nOil the rollers weekly.` });
+
+    await app.user.click(within(callout).getByRole("button", { name: "Reload" }));
+    expect(
+      await capture().findByText(
+        "The page changed since you started. The changes below compare your text with its latest version.",
+      ),
+    ).toBeDefined();
+    expect(text().value).toContain("Refund misprints at half.");
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    await waitFor(() => expect(state.resolved.length).toBe(1));
+    expect(state.resolved[0]?.body.wiki).toMatchObject({
+      pageId: "press-checklist",
+      version: last.version + 1,
     });
   });
 });

@@ -1,10 +1,13 @@
 // What the decision is about, as the work left it: the tool results of the run that asked (base rows,
 // code output, search hits), the receipt of what an approved action changed, and, when the item names a
 // pending change to an agent's instructions, its test run. Each block stays out of the way while it has
-// nothing to show.
+// nothing to show. The tool cards are the chat's: their styles come along, for a decision opened before
+// any conversation.
+import "../../styles/chat.css";
 import { useApiQuery } from "@vanr/client/react";
 import { useMemo } from "react";
 import { stepsOf } from "../../frame/RunStepsView.tsx";
+import { useChannelSubscription } from "../../realtime/react.tsx";
 import { ToolOutputCards } from "../chat/ToolCards.tsx";
 import { ActionReceipt, useDirectory, useMe } from "../control/cards.ts";
 import { ProposalEval } from "../control/proposals/ProposalEval.tsx";
@@ -17,7 +20,11 @@ export function RunEvidence({ workspaceId, runId }: { workspaceId: string; runId
   return <ToolOutputCards steps={steps} />;
 }
 
-/** What the approved run changed: its answer in the conversation carries the receipt. */
+/**
+ * What the approved run changed: its answer in the conversation carries the receipt. The answer is posted
+ * after the approval settles, so the page follows the conversation, as the chat does, and the receipt (with
+ * its undo) appears when the answer lands.
+ */
 export function RunReceipt({
   workspaceId,
   channelId,
@@ -36,6 +43,8 @@ export function RunReceipt({
     { workspaceId, channelId, query: threadId === null ? {} : { threadId } },
     { retry: false },
   );
+  // Only a conversation the person reads: its messages loaded.
+  useChannelSubscription(messages.data === undefined ? undefined : channelId);
   const answer = messages.data?.find((message) => message.runId === runId && message.actions.length > 0);
   if (answer === undefined) return null;
   return <ActionReceipt workspaceId={workspaceId} message={answer} me={me} directory={directory} />;

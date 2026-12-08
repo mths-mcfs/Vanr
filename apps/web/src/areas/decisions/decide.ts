@@ -10,6 +10,21 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import type { ResolveBody } from "./payload.ts";
 
+/**
+ * What a conflict's Reload reads again: everything a resolution makes stale, and the wiki pages an edit was
+ * drafted over, so the next attempt sends the effect's current hash and the page's current version.
+ */
+export function reloadAfterConflict(
+  workspaceId: string,
+  item: Pick<DecisionItem, "id" | "approvalId">,
+): KeyPrefix[] {
+  return [
+    ...staleAfter(workspaceId, item),
+    { method: "getWikiPage", args: { workspaceId } },
+    { method: "listWikiPages", args: { workspaceId } },
+  ];
+}
+
 /** The reads a resolution makes stale: the item, the queue, the coverage and, for an approval, its card. */
 export function staleAfter(workspaceId: string, item: Pick<DecisionItem, "id" | "approvalId">): KeyPrefix[] {
   return [
@@ -34,15 +49,17 @@ export function useDecide(workspaceId: string, item: Pick<DecisionItem, "id" | "
   const invalidates = () => staleAfter(workspaceId, item);
   const resolve = useApiMutation("resolveDecision", { invalidates });
   const dismiss = useApiMutation("dismissDecision", { invalidates });
-  const callbacks = (done: string, after?: () => void) => ({
+  const callbacks = (done: string, after?: () => void, onConflict?: () => void) => ({
     onSuccess: () => {
       setConflict(null);
       toast.push({ tone: "success", title: done });
       after?.();
     },
     onError: (error: unknown) => {
-      if (isApiError(error) && error.status === 409) setConflict(error);
-      else toast.push({ tone: "danger", title: describe(error) });
+      if (isApiError(error) && error.status === 409) {
+        setConflict(error);
+        onConflict?.();
+      } else toast.push({ tone: "danger", title: describe(error) });
     },
     onSettled: () => {
       busy.current = false;
@@ -66,11 +83,12 @@ export function useDecide(workspaceId: string, item: Pick<DecisionItem, "id" | "
           callbacks(body.choice === "reject" ? t("toast.rejected") : t("toast.resolved"), after),
         ),
       ),
-    dismiss: (note: string, after?: () => void) =>
+    /** `close` runs once the dismissal is done, or refused with a 409 that the page shows. */
+    dismiss: (note: string, close?: () => void) =>
       once(() =>
         dismiss.mutate(
           { workspaceId, decisionId: item.id, body: note.trim() === "" ? {} : { note: note.trim() } },
-          callbacks(t("toast.dismissed"), after),
+          callbacks(t("toast.dismissed"), close, close),
         ),
       ),
   };

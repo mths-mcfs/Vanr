@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, renderApp } from "../../../test/app.tsx";
 import { item } from "./fixtures.ts";
-import { decisionsServer, WORKSPACE } from "./testing.ts";
+import { decisionsServer, WORKSPACE } from "./testing.test.ts";
 
 const QUEUE = `/workspace/${WORKSPACE}/decisions`;
 
@@ -106,7 +106,28 @@ describe("the decision queue", () => {
     await app.user.click(screen.getByRole("button", { name: "Load more" }));
     expect(await screen.findByRole("article", { name: "Question 59" })).toBeDefined();
     expect(screen.queryByRole("button", { name: "Load more" }) === null).toBe(true);
-    expect(listCalls(app.server).at(-1)?.cursor).toBe("50");
+    expect(listCalls(app.server).at(-1)?.cursor).toBe("dec_49");
+  });
+
+  test("S6: an item that leaves the first page moves the next page's start, so no row shows twice", async () => {
+    const { app, state } = await open(({ state }) => {
+      state.items = Array.from({ length: 60 }, (_, n) =>
+        item(`dec_${String(n).padStart(2, "0")}`, "knowledge_gap", { title: `Question ${n}` }),
+      );
+    });
+    await screen.findByRole("article", { name: "Question 49" });
+    await app.user.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByRole("article", { name: "Question 59" });
+    // Someone resolves an item of the first page: the queue refetches.
+    state.items = state.items.filter((each) => each.id !== "dec_10");
+    await act(async () => {
+      app.server.emit(WORKSPACE, { type: "approval.resolved", approvalId: "apr_x", agentId: "agt_scout" });
+    });
+    await waitFor(() => expect(screen.queryByRole("article", { name: "Question 10" }) === null).toBe(true));
+    await waitFor(() => expect(listCalls(app.server).at(-1)?.cursor).toBe("dec_50"));
+    await screen.findByRole("article", { name: "Question 59" });
+    expect(screen.getAllByRole("article", { name: "Question 50" })).toHaveLength(1);
+    expect(screen.getAllByRole("article")).toHaveLength(59);
   });
 });
 

@@ -15,6 +15,7 @@ import { isUniqueViolation } from "../db-errors";
 import { errorBody, HttpError } from "../http";
 import { registerDecisions } from "../routes/decisions";
 import type { RunningServer } from "../server";
+import { wikiTxWriter } from "../wiki-official";
 import { coverageFor } from "./coverage";
 import {
   fromApproval,
@@ -972,24 +973,28 @@ describe("coverage", () => {
 describe("routes", () => {
   let app: Hono<AppEnv>;
   let as: WorkspaceMember;
-  beforeAll(() => {
-    // The routes as the server mounts them, behind a stand-in for the session and workspace middleware.
-    app = new Hono<AppEnv>();
-    app.onError((err, c) =>
+  /** The routes as the server mounts them, behind a stand-in for the session and workspace middleware. */
+  const mount = (ports: DecisionPorts) => {
+    const mounted = new Hono<AppEnv>();
+    mounted.onError((err, c) =>
       err instanceof HttpError
         ? c.json(errorBody(err.code, err.message, err.params), err.status)
         : c.json(errorBody("internal", String(err)), 500),
     );
-    app.use("*", async (c, next) => {
+    mounted.use("*", async (c, next) => {
       c.set("deps", server.deps);
       c.set("member", as);
       await next();
     });
-    registerDecisions(app, recordingPorts().ports);
+    registerDecisions(mounted, ports);
+    return mounted;
+  };
+  beforeAll(() => {
+    app = mount(recordingPorts().ports);
   });
-  const call = (me: WorkspaceMember, path: string, json?: unknown) => {
+  const call = (me: WorkspaceMember, path: string, json?: unknown, on = app) => {
     as = me;
-    return app.request(`/api/v1/workspaces/${ws}${path}`, {
+    return on.request(`/api/v1/workspaces/${ws}${path}`, {
       method: json === undefined ? "GET" : "POST",
       ...(json === undefined
         ? {}
@@ -1018,6 +1023,69 @@ describe("routes", () => {
     const { item: other } = await askItem("dismissed");
     const dismissed = await call(people.bia, `/decisions/${other.id}/dismiss`, { note: "dup" });
     expect(await body(dismissed)).toMatchObject({ status: "dismissed", resolution: { note: "dup" } });
+  });
+
+  test("A1: a gap answered with an edit of a page named by its slug (past 64 characters) commits both together", async () => {
+    const real = mount({ wiki: wikiTxWriter(server.deps), memory: recordingPorts().ports.memory });
+    const { db } = server.deps;
+    const slug = `${"press-checklist-".repeat(5)}end`.slice(0, 80);
+    expect(slug.length).toBe(80);
+    const pageId = newId("pg");
+    await db.insert(schema.knowledgePages).values({
+      id: pageId,
+      workspaceId: ws,
+      slug,
+      title: "Press checklist",
+      body: "Old text",
+      sectorId,
+      updatedBy: { type: "person", id: people.ana.userId },
+    });
+    const gap = async (subjectId: string) =>
+      (
+        await enqueueDecision(
+          db,
+          fromKnowledgeGap({
+            workspaceId: ws,
+            sectorId,
+            gap: "gap_criterion",
+            question: "Who signs the press run?",
+            subjectKind: "test",
+            subjectId,
+          }),
+        )
+      ).row.id;
+    const edit = (version: number, text: string) => ({
+      choice: "The lead signs it",
+      wiki: { pageId: slug, title: "Press checklist", body: text, docKind: "doc", version },
+    });
+    const page = async () => {
+      const [row] = await db.select().from(schema.knowledgePages).where(eq(schema.knowledgePages.id, pageId));
+      return row;
+    };
+
+    // A stale version: nothing is written, the item stays open.
+    const stale = await gap(newId("subj"));
+    const refused = await call(people.bia, `/decisions/${stale}/resolve`, edit(7, "Stale text"), real);
+    expect(refused.status).toBe(409);
+    expect((await itemRow(stale)).status).toBe("pending");
+    expect(await page()).toMatchObject({ body: "Old text", version: 1 });
+
+    const open = await gap(newId("subj"));
+    const resolved = await call(people.bia, `/decisions/${open}/resolve`, edit(1, "The lead signs it"), real);
+    expect(resolved.status).toBe(200);
+    expect(await body(resolved)).toMatchObject({ status: "resolved", resolution: { wikiPageId: pageId } });
+    // The page keeps its sector: an edit does not move it.
+    expect(await page()).toMatchObject({ body: "The lead signs it", version: 2, sectorId });
+    // A slug that names no page is a 404, and the item stays open.
+    const missing = await gap(newId("subj"));
+    const nowhere = await call(
+      people.bia,
+      `/decisions/${missing}/resolve`,
+      { ...edit(2, "x"), wiki: { ...edit(2, "x").wiki, pageId: `${slug}-gone` } },
+      real,
+    );
+    expect(nowhere.status).toBe(404);
+    expect((await itemRow(missing)).status).toBe("pending");
   });
 
   test("S4: resolving or dismissing a promotion conflict answers without the pages the caller does not read", async () => {

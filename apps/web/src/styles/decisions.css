@@ -240,6 +240,53 @@
     color: var(--vr-fg-muted);
   }
 
+  /* Why an approval needs a person: the gate's reason and the run's risk flags, on the warning wash. */
+  .decision-gate {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-warning-wash);
+    color: var(--vr-warning-fg);
+  }
+
+  .decision-gate__title {
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .decision-gate .decision-section__text {
+    color: inherit;
+  }
+
+  .decision-gate__flags,
+  .decision-links {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    overflow-wrap: anywhere;
+  }
+
+  /* A link whose text shows one address and goes to another. */
+  .decision-links li[data-misleading] {
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border-radius: var(--vr-radius-1);
+    background: var(--vr-warning-wash);
+    color: var(--vr-warning-fg);
+  }
+
+  .decision-links__warn {
+    display: block;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
   .decision-answer__actions {
     display: flex;
     flex-wrap: wrap;

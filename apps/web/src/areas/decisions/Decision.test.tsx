@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { renderApp } from "../../../test/app.tsx";
-import { decisionsServer, WORKSPACE } from "./testing.ts";
+import { decisionsServer, WORKSPACE } from "./testing.test.ts";
 
 const page = (id: string) => `/workspace/${WORKSPACE}/decisions/${id}`;
 
@@ -16,6 +16,16 @@ async function openItem(
   return { app, ...fake };
 }
 
+type Fake = ReturnType<typeof decisionsServer>;
+type StoredApproval = Fake["server"]["control"]["approvals"][number]["approval"];
+
+/** Changes the approval behind `dec_approval` as the server holds it. */
+function editApproval(fake: Pick<Fake, "server">, change: (approval: StoredApproval) => StoredApproval) {
+  const stored = fake.server.control.approvals.find((each) => each.approval.id === "apr_post");
+  if (stored === undefined) throw new Error("no apr_post");
+  stored.approval = change(stored.approval);
+}
+
 describe("an item's page, by kind", () => {
   test("an approval shows the exact effect, its class, and approve or reject", async () => {
     await openItem("dec_approval");
@@ -27,6 +37,62 @@ describe("an item's page, by kind", () => {
     expect(await screen.findByRole("button", { name: "Approve" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Reject" })).toBeDefined();
     expect(screen.getByRole("link", { name: "Approvals" })).toBeDefined();
+  });
+
+  test("A3: a waiting approval shows why the gate asks, the run's risk flags and a misleading link", async () => {
+    await openItem("dec_approval", {
+      setup: (fake) =>
+        editApproval(fake, (approval) => ({
+          ...approval,
+          effect: "K3",
+          gateReason: "untrusted_to_external",
+          flags: [
+            { flag: "A", source: "hartley.example/brief" },
+            { flag: "C", source: "post_message" },
+          ],
+          preview: {
+            ...approval.preview,
+            title: approval.title,
+            links: ["hartley.example/proofs → https://elsewhere.example/login", "hartley.example/pickup"],
+          },
+        })),
+    });
+    const effect = within(await screen.findByRole("region", { name: "What would happen" }));
+    const gate = within(effect.getByRole("region", { name: "Why it needs you" }));
+    expect(gate.getByText("The run read outside content and wants to send something outside.")).toBeDefined();
+    expect(gate.getByText("Read outside content: hartley.example/brief")).toBeDefined();
+    expect(gate.getByText("Acts outside: post_message")).toBeDefined();
+    const misleading = effect
+      .getByText("hartley.example/proofs → https://elsewhere.example/login")
+      .closest("li");
+    expect(misleading?.getAttribute("data-misleading")).toBe("true");
+    expect(
+      within(misleading as HTMLElement).getByText("The text shows one address and the link goes to another."),
+    ).toBeDefined();
+    expect(
+      effect.getByText("hartley.example/pickup").closest("li")?.getAttribute("data-misleading"),
+    ).toBeNull();
+    // What cannot be undone is approved with the danger button.
+    expect((await screen.findByRole("button", { name: "Approve" })).className).toContain("vr-button--danger");
+  });
+
+  test("A3: a command the policy stopped says what it deletes", async () => {
+    await openItem("dec_approval", {
+      setup: (fake) =>
+        editApproval(fake, (approval) => ({
+          ...approval,
+          params: {
+            ...approval.params,
+            commandPolicy: { why: ["delete"], deletes: ["/srv/proofs", "/srv/archive"], opaque: [] },
+          },
+        })),
+    });
+    const gate = within(await screen.findByRole("region", { name: "Why it needs you" }));
+    expect(
+      gate.getByText(
+        "The command deletes (/srv/proofs, /srv/archive). A delete the command reader recognizes asks a person.",
+      ),
+    ).toBeDefined();
   });
 
   test("a knowledge gap says what is missing and offers to write the rule down", async () => {
@@ -173,6 +239,39 @@ describe("deciding", () => {
     expect(await screen.findByText("Gloss", { selector: "dd" })).toBeDefined();
   });
 
+  test("S4/A5: Reload reads the approval again, so the next approve sends the effect's current hash", async () => {
+    const fake = await openItem("dec_approval", {
+      setup: ({ state }) => state.hashes.set("apr_post", "hash_post_2"),
+    });
+    const { app, state } = fake;
+    await app.user.click(await screen.findByRole("button", { name: "Approve" }));
+    const callout = await screen.findByRole("alert");
+    // The request was edited meanwhile: the server now holds the new hash.
+    editApproval(fake, (approval) => ({ ...approval, payloadHash: "hash_post_2" }));
+    const reads = app.server.calls.filter((call) => call.method === "getApproval").length;
+    await app.user.click(within(callout).getByRole("button", { name: "Reload" }));
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "getApproval").length).toBeGreaterThan(reads),
+    );
+    await waitFor(() => expect(screen.queryByRole("alert") === null).toBe(true));
+    await app.user.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(state.resolved.at(-1)?.body.payloadHash).toBe("hash_post_2"));
+    expect(await screen.findByText("Outcome")).toBeDefined();
+  });
+
+  test("S5/A8: a dismissal refused with a 409 closes its dialog and shows the reload on the page", async () => {
+    const { app, state } = await openItem("dec_handoff");
+    await app.user.click(screen.getByRole("button", { name: "Dismiss" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Dismiss this item?" }));
+    const handoff = state.items.find((each) => each.id === "dec_handoff");
+    if (handoff) handoff.status = "resolved";
+    await app.user.click(dialog.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    const callout = within(await screen.findByRole("alert"));
+    expect(callout.getByText("Someone already decided this. Reload to see the outcome.")).toBeDefined();
+    expect(callout.getByRole("button", { name: "Reload" })).toBeDefined();
+  });
+
   test("dismissing closes the item with the note, writing nothing else", async () => {
     const { app, state } = await openItem("dec_handoff");
     await app.user.click(screen.getByRole("button", { name: "Dismiss" }));
@@ -193,6 +292,30 @@ describe("who answers", () => {
       await screen.findByText("Only the sector's leads and workspace admins decide this."),
     ).toBeDefined();
     expect(screen.queryByRole("button", { name: "Decide" }) === null).toBe(true);
+  });
+
+  test("A10: a lead is not told the item is not theirs while the check loads, and a failed check retries", async () => {
+    const fake = decisionsServer();
+    fake.state.members.push({
+      sectorId: "sec_print",
+      userId: "usr_iris",
+      role: "lead",
+      createdAt: "2026-11-01T00:00:00Z",
+    });
+    const held = fake.server.hold("listSectorMembers");
+    fake.server.force("listSectorMembers", { kind: "error", status: 500, code: "internal" });
+    const app = await renderApp({ path: page("dec_gap"), signedInAs: "usr_iris", server: fake.server });
+    expect(await screen.findByText("Checking whether you decide this…")).toBeDefined();
+    expect(screen.queryByText("Only the sector's leads and workspace admins decide this.") === null).toBe(
+      true,
+    );
+    held.release();
+    expect(await screen.findByText("Could not check whether you decide this.")).toBeDefined();
+    expect(screen.queryByText("Only the sector's leads and workspace admins decide this.") === null).toBe(
+      true,
+    );
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
   });
 
   test("a lead of the item's sector answers it", async () => {
@@ -245,7 +368,12 @@ describe("who answers", () => {
 
   test("an item that does not exist says so", async () => {
     const fake = decisionsServer();
+    const held = fake.server.hold("getDecision");
     await renderApp({ path: page("dec_nope"), signedInAs: "usr_ana", server: fake.server });
+    // Loading and failed, the page keeps its heading.
+    expect(await screen.findByRole("heading", { level: 1, name: "Decision" })).toBeDefined();
+    held.release();
     expect(await screen.findByText("This decision does not exist, or you can't see it")).toBeDefined();
+    expect(screen.getByRole("heading", { level: 1, name: "Decision" })).toBeDefined();
   });
 });

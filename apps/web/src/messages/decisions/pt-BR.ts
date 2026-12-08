@@ -35,6 +35,7 @@ export default {
   "item.back": "Todas as decisões",
   "item.missing": "Esta decisão não existe, ou você não pode vê-la",
   "item.failed": "Não deu pra carregar a decisão",
+  "item.loading": "Carregando a decisão",
 
   "queue.intro":
     "O que espera uma pessoa, de todas as partes do trabalho. Decida aqui e anote a regra, pra que o próximo caso se decida sozinho.",
@@ -117,6 +118,8 @@ export default {
   "answer.note.hint": "Opcional. Por que você decidiu assim.",
   "answer.submit": "Decidir",
   "answer.notYours": "Só os líderes do setor e os admins do workspace decidem isto.",
+  "answer.checking": "Conferindo se você decide isto…",
+  "answer.checkFailed": "Não deu pra conferir se você decide isto.",
 
   "preset.accept_synthesis": "Aceitar a síntese",
   "preset.uphold_objection": "Manter a objeção",
@@ -158,6 +161,9 @@ export default {
   "wiki.page.placeholder": "Escolha uma página",
   "wiki.page.loading": "Carregando a página…",
   "wiki.page.failed": "Não deu pra carregar as páginas.",
+  "wiki.page.unavailable": "Não deu pra carregar esta página. Escolha de novo ou escolha outra.",
+  "wiki.page.refreshed":
+    "A página mudou desde que você começou. As mudanças abaixo comparam o seu texto com a versão mais nova.",
   "wiki.title": "Título",
   "wiki.docKind": "Tipo de página",
   "wiki.docKind.doc": "Documento",

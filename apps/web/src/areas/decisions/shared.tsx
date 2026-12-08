@@ -42,12 +42,18 @@ export function useMe(workspaceId: string): Me {
   return { userId: me?.user.id ?? "", role };
 }
 
+/** Whether the person may resolve an item: yes, no, not known yet, or the check failed (with a retry). */
+export type MayResolve = { state: "yes" | "no" | "loading" } | { state: "failed"; retry: () => void };
+
 /**
  * Whether the person may resolve an item that is not an approval: a workspace admin, or a lead of the
  * item's sector. The server decides; this only keeps the answer form away from who would be refused.
  * An approval's item asks the approval itself (`decidable`).
  */
-export function useMayResolve(workspaceId: string, item: Pick<DecisionItem, "kind" | "sectorId">): boolean {
+export function useMayResolve(
+  workspaceId: string,
+  item: Pick<DecisionItem, "kind" | "sectorId">,
+): MayResolve {
   const me = useMe(workspaceId);
   const admin = can(me.role, "configure");
   const sectorId = item.kind === "action_approval" || admin ? null : item.sectorId;
@@ -56,8 +62,12 @@ export function useMayResolve(workspaceId: string, item: Pick<DecisionItem, "kin
     { workspaceId, sectorId: sectorId ?? "" },
     { enabled: sectorId !== null, retry: false },
   );
-  if (admin) return true;
-  return (members.data ?? []).some((member) => member.userId === me.userId && member.role === "lead");
+  if (admin) return { state: "yes" };
+  if (sectorId === null) return { state: "no" };
+  if (members.data === undefined)
+    return members.isError ? { state: "failed", retry: () => void members.refetch() } : { state: "loading" };
+  const lead = members.data.some((member) => member.userId === me.userId && member.role === "lead");
+  return { state: lead ? "yes" : "no" };
 }
 
 export function SectorTag({ sectors, sectorId }: { sectors: Sectors; sectorId: string | null }) {
