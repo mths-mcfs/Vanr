@@ -119,6 +119,8 @@ export interface GraphEditLabels {
   remove: string;
 }
 
+export type GraphChangeKind = "edit" | "undo" | "redo";
+
 export interface GraphEditConfig {
   palette: readonly GraphPaletteItem[];
   labels: GraphEditLabels;
@@ -126,7 +128,7 @@ export interface GraphEditConfig {
    * Receives the whole next graph after every edit, undo and redo. Every node carries its position,
    * so feeding the graph back keeps the layout the person sees.
    */
-  onGraphChange: (nodes: GraphNodeInput[], edges: GraphEdgeInput[]) => void;
+  onGraphChange: (nodes: GraphNodeInput[], edges: GraphEdgeInput[], kind: GraphChangeKind) => void;
 }
 
 const DEFAULT_WIDTH = 248;
@@ -782,12 +784,18 @@ function GraphCanvasInner({
     };
   };
 
-  const emit = (next: GraphSnapshot, past: GraphSnapshot[], future: GraphSnapshot[]) => {
+  const emit = (
+    next: GraphSnapshot,
+    past: GraphSnapshot[],
+    future: GraphSnapshot[],
+    kind: GraphChangeKind,
+  ) => {
     setHistory({ ...history, past, future, emitted: next });
-    editable?.onGraphChange(next.nodes, next.edges);
+    editable?.onGraphChange(next.nodes, next.edges, kind);
   };
 
-  const commit = (before: GraphSnapshot, next: GraphSnapshot) => emit(next, [...history.past, before], []);
+  const commit = (before: GraphSnapshot, next: GraphSnapshot) =>
+    emit(next, [...history.past, before], [], "edit");
 
   const addNode = (item: GraphPaletteItem) => {
     const before = current();
@@ -883,13 +891,13 @@ function GraphCanvasInner({
   const undo = () => {
     const previous = history.past.at(-1);
     if (previous === undefined) return;
-    emit(previous, history.past.slice(0, -1), [current(), ...history.future]);
+    emit(previous, history.past.slice(0, -1), [current(), ...history.future], "undo");
   };
 
   const redo = () => {
     const [next, ...later] = history.future;
     if (next === undefined) return;
-    emit(next, [...history.past, current()], later);
+    emit(next, [...history.past, current()], later, "redo");
   };
 
   const handleEditKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
