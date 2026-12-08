@@ -3,8 +3,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import electrobunConfig from "../electrobun.config.ts";
-import { readDesktopConfig, writeDesktopConfig } from "./config.ts";
-import { DesktopApp, resolveWorkspaceWindowUrl } from "./desktop-app.ts";
+import type { AtWorkClient } from "./at-work-tray.ts";
+import { type DesktopConfig, parseDesktopConfig, readDesktopConfig, writeDesktopConfig } from "./config.ts";
+import {
+  DesktopApp,
+  resolveWorkspaceDecisionsUrl,
+  resolveWorkspaceSectorsUrl,
+  resolveWorkspaceSectorUrl,
+  resolveWorkspaceWindowUrl,
+} from "./desktop-app.ts";
 import {
   createHeadlessDesktopRuntime,
   ElectrobunUnavailableError,
@@ -776,5 +783,152 @@ setInterval(() => {}, 1000);
     expect(isPidAlive(pairPid)).toBe(false);
     expect(isPidAlive(detachedChildPid)).toBe(false);
     expect(isPidAlive(subreaperPid)).toBe(false);
+  });
+});
+
+describe("tray deep links into the workspace's decisions and sectors", () => {
+  const server = "https://vanr.example.com";
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
+  });
+
+  const config = (patch: Partial<DesktopConfig> = {}): DesktopConfig => ({
+    ...parseDesktopConfig({ serverUrl: server, workspaceId: "ws_main" }),
+    ...patch,
+  });
+
+  test("builds workspace-qualified URLs, never bare /decisions or /sectors", () => {
+    expect(resolveWorkspaceDecisionsUrl(config())).toBe(`${server}/workspace/ws_main/decisions`);
+    expect(resolveWorkspaceSectorsUrl(config())).toBe(`${server}/workspace/ws_main/sectors`);
+    expect(resolveWorkspaceSectorUrl(config(), "sec_1")).toBe(`${server}/workspace/ws_main/sectors/sec_1`);
+  });
+
+  test("encodes the workspace id inside its path segment and rejects bad sector ids", () => {
+    const odd = config({ workspaceId: "ws/../admin?x=1#y" });
+    expect(resolveWorkspaceDecisionsUrl(odd)).toBe(
+      `${server}/workspace/ws%2F..%2Fadmin%3Fx%3D1%23y/decisions`,
+    );
+    for (const bad of ["../admin", "s 1", "s1?x", "", "a".repeat(129)]) {
+      expect(resolveWorkspaceSectorUrl(config(), bad)).toBe(`${server}/workspace/ws_main/sectors`);
+    }
+  });
+
+  test("falls back to the workspace window without a workspace, and to setup without a server", () => {
+    expect(resolveWorkspaceDecisionsUrl(config({ workspaceId: null }))).toBe(server);
+    expect(resolveWorkspaceSectorUrl(config({ workspaceId: null }), "sec_1")).toBe(server);
+    expect(resolveWorkspaceSectorsUrl(config({ serverUrl: null, workspaceId: null }))).toBe(SETUP_VIEW_URL);
+    expect(resolveWorkspaceDecisionsUrl(config({ serverUrl: null }))).toBe(SETUP_VIEW_URL);
+  });
+
+  const operationsClient: AtWorkClient = {
+    async fetchAtWork() {
+      return {
+        agents: [],
+        runs: [],
+        operations: {
+          decisions: { count: 2, atLeast: false },
+          sectors: [{ id: "sec_fin", name: "Finance", status: "paused", runningProcessRuns: 0 }],
+          runningProcessRuns: 0,
+          processRunsTruncated: false,
+        },
+      };
+    },
+  };
+
+  const startApp = async (cfg: DesktopConfig) => {
+    const runtime = createHeadlessDesktopRuntime();
+    const configDir = mkdtempSync(join(tmpdir(), "vanr-desktop-links-"));
+    dirs.push(configDir);
+    const app = new DesktopApp({
+      runtime,
+      configDir,
+      initialConfig: cfg,
+      persistConfig: false,
+      atWorkClient: operationsClient,
+      realtimeWebSocket: false,
+    });
+    await app.start();
+    return { runtime, app };
+  };
+
+  test("tray Decisions, Sectors and sector items open the main window on the workspace pages", async () => {
+    const { runtime, app } = await startApp(config());
+    try {
+      const tray = runtime.trays[0];
+      const win = runtime.windows[0];
+      if (!tray || !win) throw new Error("Expected tray and main window");
+      await waitFor(() => tray.menu.some((item) => item.type !== "divider" && item.id === "sector:sec_fin"));
+      expect(tray.title).toBe("Vanr · 2 to decide");
+
+      win.hide();
+      tray.simulateAction("decisions.open");
+      expect(win.getUrl()).toBe(`${server}/workspace/ws_main/decisions`);
+      expect(win.visible && win.focused).toBe(true);
+      const loadsAfterFirstDecisions = win.loadedUrls.length;
+      // Clicking Decisions again still navigates even if the native adapter's last reported URL stayed on Decisions
+      // across in-app SPA history changes.
+      tray.simulateAction("decisions.open");
+      expect(win.loadedUrls).toHaveLength(loadsAfterFirstDecisions + 1);
+      expect(win.loadedUrls.at(-1)).toBe(`${server}/workspace/ws_main/decisions`);
+
+      tray.simulateAction("sector:sec_fin");
+      expect(win.getUrl()).toBe(`${server}/workspace/ws_main/sectors/sec_fin`);
+
+      tray.simulateAction("sectors.open");
+      expect(win.getUrl()).toBe(`${server}/workspace/ws_main/sectors`);
+
+      // A crafted sector id never leaves the sectors hub.
+      tray.simulateAction("sector:../../evil");
+      expect(win.getUrl()).toBe(`${server}/workspace/ws_main/sectors`);
+
+      // Window-only actions still just bring the window forward.
+      const loads = win.loadedUrls.length;
+      tray.simulateAction("window.open");
+      tray.simulateAction("agent:a1");
+      expect(win.loadedUrls).toHaveLength(loads);
+      expect(runtime.windows).toHaveLength(1);
+    } finally {
+      await app.shutdown();
+    }
+  });
+
+  test("a closed main window reopens straight on the deep link; off-origin URLs are refused", async () => {
+    const { runtime, app } = await startApp(config());
+    try {
+      const first = runtime.windows[0];
+      if (!first) throw new Error("Expected main window");
+      // Drop the main window without quitting: the setup window keeps the app alive.
+      app.openSetupWindow();
+      first.simulateClose();
+      expect(app.activeWindow).toBeNull();
+
+      runtime.trays[0]?.simulateAction("decisions.open");
+      const reopened = app.activeWindow;
+      expect(reopened).not.toBeNull();
+      expect(reopened?.getUrl()).toBe(`${server}/workspace/ws_main/decisions`);
+      // Created on the deep link, not on the workspace home and then reloaded.
+      expect(runtime.windows.at(-1)?.loadedUrls).toEqual([`${server}/workspace/ws_main/decisions`]);
+
+      expect(app.navigateMainWindow("https://evil.example/workspace/ws_main/decisions")).toBe(reopened);
+      expect(app.navigateMainWindow(`${server.replace("https", "http")}/workspace/ws_main`)).toBe(reopened);
+      expect(reopened?.getUrl()).toBe(`${server}/workspace/ws_main/decisions`);
+      expect(app.logs().some((entry) => entry.message.includes("Blocked tray navigation"))).toBe(true);
+    } finally {
+      await app.shutdown();
+    }
+  });
+
+  test("without a server the Decisions item opens setup", async () => {
+    const { runtime, app } = await startApp(config({ serverUrl: null, workspaceId: null }));
+    try {
+      runtime.trays[0]?.simulateAction("decisions.open");
+      expect(runtime.windows).toHaveLength(1);
+      expect(runtime.windows[0]?.getUrl()).toBe(SETUP_VIEW_URL);
+      expect(app.activeWindow).toBeNull();
+    } finally {
+      await app.shutdown();
+    }
   });
 });

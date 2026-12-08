@@ -18,6 +18,7 @@ import {
   type DesktopConfig,
   type DesktopConfigInput,
   embeddedRunnerHome,
+  isSameTrustedOrigin,
   loadDesktopConfig,
   parseDesktopConfig,
   resolveDesktopConfigDir,
@@ -99,6 +100,40 @@ export function resolveWorkspaceWindowUrl(config: DesktopConfig): string {
     return `${config.serverUrl}/workspace/${encodeURIComponent(config.workspaceId)}`;
   }
   return config.serverUrl;
+}
+
+const sectorIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+
+/**
+ * A page inside the configured workspace (`/workspace/<id>/<section>`), on the configured server's origin.
+ * Without a workspace it falls back to the workspace window URL (the setup view when no server is set).
+ */
+function resolveWorkspaceSectionUrl(config: DesktopConfig, section: string): string {
+  if (!config.serverUrl || !config.workspaceId) return resolveWorkspaceWindowUrl(config);
+  let server: string;
+  try {
+    server = validateServerUrl(config.serverUrl);
+  } catch {
+    return SETUP_VIEW_URL;
+  }
+  const url = `${server}/workspace/${encodeURIComponent(config.workspaceId)}/${section}`;
+  return isSameTrustedOrigin(url, server) ? url : resolveWorkspaceWindowUrl(config);
+}
+
+/** The workspace's decision queue: `/workspace/<id>/decisions`. */
+export function resolveWorkspaceDecisionsUrl(config: DesktopConfig): string {
+  return resolveWorkspaceSectionUrl(config, "decisions");
+}
+
+/** The workspace's sectors hub: `/workspace/<id>/sectors`. */
+export function resolveWorkspaceSectorsUrl(config: DesktopConfig): string {
+  return resolveWorkspaceSectionUrl(config, "sectors");
+}
+
+/** One sector: `/workspace/<id>/sectors/<sectorId>`; an invalid sector id falls back to the sectors hub. */
+export function resolveWorkspaceSectorUrl(config: DesktopConfig, sectorId: string): string {
+  if (!sectorIdRe.test(sectorId)) return resolveWorkspaceSectorsUrl(config);
+  return resolveWorkspaceSectionUrl(config, `sectors/${encodeURIComponent(sectorId)}`);
 }
 
 export class DesktopApp {
@@ -217,6 +252,30 @@ export class DesktopApp {
     }
     if (!this.window) {
       this.window = this.createMainWindow(this.config.serverUrl);
+    }
+    this.window.show();
+    this.window.focus();
+    return this.window;
+  }
+
+  /**
+   * Shows the main window on a page of the configured server (a tray deep link). A URL off the server's
+   * origin is refused and the window just comes forward; with no server configured the setup view opens.
+   */
+  navigateMainWindow(url: string): DesktopWindow | null {
+    if (this.shuttingDown) return null;
+    const serverUrl = this.config.serverUrl;
+    if (!serverUrl) return this.openSetupWindow();
+    if (!isSameTrustedOrigin(url, serverUrl)) {
+      this.logBuffer.push("system", "Blocked tray navigation outside the configured server origin");
+      return this.showWindow();
+    }
+    if (this.window) {
+      // Always load on a tray deep-link click: SPA pushState/replaceState navigations can move the page away
+      // from the last URL reported to the native adapter, making a getUrl() equality skip land on the wrong screen.
+      this.window.loadUrl(url);
+    } else {
+      this.window = this.createMainWindow(serverUrl, url);
     }
     this.window.show();
     this.window.focus();
@@ -618,8 +677,10 @@ export class DesktopApp {
     }
   }
 
-  private createMainWindow(serverUrl: string): DesktopWindow {
-    const initialUrl = resolveWorkspaceWindowUrl(this.config);
+  private createMainWindow(
+    serverUrl: string,
+    initialUrl = resolveWorkspaceWindowUrl(this.config),
+  ): DesktopWindow {
     const preloadScript = buildDesktopPreloadScript({
       serverUrl,
       version: this.appVersion,
@@ -832,6 +893,18 @@ export class DesktopApp {
 
     if (actionId === "window.open" || actionId.startsWith("agent:")) {
       this.showWindow();
+      return;
+    }
+    if (actionId === "decisions.open") {
+      this.navigateMainWindow(resolveWorkspaceDecisionsUrl(this.config));
+      return;
+    }
+    if (actionId === "sectors.open") {
+      this.navigateMainWindow(resolveWorkspaceSectorsUrl(this.config));
+      return;
+    }
+    if (actionId.startsWith("sector:")) {
+      this.navigateMainWindow(resolveWorkspaceSectorUrl(this.config, actionId.slice("sector:".length)));
       return;
     }
     if (actionId === "window.quick_open") {
