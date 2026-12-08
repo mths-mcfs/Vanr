@@ -118,6 +118,33 @@ export interface CompleteInput {
   sectorId?: string;
 }
 
+/**
+ * What `RuntimePort.completeForSector` asks for: a text from a sector itself, with no agent (a process step, a sector
+ * seated at a debate). It runs on the sector's execution profile and pays from the workspace's month and the sector's.
+ */
+export interface SectorCompleteInput {
+  workspaceId: string;
+  sectorId: string;
+  /** Who asked (the person who started the process, or null for a schedule). */
+  initiatedBy: string | null;
+  system: string;
+  prompt: string;
+  images?: { mediaType: ImageMediaType; data: string }[];
+  what: string;
+  /** The step's own model; without it, the sector's profile model, then the default. */
+  model?: string | null;
+  /** Without it, the sector's profile cap, then 4000. */
+  maxTokens?: number;
+  /** The feature that pays for the call in the ledger. */
+  source: UsageSource;
+  /** Caps beyond the workspace's and the sector's month (e.g. `routine_run`). */
+  scopes?: readonly BudgetScope[];
+  /** A process step's call: the run row carries the process run. */
+  processRunId?: string;
+  /** The call's time limit (default 15 min). */
+  timeoutMs?: number;
+}
+
 export type CompleteResult =
   | { ok: true; text: string; runId: string }
   | {
@@ -144,6 +171,12 @@ export interface RuntimePort {
    * the assignment verifier, agent-builder and skill-drafts.
    */
   complete(input: CompleteInput): Promise<CompleteResult>;
+  /**
+   * Asks a sector itself for a text, with no agent: its execution profile picks the model and the credential (which
+   * must still be granted to the sector), and the call reserves on the workspace's month and the sector's cap first.
+   * Callers: the process executors and sector debates.
+   */
+  completeForSector(input: SectorCompleteInput): Promise<CompleteResult>;
   /**
    * Runs the agent for one message without a mention (a scheduled routine); a message for a conversation
    * the agent is already running in goes into that run. Callers: routines, the assignment engine.

@@ -18,7 +18,7 @@ import { schema } from "@vanr/engine/db";
 import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { untrustedSources } from "@vanr/engine/memory";
-import { ADVISOR_MAX_TOKENS, advisorPairOk, utilityModel } from "@vanr/engine/models/catalog";
+import { ADVISOR_MAX_TOKENS, advisorPairOk, DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
 import { COMPUTER_HALTED, COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { PRICES } from "@vanr/engine/models/prices";
 import {
@@ -53,6 +53,7 @@ import {
   monthKey,
   seesSpend,
   workspaceBudgetDefaults,
+  workspaceBudgetScope,
 } from "../agents";
 import { assignmentOfRun } from "../assignments/budget";
 import { publishAssignment } from "../assignments/core";
@@ -60,7 +61,7 @@ import { assignmentPrompt, assignmentRouting } from "../assignments/tools";
 import { googleSweep } from "../calendar-google";
 import { refreshDueOutsideCalendars } from "../calendar-ics";
 import { type ChannelRow, canReadChannel, channelBudgetScope, channelSpendScope } from "../channels";
-import type { AppDeps, CompleteInput, CompleteResult, RuntimePort } from "../context";
+import type { AppDeps, CompleteInput, CompleteResult, RuntimePort, SectorCompleteInput } from "../context";
 import {
   DECISION_TTL_MS,
   mayAnswer,
@@ -116,6 +117,7 @@ import {
 } from "../runners/plans";
 import { expireRunnerRequests } from "../runners/requests";
 import { cloudComputer, personMayUseRunner, type RunnerRow } from "../runners/runners";
+import { sectorIn, sectorUses } from "../sectors";
 import { matchRule } from "../standing-rules";
 import { purgeReservations } from "../usage-ledger";
 import { BackgroundWork } from "./background";
@@ -223,6 +225,15 @@ const CHANNEL_WARNINGS = [0.75, 0.9] as const;
 export type ProviderLookup = (
   agent: Pick<AgentRow, "workspaceId" | "credentialId"> & Partial<Pick<AgentRow, "model">>,
 ) => Promise<ModelProvider | ProviderUnavailable>;
+
+/**
+ * Who pays a model call: an agent (its month, its model by default), or a sector itself with no agent, which names its
+ * workspace and its model.
+ */
+type CallPayer = { agent: AgentRow } | { agent: null; workspaceId: string; model: string };
+
+const workspaceOf = (p: CallPayer) => (p.agent ? p.agent.workspaceId : p.workspaceId);
+const modelOf = (p: CallPayer & { model?: string }) => p.model ?? (p.agent ? p.agent.model : DEFAULT_MODEL);
 
 /** Why there is no provider for the agent; it becomes the run's `errorCode`. */
 export type ProviderUnavailable = { error: "no_credential" | "unsupported_provider" };
@@ -808,6 +819,7 @@ export class AgentRuntime implements RuntimePort {
       track: bind("track"),
       settle: bind("settle"),
       complete: bind("complete"),
+      completeForSector: bind("completeForSector"),
       runFor: bind("runFor"),
       activeRun: bind("activeRun"),
       activeRuns: bind("activeRuns"),
@@ -958,6 +970,120 @@ export class AgentRuntime implements RuntimePort {
         .where(eq(runs.id, runId));
       if (failed) throw failed;
       await this.budgetNotices(agent, channelId, input.initiatedBy);
+      return { ok: true, text: text.trim(), runId };
+    } catch (err) {
+      await this.deps.ledger.release(reservation);
+      const error = err instanceof Error ? err.message : String(err);
+      await db
+        .update(runs)
+        .set({ status: "failed", finishedAt: this.deps.now(), errorCode: "failed", error })
+        .where(eq(runs.id, runId));
+      return { ok: false, code: "failed", error };
+    }
+  }
+
+  /**
+   * Asks a sector itself for a text, with no agent. The sector's execution profile picks the model (the step's own
+   * first) and the credential; a credential the sector no longer holds a live grant on fails the call before anything
+   * goes out (fail closed), as does an archived sector. The call reserves on the workspace's month and the sector's cap
+   * (a paused sector or one past its cap refuses it), and the run and its ledger lines carry the sector and no agent.
+   */
+  async completeForSector(input: SectorCompleteInput): Promise<CompleteResult> {
+    const { db } = this.deps;
+    const sector = await sectorIn(db, input.workspaceId, input.sectorId);
+    if (!sector || sector.archivedAt)
+      return { ok: false, code: "failed", error: "This sector is gone or archived" };
+    const profile = sector.executionProfile;
+    const credentialId = profile.credentialId ?? null;
+    if (credentialId !== null && !(await sectorUses(db, sector, "credential", credentialId)))
+      return {
+        ok: false,
+        code: "failed",
+        error: `${sector.name} is not granted the credential its execution profile names`,
+      };
+    const model = input.model ?? profile.model ?? DEFAULT_MODEL;
+    const provider = await this.opts.providerFor({ workspaceId: sector.workspaceId, credentialId, model });
+    if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
+    const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
+    const held = await this.reserveCall({
+      agent: null,
+      workspaceId: sector.workspaceId,
+      model,
+      sectorId: sector.id,
+      scopes: [await workspaceBudgetScope(db, sector.workspaceId), ...(input.scopes ?? [])],
+      promptBytes:
+        utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS,
+      maxTokens,
+    });
+    if (!held.ok) {
+      const scope = held.scope.kind;
+      if (scope === "routine_run")
+        return {
+          ok: false,
+          code: "routine_budget",
+          scope,
+          error: "The routine run spending cap does not fit this call",
+        };
+      if (scope === "sector")
+        return {
+          ok: false,
+          code: "budget",
+          scope,
+          error: "This sector is paused or out of budget this month",
+        };
+      return { ok: false, code: "budget", scope, error: `${sector.name} hit the ${scope} budget cap` };
+    }
+    const reservation = held.reservation;
+    const at = this.deps.now();
+    const runId = newId("run");
+    await this.releasing(reservation, () =>
+      db.insert(runs).values({
+        id: runId,
+        workspaceId: sector.workspaceId,
+        agentId: null,
+        processRunId: input.processRunId ?? null,
+        sectorId: sector.id,
+        status: "running",
+        what: whatOf(input.what),
+        model,
+        createdAt: at,
+        startedAt: at,
+      }),
+    );
+    try {
+      const { text, usage, failed } = await ask(provider, {
+        model,
+        system: input.system,
+        messages: [
+          {
+            role: "user",
+            content: [
+              ...(input.images ?? []).map((i) => ({ type: "image" as const, ...i })),
+              { type: "text", text: input.prompt },
+            ],
+          },
+        ],
+        tools: [],
+        maxTokens,
+        signal: AbortSignal.timeout(input.timeoutMs ?? CONSULT_TIMEOUT_MS),
+      });
+      const cost = await this.settleCall(reservation, {
+        agent: null,
+        workspaceId: sector.workspaceId,
+        model,
+        userId: input.initiatedBy,
+        runId,
+        channelId: null,
+        source: input.source,
+        usage,
+        keySource: provider.keySource,
+      });
+      const end = failed ? {} : { status: "done" as const, finishedAt: this.deps.now() };
+      await db
+        .update(runs)
+        .set({ ...runCost(usage, cost), ...end })
+        .where(eq(runs.id, runId));
+      if (failed) throw failed;
       return { ok: true, text: text.trim(), runId };
     } catch (err) {
       await this.deps.ledger.release(reservation);
@@ -4589,29 +4715,31 @@ export class AgentRuntime implements RuntimePort {
    * Reserves the next call's worst case on the agent's monthly cap and the extra scopes, all or none (seam 2).
    * ok: false = some cap doesn't fit: the call doesn't go out.
    */
-  private async reserveCall(req: {
-    agent: AgentRow;
-    /** Without it, the agent's model. */
-    model?: string;
-    /** The spend's channel: the reservation goes into its scope, capped or only counting. */
-    channelId?: string | null;
-    /** The spend's sector; without it, the channel's (a paused sector or one past its cap refuses the call). */
-    sectorId?: string | null;
-    scopes?: readonly BudgetScope[];
-    promptBytes: number;
-    maxTokens: number;
-    /** Each advisor call rereads the conversation and writes up to `maxTokens` on the advisor's model. */
-    advisor?: AdvisorSpec;
-  }): Promise<{ ok: true; reservation: Reservation } | { ok: false; scope: BudgetScope }> {
+  private async reserveCall(
+    req: CallPayer & {
+      /** Without it, the agent's model. */
+      model?: string;
+      /** The spend's channel: the reservation goes into its scope, capped or only counting. */
+      channelId?: string | null;
+      /** The spend's sector; without it, the channel's (a paused sector or one past its cap refuses the call). */
+      sectorId?: string | null;
+      scopes?: readonly BudgetScope[];
+      promptBytes: number;
+      maxTokens: number;
+      /** Each advisor call rereads the conversation and writes up to `maxTokens` on the advisor's model. */
+      advisor?: AdvisorSpec;
+    },
+  ): Promise<{ ok: true; reservation: Reservation } | { ok: false; scope: BudgetScope }> {
     const at = this.deps.now();
     const channel = req.channelId ? await channelSpendScope(this.deps.db, req.channelId) : null;
     const scopes = [
-      await agentBudgetScope(this.deps.db, req.agent),
+      // A sector's own call has no agent: no agent month to reserve on.
+      ...(req.agent ? [await agentBudgetScope(this.deps.db, req.agent)] : []),
       ...(channel ? [channel] : []),
       ...(req.scopes ?? []),
     ];
     let estimate = estimateUsd(PRICES, {
-      model: req.model ?? req.agent.model,
+      model: modelOf(req),
       promptBytes: req.promptBytes,
       maxTokens: req.maxTokens,
       at,
@@ -4637,7 +4765,7 @@ export class AgentRuntime implements RuntimePort {
           )[0]?.sectorId ?? null)
         : null);
     const res = await this.deps.ledger.reserve({
-      workspaceId: req.agent.workspaceId,
+      workspaceId: workspaceOf(req),
       scopes,
       estimateUsd: estimate,
       at,
@@ -4649,8 +4777,7 @@ export class AgentRuntime implements RuntimePort {
   /** Records the call in the ledger with the real cost and releases the reservation. Returns the cost. */
   private async settleCall(
     reservation: Reservation,
-    call: {
-      agent: AgentRow;
+    call: CallPayer & {
       /** Without it, the agent's model. */
       model?: string;
       userId: string | null;
@@ -4665,14 +4792,14 @@ export class AgentRuntime implements RuntimePort {
   ): Promise<number> {
     const at = this.deps.now();
     const { costUsd } = await this.deps.ledger.settle(reservation, {
-      workspaceId: call.agent.workspaceId,
-      agentId: call.agent.id,
+      workspaceId: workspaceOf(call),
+      agentId: call.agent?.id ?? null,
       userId: call.userId,
       runId: call.runId,
       channelId: call.channelId,
       assignmentId: call.assignmentId ?? null,
       source: call.source,
-      model: call.model ?? call.agent.model,
+      model: modelOf(call),
       usage: call.usage,
       keySource: call.keySource,
       at,
@@ -4687,8 +4814,8 @@ export class AgentRuntime implements RuntimePort {
   ): Promise<number> {
     const { costUsd } = await this.deps.ledger.record(
       {
-        workspaceId: call.agent.workspaceId,
-        agentId: call.agent.id,
+        workspaceId: workspaceOf(call),
+        agentId: call.agent?.id ?? null,
         userId: call.userId,
         runId: call.runId,
         channelId: call.channelId,

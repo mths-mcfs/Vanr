@@ -572,6 +572,34 @@ export async function revokeSectorGrant(
   return already;
 }
 
+/**
+ * Whether the sector holds a live grant on the resource that lets it use it (`use` or `write`; `read` doesn't run a
+ * key or a runner). The execution profile's credential and runner are checked with this on every write of the profile
+ * and on every use, so a revoked grant stops the sector at once.
+ */
+export async function sectorUses(
+  db: Db | Tx,
+  sector: Pick<SectorRow, "id" | "workspaceId">,
+  kind: "credential" | "runner",
+  resourceId: string,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: sectorGrants.id })
+    .from(sectorGrants)
+    .where(
+      and(
+        eq(sectorGrants.workspaceId, sector.workspaceId),
+        eq(sectorGrants.sectorId, sector.id),
+        eq(sectorGrants.resourceKind, kind),
+        eq(sectorGrants.resourceId, resourceId),
+        isNull(sectorGrants.revokedAt),
+        inArray(sectorGrants.mode, ["use", "write"]),
+      ),
+    )
+    .limit(1);
+  return row !== undefined;
+}
+
 // ---- Budget port ----
 
 /**
