@@ -127,12 +127,12 @@ function clearCatchUp(s: Stream) {
 
 /** Who has the control now: the person of the active intervention. */
 async function controllerOf(db: Db, agentId: string, now: Date): Promise<string | null> {
-  const h = await openIntervention(db, agentId, now);
+  const h = await openIntervention(db, agentId, null, now);
   return h?.status === "active" ? h.controllingUserId : null;
 }
 
 async function status(deps: AppDeps, agentId: string) {
-  const h = await openIntervention(deps.db, agentId, deps.now());
+  const h = await openIntervention(deps.db, agentId, null, deps.now());
   return {
     type: "live_view.status",
     agentId,
@@ -234,7 +234,12 @@ export async function refreshStream(deps: AppDeps, agentId: string) {
   s.frames = bucket(frameBurst(fps), deps.now().getTime());
   const [agent] = await deps.db.select({ handle: agents.handle }).from(agents).where(eq(agents.id, agentId));
   try {
-    const policy = await policyFor(deps, agentId, s.runnerId, fps === CONTROL_FPS ? "person" : "agent");
+    const policy = await policyFor(
+      deps,
+      { workspaceId: s.workspaceId, agentId, sectorId: null },
+      s.runnerId,
+      fps === CONTROL_FPS ? "person" : "agent",
+    );
     await deps.runners.call(
       s.runnerId,
       "live_view.start",
@@ -256,7 +261,7 @@ export async function liveViewInput(
 ) {
   const s = streams.get(agentId);
   if (!s?.watchers.has(ws)) return send(ws, { type: "error", code: "not_watching", agentId });
-  const intervention = await openIntervention(deps.db, agentId, deps.now());
+  const intervention = await openIntervention(deps.db, agentId, null, deps.now());
   if (
     intervention?.status !== "active" ||
     intervention.controllingUserId !== ws.data.userId ||

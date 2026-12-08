@@ -9,6 +9,7 @@ import { newId } from "@vanr/engine/ids";
 import { DOMAIN_RE, type NetworkPolicyFrame } from "@vanr/engine/runner-protocol";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { inScope } from "./sector-scope";
 
 const { sandboxPolicies, networkRequests, messages } = schema;
 
@@ -17,11 +18,15 @@ export type NetworkRequestRow = typeof networkRequests.$inferSelect;
 /** New requests per command: the rest of the blocked hosts only shows in the tool result. */
 const FRESH_MAX = 5;
 
+/**
+ * The domains a command reaches: the workspace's, plus the ones allowed in the same scope (the sector's own
+ * requests in a sector, the agent's own outside one). A domain allowed for one sector opens nothing for another.
+ */
 export async function networkPolicyFor(
   deps: AppDeps,
-  workspaceId: string,
-  agentId: string,
+  scope: { workspaceId: string; agentId: string; sectorId: string | null },
 ): Promise<NetworkPolicyFrame> {
+  const { workspaceId, agentId, sectorId } = scope;
   const [s] = await deps.db
     .select({ network: sandboxPolicies.network, permittedDomains: sandboxPolicies.permittedDomains })
     .from(sandboxPolicies)
@@ -31,7 +36,13 @@ export async function networkPolicyFor(
   const allowed = await deps.db
     .select({ domain: networkRequests.domain })
     .from(networkRequests)
-    .where(and(eq(networkRequests.agentId, agentId), eq(networkRequests.status, "allowed")));
+    .where(
+      and(
+        eq(networkRequests.agentId, agentId),
+        inScope(networkRequests.sectorId, sectorId),
+        eq(networkRequests.status, "allowed"),
+      ),
+    );
   const domains = [...new Set([...(s?.permittedDomains ?? []), ...allowed.map((a) => a.domain)])]
     .filter((d) => DOMAIN_RE.test(d))
     .slice(0, 300);
@@ -77,6 +88,8 @@ export async function recordBlocked(
   input: {
     workspaceId: string;
     agentId: string;
+    /** The sector the command ran for; null for the agent's own. */
+    sectorId: string | null;
     hosts: readonly string[];
     context: string;
     channelId?: string | null;
@@ -98,6 +111,7 @@ export async function recordBlocked(
     .where(
       and(
         eq(networkRequests.agentId, input.agentId),
+        inScope(networkRequests.sectorId, input.sectorId),
         inArray(networkRequests.domain, [...domains]),
         inArray(networkRequests.status, ["pending", "allowed", "denied"]),
       ),
@@ -113,13 +127,14 @@ export async function recordBlocked(
       out.other.push(domain);
       continue;
     }
-    // The unique index (agent, domain) over pending and allowed rows holds two commands at the same time.
+    // The unique index (agent, sector, domain) over pending and allowed rows holds two commands at the same time.
     const [row] = await deps.db
       .insert(networkRequests)
       .values({
         id: newId("nr"),
         workspaceId: input.workspaceId,
         agentId: input.agentId,
+        sectorId: input.sectorId,
         domain,
         context: input.context.slice(0, 2000),
         channelId: input.channelId ?? null,

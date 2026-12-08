@@ -46,7 +46,12 @@ export async function mintSession(server: string, credential: string) {
 export async function connectProtocolRunner(
   server: string,
   session: string,
-  opts: { browser?: boolean; answer?: (req: Request) => Answer | Promise<Answer> } = {},
+  opts: {
+    browser?: boolean;
+    /** More features to announce (the browser guard comes with `browser`). */
+    features?: string[];
+    answer?: (req: Request) => Answer | Promise<Answer>;
+  } = {},
 ): Promise<ProtocolRunner> {
   const frames: ServerFrame[] = [];
   const invalid: unknown[] = [];
@@ -120,7 +125,7 @@ export async function connectProtocolRunner(
     executors: [],
     cli: {},
     jobs: [],
-    features: browser ? [BROWSER_GUARD_FEATURE] : [],
+    features: [...(browser ? [BROWSER_GUARD_FEATURE] : []), ...(opts.features ?? [])],
     sandbox: { state: "off", engine: null, reason: null },
   };
   send(hello);

@@ -22,6 +22,7 @@ import { and, desc, eq, gt, inArray, lt, or } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import { readableSteps } from "../run-access";
+import { authorizeSectorScope, inScope, sectorPolicyOf } from "./sector-scope";
 
 const { agents, browserPolicies, browserInterventions, browserLogEntries } = schema;
 
@@ -55,14 +56,18 @@ export function toBrowserSettings(row: BrowserSettingsRow | undefined): AgentBro
   };
 }
 
-/** The agent's open browser request (at most one). */
-export async function openIntervention(db: Db, agentId: string, now = new Date()) {
+/**
+ * The agent's open browser request in one scope (at most one): a sector's browser on the runner is its own, so a
+ * sector's request never stands for the agent's own browser or another sector's.
+ */
+export async function openIntervention(db: Db, agentId: string, sectorId: string | null, now = new Date()) {
   const [h] = await db
     .select()
     .from(browserInterventions)
     .where(
       and(
         eq(browserInterventions.agentId, agentId),
+        inScope(browserInterventions.sectorId, sectorId),
         gt(browserInterventions.expiresAt, now),
         inArray(browserInterventions.status, ["pending", "active"]),
       ),
@@ -70,19 +75,37 @@ export async function openIntervention(db: Db, agentId: string, now = new Date()
   return h ?? null;
 }
 
-/** Who drives the browser now: the person who took over (active request) or the agent. */
-export async function driverOf(db: Db, agentId: string, now = new Date()): Promise<BrowserDriver> {
-  return (await openIntervention(db, agentId, now))?.status === "active" ? "person" : "agent";
+/** Who drives the scope's browser now: the person who took over (active request) or the agent. */
+export async function driverOf(
+  db: Db,
+  agentId: string,
+  sectorId: string | null,
+  now = new Date(),
+): Promise<BrowserDriver> {
+  return (await openIntervention(db, agentId, sectorId, now))?.status === "active" ? "person" : "agent";
 }
 
-/** The agent's policy on runner `runnerId`. A private range only holds on the runner where it was allowed. */
+/**
+ * The browser policy on runner `runnerId`. In a sector, the sector's own rules (`policy.browser`; missing means the
+ * default level and no site), never the agent's lists or private ranges. Outside a sector, the agent's; a private
+ * range only holds on the runner where it was allowed.
+ */
 export async function policyFor(
   deps: Pick<AppDeps, "db">,
-  agentId: string,
+  scope: { workspaceId: string; agentId: string; sectorId: string | null },
   runnerId: string,
   driver: BrowserDriver,
 ): Promise<BrowserPolicy> {
-  const row = await browserSettingsOf(deps.db, agentId);
+  if (scope.sectorId !== null) {
+    const { browser } = await sectorPolicyOf(deps.db, scope.workspaceId, scope.sectorId);
+    return {
+      driver,
+      level: browser?.level ?? DEFAULT_BROWSER_LEVEL,
+      sites: browser?.sites ?? [],
+      privateRanges: [],
+    };
+  }
+  const row = await browserSettingsOf(deps.db, scope.agentId);
   return {
     driver,
     level: levelOf(row),
@@ -92,29 +115,40 @@ export async function policyFor(
 }
 
 /**
- * Sends the current policy to the agent's open Chrome: the driver changed or the lists changed. With no
- * runner online, nothing (the next operation already carries the new policy).
+ * Sends the current policy to the scope's open Chrome (the agent's own, or a sector's): the driver changed or the
+ * lists changed. With no runner online, or a sector the agent may no longer work for there, nothing (the next
+ * operation already carries the new policy, or is refused).
  */
-export async function pushPolicy(deps: AppDeps, agentId: string) {
+export async function pushPolicy(deps: AppDeps, agentId: string, sectorId: string | null = null) {
   const [agent] = await deps.db
-    .select({ handle: agents.handle, environmentId: agents.environmentId })
+    .select({ handle: agents.handle, environmentId: agents.environmentId, workspaceId: agents.workspaceId })
     .from(agents)
     .where(eq(agents.id, agentId));
   if (!agent?.environmentId || !deps.runners.isOnline(agent.environmentId)) return;
+  const runnerId = agent.environmentId;
+  const sector =
+    sectorId === null
+      ? null
+      : await authorizeSectorScope(deps.db, { workspaceId: agent.workspaceId, sectorId, agentId, runnerId });
+  if (sector && !sector.ok) return;
   const policy = await policyFor(
     deps,
-    agentId,
-    agent.environmentId,
-    await driverOf(deps.db, agentId, deps.now()),
+    { workspaceId: agent.workspaceId, agentId, sectorId },
+    runnerId,
+    await driverOf(deps.db, agentId, sectorId, deps.now()),
   );
   await deps.runners
     .call(
-      agent.environmentId,
+      runnerId,
       "browser.policy",
       { policy },
-      { agent: { id: agentId, handle: agent.handle }, timeoutMs: 10_000 },
+      {
+        agent: { id: agentId, handle: agent.handle },
+        timeoutMs: 10_000,
+        ...(sector?.ok ? { sector: sector.scope } : {}),
+      },
     )
-    .catch((err) => log.warn("browser.policy_push_failed", { err, agentId }));
+    .catch((err) => log.warn("browser.policy_push_failed", { err, agentId, sectorId }));
 }
 
 // ---- per-step log ----
@@ -130,6 +164,8 @@ const entryShotKey = (workspaceId: string, agentId: string, entryId: string) =>
 interface StepInput {
   workspaceId: string;
   agentId: string;
+  /** The sector the step ran for; null for the agent's own browser. */
+  sectorId: string | null;
   runnerId: string;
   runId: string | null;
   channelId: string | null;
@@ -165,6 +201,7 @@ export async function recordStep(deps: AppDeps, input: StepInput): Promise<boole
       id,
       workspaceId: input.workspaceId,
       agentId: input.agentId,
+      sectorId: input.sectorId,
       runnerId: input.runnerId,
       runId: input.runId,
       channelId: input.channelId,
@@ -205,14 +242,21 @@ export function toBrowserLogEntry(row: BrowserLogEntryRow): BrowserLogEntry {
 
 export const STEPS_PAGE_MAX = 100;
 
-/** The agent's steps, newest to oldest (`before` = id of the last one on the previous page). */
+/**
+ * The agent's steps in one scope (a sector's browser, or its own with `sectorId` null), newest to oldest (`before` =
+ * id of the last one on the previous page).
+ */
 export async function listSteps(
   db: Db,
   agentId: string,
-  opts: { runId?: string; before?: string; limit: number },
+  opts: { sectorId: string | null; runId?: string; before?: string; limit: number },
   viewer: { workspaceId: string; userId: string },
 ): Promise<BrowserLogEntryRow[]> {
-  const conds = [eq(browserLogEntries.agentId, agentId), readableSteps(db, viewer)];
+  const conds = [
+    eq(browserLogEntries.agentId, agentId),
+    inScope(browserLogEntries.sectorId, opts.sectorId),
+    readableSteps(db, viewer),
+  ];
   if (opts.runId) conds.push(eq(browserLogEntries.runId, opts.runId));
   if (opts.before) {
     const [ref] = await db

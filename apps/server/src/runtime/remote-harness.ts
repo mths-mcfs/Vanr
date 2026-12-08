@@ -133,7 +133,11 @@ export function remoteProvider(
       if (req.signal.aborted) throw canceled();
       // The access is taken before the policy read: a revoke during it still cancels the turn.
       const authorized = deps.runners.authorization(harness.runner.id, input.agent.id);
-      const network = await networkPolicyFor(deps, harness.runner.workspaceId, input.agent.id);
+      const network = await networkPolicyFor(deps, {
+        workspaceId: harness.runner.workspaceId,
+        agentId: input.agent.id,
+        sectorId: null,
+      });
       void deps.runners
         .call<"harness.turn", unknown>(
           harness.runner.id,

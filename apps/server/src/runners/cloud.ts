@@ -269,7 +269,7 @@ async function withCloud<T>(
           : `Your cloud environment used today's ${limits.dailyMinutes} minutes. It works again tomorrow (UTC), or a person can raise the daily limit.`,
       );
     }
-    const network = await networkPolicyFor(deps, workspaceId, agentId);
+    const network = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
     const now = deps.now();
     let id = row.cloudSandboxId;
     let note: string | null = null;

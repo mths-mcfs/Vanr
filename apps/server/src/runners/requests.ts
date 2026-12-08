@@ -252,8 +252,8 @@ export async function publishIntervention(deps: AppDeps, row: InterventionRow) {
       deps.hub.toUser(row.workspaceId, u, { type: "browser_intervention.updated", intervention });
   const groupKey = `intervention:${row.id}`;
   const open = isOpen(row.status);
-  // Who drives changed (took over, handed back, expired): the open Chrome follows the new rule.
-  await pushPolicy(deps, row.agentId);
+  // Who drives changed (took over, handed back, expired): the scope's open Chrome follows the new rule.
+  await pushPolicy(deps, row.agentId, row.sectorId);
   if (!open) {
     controlSessions.get(deps)?.delete(row.id);
     for (const finish of [...(interventionWaiters.get(row.id) ?? [])]) finish(row);
