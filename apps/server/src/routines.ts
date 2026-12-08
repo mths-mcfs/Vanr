@@ -1664,8 +1664,8 @@ async function alertFailure(
   const streak = await failureStreak(deps, routine.id);
   if (!paused && streak !== 1 && streak % 3 !== 0) return;
   const { db } = deps;
-  // The alert comes from the routine's agent: a sector's process routine has none to send it.
-  if (!routine.agentId) return;
+  // A sector's process routine has no agent to write the alert: whoever answers for the sector is told instead.
+  if (!routine.agentId) return alertOverseers(deps, routine, run, streak, paused);
   const [agent] = await db
     .select()
     .from(agents)
@@ -1706,6 +1706,64 @@ async function alertFailure(
   } catch (err) {
     // The agent left the channel (someone changed it): the notification still tells.
     log.warn("routine.alert_failed", { routineId: routine.id, err });
+  }
+}
+
+/**
+ * The failure alert of a routine with no agent: a notification to its sector's leads, or to the workspace's admins
+ * when it has no sector or the sector has no lead. Its creator already has the run's notice (`afterRun`). The
+ * summary can quote the event's text, and both read the sector's work.
+ */
+async function alertOverseers(
+  deps: AppDeps,
+  routine: RoutineRow,
+  run: ExecutionRow,
+  streak: number,
+  paused: boolean,
+) {
+  const { db } = deps;
+  const leads = routine.sectorId
+    ? await db
+        .select({ userId: sectorMembers.userId })
+        .from(sectorMembers)
+        .innerJoin(
+          members,
+          and(eq(members.workspaceId, sectorMembers.workspaceId), eq(members.userId, sectorMembers.userId)),
+        )
+        .where(
+          and(
+            eq(sectorMembers.workspaceId, routine.workspaceId),
+            eq(sectorMembers.sectorId, routine.sectorId),
+            eq(sectorMembers.role, "lead"),
+          ),
+        )
+    : [];
+  const overseers = leads.length
+    ? leads.map((l) => l.userId)
+    : (
+        await db
+          .select({ userId: members.userId, role: members.role })
+          .from(members)
+          .where(eq(members.workspaceId, routine.workspaceId))
+      )
+        .filter((m) => can(m.role, "configure"))
+        .map((m) => m.userId);
+  const summary = (run.summary ?? "").slice(0, 160);
+  const text = paused
+    ? `Failed ${streak} times in a row and paused itself. ${summary}`
+    : streak > 1
+      ? `Failed ${streak} times in a row. ${summary}`
+      : summary;
+  for (const userId of overseers) {
+    if (userId === routine.createdBy) continue;
+    await notify(deps, {
+      workspaceId: routine.workspaceId,
+      userId,
+      kind: "routine_alert",
+      groupKey: `routine:${routine.id}`,
+      source: { routineId: routine.id, label: routine.name },
+      latest: { title: routine.name, text: text.trim().slice(0, 160) },
+    });
   }
 }
 
@@ -2253,10 +2311,15 @@ export async function requireRoutineSector(
     throw forbidden("Only the sector's lead or an admin can attach a routine to it");
 }
 
-/** The process a routine may start: in the workspace, not archived, and of the routine's own sector. */
+/**
+ * The process a routine may start: in the workspace, not archived, one the person reads (an admin, or a member of
+ * its sector), and of the routine's own sector. A process of a sector the person doesn't read answers 404, the same
+ * as one that doesn't exist, before the sector is compared: the 400 would tell a foreign process's sector.
+ */
 export async function requireRoutineProcess(
   db: Db,
   workspaceId: string,
+  userId: string,
   target: ProcessRoutineTarget,
   sectorId: string | null,
 ): Promise<void> {
@@ -2265,6 +2328,7 @@ export async function requireRoutineProcess(
     .from(processes)
     .where(and(eq(processes.workspaceId, workspaceId), eq(processes.id, target.processId)));
   if (!process || process.status === "archived") throw notFound("Process not found");
+  if (!(await readsSector(db, workspaceId, userId, process.sectorId))) throw notFound("Process not found");
   if (process.sectorId !== sectorId)
     throw new HttpError(
       400,
@@ -2292,19 +2356,22 @@ async function execute(
   const { db } = deps;
   // The column's type predates `data`; the row holds a whole `RoutineContext`.
   const context = (run.payload as RoutineContext | null) ?? undefined;
-  // Without an agent (a sector's process routine) there is nobody to run it yet: it fails as an archived one does.
-  const [agent] = row.agentId
-    ? await db
-        .select()
-        .from(agents)
-        .where(and(eq(agents.id, row.agentId), isNull(agents.archivedAt)))
-    : [];
-  if (!agent) return fail("routines.run.agent_gone", "The agent was archived", "agent_gone");
-  // A personal-plan agent only runs the routine of whoever paired its runner (before posting the request).
-  const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;
-  if (planOwner !== null && planOwner !== row.createdBy)
-    return fail("routines.run.personal_plan", `${agent.name} ${PERSONAL_PLAN_TEXT}`, "personal_plan");
   const target = storedTargetOf(row);
+  // A sector's process routine runs with no agent (the process gates its own steps). Any other routine answers
+  // through its agent, and one archived (or none) fails. Only the agent's checks depend on it: the context checks
+  // below hold for every routine.
+  let agent: AgentRow | undefined;
+  if (row.agentId !== null) {
+    [agent] = await db
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, row.agentId), isNull(agents.archivedAt)));
+    if (!agent) return fail("routines.run.agent_gone", "The agent was archived", "agent_gone");
+    // A personal-plan agent only runs the routine of whoever paired its runner (before posting the request).
+    const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;
+    if (planOwner !== null && planOwner !== row.createdBy)
+      return fail("routines.run.personal_plan", `${agent.name} ${PERSONAL_PLAN_TEXT}`, "personal_plan");
+  }
   // A run waiting (queued, retrying) when its routine was pointed elsewhere doesn't carry a private channel's text there.
   if (context?.channelId && !(await contextReaches(db, row, context.channelId)))
     return fail(
@@ -2324,6 +2391,7 @@ async function execute(
       "sector_context",
     );
   if (target.kind === "process") return prepareLaunch(deps, row, run, target, context);
+  if (!agent) return fail("routines.run.agent_gone", "The agent was archived", "agent_gone");
   // A sector's routine runs as its creator only while they still hold the sector, whatever fired it (a held webhook
   // secret, a schedule set before they were demoted).
   if (row.sectorId) {

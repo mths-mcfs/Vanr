@@ -195,14 +195,15 @@ async function processRoutine(opts: {
   createdBy?: string;
   policy?: Partial<typeof DEFAULT_POLICY>;
   active?: boolean;
-  agentId?: string;
+  /** `null`: a sector's process routine with no agent. */
+  agentId?: string | null;
 }): Promise<RoutineRow> {
   return insertRoutine(deps, {
     workspaceId,
     content: {
       name: "Quote every lead",
       prompt: "Start the quote",
-      agentId: opts.agentId ?? agent.id,
+      agentId: opts.agentId === undefined ? agent.id : opts.agentId,
       target: opts.target ?? processTarget({ rowId: "event.payload.rowId" }),
       triggers: opts.triggers,
       policy: { ...DEFAULT_POLICY, ...opts.policy },
@@ -511,19 +512,21 @@ describe("process target", () => {
   });
 
   test("the process must be the workspace's and of the routine's sector", async () => {
-    await requireRoutineProcess(deps.db, workspaceId, processTarget({}), sales);
+    await requireRoutineProcess(deps.db, workspaceId, ana.user.id, processTarget({}), sales);
     await expect(
-      requireRoutineProcess(deps.db, workspaceId, processTarget({}, foreignProcess), sales),
+      requireRoutineProcess(deps.db, workspaceId, ana.user.id, processTarget({}, foreignProcess), sales),
     ).rejects.toMatchObject({
       status: 404,
     });
     await expect(
-      requireRoutineProcess(deps.db, workspaceId, processTarget({}, invoice), sales),
+      requireRoutineProcess(deps.db, workspaceId, ana.user.id, processTarget({}, invoice), sales),
     ).rejects.toMatchObject({
       status: 400,
       code: "routine.process_sector",
     });
-    await expect(requireRoutineProcess(deps.db, workspaceId, processTarget({}), null)).rejects.toMatchObject({
+    await expect(
+      requireRoutineProcess(deps.db, workspaceId, ana.user.id, processTarget({}), null),
+    ).rejects.toMatchObject({
       code: "routine.process_sector",
     });
     // Moving a process routine to another sector than its process's is refused.
@@ -1529,6 +1532,193 @@ describe("an archived sector (S6)", () => {
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 let childWorkflow: ((id: string) => Promise<string>) | null = null;
+
+describe("a sector's process routine with no agent (#287 PR-6)", () => {
+  const base = () => `${ws(workspaceId)}/routines`;
+  const quoteRoutine = (over: Record<string, unknown> = {}) => ({
+    name: "Quote on row",
+    prompt: "Start the quote process.",
+    sectorId: sales,
+    target: { kind: "process", processId: quote, inputMapping: {} },
+    triggers: [{ kind: "webhook" }],
+    ...over,
+  });
+
+  test("created with no agent, it launches on a manual run, a schedule and its webhook, as its creator", async () => {
+    const { calls } = motor();
+    const made = await call(ana, "POST", base(), quoteRoutine({ active: true }));
+    expect(made).toMatchObject({ status: 201, body: { agentId: null, sectorId: sales } });
+    const id = made.body.id as string;
+    expect((await routineRow(id)).agentId).toBeNull();
+
+    expect((await call(ana, "POST", `${base()}/${id}/run`, {})).status).toBe(200);
+    await deps.runtime.settle();
+    expect((await executionsOf(id)).map((r) => [r.trigger, r.status])).toEqual([["manual", "ok"]]);
+
+    const scheduled = await processRoutine({
+      agentId: null,
+      triggers: [{ kind: "schedule", rule: { freq: "hourly", timezone: "UTC" } }],
+    });
+    await deps.db
+      .update(routines)
+      .set({ nextFireAt: new Date(deps.now().getTime() - 1_000) })
+      .where(eq(routines.id, scheduled.id));
+    expect(await dueRoutines(deps)).toBeGreaterThanOrEqual(1);
+    await deps.runtime.settle();
+    expect((await executionsOf(scheduled.id)).find((r) => r.reason !== "missed")).toMatchObject({
+      trigger: "schedule",
+      status: "ok",
+      summaryKey: "routines.run.process",
+    });
+
+    const { secret } = (await call(ana, "POST", `${base()}/${id}/webhook-secret`)).body;
+    const hooked = await postHook((await routineRow(id)).hookId, secret, newId("msg"), '{"rowId":"r9"}');
+    expect(hooked.status).toBe(202);
+    await deps.runtime.settle();
+
+    expect(calls).toHaveLength(3);
+    for (const launch of calls) expect(launch.startedBy).toEqual({ type: "person", id: ana.user.id });
+  });
+
+  test("a run with no agent still fails when the event's channel or sector is out of reach (S5)", async () => {
+    const { calls } = motor();
+    // A private channel's text doesn't go into a process run (the run follows the sector's visibility).
+    const deals = await seedChannel(server, workspaceId, {
+      name: "deals-pr6",
+      visibility: "private",
+      members: [ana],
+    });
+    const hers = await processRoutine({ agentId: null, triggers: [{ kind: "webhook" }] });
+    expect(
+      (await fireRoutine(deps, hers.id, { trigger: "manual", context: { text: "secret", channelId: deals } }))
+        .run,
+    ).toMatchObject({ status: "failed", reason: "private_context" });
+
+    // A sector's event, queued for a creator who then leaves the sector, doesn't run.
+    await inSector(beto, sales, "lead");
+    const his = await processRoutine({ agentId: null, triggers: [onEvent()], createdBy: beto.user.id });
+    const [queued] = await handleDomainEventForRoutines(deps, domainEvent(), { deferStart: true });
+    expect(queued?.routineId).toBe(his.id);
+    if (!queued) throw new Error("no fire");
+    await inSector(beto, sales, null);
+    expect(await startRoutineRun(deps, queued)).toMatchObject({ status: "failed", reason: "sector_context" });
+
+    // A routine moved to another sector doesn't carry the first sector's event either.
+    const moved = await processRoutine({ agentId: null, triggers: [{ kind: "webhook" }] });
+    expect(
+      (await fireRoutine(deps, moved.id, { trigger: "manual", context: { text: "lead", sectorId: finance } }))
+        .run,
+    ).toMatchObject({ status: "failed", reason: "sector_context" });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("its failure alert goes to the sector's leads, or to the admins when the sector has none", async () => {
+    motor(() => ({ ok: false, reason: "not_found" }));
+    const told = async (routineId: string) =>
+      (
+        await deps.db
+          .select({ userId: schema.notifications.userId })
+          .from(schema.notifications)
+          .where(
+            and(
+              eq(schema.notifications.kind, "routine_alert"),
+              eq(schema.notifications.groupKey, `routine:${routineId}`),
+            ),
+          )
+      )
+        .map((n) => n.userId)
+        .sort();
+    await inSector(beto, sales, "lead");
+    const led = await processRoutine({ agentId: null, triggers: [{ kind: "webhook" }] });
+    expect((await fireRoutine(deps, led.id, { trigger: "manual" })).run).toMatchObject({ status: "failed" });
+    expect(await told(led.id)).toEqual([ana.user.id, beto.user.id].sort());
+
+    await inSector(beto, sales, null);
+    const dora = await memberOf(server, workspaceId, "Dora", email("dora"), "admin");
+    try {
+      const unled = await processRoutine({ agentId: null, triggers: [{ kind: "webhook" }] });
+      expect((await fireRoutine(deps, unled.id, { trigger: "manual" })).run).toMatchObject({
+        status: "failed",
+      });
+      expect(await told(unled.id)).toEqual([ana.user.id, dora.user.id].sort());
+    } finally {
+      await deps.db
+        .delete(members)
+        .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, dora.user.id)));
+    }
+  });
+
+  test("any other routine with no agent answers through the Principal Agent; an inbox needs an agent", async () => {
+    const [principal] = await deps.db
+      .select({ id: schema.agents.id })
+      .from(schema.agents)
+      .where(and(eq(schema.agents.workspaceId, workspaceId), eq(schema.agents.isPrimary, true)));
+    if (!principal) throw new Error("no principal");
+    const conversation = {
+      prompt: "Daily digest",
+      target: { kind: "conversation" },
+      trigger: { kind: "webhook" },
+    };
+    const omitted = await call(ana, "POST", base(), conversation);
+    expect(omitted).toMatchObject({ status: 201, body: { agentId: principal.id } });
+    const nulled = await call(ana, "POST", base(), { ...conversation, agentId: null });
+    expect(nulled).toMatchObject({ status: 201, body: { agentId: principal.id } });
+    // Pointed at a process, a routine can drop its agent; pointed back at a conversation, it gets the Principal.
+    const sectorOne = await call(ana, "POST", base(), quoteRoutine({ agentId: agent.id }));
+    expect(sectorOne.body.agentId).toBe(agent.id);
+    const dropped = await call(ana, "PATCH", `${base()}/${sectorOne.body.id}`, { agentId: null });
+    expect(dropped).toMatchObject({ status: 200, body: { agentId: null } });
+    const back = await call(ana, "PATCH", `${base()}/${sectorOne.body.id}`, {
+      target: { kind: "conversation" },
+      sectorId: null,
+    });
+    expect(back).toMatchObject({ status: 200, body: { agentId: principal.id } });
+
+    const inbox = await call(
+      ana,
+      "POST",
+      base(),
+      quoteRoutine({ triggers: [{ kind: "email", accountId: "acc_x", folder: "INBOX" }] }),
+    );
+    expect(inbox).toMatchObject({ status: 400, body: { error: { code: "routine.email_no_agent" } } });
+    // With no agent, its triggers are still checked.
+    const past = await call(
+      ana,
+      "POST",
+      base(),
+      quoteRoutine({ triggers: [{ kind: "once", at: "2020-01-01T09:00:00.000Z", timezone: "UTC" }] }),
+    );
+    expect(past).toMatchObject({ status: 400, body: { error: { code: "rule.past" } } });
+  });
+
+  test("a process of a sector the person doesn't read is not found, whatever sector they pass (#286)", async () => {
+    await inSector(beto, finance, "lead");
+    // Beto leads finance only: sales' Quote process doesn't exist for him, even naming the sector he leads.
+    await expect(
+      requireRoutineProcess(deps.db, workspaceId, beto.user.id, processTarget({}), finance),
+    ).rejects.toMatchObject({ status: 404 });
+    const probe = await call(beto, "POST", base(), quoteRoutine({ sectorId: finance }));
+    expect(probe.status).toBe(404);
+    expect(JSON.stringify(probe.body)).not.toContain(sales);
+    const his = await call(
+      beto,
+      "POST",
+      base(),
+      quoteRoutine({ sectorId: finance, target: { kind: "process", processId: invoice, inputMapping: {} } }),
+    );
+    expect(his).toMatchObject({ status: 201, body: { agentId: null, sectorId: finance } });
+    const repointed = await call(beto, "PATCH", `${base()}/${his.body.id}`, {
+      target: { kind: "process", processId: quote, inputMapping: {} },
+    });
+    expect(repointed.status).toBe(404);
+    expect(JSON.stringify(repointed.body)).not.toContain(sales);
+    // Once he reads sales, the same request is the plain sector mismatch.
+    await inSector(beto, sales, "member");
+    await expect(
+      requireRoutineProcess(deps.db, workspaceId, beto.user.id, processTarget({}), finance),
+    ).rejects.toMatchObject({ status: 400, code: "routine.process_sector" });
+  });
+});
 
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("process routines on Postgres with DBOS (S7)"), () => {
   let pg: RunningServer;
