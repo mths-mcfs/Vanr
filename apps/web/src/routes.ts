@@ -134,6 +134,9 @@ export const ROUTES = {
   dmAgent: inWorkspace("/dm/agent/$agentId", "chat"),
   threads: inWorkspace("/threads", "chat"),
   thread: inWorkspace("/threads/$threadId", "chat"),
+  // The Principal Agent: a starter view, and each of its threads.
+  principal: inWorkspace("/agent", "chat"),
+  principalThread: inWorkspace("/agent/$threadId", "chat"),
 
   // Desk.
   desk: inWorkspace("/desk", "desk"),
@@ -213,6 +216,7 @@ export const SETTINGS_SECTIONS = {
   profile: "shell",
   members: "shell",
   storage: "shell",
+  agent: "agents",
   runners: "agents",
   connectors: "control",
   "data-sources": "control",

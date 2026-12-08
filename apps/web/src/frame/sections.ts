@@ -1,7 +1,8 @@
-// The eight places of the rail and the areas under each one. Home, Desk and Agents are areas
-// themselves; the others gather a few, which the list column links to. Decisions and Sectors come
-// right after Home: the queue of what waits on a person and the parts of the business are where work
-// is run from, and chat is where the exceptions are talked through.
+// The nine places of the rail and the areas under each one. Home, the Principal Agent, Desk and
+// Agents are areas themselves; the others gather a few, which the list column links to. The
+// Principal Agent comes right after Home: it is where the workspace is set up and asked about.
+// Decisions and Sectors follow: the queue of what waits on a person and the parts of the business
+// are where work is run from, and chat is where the exceptions are talked through.
 import {
   Blocks,
   BookOpen,
@@ -12,11 +13,13 @@ import {
   type LucideIcon,
   MessageCircle,
   Scale,
+  Sparkles,
 } from "lucide-react";
 import type { RouteId } from "../routes.ts";
 
 type AreaRoute =
   | "home"
+  | "principal"
   | "notifications"
   | "decisions"
   | "approvals"
@@ -35,7 +38,16 @@ type AreaRoute =
   | "debates"
   | "agents";
 
-export type SectionId = "home" | "decisions" | "sectors" | "chat" | "desk" | "agents" | "work" | "knowledge";
+export type SectionId =
+  | "home"
+  | "agent"
+  | "decisions"
+  | "sectors"
+  | "chat"
+  | "desk"
+  | "agents"
+  | "work"
+  | "knowledge";
 
 type Section = {
   readonly id: SectionId;
@@ -55,6 +67,13 @@ export const SECTIONS: readonly Section[] = [
     route: "home",
     areas: ["notifications"],
     inside: ["home", "notificationSettings", "search"],
+  },
+  {
+    id: "agent",
+    icon: Sparkles,
+    route: "principal",
+    areas: [],
+    inside: ["principal", "principalThread"],
   },
   {
     id: "decisions",

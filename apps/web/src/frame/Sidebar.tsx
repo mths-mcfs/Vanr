@@ -5,8 +5,8 @@ import type { Me, WorkspaceSummary } from "@vanr/contract";
 import { Button, Icon } from "@vanr/ui";
 import { Plus, Search } from "lucide-react";
 import { type ComponentType, Suspense, use } from "react";
-import { loadSidebarChannels } from "../app/areas.ts";
-import { AppLink } from "../app/navigation.tsx";
+import { loadSidebarSlot, type SidebarSlot } from "../app/areas.ts";
+import { AppLink, useGo } from "../app/navigation.tsx";
 import { useMessages } from "../i18n/react.tsx";
 import { useCurrentRouteId } from "./hooks.ts";
 import { Rail } from "./Rail.tsx";
@@ -30,15 +30,18 @@ export type SidebarProps = {
   focusContent: () => void;
 };
 
-// One promise for the life of the page, so `use` sees a stable value.
-let sidebarChannelsPromise: Promise<ComponentType | undefined> | undefined;
+// One promise per slot for the life of the page, so `use` sees a stable value.
+const slots = new Map<SidebarSlot, Promise<ComponentType | undefined>>();
 
-/** The chat area's channel list, once chat has built one; until then, a plain statement. */
-function SidebarChannels() {
-  const t = useMessages("shell");
-  sidebarChannelsPromise ??= loadSidebarChannels();
-  const List = use(sidebarChannelsPromise);
-  return List === undefined ? <p className="side__quiet">{t("channels.reserved")}</p> : <List />;
+/** A list the chat area fills, once chat has built it; until then, a plain statement. */
+function ChatSlot({ slot, reserved }: { slot: SidebarSlot; reserved: string }) {
+  let pending = slots.get(slot);
+  if (pending === undefined) {
+    pending = loadSidebarSlot(slot);
+    slots.set(slot, pending);
+  }
+  const List = use(pending);
+  return List === undefined ? <p className="side__quiet">{reserved}</p> : <List />;
 }
 
 function AreaLink({ area, workspaceId, count: raw }: { area: AreaId; workspaceId: string; count: NavCount }) {
@@ -85,8 +88,11 @@ export function Sidebar({
 }: SidebarProps) {
   const t = useMessages("shell");
   const common = useMessages("common");
+  const go = useGo();
   const workspaceId = workspace.id;
   const section = sectionOf(useCurrentRouteId());
+  // In the Principal Agent's place the list is its threads, and "+" starts a new one.
+  const principal = section?.id === "agent";
   const here = section?.areas ?? [];
   const elsewhere = SECTIONS.flatMap(({ areas }) => areas).filter((area) => !here.includes(area));
   const channels = useApiQuery("listChannels", { workspaceId }).data ?? [];
@@ -136,8 +142,8 @@ export function Sidebar({
             <Button
               variant="ghost"
               icon={<Icon icon={Plus} />}
-              aria-label={t("tabs.new")}
-              onClick={onSearch}
+              aria-label={t(principal ? "threads.new" : "tabs.new")}
+              onClick={principal ? () => void go("principal", { workspaceId }) : onSearch}
             />
           </div>
           <div className="side__scroll">
@@ -163,9 +169,17 @@ export function Sidebar({
             <Suspense fallback={null}>
               <WaitingList workspaceId={workspaceId} />
             </Suspense>
-            <section className="side__band" aria-label={t("channels.title")}>
+            <section
+              key={principal ? "threads" : "channels"}
+              className="side__band"
+              aria-label={t(principal ? "threads.title" : "channels.title")}
+            >
               <Suspense fallback={null}>
-                <SidebarChannels />
+                {principal ? (
+                  <ChatSlot slot="sidebarThreads" reserved={t("threads.reserved")} />
+                ) : (
+                  <ChatSlot slot="sidebarChannels" reserved={t("channels.reserved")} />
+                )}
               </Suspense>
             </section>
             <nav className="side__band" aria-labelledby="side-areas">

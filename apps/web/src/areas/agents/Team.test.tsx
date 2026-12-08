@@ -6,6 +6,11 @@ import { QUERY_RETRIES } from "@vanr/client/react";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
 
 const PATH = "/workspace/workspace_birchwood/agents";
+/** The sample's Principal Agent is Scout; a team without one keeps every agent in its owner's group. */
+const withoutPrincipal = (server = newServer()) => {
+  for (const agent of server.agents) agent.isPrimary = false;
+  return server;
+};
 const rows = (owner: string) =>
   within(screen.getByRole("list", { name: owner }))
     .getAllByRole("listitem")
@@ -13,7 +18,7 @@ const rows = (owner: string) =>
 
 describe("the team", () => {
   test("groups the agents by owner, with what each is doing now", async () => {
-    await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await renderApp({ path: PATH, signedInAs: "usr_ana", server: withoutPrincipal() });
     await screen.findByRole("heading", { level: 1, name: "Agents" });
     expect(screen.getByText("3 agents in this workspace.")).toBeDefined();
     expect(rows("Ana Beatriz Souza's agents")).toEqual([
@@ -151,7 +156,7 @@ describe("the team", () => {
   });
 
   test("an agent with several runs shows the one that started last, whatever order they come in", async () => {
-    const server = newServer();
+    const server = withoutPrincipal();
     const [first] = server.runs;
     if (first === undefined) throw new Error("the sample has a run under way");
     const later = new Date(Date.parse(first.startedAt) + 60_000).toISOString();
@@ -165,7 +170,7 @@ describe("the team", () => {
     ["paused_for_approval", "Paused for approval"],
     ["paused_for_input", "Paused for an answer"],
   ])("an agent whose run is %s is waiting, not at work", async (status, label) => {
-    const server = newServer();
+    const server = withoutPrincipal();
     const [first] = server.runs;
     if (first === undefined) throw new Error("the sample has a run under way");
     first.status = status;
@@ -207,7 +212,7 @@ describe("the team", () => {
   });
 
   test("the Principal Agent stands above the others, as the coordinator, with its ways in", async () => {
-    const server = newServer();
+    const server = withoutPrincipal();
     const tally = server.agents.find((agent) => agent.id === "agt_tally");
     if (tally !== undefined) tally.isPrimary = true;
     await renderApp({ path: PATH, signedInAs: "usr_iris", server });
@@ -232,11 +237,11 @@ describe("the team", () => {
   });
 
   test("with no Principal Agent, whoever may name one is told where; a member is not", async () => {
-    await renderApp({ path: PATH, signedInAs: "usr_jonas" });
+    await renderApp({ path: PATH, signedInAs: "usr_jonas", server: withoutPrincipal() });
     expect(await screen.findByText(/No Principal Agent yet/)).toBeDefined();
     expect(screen.queryByRole("region", { name: "Principal Agent" }) === null).toBe(true);
     cleanup();
-    await renderApp({ path: PATH, signedInAs: "usr_iris" });
+    await renderApp({ path: PATH, signedInAs: "usr_iris", server: withoutPrincipal() });
     await screen.findByRole("list", { name: "Jonas Lind's agents" });
     expect(screen.queryByText(/No Principal Agent yet/) === null).toBe(true);
   });

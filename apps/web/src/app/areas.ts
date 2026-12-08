@@ -12,6 +12,8 @@ export type AreaModule<A extends Area> = {
   readonly screens: AreaScreens<A>;
   /** Chat only: the list of channels and direct messages in the sidebar. */
   readonly sidebarChannels?: ComponentType;
+  /** Chat only: the Principal Agent's threads, in the sidebar while its place is open. */
+  readonly sidebarThreads?: ComponentType;
   /** The settings sections the area fills (see SETTINGS_SECTIONS in src/routes.ts). */
   readonly settings?: { readonly [Section in SettingsSection]?: ComponentType };
 };
@@ -39,9 +41,12 @@ export async function loadScreen(id: RouteId): Promise<ComponentType | undefined
   return screens[id];
 }
 
-/** The chat area's channel list, or undefined while chat has not built one. */
-export async function loadSidebarChannels(): Promise<ComponentType | undefined> {
-  return (await MODULES.chat()).sidebarChannels;
+/** What the chat area fills in the sidebar. */
+export type SidebarSlot = "sidebarChannels" | "sidebarThreads";
+
+/** A list the chat area built for the sidebar, or undefined while chat has not built it. */
+export async function loadSidebarSlot(slot: SidebarSlot): Promise<ComponentType | undefined> {
+  return (await MODULES.chat())[slot];
 }
 
 /** The content an area built for a settings section, or undefined when it has none yet. */
