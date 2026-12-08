@@ -2,7 +2,7 @@
 // asked only while it is needed: for a grant on screen or the kind picked in the form. Only what the
 // server would grant is offered: no revoked credential or runner, the workspace's own connectors next to
 // the catalog's, and each folder a runner shares as `<runnerId>:<path>`, the id the server checks. A data source
-// grant is only named here (it is granted through the API until the sector screens offer it).
+// grant is only named here: the sector screens don't offer one yet.
 import { useApiQuery } from "@vanr/client/react";
 import type { SectorGrantKind, SectorGrantMode } from "@vanr/contract";
 

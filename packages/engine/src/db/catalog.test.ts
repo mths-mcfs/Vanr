@@ -1006,28 +1006,25 @@ describe("the migrations", () => {
         "network_requests_open_uq",
       );
 
-      // Deleting a sector: its runner state goes, its open prompts and interventions only lose the sector, and the
-      // append-only log (no foreign key) is never touched.
+      // Deleting a sector: its runner state and its open prompts and interventions go with it (they never become the
+      // agent's own), the agent's own stay, and the append-only log (no foreign key) is never touched.
       await pg.exec(`
         insert into runner_secrets (id, agent_id, runner_id, name, workspace_id, target, sector_id) values
           ('rs_b', 'ag1', 'rn1', 'TOKEN', 'w1', 'env', 'sec_b');
         insert into network_requests (id, workspace_id, agent_id, domain, sector_id) values
           ('nr_b', 'w1', 'ag1', 'api.example.com', 'sec_b');
         insert into secret_prompts (id, workspace_id, agent_id, runner_id, name, target, public_key, expires_at, sector_id)
-          values ('sp_b', 'w1', 'ag1', 'rn1', 'KEY', 'env', 'pk', now(), 'sec_b');
+          values ('sp_b', 'w1', 'ag1', 'rn1', 'KEY', 'env', 'pk', now(), 'sec_b'),
+            ('sp_own', 'w1', 'ag1', 'rn1', 'KEY', 'env', 'pk', now(), null);
         insert into browser_interventions (id, workspace_id, agent_id, runner_id, kind, expires_at, sector_id)
-          values ('bi_b', 'w1', 'ag1', 'rn1', 'login', now(), 'sec_b');
+          values ('bi_b', 'w1', 'ag1', 'rn1', 'login', now(), 'sec_b'), ('bi_own', 'w1', 'ag1', 'rn1', 'login', now(), null);
         insert into browser_log_entries (id, workspace_id, agent_id, runner_id, tool, action, outcome, at, sector_id)
           values ('bl_b', 'w1', 'ag1', 'rn1', 'browser_click', '{}', 'ok', now(), 'sec_b');`);
       await pg.exec("delete from sectors where id = 'sec_b'");
       expect((await pg.query("select 1 from runner_secrets where id = 'rs_b'")).rows).toHaveLength(0);
       expect((await pg.query("select 1 from network_requests where id = 'nr_b'")).rows).toHaveLength(0);
-      expect((await pg.query("select workspace_id, sector_id from secret_prompts")).rows).toEqual([
-        { workspace_id: "w1", sector_id: null },
-      ]);
-      expect((await pg.query("select workspace_id, sector_id from browser_interventions")).rows).toEqual([
-        { workspace_id: "w1", sector_id: null },
-      ]);
+      expect((await pg.query("select id from secret_prompts")).rows).toEqual([{ id: "sp_own" }]);
+      expect((await pg.query("select id from browser_interventions")).rows).toEqual([{ id: "bi_own" }]);
       expect((await pg.query("select sector_id from browser_log_entries")).rows).toEqual([
         { sector_id: "sec_b" },
       ]);

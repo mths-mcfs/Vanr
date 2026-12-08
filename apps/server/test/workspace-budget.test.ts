@@ -3,6 +3,7 @@
 // of the workspace, agents' included) reaches it. The usage report shows what they cost to whoever has view_usage.
 // The test server answers through the test model, which costs nothing; these calls take the paid path instead.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import { and, eq, isNull } from "drizzle-orm";
@@ -322,6 +323,56 @@ describe("the workspace's month budget", () => {
       const spent = await budget();
       expect([spent.countedUsd, spent.exhausted]).toEqual([0.3, true]);
       await expect(askSources(paid, me, "where is the onboarding checklist?")).rejects.toMatchObject(refused);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a sector's own run (no agent) counts once in the report and stays out of the per-agent usage",
+    async () => {
+      const { ana, workspaceId } = await team(20);
+      const at = server.deps.now();
+      await server.deps.db
+        .insert(schema.sectors)
+        .values({ id: `sec_${n}`, workspaceId, name: "Ops", slug: "ops" });
+      // The run carries its cost and the ledger has the same call with no agent: the report reads it from the ledger.
+      await server.deps.db.insert(schema.runs).values({
+        id: `run_sector_${n}`,
+        workspaceId,
+        agentId: null,
+        sectorId: `sec_${n}`,
+        model: "claude-haiku-5-5",
+        status: "done",
+        costUsd: 0.5,
+        createdAt: at,
+      });
+      await server.deps.ledger.record(
+        {
+          workspaceId,
+          agentId: null,
+          userId: null,
+          runId: `run_sector_${n}`,
+          source: "embedding",
+          model: "voyage-4",
+          usage: { inputTokens: 10_000_000, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+          at,
+        },
+        [],
+      );
+      const report = (await call(ana, "GET", `${ws(workspaceId)}/usage/report`)).body;
+      const ledgerUsd = (report.perKind as { kind: string; costUsd: number }[])
+        .filter((k) => k.kind !== "model")
+        .reduce((sum, k) => sum + k.costUsd, 0);
+      expect(ledgerUsd).toBeGreaterThan(0);
+      expect(report.perKind.map((k: { kind: string }) => k.kind)).not.toContain("model");
+      expect(report.spendUsd).toBeCloseTo(ledgerUsd, 9);
+      // The per-agent usage never names a null agent, and the client's decoder reads it.
+      expect((await call(ana, "GET", `${ws(workspaceId)}/usage`)).body.usage).toEqual([]);
+      const client = createClient({
+        baseUrl: ana.browser.base,
+        fetch: (url, init) => ana.browser.fetch(url, init),
+      });
+      expect(await client.api.getUsage({ workspaceId })).toEqual([]);
     },
     SERVER_TEST_MS,
   );

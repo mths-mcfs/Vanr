@@ -35,7 +35,7 @@ import { ANSWER_MODES } from "@vanr/engine/reply-rule";
 import { keyPreview } from "@vanr/engine/seal";
 import { HANDLE_RE } from "@vanr/engine/text";
 import { activitiesFromSteps, planFromSteps, type StoredStep } from "@vanr/engine/work-state";
-import { and, asc, desc, eq, gte, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { type InstructionVersionRow, initialInstructions, writeInstructions } from "../agent-memory";
@@ -1048,12 +1048,18 @@ export function registerAgents(app: Hono<AppEnv>) {
       .where(
         and(
           eq(runs.workspaceId, me.workspaceId),
+          // Per agent: a sector's own run (no agent) is not an agent's spend.
+          isNotNull(runs.agentId),
           gte(runs.createdAt, monthStart(now())),
           outsideAnonymousDebate(),
         ),
       )
       .groupBy(runs.agentId);
-    return c.json({ usage: rows.map((r) => ({ agentId: r.agentId, costUsd: Number(r.cost) })) });
+    return c.json({
+      usage: rows.flatMap((r) =>
+        r.agentId === null ? [] : [{ agentId: r.agentId, costUsd: Number(r.cost) }],
+      ),
+    });
   });
 
   // The instructions' timeline: each version with author, reason and source (edit, proposal, restore).

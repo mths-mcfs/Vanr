@@ -13,7 +13,7 @@ import {
 import { type Db, schema } from "@vanr/engine/db";
 import { findModel } from "@vanr/engine/models/catalog";
 import type { BudgetScope } from "@vanr/engine/usage";
-import { and, count, eq, gte, inArray, isNull, ne, notInArray, or, sql, sum } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNotNull, isNull, ne, notInArray, or, sql, sum } from "drizzle-orm";
 import type { Hono } from "hono";
 import { readableChannelsSql } from "./channels";
 import type { AppEnv, WorkspaceMember } from "./context";
@@ -320,9 +320,21 @@ export async function usageSince(db: Db, workspaceId: string, since: Date) {
   const rows = await db
     .select({ agentId: runs.agentId, calls: count(), cost: sum(runs.costUsd) })
     .from(runs)
-    .where(and(eq(runs.workspaceId, workspaceId), gte(runs.createdAt, since), outsideAnonymousDebate()))
+    .where(
+      and(
+        eq(runs.workspaceId, workspaceId),
+        // A sector's own run (no agent) is in the ledger already (`workspaceCallsSince`): counting it here too
+        // would count it twice.
+        isNotNull(runs.agentId),
+        gte(runs.createdAt, since),
+        outsideAnonymousDebate(),
+      ),
+    )
     .groupBy(runs.agentId);
-  return new Map(rows.map((r) => [r.agentId, { calls: r.calls, costUsd: Number(r.cost ?? 0) }]));
+  const out = new Map<string, { calls: number; costUsd: number }>();
+  for (const r of rows)
+    if (r.agentId !== null) out.set(r.agentId, { calls: r.calls, costUsd: Number(r.cost ?? 0) });
+  return out;
 }
 
 /**

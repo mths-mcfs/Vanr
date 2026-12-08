@@ -115,7 +115,7 @@ export default {
   "delete.done": "{name} deleted",
   "delete.hasHistory.title": "This sector has history",
   "delete.hasHistory.body":
-    "It already ran work, spent or decided something, so it can't be deleted. Archive it to keep that history.",
+    "It already has routines, ran work, spent or decided something, so it can't be deleted. Archive it to keep that history.",
 
   "processes.intro": "The sector's repeatable work, step by step. New runs start with the published version.",
   "processes.all": "All processes",
@@ -236,7 +236,8 @@ export default {
   "grants.kind.runner": "Runner",
   "grants.kind.runner_folder": "Runner folder",
 
-  "error.sector.has_history": "This sector has history, so it can't be deleted. Archive it instead.",
+  "error.sector.has_history":
+    "This sector has history or routines, so it can't be deleted. Archive it instead.",
   "error.sector.slug_taken": "Another sector already uses this name. Pick another.",
   "error.sector.archived": "This sector is archived, so it takes no more changes.",
   "error.sector.in_use": "Work of this sector is running right now. Archive it, or try again in a moment.",

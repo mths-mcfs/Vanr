@@ -20,10 +20,10 @@ ALTER TABLE "secret_prompts" ADD COLUMN "sector_id" text;--> statement-breakpoin
 ALTER TABLE "sector_grants" ADD COLUMN "policy_json" jsonb DEFAULT '{}'::jsonb NOT NULL;--> statement-breakpoint
 ALTER TABLE "sectors" ADD COLUMN "execution_profile_json" jsonb DEFAULT '{}'::jsonb NOT NULL;--> statement-breakpoint
 ALTER TABLE "integration_usage" ADD CONSTRAINT "integration_usage_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "browser_interventions" ADD CONSTRAINT "browser_interventions_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "browser_interventions" ADD CONSTRAINT "browser_interventions_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "network_requests" ADD CONSTRAINT "network_requests_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "runner_secrets" ADD CONSTRAINT "runner_secrets_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "secret_prompts" ADD CONSTRAINT "secret_prompts_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "secret_prompts" ADD CONSTRAINT "secret_prompts_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "routines" ADD CONSTRAINT "routines_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "integration_usage_sector_idx" ON "integration_usage" USING btree ("sector_id","resource_id","kind","at") WHERE sector_id is not null;--> statement-breakpoint
 CREATE INDEX "browser_log_entries_sector_idx" ON "browser_log_entries" USING btree ("sector_id","at") WHERE sector_id is not null;--> statement-breakpoint

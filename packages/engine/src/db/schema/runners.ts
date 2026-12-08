@@ -376,7 +376,7 @@ export const secretPrompts = pgTable(
       name: "secret_prompts_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
-    }).onDelete("set null"),
+    }).onDelete("cascade"),
   ],
 );
 
@@ -458,7 +458,7 @@ export const browserInterventions = pgTable(
       name: "browser_interventions_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
-    }).onDelete("set null"),
+    }).onDelete("cascade"),
   ],
 );
 

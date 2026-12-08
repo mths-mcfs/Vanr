@@ -8,9 +8,9 @@
 //
 // Deleting: the ledger, the wiki, memories, runs, routines, integration usage, gate decisions, domain events,
 // decisions and process runs keep their sector (`ON DELETE RESTRICT`), and so do its processes and a model call in
-// flight, so a sector with any of that is archived, never deleted. One without deletes cleanly: its members, grants
-// and runner secrets and network requests go with it, and the channels, bases, approvals, desk bridges, secret
-// prompts and browser interventions that pointed at it keep their workspace and lose only the sector. An archived
+// flight, so a sector with any of that is archived, never deleted. One without deletes cleanly: its members, grants,
+// runner secrets, network requests, secret prompts and browser interventions go with it, and the channels, bases,
+// approvals and desk bridges that pointed at it keep their workspace and lose only the sector. An archived
 // sector takes no more edits, members or grants; removing a member or revoking a grant still works.
 import type {
   CredentialCandidate,
@@ -138,7 +138,7 @@ const archived = () => conflict("sector.archived", "The sector is archived");
 const hasHistory = () =>
   conflict(
     "sector.has_history",
-    "This sector has history (spend, runs, processes, pages, memories or decisions): archive it instead",
+    "This sector has history (spend, runs, routines, processes, pages, memories or decisions): archive it instead",
   );
 
 /**

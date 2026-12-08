@@ -514,7 +514,7 @@ export function draftOf(row: Pick<RoutineRow, "draft">): StoredDraft | null {
   return {
     name: String(d.name ?? ""),
     prompt: d.prompt,
-    agentId: String(d.agentId ?? ""),
+    agentId: typeof d.agentId === "string" && d.agentId !== "" ? d.agentId : null,
     target: target.data,
     triggers: triggers.data,
     policy: policyOf({ policy: (d.policy ?? {}) as Record<string, unknown> }),

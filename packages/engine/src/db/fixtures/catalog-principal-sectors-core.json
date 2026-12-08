@@ -110,7 +110,7 @@
       "table": "browser_interventions",
       "name": "browser_interventions_sector_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
     },
     {
       "table": "debates",
@@ -182,7 +182,7 @@
       "table": "secret_prompts",
       "name": "secret_prompts_sector_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
     },
     {
       "table": "sector_grants",
