@@ -219,7 +219,7 @@ export const triggerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("webhook") }),
 ]) satisfies z.ZodType<RoutineTrigger>;
 
-export const targetSchema = z.discriminatedUnion("kind", [
+const baseTargetSchemas = [
   z.object({ kind: z.literal("channel"), channelId: z.string().min(1) }),
   z.object({ kind: z.literal("dm") }),
   z.object({ kind: z.literal("file") }),
@@ -229,7 +229,7 @@ export const targetSchema = z.discriminatedUnion("kind", [
     roundLimit: z.number().int().min(1).max(10),
   }),
   z.object({ kind: z.literal("conversation") }),
-]) satisfies z.ZodType<RoutineTarget>;
+] as const;
 
 /** Path segments that would reach an object's prototype: never read, never written. */
 export const FORBIDDEN_SEGMENTS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
@@ -272,23 +272,19 @@ export const processTargetSchema = z
   })
   .strict() satisfies z.ZodType<ProcessRoutineTarget>;
 
-/**
- * A routine's target as it is stored and run: the contract's union plus the process target, which joins
- * `RoutineTarget` in C0 together with every caller that switches on it (P2). Until then no route writes one, and
- * `targetOf` keeps reading the narrower union for the callers outside this module.
- */
-export type StoredTarget = RoutineTarget | ProcessRoutineTarget;
-export type StoredContent = Omit<RoutineContent, "target"> & { target: StoredTarget };
-export type StoredDraft = Omit<RoutineDraft, "target"> & { target: StoredTarget };
+export const targetSchema = z.discriminatedUnion("kind", [
+  ...baseTargetSchemas,
+  processTargetSchema,
+]) satisfies z.ZodType<RoutineTarget>;
 
-export const storedTargetSchema = z.union([targetSchema, processTargetSchema]);
+/** A routine's target as it is stored and run (matches the widened contract union). */
+export type StoredTarget = RoutineTarget;
+export type StoredContent = RoutineContent;
+export type StoredDraft = RoutineDraft;
 
-/**
- * The value as the contract's types carry it. A process target goes out as it is stored, under the narrower type,
- * until C0 widens the union (P2); nothing writes one before that.
- */
-const contractView = <T extends { target: StoredTarget }>(v: T) =>
-  v as unknown as Omit<T, "target"> & { target: RoutineTarget };
+export const storedTargetSchema = targetSchema;
+
+const contractView = <T extends { target: StoredTarget }>(v: T): T => v;
 
 /** Only one per routine (`nextFireAt` is its). */
 export const isTimed = (t: RoutineTrigger): t is Extract<RoutineTrigger, { kind: "schedule" | "once" }> =>
@@ -343,18 +339,16 @@ export const emailTrigger = (list: RoutineTrigger[]) =>
   list.find((t): t is Extract<RoutineTrigger, { kind: "email" }> => t.kind === "email") ?? null;
 export const hasWebhook = (list: RoutineTrigger[]) => list.some((t) => t.kind === "webhook");
 
-/** The saved target, read through its schema (the contract's union: a process target is invalid here, see P2). */
+/** The saved target, read through its schema. */
 export function targetOf(row: Pick<RoutineRow, "id" | "target">): RoutineTarget {
   const parsed = targetSchema.safeParse(row.target);
   if (!parsed.success) throw new Error(`routine ${row.id} has an invalid target`);
   return parsed.data;
 }
 
-/** The saved target with the process target too: what this module runs. */
+/** Alias kept for callers within this module. */
 export function storedTargetOf(row: Pick<RoutineRow, "id" | "target">): StoredTarget {
-  const parsed = storedTargetSchema.safeParse(row.target);
-  if (!parsed.success) throw new Error(`routine ${row.id} has an invalid target`);
-  return parsed.data;
+  return targetOf(row);
 }
 
 /**

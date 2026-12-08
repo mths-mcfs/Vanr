@@ -531,6 +531,34 @@ describe("process target", () => {
     const moved = await call(ana, "PATCH", `${ws(workspaceId)}/routines/${row.id}`, { sectorId: finance });
     expect(moved).toMatchObject({ status: 400, body: { error: { code: "routine.process_sector" } } });
     expect((await routineRow(row.id)).sectorId).toBe(sales);
+
+    // Creating a process routine through the HTTP route requires matching sectorId and accepts valid inputMapping.
+    const created = await call(ana, "POST", `${ws(workspaceId)}/routines`, {
+      name: "Quote on row",
+      agentId: agent.id,
+      prompt: "Start the quote process.",
+      sectorId: sales,
+      target: { kind: "process", processId: quote, inputMapping: { rowId: "event.subjectId" } },
+      triggers: [{ kind: "event", event: "base.row_created" }],
+      active: false,
+    });
+    expect(created).toMatchObject({
+      status: 201,
+      body: {
+        name: "Quote on row",
+        sectorId: sales,
+        target: { kind: "process", processId: quote, inputMapping: { rowId: "event.subjectId" } },
+      },
+    });
+    const wrongSector = await call(ana, "POST", `${ws(workspaceId)}/routines`, {
+      name: "Wrong sector",
+      agentId: agent.id,
+      prompt: "Start the quote process.",
+      sectorId: finance,
+      target: { kind: "process", processId: quote, inputMapping: {} },
+      triggers: [{ kind: "event", event: "base.row_created" }],
+    });
+    expect(wrongSector).toMatchObject({ status: 400, body: { error: { code: "routine.process_sector" } } });
   });
 
   test("a process routine is seen by its sector's members and the admins, not by everyone", async () => {
