@@ -1,0 +1,92 @@
+// The command policy of a sector's runner execution is the sector's own (`policy.commands`), never the agent's;
+// outside a sector it is the agent's. The workspace that requires approval still holds over both.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { judgeCommand } from "@vanr/engine/command-policy";
+import { type OpenDb, openDb, schema } from "@vanr/engine/db";
+import { createWorkspace } from "../members";
+import { approvalPolicyFor } from "./approval";
+
+let opened: OpenDb;
+let workspaceId = "";
+const agentId = "agt_cmd";
+const A = "sec_a";
+const B = "sec_b";
+beforeAll(async () => {
+  opened = await openDb({ kind: "pglite", dataDir: null });
+  await opened.db.insert(schema.users).values({ id: "u1", name: "Ana", email: "u1@example.com" });
+  workspaceId = (
+    await createWorkspace(opened.db, { name: "W", context: "", user: { id: "u1", name: "Ana" } })
+  ).workspaceId;
+  await opened.db.insert(schema.agents).values({
+    id: agentId,
+    workspaceId,
+    name: "lia",
+    handle: "lia",
+    model: "claude-haiku-5-5",
+    ownerUserId: "u1",
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
+  await opened.db.insert(schema.agentCommandPolicies).values({
+    agentId,
+    workspaceId,
+    mode: "manual",
+    rules: [{ kind: "command", prefix: "wget", action: "deny" }],
+  });
+  await opened.db.insert(schema.sectors).values({
+    id: A,
+    workspaceId,
+    name: "A",
+    slug: "a",
+    policy: {
+      commands: {
+        mode: "auto",
+        rules: [
+          { kind: "command", prefix: "curl", action: "deny" },
+          { kind: "command", prefix: "ls", action: "allow" },
+        ],
+      },
+    },
+  });
+  await opened.db.insert(schema.sectors).values({ id: B, workspaceId, name: "B", slug: "b" });
+});
+afterAll(() => opened.close());
+
+const policy = (sectorId: string | null) =>
+  approvalPolicyFor({ db: opened.db }, { workspaceId, agentId, sectorId }, true);
+const verdict = async (sectorId: string | null, command: string) =>
+  judgeCommand(command, await policy(sectorId)).kind;
+
+test("each sector runs under its own command rules, and the agent's rules stay outside the sectors", async () => {
+  expect(await policy(A)).toEqual({
+    mode: "auto",
+    rules: [
+      { kind: "command", prefix: "curl", action: "deny" },
+      { kind: "command", prefix: "ls", action: "allow" },
+    ],
+    sandboxed: true,
+  });
+  // A sector without its own rules gets the default, not the agent's manual mode and deny list.
+  expect(await policy(B)).toEqual({ mode: "auto", rules: [], sandboxed: true });
+  expect(await policy(null)).toEqual({
+    mode: "manual",
+    rules: [{ kind: "command", prefix: "wget", action: "deny" }],
+    sandboxed: true,
+  });
+
+  expect(await verdict(A, "curl https://api.example.com")).toBe("deny");
+  expect(await verdict(A, "wget https://api.example.com")).toBe("run");
+  expect(await verdict(B, "curl https://api.example.com")).toBe("run");
+  expect(await verdict(B, "wget https://api.example.com")).toBe("run");
+  expect(await verdict(null, "wget https://api.example.com")).toBe("deny");
+  expect(await verdict(null, "curl https://api.example.com")).toBe("ask");
+});
+
+test("a workspace that requires approval puts every sector in manual and lifts its allow rules", async () => {
+  await opened.db.insert(schema.sandboxPolicies).values({ workspaceId, requireApproval: true });
+  expect(await policy(A)).toEqual({
+    mode: "manual",
+    rules: [{ kind: "command", prefix: "curl", action: "deny" }],
+    sandboxed: true,
+  });
+  expect((await policy(B)).mode).toBe("manual");
+});

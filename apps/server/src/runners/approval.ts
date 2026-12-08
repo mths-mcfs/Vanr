@@ -15,6 +15,7 @@ import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps } from "../context";
+import { sectorPolicyOf } from "./sector-scope";
 
 const { agentCommandPolicies, sandboxPolicies } = schema;
 
@@ -68,14 +69,21 @@ export async function workspaceRequiresApproval(
   return !!s?.requireApproval;
 }
 
-/** The policy that holds now for this agent where it works (`sandboxed`: its runner's sandbox, or the cloud machine). */
+/**
+ * The policy that holds now where the agent works (`sandboxed`: its runner's sandbox, or the cloud machine). In a
+ * sector, the sector's own rules (`policy.commands`; missing means `auto` with no rule), never the agent's; outside
+ * a sector, the agent's.
+ */
 export async function approvalPolicyFor(
   deps: Pick<AppDeps, "db">,
-  workspaceId: string,
-  agentId: string,
+  scope: { workspaceId: string; agentId: string; sectorId: string | null },
   sandboxed: boolean,
 ): Promise<ApprovalPolicy> {
-  const stored = await storedPolicy(deps, agentId);
+  const { workspaceId, agentId, sectorId } = scope;
+  const stored =
+    sectorId === null
+      ? await storedPolicy(deps, agentId)
+      : ((await sectorPolicyOf(deps.db, workspaceId, sectorId)).commands ?? { mode: "auto", rules: [] });
   // The workspace's requirement is every command waits for a person: the agent's "allow" rules don't lift it.
   if (await workspaceRequiresApproval(deps, workspaceId))
     return { mode: "manual", rules: stored.rules.filter((r) => r.action !== "allow"), sandboxed };

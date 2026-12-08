@@ -76,7 +76,12 @@ import {
   waitIntervention,
 } from "./requests";
 import { emitEnvironment, personMayUseRunner, type RunnerRow } from "./runners";
-import { type AuthorizedSectorScope, authorizeSectorScope, type SectorScopeRefusal } from "./sector-scope";
+import {
+  type AuthorizedSectorScope,
+  authorizeSectorScope,
+  inScope,
+  type SectorScopeRefusal,
+} from "./sector-scope";
 
 const {
   agents,
@@ -247,6 +252,16 @@ const SECTOR_REFUSED: Record<SectorScopeRefusal, string> = {
  * In a sector's channel, every runner request runs for that sector: its folders, browser, CLI state and the secrets
  * its allowlist names, as `authorizeSectorScope` checks them now (never a sector id from the model).
  */
+/**
+ * The scope the runner's tables are read and written in for this conversation: its sector's (requests, steps,
+ * domains, secrets and rules of that sector only), or the agent's own outside a sector.
+ */
+const scopeOf = (ctx: ToolContext) => ({
+  workspaceId: ctx.workspaceId,
+  agentId: ctx.agent.id,
+  sectorId: ctx.channel.sectorId ?? null,
+});
+
 async function sectorScopeFor(
   ctx: ToolContext,
   runnerId: string,
@@ -349,7 +364,13 @@ async function hasSecrets(ctx: ToolContext): Promise<boolean> {
   const [row] = await ctx.deps.db
     .select({ id: secretPrompts.id })
     .from(secretPrompts)
-    .where(and(eq(secretPrompts.agentId, ctx.agent.id), eq(secretPrompts.status, "delivered")))
+    .where(
+      and(
+        eq(secretPrompts.agentId, ctx.agent.id),
+        inScope(secretPrompts.sectorId, scopeOf(ctx).sectorId),
+        eq(secretPrompts.status, "delivered"),
+      ),
+    )
     .limit(1);
   return !!row;
 }
@@ -381,10 +402,7 @@ export async function commandPlan(
   input: { command: string; cwd?: string | undefined },
   sandboxed: boolean,
 ): Promise<ToolPlan> {
-  const verdict = judgeCommand(
-    input.command,
-    await approvalPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id, sandboxed),
-  );
+  const verdict = judgeCommand(input.command, await approvalPolicyFor(ctx.deps, scopeOf(ctx), sandboxed));
   if (verdict.kind === "deny") throw new ToolInputError(deniedText(verdict));
   const { ask, ...fields } = planFields(verdict);
   return {
@@ -417,7 +435,7 @@ export async function pathPlan(
   sandboxed: boolean,
   home?: string,
 ): Promise<ToolPlan> {
-  const policy = await approvalPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id, sandboxed);
+  const policy = await approvalPolicyFor(ctx.deps, scopeOf(ctx), sandboxed);
   // Where relative paths start is known (the cloud machine's folder): the path and the rules are compared from
   // there, so a "deny" on /home/user/private also refuses private/notes.txt.
   const abs = (p: string) => (home === undefined || p.startsWith("/") ? p : `${home}/${p}`);
@@ -469,7 +487,7 @@ const executeCode = defineStored(
       // The workspace's maximum time (Settings › Runners) is the command's default and its ceiling.
       const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? 120;
       const timeoutSeconds = Math.min(input.timeoutSeconds ?? limit, limit);
-      const network = await networkPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id);
+      const network = await networkPolicyFor(ctx.deps, scopeOf(ctx));
       const interactive =
         input.interactive === true && ctx.deps.runners.has(current.id, INTERACTIVE_TERMINAL_FEATURE);
       const OMITTED_NOTE = "[interactive output omitted after human keyboard input]";
@@ -682,8 +700,8 @@ const runnerCodeMode = defineStored(
 
       const sandboxed = current.sandbox?.state === "on";
       const [policy, network, settings] = await Promise.all([
-        approvalPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id, sandboxed),
-        networkPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id),
+        approvalPolicyFor(ctx.deps, scopeOf(ctx), sandboxed),
+        networkPolicyFor(ctx.deps, scopeOf(ctx)),
         sandboxOf(ctx),
       ]);
       const limit = Math.min(settings?.commandTimeoutSec ?? 60, 60);
@@ -737,8 +755,7 @@ async function sameRunner(ctx: ToolContext, before: RunnerRow): Promise<RunnerRo
 /** Hosts the proxy blocked become domain requests, each with a card in the conversation. */
 async function askForDomains(ctx: ToolContext, hosts: string[], command: string): Promise<string> {
   const outcome = await recordBlocked(ctx.deps, {
-    workspaceId: ctx.workspaceId,
-    agentId: ctx.agent.id,
+    ...scopeOf(ctx),
     hosts,
     context: command,
     channelId: ctx.channel.id,
@@ -1062,6 +1079,7 @@ const requestSecret = defineStored(
           id: requestId,
           workspaceId: ctx.workspaceId,
           agentId: ctx.agent.id,
+          sectorId: scopeOf(ctx).sectorId,
           runnerId: runner.id,
           name: input.name,
           purpose: input.purpose,
@@ -1154,7 +1172,7 @@ const hostOf = (url: string) => {
 
 /** With a person driving, waits for them to hand back; the action asked before does not happen. */
 async function waitForPerson(ctx: ToolContext): Promise<void> {
-  const open = await openIntervention(ctx.deps.db, ctx.agent.id, ctx.deps.now());
+  const open = await openIntervention(ctx.deps.db, ctx.agent.id, scopeOf(ctx).sectorId, ctx.deps.now());
   if (open?.status !== "active") return;
   const reread = async () => {
     const [row] = await ctx.deps.db
@@ -1216,9 +1234,9 @@ function browserOf(runner: RunnerRow): RunnerRow {
 async function repush(ctx: ToolContext, runner: RunnerRow) {
   const policy = await policyFor(
     ctx.deps,
-    ctx.agent.id,
+    scopeOf(ctx),
     runner.id,
-    await driverOf(ctx.deps.db, ctx.agent.id, ctx.deps.now()),
+    await driverOf(ctx.deps.db, ctx.agent.id, scopeOf(ctx).sectorId, ctx.deps.now()),
   );
   await onRunner(ctx, "browser.policy", { policy }, { runner, timeoutMs: 10_000 }).catch(() => {});
 }
@@ -1251,7 +1269,7 @@ async function browserCall<O extends BrowserOp>(
     const full =
       op === "browser.close"
         ? { ...args, driver: "agent" }
-        : { ...args, policy: await policyFor(ctx.deps, ctx.agent.id, runner.id, "agent") };
+        : { ...args, policy: await policyFor(ctx.deps, scopeOf(ctx), runner.id, "agent") };
     try {
       r = (await onRunner<O, BrowserActResult>(ctx, op, full as OpArgs<O>, { timeoutMs, runner })).data;
       failure = null;
@@ -1276,8 +1294,7 @@ async function browserCall<O extends BrowserOp>(
       )
     : [];
   const stored = await recordStep(ctx.deps, {
-    workspaceId: ctx.workspaceId,
-    agentId: ctx.agent.id,
+    ...scopeOf(ctx),
     runnerId: runner.id,
     runId: ctx.runId,
     channelId: ctx.channel.id,
@@ -1457,6 +1474,7 @@ async function sessionRisk(ctx: ToolContext, runnerId: string): Promise<RiskReas
     .where(
       and(
         eq(browserInterventions.agentId, ctx.agent.id),
+        inScope(browserInterventions.sectorId, scopeOf(ctx).sectorId),
         eq(browserInterventions.runnerId, runnerId),
         isNotNull(browserInterventions.controllingUserId),
       ),
@@ -1469,6 +1487,7 @@ async function sessionRisk(ctx: ToolContext, runnerId: string): Promise<RiskReas
     .where(
       and(
         eq(browserLogEntries.agentId, ctx.agent.id),
+        inScope(browserLogEntries.sectorId, scopeOf(ctx).sectorId),
         eq(browserLogEntries.runnerId, runnerId),
         eq(browserLogEntries.tool, "browser_type_secret"),
         eq(browserLogEntries.outcome, "ok"),
@@ -1501,7 +1520,7 @@ async function inspect(ctx: ToolContext, runner: RunnerRow, a: Aim): Promise<Bro
   for (let attempt = 0; ; attempt++) {
     await waitForPerson(ctx);
     if (attempt > 0) await repush(ctx, runner);
-    const policy = await policyFor(ctx.deps, ctx.agent.id, runner.id, "agent");
+    const policy = await policyFor(ctx.deps, scopeOf(ctx), runner.id, "agent");
     try {
       return (
         await onRunner<"browser.inspect", BrowserInspectResult>(
@@ -1815,8 +1834,8 @@ const browserAskPerson = defineStored(
       }).catch(() => null);
       const now = ctx.deps.now();
       const id = newId("bi");
-      // At most one open request per agent: the check and the insert run under the agent's row lock, so two
-      // calls at once make one card.
+      // At most one open request per agent and scope (its own browser, or one sector's): the check and the insert
+      // run under the agent's row lock, so two calls at once make one card.
       const row = await ctx.deps.db.transaction(async (tx) => {
         await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, ctx.agent.id)).for("update");
         const [open] = await tx
@@ -1825,6 +1844,7 @@ const browserAskPerson = defineStored(
           .where(
             and(
               eq(browserInterventions.agentId, ctx.agent.id),
+              inScope(browserInterventions.sectorId, scopeOf(ctx).sectorId),
               inArray(browserInterventions.status, ["pending", "active"]),
               gt(browserInterventions.expiresAt, now),
             ),
@@ -1836,6 +1856,7 @@ const browserAskPerson = defineStored(
             id,
             workspaceId: ctx.workspaceId,
             agentId: ctx.agent.id,
+            sectorId: scopeOf(ctx).sectorId,
             runnerId: runner.id,
             kind: input.kind,
             instructions: input.instructions,

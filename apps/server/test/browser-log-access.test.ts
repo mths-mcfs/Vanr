@@ -47,6 +47,7 @@ async function stepIn(workspaceId: string, agentId: string, channelId: string, u
   await recordStep(server.deps, {
     workspaceId,
     agentId,
+    sectorId: null,
     runnerId: "rnr_steps",
     runId,
     channelId,

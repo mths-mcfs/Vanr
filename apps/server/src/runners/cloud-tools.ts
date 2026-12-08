@@ -466,7 +466,11 @@ const screenTool = define(
       if (LOOK_ACTIONS.includes(input.action))
         return { effect: "K0", destination: { kind: "none" }, reads, preview };
       const verdict = judgeScreen(
-        await approvalPolicyFor(ctx.deps, ctx.workspaceId, ctx.agent.id, CLOUD_SANDBOXED),
+        await approvalPolicyFor(
+          ctx.deps,
+          { workspaceId: ctx.workspaceId, agentId: ctx.agent.id, sectorId: null },
+          CLOUD_SANDBOXED,
+        ),
       );
       if (verdict.kind === "deny") throw new ToolInputError(deniedText(verdict));
       const { ask, ...fields } = planFields(verdict);
