@@ -145,6 +145,44 @@ for (const target of TARGETS) {
     );
 
     test(
+      "a launch over HTTP checks the server's own sector budget inside its transaction and answers (S1)",
+      async () => {
+        const step = {
+          id: "calc",
+          title: "calc",
+          kind: "deterministic_code",
+          config: { source: '{"total":1}' },
+        };
+        const created = await owner.browser.json(api("/processes"), "POST", {
+          sectorId,
+          name: "Refund",
+          spec: {
+            version: 1,
+            name: "Refund",
+            triggers: [{ kind: "manual" }],
+            entry: "calc",
+            steps: [step],
+            edges: [],
+          },
+        });
+        expect(created.status).toBe(201);
+        const processId: string = (await body(created)).process.id;
+        expect((await owner.browser.json(api(`/processes/${processId}/publish`), "POST", {})).status).toBe(
+          201,
+        );
+        // On PGlite's one connection, a budget read outside the launch's transaction never answered.
+        for (let i = 0; i < 2; i++) {
+          const launched = await owner.browser.json(api(`/processes/${processId}/runs`), "POST", {
+            input: {},
+          });
+          expect(launched.status).toBe(201);
+        }
+        expect((await owner.browser.fetch(api("/sectors"))).status).toBe(200);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
       "the stop undoes the boot in reverse: the bus, then the motor, then the agent runtime",
       async () => {
         const order: string[] = [];

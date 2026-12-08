@@ -19,6 +19,29 @@ import type { ToolContext } from "./tools";
 /** Verdicts by policy hash, shared by every run of this server: a key names the model, the policies and the action. */
 const cache = new BusinessCIReviewCache();
 
+const FACT_NAME = /^[a-z][a-z0-9_.]{0,63}$/;
+const FACT_DEPTH = 4;
+
+const plain = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+
+/**
+ * The call's own numbers, as the facts its policies' rules read: from the payload the approval's hash pins, nested
+ * objects joined with `.`. Only finite numbers count; a numeric string stays a string, and its rule a gap.
+ */
+export function factsOf(input: unknown, prefix = "", depth = 1, out: Record<string, number> = {}) {
+  if (!plain(input)) return out;
+  for (const [k, v] of Object.entries(input)) {
+    const name = `${prefix}${k}`;
+    if (typeof v === "number" && Number.isFinite(v) && FACT_NAME.test(name)) out[name] = v;
+    else if (plain(v) && depth < FACT_DEPTH) factsOf(v, `${name}.`, depth + 1, out);
+  }
+  return out;
+}
+
+/** What the queue shows of a gap a restricted policy left: nothing from the policy or a model that read it. */
+const RESTRICTED_GAP = "A restricted official policy could not decide this action.";
+
 export type CiGate = { kind: "pass" } | { kind: "blocked"; text: string } | { kind: "ask"; text: string };
 
 /** The resolved model of the reviewer's calls, as `runtime.complete` will pick it (the workspace's provider). */
@@ -56,7 +79,7 @@ export async function businessCiGate(ctx: ToolContext, call: GateCall): Promise<
     workspaceId: ctx.workspaceId,
     sectorId,
     run: ctx.risk,
-    action: call,
+    action: { ...call, facts: factsOf(call.input) },
     actor: { type: "agent", id: ctx.agent.id },
     actingFor: ctx.personId ?? null,
     at: deps.now(),
@@ -77,7 +100,8 @@ export async function businessCiGate(ctx: ToolContext, call: GateCall): Promise<
         sectorId,
         gap: verdict.outcome,
         question: `${call.preview.title || call.tool}: ${verdict.outcome === "gap_evidence" ? "a fact is missing" : "no policy decides this"}`,
-        detail: why,
+        detail: evaluation.hasRestrictedPolicy ? RESTRICTED_GAP : why,
+        channelId: ctx.channel.id,
         subjectKind: "agent_call",
         subjectId: `${ctx.runId}:${evaluation.policyHash.slice(0, 32)}`,
         createdBy: { type: "agent", id: ctx.agent.id },

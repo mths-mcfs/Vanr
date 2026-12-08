@@ -19,7 +19,7 @@ import { patchFields } from "./issue-fields";
 import { latestSessions, seesSessionSpend } from "./issue-sessions";
 import { log } from "./logger";
 import { notify } from "./notifications";
-import { fireRoutineEvent } from "./routines";
+import { domainEventData, fireRoutineEvent } from "./routines";
 import { reindex } from "./search-index";
 
 const {
@@ -925,6 +925,7 @@ export function issueRoutines(deps: AppDeps): Subscriber {
         channelId: issue.channelId,
         context: `Issue #${issue.number}: ${issue.title}\n\n${issue.description}`.trim(),
         facts: { author: by, labels: issue.labels, text: `${issue.title}\n${issue.description}` },
+        data: domainEventData(event),
       });
     },
   };

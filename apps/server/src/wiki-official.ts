@@ -21,7 +21,7 @@ import { can } from "@vanr/contract";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { forbidden, HttpError, notFound } from "./http";
 import {
@@ -52,7 +52,7 @@ import { MAX_HUNKS } from "./wiki-annotations";
 import { logChange } from "./wiki-changes";
 import { blocksPromotion, checkWikiPromotion, officialSnapshot, type PromotionReport } from "./wiki-checks";
 
-const { sectors, agents, knowledgePages, pageAnnotations } = schema;
+const { sectors, sectorGrants, agents, knowledgePages, pageAnnotations } = schema;
 
 /** The largest policy spec a page keeps (it is read on every Business CI check). */
 export const MAX_POLICY_SPEC_BYTES = 32 * 1024;
@@ -87,6 +87,25 @@ async function requireInSector(tx: Tx, workspaceId: string, who: ActorRef, secto
   if (role && can(role, "configure")) return;
   if (!(await sectorRole(tx, workspaceId, who.id, sectorId)))
     throw new HttpError(403, "wiki.sector.member", "Only who is in the sector can put a page in it");
+}
+
+/** Whether the sector was granted the agent (`use` or `write`, not revoked). */
+async function sectorGrantsAgent(tx: Tx, workspaceId: string, agentId: string, sectorId: string) {
+  const [grant] = await tx
+    .select({ id: sectorGrants.id })
+    .from(sectorGrants)
+    .where(
+      and(
+        eq(sectorGrants.workspaceId, workspaceId),
+        eq(sectorGrants.sectorId, sectorId),
+        eq(sectorGrants.resourceKind, "agent"),
+        eq(sectorGrants.resourceId, agentId),
+        inArray(sectorGrants.mode, ["use", "write"]),
+        isNull(sectorGrants.revokedAt),
+      ),
+    )
+    .limit(1);
+  return !!grant;
 }
 
 function checkPolicySpec(spec: DocFields["policySpec"]) {
@@ -126,8 +145,16 @@ async function checkDocChange(
   if (!touched) return;
   if (after.sectorId !== before.sectorId) {
     if (after.sectorId) await requireSector(tx, workspaceId, after.sectorId);
-    for (const id of [before.sectorId, after.sectorId])
-      if (id) await requireInSector(tx, workspaceId, who, id);
+    // An agent the sector was granted may start a new draft in it; moving a page stays a person's.
+    const grantedDraft =
+      page === null &&
+      after.status === "draft" &&
+      who.type === "agent" &&
+      !!after.sectorId &&
+      (await sectorGrantsAgent(tx, workspaceId, who.id, after.sectorId));
+    if (!grantedDraft)
+      for (const id of [before.sectorId, after.sectorId])
+        if (id) await requireInSector(tx, workspaceId, who, id);
   }
   if (before.status !== "draft") await requireGovernor(tx, workspaceId, who, before.sectorId);
   if (after.status !== "draft") await requireGovernor(tx, workspaceId, who, after.sectorId);

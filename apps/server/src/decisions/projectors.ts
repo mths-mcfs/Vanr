@@ -52,6 +52,8 @@ export const fromKnowledgeGap = (g: {
   gap: "gap_criterion" | "gap_evidence";
   question: string;
   detail?: string;
+  /** The channel the action came from: only its readers see the item. */
+  channelId?: string | null;
   /** What the evaluator was deciding (a step, an action), for the dedupe key. */
   subjectKind: string;
   subjectId: string;
@@ -65,7 +67,7 @@ export const fromKnowledgeGap = (g: {
   processRunId: g.processRunId ?? null,
   subjectKind: g.subjectKind,
   subjectId: g.subjectId,
-  payload: { gap: g.gap },
+  payload: { gap: g.gap, ...(g.channelId ? { channelId: g.channelId } : {}) },
   // Per waiting run: two runs at the same step each get their item; a retry of one run finds its own.
   dedupeKey: g.processRunId
     ? `gap:${g.processRunId}:${g.subjectKind}:${g.subjectId}`

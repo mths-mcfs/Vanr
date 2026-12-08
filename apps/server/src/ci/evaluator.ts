@@ -32,6 +32,7 @@ import {
   type BusinessCIVerdict,
   combineVerdicts,
   evaluateDeterministicPolicies,
+  policySpecSchema,
   runsWithoutPerson,
   type SemanticVerdict,
 } from "@vanr/engine/business-ci";
@@ -93,6 +94,8 @@ export interface BusinessCIModelCall {
 /** An official policy as Business CI enforces it, and whether the check's actor may read its page. */
 export interface OfficialPolicy extends ReviewPolicy {
   readable: boolean;
+  /** The page has an access list (`knowledge_pages.access`), whoever reads it now. */
+  restricted?: boolean;
 }
 
 export interface BusinessCIPorts {
@@ -158,6 +161,8 @@ export interface BusinessCIEvaluation {
   modelCalls: number;
   /** Approved, nothing pending and the effect gate allows on its own. */
   runsWithoutPerson: boolean;
+  /** A policy it read is restricted: its words go only to whoever reads that page. */
+  hasRestrictedPolicy: boolean;
 }
 
 const unique = (ids: readonly string[]) => [...new Set(ids)];
@@ -225,6 +230,24 @@ function withFiniteFacts(action: BusinessCIAction): BusinessCIAction {
     Object.entries(action.facts).filter(([, v]) => typeof v === "number" && Number.isFinite(v)),
   );
   return { ...action, facts };
+}
+
+/**
+ * The Base figures to read: the caller's and those the policies name. A name two of them define differently is
+ * read by none, so its rule fails closed to `gap_evidence`.
+ */
+function baseQueriesOf(
+  policies: readonly ReviewPolicy[],
+  explicit: readonly BaseFactQuery[],
+): BaseFactQuery[] {
+  const byName = new Map<string, BaseFactQuery | null>();
+  const fromPolicies = policies.flatMap((p) => policySpecSchema.safeParse(p.spec).data?.baseQueries ?? []);
+  for (const q of [...explicit, ...fromPolicies]) {
+    const seen = byName.get(q.name);
+    if (seen === undefined) byName.set(q.name, q);
+    else if (seen && canonicalJson(seen) !== canonicalJson(q)) byName.set(q.name, null);
+  }
+  return [...byName.values()].filter((q): q is BaseFactQuery => q !== null);
 }
 
 /** What a caller who can't read a restricted policy sees in place of anything that came from it. */
@@ -325,6 +348,7 @@ export async function evaluateBusinessCI(
     modelCalls: 0,
     ...rest,
     runsWithoutPerson: runsWithoutPerson(verdict),
+    hasRestrictedPolicy: policies.some((p) => p.restricted || !p.readable),
   });
   const deterministicOf = (baseFacts?: Record<string, number>) =>
     shield(evaluateDeterministicPolicies({ run: input.run, action, policies: shown, baseFacts }));
@@ -349,14 +373,9 @@ export async function evaluateBusinessCI(
   const stopped = await budgetStop(0);
   if (stopped)
     return result(refused(deterministicOf(), stopped), "deterministic", { policyHash: hashOf([]) });
-  const baseFacts = input.baseQueries?.length
-    ? await ports.baseFacts({
-        workspaceId,
-        sectorIds: involved,
-        actor: input.actor,
-        at,
-        queries: input.baseQueries,
-      })
+  const queries = baseQueriesOf(policies, input.baseQueries ?? []);
+  const baseFacts = queries.length
+    ? await ports.baseFacts({ workspaceId, sectorIds: involved, actor: input.actor, at, queries })
     : {};
   const deterministic = deterministicOf(baseFacts);
   if (deterministic.outcome !== "approved")
@@ -524,6 +543,7 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
         ...r,
         spec: r.spec ?? null,
         readable: await canReadPage(db, viewer, { workspaceId, access }),
+        restricted: access !== null,
       });
     return out;
   };
@@ -570,7 +590,7 @@ export async function baseReadable(
 }
 
 /** The column ids a filter names, at any depth. */
-function filterColumns(filter: Filter | null | undefined): string[] {
+export function filterColumns(filter: Filter | null | undefined): string[] {
   if (!filter) return [];
   if ("and" in filter) return filter.and.flatMap(filterColumns);
   if ("or" in filter) return filter.or.flatMap(filterColumns);
@@ -586,9 +606,13 @@ function ownColumnsOnly(defs: readonly PropDef[], q: BaseFactQuery): boolean {
   const named = [...(q.y ? [q.y] : []), ...filterColumns(q.filter)];
   return named.every((ref) => {
     const def = defs.find((d) => d.id === ref) ?? defs.find((d) => d.name === ref);
-    return !!def && def.type !== "relation" && def.type !== "formula" && def.type !== "rollup";
+    return !!def && !readsOtherBases(def);
   });
 }
+
+/** A relation, a formula or a rollup: its values may come from another Base. */
+export const readsOtherBases = (def: Pick<PropDef, "type">) =>
+  def.type === "relation" || def.type === "formula" || def.type === "rollup";
 
 /**
  * Live Base figures: each query's aggregate, read only from a Base the sectors may read (`baseReadable`), on that

@@ -1232,15 +1232,21 @@ export async function deskRuntimeIdle(deps: Pick<AppDeps, "config">): Promise<vo
   await runtimes.get(deps.config)?.idle();
 }
 
-/** Shutdown: stops every timer, aborts every turn not yet fenced and drops what was queued. */
-export function stopDeskRuntime(deps: Pick<AppDeps, "config">): void {
-  runtimes.get(deps.config)?.close();
-  runtimes.delete(deps.config);
+/**
+ * Shutdown: stops every timer, aborts every turn not yet fenced and drops what was queued, then waits for the turns
+ * already past the fence to save and send, before the bus, the motor and the database stop under them.
+ */
+export async function stopDeskRuntime(deps: Pick<AppDeps, "config">): Promise<void> {
+  const rt = runtimes.get(deps.config);
+  rt?.close();
+  await rt?.idle();
+  if (runtimes.get(deps.config) === rt) runtimes.delete(deps.config);
 }
 
 /** Tests: stops the runtime (a new one starts on the next message) and empties the prefix cache. */
 export function resetDeskRuntimeForTest(deps: Pick<AppDeps, "config">): void {
-  stopDeskRuntime(deps);
+  runtimes.get(deps.config)?.close();
+  runtimes.delete(deps.config);
   prefixes.clear();
 }
 

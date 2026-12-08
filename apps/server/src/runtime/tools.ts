@@ -64,6 +64,7 @@ import { channelNameOf, postMessage, reactionsFor } from "../messages";
 import { notifyReaction } from "../notify-sources";
 import { queueSend } from "../outbox";
 import { resolveFilters } from "../search-index";
+import { sectorIn, sectorStopped } from "../sectors";
 import { businessCiGate } from "./business-ci";
 import { hasRequesterScopedBlocks, untrustedSourcesInArchive } from "./compaction";
 import { linksIn } from "./preview";
@@ -2254,6 +2255,14 @@ export async function runTool(
   // gate is refused here, and the writes to its own state recheck under its row lock (`lockActiveAgent`).
   if (await isArchived(ctx)) {
     const text = "Not done: this agent was archived.";
+    if (approvalId) await ctx.settleApproval(approvalId, { ok: false, text });
+    return { content: text, isError: true };
+  }
+  // A sector paused or archived while the person decided runs nothing more in its channels.
+  const sectorId = ctx.channel.sectorId;
+  const sector = sectorId ? await sectorIn(ctx.deps.db, ctx.workspaceId, sectorId) : null;
+  if (sectorId && (!sector || sectorStopped(sector))) {
+    const text = "Not done: this sector is paused or archived.";
     if (approvalId) await ctx.settleApproval(approvalId, { ok: false, text });
     return { content: text, isError: true };
   }

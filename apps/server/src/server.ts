@@ -399,7 +399,14 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   // The process motor answers for each run's sector: its budget, its credentials, its grants (processes/executors).
   const budget = sectorBudget(db);
   const { executors, effects } = processExecutors(() => deps, budget);
-  const motor = new ProcessMotor(() => deps, { budget, executors, effects, ...opts.processes });
+  const motor = new ProcessMotor(() => deps, {
+    budget,
+    // An injected budget answers for launches too.
+    ...(opts.processes?.budget ? {} : { budgetForTx: sectorBudget }),
+    executors,
+    effects,
+    ...opts.processes,
+  });
   const deps: AppDeps = {
     config: effective,
     db,
@@ -548,8 +555,8 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
       },
     },
   });
-  undo.push(() => {
-    stopDeskRuntime(deps);
+  undo.push(async () => {
+    await stopDeskRuntime(deps);
     bindDeskRuntime(deps, null);
   });
   // 5. Resume legacy/background services and start the periodic tick sweep.

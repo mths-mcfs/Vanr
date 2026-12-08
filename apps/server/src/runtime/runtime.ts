@@ -273,11 +273,13 @@ class BudgetExhausted extends Error {
         ? "Assignment budget exhausted"
         : scope === "channel"
           ? "Channel monthly budget exhausted"
-          : scope === "routine_run"
-            ? "Routine run spending cap reached"
-            : scope === "issue_session"
-              ? "Issue session spending cap reached"
-              : "Monthly budget exhausted",
+          : scope === "sector"
+            ? "Sector paused or out of budget"
+            : scope === "routine_run"
+              ? "Routine run spending cap reached"
+              : scope === "issue_session"
+                ? "Issue session spending cap reached"
+                : "Monthly budget exhausted",
     );
     this.name = "BudgetExhausted";
   }
@@ -858,6 +860,7 @@ export class AgentRuntime implements RuntimePort {
       agent,
       model,
       channelId,
+      sectorId: input.sectorId,
       scopes: input.scopes,
       promptBytes:
         utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS,
@@ -869,6 +872,13 @@ export class AgentRuntime implements RuntimePort {
         await this.channelBudgetCheck(channelId, input.initiatedBy, true);
         return { ok: false, code: "budget", scope, error: "This channel is out of budget this month" };
       }
+      if (scope === "sector")
+        return {
+          ok: false,
+          code: "budget",
+          scope,
+          error: "This sector is paused or out of budget this month",
+        };
       if (scope === "routine_run")
         return {
           ok: false,
@@ -2193,6 +2203,7 @@ export class AgentRuntime implements RuntimePort {
         workspaceId: channel.workspaceId,
         agentId: agent.id,
         channelId: channel.id,
+        sectorId: channel.sectorId ?? null,
         threadId: input.threadId,
         sourceMessageId: row.id,
         status: "queued",
@@ -3739,6 +3750,7 @@ export class AgentRuntime implements RuntimePort {
       }
       const budgetOut = err instanceof BudgetExhausted && err.scope !== "routine_run";
       const channelOut = budgetOut && err.scope === "channel";
+      const sectorOut = budgetOut && err.scope === "sector";
       const assignmentOut = budgetOut && err.scope === "assignment";
       const sessionOut = budgetOut && err.scope === "issue_session";
       const code =
@@ -3768,9 +3780,11 @@ export class AgentRuntime implements RuntimePort {
             ? "I stopped: this issue's spending cap per session ran out."
             : channelOut
               ? "I stopped: this channel's monthly budget ran out."
-              : budgetOut
-                ? "I stopped: my monthly budget ran out."
-                : `I couldn't finish this (${code}).`,
+              : sectorOut
+                ? "I stopped: this sector is paused or its monthly budget ran out."
+                : budgetOut
+                  ? "I stopped: my monthly budget ran out."
+                  : `I couldn't finish this (${code}).`,
         {
           bodyTemplate: assignmentOut
             ? "run.assignmentBudgetExhausted"
@@ -4557,6 +4571,8 @@ export class AgentRuntime implements RuntimePort {
     model?: string;
     /** The spend's channel: the reservation goes into its scope, capped or only counting. */
     channelId?: string | null;
+    /** The spend's sector; without it, the channel's (a paused sector or one past its cap refuses the call). */
+    sectorId?: string | null;
     scopes?: readonly BudgetScope[];
     promptBytes: number;
     maxTokens: number;
@@ -4586,11 +4602,22 @@ export class AgentRuntime implements RuntimePort {
           maxTokens: req.advisor.maxTokens,
           at,
         });
+    const sectorId =
+      req.sectorId ??
+      (req.channelId && !req.scopes?.some((s) => s.kind === "sector")
+        ? ((
+            await this.deps.db
+              .select({ sectorId: channels.sectorId })
+              .from(channels)
+              .where(eq(channels.id, req.channelId))
+          )[0]?.sectorId ?? null)
+        : null);
     const res = await this.deps.ledger.reserve({
       workspaceId: req.agent.workspaceId,
       scopes,
       estimateUsd: estimate,
       at,
+      sectorId,
     });
     return res.ok ? { ok: true, reservation: res.reservation } : { ok: false, scope: res.scope };
   }

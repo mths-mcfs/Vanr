@@ -11,6 +11,7 @@
 // add a reason to stop.
 import type { EffectClass } from "@vanr/contract";
 import { z } from "zod";
+import { filterSchema } from "./bases/view";
 import {
   canonicalJson,
   EFFECT_CLASSES,
@@ -65,12 +66,23 @@ const policyRule = z.discriminatedUnion("kind", [
 ]);
 export type PolicyRule = z.infer<typeof policyRule>;
 
+/** A Base figure a rule reads as `{ "base": name }`: one aggregate over one table, read live at each check. */
+export const policyBaseQuery = z.strictObject({
+  name: factName,
+  databaseId: z.string().min(1).max(100),
+  tableId: z.string().min(1).max(100),
+  agg: z.enum(["avg", "count", "max", "min", "sum"]),
+  y: z.string().min(1).max(200).nullable().optional(),
+  filter: filterSchema.nullable().optional(),
+});
+
 /** The machine-readable part of a policy page (`policy_spec_json`). */
 export const policySpecSchema = z.strictObject({
   version: z.literal(1),
   /** Tools the policy covers. Absent: every action. */
   appliesTo: z.strictObject({ tools: z.array(z.string().min(1).max(100)).min(1).max(100) }).optional(),
   rules: z.array(policyRule).min(1).max(100),
+  baseQueries: z.array(policyBaseQuery).max(10).optional(),
 });
 export type PolicySpec = z.infer<typeof policySpecSchema>;
 

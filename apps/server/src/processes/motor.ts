@@ -281,6 +281,8 @@ export interface EffectPolicyPort {
 
 export interface ProcessMotorOptions {
   budget: SectorBudgetPort;
+  /** The budget read through the launch's transaction, which holds the sector's lock and its connection. */
+  budgetForTx?: (tx: Db) => SectorBudgetPort;
   executors?: ProcessExecutors;
   effects?: EffectPolicyPort;
   /** Active steps per sector at once (the queue's `partitionConcurrency`). */
@@ -291,6 +293,7 @@ export interface ProcessMotorOptions {
 
 interface MotorConfig {
   budget: SectorBudgetPort;
+  budgetForTx?: (tx: Db) => SectorBudgetPort;
   executors: ProcessExecutors;
   effects?: EffectPolicyPort;
   stepsPerSector: number;
@@ -1857,6 +1860,7 @@ export class ProcessMotor implements ProcessLaunchPort {
   ) {
     this.cfg = {
       budget: opts.budget,
+      ...(opts.budgetForTx ? { budgetForTx: opts.budgetForTx } : {}),
       executors: opts.executors ?? {},
       ...(opts.effects ? { effects: opts.effects } : {}),
       stepsPerSector: Math.max(1, opts.stepsPerSector ?? DEFAULT_STEPS_PER_SECTOR),
@@ -1969,7 +1973,8 @@ export class ProcessMotor implements ProcessLaunchPort {
       const version = await versionOf(tx, input.workspaceId, process.id, process.version);
       const spec = version ? validateProcessSpec(version.spec) : null;
       if (!spec?.ok) return { ok: false, reason: "not_published" };
-      const check = await this.cfg.budget.check({
+      const budget = this.cfg.budgetForTx?.(tx) ?? this.cfg.budget;
+      const check = await budget.check({
         workspaceId: input.workspaceId,
         sectorId: process.sectorId,
         estimateUsd: estimateUsd(spec.spec, null),
