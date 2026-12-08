@@ -216,6 +216,15 @@ export async function takePrincipal(tx: Db, workspaceId: string, agentId: string
   if (!taken) throw conflict("agent.archived", "This agent was archived");
 }
 
+/** The workspace's Principal Agent, or null while it has none (a workspace made before every one had it). */
+export async function principalOf(db: Db, workspaceId: string): Promise<AgentRow | null> {
+  const [row] = await db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true), isNull(agents.archivedAt)));
+  return row ?? null;
+}
+
 /**
  * Who puts an agent where it answers (a channel's members, a debate's table): who edits it, or who talks to it.
  * Someone else's owner-only (or personal-plan) agent stays out. `PUT /agents/:id/channels` asks for the editor,

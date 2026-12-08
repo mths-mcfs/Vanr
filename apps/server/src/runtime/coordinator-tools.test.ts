@@ -20,7 +20,7 @@ import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "../../test/seed";
 import { channelRow, seedAgent, toolRun } from "../../test/tool-run";
-import type { AgentRow } from "../agents";
+import { type AgentRow, lockPrincipal, takePrincipal } from "../agents";
 import { openDm } from "../channels";
 import { postMessage } from "../messages";
 import type { RunningServer } from "../server";
@@ -158,14 +158,15 @@ async function seedProcess(
 const join = (workspaceId: string, sectorId: string, who: Person, role: "lead" | "member" = "member") =>
   server.deps.db.insert(sectorMembers).values({ workspaceId, sectorId, userId: who.user.id, role });
 
+/** Hands the workspace's Principal Agent role to `agent`, as `takePrincipal` does (the workspace was made with one). */
 async function makePrimary(agent: AgentRow): Promise<AgentRow> {
-  const [row] = await server.deps.db
-    .update(agents)
-    .set({ isPrimary: true })
-    .where(eq(agents.id, agent.id))
-    .returning();
-  if (!row) throw new Error("agent gone");
-  return row;
+  return server.deps.db.transaction(async (tx) => {
+    await lockPrincipal(tx, agent.workspaceId);
+    await takePrincipal(tx, agent.workspaceId, agent.id);
+    const [row] = await tx.select().from(agents).where(eq(agents.id, agent.id));
+    if (!row) throw new Error("agent gone");
+    return row;
+  });
 }
 
 /**

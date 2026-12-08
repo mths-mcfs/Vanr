@@ -11,11 +11,10 @@ import type { ProcessMotor } from "../src/processes/motor";
 import type { RunningServer } from "../src/server";
 import { wikiTxWriter } from "../src/wiki-official";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
-import { type Person, seedWorkspace } from "./seed";
+import { type Person, principalIn, seedWorkspace } from "./seed";
 import { seedAgent } from "./tool-run";
 
 const {
-  agents,
   connections,
   dbDatabases,
   dbRows,
@@ -281,8 +280,8 @@ describe("cross-sector debate_check billing (C0-D4)", () => {
       slug: `legal-${++n}`,
       budgetPerMonthUsd: 0.000001,
     });
-    const principal = await seedAgent(server, workspaceId, ana, { name: `Principal${++n}` });
-    await db.update(agents).set({ isPrimary: true }).where(eq(agents.id, principal.id));
+    // The workspace's own Principal Agent, made with it.
+    const principal = await principalIn(server, workspaceId);
     await db.insert(sectorGrants).values([
       {
         id: newId("sgr"),

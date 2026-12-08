@@ -495,10 +495,14 @@ export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: 
       .where(and(eq(agents.id, agentId), eq(agents.workspaceId, workspaceId)))
       .for("update");
     if (!row) throw notFound("Agent not found");
-    // An archived agent is no one's Principal Agent: the archive gives the role up in its own transaction (again on
-    // a repeated archive), so the workspace has none until someone names another.
-    if (!row.archivedAt)
-      await tx.update(agents).set({ archivedAt: at, isPrimary: false }).where(eq(agents.id, agentId));
+    // The Principal Agent stays: every workspace has one. Handing the role to another agent first frees this one to
+    // be archived. A stale flag on an already archived agent still comes off (again on a repeated archive).
+    if (!row.archivedAt && row.isPrimary)
+      throw conflict(
+        "agent.principal",
+        "The Principal Agent can't be archived; make another agent the Principal first",
+      );
+    if (!row.archivedAt) await tx.update(agents).set({ archivedAt: at }).where(eq(agents.id, agentId));
     else if (row.isPrimary) await tx.update(agents).set({ isPrimary: false }).where(eq(agents.id, agentId));
     const entry = trailEntry(at, "canceled", "The agent was archived");
     const canceled = await tx

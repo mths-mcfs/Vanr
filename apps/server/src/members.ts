@@ -1,8 +1,11 @@
 import { can, type Member, type Person, type Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { DEFAULT_MODEL } from "@vanr/engine/models/catalog";
 import { handleFrom, uniqueHandle } from "@vanr/engine/text";
-import { and, count, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, count, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
+import { initialInstructions } from "./agent-memory";
+import { type AgentRow, lockPrincipal } from "./agents";
 import { RECONNECT } from "./calendar-google";
 import { archiveOrphans, lockPrivateChannels } from "./channels";
 import { conflict, forbidden, HttpError, notFound } from "./http";
@@ -99,8 +102,62 @@ export async function createWorkspace(
     });
     await tx.update(workspaces).set({ defaultChannelId: generalId }).where(eq(workspaces.id, workspaceId));
     await joinWorkspace(tx, { workspaceId, userId: input.user.id, name: input.user.name, role: "owner" });
+    await ensurePrincipal(tx, workspaceId, input.user.id);
   });
   return { workspaceId, defaultChannelId: generalId };
+}
+
+/** The name a workspace's own Principal Agent starts with; its @ comes from it. */
+export const PRINCIPAL_NAME = "Principal";
+
+/**
+ * The workspace's Principal Agent, created when it has none. Idempotent and safe to call at once: it runs under the
+ * role's lock (`lockPrincipal`), so two calls create one. A stale flag on an archived agent (the unique index covers
+ * archived rows) comes off first. It starts with no grants: the Principal Agent never holds connector access.
+ */
+export async function ensurePrincipal(db: Db, workspaceId: string, ownerUserId: string): Promise<AgentRow> {
+  const { agents } = schema;
+  return db.transaction(async (tx) => {
+    await lockPrincipal(tx, workspaceId);
+    const [current] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true), isNull(agents.archivedAt)));
+    if (current) return current;
+    await tx
+      .update(agents)
+      .set({ isPrimary: false })
+      .where(
+        and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true), isNotNull(agents.archivedAt)),
+      );
+    const id = newId("agt");
+    const at = new Date();
+    const [created] = await tx
+      .insert(agents)
+      .values({
+        id,
+        workspaceId,
+        name: PRINCIPAL_NAME,
+        handle: uniqueHandle(handleFrom(PRINCIPAL_NAME), await takenHandles(tx, workspaceId)),
+        role: "assistant",
+        model: DEFAULT_MODEL,
+        ownerUserId,
+        appearance: { color: "teal", eyes: "dots", adornment: "none" },
+        isPrimary: true,
+        createdBy: ownerUserId,
+        createdAt: at,
+        updatedAt: at,
+      })
+      .returning();
+    if (!created) throw new Error("principal insert returned nothing");
+    await initialInstructions(
+      tx,
+      at,
+      { id, workspaceId, instructions: "" },
+      { type: "person", id: ownerUserId },
+    );
+    return created;
+  });
 }
 
 export const logoUrl = (workspaceId: string, key: string | null) =>
