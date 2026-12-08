@@ -76,25 +76,13 @@ export async function coordinatorRequester(ctx: ToolContext): Promise<Requester>
   return { userId, role: member.role };
 }
 
-/** Every outcome of a coordinator tool, refusals too, is for the person who asked only. */
+/**
+ * Every outcome of a coordinator tool, refusals too, is for the person who asked only. So is every approval it asks
+ * for: the Principal Agent's approvals go to their requester alone (control.ts `canDecideFor`), never its owner.
+ */
 export function scoped<I>(def: ToolDef<I>): ToolDef<unknown> {
   return define<I>({
     ...def,
-    async plan(ctx, input) {
-      // Approvals go to the agent's owner, who may not see this DM or its sectors: refuse before the gate
-      // whenever a tainted run would otherwise create an approval for someone other than the requester.
-      if (ctx.risk.flags.has("A") && ctx.risk.flags.has("B")) {
-        const [row] = await ctx.deps.db
-          .select({ ownerUserId: agents.ownerUserId })
-          .from(agents)
-          .where(and(eq(agents.workspaceId, ctx.workspaceId), eq(agents.id, ctx.agent.id)));
-        if (!ctx.personId || row?.ownerUserId !== ctx.personId || ctx.agent.ownerUserId !== ctx.personId)
-          throw new ToolInputError(
-            "This run read outside content and used a secret. Ask again in a new message.",
-          );
-      }
-      return (await def.plan?.(ctx, input)) ?? {};
-    },
     async run(ctx, input, planned): Promise<ToolResult> {
       try {
         const out = await def.run(ctx, input, planned);

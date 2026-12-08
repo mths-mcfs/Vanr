@@ -3016,8 +3016,9 @@ export class AgentRuntime implements RuntimePort {
                 input: req.input,
                 payloadHash: req.payloadHash,
                 editable: req.editable,
-                ruleKey: req.rule?.key ?? null,
-                ruleLabel: req.rule?.label ?? null,
+                // The Principal Agent's approvals are never remembered (standing-rules.ts).
+                ruleKey: live.agent.isPrimary ? null : (req.rule?.key ?? null),
+                ruleLabel: live.agent.isPrimary ? null : (req.rule?.label ?? null),
                 requesterUserId: live.trigger.authorId,
                 expiresAt: new Date(created.getTime() + DECISION_TTL_MS),
                 trail: [
@@ -3068,17 +3069,27 @@ export class AgentRuntime implements RuntimePort {
           }
           const outcome = await waiting.done.finally(() => this.approvalRevisers.delete(row.id));
           await this.setStatus(live, "running");
+          // The Principal Agent acts on its requester's authority: approved, it runs only while that person is still a
+          // member who could have decided it (the tool checks their role for what it does).
+          if (live.agent.isPrimary && outcome.decision === "approved" && !(await this.requesterStays(row)))
+            return {
+              ...outcome,
+              decision: "rejected" as const,
+              reason: "the person who asked is no longer in the workspace",
+            };
           return outcome;
         },
         recordDecision: (d) => this.recordDecision(live, d),
-        standingRule: (tool, key) =>
-          matchRule(db, {
-            workspaceId: live.workspaceId,
-            agentId: live.agent.id,
-            tool,
-            key,
-            at: this.deps.now(),
-          }),
+        standingRule: async (tool, key) =>
+          live.agent.isPrimary
+            ? null
+            : matchRule(db, {
+                workspaceId: live.workspaceId,
+                agentId: live.agent.id,
+                tool,
+                key,
+                at: this.deps.now(),
+              }),
         review: async (req) =>
           this.reviewCall({
             agent: live.agent,
@@ -4691,6 +4702,19 @@ export class AgentRuntime implements RuntimePort {
       [],
     );
     return costUsd;
+  }
+
+  /** Whether the person who asked for the approval is still a member of its workspace. */
+  private async requesterStays(row: {
+    workspaceId: string;
+    requesterUserId: string | null;
+  }): Promise<boolean> {
+    if (!row.requesterUserId) return false;
+    const [member] = await this.deps.db
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, row.workspaceId), eq(members.userId, row.requesterUserId)));
+    return member !== undefined;
   }
 
   /** The gate's telemetry: one row per tool call, with the class and the decision. */

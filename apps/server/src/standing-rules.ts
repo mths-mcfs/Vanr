@@ -3,6 +3,9 @@
 // for 30 days. The rule is only looked up after the gate and only where the request would come from a workspace
 // rule, at K1/K2 and in a run without A (`rememberable` in effects.ts): it never covers K3, a request asked for
 // risk, nor a run that read outside content. The list is editable: whoever answers for the agent revokes.
+// The Principal Agent never has one: its approvals are each requester's (control.ts), and a rule would let it act
+// for everyone without asking. The runtime offers none for it, the route refuses to remember one, and a rule left from
+// before the agent took the role never matches.
 import { createHash } from "node:crypto";
 import { type ApprovalRule, can, PERMISSIONS } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -39,7 +42,7 @@ export async function matchRule(
         isNull(approvalRules.revokedAt),
         gt(approvalRules.expiresAt, q.at),
         // Void once whoever remembered it no longer answers for the agent: they left the workspace, or they
-        // neither own the agent now nor manage agents.
+        // neither own the agent now nor manage agents. Void too while the agent is the Principal Agent.
         exists(
           db
             .select({ one: sql`1` })
@@ -47,6 +50,7 @@ export async function matchRule(
             .innerJoin(agents, eq(agents.id, approvalRules.agentId))
             .where(
               and(
+                eq(agents.isPrimary, false),
                 eq(members.workspaceId, approvalRules.workspaceId),
                 eq(members.userId, approvalRules.createdByUserId),
                 or(

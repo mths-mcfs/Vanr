@@ -2,7 +2,8 @@
 //
 // Who sees and who resolves:
 // - `action_approval`: the approval decides, as on its own card (control.ts): the agent's owner, or whoever has
-//   `manage_agents` once the owner left; others see it only when they read its channel.
+//   `manage_agents` once the owner left; for the Principal Agent, only the person who asked. Others see it only when
+//   they read its channel; one with no channel but a sector, only the sector's members and leads and admins.
 // - An item of a sector: its members see it; its leads and workspace admins (`configure`) resolve it.
 // - An item with no sector: every member sees it; workspace admins resolve it.
 //
@@ -164,20 +165,28 @@ function visibleSql(me: WorkspaceMember): SQL {
   const readsPage = sql`(${decisionItems.subjectKind} is distinct from 'page' or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.subjectId} and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
   // A challenged premise on a Base hosted inside another wiki page requires read access to that host page too.
   const readsHostPage = sql`(${decisionItems.payload}->>'hostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'hostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
-  // canDecideFor: the owner, or whoever has manage_agents once the owner left the workspace.
+  // canDecideFor: the Principal Agent's requester; any other agent's owner, or whoever has manage_agents once the owner
+  // left the workspace.
   const ownerLeft = can(me.role, "manage_agents")
     ? sql`or not exists (select 1 from ${members} where ${members.workspaceId} = ${me.workspaceId} and ${members.userId} = ${agents.ownerUserId})`
     : sql``;
-  const readsApproval = sql`(${agents.ownerUserId} = ${me.userId} ${ownerLeft} or ${approvals.channelId} is null or ${approvals.channelId} in ${readableChannelsSql(me)})`;
+  const decides = sql`(case when ${agents.isPrimary} then ${approvals.requesterUserId} is not distinct from ${me.userId} else (${agents.ownerUserId} = ${me.userId} ${ownerLeft}) end)`;
+  // Asked outside any conversation: a sector's approval is its members' and leads' (and admins'), never the whole
+  // workspace's.
+  const noChannel = admin
+    ? sql`${approvals.channelId} is null`
+    : sql`(${approvals.channelId} is null and (${approvals.sectorId} is null or ${approvals.sectorId} in ${mySectors}))`;
+  const readsApproval = sql`(${decides} or ${noChannel} or ${approvals.channelId} in ${readableChannelsSql(me)})`;
   // An item raised from a channel (a Business CI gap) quotes it: only the channel's readers see it.
   const readsChannel = sql`(${decisionItems.payload}->>'channelId' is null or ${decisionItems.payload}->>'channelId' in ${readableChannelsSql(me)})`;
   return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsHostPage} and ${readsChannel}) end)`;
 }
 
-/** Whether an approval's reader also sees its sector and process run: its owner, the sector, or an admin. */
+/** Whether an approval's reader also sees its sector and process run: its decider, the sector, or an admin. */
 function seesWorkSql(me: WorkspaceMember): SQL {
   if (can(me.role, "configure")) return sql<boolean>`true`;
-  return sql<boolean>`(${decisionItems.kind} <> 'action_approval' or ${decisionItems.sectorId} is null or ${agents.ownerUserId} = ${me.userId} or ${decisionItems.sectorId} in (select ${sectorMembers.sectorId} from ${sectorMembers} where ${sectorMembers.workspaceId} = ${me.workspaceId} and ${sectorMembers.userId} = ${me.userId}))`;
+  const decider = sql`(case when ${agents.isPrimary} then ${approvals.requesterUserId} is not distinct from ${me.userId} else ${agents.ownerUserId} = ${me.userId} end)`;
+  return sql<boolean>`(${decisionItems.kind} <> 'action_approval' or ${decisionItems.sectorId} is null or ${decider} or ${decisionItems.sectorId} in (select ${sectorMembers.sectorId} from ${sectorMembers} where ${sectorMembers.workspaceId} = ${me.workspaceId} and ${sectorMembers.userId} = ${me.userId}))`;
 }
 
 const listed = (db: Db, me: WorkspaceMember) =>
@@ -520,6 +529,10 @@ export async function resolveDecision(
   return out;
 }
 
+/** Who the refusal names: the requester for the Principal Agent's approvals, the owner for any other agent's. */
+const notDecider = (owner: { isPrimary: boolean } | undefined) =>
+  owner?.isPrimary ? "Only the person who asked decides" : "Only the agent's owner decides";
+
 async function runProcess(tx: Tx, workspaceId: string, runId: string): Promise<string> {
   const [run] = await tx
     .select({ processId: processRuns.processId })
@@ -547,7 +560,7 @@ async function resolveApprovalItem(
   if (!row.approvalId) throw notFound("Approval not found");
   const approval = await approvalInWorkspace(db, me.workspaceId, row.approvalId);
   const owner = (await ownersOf(db, me.workspaceId, [approval.agentId])).get(approval.agentId);
-  if (!canDecideFor(me, owner)) throw forbidden("Only the agent's owner decides");
+  if (!canDecideFor(me, owner, approval)) throw forbidden(notDecider(owner));
   const at = deps.now();
   if (approval.status !== "pending") {
     await db.transaction((tx) => settleApprovalItem(tx, approval, at));
@@ -592,7 +605,7 @@ async function resolveApprovalItem(
       .where(eq(workspaces.id, me.workspaceId))
       .for("share");
     const [agent] = await tx
-      .select({ ownerUserId: agents.ownerUserId, archivedAt: agents.archivedAt })
+      .select({ ownerUserId: agents.ownerUserId, archivedAt: agents.archivedAt, isPrimary: agents.isPrimary })
       .from(agents)
       .where(and(eq(agents.id, approval.agentId), eq(agents.workspaceId, me.workspaceId)))
       .for("share");
@@ -612,8 +625,9 @@ async function resolveApprovalItem(
     const owner = {
       ownerUserId: agent.ownerUserId,
       ownerIsMember: rows.some((r) => r.userId === agent.ownerUserId),
+      isPrimary: agent.isPrimary,
     };
-    if (!role || !canDecideFor({ ...me, role }, owner)) throw forbidden("Only the agent's owner decides");
+    if (!role || !canDecideFor({ ...me, role }, owner, approval)) throw forbidden(notDecider(owner));
     const next = await recordDecision(tx, approval, {
       status: decision,
       deciderUserId: me.userId,

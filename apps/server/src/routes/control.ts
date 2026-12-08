@@ -15,6 +15,7 @@ import type {
   ProposalList,
   UndoAllResult,
 } from "@vanr/contract";
+import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
@@ -74,20 +75,25 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /**
  * The decider's authority as of the locks the decision commits under, in the decision queue's order
  * (decisions/service.ts `resolveApprovalItem`): the workspace's row (role changes and removals lock it), the agent's,
- * then the owner and the caller's role read again. A change of owner, role or membership after the request's checks
- * doesn't let the old authority decide, and either entry point decides once. Approving runs the agent's action: an
- * archived agent's is refused.
+ * then the owner and the caller's role read again. A change of owner, role, membership or Principal Agent role after
+ * the request's checks doesn't let the old authority decide, and either entry point decides once. Approving runs the
+ * agent's action: an archived agent's is refused.
  */
-async function lockDecider(tx: Tx, me: WorkspaceMember, agentId: string, approving: boolean) {
+async function lockDecider(
+  tx: Tx,
+  me: WorkspaceMember,
+  approval: { agentId: string; requesterUserId: string | null },
+  approving: boolean,
+) {
   await tx
     .select({ id: workspaces.id })
     .from(workspaces)
     .where(eq(workspaces.id, me.workspaceId))
     .for("share");
   const [agent] = await tx
-    .select({ ownerUserId: agents.ownerUserId, archivedAt: agents.archivedAt })
+    .select({ ownerUserId: agents.ownerUserId, archivedAt: agents.archivedAt, isPrimary: agents.isPrimary })
     .from(agents)
-    .where(and(eq(agents.id, agentId), eq(agents.workspaceId, me.workspaceId)))
+    .where(and(eq(agents.id, approval.agentId), eq(agents.workspaceId, me.workspaceId)))
     .for("share");
   if (!agent) throw notFound("Agent not found");
   if (approving && agent.archivedAt) throw conflict("agent.archived", "This agent was archived");
@@ -101,9 +107,14 @@ async function lockDecider(tx: Tx, me: WorkspaceMember, agentId: string, approvi
   const owner = {
     ownerUserId: agent.ownerUserId,
     ownerIsMember: rows.some((r) => r.userId === agent.ownerUserId),
+    isPrimary: agent.isPrimary,
   };
-  if (!role || !canDecideFor({ ...me, role }, owner)) throw forbidden("Only the agent's owner decides");
+  if (!role || !canDecideFor({ ...me, role }, owner, approval)) throw forbidden(notDecider(owner));
 }
+
+/** Who the refusal names: the requester for the Principal Agent's approvals, the owner for any other agent's. */
+const notDecider = (owner: { isPrimary: boolean } | undefined) =>
+  owner?.isPrimary ? "Only the person who asked decides" : "Only the agent's owner decides";
 
 const decideBody = z.object({
   reason: z.string().trim().max(1000).optional(),
@@ -120,9 +131,15 @@ const editBody = z.object({
 
 const alreadyResolved = () => conflict("approval.already_resolved", "Already decided");
 
-/** "Approve and remember" only where the gate let it be remembered (the runtime saves the key only on those). */
-function rememberCheck(row: { ruleKey: string | null; effect: string | null }) {
-  if (!row.ruleKey || row.effect === "K3")
+/**
+ * "Approve and remember" only where the gate let it be remembered (the runtime saves the key only on those), and never
+ * for the Principal Agent: a rule would let it act without asking for everyone, not only for the one who remembered.
+ */
+function rememberCheck(
+  row: { ruleKey: string | null; effect: string | null },
+  owner: { isPrimary: boolean } | undefined,
+) {
+  if (!row.ruleKey || row.effect === "K3" || owner?.isPrimary !== false)
     throw new HttpError(400, "approval.not_rememberable", "This request can't be remembered", {
       field: "remember",
     });
@@ -134,13 +151,38 @@ function sameEffect(row: { payloadHash: string | null }, seen: string | undefine
     throw conflict("approval.changed", "What would run is not what you saw; reload and decide again");
 }
 
-/** Whoever doesn't decide only sees approvals of conversations they can read. */
-async function visibleApprovals(db: Db, me: WorkspaceMember, list: Approval[]): Promise<Approval[]> {
+/** The sectors the person belongs to (as a member or a lead). */
+async function sectorsOfMember(db: Db, me: WorkspaceMember): Promise<Set<string>> {
+  const rows = await db
+    .select({ sectorId: schema.sectorMembers.sectorId })
+    .from(schema.sectorMembers)
+    .where(
+      and(eq(schema.sectorMembers.workspaceId, me.workspaceId), eq(schema.sectorMembers.userId, me.userId)),
+    );
+  return new Set(rows.map((r) => r.sectorId));
+}
+
+/**
+ * Whoever doesn't decide only sees approvals of conversations they can read. One asked outside any conversation for a
+ * sector is the sector's: its members and leads and workspace admins see it, not the whole workspace.
+ */
+async function visibleApprovals(
+  db: Db,
+  me: WorkspaceMember,
+  rows: { sectorId: string | null }[],
+  list: Approval[],
+): Promise<Approval[]> {
   const readable = new Map<string, boolean>();
+  const mySectors = can(me.role, "configure") ? null : await sectorsOfMember(db, me);
   const out: Approval[] = [];
-  for (const a of list) {
-    if (a.ownerUserId === me.userId || a.decidable || !a.channelId) {
+  for (const [i, a] of list.entries()) {
+    if (a.ownerUserId === me.userId || a.decidable) {
       out.push(a);
+      continue;
+    }
+    if (!a.channelId) {
+      const sectorId = rows[i]?.sectorId ?? null;
+      if (sectorId === null || mySectors === null || mySectors.has(sectorId)) out.push(a);
       continue;
     }
     let ok = readable.get(a.channelId);
@@ -213,7 +255,7 @@ export function registerControl(app: Hono<AppEnv>) {
       .orderBy(desc(approvals.createdAt))
       .limit(300);
     return c.json({
-      approvals: await visibleApprovals(db, me, await approvalsView(db, me, rows)),
+      approvals: await visibleApprovals(db, me, rows, await approvalsView(db, me, rows)),
     } satisfies ApprovalList);
   });
 
@@ -269,7 +311,7 @@ export function registerControl(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const { db } = c.get("deps");
     const row = await approvalInWorkspace(db, me.workspaceId, param(c, "approvalId"));
-    const [view] = await visibleApprovals(db, me, await approvalsView(db, me, [row]));
+    const [view] = await visibleApprovals(db, me, [row], await approvalsView(db, me, [row]));
     if (!view) throw notFound("Approval not found");
     return c.json(view satisfies Approval);
   });
@@ -284,12 +326,12 @@ export function registerControl(app: Hono<AppEnv>) {
         const { reason, payloadHash, remember } = await readJson(c, decideBody);
         const row = await approvalInWorkspace(db, me.workspaceId, param(c, "approvalId"));
         const owner = (await ownersOf(db, me.workspaceId, [row.agentId])).get(row.agentId);
-        if (!canDecideFor(me, owner)) throw forbidden("Only the agent's owner decides");
+        if (!canDecideFor(me, owner, row)) throw forbidden(notDecider(owner));
         if (row.status !== "pending") throw alreadyResolved();
         // Rejecting runs nothing: it doesn't need the hash. Approving only counts for the effect the person saw.
         if (decision === "approved") sameEffect(row, payloadHash);
         const remembers = decision === "approved" && remember === true;
-        if (remembers) rememberCheck(row);
+        if (remembers) rememberCheck(row, owner);
         const at = deps.now();
         const name = await actorName(db, me.workspaceId, { type: "person", id: me.userId });
         if (!runtime.awaitsApproval(row.id)) {
@@ -320,7 +362,7 @@ export function registerControl(app: Hono<AppEnv>) {
               ]
             : [trailEntry(at, "rejected", `Rejected by ${name}`, { name, reason: reason ?? "" })];
         const next = await db.transaction(async (tx) => {
-          await lockDecider(tx, me, row.agentId, decision === "approved");
+          await lockDecider(tx, me, row, decision === "approved");
           const next = await recordDecision(tx, row, {
             status: decision,
             deciderUserId: me.userId,
@@ -370,7 +412,7 @@ export function registerControl(app: Hono<AppEnv>) {
     const body = await readJson(c, editBody);
     const row = await approvalInWorkspace(db, me.workspaceId, param(c, "approvalId"));
     const owner = (await ownersOf(db, me.workspaceId, [row.agentId])).get(row.agentId);
-    if (!canDecideFor(me, owner)) throw forbidden("Only the agent's owner decides");
+    if (!canDecideFor(me, owner, row)) throw forbidden(notDecider(owner));
     if (row.status !== "pending") throw alreadyResolved();
     sameEffect(row, body.payloadHash);
     if (row.editable.length === 0)
@@ -379,9 +421,10 @@ export function registerControl(app: Hono<AppEnv>) {
     if (!revised) throw conflict("approval.gone", "The agent is no longer waiting for this");
     if ("error" in revised)
       throw new HttpError(400, revised.code ?? "invalid_request", revised.error, { field: "input" });
-    // The edit may change the predicate (or the class): the edited effect's one counts.
-    const rule = revised.rule;
-    if (body.remember) rememberCheck({ ruleKey: rule?.key ?? null, effect: revised.effect });
+    // The edit may change the predicate (or the class): the edited effect's one counts. The Principal Agent's never
+    // carries one (`rememberCheck`).
+    const rule = owner?.isPrimary === false ? revised.rule : null;
+    if (body.remember) rememberCheck({ ruleKey: rule?.key ?? null, effect: revised.effect }, owner);
     const at = deps.now();
     const name = await actorName(db, me.workspaceId, { type: "person", id: me.userId });
     const entries = [
@@ -390,7 +433,7 @@ export function registerControl(app: Hono<AppEnv>) {
       ...(body.remember && rule ? [rememberedEntry(at, name, rule.label)] : []),
     ];
     const next = await db.transaction(async (tx) => {
-      await lockDecider(tx, me, row.agentId, true);
+      await lockDecider(tx, me, row, true);
       const next = await recordDecision(tx, row, {
         status: "approved",
         deciderUserId: me.userId,

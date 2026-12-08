@@ -435,7 +435,8 @@ export async function toAgentDetail(
     channels: await agentChannels(db, row.id, input.viewer),
     // Pending requests the viewer may see, as the approvals list shows them: whoever decides them (the agent's
     // owner, or someone who manages agents once the owner left) sees all of them, anyone else only those of
-    // conversations they read (and the ones asked outside any conversation).
+    // conversations they read (and the ones asked outside any conversation). The Principal Agent's are each decided
+    // by whoever asked: nobody decides all of them.
     queuedApprovals: (
       await db
         .select({ id: schema.approvals.id })
@@ -446,7 +447,7 @@ export async function toAgentDetail(
             eq(schema.approvals.status, "pending"),
             (await decidesFor(db, row, input.viewer))
               ? undefined
-              : sql`(${schema.approvals.channelId} is null or ${schema.approvals.channelId} in ${readableChannelsSql({ workspaceId: row.workspaceId, userId: input.viewer.userId })})`,
+              : sql`(${row.isPrimary ? sql`${schema.approvals.requesterUserId} is not distinct from ${input.viewer.userId} or ` : sql``}${schema.approvals.channelId} is null or ${schema.approvals.channelId} in ${readableChannelsSql({ workspaceId: row.workspaceId, userId: input.viewer.userId })})`,
           ),
         )
     ).length,
@@ -495,6 +496,7 @@ async function spendOf(db: Db, row: AgentRow, now: Date): Promise<Spend> {
 
 /** The viewer decides the agent's approvals: its owner, or someone who manages agents once the owner left. */
 async function decidesFor(db: Db, row: AgentRow, viewer: ChannelViewer): Promise<boolean> {
+  if (row.isPrimary) return false;
   if (row.ownerUserId === viewer.userId) return true;
   if (!viewer.seesAll) return false;
   const [owner] = await db
