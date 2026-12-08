@@ -699,6 +699,20 @@ describe("the Principal Agent", () => {
     expect(within(dialog).getByText(/Scout will go back to being a regular agent/)).toBeDefined();
   });
 
+  test("cancelling the promotion dialog does not submit if Confirm is triggered during close (S6)", async () => {
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
+    const section = await screen.findByRole("region", { name: "Principal Agent" });
+    const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
+    await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());
+    await app.user.click(button);
+    const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
+    const confirm = within(dialog).getByRole("button", { name: "Make Tally the Principal Agent" });
+    confirm.focus();
+    await app.user.keyboard("{Escape}");
+    confirm.click();
+    expect(app.server.calls.filter((call) => call.method === "updateAgent")).toHaveLength(0);
+  });
+
   test("an admin may take the role away from the agent that holds it", async () => {
     const server = newServer();
     const tally = server.agents.find((agent) => agent.id === "agt_tally");

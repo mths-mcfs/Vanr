@@ -6,7 +6,7 @@
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentAppearance, AgentAudience, AgentDetail, AgentRole } from "@vanr/contract";
 import { Button, ConfirmDialog, Field, Input, Select, SelectItem, sameLook } from "@vanr/ui";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { AppearanceFields, AudienceFields } from "./fields.tsx";
@@ -166,6 +166,11 @@ function Principal({ agent, workspaceId, rights }: Props) {
     (other) => other.isPrimary === true && other.id !== agent.id,
   );
   const [open, setOpen] = useState(false);
+  const openRef = useRef(false);
+  const setDialogOpen = (next: boolean) => {
+    openRef.current = next;
+    setOpen(next);
+  };
   const [dialog, setDialog] = useState<{
     naming: boolean;
     replacingName: string | null;
@@ -193,7 +198,7 @@ function Principal({ agent, workspaceId, rights }: Props) {
                 naming,
                 replacingName: naming ? (otherPrincipal?.name ?? null) : null,
               });
-              setOpen(true);
+              setDialogOpen(true);
             }}
           >
             {t(naming ? "principal.make" : "principal.unset", { name: agent.name })}
@@ -203,7 +208,7 @@ function Principal({ agent, workspaceId, rights }: Props) {
       <ConfirmDialog
         open={open}
         onOpenChange={(next) => {
-          if (!next) setOpen(false);
+          if (!next) setDialogOpen(false);
         }}
         tone={dialog.naming ? "default" : "danger"}
         title={t(dialog.naming ? "principal.makeTitle" : "principal.unsetTitle", { name: agent.name })}
@@ -218,18 +223,19 @@ function Principal({ agent, workspaceId, rights }: Props) {
         cancelLabel={t("instructions.discard")}
         confirming={save.isPending}
         onConfirm={() => {
+          if (!open || !openRef.current || save.isPending) return;
           const action = dialog;
           save.mutate(
             { workspaceId, agentId: agent.id, body: { isPrimary: action.naming } },
             {
               onSuccess: () => {
-                setOpen(false);
+                setDialogOpen(false);
                 outcome.done(
                   t(action.naming ? "principal.made" : "principal.unsetDone", { name: agent.name }),
                 );
               },
               onError: (error) => {
-                setOpen(false);
+                setDialogOpen(false);
                 outcome.failed(error);
               },
             },
