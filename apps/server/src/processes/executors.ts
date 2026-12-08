@@ -27,6 +27,7 @@ import type { AgentRow } from "../agents";
 import { queryRows } from "../bases/query";
 import {
   BUSINESS_CI_ESTIMATE_USD,
+  type BusinessCIPorts,
   baseReadable,
   businessCIPorts,
   evaluateBusinessCI,
@@ -41,7 +42,6 @@ import type { ConnectionRow } from "../integrations/access";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { mcpFor, secretsSentBy } from "../integrations/connectors";
 import { redactToolOutput } from "../integrations/tools";
-import { factsOf } from "../runtime/business-ci";
 import { BusinessCIReviewCache, REVIEWER_MODEL } from "../runtime/reviewer";
 import { sectorCredentials, sectorIn, sectorScope, sectorStopped } from "../sectors";
 import { wikiTxWriter } from "../wiki-official";
@@ -58,6 +58,7 @@ import {
   StepError,
   type WorkspaceMutationPort,
 } from "./motor";
+import { factsOf } from "./simulate";
 
 const { agents, connections, dbTables, dbViews, sectorGrants } = schema;
 
@@ -418,21 +419,14 @@ function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): Busin
       const actingFor = personOf(ctx.actor);
       const where = { workspaceId: ctx.workspaceId, sectorIds: [ctx.sectorId], actor, actingFor };
       const named = (await officialPolicies(deps.db)(where)).filter((p) => ctx.policyPageIds.includes(p.id));
-      const missing = ctx.policyPageIds.filter((id) => !named.some((p) => p.id === id));
-      if (missing.length > 0)
-        return {
-          outcome: "gap_criterion",
-          findings: missing.map((id) =>
-            finding("gap_criterion", `Policy page ${id} is missing, not official or outside this sector`, id),
-          ),
-        };
+      const missing = [...new Set(ctx.policyPageIds)].filter((id) => !named.some((p) => p.id === id));
+      // The run's steps and decision items are read by the whole sector: a page with an access list is enforced,
+      // but its ids, rules and the model's words about it stay out of them, whoever started the run.
+      const shielded = named.map((p) => (p.restricted ? { ...p, readable: false } : p));
       const provider = await deps.runtime.providerForWorkspace(ctx.workspaceId);
       const model = ctx.model?.model ?? REVIEWER_MODEL;
-      const modelId =
-        "error" in provider
-          ? null
-          : `${provider.kind}:${ctx.model?.model ?? utilityModel(provider.kind, REVIEWER_MODEL)}`;
-      const ports = {
+      const modelId = "error" in provider ? null : `${provider.kind}:${utilityModel(provider.kind, model)}`;
+      const ports: BusinessCIPorts = {
         ...businessCIPorts(
           deps.db,
           async (m) => {
@@ -457,7 +451,7 @@ function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): Busin
           },
           { cache: ciCache, modelId },
         ),
-        policies: async () => named,
+        policies: async () => shielded,
         budget,
       };
       const own: GateCall = {
@@ -468,21 +462,39 @@ function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): Busin
         preview: { title: ctx.action },
       };
       const run = { flags: new Set(ctx.risk.flags), reasons: ctx.risk.reasons };
-      const verdicts = [];
-      for (const call of ctx.calls?.length ? ctx.calls : [own]) {
-        const facts = factsOf({ ...ctx.input, ...ctx.steps, ...record(call.input) });
-        const { verdict } = await evaluateBusinessCI(ports, {
-          workspaceId: ctx.workspaceId,
-          sectorId: ctx.sectorId,
-          processId: ctx.processId,
-          run,
-          action: { ...call, facts },
-          actor,
-          actingFor,
-          at: deps.now(),
-        });
-        verdicts.push(verdict);
+      const judge = async (p: BusinessCIPorts) => {
+        const evaluations = [];
+        for (const call of ctx.calls?.length ? ctx.calls : [own])
+          evaluations.push(
+            await evaluateBusinessCI(p, {
+              workspaceId: ctx.workspaceId,
+              sectorId: ctx.sectorId,
+              processId: ctx.processId,
+              run,
+              action: { ...call, facts: factsOf(ctx, [record(call.input)]) },
+              actor,
+              actingFor,
+              at: deps.now(),
+            }),
+          );
+        return evaluations;
+      };
+      if (missing.length > 0) {
+        // Stage 1 only (pause, budget, the rules): no model reads a set with a page missing, and a block still wins.
+        const unreviewed = {
+          ...ports,
+          model: async () => ({ ok: false as const, error: "A policy is missing" }),
+        };
+        const stage1 = (await judge(unreviewed)).filter((e) => e.stage === "deterministic");
+        const findings = [
+          ...missing.map((id) =>
+            finding("gap_criterion", `Policy page ${id} is missing, not official or outside this sector`, id),
+          ),
+          ...stage1.flatMap((e) => e.verdict.findings),
+        ];
+        return { outcome: worstOutcome(findings.map((f) => f.outcome)), findings };
       }
+      const verdicts = (await judge(ports)).map((e) => e.verdict);
       return {
         outcome: worstOutcome(verdicts.map((v) => v.outcome)),
         findings: verdicts.flatMap((v) => v.findings),
