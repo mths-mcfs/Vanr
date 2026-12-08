@@ -253,6 +253,72 @@ describe("the canvas's Undo", () => {
     expect(spec.entry).toBe("agent_task-1");
     expect(spec.edges).toEqual([{ from: "agent_task-1", to: "agent_task-2" }]);
   });
+
+  test("removing an edge before deleting and undoing the entry step restores the entry so reconnecting stays publishable", async () => {
+    const { app } = await openEditor(undefined, "usr_ana", ONBOARD, "Onboard a client");
+    await app.user.click(mode("Flow"));
+    const canvas = await screen.findByRole("region", { name: "Process flow" });
+    await app.user.click(
+      within(screen.getByRole("group", { name: "Add the first step" })).getByRole("button", {
+        name: "Agent task",
+      }),
+    );
+    const toolbar = within(await screen.findByRole("toolbar", { name: "Edit steps" }));
+    await app.user.click(toolbar.getByRole("button", { name: "Agent task" }));
+    await app.user.click(toolbar.getByRole("button", { name: "Agent task" }));
+    const card = (id: string) => {
+      const found = canvas.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`);
+      if (found === null) throw new Error(`no card ${id}`);
+      return found;
+    };
+    const handle = (id: string, side: string) => {
+      const found = card(id).querySelector<HTMLElement>(`.react-flow__handle[data-handleid="${side}"]`);
+      if (found === null) throw new Error(`no handle ${side} on ${id}`);
+      return found;
+    };
+
+    // Delete A (agent_task-1), connect B -> C, then delete the edge B -> C.
+    card("agent_task-1").focus();
+    await app.user.keyboard("{Enter}");
+    await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(canvas.querySelector('.react-flow__node[data-id="agent_task-1"]') === null).toBe(true),
+    );
+    await app.user.click(handle("agent_task-2", "source-right"));
+    await app.user.click(handle("agent_task-3", "target-left"));
+    expect(await screen.findByText("Ready to publish.")).toBeDefined();
+
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const edgeEl = svg.appendChild(document.createElementNS("http://www.w3.org/2000/svg", "g"));
+    edgeEl.setAttribute("class", "react-flow__edge");
+    edgeEl.setAttribute("data-id", "edge-1");
+    edgeEl.setAttribute("tabindex", "0");
+    canvas.querySelector(".react-flow")?.append(svg);
+    edgeEl.focus();
+    await app.user.keyboard("{Enter}");
+    await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
+    svg.remove();
+
+    // Delete B (agent_task-2) so C becomes entry, then Undo to restore B and its entry.
+    card("agent_task-2").focus();
+    await app.user.keyboard("{Enter}");
+    await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(canvas.querySelector('.react-flow__node[data-id="agent_task-2"]') === null).toBe(true),
+    );
+    await app.user.click(toolbar.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(card("agent_task-2")).toBeDefined());
+
+    // Reconnect B -> C: entry must be B (agent_task-2), not C, so the process is ready to publish.
+    await app.user.click(handle("agent_task-2", "source-right"));
+    await app.user.click(handle("agent_task-3", "target-left"));
+    expect(await screen.findByText("Ready to publish.")).toBeDefined();
+
+    await app.user.click(mode("Code"));
+    const spec = JSON.parse(code());
+    expect(spec.entry).toBe("agent_task-2");
+    expect(spec.edges).toEqual([{ from: "agent_task-2", to: "agent_task-3" }]);
+  });
 });
 
 describe("saving, publishing and the versions", () => {
