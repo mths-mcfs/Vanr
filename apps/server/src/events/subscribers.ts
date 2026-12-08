@@ -11,7 +11,7 @@
 // - A process run's start and end, and a challenged premise, reach the workspace's browsers as id-only signals.
 // - The desk runtime's handoff queues a decision, and its process request starts the intake process (desk.ts).
 import { schema } from "@vanr/engine/db";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { fromPremiseChallenged } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
@@ -100,19 +100,6 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
       const watcherId = str(event.payload.watcherId);
       if (!watcherId) return;
       const dedupeKey = `premise:${event.id}`;
-      // A redelivery after the item was resolved or dismissed must not open another one.
-      const [seen] = await deps.db
-        .select({ id: decisionItems.id })
-        .from(decisionItems)
-        .where(
-          and(
-            eq(decisionItems.workspaceId, event.workspaceId),
-            eq(decisionItems.kind, "premise_challenged"),
-            eq(decisionItems.dedupeKey, dedupeKey),
-          ),
-        )
-        .limit(1);
-      if (seen) return;
 
       const [watcher] = await deps.db
         .select({
@@ -127,56 +114,48 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
         .limit(1);
       if (!watcher) return;
 
-      let subjectPageId: string | null = watcher.pageId;
-      let pageTitle: string | null = null;
-      if (subjectPageId !== null) {
-        const [page] = await deps.db
+      const [base] = await deps.db
+        .select({ pageId: dbDatabases.pageId })
+        .from(dbDatabases)
+        .where(and(eq(dbDatabases.workspaceId, event.workspaceId), eq(dbDatabases.id, watcher.databaseId)))
+        .limit(1);
+      if (!base) return;
+
+      const livePage = async (pageId: string) => {
+        const [found] = await deps.db
           .select({ id: knowledgePages.id, title: knowledgePages.title })
           .from(knowledgePages)
           .where(
             and(
               eq(knowledgePages.workspaceId, event.workspaceId),
-              eq(knowledgePages.id, subjectPageId),
+              eq(knowledgePages.id, pageId),
               isNull(knowledgePages.deletedAt),
             ),
           )
           .limit(1);
-        if (!page) return;
-        pageTitle = page.title;
-      } else {
-        // A database hosted inside a wiki page inherits that page's read ACL on the queued decision.
-        const [base] = await deps.db
-          .select({ pageId: dbDatabases.pageId })
-          .from(dbDatabases)
-          .where(and(eq(dbDatabases.workspaceId, event.workspaceId), eq(dbDatabases.id, watcher.databaseId)))
-          .limit(1);
-        if (base?.pageId) {
-          const [host] = await deps.db
-            .select({ id: knowledgePages.id, title: knowledgePages.title })
-            .from(knowledgePages)
-            .where(
-              and(
-                eq(knowledgePages.workspaceId, event.workspaceId),
-                eq(knowledgePages.id, base.pageId),
-                isNull(knowledgePages.deletedAt),
-              ),
-            )
-            .limit(1);
-          if (!host) return;
-          subjectPageId = host.id;
-          pageTitle = host.title;
-        }
-      }
+        return found ?? null;
+      };
 
-      const title = watcher.name.trim() || pageTitle || "Premise challenged";
+      const watchedPage = watcher.pageId !== null ? await livePage(watcher.pageId) : null;
+      if (watcher.pageId !== null && !watchedPage) return;
+
+      // A database hosted inside a wiki page always enforces that host page's read ACL, even when the watcher
+      // also names its own premise page.
+      const hostPage = base.pageId !== null ? await livePage(base.pageId) : null;
+      if (base.pageId !== null && !hostPage) return;
+
+      const subjectPage = watchedPage ?? hostPage;
+      const hostPageId = hostPage && subjectPage && hostPage.id !== subjectPage.id ? hostPage.id : null;
+      const title = watcher.name.trim() || subjectPage?.title || "Premise challenged";
       const observed = formatObservedPremise(event.payload);
       const input =
-        subjectPageId !== null
+        subjectPage !== null
           ? fromPremiseChallenged({
               workspaceId: event.workspaceId,
               sectorId: watcher.sectorId,
               watcherId: watcher.id,
-              pageId: subjectPageId,
+              pageId: subjectPage.id,
+              hostPageId,
               title,
               observed,
               eventId: event.id,
@@ -194,14 +173,32 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
               createdBy: null,
             };
 
-      let queued: { row: { id: string; sectorId: string | null }; queued: boolean };
-      try {
-        queued = await enqueueDecision(deps.db, input);
-      } catch (err) {
-        if (err instanceof HttpError && err.code === "decision.changed") return;
-        throw err;
-      }
-      if (!queued.queued) return;
+      // Serialize concurrent or redelivered handlers for the same event so an overlapping delivery after
+      // resolution or dismissal can never reopen the premise.
+      const queued = await deps.db.transaction(async (tx) => {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${`premise-decision:${event.workspaceId}:${event.id}`}, 0))`,
+        );
+        const [seen] = await tx
+          .select({ id: decisionItems.id })
+          .from(decisionItems)
+          .where(
+            and(
+              eq(decisionItems.workspaceId, event.workspaceId),
+              eq(decisionItems.kind, "premise_challenged"),
+              eq(decisionItems.dedupeKey, dedupeKey),
+            ),
+          )
+          .limit(1);
+        if (seen) return null;
+        try {
+          return await enqueueDecision(tx, input);
+        } catch (err) {
+          if (err instanceof HttpError && err.code === "decision.changed") return null;
+          throw err;
+        }
+      });
+      if (!queued?.queued) return;
       await decisionChanged(deps, event.workspaceId, {
         decisionId: queued.row.id,
         sectorId: queued.row.sectorId,

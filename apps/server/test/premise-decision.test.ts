@@ -32,9 +32,9 @@ async function waitFor<T>(fn: () => Promise<T | null | undefined>, timeoutMs = 5
   }
 }
 
-async function setupMarginBase(who: Person, workspaceId: string) {
+async function setupMarginBase(who: Person, workspaceId: string, pageSlug?: string) {
   const api = basesApi(who.browser);
-  const base = await api.create(workspaceId, { title: "Deals" });
+  const base = await api.create(workspaceId, { title: "Deals", ...(pageSlug ? { pageSlug } : {}) });
   const table = base.tables[0];
   if (!table) throw new Error("missing base table");
   await api.saveSchema(workspaceId, base.id, table.id, {
@@ -48,6 +48,14 @@ async function setupMarginBase(who: Person, workspaceId: string) {
     props: { [table.titlePropId]: "Enterprise", p_margin: 40 },
   });
   return { api, base, table, row };
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
 }
 
 describe("premise_challenged decision subscriber", () => {
@@ -142,12 +150,103 @@ describe("premise_challenged decision subscriber", () => {
     expect(allRows[0]?.status).toBe("resolved");
   });
 
-  test("respects restricted page ACLs and supports standalone Base watchers without a Wiki page", async () => {
+  test("an overlapping concurrent delivery racing with resolution never reopens the premise", async () => {
+    const ana = await signedIn(server, "Ana", email("ana"));
+    const { workspaceId } = await seedWorkspace(server, ana, "Race");
+    const page = await wikiApi(ana.browser).createWikiPage(workspaceId, {
+      title: "Race floor",
+      body: "Margins stay above 30%.",
+    });
+    const { base } = await setupMarginBase(ana, workspaceId);
+    const made = await call(ana, "POST", `/api/v1/workspaces/${workspaceId}/wiki/watchers`, {
+      name: "Race margin",
+      databaseId: base.id,
+      pageId: page.slug,
+      query: { agg: "min", prop: "p_margin" },
+      assertion: { op: "gte", value: 30 },
+    });
+    expect(made.status).toBe(201);
+
+    const raceEvent = {
+      id: "ev_race_overlap",
+      workspaceId,
+      sectorId: null,
+      type: "knowledge.premise_challenged",
+      subjectKind: "knowledge_watcher",
+      subjectId: made.body.id as string,
+      actor: null,
+      payload: {
+        watcherId: made.body.id,
+        pageId: made.body.pageId,
+        agg: "min",
+        prop: "p_margin",
+        value: 9,
+        assertion: { op: "gte", value: 30 },
+      },
+      attempt: 1,
+      dedupeKey: "knowledge.premise_challenged:race_overlap",
+      source: null,
+      untrusted: false,
+      occurredAt: new Date().toISOString(),
+    };
+
+    // Hold delivery B after all pre-transaction lookups, right before entering the lock-protected transaction.
+    const arrivedAtTx = deferred<void>();
+    const releaseSecond = deferred<void>();
+    const heldDb = new Proxy(server.deps.db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof target.transaction>) => {
+            arrivedAtTx.resolve();
+            await releaseSecond.promise;
+            return target.transaction(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const slowDelivery = premiseChallengedDecisions({ ...server.deps, db: heldDb }).handle(raceEvent);
+    await arrivedAtTx.promise;
+
+    // While delivery B is suspended mid-flight, delivery A queues the item and Ana resolves it.
+    await premiseChallengedDecisions(server.deps).handle(raceEvent);
+    const open = await call(ana, "GET", `/api/v1/workspaces/${workspaceId}/decisions?status=open`);
+    const item = open.body.decisions.find((d: { title: string }) => d.title === "Race margin");
+    expect(item).toBeDefined();
+    const resolved = await call(
+      ana,
+      "POST",
+      `/api/v1/workspaces/${workspaceId}/decisions/${item.id}/resolve`,
+      { choice: "Acknowledge race", note: "Closed before slow delivery finished." },
+    );
+    expect(resolved.status).toBe(200);
+
+    // Release delivery B: the advisory lock + all-status lookup inside the tx must keep the item closed.
+    releaseSecond.resolve();
+    await slowDelivery;
+
+    const rows = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(
+        and(
+          eq(schema.decisionItems.workspaceId, workspaceId),
+          eq(schema.decisionItems.kind, "premise_challenged"),
+          eq(schema.decisionItems.dedupeKey, "premise:ev_race_overlap"),
+        ),
+      );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("resolved");
+  });
+
+  test("enforces both watched page and Base host page ACLs, and supports standalone Base watchers", async () => {
     const ana = await signedIn(server, "Ana", email("ana"));
     const { workspaceId } = await seedWorkspace(server, ana, "Acl");
     const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
 
-    // Watcher on a private page: Beto cannot see the queued decision.
+    // 1. Watcher on a private page: Beto cannot see the queued decision.
     const privatePage = await wikiApi(ana.browser).createWikiPage(workspaceId, {
       title: "Private pricing",
       body: "Secret floor 30%.",
@@ -184,7 +283,73 @@ describe("premise_challenged decision subscriber", () => {
       "Secret margin",
     );
 
-    // Standalone Base watcher (pageId: null, no host page): visible to workspace members.
+    // 2. Base hosted on a restricted Wiki page + watcher pointing to a workspace-visible premise page:
+    // Beto reads the premise page, NOT the host page, so Decisions must hide the item from both list and get.
+    const restrictedHost = await wikiApi(ana.browser).createWikiPage(workspaceId, {
+      title: "Restricted payroll host",
+      body: "Only Ana reads this Base host.",
+    });
+    const hostRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, restrictedHost.slug);
+    await server.deps.db
+      .update(schema.knowledgePages)
+      .set({ access: { kind: "private", principals: [`user:${ana.user.id}`] } })
+      .where(eq(schema.knowledgePages.id, hostRow.id));
+
+    const publicPremise = await wikiApi(ana.browser).createWikiPage(workspaceId, {
+      title: "Public margin premise",
+      body: "Workspace-visible premise.",
+    });
+    const publicPremiseRow = await pageBySlug(
+      server.deps.db,
+      { workspaceId, system: true },
+      publicPremise.slug,
+    );
+    expect(
+      (await call(beto, "GET", `/api/v1/workspaces/${workspaceId}/wiki/pages/${publicPremise.slug}`)).status,
+    ).toBe(200);
+    expect(
+      (await call(beto, "GET", `/api/v1/workspaces/${workspaceId}/wiki/pages/${restrictedHost.slug}`)).status,
+    ).toBe(404);
+
+    const hostedBase = await setupMarginBase(ana, workspaceId, restrictedHost.slug);
+    const dualPageWatcher = await call(ana, "POST", `/api/v1/workspaces/${workspaceId}/wiki/watchers`, {
+      name: "Payroll margin",
+      databaseId: hostedBase.base.id,
+      pageId: publicPremise.slug,
+      query: { agg: "min", prop: "p_margin" },
+      assertion: { op: "gte", value: 30 },
+    });
+    expect(dualPageWatcher.status).toBe(201);
+    await hostedBase.api.updateRow(workspaceId, hostedBase.base.id, hostedBase.row.id, {
+      props: { p_margin: 7 },
+    });
+
+    const anaPayroll = await waitFor(async () => {
+      const list = await call(ana, "GET", `/api/v1/workspaces/${workspaceId}/decisions?status=open`);
+      return list.body.decisions?.find((d: { title: string }) => d.title === "Payroll margin");
+    });
+    expect(anaPayroll).toMatchObject({
+      kind: "premise_challenged",
+      subjectKind: "page",
+      subjectId: publicPremiseRow.id,
+      payload: { watcherId: dualPageWatcher.body.id, hostPageId: hostRow.id },
+    });
+    const betoListAfterHost = await call(
+      beto,
+      "GET",
+      `/api/v1/workspaces/${workspaceId}/decisions?status=open`,
+    );
+    expect(betoListAfterHost.body.decisions.map((d: { title: string }) => d.title)).not.toContain(
+      "Payroll margin",
+    );
+    const betoDirectHost = await call(
+      beto,
+      "GET",
+      `/api/v1/workspaces/${workspaceId}/decisions/${anaPayroll.id}`,
+    );
+    expect(betoDirectHost.status).toBe(404);
+
+    // 3. Standalone Base watcher (pageId: null, no host page): visible to workspace members.
     const openBase = await setupMarginBase(ana, workspaceId);
     const openWatcher = await call(ana, "POST", `/api/v1/workspaces/${workspaceId}/wiki/watchers`, {
       name: "Open margin",
@@ -208,36 +373,37 @@ describe("premise_challenged decision subscriber", () => {
     });
   });
 
-  test("skips queueing when the watcher or its target page was deleted before delivery", async () => {
+  test("skips queueing when the watcher, its target page, or its Base host page was deleted before delivery", async () => {
     const ana = await signedIn(server, "Ana", email("ana"));
     const { workspaceId } = await seedWorkspace(server, ana, "Deleted");
-    const page = await wikiApi(ana.browser).createWikiPage(workspaceId, {
+    const subscriber = premiseChallengedDecisions(server.deps);
+
+    // 1. Target page trashed before delivery.
+    const trashedPage = await wikiApi(ana.browser).createWikiPage(workspaceId, {
       title: "Temp rule",
       body: "Floor 30%.",
     });
-    const { base } = await setupMarginBase(ana, workspaceId);
-    const made = await call(ana, "POST", `/api/v1/workspaces/${workspaceId}/wiki/watchers`, {
+    const base1 = await setupMarginBase(ana, workspaceId);
+    const watcherOnTrashedPage = await call(ana, "POST", `/api/v1/workspaces/${workspaceId}/wiki/watchers`, {
       name: "Temp watcher",
-      databaseId: base.id,
-      pageId: page.slug,
+      databaseId: base1.base.id,
+      pageId: trashedPage.slug,
       query: { agg: "min", prop: "p_margin" },
       assertion: { op: "gte", value: 30 },
     });
-    expect(made.status).toBe(201);
-
-    await wikiApi(ana.browser).deleteWikiPage(workspaceId, page.slug);
-    const subscriber = premiseChallengedDecisions(server.deps);
+    expect(watcherOnTrashedPage.status).toBe(201);
+    await wikiApi(ana.browser).deleteWikiPage(workspaceId, trashedPage.slug);
     await subscriber.handle({
       id: "ev_deleted_page",
       workspaceId,
       sectorId: null,
       type: "knowledge.premise_challenged",
       subjectKind: "knowledge_watcher",
-      subjectId: made.body.id,
+      subjectId: watcherOnTrashedPage.body.id,
       actor: null,
       payload: {
-        watcherId: made.body.id,
-        pageId: made.body.pageId,
+        watcherId: watcherOnTrashedPage.body.id,
+        pageId: watcherOnTrashedPage.body.pageId,
         agg: "min",
         prop: "p_margin",
         value: 5,
@@ -250,16 +416,35 @@ describe("premise_challenged decision subscriber", () => {
       occurredAt: new Date().toISOString(),
     });
 
-    await call(ana, "DELETE", `/api/v1/workspaces/${workspaceId}/wiki/watchers/${made.body.id}`);
+    // 2. Separate watcher on a live page deleted with 204 before delivery.
+    const livePage = await wikiApi(ana.browser).createWikiPage(workspaceId, {
+      title: "Live rule",
+      body: "Floor 30%.",
+    });
+    const base2 = await setupMarginBase(ana, workspaceId);
+    const deletedWatcher = await call(ana, "POST", `/api/v1/workspaces/${workspaceId}/wiki/watchers`, {
+      name: "Deleted watcher",
+      databaseId: base2.base.id,
+      pageId: livePage.slug,
+      query: { agg: "min", prop: "p_margin" },
+      assertion: { op: "gte", value: 30 },
+    });
+    expect(deletedWatcher.status).toBe(201);
+    const removed = await call(
+      ana,
+      "DELETE",
+      `/api/v1/workspaces/${workspaceId}/wiki/watchers/${deletedWatcher.body.id}`,
+    );
+    expect(removed.status).toBe(204);
     await subscriber.handle({
       id: "ev_deleted_watcher",
       workspaceId,
       sectorId: null,
       type: "knowledge.premise_challenged",
       subjectKind: "knowledge_watcher",
-      subjectId: made.body.id,
+      subjectId: deletedWatcher.body.id,
       actor: null,
-      payload: { watcherId: made.body.id },
+      payload: { watcherId: deletedWatcher.body.id },
       attempt: 1,
       dedupeKey: "knowledge.premise_challenged:deleted_watcher",
       source: null,
@@ -267,7 +452,50 @@ describe("premise_challenged decision subscriber", () => {
       occurredAt: new Date().toISOString(),
     });
 
+    // 3. Base host page trashed before delivery while the watcher's own premise page stays live.
+    const trashedHost = await wikiApi(ana.browser).createWikiPage(workspaceId, {
+      title: "Trashed host",
+      body: "Host for a Base.",
+    });
+    const hostedBase = await setupMarginBase(ana, workspaceId, trashedHost.slug);
+    const watcherOnTrashedHost = await call(ana, "POST", `/api/v1/workspaces/${workspaceId}/wiki/watchers`, {
+      name: "Trashed host watcher",
+      databaseId: hostedBase.base.id,
+      pageId: livePage.slug,
+      query: { agg: "min", prop: "p_margin" },
+      assertion: { op: "gte", value: 30 },
+    });
+    expect(watcherOnTrashedHost.status).toBe(201);
+    await wikiApi(ana.browser).deleteWikiPage(workspaceId, trashedHost.slug);
+    await subscriber.handle({
+      id: "ev_deleted_host",
+      workspaceId,
+      sectorId: null,
+      type: "knowledge.premise_challenged",
+      subjectKind: "knowledge_watcher",
+      subjectId: watcherOnTrashedHost.body.id,
+      actor: null,
+      payload: {
+        watcherId: watcherOnTrashedHost.body.id,
+        pageId: watcherOnTrashedHost.body.pageId,
+        agg: "min",
+        prop: "p_margin",
+        value: 5,
+        assertion: { op: "gte", value: 30 },
+      },
+      attempt: 1,
+      dedupeKey: "knowledge.premise_challenged:deleted_host",
+      source: null,
+      untrusted: false,
+      occurredAt: new Date().toISOString(),
+    });
+
     const list = await call(ana, "GET", `/api/v1/workspaces/${workspaceId}/decisions`);
     expect(list.body.decisions).toEqual([]);
+    const rows = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(eq(schema.decisionItems.workspaceId, workspaceId));
+    expect(rows).toEqual([]);
   });
 });

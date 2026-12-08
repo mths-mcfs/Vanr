@@ -132,6 +132,8 @@ export const fromPremiseChallenged = (p: {
   sectorId: string | null;
   watcherId: string;
   pageId: string;
+  /** The Base's host page when distinct from `pageId`: readers must also read it. */
+  hostPageId?: string | null;
   title: string;
   observed: string;
   /** The domain event that carried it: one item per event. */
@@ -144,7 +146,11 @@ export const fromPremiseChallenged = (p: {
   sectorId: p.sectorId,
   subjectKind: "page",
   subjectId: p.pageId,
-  payload: { watcherId: p.watcherId, eventId: p.eventId },
+  payload: {
+    watcherId: p.watcherId,
+    eventId: p.eventId,
+    ...(p.hostPageId ? { hostPageId: p.hostPageId } : {}),
+  },
   dedupeKey: `premise:${p.eventId}`,
   createdBy: null,
 });
