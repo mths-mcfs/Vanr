@@ -25,6 +25,42 @@ export default {
   "team.delegation.expired": "expired",
   "team.delegation.new": "New",
   "team.someAgent": "An agent",
+  "team.specialists":
+    "The other agents are optional: specialists and conversation partners. Operational budgets, processes and connectors live in sectors.",
+  "principal.title": "Principal Agent",
+  "principal.badge": "Principal Agent",
+  "principal.body": "Coordinates the work across every sector of the workspace.",
+  "principal.none": "No Principal Agent yet. Name one in an agent's Settings tab.",
+  "principal.isThis": "This agent coordinates the work across every sector of the workspace.",
+  "principal.makeHelp":
+    "The Principal Agent coordinates the work across sectors. A workspace has one at most.",
+  "principal.make": "Make {name} the Principal Agent",
+  "principal.makeTitle": "Make {name} the Principal Agent?",
+  "principal.makeBody":
+    "It will coordinate the work across every sector. If another agent holds the role, that agent goes back to being a regular one.",
+  "principal.makeBodyReplace":
+    "It will coordinate the work across every sector. {name} will go back to being a regular agent.",
+  "principal.made": "{name} is now the Principal Agent",
+  "principal.unset": "Remove the role from {name}",
+  "principal.unsetTitle": "Remove the Principal Agent role from {name}?",
+  "principal.unsetBody": "The workspace will have no Principal Agent until someone names another one.",
+  "principal.unsetDone": "{name} is no longer the Principal Agent",
+  "principal.newLabel": "Make it the workspace's Principal Agent",
+  "principal.newHint": "It will coordinate the work across every sector.",
+  "principal.newReplaces": "It will coordinate the work across every sector, in place of {name}.",
+  "principal.newYes": "Yes",
+  "principal.newYesReplaces": "Yes (replaces {name})",
+  "principal.newNo": "No",
+  "sectors.title": "Budget and connectors",
+  "sectors.settings":
+    "Operational budgets and connectors live in each sector this agent works for. This agent's monthly cap (its own or the workspace default) still applies.",
+  "sectors.access":
+    "A sector's operational connectors are granted to the sector, not to each agent. This tab keeps only the agent's own reach and accounts.",
+  "sectors.open": "Open sectors",
+  "sectors.list": "Sectors",
+  "sectors.one": "Open the {name} sector",
+  "sectors.pausedOne": "Open the {name} sector, paused",
+  "sectors.paused": "Paused",
 
   // The card of a picked agent.
   "card.role": "Role",
@@ -179,7 +215,7 @@ export default {
   "overview.runs": "Runs",
   "overview.spent": "Spent",
   "overview.budget": "Budget",
-  "overview.budgetUse": "{percent}% of {budget}",
+  "overview.budgetBySectors": "Operational budgets live in Sectors.",
   "overview.where": "Channels it is in",
   "overview.noChannels": "It is not in any channel yet.",
   "overview.privateChannel": "A private channel",

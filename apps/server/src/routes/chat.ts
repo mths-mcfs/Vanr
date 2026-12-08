@@ -106,6 +106,7 @@ const toChannel = (row: ChannelRow, isMember: boolean, generalId: string | null,
   createdAt: row.createdAt.toISOString(),
   unreadCount: unread,
   budgetPerMonthUsd: row.budgetPerMonthUsd,
+  sectorId: row.sectorId,
 });
 
 async function defaultChannelId(db: Db, workspaceId: string): Promise<string | null> {

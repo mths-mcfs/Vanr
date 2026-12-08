@@ -19,6 +19,8 @@ export interface Channel {
   isGeneral: boolean;
   isMember: boolean;
   name: string;
+  /** The sector whose exception channel this is; null for a channel of the whole workspace. */
+  sectorId?: string | null;
   topic: string;
   unreadCount: number;
   visibility: ChannelVisibility;

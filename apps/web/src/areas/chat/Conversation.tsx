@@ -37,6 +37,7 @@ import { MessageItem } from "./Message.tsx";
 import { dayKey, MessageLog } from "./MessageLog.tsx";
 import { AgentNotices } from "./Notices.tsx";
 import { RecapButton } from "./Recap.tsx";
+import { SectorCue } from "./sector.tsx";
 import { ThreadPanel } from "./Thread.tsx";
 
 const ThreadAddress = z.object({ thread: z.string().min(1).max(64).optional() });
@@ -129,7 +130,7 @@ function JoinBar({ channel }: { channel: Channel }) {
 
 function Header({ target, onFocus }: { target: Kind; onFocus: (messageId: string) => void }) {
   const t = useMessages("chat");
-  const { directory } = useConversation();
+  const { directory, workspaceId, sector } = useConversation();
   if (target.kind === "agent") return <AgentDmHeader agentId={target.agentId} />;
   if (target.kind === "person")
     return <h1 className="vr-visually-hidden">{directory.personName(target.userId)}</h1>;
@@ -141,6 +142,7 @@ function Header({ target, onFocus }: { target: Kind; onFocus: (messageId: string
         {channel.name} {priv ? t("room.private") : t("room.public")}
       </h1>
       {priv && <Icon icon={Lock} size="sm" />}
+      <SectorCue workspaceId={workspaceId} sector={sector} />
       <p className="chat__topic" title={channel.topic}>
         {channel.topic}
       </p>

@@ -1,13 +1,14 @@
 // What every piece of an open conversation reads: the workspace and the channel, who is looking, the
 // names of the people and agents in it, the channels this person can read (a card links only to
-// those), and whether they are a member. The server decides every action; these only hide controls.
+// those), whether they are a member, and the sector the channel belongs to. The server decides every action; these only hide controls.
 import { useApiQuery } from "@vanr/client/react";
-import type { Channel, DirectoryMember } from "@vanr/contract";
+import type { Channel, DirectoryMember, Sector } from "@vanr/contract";
 import { createContext, type ReactNode, useContext, useMemo } from "react";
 import { mayStopRun } from "../../frame/RunControls.tsx";
 import { useDirectory, useMe } from "../control/cards.ts";
 import type { Directory, Me } from "../control/shared.tsx";
 import type { MentionLookup } from "./body.tsx";
+import { useChannelSector } from "./sector.tsx";
 
 export type Conversation = {
   workspaceId: string;
@@ -21,6 +22,8 @@ export type Conversation = {
   channelsLoading: boolean;
   readableChannels: ReadonlySet<string>;
   member: boolean;
+  /** The sector the channel belongs to, with its pause; null for a channel of no sector, or while unknown. */
+  sector: Sector | null;
   mention: MentionLookup;
   /** May stop this agent's run: whoever manages agents, its owner, or whoever asked for the run. */
   mayStop: (agentId: string, initiatedBy: string | null) => boolean;
@@ -56,6 +59,10 @@ export function ConversationProvider({
   const people = listed.data;
   const channelList = channels.data;
   const channelsLoading = channels.isPending;
+  const sector = useChannelSector(
+    workspaceId,
+    channelList?.find((channel) => channel.id === channelId),
+  );
   const value = useMemo((): Conversation => {
     const byHandle = new Map(
       (people ?? []).flatMap((entry) =>
@@ -72,6 +79,7 @@ export function ConversationProvider({
       channelsLoading,
       readableChannels: new Set((channelList ?? []).map((channel) => channel.id)),
       member,
+      sector,
       mention: (handle) => {
         const found = byHandle.get(handle.toLowerCase());
         return found === undefined ? undefined : { name: found.name, kind: found.type };
@@ -79,6 +87,6 @@ export function ConversationProvider({
       mayStop: (agentId, initiatedBy) =>
         mayStopRun(me, { ownerUserId: directory.agentOwner(agentId), initiatedBy }),
     };
-  }, [workspaceId, channelId, me, directory, people, channelList, channelsLoading, member]);
+  }, [workspaceId, channelId, me, directory, people, channelList, channelsLoading, member, sector]);
   return <ConversationContext.Provider value={value}>{children}</ConversationContext.Provider>;
 }

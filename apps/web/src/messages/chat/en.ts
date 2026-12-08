@@ -99,6 +99,12 @@ export default {
   "template.run.channelBudgetExhausted": "I stopped because this channel spent its budget for the month.",
   "template.run.sessionBudgetExhausted": "I stopped because this issue's spending cap per session ran out.",
   "template.run.budgetExhausted": "I stopped because I spent my budget for the month.",
+  "template.run.sectorStopped": "I stopped because this sector is paused or spent its budget for the month.",
+  "sector.link": "Sector: {name}",
+  "sector.linkPaused": "Sector: {name}, paused",
+  "sector.paused": "Paused",
+  "sector.pausedNote":
+    "{name} is paused: its agents won't answer or use tools in this channel until it resumes.",
   "template.routine.failed": "The routine “{name}” failed. {summary}",
   "template.routine.failedStreak": "The routine “{name}” failed {count} times in a row. {summary}",
   "template.routine.paused":

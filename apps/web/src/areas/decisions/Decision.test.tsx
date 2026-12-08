@@ -1,0 +1,536 @@
+import { describe, expect, test } from "bun:test";
+import { screen, waitFor, within } from "@testing-library/react";
+import { renderApp } from "../../../test/app.tsx";
+import { decisionsServer, WORKSPACE } from "./testing.test.ts";
+
+const page = (id: string) => `/workspace/${WORKSPACE}/decisions/${id}`;
+
+async function openItem(
+  id: string,
+  options: { as?: string; setup?: (fake: ReturnType<typeof decisionsServer>) => void } = {},
+) {
+  const fake = decisionsServer();
+  options.setup?.(fake);
+  const app = await renderApp({ path: page(id), signedInAs: options.as ?? "usr_ana", server: fake.server });
+  await screen.findByRole("heading", { level: 1 });
+  return { app, ...fake };
+}
+
+type Fake = ReturnType<typeof decisionsServer>;
+type StoredApproval = Fake["server"]["control"]["approvals"][number]["approval"];
+
+/** Changes the approval behind `dec_approval` as the server holds it. */
+function editApproval(fake: Pick<Fake, "server">, change: (approval: StoredApproval) => StoredApproval) {
+  const stored = fake.server.control.approvals.find((each) => each.approval.id === "apr_post");
+  if (stored === undefined) throw new Error("no apr_post");
+  stored.approval = change(stored.approval);
+}
+
+describe("an item's page, by kind", () => {
+  test("an approval shows the exact effect, its class, and approve or reject", async () => {
+    await openItem("dec_approval");
+    expect(screen.getByRole("heading", { level: 1, name: "Post in #print-queue" })).toBeDefined();
+    expect(screen.getByRole("meter", { name: "Effect" }).getAttribute("aria-valuenow")).toBe("2");
+    const effect = within(await screen.findByRole("region", { name: "What would happen" }));
+    expect(effect.getByText("post_message")).toBeDefined();
+    expect(effect.getByText("The Hartley proofs are ready for pickup.")).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Approve" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDefined();
+    expect(screen.getByRole("link", { name: "Approvals" })).toBeDefined();
+  });
+
+  test("A3: a waiting approval shows why the gate asks, the run's risk flags and a misleading link", async () => {
+    await openItem("dec_approval", {
+      setup: (fake) =>
+        editApproval(fake, (approval) => ({
+          ...approval,
+          effect: "K3",
+          gateReason: "untrusted_to_external",
+          flags: [
+            { flag: "A", source: "hartley.example/brief" },
+            { flag: "C", source: "post_message" },
+          ],
+          preview: {
+            ...approval.preview,
+            title: approval.title,
+            links: ["hartley.example/proofs → https://elsewhere.example/login", "hartley.example/pickup"],
+          },
+        })),
+    });
+    const effect = within(await screen.findByRole("region", { name: "What would happen" }));
+    const gate = within(effect.getByRole("region", { name: "Why it needs you" }));
+    expect(gate.getByText("The run read outside content and wants to send something outside.")).toBeDefined();
+    expect(gate.getByText("Read outside content: hartley.example/brief")).toBeDefined();
+    expect(gate.getByText("Acts outside: post_message")).toBeDefined();
+    const misleading = effect
+      .getByText("hartley.example/proofs → https://elsewhere.example/login")
+      .closest("li");
+    expect(misleading?.getAttribute("data-misleading")).toBe("true");
+    expect(
+      within(misleading as HTMLElement).getByText("The text shows one address and the link goes to another."),
+    ).toBeDefined();
+    expect(
+      effect.getByText("hartley.example/pickup").closest("li")?.getAttribute("data-misleading"),
+    ).toBeNull();
+    // What cannot be undone is approved with the danger button.
+    expect((await screen.findByRole("button", { name: "Approve" })).className).toContain("vr-button--danger");
+  });
+
+  test("A3: a command the policy stopped says what it deletes", async () => {
+    await openItem("dec_approval", {
+      setup: (fake) =>
+        editApproval(fake, (approval) => ({
+          ...approval,
+          params: {
+            ...approval.params,
+            commandPolicy: { why: ["delete"], deletes: ["/srv/proofs", "/srv/archive"], opaque: [] },
+          },
+        })),
+    });
+    const gate = within(await screen.findByRole("region", { name: "Why it needs you" }));
+    expect(
+      gate.getByText(
+        "The command deletes (/srv/proofs, /srv/archive). A delete the command reader recognizes asks a person.",
+      ),
+    ).toBeDefined();
+  });
+
+  test("a knowledge gap says what is missing and offers to write the rule down", async () => {
+    await openItem("dec_gap");
+    expect(screen.getByText("No rule covers this case")).toBeDefined();
+    expect(screen.getByRole("textbox", { name: "Decision" })).toBeDefined();
+    expect(screen.getByRole("group", { name: "Write it down" })).toBeDefined();
+    expect(screen.getByRole("link", { name: "Conversation" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/channel/ch_general`,
+    );
+    expect(screen.getByRole("link", { name: "Sector" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/sectors/sec_print`,
+    );
+    expect(screen.getByRole("link", { name: "Processes" })).toBeDefined();
+  });
+
+  test("a process question offers its options only, when it takes no free answer", async () => {
+    await openItem("dec_ask");
+    expect(screen.getByText("A process step waits for your answer.")).toBeDefined();
+    expect(screen.getByRole("radio", { name: "Matte" })).toBeDefined();
+    expect(screen.getByRole("radio", { name: "Gloss" })).toBeDefined();
+    expect(screen.queryByRole("radio", { name: "Another answer" }) === null).toBe(true);
+    expect(screen.queryByRole("textbox", { name: "Decision" }) === null).toBe(true);
+  });
+
+  test("a process question that takes a free answer has a box for it", async () => {
+    const { app, state } = await openItem("dec_ask", {
+      setup: ({ state }) => {
+        const ask = state.items.find((each) => each.id === "dec_ask");
+        if (ask) ask.payload = { ...ask.payload, allowFreeText: true };
+      },
+    });
+    await app.user.click(screen.getByRole("radio", { name: "Another answer" }));
+    await app.user.type(screen.getByRole("textbox", { name: "Your answer" }), "Linen");
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    await waitFor(() => expect(state.resolved.at(-1)?.body).toEqual({ choice: "Linen" }));
+  });
+
+  test("a debate between sectors shows the synthesis, the strongest objection and the sectors", async () => {
+    await openItem("dec_debate");
+    const debate = within(screen.getByRole("region", { name: "The debate" }));
+    expect(debate.getByText("Take them, with a 30% surcharge.")).toBeDefined();
+    expect(debate.getByText("Strongest objection")).toBeDefined();
+    expect(debate.getByText("The night crew is already short.")).toBeDefined();
+    expect(await debate.findByText("Sales")).toBeDefined();
+    expect(screen.getByRole("radio", { name: "Accept the synthesis" })).toBeDefined();
+    expect(screen.getByRole("radio", { name: "Uphold the objection" })).toBeDefined();
+    expect(screen.getByRole("link", { name: "Debate" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/debates/deb_rush`,
+    );
+  });
+
+  test("a contradicted page shows the fact that contradicts it", async () => {
+    await openItem("dec_premise");
+    expect(screen.getByText("What the data shows now")).toBeDefined();
+    expect(screen.getByText("Tinta Sul stopped selling cyan in October.")).toBeDefined();
+    expect(screen.getByRole("radio", { name: "The page needs updating" })).toBeDefined();
+  });
+
+  test("a promotion conflict lists the pages it conflicts with", async () => {
+    await openItem("dec_promote");
+    const conflicts = within(screen.getByRole("region", { name: "Conflicts found when promoting" }));
+    expect(conflicts.getByText("Old press rules")).toBeDefined();
+    expect(conflicts.getByText("Says to oil the rollers daily")).toBeDefined();
+    expect(conflicts.getByText("Checked on version 2 of the page.")).toBeDefined();
+    // No sector: no precedent to keep.
+    expect(screen.getByRole("checkbox", { name: /Save a precedent/ }).getAttribute("data-disabled")).toBe("");
+  });
+
+  test("a desk handoff links to the conversation and writes nothing down", async () => {
+    await openItem("dec_handoff");
+    expect(screen.getByText("Asked for a person twice.")).toBeDefined();
+    expect(screen.getByRole("link", { name: "Desk conversation" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/desk/dconv_1`,
+    );
+    expect(screen.getByRole("radio", { name: "I'm handling it" })).toBeDefined();
+    expect(screen.queryByRole("group", { name: "Write it down" }) === null).toBe(true);
+  });
+});
+
+describe("deciding", () => {
+  test("approving sends the hash of the effect shown", async () => {
+    const { app, state } = await openItem("dec_approval");
+    await app.user.type(await screen.findByRole("textbox", { name: "Note" }), "Go ahead");
+    await app.user.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() =>
+      expect(state.resolved.at(-1)).toEqual({
+        decisionId: "dec_approval",
+        body: { choice: "approve", note: "Go ahead", payloadHash: "hash_post_1" },
+      }),
+    );
+    expect(await screen.findByText("Outcome")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Approve" }) === null).toBe(true);
+  });
+
+  test("rejecting runs nothing, so it sends no hash", async () => {
+    const { app, state } = await openItem("dec_approval");
+    await app.user.click(await screen.findByRole("button", { name: "Reject" }));
+    await waitFor(() => expect(state.resolved.at(-1)?.body).toEqual({ choice: "reject" }));
+  });
+
+  test("an effect that changed is refused with a 409, said on the page, and reloading clears it", async () => {
+    const { app, state } = await openItem("dec_approval", {
+      setup: ({ state }) => state.hashes.set("apr_post", "hash_post_2"),
+    });
+    await app.user.click(await screen.findByRole("button", { name: "Approve" }));
+    const callout = await screen.findByRole("alert");
+    expect(within(callout).getByText("This item changed since you opened it")).toBeDefined();
+    expect(
+      within(callout).getByText(
+        "What would run is not what you saw. Reload and look at it again before you decide.",
+      ),
+    ).toBeDefined();
+    // Nothing was decided.
+    expect(state.items.find((each) => each.id === "dec_approval")?.status).toBe("pending");
+    const reads = app.server.calls.filter((call) => call.method === "getDecision").length;
+    await app.user.click(within(callout).getByRole("button", { name: "Reload" }));
+    await waitFor(() =>
+      expect(screen.queryByText("This item changed since you opened it") === null).toBe(true),
+    );
+    expect(app.server.calls.filter((call) => call.method === "getDecision").length).toBeGreaterThan(reads);
+  });
+
+  test("an item someone else decided first is a 409 too, not a silent failure", async () => {
+    const { app, state } = await openItem("dec_ask");
+    await app.user.click(screen.getByRole("radio", { name: "Gloss" }));
+    const ask = state.items.find((each) => each.id === "dec_ask");
+    if (ask) ask.status = "resolved";
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    const callout = await screen.findByRole("alert");
+    expect(
+      within(callout).getByText("Someone already decided this. Reload to see the outcome."),
+    ).toBeDefined();
+  });
+
+  test("a process question takes the picked option", async () => {
+    const { app, state } = await openItem("dec_ask");
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    expect(await screen.findByText("Pick or write an answer first.")).toBeDefined();
+    expect(state.resolved.length).toBe(0);
+    await app.user.click(screen.getByRole("radio", { name: "Gloss" }));
+    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    await waitFor(() => expect(state.resolved.at(-1)?.body).toEqual({ choice: "Gloss" }));
+    expect(await screen.findByText("Gloss", { selector: "dd" })).toBeDefined();
+  });
+
+  test("S4/A5: Reload reads the approval again, so the next approve sends the effect's current hash", async () => {
+    const fake = await openItem("dec_approval", {
+      setup: ({ state }) => state.hashes.set("apr_post", "hash_post_2"),
+    });
+    const { app, state } = fake;
+    await app.user.click(await screen.findByRole("button", { name: "Approve" }));
+    const callout = await screen.findByRole("alert");
+    // The request was edited meanwhile: the server now holds the new hash.
+    editApproval(fake, (approval) => ({ ...approval, payloadHash: "hash_post_2" }));
+    const reads = app.server.calls.filter((call) => call.method === "getApproval").length;
+    await app.user.click(within(callout).getByRole("button", { name: "Reload" }));
+    await waitFor(() =>
+      expect(app.server.calls.filter((call) => call.method === "getApproval").length).toBeGreaterThan(reads),
+    );
+    await waitFor(() => expect(screen.queryByRole("alert") === null).toBe(true));
+    await app.user.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(state.resolved.at(-1)?.body.payloadHash).toBe("hash_post_2"));
+    expect(await screen.findByText("Outcome")).toBeDefined();
+  });
+
+  test("S5/A8: a dismissal refused with a 409 closes its dialog and shows the reload on the page", async () => {
+    const { app, state } = await openItem("dec_handoff");
+    await app.user.click(screen.getByRole("button", { name: "Dismiss" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Dismiss this item?" }));
+    const handoff = state.items.find((each) => each.id === "dec_handoff");
+    if (handoff) handoff.status = "resolved";
+    await app.user.click(dialog.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    const callout = within(await screen.findByRole("alert"));
+    expect(callout.getByText("Someone already decided this. Reload to see the outcome.")).toBeDefined();
+    expect(callout.getByRole("button", { name: "Reload" })).toBeDefined();
+  });
+
+  test("dismissing closes the item with the note, writing nothing else", async () => {
+    const { app, state } = await openItem("dec_handoff");
+    await app.user.click(screen.getByRole("button", { name: "Dismiss" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Dismiss this item?" }));
+    await app.user.type(dialog.getByRole("textbox", { name: "Note" }), "Handled by phone");
+    await app.user.click(dialog.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() =>
+      expect(state.dismissed).toEqual([{ decisionId: "dec_handoff", body: { note: "Handled by phone" } }]),
+    );
+    expect(await screen.findByText(/^Dismissed by /)).toBeDefined();
+  });
+});
+
+describe("who answers", () => {
+  test("a member who is not a lead of the sector reads the item without the form", async () => {
+    await openItem("dec_gap", { as: "usr_iris" });
+    expect(
+      await screen.findByText("Only the sector's leads and workspace admins decide this."),
+    ).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Decide" }) === null).toBe(true);
+  });
+
+  test("A10: a lead is not told the item is not theirs while the check loads, and a failed check retries", async () => {
+    const fake = decisionsServer();
+    fake.state.members.push({
+      sectorId: "sec_print",
+      userId: "usr_iris",
+      role: "lead",
+      createdAt: "2026-11-01T00:00:00Z",
+    });
+    const held = fake.server.hold("listSectorMembers");
+    fake.server.force("listSectorMembers", { kind: "error", status: 500, code: "internal" });
+    const app = await renderApp({ path: page("dec_gap"), signedInAs: "usr_iris", server: fake.server });
+    expect(await screen.findByText("Checking whether you decide this…")).toBeDefined();
+    expect(screen.queryByText("Only the sector's leads and workspace admins decide this.") === null).toBe(
+      true,
+    );
+    held.release();
+    expect(await screen.findByText("Could not check whether you decide this.")).toBeDefined();
+    expect(screen.queryByText("Only the sector's leads and workspace admins decide this.") === null).toBe(
+      true,
+    );
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
+  });
+
+  test("a lead of the item's sector answers it", async () => {
+    await openItem("dec_gap", {
+      as: "usr_iris",
+      setup: ({ state }) =>
+        state.members.push({
+          sectorId: "sec_print",
+          userId: "usr_iris",
+          role: "lead",
+          createdAt: "2026-11-01T00:00:00Z",
+        }),
+    });
+    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
+  });
+
+  test("an approval is decided by its agent's owner only", async () => {
+    await openItem("dec_approval", { as: "usr_iris" });
+    expect(await screen.findByText("Only the agent's owner decides this request.")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Approve" }) === null).toBe(true);
+  });
+
+  test("a closed item reads only, with who decided, the answer and what was written", async () => {
+    await openItem("dec_gap", {
+      setup: ({ state }) => {
+        const gap = state.items.find((each) => each.id === "dec_gap");
+        if (gap)
+          Object.assign(gap, {
+            status: "resolved",
+            resolvedBy: "usr_ana",
+            resolvedAt: "2026-11-14T11:00:00.000Z",
+            resolution: {
+              choice: "Refund half",
+              note: "Rush jobs share the risk",
+              precedentId: "mem_1",
+              wikiPageId: "pg_1",
+            },
+          });
+      },
+    });
+    const outcome = within(screen.getByRole("region", { name: "Outcome" }));
+    expect(await outcome.findByText(/^Decided by Ana Beatriz Souza/)).toBeDefined();
+    expect(outcome.getByText("Refund half")).toBeDefined();
+    expect(outcome.getByText("Rush jobs share the risk")).toBeDefined();
+    expect(outcome.getByText("A precedent was saved with this decision.")).toBeDefined();
+    expect(outcome.getByText("A wiki page was written with this decision.")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Decide" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Dismiss" }) === null).toBe(true);
+  });
+
+  test("an item that does not exist says so", async () => {
+    const fake = decisionsServer();
+    const held = fake.server.hold("getDecision");
+    await renderApp({ path: page("dec_nope"), signedInAs: "usr_ana", server: fake.server });
+    // Loading and failed, the page keeps its heading.
+    expect(await screen.findByRole("heading", { level: 1, name: "Decision" })).toBeDefined();
+    held.release();
+    expect(await screen.findByText("This decision does not exist, or you can't see it")).toBeDefined();
+    expect(screen.getByRole("heading", { level: 1, name: "Decision" })).toBeDefined();
+  });
+
+  test("A13: an approved action whose execution failed shows the failure callout", async () => {
+    await openItem("dec_approval", {
+      setup: (fake) => {
+        const item = fake.state.items.find((each) => each.id === "dec_approval");
+        if (item) {
+          item.status = "resolved";
+          item.resolvedAt = "2026-11-14T11:00:00.000Z";
+          item.resolvedBy = "usr_ana";
+          item.resolution = { choice: "approve", note: null };
+        }
+        editApproval(fake, (approval) => ({
+          ...approval,
+          status: "approved",
+          appliedAt: "2026-11-14T11:00:05.000Z",
+          result: { ok: false, text: "SMTP rejected" },
+        }));
+      },
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("SMTP rejected");
+  });
+
+  test("S8: a receipt posted after the initial read and before the channel subscription is acked still appears", async () => {
+    const fake = decisionsServer();
+    const item = fake.state.items.find((each) => each.id === "dec_approval");
+    if (item) {
+      item.status = "resolved";
+      item.resolvedAt = "2026-11-14T11:00:00.000Z";
+      item.resolvedBy = "usr_ana";
+      item.resolution = { choice: "approve", note: null };
+    }
+    editApproval(fake, (approval) => ({
+      ...approval,
+      status: "approved",
+      channelId: "ch_general",
+      threadId: null,
+      runId: "run_receipt_gap",
+      appliedAt: "2026-11-14T11:00:05.000Z",
+      result: { ok: true, text: "Queued." },
+    }));
+
+    // Intercept channel subscribe: inject the receipt message right before the server sends `subscribed`
+    // (simulating a message posted after the first HTTP read and before the subscription became active),
+    // with NO live `message.created` event emitted.
+    const originalFactory = fake.server.socketFactory.bind(fake.server);
+    let injectedBeforeSubscribed = false;
+    fake.server.socketFactory = (jar) => {
+      const inner = originalFactory(jar);
+      return (url) => {
+        const socket = inner(url);
+        const origSend = socket.send.bind(socket);
+        socket.send = (data: string) => {
+          const parsed = JSON.parse(data) as { type?: string; channelId?: string };
+          if (parsed.type === "subscribe" && parsed.channelId === "ch_general" && !injectedBeforeSubscribed) {
+            injectedBeforeSubscribed = true;
+            fake.server.state.messages.push({
+              id: "msg_run_receipt_gap",
+              actions: [
+                {
+                  id: "act_receipt_gap",
+                  agentId: "agt_scout",
+                  createdAt: "2026-11-14T11:00:06.000Z",
+                  kind: "message_posted",
+                  messageId: "msg_run_receipt_gap",
+                  params: { outboxId: "out_gap", sendAt: "2026-11-14T11:02:00.000Z" },
+                  requesterUserId: "usr_ana",
+                  revertedAt: null,
+                  reverterUserId: null,
+                  revertibleUntil: "2026-11-15T11:00:06.000Z",
+                  target: { id: "out_gap", title: "#receipt-proof", type: "outbox" },
+                },
+              ],
+              agentMentionIds: [],
+              author: { type: "agent", id: "agt_scout" },
+              body: "Done.",
+              channelId: "ch_general",
+              clientId: null,
+              createdAt: "2026-11-14T11:00:06.000Z",
+              editedAt: null,
+              memories: [],
+              meta: {},
+              reactions: [],
+              receipts: { claimedBy: [], handled: [], viewedBy: [] },
+              replyCount: 0,
+              runId: "run_receipt_gap",
+              threadId: null,
+              usage: null,
+            });
+          }
+          origSend(data);
+        };
+        return socket;
+      };
+    };
+
+    await renderApp({ path: page("dec_approval"), signedInAs: "usr_ana", server: fake.server });
+    await waitFor(() => expect(injectedBeforeSubscribed).toBe(true));
+    // The follow-up read after `subscribed` fetches the receipt even with zero live events emitted.
+    expect(await screen.findByText(/#receipt-proof/)).toBeDefined();
+    expect(
+      fake.server.calls.filter((call) => call.method === "listChannelMessages").length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  test("S12: a read-only viewer sees a failed approval outcome posted between the first read and subscribed ack", async () => {
+    const fake = decisionsServer();
+    const item = fake.state.items.find((each) => each.id === "dec_approval");
+    if (item) {
+      item.status = "resolved";
+      item.resolvedAt = "2026-11-14T11:00:00.000Z";
+      item.resolvedBy = "usr_ana";
+      item.resolution = { choice: "approve", note: null };
+    }
+    editApproval(fake, (approval) => ({
+      ...approval,
+      status: "approved",
+      channelId: "ch_general",
+      threadId: null,
+      runId: "run_fail_gap",
+      appliedAt: null,
+      result: null,
+    }));
+
+    const originalFactory = fake.server.socketFactory.bind(fake.server);
+    let failedBeforeSubscribed = false;
+    fake.server.socketFactory = (jar) => {
+      const inner = originalFactory(jar);
+      return (url) => {
+        const socket = inner(url);
+        const origSend = socket.send.bind(socket);
+        socket.send = (data: string) => {
+          const parsed = JSON.parse(data) as { type?: string; channelId?: string };
+          if (parsed.type === "subscribe" && parsed.channelId === "ch_general" && !failedBeforeSubscribed) {
+            failedBeforeSubscribed = true;
+            editApproval(fake, (approval) => ({
+              ...approval,
+              appliedAt: "2026-11-14T11:00:06.000Z",
+              result: { ok: false, text: "Gateway down" },
+            }));
+          }
+          origSend(data);
+        };
+        return socket;
+      };
+    };
+
+    // Signed in as usr_iris (read-only viewer of the approval, member of #general).
+    await renderApp({ path: page("dec_approval"), signedInAs: "usr_iris", server: fake.server });
+    await waitFor(() => expect(failedBeforeSubscribed).toBe(true));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Gateway down");
+    expect(screen.queryByText("Running now.") === null).toBe(true);
+    expect(fake.server.calls.filter((call) => call.method === "getApproval").length).toBeGreaterThanOrEqual(
+      2,
+    );
+  });
+});

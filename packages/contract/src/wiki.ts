@@ -39,6 +39,8 @@ export interface WikiPageSummary {
   docStatus?: WikiDocStatus;
   excerpt: string;
   folder: string;
+  /** Stable page identifier (immutable across renames and access restrictions). */
+  id?: string;
   locked: boolean;
   pinned: boolean;
   /** Typed properties (`{ [propId]: value }`), defined by `listWikiProps`. */

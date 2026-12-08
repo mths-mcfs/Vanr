@@ -1,7 +1,7 @@
 // The team: render the app at the screen's address against the fake server, then assert what a person
 // sees and does, by role and label.
 import { describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
 
@@ -204,5 +204,40 @@ describe("the team", () => {
     await screen.findByRole("list", { name: "Jonas Lind's agents" });
     await act(async () => app.server.setAgentBusy("agt_tally", true));
     await waitFor(() => expect(rows("Jonas Lind's agents")).toEqual(["Tally@tallyAt workWorking"]));
+  });
+
+  test("the Principal Agent stands above the others, as the coordinator, with its ways in", async () => {
+    const server = newServer();
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) tally.isPrimary = true;
+    await renderApp({ path: PATH, signedInAs: "usr_iris", server });
+    const principal = await screen.findByRole("region", { name: "Principal Agent" });
+    expect(within(principal).getByRole("heading", { name: /Tally/ })).toBeDefined();
+    expect(
+      within(principal).getByText("Coordinates the work across every sector of the workspace."),
+    ).toBeDefined();
+    expect(within(principal).getByRole("link", { name: "Message Tally" }).getAttribute("href")).toBe(
+      "/workspace/workspace_birchwood/dm/agent/agt_tally",
+    );
+    expect(within(principal).getByRole("link", { name: "Open profile" }).getAttribute("href")).toBe(
+      `${PATH}/agt_tally`,
+    );
+    // It stands apart: the gallery lists only the other, optional agents, and they point at the sectors.
+    expect(screen.queryByRole("list", { name: "Jonas Lind's agents" }) === null).toBe(true);
+    expect(rows("Ana Beatriz Souza's agents")).toHaveLength(2);
+    expect(screen.getByText(/The other agents are optional/)).toBeDefined();
+    expect(screen.getByRole("link", { name: "Open sectors" }).getAttribute("href")).toBe(
+      "/workspace/workspace_birchwood/sectors",
+    );
+  });
+
+  test("with no Principal Agent, whoever may name one is told where; a member is not", async () => {
+    await renderApp({ path: PATH, signedInAs: "usr_jonas" });
+    expect(await screen.findByText(/No Principal Agent yet/)).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Principal Agent" }) === null).toBe(true);
+    cleanup();
+    await renderApp({ path: PATH, signedInAs: "usr_iris" });
+    await screen.findByRole("list", { name: "Jonas Lind's agents" });
+    expect(screen.queryByText(/No Principal Agent yet/) === null).toBe(true);
   });
 });

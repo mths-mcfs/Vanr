@@ -466,4 +466,33 @@ describe("RealtimeClient resumable stream cursors", () => {
       [3, "pub-3"],
     ]);
   });
+
+  test("tracks confirmed channel subscriptions and notifies onChannelSubscribed", () => {
+    const sockets = fakeSockets();
+    const clock = new ManualClock();
+    const rt = new RealtimeClient({
+      baseUrl: "https://vanr.test",
+      workspaceId: "ws_1",
+      createSocket: sockets.create,
+      clock,
+    });
+    const acked: string[] = [];
+    rt.onChannelSubscribed((id) => acked.push(id));
+    rt.start();
+    sockets.last.open();
+
+    rt.subscribe("ch_1");
+    expect(rt.isChannelSubscribed("ch_1")).toBe(false);
+    sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 0 });
+    expect(rt.isChannelSubscribed("ch_1")).toBe(true);
+    expect(acked).toEqual(["ch_1"]);
+
+    rt.unsubscribe("ch_1");
+    expect(rt.isChannelSubscribed("ch_1")).toBe(false);
+    rt.subscribe("ch_2");
+    sockets.last.push({ type: "subscribed", channelId: "ch_2", epoch: "gen_1", seq: 0 });
+    expect(rt.isChannelSubscribed("ch_2")).toBe(true);
+    sockets.last.drop(1006);
+    expect(rt.isChannelSubscribed("ch_2")).toBe(false);
+  });
 });

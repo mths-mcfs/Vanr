@@ -285,6 +285,11 @@ describe("a live wiki page", () => {
       const editable = this.closest(".wiki-prose")?.getAttribute("contenteditable");
       scrolled.push(`${editable === "true" ? "live" : "static"}:${this.textContent ?? ""}`);
     };
+    const server = newServer();
+    const published = server.wiki.pages.find((each) => each.slug === "press-checklist")?.versions.at(-1);
+    if (published !== undefined) {
+      published.body = "## Before a run\n\nClean the rollers.\n\n## After\n\nCover the press.";
+    }
     FakeCollabSocket.seed = seedBlocks([
       { type: "heading", text: "Before a run" },
       { type: "paragraph", text: "Clean the rollers." },
@@ -295,10 +300,11 @@ describe("a live wiki page", () => {
       const app = await renderApp({
         path: `${WIKI}/press-checklist?at=After`,
         signedInAs: "usr_ana",
+        server,
         wikiSocket: live,
       });
-      await waitFor(() => expect(status()).toBe("Version 2 published"));
       await waitFor(() => expect(scrolled).toContain("live:After"));
+      expect(status()).toBe("Version 2 published");
       // Only the address's heading changes (back, forward, a link): the open editor goes there too.
       await act(async () => {
         await app.runtime.router.navigate({ to: `${WIKI}/press-checklist`, search: { at: "Before a run" } });

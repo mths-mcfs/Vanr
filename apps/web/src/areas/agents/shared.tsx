@@ -67,16 +67,20 @@ export type AgentRights = {
   manage: boolean;
   /** Changes everything of this agent: whoever manages agents, unless it is archived. */
   editAll: boolean;
-  /** Changes what the owner also may (appearance, audience, channels, skills, harness): unless archived. */
+  /** Changes what the owner also may (appearance, skills, harness): unless archived. */
   editLook: boolean;
+  /** Changes audience and channels: whoever manages agents, or the owner of a non-principal agent, unless archived. */
+  editScope: boolean;
   /** Sees the owner's tools (the lab's cases, the agent's skills), archived or not. */
   editor: boolean;
+  /** Names the workspace's Principal Agent: whoever configures the workspace and manages agents (the server's rule). */
+  principal: boolean;
 };
 
 /** What the signed-in person may do in a workspace, and with one agent of it. The server decides; this hides. */
 export function useAgentRights(
   workspaceId: string,
-  agent?: Pick<Agent, "ownerUserId" | "archivedAt"> | undefined,
+  agent?: Pick<Agent, "ownerUserId" | "archivedAt" | "isPrimary"> | undefined,
 ): AgentRights {
   const { me } = useSession();
   const role = me?.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? "member";
@@ -89,7 +93,9 @@ export function useAgentRights(
     manage,
     editAll: manage && live,
     editLook: (manage || owner) && live,
+    editScope: (manage || (owner && agent?.isPrimary !== true)) && live,
     editor: manage || owner,
+    principal: manage && can(role, "configure"),
   };
 }
 

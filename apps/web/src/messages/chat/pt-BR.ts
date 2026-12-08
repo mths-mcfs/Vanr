@@ -99,6 +99,12 @@ export default {
   "template.run.channelBudgetExhausted": "Parei porque este canal gastou o orçamento do mês.",
   "template.run.sessionBudgetExhausted": "Parei porque o teto de gasto por sessão desta tarefa acabou.",
   "template.run.budgetExhausted": "Parei porque gastei meu orçamento do mês.",
+  "template.run.sectorStopped": "Parei porque este setor está pausado ou gastou o orçamento do mês.",
+  "sector.link": "Setor: {name}",
+  "sector.linkPaused": "Setor: {name}, pausado",
+  "sector.paused": "Pausado",
+  "sector.pausedNote":
+    "{name} está pausado: os agentes dele não respondem nem usam ferramentas neste canal até ele voltar.",
   "template.routine.failed": "A rotina “{name}” falhou. {summary}",
   "template.routine.failedStreak": "A rotina “{name}” falhou {count} vezes seguidas. {summary}",
   "template.routine.paused": "A rotina “{name}” falhou {count} vezes seguidas e se pausou. {summary}",

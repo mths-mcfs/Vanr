@@ -2,7 +2,9 @@
 // shared draft, kept in sync with everyone on the page and saved by the server on its own; "Publish"
 // makes it a version. A change an agent proposes stands by its passage in the text too, to accept or
 // reject there. The header says who changed it last, the version, the lock, who is here and
-// where the draft stands. Beside it, the outline, the links and who reads it.
+// where the draft stands. Under the title, whose knowledge it is (the workspace's or a sector's), its kind and
+// whether it is official, made so through the wiki's CI. Beside it, the outline, the links, who reads it and the
+// premises of the page watched against a Base.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -66,9 +68,12 @@ import {
   useReview,
 } from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
+import { GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
 import { HistoryDialog } from "./History.tsx";
+import { PageVersionChangedError, PromotionDrawer } from "./Promotion.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
 import { SidePanel } from "./SidePanel.tsx";
+import { Watchers } from "./Watchers.tsx";
 
 const IMAGE = /\.(png|jpe?g|gif|webp|svg|avif)$/i;
 /** A target with a file extension other than Markdown names an attachment. */
@@ -123,10 +128,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [picked, setPicked] = useState<Picked | null>(null);
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
   const [showProvenance, setShowProvenance] = useState(false);
+  const [promoting, setPromoting] = useState(false);
+  const [syncedDirty, setSyncedDirty] = useState(false);
   const editor = useRef<EditorHandle>(null);
   const pending = useRef(new Set<Exclude<Busy, null>>());
   const queue = useRef<Promise<void>>(Promise.resolve());
   const mayWrite = useRef(true);
+  const unpublishedNow = useRef(false);
   const { at } = useSearch(PageAddress, NO_ANCHOR);
   /** The `?at=` heading the live editor reached: a new one in the address is sought again. */
   const reachedAnchor = useRef<string | null>(null);
@@ -175,7 +183,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const onEvent = useCallback(
     (event: LiveEvent) => {
       if (event.type === "conflict") setConflict(event.version);
-      else if (event.type === "published" || event.type === "discarded") setConflict(null);
+      else if (event.type === "published" || event.type === "discarded") {
+        setConflict(null);
+        setSyncedDirty(false);
+      }
       if (event.type === "rights") {
         setConflict(null);
         setDeleting(false);
@@ -245,6 +256,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     return { human, agent };
   }, [provenanceData]);
 
+  const governs = useGoverns(workspaceId, p?.sectorId ?? null, role, userId);
   const pages = tree.data ?? [];
   const resolveSlug = useMemo(() => linkResolver(pages), [pages]);
   const resolve = useCallback(
@@ -314,6 +326,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     [live.live],
   );
   const body = p?.body;
+  const latestBody = useRef(body);
+  latestBody.current = body;
   const staticSource = useMemo<EditorSource | null>(
     () => (body === undefined ? null : { kind: "static", body }),
     [body],
@@ -344,11 +358,26 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
     [at],
   );
+  const onEditorReady = useCallback(
+    (readyKind: EditorSource["kind"]) => {
+      seekAnchor(readyKind);
+      if (readyKind === "live" && latestBody.current !== undefined) {
+        setSyncedDirty(editor.current?.liveDiffers(latestBody.current) === true);
+      }
+    },
+    [seekAnchor],
+  );
   // A new `?at=` on the same page (back, forward, a link) is sought in the editor already open.
   const kind = source?.kind;
   useEffect(() => {
     if (kind !== undefined) seekAnchor(kind);
   }, [kind, seekAnchor]);
+  // Clear an initial-sync mismatch once the published HTTP body catches up, without flagging a clean live editor
+  // as dirty merely because HTTP advanced to a newer published version before the Yjs update arrived.
+  useEffect(() => {
+    if (!syncedDirty || body === undefined || source?.kind !== "live" || editor.current === null) return;
+    if (!editor.current.liveDiffers(body)) setSyncedDirty(false);
+  }, [body, source, syncedDirty]);
 
   if (p === undefined) {
     if (gone || (page.isError && isApiError(page.error) && page.error.status === 404))
@@ -389,7 +418,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const canWrite = mayEdit && !restricting;
   const editable = canWrite && source?.kind === "live";
   mayWrite.current = mayEdit;
-  const dirty = live.touched || p.draft?.dirty === true;
+  const dirty = live.touched || syncedDirty || p.draft?.dirty === true;
+  // Changes in the shared draft not published yet, or still on their way: the page's status waits for them.
+  const unpublished = dirty || live.unsynced > 0;
+  unpublishedNow.current = unpublished;
   const agentName = (id: string) => agents.data?.find((agent) => agent.id === id)?.name;
 
   /** Runs one action of the page at a time, shows its failure, and reads the wiki again after it. */
@@ -437,6 +469,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           body: force ? { force } : {},
         });
         setConflict(null);
+        setSyncedDirty(false);
         live.clearTouched();
         toast.push({ tone: "success", title: t("draft.publishedToast", { version: saved.version }) });
       } catch (error) {
@@ -467,13 +500,28 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         toast.push({ tone: "warning", title: t("page.relinkSkipped", { count: skipped, title: p.title }) });
     });
 
-  const writeMeta = (write: MetaWrite) =>
+  /**
+   * Right before a write after which the server keeps only the published text (a promotion, archiving, a policy's
+   * kind or scope), the page is read again: someone's text may have reached the shared draft since it was read,
+   * and the page may be on a newer version than the one decided on.
+   */
+  const confirmPublished = async (version: number) => {
+    const fresh = await api.getWikiPage({ workspaceId, pageId: slug });
+    if (fresh.draft?.dirty === true) throw new Error(t("governance.publishFirst"));
+    if (fresh.version !== version) throw new PageVersionChangedError(t("governance.changed"));
+    if (unpublishedNow.current || editor.current?.liveDiffers(fresh.body) === true)
+      throw new Error(t("governance.publishFirst"));
+  };
+
+  /** Writes the page's fields over `decidedOn`, the version on screen when the change was decided. */
+  const writeMeta = (write: MetaWrite, decidedOn = p.version) =>
     run("meta", async () => {
+      if (waitsForDraft(p, write)) await confirmPublished(decidedOn);
       try {
         await api.updateWikiPageMeta({
           workspaceId,
           pageId: slug,
-          body: { parentVersion: p.version, ...write },
+          body: { parentVersion: decidedOn, ...write },
         });
       } catch (error) {
         if (!(isApiError(error) && error.status === 409)) throw error;
@@ -481,6 +529,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         // so what this person added and removed is applied to the fresh list, never the old one.
         const fresh = (await page.refetch()).data;
         if (fresh === undefined) throw error;
+        // Where the page stands (its status, kind or sector) was decided on what this person saw: on a newer
+        // version they look again at where it stands now and choose again, never sent over it unseen.
+        if (write.docStatus !== undefined || write.docKind !== undefined || write.sectorId !== undefined)
+          throw new Error(t("governance.changed"));
         const rebase = (
           before: readonly string[],
           after: readonly string[] | undefined,
@@ -665,6 +717,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               </span>
             )}
           </p>
+          <GovernanceBar
+            workspaceId={workspaceId}
+            page={p}
+            role={role}
+            userId={userId}
+            editable={canWrite}
+            governs={governs}
+            unpublished={unpublished}
+            busy={busy.has("meta")}
+            onMeta={writeMeta}
+            onPromote={() => setPromoting(true)}
+          />
           {schema.data !== undefined && (
             <PropsBar
               workspaceId={workspaceId}
@@ -811,7 +875,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   />
                 )}
                 onPick={setPicked}
-                onReady={seekAnchor}
+                onReady={onEditorReady}
               />
             )
           )}
@@ -830,6 +894,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             onDraftDone={() => setAnchor(null)}
             review={review}
           />
+          <Watchers workspaceId={workspaceId} page={p} role={role} userId={userId} editable={canWrite} />
         </SidePanel>
       </div>
       {sharing && (
@@ -853,6 +918,16 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               void go("wikiPage", { workspaceId, pageId: saved.slug }, { replace: true });
             } else setSharing(false);
           }}
+        />
+      )}
+      {promoting && governs && (
+        <PromotionDrawer
+          workspaceId={workspaceId}
+          page={p}
+          unpublished={unpublished}
+          confirmPublished={confirmPublished}
+          onClose={() => setPromoting(false)}
+          onDone={() => void refresh()}
         />
       )}
       {openWhiteboardId !== null && (

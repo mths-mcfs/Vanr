@@ -1,4 +1,5 @@
-// What opens under a routine: what it costs, its last ten runs (read every 3 seconds while one is going)
+// What opens under a routine: the process it starts and the domain events it waits for, what it costs, its last
+// ten runs (read every 3 seconds while one is going)
 // with a way into the conversation each happened in, what a test would have done and a replay of a real one,
 // its versions with a way back to an older one, and, for a webhook, its address and its secret, shown once
 // when it is made.
@@ -11,6 +12,8 @@ import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { type Actors, useOutcome, useSeesUsage } from "../issues/shared.tsx";
 import { PartError, PartLoading, Standing } from "../parts.tsx";
+import { onDomainEvent, startsProcess, useRoutineProcesses } from "./processes.ts";
+import { useTriggerText } from "./words.ts";
 
 const RoutineGraph = lazy(() => import("./RoutineGraph.tsx"));
 
@@ -73,6 +76,7 @@ export function RoutineDetails({
           <h3 className="work-subhead">{t("recur.instruction")}</h3>
           <p className="work-routine__full">{routine.prompt}</p>
         </section>
+        <Linked workspaceId={workspaceId} routine={routine} actors={actors} />
         {seesUsage && <Cost workspaceId={workspaceId} routineId={routine.id} />}
         <Runs workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
         <Versions workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
@@ -81,6 +85,78 @@ export function RoutineDetails({
         )}
       </div>
     </div>
+  );
+}
+
+/** The process the routine starts, with its sector and the run's input, and the domain events that fire it. */
+function Linked({ workspaceId, routine, actors }: { workspaceId: string; routine: Routine; actors: Actors }) {
+  const t = useMessages("work");
+  const triggerText = useTriggerText();
+  const target = routine.target;
+  const processes = useRoutineProcesses(workspaceId, startsProcess(target));
+  const events = routine.triggers.filter(onDomainEvent);
+  if (!startsProcess(target) && events.length === 0) return null;
+  const process = startsProcess(target) ? processes.process(target.processId) : undefined;
+  const inputs = startsProcess(target) ? Object.entries(target.inputMapping) : [];
+  return (
+    <section className="work-section work-linked" aria-label={t("recur.linked")}>
+      <h3 className="work-subhead">{t("recur.linked")}</h3>
+      {startsProcess(target) && (
+        <dl className="work-facts">
+          <dt>{t("recur.linked.process")}</dt>
+          <dd>{process?.name ?? (processes.settled ? t("recur.process.hidden") : "…")}</dd>
+          {process !== undefined && (
+            <>
+              <dt>{t("recur.linked.sector")}</dt>
+              <dd>{processes.sectorName(process.sectorId) ?? t("recur.process.sectorHidden")}</dd>
+              <dt>{t("recur.linked.status")}</dt>
+              <dd>
+                <Chip>{t(`recur.process.status.${process.status}`)}</Chip>
+              </dd>
+            </>
+          )}
+          <dt>{t("recur.linked.input")}</dt>
+          <dd>
+            {inputs.length === 0 ? (
+              t("recur.linked.noInput")
+            ) : (
+              <ul className="work-linked__list">
+                {inputs.map(([field, path]) => (
+                  <li key={field}>
+                    <code>{field}</code> ← <code>{path}</code>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </dd>
+        </dl>
+      )}
+      {events.length > 0 && (
+        <>
+          <h4 className="work-linked__head">{t("recur.linked.events")}</h4>
+          <ul className="work-linked__list">
+            {events.map((trigger) => (
+              <li key={JSON.stringify(trigger)}>
+                {triggerText(trigger)} <code>{trigger.event}</code>
+                {trigger.filter !== undefined && (
+                  <span className="page__muted">
+                    {" "}
+                    {[
+                      ...(trigger.filter.authors ?? []).map((each) => {
+                        const [type, id = ""] = each.split(":");
+                        return actors.name({ type: type === "agent" ? "agent" : "person", id });
+                      }),
+                      ...(trigger.filter.labels ?? []),
+                      ...(trigger.filter.match === undefined ? [] : [`/${trigger.filter.match}/`]),
+                    ].join(" · ")}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
   );
 }
 

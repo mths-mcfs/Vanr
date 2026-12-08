@@ -2,7 +2,8 @@
 // description), a name and handle with an appearance, instructions, the channels it joins, the model,
 // owner and audience, then a review before anything is saved. The handle follows the name until it is
 // typed by hand. A handle the server refuses (one an archived agent keeps, or one taken a moment ago)
-// sends the person back to the name step, which stays blocked until it changes.
+// sends the person back to the name step, which stays blocked until it changes. Whoever may name the
+// workspace's Principal Agent can make the new agent that coordinator; every other agent is optional.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Agent, AgentAppearance, AgentAudience, AgentDraft, AgentRole } from "@vanr/contract";
@@ -71,14 +72,16 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
   const describe = useErrorMessage("agents");
   const { me } = useSession();
   const { api } = useVanrClient();
+  const rights = useAgentRights(workspaceId);
   const channels = useApiQuery("listChannels", { workspaceId });
   const models = useApiQuery("listModels", {});
   const members = useApiQuery("listMembers", { workspaceId });
   const agents = useApiQuery("listAgents", { workspaceId });
   const create = useApiMutation("createAgent", {
-    invalidates: () => [
+    invalidates: (args) => [
       { method: "listAgents", args: { workspaceId } },
       { method: "getTeam", args: { workspaceId } },
+      ...(args.body.isPrimary === true ? [{ method: "getAgent" as const, args: { workspaceId } }] : []),
     ],
   });
 
@@ -99,6 +102,9 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
   const [draftSkills, setDraftSkills] = useState<string[]>([]);
   const [drafted, setDrafted] = useState<AgentDraft | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [principal, setPrincipal] = useState(false);
+  const currentPrincipal = (agents.data ?? []).find((agent) => agent.isPrimary === true);
+  const makePrincipal = principal && rights.principal;
 
   const handle = typedHandle ?? handleFromName(name);
   const taken = new Set([
@@ -148,6 +154,7 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
           audience,
           appearance,
           channelIds: chosen,
+          ...(makePrincipal && { isPrimary: true }),
         },
       },
       {
@@ -352,6 +359,18 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
                   <AudienceFields value={audience} onChange={setAudience} people={members.data ?? []} />
                 </>
               )}
+              {rights.principal && (
+                <Checkbox
+                  label={t("principal.newLabel")}
+                  hint={
+                    currentPrincipal === undefined
+                      ? t("principal.newHint")
+                      : t("principal.newReplaces", { name: currentPrincipal.name })
+                  }
+                  checked={principal}
+                  onCheckedChange={(on) => setPrincipal(on === true)}
+                />
+              )}
             </>
           )}
           {step === "review" && (
@@ -379,6 +398,18 @@ function Wizard({ workspaceId, onCreated }: { workspaceId: string; onCreated: (a
                 <dd>{members.data?.find((member) => member.userId === ownerId)?.name ?? ""}</dd>
                 <dt>{t("audience.title")}</dt>
                 <dd>{t(`audience.${audience.mode}`)}</dd>
+                {rights.principal && (
+                  <>
+                    <dt>{t("principal.title")}</dt>
+                    <dd>
+                      {makePrincipal
+                        ? currentPrincipal !== undefined
+                          ? t("principal.newYesReplaces", { name: currentPrincipal.name })
+                          : t("principal.newYes")
+                        : t("principal.newNo")}
+                    </dd>
+                  </>
+                )}
               </dl>
             </div>
           )}

@@ -45,7 +45,10 @@ export type LiveState = {
   ready: boolean;
   /** The server opened the page to read only (a locked page, for someone who may not unlock it). */
   readOnly: boolean;
-  /** Something changed the document here since it was opened or last published. */
+  /**
+   * The document changed since it was opened or last published: here, or by someone else once it synced (their
+   * text shows in the editor before the server's draft flag is read again).
+   */
   touched: boolean;
   clearTouched: () => void;
 };
@@ -114,6 +117,8 @@ export function useLive(
     });
     const doc = new Y.Doc();
     let denied = false;
+    // What the first sync brings is the draft as the page was read; what the server sends after it is new.
+    let synced = false;
     /** The server took the page away from this person: stop for good, never reconnect. */
     const deny = () => {
       denied = true;
@@ -134,6 +139,7 @@ export function useLive(
         handler.current(event);
       },
       onSynced: () => {
+        synced = true;
         setStatus("synced");
         setReady(true);
         setReadOnly(provider.authorizedScope === "readonly");
@@ -162,8 +168,10 @@ export function useLive(
     provider.attach();
     // Being on the page is declared here; the server writes who it is over whatever is sent.
     provider.setAwarenessField("user", { present: true });
+    // A change of this person's, or one from the server after the first sync: someone else's text, an agent's,
+    // or a version merged in (a "published" or "discarded" notice that follows it says where that left the draft).
     const onUpdate = (_update: Uint8Array, origin: unknown) => {
-      if (origin !== provider) setTouched(true);
+      if (origin !== provider || synced) setTouched(true);
     };
     doc.on("update", onUpdate);
     setStatus("connecting");
