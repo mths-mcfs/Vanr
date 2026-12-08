@@ -141,8 +141,8 @@ type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork: boolea
 /**
  * The items the viewer sees, as one SQL condition, so a limit counts only those. An approval's item: its
  * owner, whoever decides for it, or a reader of its channel. Any other item: the sector's members (admins:
- * every sector), only readers of that page when it is about a wiki page, and only readers of the channel it came
- * from when it names one.
+ * every sector), only readers of its wiki page (and the Base's host page, when named) and only readers of the
+ * channel it came from when it names one.
  */
 function visibleSql(me: WorkspaceMember): SQL {
   const admin = can(me.role, "configure");
@@ -151,6 +151,8 @@ function visibleSql(me: WorkspaceMember): SQL {
     ? sql`true`
     : sql`(${decisionItems.sectorId} is null or ${decisionItems.sectorId} in ${mySectors})`;
   const readsPage = sql`(${decisionItems.subjectKind} is distinct from 'page' or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.subjectId} and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
+  // A challenged premise on a Base hosted inside another wiki page requires read access to that host page too.
+  const readsHostPage = sql`(${decisionItems.payload}->>'hostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'hostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
   // canDecideFor: the owner, or whoever has manage_agents once the owner left the workspace.
   const ownerLeft = can(me.role, "manage_agents")
     ? sql`or not exists (select 1 from ${members} where ${members.workspaceId} = ${me.workspaceId} and ${members.userId} = ${agents.ownerUserId})`
@@ -158,7 +160,7 @@ function visibleSql(me: WorkspaceMember): SQL {
   const readsApproval = sql`(${agents.ownerUserId} = ${me.userId} ${ownerLeft} or ${approvals.channelId} is null or ${approvals.channelId} in ${readableChannelsSql(me)})`;
   // An item raised from a channel (a Business CI gap) quotes it: only the channel's readers see it.
   const readsChannel = sql`(${decisionItems.payload}->>'channelId' is null or ${decisionItems.payload}->>'channelId' in ${readableChannelsSql(me)})`;
-  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsChannel}) end)`;
+  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsHostPage} and ${readsChannel}) end)`;
 }
 
 /** Whether an approval's reader also sees its sector and process run: its owner, the sector, or an admin. */

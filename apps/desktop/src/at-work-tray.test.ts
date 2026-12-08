@@ -2,13 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   type AtWorkAgent,
   AtWorkClientError,
+  type AtWorkOperations,
   type AtWorkRun,
+  type AtWorkSnapshot,
   type AtWorkTransition,
   AtWorkTrayController,
   buildRealtimeWebSocketUrl,
   buildTrayPresentation,
   formatCookieHeader,
+  formatDecisionBadge,
   HttpAtWorkClient,
+  isTrayRefreshEvent,
   selectAgentsAtWork,
 } from "./at-work-tray.ts";
 import { createHeadlessDesktopRuntime } from "./electrobun-adapter.ts";
@@ -1144,5 +1148,632 @@ describe("AtWork system tray controller", () => {
       expect(fetchCount).toBe(hydratedFetches + 2);
       controller.stop();
     }
+  });
+});
+
+type Route = (url: URL) => Response | Promise<Response>;
+
+/** A mock Vanr server: exact-path routes, 404 for everything else, and a hit count per path. */
+function serveRoutes(routes: Record<string, Route>) {
+  const hits = new Map<string, number>();
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      const url = new URL(req.url);
+      hits.set(url.pathname, (hits.get(url.pathname) ?? 0) + 1);
+      const route = routes[url.pathname];
+      return route ? route(url) : new Response("not found", { status: 404 });
+    },
+  });
+  return { server, hits, url: `http://127.0.0.1:${server.port}` };
+}
+
+const WS = "/api/v1/workspaces/ws_ops";
+const baseRoutes: Record<string, Route> = {
+  [`${WS}/agents`]: () =>
+    Response.json({ agents: [{ id: "a1", name: "Ada", handle: "ada", archivedAt: null }] }),
+  [`${WS}/active-runs`]: () => Response.json({ runs: [] }),
+};
+
+function decision(id: string, kind: string, sectorId: string | null) {
+  return { id, kind, sectorId, title: id, summary: "", status: "pending", dueAt: null };
+}
+
+function me(role: "admin" | "member" | "owner") {
+  return () =>
+    Response.json({ user: { id: "usr_me", name: "Me" }, workspaces: [{ id: "ws_ops", name: "Ops", role }] });
+}
+
+const okSnapshot = (operations: AtWorkOperations | null, agents: AtWorkAgent[] = []): AtWorkSnapshot => ({
+  status: "ok",
+  activeAgents: agents,
+  activeRuns: [],
+  lastUpdatedAt: "2026-01-01T00:00:00Z",
+  lastError: null,
+  consecutiveFailures: 0,
+  operations,
+});
+
+describe("AtWork tray: sectors, process runs and decisions", () => {
+  const servers: { stop(closeActiveConnections?: boolean): void }[] = [];
+  const controllers: AtWorkTrayController[] = [];
+
+  afterEach(() => {
+    while (controllers.length > 0) controllers.pop()?.stop();
+    while (servers.length > 0) servers.pop()?.stop(true);
+  });
+
+  const client = (routes: Record<string, Route>) => {
+    const mock = serveRoutes({ ...baseRoutes, ...routes });
+    servers.push(mock.server);
+    return {
+      ...mock,
+      client: new HttpAtWorkClient({ serverUrl: mock.url, workspaceId: "ws_ops", realtimeWebSocket: false }),
+    };
+  };
+
+  test("refreshes on sector, process, decision and approval events, and still on run events", () => {
+    for (const type of [
+      "sector.updated",
+      "process.updated",
+      "process.run_updated",
+      "decision.updated",
+      "approval.requested",
+      "approval.resolved",
+      "knowledge.premise_challenged",
+      "run.completed",
+    ]) {
+      expect(isTrayRefreshEvent(type)).toBe(true);
+    }
+    for (const type of ["run.text_delta", "message.created", "sectors", "agent.updated"]) {
+      expect(isTrayRefreshEvent(type)).toBe(false);
+    }
+  });
+
+  test("an admin waits on their approvals plus every open non-approval item, sectorless ones included", async () => {
+    const { client: c, hits } = client({
+      [`${WS}/overview`]: () =>
+        Response.json({ myApprovalQueue: 2, agents: 1, people: 3, budgetSpentPct: null }),
+      "/api/v1/me": me("admin"),
+      [`${WS}/decisions`]: (url) => {
+        expect(url.searchParams.get("status")).toBe("open");
+        expect(url.searchParams.get("limit")).toBe("100");
+        return Response.json({
+          decisions: [
+            decision("d_appr", "action_approval", "s1"),
+            decision("d1", "process_ask", "s1"),
+            decision("d2", "knowledge_gap", null),
+          ],
+          nextCursor: null,
+        });
+      },
+    });
+    const data = await c.fetchAtWork(new AbortController().signal);
+    expect(data.operations?.decisions).toEqual({ count: 4, atLeast: false });
+    // Admins resolve anything: no sector membership lookups.
+    expect([...hits.keys()].some((path) => path.endsWith("/members"))).toBe(false);
+  });
+
+  test("a plain member counts only items of sectors they lead; 403 on a sector's members means not a lead", async () => {
+    const { client: c } = client({
+      [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 1 }),
+      "/api/v1/me": me("member"),
+      [`${WS}/decisions`]: () =>
+        Response.json({
+          decisions: [
+            decision("d_appr", "action_approval", "s_led"),
+            decision("d_led_1", "process_ask", "s_led"),
+            decision("d_led_2", "desk_handoff", "s_led"),
+            decision("d_member", "process_ask", "s_member"),
+            decision("d_forbidden", "process_ask", "s_forbidden"),
+            decision("d_none", "knowledge_gap", null),
+          ],
+          nextCursor: null,
+        }),
+      [`${WS}/sectors/s_led/members`]: () =>
+        Response.json({ members: [{ userId: "usr_me", role: "lead", sectorId: "s_led" }] }),
+      [`${WS}/sectors/s_member/members`]: () =>
+        Response.json({ members: [{ userId: "usr_me", role: "member", sectorId: "s_member" }] }),
+      [`${WS}/sectors/s_forbidden/members`]: () => new Response("forbidden", { status: 403 }),
+    });
+    const data = await c.fetchAtWork(new AbortController().signal);
+    expect(data.operations?.decisions).toEqual({ count: 3, atLeast: false });
+  });
+
+  test("a member who leads nothing sees only their approvals, never read-only items", async () => {
+    const { client: c } = client({
+      [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
+      "/api/v1/me": me("member"),
+      [`${WS}/decisions`]: () =>
+        Response.json({ decisions: [decision("d1", "process_ask", "s1")], nextCursor: null }),
+      [`${WS}/sectors/s1/members`]: () =>
+        Response.json({
+          members: [
+            { userId: "usr_me", role: "member" },
+            { userId: "usr_lead", role: "lead" },
+          ],
+        }),
+    });
+    const data = await c.fetchAtWork(new AbortController().signal);
+    expect(data.operations?.decisions).toEqual({ count: 0, atLeast: false });
+  });
+
+  test("a scan that stops with nextCursor still set is a lower bound", async () => {
+    let pages = 0;
+    const { client: c } = client({
+      [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
+      "/api/v1/me": me("owner"),
+      [`${WS}/decisions`]: (url) => {
+        pages++;
+        const from = Number(url.searchParams.get("cursor") ?? "0");
+        // One item the owner may resolve, one approval (skipped), and always another page.
+        return Response.json({
+          decisions: [
+            decision(`d_${from}`, "process_ask", "s1"),
+            decision(`a_${from}`, "action_approval", "s1"),
+          ],
+          nextCursor: String(from + 1),
+        });
+      },
+    });
+    const data = await c.fetchAtWork(new AbortController().signal);
+    expect(pages).toBe(10);
+    expect(data.operations?.decisions).toEqual({ count: 10, atLeast: true });
+    expect(formatDecisionBadge(data.operations?.decisions)).toBe("10+");
+  });
+
+  test("an older server without the new endpoints keeps the tray working with no counts", async () => {
+    const { client: c } = client({});
+    const data = await c.fetchAtWork(new AbortController().signal);
+    expect(data.agents).toHaveLength(1);
+    expect(data.operations).toEqual({
+      decisions: null,
+      sectors: null,
+      runningProcessRuns: null,
+      processRunsTruncated: false,
+    });
+  });
+
+  test("unknown role retains sectorless items as a lower bound; a failed members lookup leaves the count unknown", async () => {
+    const noMe = client({
+      [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 2 }),
+      [`${WS}/decisions`]: () =>
+        Response.json({ decisions: [decision("d1", "process_ask", "s1")], nextCursor: null }),
+    });
+    expect((await noMe.client.fetchAtWork(new AbortController().signal)).operations?.decisions).toEqual({
+      count: 2,
+      atLeast: true,
+    });
+
+    // When /me fails with 0 approvals and an open sectorless item (e.g. admin's knowledge gap), the badge must
+    // stay a lower bound ("…") rather than disappearing as an exact 0.
+    const noMeSectorless = client({
+      [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
+      "/api/v1/me": () => new Response("boom", { status: 500 }),
+      [`${WS}/decisions`]: () =>
+        Response.json({ decisions: [decision("d_gap", "knowledge_gap", null)], nextCursor: null }),
+    });
+    const sectorlessOps = (await noMeSectorless.client.fetchAtWork(new AbortController().signal)).operations;
+    expect(sectorlessOps?.decisions).toEqual({ count: 0, atLeast: true });
+    expect(formatDecisionBadge(sectorlessOps?.decisions)).toBe("…");
+
+    const brokenMembers = client({
+      [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 2 }),
+      "/api/v1/me": me("member"),
+      [`${WS}/decisions`]: () =>
+        Response.json({ decisions: [decision("d1", "process_ask", "s1")], nextCursor: null }),
+      [`${WS}/sectors/s1/members`]: () => new Response("boom", { status: 500 }),
+    });
+    expect(
+      (await brokenMembers.client.fetchAtWork(new AbortController().signal)).operations?.decisions,
+    ).toBeNull();
+  });
+
+  test("a 401 on any new endpoint still ends the session", async () => {
+    const cases: Record<string, () => Response>[] = [
+      { [`${WS}/overview`]: () => new Response("unauthorized", { status: 401 }) },
+      { "/api/v1/me": () => new Response("unauthorized", { status: 401 }) },
+      {
+        [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
+        "/api/v1/me": me("member"),
+        [`${WS}/decisions`]: () => new Response("unauthorized", { status: 401 }),
+      },
+      {
+        [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
+        "/api/v1/me": me("member"),
+        [`${WS}/decisions`]: () =>
+          Response.json({ decisions: [decision("d1", "process_ask", "s1")], nextCursor: null }),
+        [`${WS}/sectors/s1/members`]: () => new Response("unauthorized", { status: 401 }),
+      },
+      { [`${WS}/sectors`]: () => new Response("unauthorized", { status: 401 }) },
+      { [`${WS}/processes`]: () => new Response("unauthorized", { status: 401 }) },
+      {
+        [`${WS}/sectors`]: () =>
+          Response.json({ sectors: [{ id: "s1", name: "Sales", status: "active", archivedAt: null }] }),
+        [`${WS}/processes`]: () =>
+          Response.json({ processes: [{ id: "p1", sectorId: "s1", status: "active" }] }),
+        [`${WS}/processes/p1/runs`]: () => new Response("unauthorized", { status: 401 }),
+      },
+    ];
+    for (const routes of cases) {
+      const { client: c } = client(routes);
+      await expect(c.fetchAtWork(new AbortController().signal)).rejects.toMatchObject({
+        name: "AtWorkClientError",
+        code: "auth_required",
+      });
+    }
+  });
+
+  test("rejects server-supplied path-traversal sector or process ids and aborts sibling chains when a poll fails", async () => {
+    const { client: badIds, hits } = client({
+      [`${WS}/sectors`]: () =>
+        Response.json({ sectors: [{ id: "..", name: "Bad", status: "active", archivedAt: null }] }),
+      [`${WS}/processes`]: () =>
+        Response.json({ processes: [{ id: "..", sectorId: "s1", status: "active" }] }),
+    });
+    const badData = await badIds.fetchAtWork(new AbortController().signal);
+    expect(badData.operations?.sectors).toBeNull();
+    expect(badData.operations?.runningProcessRuns).toBeNull();
+    expect(hits.has(`${WS}/processes/../runs`)).toBe(false);
+
+    let siblingAborted = false;
+    const mock = serveRoutes({});
+    servers.push(mock.server);
+    const c = new HttpAtWorkClient({
+      serverUrl: mock.url,
+      workspaceId: "ws_ops",
+      fetch: async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path === `${WS}/agents`) return new Response("boom", { status: 500 });
+        if (path === `${WS}/active-runs`) return Response.json({ runs: [] });
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            siblingAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    });
+    await expect(c.fetchAtWork(new AbortController().signal)).rejects.toMatchObject({ code: "http_error" });
+    expect(siblingAborted).toBe(true);
+  });
+
+  test("lists live sectors and counts all non-terminal process runs of active processes in active sectors", async () => {
+    const requestedStatuses = new Set<string>();
+    const { client: c, hits } = client({
+      [`${WS}/sectors`]: () =>
+        Response.json({
+          sectors: [
+            { id: "s_sales", name: "Sales", status: "active", archivedAt: null, pausedAt: null },
+            {
+              id: "s_fin",
+              name: "Finance",
+              status: "paused",
+              archivedAt: null,
+              pausedAt: "2026-01-01T00:00:00Z",
+            },
+            {
+              id: "s_old",
+              name: "Old",
+              status: "active",
+              archivedAt: "2026-01-01T00:00:00Z",
+              pausedAt: null,
+            },
+          ],
+        }),
+      [`${WS}/processes`]: () =>
+        Response.json({
+          processes: [
+            { id: "p_quote", sectorId: "s_sales", status: "active" },
+            { id: "p_draft", sectorId: "s_sales", status: "draft" },
+            { id: "p_close", sectorId: "s_fin", status: "active" },
+          ],
+        }),
+      [`${WS}/processes/p_quote/runs`]: (url) => {
+        const status = url.searchParams.get("status") ?? "";
+        requestedStatuses.add(status);
+        const byStatus: Record<string, { id: string; sectorId: string; status: string }[]> = {
+          queued: [{ id: "pr_q", sectorId: "s_sales", status: "queued" }],
+          running: [
+            { id: "pr_r", sectorId: "s_sales", status: "running" },
+            // Same id as queued (transitioned mid-poll): counted once.
+            { id: "pr_q", sectorId: "s_sales", status: "running" },
+          ],
+          waiting: [{ id: "pr_w", sectorId: "s_sales", status: "waiting" }],
+          paused: [
+            { id: "pr_p", sectorId: "s_sales", status: "paused" },
+            { id: "pr_done", sectorId: "s_sales", status: "succeeded" },
+          ],
+        };
+        return Response.json({ runs: byStatus[status] ?? [], nextCursor: null });
+      },
+    });
+    const data = await c.fetchAtWork(new AbortController().signal);
+    expect([...requestedStatuses].sort()).toEqual(["paused", "queued", "running", "waiting"]);
+    expect(data.operations?.sectors).toEqual([
+      { id: "s_sales", name: "Sales", status: "active", runningProcessRuns: 4 },
+      { id: "s_fin", name: "Finance", status: "paused", runningProcessRuns: 0 },
+    ]);
+    expect(data.operations?.runningProcessRuns).toBe(4);
+    expect(data.operations?.processRunsTruncated).toBe(false);
+    // Drafts and processes of paused sectors are not scanned.
+    expect(hits.has(`${WS}/processes/p_draft/runs`)).toBe(false);
+    expect(hits.has(`${WS}/processes/p_close/runs`)).toBe(false);
+  });
+
+  test("marks incomplete or unavailable process run scans per sector and in the tray menu", async () => {
+    // 11 eligible processes: the 11th belongs to s_overflow and goes unscanned -> 0+ process runs + shortcut.
+    const processes = Array.from({ length: 10 }, (_, idx) => ({
+      id: `p_${idx}`,
+      sectorId: "s_base",
+      status: "active",
+    }));
+    processes.push({ id: "p_10", sectorId: "s_overflow", status: "active" });
+    const overflowRoutes: Record<string, (url: URL) => Response> = {
+      [`${WS}/sectors`]: () =>
+        Response.json({
+          sectors: [
+            { id: "s_base", name: "Base", status: "active", archivedAt: null },
+            { id: "s_overflow", name: "Overflow", status: "active", archivedAt: null },
+          ],
+        }),
+      [`${WS}/processes`]: () => Response.json({ processes }),
+    };
+    for (let i = 0; i < 10; i++) {
+      overflowRoutes[`${WS}/processes/p_${i}/runs`] = (url) =>
+        Response.json({
+          runs:
+            i === 0 && url.searchParams.get("status") === "running"
+              ? [{ id: "pr_1", sectorId: "s_base", status: "running" }]
+              : [],
+          nextCursor: i === 0 && url.searchParams.get("status") === "running" ? "cur_more" : null,
+        });
+    }
+    const overflow = await client(overflowRoutes).client.fetchAtWork(new AbortController().signal);
+    expect(overflow.operations?.runningProcessRuns).toBe(1);
+    expect(overflow.operations?.processRunsTruncated).toBe(true);
+    expect(overflow.operations?.sectors).toEqual([
+      { id: "s_base", name: "Base", status: "active", runningProcessRuns: 1, processRunsTruncated: true },
+      {
+        id: "s_overflow",
+        name: "Overflow",
+        status: "active",
+        runningProcessRuns: 0,
+        processRunsTruncated: true,
+      },
+    ]);
+    const overflowPres = buildTrayPresentation(
+      okSnapshot(overflow.operations ?? null),
+      makeRunnerStatus("running"),
+      {
+        notificationsEnabled: true,
+      },
+    );
+    const overflowMenu = new Map(
+      overflowPres.menu.flatMap((item) => (item.type === "divider" ? [] : [[item.id, item]])),
+    );
+    expect(overflowMenu.get("sectors.open")?.label).toBe("Sectors: 2 active · 1+ process runs");
+    expect(overflowMenu.get("sector:s_base")?.label).toBe("▶ Base: 1+ process runs");
+    expect(overflowMenu.get("sector:s_overflow")?.label).toBe("▶ Overflow: 0+ process runs");
+
+    // Failed process list leaves active sector counts null (unavailable), never 0.
+    const failedProcesses = await client({
+      [`${WS}/sectors`]: () =>
+        Response.json({
+          sectors: [
+            { id: "s_ops", name: "Ops", status: "active", archivedAt: null },
+            { id: "s_fin", name: "Finance", status: "paused", archivedAt: null },
+          ],
+        }),
+      [`${WS}/processes`]: () => new Response("boom", { status: 500 }),
+    }).client.fetchAtWork(new AbortController().signal);
+    expect(failedProcesses.operations?.runningProcessRuns).toBeNull();
+    expect(failedProcesses.operations?.sectors).toEqual([
+      { id: "s_ops", name: "Ops", status: "active", runningProcessRuns: null },
+      { id: "s_fin", name: "Finance", status: "paused", runningProcessRuns: 0 },
+    ]);
+    const unavailablePres = buildTrayPresentation(
+      okSnapshot(failedProcesses.operations ?? null),
+      makeRunnerStatus("running"),
+      { notificationsEnabled: true },
+    );
+    expect(unavailablePres.tooltip).toContain("process runs unavailable");
+    const unavailableMenu = new Map(
+      unavailablePres.menu.flatMap((item) => (item.type === "divider" ? [] : [[item.id, item]])),
+    );
+    expect(unavailableMenu.get("sectors.open")?.label).toBe(
+      "Sectors: 1 active · 1 paused · process runs unavailable",
+    );
+    expect(unavailableMenu.get("sector:s_ops")?.label).toBe("▶ Ops: process runs unavailable");
+    expect(unavailableMenu.get("sector:s_fin")?.label).toBe("⏸ Finance (paused)");
+  });
+
+  test("presents decisions, paused sectors and process runs in title, tooltip and menu", () => {
+    const operations: AtWorkOperations = {
+      decisions: { count: 3, atLeast: false },
+      sectors: [
+        { id: "s_sales", name: "Sales", status: "active", runningProcessRuns: 2 },
+        { id: "s_fin", name: "Finance", status: "paused", runningProcessRuns: 0 },
+        { id: "s_quiet", name: "Quiet", status: "active", runningProcessRuns: 0 },
+      ],
+      runningProcessRuns: 2,
+      processRunsTruncated: false,
+    };
+    const ada: AtWorkAgent = { id: "a1", name: "Ada", handle: "ada", archivedAt: null };
+    const pres = buildTrayPresentation(okSnapshot(operations, [ada]), makeRunnerStatus("running"), {
+      notificationsEnabled: true,
+    });
+    expect(pres.title).toBe("Vanr (1) · 3 to decide");
+    expect(pres.tooltip).toContain("Decisions: 3, 1 sector paused, 2 process runs");
+    expect(pres.tooltip).toContain("Runner: running");
+    const byId = new Map(pres.menu.flatMap((item) => (item.type === "divider" ? [] : [[item.id, item]])));
+    expect(byId.get("decisions.open")?.label).toBe("Decisions (3) · 1 sector paused");
+    expect(byId.get("sectors.open")?.label).toBe("Sectors: 2 active · 1 paused · 2 process runs");
+    expect(byId.get("sector:s_fin")?.label).toBe("⏸ Finance (paused)");
+    expect(byId.get("sector:s_sales")?.label).toBe("▶ Sales: 2 process runs");
+    expect(byId.has("sector:s_quiet")).toBe(false);
+    for (const id of [
+      "agent:a1",
+      "window.open",
+      "window.quick_open",
+      "app.setup",
+      "runner.pause",
+      "app.quit",
+    ]) {
+      expect(byId.has(id)).toBe(true);
+    }
+
+    const zero = buildTrayPresentation(
+      okSnapshot({ ...operations, decisions: { count: 0, atLeast: false }, sectors: [] }),
+      makeRunnerStatus("stopped"),
+      { notificationsEnabled: true },
+    );
+    expect(zero.title).toBe("Vanr");
+    const zeroDecisions = zero.menu.find((item) => item.type !== "divider" && item.id === "decisions.open");
+    expect(zeroDecisions?.type === "normal" && zeroDecisions.label).toBe("Decisions");
+
+    // Signed out: no stale counts.
+    const signedOut = buildTrayPresentation(
+      { ...okSnapshot(operations), status: "auth_required" },
+      makeRunnerStatus("running"),
+      { notificationsEnabled: true },
+    );
+    expect(signedOut.title).toBe("Vanr");
+    expect(signedOut.menu.some((item) => item.type !== "divider" && item.id.startsWith("sector:"))).toBe(
+      false,
+    );
+  });
+
+  test("decision badge matches the web rail", () => {
+    expect(formatDecisionBadge(null)).toBeNull();
+    expect(formatDecisionBadge({ count: 0, atLeast: false })).toBeNull();
+    expect(formatDecisionBadge({ count: 0, atLeast: true })).toBe("…");
+    expect(formatDecisionBadge({ count: 7, atLeast: false })).toBe("7");
+    expect(formatDecisionBadge({ count: 7, atLeast: true })).toBe("7+");
+    expect(formatDecisionBadge({ count: 150, atLeast: false })).toBe("99+");
+  });
+
+  test("WebSocket sector, process, decision and approval frames refresh the tray immediately", async () => {
+    let approvals = 0;
+    let overviewHits = 0;
+    const sockets: Bun.ServerWebSocket<undefined>[] = [];
+    const server = Bun.serve<undefined>({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/v1/realtime") {
+          if (srv.upgrade(req)) return undefined;
+          return new Response("upgrade required", { status: 426 });
+        }
+        if (url.pathname === `${WS}/overview`) {
+          overviewHits++;
+          return Response.json({ myApprovalQueue: approvals });
+        }
+        if (url.pathname === "/api/v1/me") return me("admin")();
+        if (url.pathname === `${WS}/decisions`) return Response.json({ decisions: [], nextCursor: null });
+        const route = baseRoutes[url.pathname];
+        return route ? route(url) : new Response("not found", { status: 404 });
+      },
+      websocket: {
+        open(ws) {
+          sockets.push(ws);
+          ws.send(JSON.stringify({ type: "ready", workspaceId: "ws_ops", userId: "usr_me" }));
+        },
+        message() {},
+      },
+    });
+    servers.push(server);
+
+    const runtime = createHeadlessDesktopRuntime();
+    const tray = runtime.createTray({ title: "Vanr" });
+    const controller = new AtWorkTrayController({
+      tray,
+      client: new HttpAtWorkClient({
+        serverUrl: `http://127.0.0.1:${server.port}`,
+        workspaceId: "ws_ops",
+        realtimeWebSocket: true,
+      }),
+      runnerStatus: makeRunnerStatus("running"),
+      pollIntervalMs: 60_000,
+    });
+    controllers.push(controller);
+    controller.start();
+    await waitFor(() => controller.getSnapshot().status === "ok" && sockets.length === 1);
+    expect(tray.title).toBe("Vanr");
+
+    const frames = [
+      { type: "event", scope: "workspace", event: { type: "sector.updated", sectorId: "s1" } },
+      { type: "event", scope: "user", event: { type: "process.run_updated", processId: "p1", runId: "r1" } },
+      { type: "event", scope: "user", event: { type: "decision.updated", decisionId: "d1", sectorId: null } },
+      { type: "event", scope: "user", event: { type: "approval.requested", approval: { id: "ap1" } } },
+    ];
+    for (const [index, frame] of frames.entries()) {
+      approvals = index + 1;
+      const before = overviewHits;
+      sockets[0]?.send(JSON.stringify(frame));
+      await waitFor(() => overviewHits > before && tray.title === `Vanr · ${index + 1} to decide`, 2_000);
+    }
+    expect(controller.getSnapshot().operations?.decisions).toEqual({ count: 4, atLeast: false });
+  });
+
+  test("SSE sector and decision events refresh the tray immediately", async () => {
+    let approvals = 0;
+    let sseCalls = 0;
+    const encoder = new TextEncoder();
+    const stream: { ctrl: ReadableStreamDefaultController<Uint8Array> | null } = { ctrl: null };
+    const { client: c } = (() => {
+      const mock = serveRoutes({
+        ...baseRoutes,
+        [`${WS}/overview`]: () => Response.json({ myApprovalQueue: approvals }),
+        "/api/v1/me": me("admin"),
+        [`${WS}/decisions`]: () => Response.json({ decisions: [], nextCursor: null }),
+        [`${WS}/events`]: () => {
+          sseCalls++;
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(ctrl) {
+                stream.ctrl = ctrl;
+                ctrl.enqueue(encoder.encode(": hello\n\n"));
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        },
+      });
+      servers.push(mock.server);
+      return {
+        client: new HttpAtWorkClient({
+          serverUrl: mock.url,
+          workspaceId: "ws_ops",
+          ssePath: `${WS}/events`,
+        }),
+      };
+    })();
+
+    const runtime = createHeadlessDesktopRuntime();
+    const tray = runtime.createTray({ title: "Vanr" });
+    const controller = new AtWorkTrayController({
+      tray,
+      client: c,
+      runnerStatus: makeRunnerStatus("running"),
+      pollIntervalMs: 60_000,
+    });
+    controllers.push(controller);
+    controller.start();
+    await waitFor(() => controller.getSnapshot().status === "ok" && sseCalls === 1 && stream.ctrl !== null);
+
+    approvals = 1;
+    stream.ctrl?.enqueue(encoder.encode('event: sector.updated\ndata: {"sectorId":"s1"}\n\n'));
+    await waitFor(() => tray.title === "Vanr · 1 to decide", 2_000);
+
+    approvals = 2;
+    stream.ctrl?.enqueue(
+      encoder.encode(
+        `data: ${JSON.stringify({ type: "event", event: { type: "decision.updated", decisionId: "d1" } })}\n\n`,
+      ),
+    );
+    await waitFor(() => tray.title === "Vanr · 2 to decide", 2_000);
   });
 });

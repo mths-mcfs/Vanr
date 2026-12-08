@@ -1,10 +1,11 @@
 // Live AtWork system tray controller.
 // Fetches workspace agents + active runs matching `apps/web/src/frame/at-work.ts` semantics
-// (non-archived agents with active runs) over a strict-origin, size-bounded, abortable HTTP client
-// with authenticated in-memory session cookies, real Vanr WebSocket realtime (`/api/v1/realtime`)
-// plus reconnect-on-EOF SSE support, exponential backoff, tray Pause/Resume runner actions, and
-// agent transition notifications.
-import type { Agent, WorkingRun } from "@vanr/contract";
+// (non-archived agents with active runs), the decisions waiting on the signed-in person (matching
+// `apps/web/src/frame/waiting.ts`), and the workspace's sectors with their running process runs, over a
+// strict-origin, size-bounded, abortable HTTP client with authenticated in-memory session cookies, real
+// Vanr WebSocket realtime (`/api/v1/realtime`) plus reconnect-on-EOF SSE support, exponential backoff, tray
+// Pause/Resume runner actions, and agent transition notifications.
+import { type Agent, can, type Role, type WorkingRun } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 import { isSameTrustedOrigin, validateServerUrl } from "./config.ts";
@@ -21,9 +22,36 @@ export type AtWorkRun = Pick<WorkingRun, "agentId" | "runId" | "status"> & {
   readonly threadId?: string | null;
 };
 
+export interface AtWorkSector {
+  readonly id: string;
+  readonly name: string;
+  readonly status: "active" | "paused";
+  /** Active non-terminal process runs of this sector the person can see; null when process data is unavailable. */
+  readonly runningProcessRuns: number | null;
+  /** True when at least one active process or run page for this sector went unchecked or failed. */
+  readonly processRunsTruncated?: boolean;
+}
+
+/** Decisions waiting on the person: exact, or a lower bound when the open queue was not fully checked. */
+export interface AtWorkDecisionCount {
+  readonly count: number;
+  readonly atLeast: boolean;
+}
+
+/** Sector and decision state; each part is null when the server can't tell (an older server, or a failed lookup). */
+export interface AtWorkOperations {
+  /** Non-archived sectors, in the server's order. */
+  readonly sectors: readonly AtWorkSector[] | null;
+  readonly decisions: AtWorkDecisionCount | null;
+  /** Running process runs across the scanned processes; a lower bound when `processRunsTruncated`. */
+  readonly runningProcessRuns: number | null;
+  readonly processRunsTruncated: boolean;
+}
+
 export interface AtWorkData {
   readonly agents: readonly AtWorkAgent[];
   readonly runs: readonly AtWorkRun[];
+  readonly operations?: AtWorkOperations;
 }
 
 export type AtWorkStatusKind = "idle" | "ok" | "degraded" | "auth_required";
@@ -35,6 +63,7 @@ export interface AtWorkSnapshot {
   readonly lastUpdatedAt: string | null;
   readonly lastError: string | null;
   readonly consecutiveFailures: number;
+  readonly operations?: AtWorkOperations | null;
 }
 
 export interface AtWorkTransition {
@@ -142,7 +171,16 @@ const WS_CLOSE_REMOVED = 4003;
 const WS_READY_OPEN = 1;
 
 const MAX_TRAY_AGENT_ITEMS = 8;
+const MAX_TRAY_SECTOR_ITEMS = 6;
 const MAX_SSE_LINE_BYTES = 64 * 1024;
+/** Open-queue paging, as `apps/web/src/frame/waiting.ts`: 100 per page, at most 10 pages. */
+const DECISIONS_PAGE_LIMIT = 100;
+const DECISIONS_MAX_PAGES = 10;
+const MAX_SECTOR_MEMBER_LOOKUPS = 25;
+const MAX_PROCESS_RUN_SCANS = 10;
+/** Non-terminal process run states (`ACTIVE` in apps/server/src/processes/motor.ts). */
+const ACTIVE_PROCESS_RUN_STATUSES = ["queued", "running", "waiting", "paused"] as const;
+const ACTIVE_PROCESS_RUN_STATUS_SET: ReadonlySet<string> = new Set(ACTIVE_PROCESS_RUN_STATUSES);
 const RELEVANT_RUN_EVENTS: ReadonlySet<string> = new Set([
   "run.started",
   "run.status_changed",
@@ -159,6 +197,23 @@ const CHANNEL_LIST_EVENTS: ReadonlySet<string> = new Set([
   "channel.member_added",
   "channel.member_removed",
 ]);
+
+/** Workspace-scoped and per-person events that change sectors, process runs or the decision queue. */
+const OPERATIONS_EVENT_PREFIXES = ["sector.", "process.", "decision."] as const;
+const OPERATIONS_EVENTS: ReadonlySet<string> = new Set([
+  "approval.requested",
+  "approval.resolved",
+  "knowledge.premise_challenged",
+]);
+
+/** Whether a realtime event should refresh the tray: run lifecycle, sectors, processes and decisions. */
+export function isTrayRefreshEvent(eventType: string): boolean {
+  return (
+    RELEVANT_RUN_EVENTS.has(eventType) ||
+    OPERATIONS_EVENTS.has(eventType) ||
+    OPERATIONS_EVENT_PREFIXES.some((prefix) => eventType.startsWith(prefix))
+  );
+}
 
 const workspaceIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -190,6 +245,51 @@ const activeRunsPayloadSchema = z.object({
       .passthrough(),
   ),
 });
+
+const idSchema = z.string().min(1).max(128);
+const safeIdSchema = z.string().regex(workspaceIdRe);
+
+const overviewPayloadSchema = z.object({ myApprovalQueue: z.number().int().min(0) });
+
+const mePayloadSchema = z.object({
+  user: z.object({ id: idSchema }),
+  workspaces: z.array(z.object({ id: idSchema, role: z.enum(["admin", "member", "owner"]) })),
+});
+
+const decisionsPagePayloadSchema = z.object({
+  decisions: z.array(z.object({ id: idSchema, kind: z.string(), sectorId: safeIdSchema.nullable() })),
+  nextCursor: z.string().min(1).max(200).nullable(),
+});
+
+const sectorMembersPayloadSchema = z.object({
+  members: z.array(z.object({ userId: z.string(), role: z.string() })),
+});
+
+const sectorsPayloadSchema = z.object({
+  sectors: z.array(
+    z.object({
+      id: safeIdSchema,
+      name: z.string(),
+      status: z.enum(["active", "paused"]),
+      archivedAt: z.string().nullable(),
+    }),
+  ),
+});
+
+const processesPayloadSchema = z.object({
+  processes: z.array(z.object({ id: safeIdSchema, sectorId: safeIdSchema, status: z.string() })),
+});
+
+const processRunsPayloadSchema = z.object({
+  runs: z.array(z.object({ id: idSchema, sectorId: safeIdSchema, status: z.string() })),
+  nextCursor: z.string().nullable(),
+});
+
+/** An endpoint an older server may lack, or this member may not read. */
+type OptionalResult<T> =
+  | { readonly kind: "ok"; readonly data: T }
+  | { readonly kind: "forbidden" }
+  | { readonly kind: "unavailable" };
 
 const channelsPayloadSchema = z.object({
   channels: z.array(
@@ -464,10 +564,29 @@ export class HttpAtWorkClient implements AtWorkClient {
 
   async fetchAtWork(signal: AbortSignal): Promise<AtWorkData> {
     const ws = encodeURIComponent(this.workspaceId);
-    const [agentsRaw, runsRaw] = await Promise.all([
-      this.getJson(`/api/v1/workspaces/${ws}/agents`, signal),
-      this.getJson(`/api/v1/workspaces/${ws}/active-runs`, signal),
-    ]);
+    // Cancel sibling fan-out chains (decision paging, member lookups, run scans) as soon as any branch fails.
+    const pollAbort = new AbortController();
+    const onExternalAbort = () => pollAbort.abort(signal.reason);
+    if (signal.aborted) {
+      pollAbort.abort(signal.reason);
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    let agentsRaw: unknown;
+    let runsRaw: unknown;
+    let operations: AtWorkOperations;
+    try {
+      [agentsRaw, runsRaw, operations] = await Promise.all([
+        this.getJson(`/api/v1/workspaces/${ws}/agents`, pollAbort.signal),
+        this.getJson(`/api/v1/workspaces/${ws}/active-runs`, pollAbort.signal),
+        this.fetchOperations(pollAbort.signal),
+      ]);
+    } catch (err) {
+      pollAbort.abort();
+      throw err;
+    } finally {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
 
     const parsedAgents = agentsPayloadSchema.safeParse(agentsRaw);
     if (!parsedAgents.success) {
@@ -498,7 +617,229 @@ export class HttpAtWorkClient implements AtWorkClient {
     return {
       agents: parsedAgents.data.agents,
       runs: parsedRuns.data.runs,
+      operations,
     };
+  }
+
+  private async fetchOperations(signal: AbortSignal): Promise<AtWorkOperations> {
+    const [decisions, activity] = await Promise.all([
+      this.fetchWaitingDecisions(signal),
+      this.fetchSectorActivity(signal),
+    ]);
+    return { decisions, ...activity };
+  }
+
+  /**
+   * Counts the decisions waiting on the signed-in person, as `apps/web/src/frame/waiting.ts` does: the
+   * approvals they may answer (`myApprovalQueue`) plus the open non-approval items they may resolve (any
+   * item for a workspace admin, else items of sectors they lead). Null when the server can't tell.
+   */
+  private async fetchWaitingDecisions(signal: AbortSignal): Promise<AtWorkDecisionCount | null> {
+    const ws = encodeURIComponent(this.workspaceId);
+    const [overview, me] = await Promise.all([
+      this.getOptionalJson(`/api/v1/workspaces/${ws}/overview`, overviewPayloadSchema, signal),
+      this.getOptionalJson("/api/v1/me", mePayloadSchema, signal),
+    ]);
+    if (overview.kind !== "ok") return null;
+    const approvals = overview.data.myApprovalQueue;
+
+    const role: Role | null =
+      me.kind === "ok" ? (me.data.workspaces.find((w) => w.id === this.workspaceId)?.role ?? null) : null;
+    const roleKnown = me.kind === "ok" && role !== null;
+    const admin = role !== null && can(role, "configure");
+    const scan = await this.scanOpenDecisions(signal, admin || !roleKnown);
+    if (scan === null) return null;
+    if (!roleKnown) {
+      // Without the person's role only their approvals are certain; any non-approval item (including sectorless
+      // items an admin could resolve) makes this count a lower bound.
+      return { count: approvals, atLeast: scan.truncated || scan.items.length > 0 };
+    }
+    if (admin) return { count: approvals + scan.items.length, atLeast: scan.truncated };
+
+    const sectorIds = [
+      ...new Set(scan.items.map((item) => item.sectorId).filter((id) => id !== null)),
+    ].sort();
+    const looked = sectorIds.slice(0, MAX_SECTOR_MEMBER_LOOKUPS);
+    const userId = me.data.user.id;
+    const members = await Promise.all(
+      looked.map((sectorId) =>
+        this.getOptionalJson(
+          `/api/v1/workspaces/${ws}/sectors/${encodeURIComponent(sectorId)}/members`,
+          sectorMembersPayloadSchema,
+          signal,
+        ),
+      ),
+    );
+    const led = new Set<string>();
+    for (const [index, result] of members.entries()) {
+      // 403: not a member of that sector, so not its lead. Anything else leaves the count unknown.
+      if (result.kind === "unavailable") return null;
+      if (result.kind === "ok" && result.data.members.some((m) => m.userId === userId && m.role === "lead")) {
+        led.add(looked[index] as string);
+      }
+    }
+    const resolvable = scan.items.filter((item) => item.sectorId !== null && led.has(item.sectorId)).length;
+    return {
+      count: approvals + resolvable,
+      atLeast: scan.truncated || sectorIds.length > looked.length,
+    };
+  }
+
+  /**
+   * Pages the open queue for non-approval items the person might resolve. Approvals are skipped (they come
+   * from `myApprovalQueue`), and so are items with no sector unless the person is an admin. `truncated`
+   * says pages remained when the scan stopped, so the count is a lower bound.
+   */
+  private async scanOpenDecisions(
+    signal: AbortSignal,
+    admin: boolean,
+  ): Promise<{ items: { id: string; sectorId: string | null }[]; truncated: boolean } | null> {
+    const ws = encodeURIComponent(this.workspaceId);
+    const seenIds = new Set<string>();
+    const seenCursors = new Set<string>();
+    const items: { id: string; sectorId: string | null }[] = [];
+    let cursor: string | undefined;
+    for (let pageIndex = 0; pageIndex < DECISIONS_MAX_PAGES; pageIndex++) {
+      const query = new URLSearchParams({ status: "open", limit: String(DECISIONS_PAGE_LIMIT) });
+      if (cursor !== undefined) query.set("cursor", cursor);
+      const page = await this.getOptionalJson(
+        `/api/v1/workspaces/${ws}/decisions?${query.toString()}`,
+        decisionsPagePayloadSchema,
+        signal,
+      );
+      if (page.kind !== "ok") return null;
+      for (const item of page.data.decisions) {
+        if (item.kind === "action_approval") continue;
+        if (!admin && item.sectorId === null) continue;
+        if (seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        items.push({ id: item.id, sectorId: item.sectorId });
+      }
+      const next = page.data.nextCursor;
+      if (next === null) return { items, truncated: false };
+      if (
+        seenCursors.has(next) ||
+        (admin && items.length >= DECISIONS_PAGE_LIMIT) ||
+        pageIndex === DECISIONS_MAX_PAGES - 1
+      ) {
+        return { items, truncated: true };
+      }
+      seenCursors.add(next);
+      cursor = next;
+    }
+    return { items, truncated: true };
+  }
+
+  /**
+   * Lists the workspace's non-archived sectors and counts active (non-terminal) process runs across
+   * `queued`, `running`, `waiting` and `paused` runs of active processes in non-paused sectors.
+   */
+  private async fetchSectorActivity(signal: AbortSignal): Promise<Omit<AtWorkOperations, "decisions">> {
+    const ws = encodeURIComponent(this.workspaceId);
+    const [sectorsRes, processesRes] = await Promise.all([
+      this.getOptionalJson(`/api/v1/workspaces/${ws}/sectors`, sectorsPayloadSchema, signal),
+      this.getOptionalJson(`/api/v1/workspaces/${ws}/processes`, processesPayloadSchema, signal),
+    ]);
+    const liveSectors =
+      sectorsRes.kind === "ok"
+        ? sectorsRes.data.sectors.filter((sector) => sector.archivedAt === null)
+        : null;
+    if (processesRes.kind !== "ok") {
+      return {
+        sectors:
+          liveSectors?.map((s) => ({
+            id: s.id,
+            name: s.name,
+            status: s.status,
+            runningProcessRuns: s.status === "paused" ? 0 : null,
+          })) ?? null,
+        runningProcessRuns: null,
+        processRunsTruncated: false,
+      };
+    }
+
+    const runnableSectors = liveSectors
+      ? new Set(liveSectors.filter((s) => s.status === "active").map((s) => s.id))
+      : null;
+    const candidates = processesRes.data.processes.filter(
+      (p) => p.status === "active" && (runnableSectors === null || runnableSectors.has(p.sectorId)),
+    );
+    const scanned = candidates.slice(0, MAX_PROCESS_RUN_SCANS);
+    const skipped = candidates.slice(MAX_PROCESS_RUN_SCANS);
+    const truncatedSectors = new Set<string>(skipped.map((p) => p.sectorId));
+
+    const queries = scanned.flatMap((process) =>
+      ACTIVE_PROCESS_RUN_STATUSES.map((status) => ({ process, status })),
+    );
+    const pages = await Promise.all(
+      queries.map(async ({ process, status }) => ({
+        process,
+        page: await this.getOptionalJson(
+          `/api/v1/workspaces/${ws}/processes/${encodeURIComponent(process.id)}/runs?status=${status}&limit=100`,
+          processRunsPayloadSchema,
+          signal,
+        ),
+      })),
+    );
+    const bySector = new Map<string, number>();
+    const seenRunIds = new Set<string>();
+    let total = 0;
+    let truncated = skipped.length > 0;
+    for (const { process, page } of pages) {
+      if (page.kind !== "ok") {
+        truncated = true;
+        truncatedSectors.add(process.sectorId);
+        continue;
+      }
+      if (page.data.nextCursor !== null) {
+        truncated = true;
+        truncatedSectors.add(process.sectorId);
+      }
+      for (const run of page.data.runs) {
+        if (!ACTIVE_PROCESS_RUN_STATUS_SET.has(run.status) || seenRunIds.has(run.id)) continue;
+        seenRunIds.add(run.id);
+        total++;
+        bySector.set(run.sectorId, (bySector.get(run.sectorId) ?? 0) + 1);
+      }
+    }
+    return {
+      sectors:
+        liveSectors?.map((s) => ({
+          id: s.id,
+          name: s.name,
+          status: s.status,
+          runningProcessRuns: bySector.get(s.id) ?? 0,
+          ...(truncatedSectors.has(s.id) ? { processRunsTruncated: true } : {}),
+        })) ?? null,
+      runningProcessRuns: total,
+      processRunsTruncated: truncated,
+    };
+  }
+
+  /**
+   * GETs an endpoint the tray can live without. A 401 still ends the session, and abort or a refused
+   * redirect still fail the poll; a 403 reads as `forbidden`, and any other failure (404 on an older
+   * server, 5xx, bad payload) as `unavailable`.
+   */
+  private async getOptionalJson<T>(
+    path: string,
+    schema: z.ZodType<T>,
+    signal: AbortSignal,
+  ): Promise<OptionalResult<T>> {
+    let raw: unknown;
+    try {
+      raw = await this.getJson(path, signal);
+    } catch (err) {
+      if (!(err instanceof AtWorkClientError)) throw err;
+      if (err.code === "auth_required") {
+        if (err.status === 403) return { kind: "forbidden" };
+        throw err;
+      }
+      if (err.code === "aborted" || err.code === "cross_origin") throw err;
+      return { kind: "unavailable" };
+    }
+    const parsed = schema.safeParse(raw);
+    return parsed.success ? { kind: "ok", data: parsed.data } : { kind: "unavailable" };
   }
 
   /**
@@ -798,7 +1139,7 @@ export class HttpAtWorkClient implements AtWorkClient {
                 );
               }
             }
-            if (RELEVANT_RUN_EVENTS.has(frame.event.type)) {
+            if (isTrayRefreshEvent(frame.event.type)) {
               handlers.onRelevantEvent(frame.event.type);
             } else if (CHANNEL_LIST_EVENTS.has(frame.event.type)) {
               const eventChannelId =
@@ -934,7 +1275,7 @@ export class HttpAtWorkClient implements AtWorkClient {
           const line = buffer.slice(0, nl);
           buffer = buffer.slice(nl + 1);
           if (line === "") {
-            if (RELEVANT_RUN_EVENTS.has(currentEvent)) {
+            if (isTrayRefreshEvent(currentEvent)) {
               handlers.onRelevantEvent(currentEvent);
             }
             currentEvent = "message";
@@ -945,13 +1286,19 @@ export class HttpAtWorkClient implements AtWorkClient {
             if (currentEvent === "message" && payload.startsWith("{")) {
               try {
                 const parsed = JSON.parse(payload) as { type?: unknown; event?: unknown };
+                const nested =
+                  typeof parsed.event === "object" && parsed.event !== null
+                    ? (parsed.event as { type?: unknown }).type
+                    : undefined;
                 const kind =
-                  typeof parsed.type === "string"
-                    ? parsed.type
-                    : typeof parsed.event === "string"
-                      ? parsed.event
-                      : null;
-                if (kind && RELEVANT_RUN_EVENTS.has(kind)) {
+                  typeof nested === "string"
+                    ? nested
+                    : typeof parsed.type === "string"
+                      ? parsed.type
+                      : typeof parsed.event === "string"
+                        ? parsed.event
+                        : null;
+                if (kind && isTrayRefreshEvent(kind)) {
                   currentEvent = kind;
                 }
               } catch {
@@ -1048,6 +1395,92 @@ function safeLabel(raw: string, maxChars = 60): string {
   return sanitizeLogLine(raw, { maxLineLength: maxChars }).text;
 }
 
+/**
+ * The decisions badge, as the web rail and sidebar draw it (`apps/web/src/frame/Sidebar.tsx`): "99+" past
+ * 99, "N+" for a lower bound, "…" for an unchecked queue, and null when nothing waits.
+ */
+export function formatDecisionBadge(decisions: AtWorkDecisionCount | null | undefined): string | null {
+  if (!decisions) return null;
+  if (decisions.count === 0) return decisions.atLeast ? "…" : null;
+  if (decisions.count > 99) return "99+";
+  return decisions.atLeast ? `${decisions.count}+` : String(decisions.count);
+}
+
+function sectorItemLabel(sector: AtWorkSector): string {
+  const name = safeLabel(sector.name, 40);
+  if (sector.status === "paused") return `⏸ ${name} (paused)`;
+  const runs = sector.runningProcessRuns;
+  if (runs === null) return `▶ ${name}: process runs unavailable`;
+  if (sector.processRunsTruncated) return `▶ ${name}: ${runs}+ process runs`;
+  return `▶ ${name}: ${runs} process run${runs === 1 ? "" : "s"}`;
+}
+
+function formatProcessRunSummary(
+  runs: number | null,
+  truncated: boolean,
+  hasActiveSectors: boolean,
+): string | null {
+  if (runs === null) return hasActiveSectors ? "process runs unavailable" : null;
+  if (truncated) return `${runs}+ process runs`;
+  if (runs > 0) return `${runs} process run${runs === 1 ? "" : "s"}`;
+  return null;
+}
+
+/** Decisions and sectors menu items; counts only while the AtWork fetch is live. */
+function operationsMenu(operations: AtWorkOperations | null | undefined, live: boolean): TrayMenuItem[] {
+  const ops = live ? operations : null;
+  const sectors = ops?.sectors ?? null;
+  const paused = sectors?.filter((s) => s.status === "paused") ?? [];
+  const pausedHint =
+    paused.length > 0 ? ` · ${paused.length} sector${paused.length === 1 ? "" : "s"} paused` : "";
+  const badge = formatDecisionBadge(ops?.decisions);
+  const items: TrayMenuItem[] = [
+    {
+      type: "normal",
+      id: "decisions.open",
+      label: `${badge ? `Decisions (${badge})` : "Decisions"}${pausedHint}`,
+      enabled: true,
+    },
+  ];
+
+  let sectorsLabel = "Sectors";
+  if (sectors !== null) {
+    const activeSectorsCount = sectors.length - paused.length;
+    const parts = [`${activeSectorsCount} active`];
+    if (paused.length > 0) parts.push(`${paused.length} paused`);
+    const runSummary = formatProcessRunSummary(
+      ops?.runningProcessRuns ?? null,
+      ops?.processRunsTruncated === true,
+      activeSectorsCount > 0,
+    );
+    if (runSummary !== null) parts.push(runSummary);
+    sectorsLabel = `Sectors: ${parts.join(" · ")}`;
+  }
+  items.push({ type: "normal", id: "sectors.open", label: sectorsLabel, enabled: true });
+
+  // Sectors that need a look: paused ones first, then active ones with active, incomplete, or unavailable run scans.
+  const notable = [
+    ...paused,
+    ...(sectors ?? []).filter(
+      (s) =>
+        s.status === "active" &&
+        (s.runningProcessRuns === null || s.runningProcessRuns > 0 || s.processRunsTruncated === true),
+    ),
+  ];
+  for (const sector of notable.slice(0, MAX_TRAY_SECTOR_ITEMS)) {
+    items.push({ type: "normal", id: `sector:${sector.id}`, label: sectorItemLabel(sector), enabled: true });
+  }
+  if (notable.length > MAX_TRAY_SECTOR_ITEMS) {
+    items.push({
+      type: "normal",
+      id: "status.sectors_overflow",
+      label: `+${notable.length - MAX_TRAY_SECTOR_ITEMS} more sectors`,
+      enabled: false,
+    });
+  }
+  return items;
+}
+
 /** Pure presentation mapper turning live AtWork + Runner status into system tray title, tooltip, and menu items. */
 export function buildTrayPresentation(
   atWork: AtWorkSnapshot,
@@ -1055,7 +1488,11 @@ export function buildTrayPresentation(
   options: { readonly notificationsEnabled: boolean },
 ): TrayPresentation {
   const activeCount = atWork.status === "auth_required" ? 0 : atWork.activeAgents.length;
-  const title = activeCount > 0 ? `${PRODUCT.name} (${activeCount})` : PRODUCT.name;
+  const live = atWork.status === "ok";
+  const operations = live ? (atWork.operations ?? null) : null;
+  const badge = formatDecisionBadge(operations?.decisions);
+  const titleBadge = badge !== null && badge !== "…" ? ` · ${badge} to decide` : "";
+  const title = `${activeCount > 0 ? `${PRODUCT.name} (${activeCount})` : PRODUCT.name}${titleBadge}`;
 
   let workSummary: string;
   if (atWork.status === "auth_required") {
@@ -1071,7 +1508,20 @@ export function buildTrayPresentation(
   }
 
   const runnerStateLabel = runner.state === "running" && runner.paused ? "running (paused)" : runner.state;
-  const tooltip = `${PRODUCT.name}: ${workSummary} | Runner: ${runnerStateLabel}`;
+  const opsSummary: string[] = [];
+  if (badge !== null) opsSummary.push(`Decisions: ${badge}`);
+  const sectors = operations?.sectors ?? null;
+  const pausedSectors = sectors?.filter((s) => s.status === "paused").length ?? 0;
+  const activeSectors = sectors !== null ? sectors.length - pausedSectors : 0;
+  if (pausedSectors > 0) opsSummary.push(`${pausedSectors} sector${pausedSectors === 1 ? "" : "s"} paused`);
+  const runSummary = formatProcessRunSummary(
+    operations?.runningProcessRuns ?? null,
+    operations?.processRunsTruncated === true,
+    activeSectors > 0,
+  );
+  if (runSummary !== null) opsSummary.push(runSummary);
+  const ops = opsSummary.length > 0 ? ` | ${opsSummary.join(", ")}` : "";
+  const tooltip = `${PRODUCT.name}: ${workSummary}${ops} | Runner: ${runnerStateLabel}`;
 
   const menu: TrayMenuItem[] = [];
 
@@ -1107,6 +1557,9 @@ export function buildTrayPresentation(
       });
     }
   }
+
+  menu.push({ type: "divider" });
+  menu.push(...operationsMenu(atWork.operations, live));
 
   menu.push({ type: "divider" });
   menu.push({ type: "normal", id: "window.open", label: `Open ${PRODUCT.name}`, enabled: true });
@@ -1189,6 +1642,7 @@ export class AtWorkTrayController {
     lastUpdatedAt: null,
     lastError: null,
     consecutiveFailures: 0,
+    operations: null,
   };
 
   constructor(options: AtWorkTrayControllerOptions) {
@@ -1210,6 +1664,7 @@ export class AtWorkTrayController {
       ...this.snapshot,
       activeAgents: [...this.snapshot.activeAgents],
       activeRuns: [...this.snapshot.activeRuns],
+      operations: this.snapshot.operations ?? null,
     };
   }
 
@@ -1255,6 +1710,7 @@ export class AtWorkTrayController {
         lastUpdatedAt: null,
         lastError: null,
         consecutiveFailures: 0,
+        operations: null,
       };
     }
     if (patch.pollIntervalMs !== undefined) {
@@ -1336,6 +1792,7 @@ export class AtWorkTrayController {
       lastUpdatedAt: this.snapshot.lastUpdatedAt,
       lastError: reason,
       consecutiveFailures: failures,
+      operations: null,
     };
     this.renderTray();
   }
@@ -1498,6 +1955,7 @@ export class AtWorkTrayController {
         lastUpdatedAt: new Date(this.now()).toISOString(),
         lastError: null,
         consecutiveFailures: 0,
+        operations: data.operations ?? null,
       };
       this.renderTray();
       this.emitTransitions(activeAgents);
