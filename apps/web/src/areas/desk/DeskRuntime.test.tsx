@@ -13,7 +13,9 @@ import {
   faqEntries,
   formOf,
   patchOf,
+  problemsOf,
   rebaseForm,
+  rebaseFormWithConflicts,
 } from "./deskRuntime.ts";
 
 const WS = "workspace_birchwood";
@@ -487,6 +489,80 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     expect(versions).toEqual([opened + 1]);
   });
 
+  test("reviewing stale settings blocks Save on a widening Base view/column conflict until explicitly resolved", async () => {
+    const { server, patches } = withDeskRuntime();
+    Object.assign(bridge(server, "brg_wa_uazapi"), {
+      sectorId: "sec_sales",
+      deskConfig: {
+        bases: [{ databaseId: "base_catalog", viewIds: ["view_public"], columns: ["p_name"] }],
+      },
+    });
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
+    const dialog = await openRuntime(app, "WhatsApp Comercial");
+    const opened = bridge(server, "brg_wa_uazapi").version;
+
+    // Another admin adds view_internal on Catálogo while this admin adds column Preço.
+    Object.assign(bridge(server, "brg_wa_uazapi"), {
+      deskConfig: {
+        bases: [
+          {
+            databaseId: "base_catalog",
+            viewIds: ["view_public", "view_internal"],
+            columns: ["p_name"],
+          },
+        ],
+      },
+      version: opened + 1,
+    });
+    const catalog = await within(dialog).findByRole("listitem", { name: "Catálogo" });
+    await app.user.click(
+      within(await within(catalog).findByRole("group", { name: "Columns" })).getByRole("button", {
+        name: "Preço",
+      }),
+    );
+    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    const review = await within(dialog).findByRole("button", { name: "Review the latest settings" });
+    await app.user.click(review);
+
+    expect(await within(dialog).findByText("Review concurrent Base grant changes")).toBeDefined();
+    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    expect(save.hasAttribute("disabled")).toBe(true);
+    expect(patches).toEqual([]);
+
+    // Keeping the latest grant resolves the conflict without granting Preço inside Interno.
+    await app.user.click(within(dialog).getByRole("button", { name: "Keep latest grant" }));
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+  });
+
+  test("reviewing stale settings disables Save when merged calendars exceed the 10-calendar limit", async () => {
+    const { server, patches } = withDeskRuntime();
+    const nine = Array.from({ length: 9 }, (_, i) => `cal_ext_${i + 1}`);
+    Object.assign(bridge(server, "brg_wa_uazapi"), {
+      sectorId: "sec_sales",
+      deskConfig: { calendarAvailability: { calendarIds: nine } },
+    });
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
+    const dialog = await openRuntime(app, "WhatsApp Comercial");
+    const opened = bridge(server, "brg_wa_uazapi").version;
+
+    // Another admin adds cal_owner while this admin adds cal_team -> 11 calendars after review.
+    Object.assign(bridge(server, "brg_wa_uazapi"), {
+      deskConfig: { calendarAvailability: { calendarIds: [...nine, "cal_owner"] } },
+      version: opened + 1,
+    });
+    await app.user.click(await within(dialog).findByRole("checkbox", { name: "Agenda do time" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(await within(dialog).findByRole("button", { name: "Review the latest settings" }));
+
+    expect(
+      await within(dialog).findByText(
+        "A bridge can grant at most 10 calendars. Uncheck extra calendars before saving.",
+      ),
+    ).toBeDefined();
+    expect(within(dialog).getByRole("button", { name: "Save settings" }).hasAttribute("disabled")).toBe(true);
+    expect(patches).toEqual([]);
+  });
+
   test("nothing can be edited while a save is on its way, so what it sends is what the form showed", async () => {
     const { server, patches, gate } = withDeskRuntime();
     bridge(server, "brg_wa_uazapi").sectorId = "sec_sales";
@@ -869,7 +945,8 @@ describe("desk runtime form", () => {
 
   test("a rebase applies only this admin's own additions and removals over the newer grants and tools", () => {
     // Opened with two Bases, two calendars and two tools. Another admin then revoked the customers Base, cal_ana
-    // and catalog_search; this admin, meanwhile, added a column, a calendar and a tool, and dropped a view.
+    // and catalog_search and added view v3 to prices; this admin, meanwhile, dropped v0 from prices and added
+    // another Base, calendar and tool (no unapproved view/column pair introduced).
     const opened = {
       ...base(),
       deskConfig: {
@@ -894,25 +971,103 @@ describe("desk runtime form", () => {
     const mine: DeskRuntimeForm = {
       ...was,
       bases: [
-        { databaseId: "prices", viewIds: ["v1"], columns: ["name", "price"] },
+        { databaseId: "prices", viewIds: ["v1"], columns: ["name"] },
         { databaseId: "customers", viewIds: ["v2"], columns: ["name", "phone"] },
         { databaseId: "orders", viewIds: ["v9"], columns: ["id"] },
       ],
       calendarIds: ["cal_ana", "cal_bia", "cal_me"],
       tools: ["catalog_search", "calendar_check", "save_lead_field"],
     };
-    const merged = rebaseForm(opened, live, mine);
-    expect(merged.bases).toEqual([
-      { databaseId: "prices", viewIds: ["v1", "v3"], columns: ["name", "price"] },
+    const merged = rebaseFormWithConflicts(opened, live, mine);
+    expect(merged.baseConflicts).toEqual([]);
+    expect(merged.form.bases).toEqual([
+      { databaseId: "prices", viewIds: ["v1", "v3"], columns: ["name"] },
       { databaseId: "orders", viewIds: ["v9"], columns: ["id"] },
     ]);
-    expect(merged.calendarIds).toEqual(["cal_bia", "cal_me"]);
-    expect(merged.tools).toEqual(["calendar_check", "save_lead_field"]);
+    expect(merged.form.calendarIds).toEqual(["cal_bia", "cal_me"]);
+    expect(merged.form.tools).toEqual(["calendar_check", "save_lead_field"]);
     // What Save then sends never names what the other admin revoked.
-    const sent = JSON.stringify(patchOf(live, merged));
+    const sent = JSON.stringify(patchOf(live, merged.form));
     for (const revoked of ["customers", "cal_ana", "catalog_search"]) expect(sent).not.toContain(revoked);
     // This admin's own removal of a Base holds too, even when the other admin changed it meanwhile.
     expect(rebaseForm(opened, live, { ...was, bases: [] }).bases).toEqual([]);
+  });
+
+  test("concurrent Base edits introducing an unapproved view/column pair hold the Base for explicit review", () => {
+    const opened = {
+      ...base(),
+      deskConfig: {
+        bases: [{ databaseId: "prices", viewIds: ["v1"], columns: ["name"] }],
+      },
+    } as T.DeskBridge;
+    const live = {
+      ...opened,
+      version: opened.version + 1,
+      deskConfig: {
+        bases: [{ databaseId: "prices", viewIds: ["v1", "v3"], columns: ["name"] }],
+      },
+    } as T.DeskBridge;
+    const mine: DeskRuntimeForm = {
+      ...formOf(opened),
+      bases: [{ databaseId: "prices", viewIds: ["v1"], columns: ["name", "price"] }],
+    };
+    const result = rebaseFormWithConflicts(opened, live, mine);
+    expect(result.baseConflicts).toEqual(["prices"]);
+    // Keeps the live grant instead of auto-granting column "price" inside newly added view "v3".
+    expect(result.form.bases).toEqual([{ databaseId: "prices", viewIds: ["v1", "v3"], columns: ["name"] }]);
+  });
+
+  test("merged grants exceeding server limits report form problems and block Save", () => {
+    const nineCalendars = Array.from({ length: 9 }, (_, i) => `cal_${i + 1}`);
+    const opened = {
+      ...base(),
+      deskConfig: { calendarAvailability: { calendarIds: nineCalendars } },
+    } as T.DeskBridge;
+    const live = {
+      ...opened,
+      version: opened.version + 1,
+      deskConfig: { calendarAvailability: { calendarIds: [...nineCalendars, "cal_10"] } },
+    } as T.DeskBridge;
+    const mine: DeskRuntimeForm = {
+      ...formOf(opened),
+      calendarIds: [...nineCalendars, "cal_11"],
+    };
+    const merged = rebaseForm(opened, live, mine);
+    expect(merged.calendarIds).toHaveLength(11);
+    expect(problemsOf(merged)).toContain("deskRuntime.grants.tooManyCalendars");
+
+    const elevenBases = Array.from({ length: 11 }, (_, i) => ({
+      databaseId: `base_${i + 1}`,
+      viewIds: ["v1"],
+      columns: ["c1"],
+    }));
+    expect(problemsOf({ ...formOf(opened), bases: elevenBases })).toContain(
+      "deskRuntime.grants.tooManyBases",
+    );
+    expect(
+      problemsOf({
+        ...formOf(opened),
+        bases: [
+          {
+            databaseId: "base_1",
+            viewIds: Array.from({ length: 11 }, (_, i) => `v_${i + 1}`),
+            columns: ["c1"],
+          },
+        ],
+      }),
+    ).toContain("deskRuntime.grants.tooManyViews");
+    expect(
+      problemsOf({
+        ...formOf(opened),
+        bases: [
+          {
+            databaseId: "base_1",
+            viewIds: ["v1"],
+            columns: Array.from({ length: 51 }, (_, i) => `c_${i + 1}`),
+          },
+        ],
+      }),
+    ).toContain("deskRuntime.grants.tooManyColumns");
   });
 
   test("the FAQ preview lists each compiled page with the start of its own body", () => {

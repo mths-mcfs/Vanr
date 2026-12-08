@@ -263,6 +263,19 @@ export default {
   "deskRuntime.grants.basesInvalid": "Corrija as Bases liberadas antes de salvar.",
   "deskRuntime.grants.baseIncomplete":
     "Cada Base liberada precisa de pelo menos uma visualização e uma coluna.",
+  "deskRuntime.grants.tooManyBases":
+    "Uma ponte pode liberar no máximo 10 Bases. Remova as Bases extras antes de salvar.",
+  "deskRuntime.grants.tooManyViews":
+    "Cada Base liberada pode incluir no máximo 10 visualizações. Remova as extras antes de salvar.",
+  "deskRuntime.grants.tooManyColumns":
+    "Cada Base liberada pode incluir no máximo 50 colunas. Remova as extras antes de salvar.",
+  "deskRuntime.grants.tooManyCalendars":
+    "Uma ponte pode liberar no máximo 10 agendas. Desmarque as extras antes de salvar.",
+  "deskRuntime.stale.baseConflictTitle": "Revise mudanças simultâneas em Bases liberadas",
+  "deskRuntime.stale.baseConflictBody":
+    "Outro admin mudou visualizações ou colunas na mesma Base enquanto você editava. Suas alterações nessa Base não foram mescladas para não ampliar o acesso automaticamente. Ajuste a Base ou mantenha a liberação mais recente para continuar.",
+  "deskRuntime.stale.baseConflictKeep": "Manter liberação mais recente",
+  "deskRuntime.stale.baseConflictSaveBlocked": "Resolva o conflito na Base liberada antes de salvar.",
   "deskRuntime.grants.calendars": "Disponibilidade da agenda",
   "deskRuntime.grants.calendarsHint":
     "A ponte vê só horários livres e ocupados, nunca os detalhes dos eventos.",

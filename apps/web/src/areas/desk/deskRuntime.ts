@@ -86,6 +86,10 @@ export function configOf(f: DeskRuntimeForm): T.DeskConfig {
 export type FormProblem =
   | "deskRuntime.persona.nameRequired"
   | "deskRuntime.grants.baseIncomplete"
+  | "deskRuntime.grants.tooManyBases"
+  | "deskRuntime.grants.tooManyViews"
+  | "deskRuntime.grants.tooManyColumns"
+  | "deskRuntime.grants.tooManyCalendars"
   | "deskRuntime.debounce.outOfRange";
 
 export function problemsOf(f: DeskRuntimeForm): FormProblem[] {
@@ -94,6 +98,10 @@ export function problemsOf(f: DeskRuntimeForm): FormProblem[] {
   if (!p.name.trim() && (p.signature.trim() || p.tone.trim())) out.push("deskRuntime.persona.nameRequired");
   if (f.bases.some((g) => !g.databaseId || g.viewIds.length === 0 || g.columns.length === 0))
     out.push("deskRuntime.grants.baseIncomplete");
+  if (f.bases.length > MAX_BASES) out.push("deskRuntime.grants.tooManyBases");
+  if (f.bases.some((g) => g.viewIds.length > MAX_VIEWS)) out.push("deskRuntime.grants.tooManyViews");
+  if (f.bases.some((g) => g.columns.length > MAX_COLUMNS)) out.push("deskRuntime.grants.tooManyColumns");
+  if (f.calendarIds.length > MAX_CALENDARS) out.push("deskRuntime.grants.tooManyCalendars");
   if (
     f.debounceMs !== null &&
     (!Number.isInteger(f.debounceMs) || f.debounceMs < 0 || f.debounceMs > MAX_DEBOUNCE_MS)
@@ -126,38 +134,60 @@ export function rebaseSet<X>(base: readonly X[], mine: readonly X[], live: reado
   return [...live.filter((x) => !removed.includes(x)), ...added];
 }
 
-/** `rebaseSet` over Base grants by Base, and over the views and columns of each Base both sides still grant. */
+/**
+ * `rebaseSet` over Base grants by Base, and over the views and columns of each Base both sides still grant.
+ * Because the runtime applies every granted column across every granted view, a concurrent edit that would
+ * introduce a `(view, column)` pair approved by neither admin keeps the newer `live` grant and flags the Base
+ * for explicit review instead of silently broadening access.
+ */
 function rebaseBases(
   base: readonly T.DeskBaseGrant[],
   mine: readonly T.DeskBaseGrant[],
   live: readonly T.DeskBaseGrant[],
-): T.DeskBaseGrant[] {
+): { bases: T.DeskBaseGrant[]; conflicts: string[] } {
   const find = (gs: readonly T.DeskBaseGrant[], id: string) => gs.find((g) => g.databaseId === id);
+  const conflicts: string[] = [];
   const kept = live.flatMap((l) => {
     const was = find(base, l.databaseId);
     const now = find(mine, l.databaseId);
     if (!now) return was ? [] : [l];
-    return [
-      {
-        databaseId: l.databaseId,
-        viewIds: rebaseSet(was?.viewIds ?? [], now.viewIds, l.viewIds),
-        columns: rebaseSet(was?.columns ?? [], now.columns, l.columns),
-      },
-    ];
+    const viewIds = rebaseSet(was?.viewIds ?? [], now.viewIds, l.viewIds);
+    const columns = rebaseSet(was?.columns ?? [], now.columns, l.columns);
+    const broadens = viewIds.some((v) =>
+      columns.some(
+        (c) =>
+          !(l.viewIds.includes(v) && l.columns.includes(c)) &&
+          !(now.viewIds.includes(v) && now.columns.includes(c)),
+      ),
+    );
+    if (broadens) {
+      conflicts.push(l.databaseId);
+      return [{ databaseId: l.databaseId, viewIds: [...l.viewIds], columns: [...l.columns] }];
+    }
+    return [{ databaseId: l.databaseId, viewIds, columns }];
   });
   // A Base this admin granted that neither the opened nor the newer read has (a new row may not have one yet).
   const added = mine.filter(
     (g) => g.databaseId === "" || (!find(base, g.databaseId) && !find(live, g.databaseId)),
   );
-  return [...kept, ...added];
+  return { bases: [...kept, ...added], conflicts };
+}
+
+export interface RebaseResult {
+  form: DeskRuntimeForm;
+  /** Database IDs whose concurrent view/column edits would have created an unapproved view/column pair. */
+  baseConflicts: string[];
 }
 
 /**
- * The form moved onto a newer read of the bridge (another admin saved meanwhile): what this admin changed since
- * `opened` stays, everything else takes the newer value. Grants and tools merge item by item, so a grant or tool
- * someone else removed stays removed even when this admin added another one beside it.
+ * The form moved onto a newer read of the bridge (another admin saved meanwhile), together with any Bases
+ * whose concurrent view/column edits need explicit resolution instead of auto-merging.
  */
-export function rebaseForm(opened: T.DeskBridge, live: T.DeskBridge, f: DeskRuntimeForm): DeskRuntimeForm {
+export function rebaseFormWithConflicts(
+  opened: T.DeskBridge,
+  live: T.DeskBridge,
+  f: DeskRuntimeForm,
+): RebaseResult {
   const was = formOf(opened);
   const now = formOf(live);
   const pick = <K extends keyof DeskRuntimeForm>(k: K): DeskRuntimeForm[K] =>
@@ -166,15 +196,28 @@ export function rebaseForm(opened: T.DeskBridge, live: T.DeskBridge, f: DeskRunt
   // a process they chose stays only while the sector it belongs to is still the bridge's.
   const mineSector = !same(f.sectorId, was.sectorId);
   const mineIntake = !same(f.intakeProcessId, was.intakeProcessId) && now.sectorId === was.sectorId;
+  const bases = rebaseBases(was.bases, f.bases, now.bases);
   return {
-    sectorId: mineSector ? f.sectorId : now.sectorId,
-    intakeProcessId: mineSector || mineIntake ? f.intakeProcessId : now.intakeProcessId,
-    persona: pick("persona"),
-    bases: rebaseBases(was.bases, f.bases, now.bases),
-    calendarIds: rebaseSet(was.calendarIds, f.calendarIds, now.calendarIds),
-    debounceMs: pick("debounceMs"),
-    tools: rebaseSet(was.tools, f.tools, now.tools),
+    form: {
+      sectorId: mineSector ? f.sectorId : now.sectorId,
+      intakeProcessId: mineSector || mineIntake ? f.intakeProcessId : now.intakeProcessId,
+      persona: pick("persona"),
+      bases: bases.bases,
+      calendarIds: rebaseSet(was.calendarIds, f.calendarIds, now.calendarIds),
+      debounceMs: pick("debounceMs"),
+      tools: rebaseSet(was.tools, f.tools, now.tools),
+    },
+    baseConflicts: bases.conflicts,
   };
+}
+
+/**
+ * The form moved onto a newer read of the bridge (another admin saved meanwhile): what this admin changed since
+ * `opened` stays, everything else takes the newer value. Grants and tools merge item by item, so a grant or tool
+ * someone else removed stays removed even when this admin added another one beside it.
+ */
+export function rebaseForm(opened: T.DeskBridge, live: T.DeskBridge, f: DeskRuntimeForm): DeskRuntimeForm {
+  return rebaseFormWithConflicts(opened, live, f).form;
 }
 
 /**

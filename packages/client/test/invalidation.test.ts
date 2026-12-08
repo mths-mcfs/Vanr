@@ -2306,4 +2306,65 @@ describe("incremental message cache patching", () => {
       qc.clear();
     }
   });
+
+  test("sector.updated and desk.bridge_updated reconcile an in-flight initial getDeskConversation fetch", async () => {
+    const client = createClient();
+    const conv = queryKey(client, "getDeskConversation", { workspaceId: "w", conversationId: "ecv_1" });
+    for (const ev of [
+      {
+        type: "sector.updated" as const,
+        payload: { sectorId: "sec_1" },
+        scope: { kind: "workspace" as const },
+      },
+      {
+        type: "desk.bridge_updated" as const,
+        payload: { bridgeId: "ebr_1" },
+        scope: { kind: "workspace" as const },
+      },
+    ]) {
+      const qc = new QueryClient();
+      let fetches = 0;
+      let releaseFirst:
+        | ((row: { id: string; runtime: { autoReplyStop: string | null } }) => void)
+        | undefined;
+      let off: (() => void) | undefined;
+      const firstStarted = new Promise<void>((resolve) => {
+        const observer = new QueryObserver<{ id: string; runtime: { autoReplyStop: string | null } }>(qc, {
+          queryKey: conv,
+          queryFn: () => {
+            fetches += 1;
+            if (fetches === 1) {
+              resolve();
+              return new Promise((done) => {
+                releaseFirst = done;
+              });
+            }
+            return Promise.resolve({ id: "ecv_1", runtime: { autoReplyStop: "sector_paused" } });
+          },
+          staleTime: Number.POSITIVE_INFINITY,
+        });
+        off = observer.subscribe(() => {});
+      });
+
+      await firstStarted;
+      expect(qc.getQueryData(conv)).toBeUndefined();
+
+      await invalidateForEvent(qc, ev, "w", client);
+      // Stale initial fetch resolves after the event; the reconciled second fetch must win.
+      releaseFirst?.({ id: "ecv_1", runtime: { autoReplyStop: null } });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect([ev.type, fetches]).toEqual([ev.type, 2]);
+      expect(qc.getQueryState(conv)?.status).toBe("success");
+      expect(qc.getQueryState(conv)?.isInvalidated).toBe(false);
+      expect(
+        (qc.getQueryData(conv) as { runtime: { autoReplyStop: string | null } } | undefined)?.runtime
+          .autoReplyStop,
+      ).toBe("sector_paused");
+
+      off?.();
+      qc.clear();
+    }
+  });
 });

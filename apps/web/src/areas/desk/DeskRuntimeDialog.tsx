@@ -11,7 +11,7 @@ import {
   formOf,
   patchOf,
   problemsOf,
-  rebaseForm,
+  rebaseFormWithConflicts,
   same,
 } from "./deskRuntime.ts";
 import { FaqPreview } from "./FaqPreview.tsx";
@@ -62,6 +62,7 @@ export function DeskRuntimeDialog({
   current.current = f;
   // Bumped when the form moves onto newer settings, so the sections that keep their own state start over.
   const [rev, setRev] = useState(0);
+  const [baseConflicts, setBaseConflicts] = useState<string[]>([]);
   const [baseStatus, setBaseStatus] = useState<Record<string, BaseGrantStatus>>({});
   const onBaseStatus = useCallback(
     (id: string, s: BaseGrantStatus) => setBaseStatus((cur) => (cur[id] === s ? cur : { ...cur, [id]: s })),
@@ -81,10 +82,25 @@ export function DeskRuntimeDialog({
   // A changed `deskConfig` is checked whole by the server: every granted Base must hold against the Base as it is.
   const grants = body.deskConfig ? f.bases.map((g) => baseStatus[g.databaseId] ?? "loading") : [];
   const grantsInvalid = grants.some((s) => s !== "ok" && s !== "loading");
-  const blocked = problems.length > 0 || stale || grants.some((s) => s !== "ok");
+  const hasBaseConflicts = baseConflicts.length > 0;
+  const blocked = problems.length > 0 || stale || hasBaseConflicts || grants.some((s) => s !== "ok");
+  const limitProblem = problems.find(
+    (p) =>
+      p === "deskRuntime.grants.tooManyBases" ||
+      p === "deskRuntime.grants.tooManyViews" ||
+      p === "deskRuntime.grants.tooManyColumns" ||
+      p === "deskRuntime.grants.tooManyCalendars",
+  );
+  const footerWarning = stale
+    ? "deskRuntime.stale.saveBlocked"
+    : hasBaseConflicts
+      ? "deskRuntime.stale.baseConflictSaveBlocked"
+      : (limitProblem ?? (grantsInvalid ? "deskRuntime.grants.basesInvalid" : null));
 
   const review = () => {
-    setF((cur) => rebaseForm(opened, live, cur));
+    const next = rebaseFormWithConflicts(opened, live, current.current);
+    setF(next.form);
+    setBaseConflicts(next.baseConflicts);
     setOpened(live);
     setRev((r) => r + 1);
   };
@@ -131,9 +147,9 @@ export function DeskRuntimeDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            {(stale || grantsInvalid) && (
+            {footerWarning !== null && (
               <p className="desk-tone desk-sm" data-tone="warn">
-                {t(stale ? "deskRuntime.stale.saveBlocked" : "deskRuntime.grants.basesInvalid")}
+                {t(footerWarning)}
               </p>
             )}
             <UI.Button variant="secondary" disabled={busy} onClick={onClose}>
@@ -164,6 +180,20 @@ export function DeskRuntimeDialog({
               <p>{t("deskRuntime.stale.body")}</p>
             </UI.Callout>
           )}
+          {hasBaseConflicts && (
+            <UI.Callout
+              tone="warning"
+              role="alert"
+              title={t("deskRuntime.stale.baseConflictTitle")}
+              actions={
+                <UI.Button size="sm" disabled={busy} onClick={() => setBaseConflicts([])}>
+                  {t("deskRuntime.stale.baseConflictKeep")}
+                </UI.Button>
+              }
+            >
+              <p>{t("deskRuntime.stale.baseConflictBody")}</p>
+            </UI.Callout>
+          )}
           {/* Nothing changes while a save is on its way: what it sends is what the form shows. */}
           <fieldset key={rev} className="desk-fieldset desk-grid desk-runtime" disabled={busy}>
             <SectorBinding
@@ -179,7 +209,16 @@ export function DeskRuntimeDialog({
               sectorId={f.sectorId}
               bases={f.bases}
               calendarIds={f.calendarIds}
-              onBasesChange={(bases) => set({ bases })}
+              onBasesChange={(bases) => {
+                setBaseConflicts((ids) =>
+                  ids.filter((id) => {
+                    const prev = current.current.bases.find((g) => g.databaseId === id);
+                    const next = bases.find((g) => g.databaseId === id);
+                    return prev !== undefined && next !== undefined && same(prev, next);
+                  }),
+                );
+                set({ bases });
+              }}
               onCalendarsChange={(calendarIds) => set({ calendarIds })}
               onBaseStatus={onBaseStatus}
             />

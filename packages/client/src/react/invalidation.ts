@@ -1151,7 +1151,7 @@ export async function invalidateForEvent(
   await Promise.all(
     keysForEvent(event, workspaceId).map((p) => {
       const queryKey = prefixKey(client, p);
-      return p.method === "listChannelMessages"
+      return p.method === "listChannelMessages" || p.method === "getDeskConversation"
         ? invalidatePrefixReconcilingInFlight(qc, queryKey)
         : qc.invalidateQueries({ queryKey });
     }),

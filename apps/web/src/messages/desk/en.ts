@@ -258,6 +258,18 @@ export default {
   "deskRuntime.grants.needsText": "Include a text column so the bridge can search this Base.",
   "deskRuntime.grants.basesInvalid": "Fix the granted Bases before saving.",
   "deskRuntime.grants.baseIncomplete": "Every granted Base needs at least one view and one column.",
+  "deskRuntime.grants.tooManyBases": "A bridge can grant at most 10 Bases. Remove extra Bases before saving.",
+  "deskRuntime.grants.tooManyViews":
+    "Each granted Base can include at most 10 views. Remove extra views before saving.",
+  "deskRuntime.grants.tooManyColumns":
+    "Each granted Base can include at most 50 columns. Remove extra columns before saving.",
+  "deskRuntime.grants.tooManyCalendars":
+    "A bridge can grant at most 10 calendars. Uncheck extra calendars before saving.",
+  "deskRuntime.stale.baseConflictTitle": "Review concurrent Base grant changes",
+  "deskRuntime.stale.baseConflictBody":
+    "Another admin changed views or columns on the same Base while you edited it. Your changes to that Base were held back so access isn't widened automatically. Edit the Base grant or keep the latest saved grant to continue.",
+  "deskRuntime.stale.baseConflictKeep": "Keep latest grant",
+  "deskRuntime.stale.baseConflictSaveBlocked": "Resolve the conflicting Base grant before saving.",
   "deskRuntime.grants.calendars": "Calendar availability",
   "deskRuntime.grants.calendarsHint": "The bridge sees only free and busy times, never event details.",
   "deskRuntime.grants.calendarsNone": "No member of this sector has connected an outside calendar.",
