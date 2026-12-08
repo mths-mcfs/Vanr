@@ -7,16 +7,25 @@
 // - A resolved decision wakes the process run waiting on it (`decisionWakeRelay` through the motor's wake target),
 //   and any event a `wait_event` step waits for reaches its run (`processEventWaits`).
 // - A Base's row writes check the knowledge watchers that read that Base.
+// - A challenged premise queues a `premise_challenged` item in Decisions once per event, and relays the signal.
 // - A process run's start and end, and a challenged premise, reach the workspace's browsers as id-only signals.
 // - The desk runtime's handoff queues a decision, and its process request starts the intake process (desk.ts).
+import { schema } from "@vanr/engine/db";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { fromPremiseChallenged } from "../decisions/projectors";
+import { enqueueDecision } from "../decisions/service";
 import { deskOutcomes } from "../desk";
+import { HttpError } from "../http";
 import { issueRoutines } from "../issues";
+import { log } from "../logger";
 import { type ProcessMotor, processEventWaits } from "../processes/motor";
-import { premiseChallenged, processRunChanged } from "../realtime/signals";
+import { decisionChanged, premiseChallenged, processRunChanged } from "../realtime/signals";
 import { handleDomainEventForRoutines } from "../routines";
 import { checkWatchersForDatabase } from "../wiki-watchers";
 import { decisionWakeRelay, type Subscriber } from "./bus";
+
+const { dbDatabases, decisionItems, knowledgePages, knowledgeWatchers } = schema;
 
 /** The row writes of a Base, one event per row and one per import. */
 export const BASE_ROW_EVENTS = [
@@ -56,6 +65,149 @@ export const PROCESS_RUN_EVENTS = [
 ] as const;
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
+const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+const ASSERTION_SYMBOL: Record<string, string> = {
+  lt: "<",
+  lte: "<=",
+  gt: ">",
+  gte: ">=",
+  eq: "=",
+  neq: "!=",
+};
+
+function formatObservedPremise(payload: Record<string, unknown>): string {
+  const agg = str(payload.agg);
+  const value = num(payload.value);
+  const assertion =
+    payload.assertion && typeof payload.assertion === "object"
+      ? (payload.assertion as Record<string, unknown>)
+      : null;
+  const op = assertion ? str(assertion.op) : null;
+  const expected = assertion ? num(assertion.value) : null;
+  if (!agg || value === null || !op || expected === null) return "";
+  const prop = str(payload.prop);
+  const metric = prop ? `${agg}(${prop})` : agg;
+  return `${metric} = ${value} (expected ${ASSERTION_SYMBOL[op] ?? op} ${expected})`;
+}
+
+/** Opens one `premise_challenged` Decision item per `knowledge.premise_challenged` domain event. */
+export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
+  return {
+    name: "decisions.premise_challenged",
+    types: ["knowledge.premise_challenged"],
+    async handle(event) {
+      const watcherId = str(event.payload.watcherId);
+      if (!watcherId) return;
+      const dedupeKey = `premise:${event.id}`;
+
+      const [watcher] = await deps.db
+        .select({
+          id: knowledgeWatchers.id,
+          name: knowledgeWatchers.name,
+          sectorId: knowledgeWatchers.sectorId,
+          pageId: knowledgeWatchers.pageId,
+          databaseId: knowledgeWatchers.databaseId,
+        })
+        .from(knowledgeWatchers)
+        .where(and(eq(knowledgeWatchers.workspaceId, event.workspaceId), eq(knowledgeWatchers.id, watcherId)))
+        .limit(1);
+      if (!watcher) return;
+
+      const [base] = await deps.db
+        .select({ pageId: dbDatabases.pageId })
+        .from(dbDatabases)
+        .where(and(eq(dbDatabases.workspaceId, event.workspaceId), eq(dbDatabases.id, watcher.databaseId)))
+        .limit(1);
+      if (!base) return;
+
+      const livePage = async (pageId: string) => {
+        const [found] = await deps.db
+          .select({ id: knowledgePages.id, title: knowledgePages.title })
+          .from(knowledgePages)
+          .where(
+            and(
+              eq(knowledgePages.workspaceId, event.workspaceId),
+              eq(knowledgePages.id, pageId),
+              isNull(knowledgePages.deletedAt),
+            ),
+          )
+          .limit(1);
+        return found ?? null;
+      };
+
+      const watchedPage = watcher.pageId !== null ? await livePage(watcher.pageId) : null;
+      if (watcher.pageId !== null && !watchedPage) return;
+
+      // A database hosted inside a wiki page always enforces that host page's read ACL, even when the watcher
+      // also names its own premise page.
+      const hostPage = base.pageId !== null ? await livePage(base.pageId) : null;
+      if (base.pageId !== null && !hostPage) return;
+
+      const subjectPage = watchedPage ?? hostPage;
+      const hostPageId = hostPage && subjectPage && hostPage.id !== subjectPage.id ? hostPage.id : null;
+      const title = watcher.name.trim() || subjectPage?.title || "Premise challenged";
+      const observed = formatObservedPremise(event.payload);
+      const input =
+        subjectPage !== null
+          ? fromPremiseChallenged({
+              workspaceId: event.workspaceId,
+              sectorId: watcher.sectorId,
+              watcherId: watcher.id,
+              pageId: subjectPage.id,
+              hostPageId,
+              title,
+              observed,
+              eventId: event.id,
+            })
+          : {
+              workspaceId: event.workspaceId,
+              kind: "premise_challenged" as const,
+              title,
+              summary: observed,
+              sectorId: watcher.sectorId,
+              subjectKind: null,
+              subjectId: null,
+              payload: { watcherId: watcher.id, eventId: event.id },
+              dedupeKey,
+              createdBy: null,
+            };
+
+      // Serialize concurrent or redelivered handlers for the same event so an overlapping delivery after
+      // resolution or dismissal can never reopen the premise.
+      const queued = await deps.db.transaction(async (tx) => {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${`premise-decision:${event.workspaceId}:${event.id}`}, 0))`,
+        );
+        const [seen] = await tx
+          .select({ id: decisionItems.id })
+          .from(decisionItems)
+          .where(
+            and(
+              eq(decisionItems.workspaceId, event.workspaceId),
+              eq(decisionItems.kind, "premise_challenged"),
+              eq(decisionItems.dedupeKey, dedupeKey),
+            ),
+          )
+          .limit(1);
+        if (seen) return null;
+        try {
+          return await enqueueDecision(tx, input);
+        } catch (err) {
+          if (err instanceof HttpError && err.code === "decision.changed") return null;
+          throw err;
+        }
+      });
+      if (!queued?.queued) return;
+      await decisionChanged(deps, event.workspaceId, {
+        decisionId: queued.row.id,
+        sectorId: queued.row.sectorId,
+      }).catch((err) =>
+        log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: queued.row.id, err }),
+      );
+    },
+  };
+}
 
 /** Relays what the motor and the watchers record to the browsers, after the commit that recorded it. */
 export function browserSignals(deps: AppDeps): Subscriber {
@@ -94,6 +246,7 @@ export function serverSubscribers(deps: AppDeps, motor: ProcessMotor): Subscribe
     decisionWakeRelay(motor.wakeTarget()),
     processEventWaits(motor, () => deps.db),
     baseWatchers(deps),
+    premiseChallengedDecisions(deps),
     browserSignals(deps),
     deskOutcomes(deps, motor),
   ];
