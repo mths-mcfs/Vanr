@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { DEFAULT_MODEL, MODELS } from "@vanr/engine/models/catalog";
 import type { BudgetScope, ModelCall } from "@vanr/engine/usage";
 import { CONTRACT_PRICES } from "@vanr/engine/usage-contract";
 import { and, eq } from "drizzle-orm";
@@ -275,6 +276,152 @@ describe("sectors: routes and access", () => {
     expect((await call(bia, "GET", `${ws}/sectors/${s.id}/grants?revoked=1`)).json.grants).toHaveLength(2);
     // Granted again after the revoke.
     expect((await grant("connection", shared)).status).toBe(201);
+  });
+});
+
+describe("sectors: the execution profile and grant limits (S3)", () => {
+  const credential = async (workspaceId: string) => {
+    const id = newId("cred");
+    await opened.db.insert(schema.credentials).values({
+      id,
+      workspaceId,
+      label: "Key",
+      provider: "anthropic",
+      secret: "sealed",
+      keyPreview: "sk-…1234",
+    });
+    return id;
+  };
+  const runner = async (workspaceId: string) => {
+    const id = newId("rn");
+    await opened.db
+      .insert(schema.runners)
+      .values({ id, workspaceId, name: "Box", tokenHash: id, storeKey: "k", pairedByUserId: ana.id });
+    return id;
+  };
+  const dataSource = async (workspaceId: string) => {
+    const id = newId("ds");
+    await opened.db.insert(schema.dataSources).values({
+      id,
+      workspaceId,
+      label: "Warehouse",
+      provider: "postgres",
+      host: "db.example.com",
+      database: "dw",
+      username: "ro",
+      secret: "sealed",
+    });
+    return id;
+  };
+
+  test("a lead sets the model; only an admin sets the credential and runner, each live and granted for use", async () => {
+    const s = await sector("Profiles");
+    const path = `${ws}/sectors/${s.id}`;
+    const patch = (user: { id: string }, executionProfile: unknown) =>
+      call(user, "PATCH", path, { executionProfile });
+    const other = MODELS.find((m) => m.id !== DEFAULT_MODEL)?.id ?? DEFAULT_MODEL;
+    // No harness fields, no unknown model.
+    expect((await patch(ana, { harnessKind: "claude_code" })).status).toBe(400);
+    expect((await patch(ana, { harnessModel: "x" })).status).toBe(400);
+    expect((await patch(ana, { model: "no-such-model" })).status).toBe(400);
+    await call(ana, "PUT", `${path}/members/${bia.id}`, { role: "lead" });
+    const set = await patch(bia, { model: DEFAULT_MODEL, effort: "low", maxTokens: 2000 });
+    expect(set.status).toBe(200);
+    expect(set.json.sector.executionProfile).toEqual({
+      model: DEFAULT_MODEL,
+      effort: "low",
+      maxTokens: 2000,
+    });
+
+    const cred = await credential(ws);
+    const rn = await runner(ws);
+    expect((await patch(bia, { credentialId: cred })).status).toBe(403);
+    expect((await patch(bia, { runnerId: null })).status).toBe(403);
+    // Not granted, or granted only to read: refused (fail closed).
+    expect((await patch(ana, { credentialId: cred })).json.error.code).toBe("sector.not_granted");
+    const read = await call(ana, "POST", `${path}/grants`, {
+      resourceKind: "credential",
+      resourceId: cred,
+      mode: "read",
+    });
+    expect((await patch(ana, { credentialId: cred })).json.error.code).toBe("sector.not_granted");
+    await call(ana, "DELETE", `${path}/grants/${read.json.grant.id}`);
+    await call(ana, "POST", `${path}/grants`, { resourceKind: "credential", resourceId: cred });
+    expect((await patch(ana, { runnerId: rn })).json.error.code).toBe("sector.not_granted");
+    await call(ana, "POST", `${path}/grants`, { resourceKind: "runner", resourceId: rn });
+    const both = await patch(ana, { model: DEFAULT_MODEL, credentialId: cred, runnerId: rn });
+    expect(both.status).toBe(200);
+    expect(both.json.sector.executionProfile).toEqual({
+      model: DEFAULT_MODEL,
+      credentialId: cred,
+      runnerId: rn,
+    });
+    // The lead's model change keeps the admin's credential and runner.
+    const kept = await patch(bia, { model: other });
+    expect(kept.json.sector.executionProfile).toEqual({ model: other, credentialId: cred, runnerId: rn });
+
+    // A revoked key with a live grant is refused; a revoked grant too.
+    await opened.db.update(schema.credentials).set({ revokedAt: at }).where(eq(schema.credentials.id, cred));
+    expect((await patch(ana, { credentialId: cred })).json.error.code).toBe("sector.not_granted");
+    const grants = (await call(ana, "GET", `${path}/grants`)).json.grants as {
+      id: string;
+      resourceId: string;
+    }[];
+    const runnerGrant = grants.find((g) => g.resourceId === rn);
+    await call(ana, "DELETE", `${path}/grants/${runnerGrant?.id}`);
+    expect((await patch(ana, { runnerId: rn })).json.error.code).toBe("sector.not_granted");
+    // A removed runner is neither granted nor set (R4).
+    const gone = await runner(ws);
+    await call(ana, "POST", `${path}/grants`, { resourceKind: "runner", resourceId: gone });
+    await opened.db.update(schema.runners).set({ removedAt: at }).where(eq(schema.runners.id, gone));
+    expect((await patch(ana, { runnerId: gone })).json.error.code).toBe("sector.not_granted");
+    const removed = await runner(ws);
+    await opened.db.update(schema.runners).set({ removedAt: at }).where(eq(schema.runners.id, removed));
+    expect(
+      (await call(ana, "POST", `${path}/grants`, { resourceKind: "runner", resourceId: removed })).status,
+    ).toBe(404);
+    // Null clears.
+    const cleared = await patch(ana, { credentialId: null, runnerId: null });
+    expect(cleared.json.sector.executionProfile).toEqual({});
+
+    // A new sector holds no grants: it starts with a model but no credential.
+    const fresh = await call(ana, "POST", `${ws}/sectors`, {
+      name: "Fresh",
+      executionProfile: { credentialId: cred },
+    });
+    expect(fresh.json.error.code).toBe("sector.not_granted");
+    const modelOnly = await call(ana, "POST", `${ws}/sectors`, {
+      name: "Fresh",
+      executionProfile: { model: other },
+    });
+    expect(modelOnly.status).toBe(201);
+    expect(modelOnly.json.sector.executionProfile).toEqual({ model: other });
+  });
+
+  test("a data source is granted with limits; an admin edits the limits of a live grant only", async () => {
+    const s = await sector("Data");
+    const path = `${ws}/sectors/${s.id}`;
+    const theirs = await dataSource(other);
+    const mine = await dataSource(ws);
+    const grant = (resourceId: string, policy?: unknown) =>
+      call(ana, "POST", `${path}/grants`, { resourceKind: "data_source", resourceId, mode: "read", policy });
+    expect((await grant(theirs)).status).toBe(404);
+    expect((await grant("ds_missing")).status).toBe(404);
+    expect((await grant(mine, ["not", "an", "object"])).status).toBe(400);
+    const made = await grant(mine, { maxRows: 100 });
+    expect(made.status).toBe(201);
+    expect(made.json.grant).toMatchObject({
+      resourceKind: "data_source",
+      mode: "read",
+      policy: { maxRows: 100 },
+    });
+    const id = made.json.grant.id as string;
+    expect((await call(bia, "PATCH", `${path}/grants/${id}`, { policy: { maxRows: 1 } })).status).toBe(403);
+    const edited = await call(ana, "PATCH", `${path}/grants/${id}`, { policy: { maxRows: 5 } });
+    expect(edited.json.grant.policy).toEqual({ maxRows: 5 });
+    expect((await call(ana, "GET", `${path}/grants`)).json.grants[0].policy).toEqual({ maxRows: 5 });
+    await call(ana, "DELETE", `${path}/grants/${id}`);
+    expect((await call(ana, "PATCH", `${path}/grants/${id}`, { policy: {} })).status).toBe(404);
   });
 });
 

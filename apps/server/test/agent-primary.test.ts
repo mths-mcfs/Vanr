@@ -1,17 +1,18 @@
-// The workspace's Principal Agent (`agents.is_primary`): naming one on create or edit, handing the role over, the
-// archive giving it up, and an archived agent that still holds the flag not blocking the next one (the unique index
-// covers archived rows too). Only whoever configures the workspace and manages its agents moves the role, and an owner
-// without the admin role can't change who talks to the Principal Agent or where it answers. On a real Postgres,
-// hand-overs at once all succeed and leave exactly one Principal Agent, and an archive racing them never leaves an
-// archived agent holding the role.
+// The workspace's Principal Agent (`agents.is_primary`): every new workspace starts with one (`ensurePrincipal`), naming
+// another on create or edit hands the role over, the Principal Agent can't be archived while it holds the role, and an
+// archived agent that still holds the flag doesn't block the next one (the unique index covers archived rows too). Only
+// whoever configures the workspace and manages its agents moves the role, and an owner without the admin role can't
+// change who talks to the Principal Agent or where it answers. On a real Postgres, hand-overs at once all succeed and
+// leave exactly one Principal Agent, and an archive racing them never leaves an archived agent holding the role.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { archiveAgent } from "../src/control";
+import { ensurePrincipal, PRINCIPAL_NAME } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
-import { memberOf, type Person, seedWorkspace } from "./seed";
+import { memberOf, type Person, principalIn, seedWorkspace } from "./seed";
 
 const { agents } = schema;
 
@@ -27,6 +28,7 @@ function api(server: RunningServer, who: Person, workspaceId: string) {
     archive: (id: string) => who.browser.json(`${base}/${id}`, "DELETE"),
     channels: (id: string) => who.browser.json(`${base}/${id}/channels`, "PUT", { channels: [] }),
     get: (id: string) => who.browser.json(`${base}/${id}`, "GET"),
+    principal: () => who.browser.json(`${base}/principal`, "GET"),
     primaries: async () =>
       (
         await server.deps.db
@@ -70,13 +72,36 @@ describe("the Principal Agent", () => {
   }
 
   test(
-    "named on create, handed over on edit, given up on archive, and an archived holder doesn't block the next",
+    "a new workspace starts with its Principal Agent, owned by its creator, and ensuring it again creates none",
     async () => {
-      const { ana, as } = await team();
+      const { ana, beto, workspaceId, as } = await team();
+      const principal = await principalIn(server, workspaceId);
+      expect(principal).toMatchObject({ name: PRINCIPAL_NAME, ownerUserId: ana.user.id, archivedAt: null });
+      expect(await as(ana).primaries()).toEqual([principal.id]);
+      // Every member reads it by its own route.
+      const shown = await as(beto).principal();
+      expect(shown.status).toBe(200);
+      expect(await body(shown)).toMatchObject({ id: principal.id, isPrimary: true });
+      // Idempotent, also at once.
+      const again = await Promise.all(
+        [1, 2, 3].map(() => ensurePrincipal(server.deps.db, workspaceId, ana.user.id)),
+      );
+      expect(again.map((r) => r.id)).toEqual([principal.id, principal.id, principal.id]);
+      expect(await as(ana).primaries()).toEqual([principal.id]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "named on create, handed over on edit, never archived while it holds the role, and an archived holder doesn't block the next",
+    async () => {
+      const { ana, workspaceId, as } = await team();
       const a = as(ana);
+      const first = await principalIn(server, workspaceId);
       const lia = await created(await a.create("lia", { isPrimary: true }));
       expect(await a.primaries()).toEqual([lia]);
       expect((await body(await a.get(lia))).isPrimary).toBe(true);
+      expect((await body(await a.get(first.id))).isPrimary).toBe(false);
 
       // A second agent created as primary takes the role: the first gives it up in the same transaction.
       const max = await created(await a.create("max", { isPrimary: true }));
@@ -89,14 +114,21 @@ describe("the Principal Agent", () => {
       expect((await body(back)).isPrimary).toBe(true);
       expect(await a.primaries()).toEqual([lia]);
 
-      // The archive takes the flag off: the workspace has no Principal Agent until someone names one.
+      // The Principal Agent isn't archived: the role goes to another agent first.
+      const refused = await a.archive(lia);
+      expect(refused.status).toBe(409);
+      expect((await body(refused)).error.code).toBe("agent.principal");
+      expect(await a.primaries()).toEqual([lia]);
+      expect((await body(await a.get(lia))).archivedAt).toBeNull();
+      expect((await a.patch(max, { isPrimary: true })).status).toBe(200);
       expect((await a.archive(lia)).status).toBe(204);
-      expect(await a.primaries()).toEqual([]);
+      expect(await a.primaries()).toEqual([max]);
       // An archived agent can't take the role back.
       expect((await a.patch(lia, { isPrimary: true })).status).toBe(409);
 
-      // An archived agent that still holds the flag (archived before the archive cleared it) doesn't fail the
+      // An archived agent that still holds the flag (archived before the archive refused the holder) doesn't fail the
       // next hand-over with a unique violation: the hand-over clears it first.
+      await server.deps.db.update(agents).set({ isPrimary: false }).where(eq(agents.id, max));
       await server.deps.db.update(agents).set({ isPrimary: true }).where(eq(agents.id, lia));
       expect((await a.patch(max, { isPrimary: true })).status).toBe(200);
       expect(await a.primaries()).toEqual([max]);
@@ -104,10 +136,17 @@ describe("the Principal Agent", () => {
       await server.deps.db.update(agents).set({ isPrimary: true }).where(eq(agents.id, lia));
       const zoe = await created(await a.create("zoe", { isPrimary: true }));
       expect(await a.primaries()).toEqual([zoe]);
+      // And ensuring the Principal Agent clears it too, when it creates one.
+      await server.deps.db.update(agents).set({ isPrimary: false }).where(eq(agents.id, zoe));
+      await server.deps.db.update(agents).set({ isPrimary: true }).where(eq(agents.id, lia));
+      const fresh = await ensurePrincipal(server.deps.db, workspaceId, ana.user.id);
+      expect(await a.primaries()).toEqual([fresh.id]);
+      expect(await a.archivedHolders()).toEqual([]);
 
       // Taking the role away leaves none.
-      expect((await a.patch(zoe, { isPrimary: false })).status).toBe(200);
+      expect((await a.patch(fresh.id, { isPrimary: false })).status).toBe(200);
       expect(await a.primaries()).toEqual([]);
+      expect((await a.principal()).status).toBe(404);
     },
     SERVER_TEST_MS,
   );
@@ -148,12 +187,12 @@ describe("the Principal Agent", () => {
   );
 
   test(
-    "the archive gives the role up in its own transaction: a failure after it and a repeated archive keep none",
+    "archiving the Principal Agent is refused before anything closes; an archived agent with a stale flag gives it up",
     async () => {
       const { ana, workspaceId, as } = await team();
       const a = as(ana);
-      const lia = await created(await a.create("lia", { isPrimary: true }));
-      // Everything after the archive's transaction fails: the flag went with the archive anyway.
+      const principal = await principalIn(server, workspaceId);
+      // Refused inside the archive's transaction: nothing after it runs (no run is cancelled).
       const broken = {
         ...server.deps,
         runtime: {
@@ -163,11 +202,17 @@ describe("the Principal Agent", () => {
           },
         },
       };
-      await expect(archiveAgent(broken, workspaceId, lia, ana.user.id)).rejects.toThrow("after the commit");
-      expect(await a.primaries()).toEqual([]);
+      await expect(archiveAgent(broken, workspaceId, principal.id, ana.user.id)).rejects.toMatchObject({
+        status: 409,
+        code: "agent.principal",
+      });
+      expect(await a.primaries()).toEqual([principal.id]);
       // An archived agent that still holds the flag gives it up when archived again.
-      await server.deps.db.update(agents).set({ isPrimary: true }).where(eq(agents.id, lia));
-      expect((await a.archive(lia)).status).toBe(204);
+      const max = await created(await a.create("max"));
+      expect((await a.archive(max)).status).toBe(204);
+      await server.deps.db.update(agents).set({ isPrimary: false }).where(eq(agents.id, principal.id));
+      await server.deps.db.update(agents).set({ isPrimary: true }).where(eq(agents.id, max));
+      expect((await a.archive(max)).status).toBe(204);
       expect(await a.archivedHolders()).toEqual([]);
     },
     SERVER_TEST_MS,
@@ -225,6 +270,10 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the Principal Agent on Postgres"
       );
       // An archived agent still holding the flag is in the way of every one of them.
       await a.archive(ids[0] ?? "");
+      await server.deps.db
+        .update(agents)
+        .set({ isPrimary: false })
+        .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true)));
       await server.deps.db
         .update(agents)
         .set({ isPrimary: true })

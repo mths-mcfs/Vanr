@@ -55,7 +55,7 @@ const { channels, channelMemberships, members, users, messages, emojiReactions, 
   schema;
 
 const NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
-const MAX_BODY = 20_000;
+export const MAX_BODY = 20_000;
 const topic = z.string().trim().max(250);
 const channelNameInput = z
   .string()

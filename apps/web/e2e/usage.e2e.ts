@@ -1,7 +1,7 @@
 // The Usage section against the real server. A member is kept out and refused by the server. An owner
-// with two agents reads the month: nothing spent yet (the journeys' model costs nothing), the workspace's
-// budget as the sum of the two agents' default budgets, and each agent on the default. Lowering the
-// default lowers the workspace's budget, and it holds after a reload.
+// with two agents (plus the workspace's own Principal Agent) reads the month: nothing spent yet (the journeys'
+// model costs nothing), the workspace's budget as the sum of the three agents' default budgets, and each agent on
+// the default. Lowering the default lowers the workspace's budget, and it holds after a reload.
 import { expect, test } from "./fixtures.ts";
 
 test("a member is kept out of usage, and the server refuses the report", async ({
@@ -51,12 +51,12 @@ test("an owner reads the month's usage and lowers the default agent budget", asy
   await page.goto(`/workspace/${workspaceId}/settings/usage`);
   const month = page.getByRole("region", { name: t("control", "use.title") });
   await expect(
-    month.getByText(t("control", "use.ofBudget", { budget: usd(settings.agentBudgetDefaultUsd * 2) })),
+    month.getByText(t("control", "use.ofBudget", { budget: usd(settings.agentBudgetDefaultUsd * 3) })),
   ).toBeVisible();
   await expect(month.getByText(t("control", "use.nothingYet"))).toBeVisible();
-  await expect(month.getByText(t("control", "use.whereFrom", { count: 2 }))).toBeVisible();
+  await expect(month.getByText(t("control", "use.whereFrom", { count: 3 }))).toBeVisible();
   const agents = month.getByRole("list", { name: t("control", "use.byAgent") });
-  for (const name of ["Day Clerk", "Night Clerk"]) {
+  for (const name of ["Day Clerk", "Night Clerk", "Principal"]) {
     await expect(agents.getByRole("listitem").filter({ hasText: name })).toContainText(
       t("control", "use.agentDefault", { budget: usd(settings.agentBudgetDefaultUsd) }),
     );
@@ -69,10 +69,10 @@ test("an owner reads the month's usage and lowers the default agent budget", asy
   await expect(
     page.getByText(t("control", "use.defaultSaved", { budget: usd(7.5) }), { exact: true }),
   ).toBeVisible();
-  await expect(month.getByText(t("control", "use.ofBudget", { budget: usd(15) }))).toBeVisible();
+  await expect(month.getByText(t("control", "use.ofBudget", { budget: usd(22.5) }))).toBeVisible();
 
   await page.reload();
-  await expect(month.getByText(t("control", "use.ofBudget", { budget: usd(15) }))).toBeVisible();
+  await expect(month.getByText(t("control", "use.ofBudget", { budget: usd(22.5) }))).toBeVisible();
   const saved = (await (await api.get(`/api/v1/workspaces/${workspaceId}/settings`)).json()) as {
     agentBudgetDefaultUsd: number;
   };

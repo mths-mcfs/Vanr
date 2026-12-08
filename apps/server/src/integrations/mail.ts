@@ -603,8 +603,17 @@ export async function foldersOf(deps: AppDeps, row: MailAccountRow): Promise<Mai
   return withImap(deps, row, async (imap) => (await imap.folders()).map(toFolder));
 }
 
+/**
+ * The agent's mailboxes. The Principal Agent has none, whatever was set before it took the role: every reader (its
+ * tools, email-triggered runs, the outbox, a routine's mail trigger) goes through here.
+ */
 export async function mailboxesOf(db: Db, agentId: string): Promise<MailboxRow[]> {
-  return db.select().from(agentMailboxes).where(eq(agentMailboxes.agentId, agentId));
+  const rows = await db
+    .select({ box: agentMailboxes, isPrimary: agents.isPrimary })
+    .from(agentMailboxes)
+    .innerJoin(agents, eq(agents.id, agentMailboxes.agentId))
+    .where(eq(agentMailboxes.agentId, agentId));
+  return rows.filter((r) => !r.isPrimary).map((r) => r.box);
 }
 
 export async function setAgentMailbox(

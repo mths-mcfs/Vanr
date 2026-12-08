@@ -1785,12 +1785,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
                   ...rest,
                 );
                 const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
-                if (
-                  !lostAckFired &&
-                  row?.authorKind === "agent" &&
-                  row?.authorId === bot.id &&
-                  Boolean(row?.runId)
-                ) {
+                if (!lostAckFired && row?.authorKind === "agent" && row?.authorId === bot.id && row?.runId) {
                   lostAckFired = true;
                   targetRunId = row.runId ?? null;
                   throw new Error("SIMULATED_LOST_ACK_ALL_READS_DOWN");
@@ -1868,12 +1863,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
               return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
                 const res = await (value as (...a: unknown[]) => Promise<unknown>).call(target, fn, ...rest);
                 const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
-                if (
-                  !lostAckFired &&
-                  row?.authorKind === "agent" &&
-                  row?.authorId === bot.id &&
-                  Boolean(row?.runId)
-                ) {
+                if (!lostAckFired && row?.authorKind === "agent" && row?.authorId === bot.id && row?.runId) {
                   lostAckFired = true;
                   targetRunId = row.runId ?? null;
                   throw new Error("SIMULATED_LOST_ACK_MSG_LOOKUP_FAIL");
@@ -2151,7 +2141,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
                     !lostAckFired &&
                     row?.authorKind === "agent" &&
                     row?.authorId === pubBot.id &&
-                    Boolean(row?.runId)
+                    row?.runId
                   ) {
                     lostAckFired = true;
                     targetRunId = row.runId ?? null;

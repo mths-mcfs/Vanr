@@ -20,11 +20,11 @@ import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "../../test/seed";
 import { channelRow, seedAgent, toolRun } from "../../test/tool-run";
-import type { AgentRow } from "../agents";
+import { type AgentRow, lockPrincipal, takePrincipal } from "../agents";
 import { openDm } from "../channels";
 import { postMessage } from "../messages";
 import type { RunningServer } from "../server";
-import { type CoordinatorPorts, coordinatorTools, PROCESS_INPUT_MAX_CHARS } from "./coordinator-tools";
+import { type CoordinatorPorts, coordinatorTools, PROCESS_INPUT_MAX_CHARS } from "./coordinator";
 import type { ToolDef } from "./tools";
 
 const { agents, sectors, sectorMembers, processes, processVersions, processRuns } = schema;
@@ -158,14 +158,15 @@ async function seedProcess(
 const join = (workspaceId: string, sectorId: string, who: Person, role: "lead" | "member" = "member") =>
   server.deps.db.insert(sectorMembers).values({ workspaceId, sectorId, userId: who.user.id, role });
 
+/** Hands the workspace's Principal Agent role to `agent`, as `takePrincipal` does (the workspace was made with one). */
 async function makePrimary(agent: AgentRow): Promise<AgentRow> {
-  const [row] = await server.deps.db
-    .update(agents)
-    .set({ isPrimary: true })
-    .where(eq(agents.id, agent.id))
-    .returning();
-  if (!row) throw new Error("agent gone");
-  return row;
+  return server.deps.db.transaction(async (tx) => {
+    await lockPrincipal(tx, agent.workspaceId);
+    await takePrincipal(tx, agent.workspaceId, agent.id);
+    const [row] = await tx.select().from(agents).where(eq(agents.id, agent.id));
+    if (!row) throw new Error("agent gone");
+    return row;
+  });
 }
 
 /**
@@ -631,7 +632,7 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
   );
 
   test(
-    "attack: a tainted run asks only when the requester owns the agent, and refuses before the gate otherwise",
+    "a tainted run asks the person who asked, whoever owns the agent, and starts nothing until approved",
     async () => {
       const w = await world();
       const tainted = () =>
@@ -639,55 +640,35 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
           { flag: "A", source: "web page" },
           { flag: "B", source: "secret" },
         ]);
-      // Ana owns Lia, so asking in her own DM routes the approval only to herself.
-      const ana = await w.session(w.ana);
-      const askedOwner: string[] = [];
-      const ownerOut = await ana.call(
+      // Beto doesn't own Lia: the approval is his to decide (the route lets only him), so the gate asks.
+      const beto = await w.session(w.beto);
+      const asked: string[] = [];
+      const rejected = await beto.call(
         "trigger_sector_process",
         { sector: "sales", process: "Follow up" },
         {
           risk: tainted(),
           async requestApproval(req) {
-            askedOwner.push(req.tool);
-            return { id: "apr_1", decision: "rejected", reason: null, byName: "Ana" };
+            asked.push(req.tool);
+            return { id: "apr_1", decision: "rejected", reason: null, byName: "Beto" };
           },
         },
       );
-      expect(askedOwner).toEqual(["trigger_sector_process"]);
-      expect(ownerOut.isError).toBe(true);
+      expect(asked).toEqual(["trigger_sector_process"]);
+      expect(rejected.isError).toBe(true);
       expect(w.fake.launches).toEqual([]);
-
-      // Beto does not own Lia (and vice versa if a plain member owns Lia while an admin asks): refuse before the gate
-      // so the agent's owner never receives another person's DM input or stored approval result (even for K0 reads).
-      const beto = await w.session(w.beto);
-      const askedOther: string[] = [];
-      const denyAsk = async (req: { tool: string }) => {
-        askedOther.push(req.tool);
-        return { id: "apr_2", decision: "approved" as const, reason: null, byName: "Ana" };
-      };
-      const startDenied = await beto.call(
+      const approved = await beto.call(
         "trigger_sector_process",
-        { sector: "sales", process: "Follow up", input: { salary: 18500 } },
-        { risk: tainted(), requestApproval: denyAsk },
-      );
-      expect(startDenied.isError).toBe(true);
-      expect(startDenied.content).toContain("outside content and used a secret");
-      const readDenied = await beto.call(
-        "list_sectors_status",
-        {},
+        { sector: "sales", process: "Follow up" },
         {
-          risk: new RiskTracker([
-            { flag: "A", source: "web page" },
-            { flag: "B", source: "secret" },
-            { flag: "C", source: "write" },
-          ]),
-          requestApproval: denyAsk,
+          risk: tainted(),
+          async requestApproval() {
+            return { id: "apr_2", decision: "approved", reason: null, byName: "Beto" };
+          },
         },
       );
-      expect(readDenied.isError).toBe(true);
-      expect(readDenied.content).toContain("outside content and used a secret");
-      expect(askedOther).toEqual([]);
-      expect(w.fake.launches).toEqual([]);
+      expect(approved.isError).toBe(false);
+      expect(w.fake.launches.map((l) => l.authorize?.userId)).toEqual([w.beto.user.id]);
     },
     SERVER_TEST_MS,
   );

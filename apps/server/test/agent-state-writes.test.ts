@@ -144,6 +144,13 @@ const WRITES: Record<string, How> = {
     locked: "under lockPrincipal; clears other holders and sets isPrimary only when archived_at IS NULL",
   },
   "control.ts archiveAgent: update(agents)": { locked: "the archive itself, agent row FOR UPDATE" },
+  "members.ts ensurePrincipal: insert(agents)": {
+    creates: "a workspace's Principal Agent, under lockPrincipal",
+  },
+  "members.ts ensurePrincipal: insert(agentGrants)": { creates: "the new Principal Agent's built-in scopes" },
+  "members.ts ensurePrincipal: update(agents)": {
+    locked: "under lockPrincipal; only clears the flag of archived agents",
+  },
   "memory-consolidation.ts applyConsolidation: update(memories)": { locked: "lockActiveAgent first" },
   "integrations/access.ts replaceGrants: delete(agentGrants)": {
     guarded: "PUT /agents/:agentId/scopes and creation",

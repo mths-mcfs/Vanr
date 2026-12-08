@@ -1,6 +1,7 @@
 // Control over the agents' actions: the API's shapes, who decides and undo.
 //
-// Approval: the agent's owner decides; if they left the workspace, whoever has `manage_agents`.
+// Approval: the agent's owner decides; if they left the workspace, whoever has `manage_agents`. The Principal Agent's
+// approvals are the requester's alone (`approvals.requester_user_id`): it acts for whoever asked it, never its owner.
 // Proposal: the agent's instructions -> the owner or `manage_agents`; workspace context -> `configure`.
 // Action: undone by whoever asked the agent, the owner or `manage_agents`, until `revertibleUntil`; an accepted
 // proposal only by who could accept it.
@@ -119,27 +120,52 @@ export function trailEntry(
   return { at: at.toISOString(), text, code, params };
 }
 
+/** Who answers for an agent's approvals: its owner, whether they are still a member, and whether it is the Principal. */
+export interface ApprovalDecider {
+  ownerUserId: string;
+  ownerIsMember: boolean;
+  isPrimary: boolean;
+}
+
 /** The agents' owners and whether they are still members, to compute `decidable` at once. */
 export async function ownersOf(db: Db, workspaceId: string, agentIds: string[]) {
-  const out = new Map<string, { ownerUserId: string; ownerIsMember: boolean }>();
+  const out = new Map<string, ApprovalDecider>();
   if (agentIds.length === 0) return out;
   const rows = await db
-    .select({ id: agents.id, ownerUserId: agents.ownerUserId, member: members.userId })
+    .select({
+      id: agents.id,
+      ownerUserId: agents.ownerUserId,
+      isPrimary: agents.isPrimary,
+      member: members.userId,
+    })
     .from(agents)
     .leftJoin(members, and(eq(members.workspaceId, workspaceId), eq(members.userId, agents.ownerUserId)))
     .where(and(eq(agents.workspaceId, workspaceId), inArray(agents.id, [...new Set(agentIds)])));
-  for (const r of rows) out.set(r.id, { ownerUserId: r.ownerUserId, ownerIsMember: r.member !== null });
+  for (const r of rows)
+    out.set(r.id, { ownerUserId: r.ownerUserId, ownerIsMember: r.member !== null, isPrimary: r.isPrimary });
   return out;
 }
 
+/**
+ * Whether `me` decides the approval. The Principal Agent acts for whoever asked it, so only that person decides its
+ * approvals: never its owner, never an admin standing in (an approval nobody asked for waits for no one and expires).
+ * `me` is a member as of the caller's read, so the requester's membership and role are read again at every decision.
+ * Any other agent's approval: its owner, or whoever has `manage_agents` once the owner left.
+ */
 export function canDecideFor(
   me: Pick<WorkspaceMember, "userId" | "role">,
-  owner: { ownerUserId: string; ownerIsMember: boolean } | undefined,
+  owner: ApprovalDecider | undefined,
+  approval: { requesterUserId: string | null },
 ): boolean {
   if (!owner) return false;
+  if (owner.isPrimary) return approval.requesterUserId !== null && approval.requesterUserId === me.userId;
   if (owner.ownerUserId === me.userId) return true;
   return !owner.ownerIsMember && can(me.role, "manage_agents");
 }
+
+/** The person the approval waits on, as the card names them: the requester for the Principal Agent, else the owner. */
+export const deciderOf = (owner: ApprovalDecider | undefined, approval: { requesterUserId: string | null }) =>
+  (owner?.isPrimary ? approval.requesterUserId : owner?.ownerUserId) ?? "";
 
 const approvalTrail = (trail: StoredTrail[]): ApprovalTrailEntry[] =>
   trail.map(({ code, ...t }) => (isApprovalCode(code) ? { ...t, code } : t));
@@ -195,7 +221,7 @@ export async function approvalsView(db: Db, me: WorkspaceMember, rows: ApprovalR
   );
   return rows.map((r) => {
     const owner = owners.get(r.agentId);
-    return toApproval(r, owner?.ownerUserId ?? "", canDecideFor(me, owner));
+    return toApproval(r, deciderOf(owner, r), canDecideFor(me, owner, r));
   });
 }
 
@@ -211,10 +237,19 @@ export async function publishApproval(
 ) {
   const { db, hub } = deps;
   const owner = (await ownersOf(db, row.workspaceId, [row.agentId])).get(row.agentId);
-  const ownerUserId = owner?.ownerUserId ?? "";
+  const ownerUserId = deciderOf(owner, row);
   if (row.channelId) hub.toChannel(row.channelId, { type, approval: toApproval(row, ownerUserId, false) });
   const deciders = new Set<string>();
-  if (owner?.ownerIsMember) deciders.add(owner.ownerUserId);
+  if (owner?.isPrimary) {
+    // The Principal Agent's approval goes to whoever asked, while they are still a member.
+    const [requester] = row.requesterUserId
+      ? await db
+          .select({ userId: members.userId })
+          .from(members)
+          .where(and(eq(members.workspaceId, row.workspaceId), eq(members.userId, row.requesterUserId)))
+      : [];
+    if (requester) deciders.add(requester.userId);
+  } else if (owner?.ownerIsMember) deciders.add(owner.ownerUserId);
   else {
     const admins = await db
       .select({ userId: members.userId, role: members.role })
@@ -495,10 +530,14 @@ export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: 
       .where(and(eq(agents.id, agentId), eq(agents.workspaceId, workspaceId)))
       .for("update");
     if (!row) throw notFound("Agent not found");
-    // An archived agent is no one's Principal Agent: the archive gives the role up in its own transaction (again on
-    // a repeated archive), so the workspace has none until someone names another.
-    if (!row.archivedAt)
-      await tx.update(agents).set({ archivedAt: at, isPrimary: false }).where(eq(agents.id, agentId));
+    // The Principal Agent stays: every workspace has one. Handing the role to another agent first frees this one to
+    // be archived. A stale flag on an already archived agent still comes off (again on a repeated archive).
+    if (!row.archivedAt && row.isPrimary)
+      throw conflict(
+        "agent.principal",
+        "The Principal Agent can't be archived; make another agent the Principal first",
+      );
+    if (!row.archivedAt) await tx.update(agents).set({ archivedAt: at }).where(eq(agents.id, agentId));
     else if (row.isPrimary) await tx.update(agents).set({ isPrimary: false }).where(eq(agents.id, agentId));
     const entry = trailEntry(at, "canceled", "The agent was archived");
     const canceled = await tx
@@ -1118,7 +1157,7 @@ export async function approvalsWaitingFor(
     me.workspaceId,
     rows.map((r) => r.agentId),
   );
-  return rows.filter((r) => canDecideFor(me, owners.get(r.agentId)));
+  return rows.filter((r) => canDecideFor(me, owners.get(r.agentId), r));
 }
 
 /** What waits for this person on the agent's profile: approvals, questions and proposals waiting for this person. */

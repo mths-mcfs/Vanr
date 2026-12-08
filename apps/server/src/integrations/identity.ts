@@ -14,7 +14,7 @@ import { type AgentRow, type ChannelViewer, visibleAgentChannel } from "../agent
 import type { AppDeps } from "../context";
 import { isUniqueViolation } from "../db-errors";
 import { HttpError } from "../http";
-import { activeConnections, agentConnections } from "./access";
+import { activeConnections, agentConnections, ownedConnections } from "./access";
 import { catalogEntry } from "./catalog";
 import { connectWithKey, disconnectAll, type Starter, startCatalogOAuth, toConnection } from "./connectors";
 
@@ -82,7 +82,7 @@ export async function connectIdentity(
 
 /** Revokes every own account of the agent (the sealed credentials go; the tokens are useless here). */
 export async function revokeIdentity(deps: AppDeps, agent: AgentRow): Promise<number> {
-  const own = await agentConnections(deps.db, agent.id);
+  const own = await ownedConnections(deps.db, agent.id);
   await disconnectAll(deps, own);
   return own.length;
 }

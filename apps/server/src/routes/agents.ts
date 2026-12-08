@@ -49,6 +49,7 @@ import {
   monthStart,
   namesPrincipal,
   outsideAnonymousDebate,
+  principalOf,
   requireActiveAgent,
   requireAgentEditor,
   requireCredential,
@@ -511,6 +512,24 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.json(toAgent(await withPlanOwner(db, row), me.userId, false, testModel(row)), 201);
   });
 
+  // Before `/agents/:agentId`: `principal` is not an agent id.
+  app.get(`${WORKSPACE}/agents/principal`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const { db, now } = deps;
+    const row = await principalOf(db, me.workspaceId);
+    if (!row) throw notFound("The workspace has no Principal Agent");
+    return c.json(
+      await toAgentDetail(db, row, {
+        viewer: channelViewer(me),
+        seesUsage: seesSpend(me),
+        busy: (await busyFor(deps, me)).has(row.id),
+        testModel: (await deps.testModelFor(me.workspaceId))(row),
+        now: now(),
+      }),
+    );
+  });
+
   app.get(`${WORKSPACE}/agents/:agentId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -610,8 +629,8 @@ export function registerAgents(app: Hono<AppEnv>) {
     );
   });
 
-  // Archive: the agent leaves the lists, its runs stop and what they wait on closes; its @ stays reserved. An
-  // archived Principal Agent gives the role up (`archiveAgent`).
+  // Archive: the agent leaves the lists, its runs stop and what they wait on closes; its @ stays reserved. The
+  // Principal Agent answers 409 `agent.principal` until another agent takes the role (`archiveAgent`).
   app.delete(`${WORKSPACE}/agents/:agentId`, async (c) => {
     const me = requirePermission(c, "manage_agents");
     await archiveAgent(c.get("deps"), me.workspaceId, param(c, "agentId"), me.userId);

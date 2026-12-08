@@ -1,5 +1,5 @@
-// Agents end to end, against the real server and its runtime with the fake model: create an agent,
-// test new instructions in the lab, turn one of its runs into a workspace skill, and give it a new look.
+// Agents end to end, against the real server and its runtime with the fake model: a new workspace's Principal Agent,
+// create an agent, test new instructions in the lab, turn one of its runs into a workspace skill, and give it a new look.
 import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 
@@ -34,7 +34,11 @@ test("an owner creates an agent step by step, and a member sees it after a reloa
   const member = await seedUser({ joins: { by: owner } });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/agents`);
-  await expect(page.getByText(t("agents", "team.empty.title"))).toBeVisible();
+  // A new workspace already has its Principal Agent, and nothing else.
+  await expect(page.getByRole("region", { name: t("agents", "principal.title") })).toContainText(
+    "@principal",
+  );
+  await expect(page.getByText(t("agents", "team.empty.title"))).toHaveCount(0);
   await page.getByRole("button", { name: t("agents", "team.add") }).click();
 
   const step = (name: string, at: number) =>
@@ -69,7 +73,10 @@ test("an owner creates an agent step by step, and a member sees it after a reloa
   await expect(group.getByRole("listitem").filter({ hasText: "Harbor Bot" })).toContainText("@harbor-bot");
   // A member sees the profile but not the controls of whoever manages agents.
   await group.getByRole("button", { name: "Harbor Bot" }).click();
-  await page.getByRole("link", { name: t("agents", "card.profile") }).click();
+  await page
+    .getByRole("region", { name: "Harbor Bot" })
+    .getByRole("link", { name: t("agents", "card.profile") })
+    .click();
   await page.getByRole("tab", { name: t("agents", "tab.instructions") }).click();
   await expect(page.getByRole("textbox", { name: t("agents", "field.instructions") })).toHaveValue(
     "Answer about the harbor.",

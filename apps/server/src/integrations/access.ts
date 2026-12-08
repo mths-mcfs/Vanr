@@ -1,4 +1,5 @@
-// An agent's access: raw scopes (agent_grants) and the per-resource view the screen uses.
+// An agent's access: raw scopes (agent_grants) and the per-resource view the screen uses. The Principal Agent reads
+// as having no connector scope and no own account, whatever is stored (`grantsOf`, `agentConnections`).
 // `*` grants everything; `tool:x` grants and `deny:x` denies a tool by name; on a connection,
 // `connector:*` is the whole connection and `<base>:read|write` a level.
 import type { AccessInput, AccessLevel, AgentAccess, ScopeGrant } from "@vanr/contract";
@@ -15,12 +16,38 @@ export type ConnectionRow = typeof connections.$inferSelect;
 const SPECIAL = (scope: string) =>
   scope === "*" || scope === "connector:*" || scope.startsWith("tool:") || scope.startsWith("deny:");
 
-export async function grantsOf(db: Db, agentId: string): Promise<ScopeGrant[]> {
+/** The scopes as stored, connector ones included: only the writer of the list (`replaceGrants`) reads them raw. */
+async function storedGrants(db: Db, agentId: string): Promise<ScopeGrant[]> {
   const rows = await db
     .select({ connectionId: agentGrants.connectionId, scope: agentGrants.scope })
     .from(agentGrants)
     .where(eq(agentGrants.agentId, agentId));
   return rows.sort((a, b) => (a.connectionId + a.scope).localeCompare(b.connectionId + b.scope));
+}
+
+/** Whether the agent is its workspace's Principal Agent now (archived or not). */
+async function isPrincipal(db: Db, agentId: string): Promise<boolean> {
+  const [row] = await db.select({ isPrimary: agents.isPrimary }).from(agents).where(eq(agents.id, agentId));
+  return row?.isPrimary === true;
+}
+
+/**
+ * The Principal Agent's scopes: none on a connection. It never acts through a connector, a mailbox or an account of its
+ * own, whatever grants it held before it took the role; `*` keeps only the built-in areas (the workspace's own tools),
+ * and `tool:`/`deny:` stay.
+ */
+function principalGrants(stored: readonly ScopeGrant[]): ScopeGrant[] {
+  const own = stored.filter((g) => g.connectionId === "" && g.scope !== "*");
+  if (!stored.some((g) => g.connectionId === "" && g.scope === "*")) return own;
+  const scopes = new Set(own.map((g) => g.scope));
+  for (const b of BUILTIN_SCOPES) scopes.add(b.id);
+  return [...scopes].sort().map((scope) => ({ connectionId: "", scope }));
+}
+
+/** The agent's scopes as every reader applies them: the Principal Agent's carry no connector (`principalGrants`). */
+export async function grantsOf(db: Db, agentId: string): Promise<ScopeGrant[]> {
+  const stored = await storedGrants(db, agentId);
+  return (await isPrincipal(db, agentId)) ? principalGrants(stored) : stored;
 }
 
 /** The workspace's connections (without agents' own accounts, which only their owner uses). */
@@ -39,8 +66,13 @@ export async function activeConnections(db: Db, workspaceId: string): Promise<Co
     .orderBy(connections.createdAt);
 }
 
-/** An agent's own accounts. */
+/** An agent's own accounts. The Principal Agent has none it may use: it never acts through an account. */
 export async function agentConnections(db: Db, agentId: string): Promise<ConnectionRow[]> {
+  return (await isPrincipal(db, agentId)) ? [] : ownedConnections(db, agentId);
+}
+
+/** Every live own account of the agent, the Principal Agent's included: what revoking its identity takes away. */
+export async function ownedConnections(db: Db, agentId: string): Promise<ConnectionRow[]> {
   return db
     .select()
     .from(connections)
@@ -77,7 +109,9 @@ export async function replaceGrants(
 ) {
   await db.transaction(async (tx) => {
     await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("no key update");
-    const current = await grantsOf(tx, agentId);
+    // The Principal Agent's list is the one `grantsOf` shows: a save of it drops `*` and its connector scopes.
+    const stored = await storedGrants(tx, agentId);
+    const current = (await isPrincipal(tx, agentId)) ? principalGrants(stored) : stored;
     if (expected !== undefined) checkVersion(expected, current);
     const list = typeof grants === "function" ? grants(current) : grants;
     const unique = new Map(list.map((g) => [`${g.connectionId}|${g.scope}`, g]));

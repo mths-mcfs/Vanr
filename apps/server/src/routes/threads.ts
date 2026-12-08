@@ -1,12 +1,16 @@
-import type { ThreadState } from "@vanr/contract";
+import type { FileRef, ThreadState } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, ilike, inArray, isNotNull, isNull, or, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { readableChannel, readableChannelsSql, writableChannel } from "../channels";
+import { principalOf } from "../agents";
+import { existingDm, openDm, readableChannel, readableChannelsSql, writableChannel } from "../channels";
 import type { AppEnv, Ctx } from "../context";
+import { fileFor } from "../drive";
 import { badRequest, conflict, forbidden, notFound, param, readJson, readQuery } from "../http";
-import { ensureThread, messageInWorkspace } from "../messages";
+import { log } from "../logger";
+import { ensureThread, messageInWorkspace, type PostEffects, postMessage } from "../messages";
+import { requireCanTalk } from "../runners/plans";
 import {
   actionNeededSql,
   assignmentSql,
@@ -17,6 +21,7 @@ import {
   workingSql,
 } from "../threads";
 import { requireMember, WORKSPACE } from "../workspace-scope";
+import { MAX_BODY } from "./chat";
 
 const { threads, messages, threadSubscriptions, agents } = schema;
 
@@ -154,10 +159,113 @@ const ACTIONS = {
   return: { from: ["open", "closed"], to: null },
 } as const satisfies Record<string, { from: readonly ThreadState[]; to: ThreadState | null }>;
 
+/** The workspace's Principal Agent, as the threads with it need it: 404 while the workspace has none. */
+async function principalFor(c: Ctx, workspaceId: string) {
+  const principal = await principalOf(c.get("deps").db, workspaceId);
+  if (!principal) throw notFound("The workspace has no Principal Agent");
+  return principal;
+}
+
 export function registerThreads(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/threads`, async (c) => {
     const viewer = requireMember(c);
     return c.json(await listThreads(c.get("deps").db, viewer, readQuery(c, ThreadQuery)));
+  });
+
+  // The person's threads with the Principal Agent: only those of their own DM with it, by the thread's channel, so a
+  // thread shows from its first message (before the agent wrote in it) and one where the agent answered elsewhere (a
+  // channel, someone else's DM) never does. No DM yet: no threads, and nothing is created.
+  app.get(`${WORKSPACE}/agents/principal/threads`, async (c) => {
+    const viewer = requireMember(c);
+    const { db } = c.get("deps");
+    const q = readQuery(
+      c,
+      z.object({
+        cursor: z.string().max(200).optional(),
+        limit: z.coerce.number().int().min(1).max(100).default(30),
+      }),
+    );
+    const principal = await principalFor(c, viewer.workspaceId);
+    const dm = await existingDm(db, {
+      workspaceId: viewer.workspaceId,
+      userId: viewer.userId,
+      other: { type: "agent", id: principal.id },
+    });
+    if (!dm) return c.json({ threads: [], nextCursor: null });
+    return c.json(await listThreads(db, viewer, { ...q, tab: "all", channelId: dm }));
+  });
+
+  // Starts a thread with the Principal Agent from its first message, in the person's DM with it (opened if needed): the
+  // root message spawns the thread, the thread exists before the agent is called (so the list shows it while the agent
+  // works), and the agent answers inside it. A resend with the same `clientId` answers the same thread.
+  app.post(`${WORKSPACE}/agents/principal/threads`, async (c) => {
+    const viewer = requireMember(c);
+    const deps = c.get("deps");
+    const input = await readJson(
+      c,
+      z
+        .object({
+          body: z.string().max(MAX_BODY),
+          clientId: z.string().min(1).max(100),
+          attachments: z.array(id).max(10).optional(),
+          title: z.string().trim().max(200).optional(),
+        })
+        .strict(),
+    );
+    const body = input.body.trim();
+    if (!body && !input.attachments?.length) throw badRequest("Message is empty", { field: "body" });
+    const principal = await principalFor(c, viewer.workspaceId);
+    await requireCanTalk(deps.db, principal, viewer.userId);
+    const channelId = await openDm(deps.db, {
+      workspaceId: viewer.workspaceId,
+      userId: viewer.userId,
+      other: { type: "agent", id: principal.id },
+    });
+    deps.hub.toUser(viewer.workspaceId, viewer.userId, { type: "channel.created", channelId });
+    const { channel } = await readableChannel(deps.db, {
+      workspaceId: viewer.workspaceId,
+      userId: viewer.userId,
+      channelId,
+    });
+    const attached: FileRef[] = [];
+    for (const fileId of new Set(input.attachments ?? [])) {
+      const file = await fileFor(deps.db, viewer.workspaceId, fileId, { type: "person", id: viewer.userId });
+      if (file.channelId && file.channelId !== channel.id)
+        throw badRequest("Attach files from this conversation", { field: "attachments", fileId });
+      attached.push({ id: file.id, version: file.version, title: file.title, deleted: false });
+    }
+    // The thread is written with its root message, so it lists before the agent is called; a resend only runs `then`.
+    const then: PostEffects = async (message) => {
+      await publishThread(deps, message.id);
+      try {
+        await deps.runtime.onPersonMessage({ workspaceId: viewer.workspaceId, channel, message });
+        return true;
+      } catch (err) {
+        log.error("runtime.route_failed", { messageId: message.id, err });
+        return false;
+      }
+    };
+    const { message, created } = await postMessage(deps, {
+      workspaceId: viewer.workspaceId,
+      channel,
+      author: { type: "person", id: viewer.userId },
+      body,
+      clientId: input.clientId,
+      threadId: null,
+      replyTo: null,
+      meta: { spawnsThread: true, ...(attached.length ? { files: attached } : {}) },
+      linked: async (tx, root) => {
+        const at = deps.now();
+        const by = { type: "person" as const, id: viewer.userId };
+        if (await ensureThread(tx, { root, by, at, title: input.title ?? "" }))
+          await tx
+            .insert(threadSubscriptions)
+            .values({ threadId: root.id, userId: viewer.userId, following: true, updatedAt: at })
+            .onConflictDoNothing();
+      },
+      then,
+    });
+    return c.json(await infoOf(c, viewer, message.id), created ? 201 : 200);
   });
 
   app.get(`${WORKSPACE}/channels/:channelId/threads`, async (c) => {

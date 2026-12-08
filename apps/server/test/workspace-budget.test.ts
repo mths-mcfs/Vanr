@@ -15,7 +15,7 @@ import type { RunningServer } from "../src/server";
 import { checkWorkspace } from "../src/wiki-checks";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, seedAgent, ws } from "./route-calls";
-import { memberOf, seedWorkspace } from "./seed";
+import { memberOf, principalIn, seedWorkspace } from "./seed";
 import { wikiApi } from "./wiki-api";
 
 let server: RunningServer;
@@ -75,12 +75,12 @@ describe("the workspace's month budget", () => {
       expect(lines.map((l) => l.source).sort()).toEqual(["other", "search"]);
       expect(lines.every((l) => l.costMicros > 0)).toBe(true);
 
-      // Spent: an agent's run this month already took the whole budget (one agent of $1).
+      // Spent: an agent's run this month already took the whole budget (one agent of $1: the workspace's Principal).
       await server.deps.db
         .update(schema.workspaces)
         .set({ agentBudgetDefaultUsd: 1 })
         .where(eq(schema.workspaces.id, workspaceId));
-      const lia = await seedAgent(server, workspaceId, ana, `lia${n}`);
+      const lia = await principalIn(server, workspaceId);
       await server.deps.ledger.record(
         {
           workspaceId,
@@ -116,7 +116,7 @@ describe("the workspace's month budget", () => {
     "the platform's embeddings never spend it; a run from before the ledger does, once",
     async () => {
       const { ana, me, workspaceId } = await team(1);
-      const emb = await seedAgent(server, workspaceId, ana, `emb${n}`);
+      const emb = await principalIn(server, workspaceId);
       const embed = (source: "embedding" | "search") =>
         server.deps.ledger.record(
           {
@@ -170,7 +170,7 @@ describe("the workspace's month budget", () => {
     "the overview counts an anonymous debate's run, and a run with its ledger rows once",
     async () => {
       const { ana, me, workspaceId } = await team(1);
-      const agent = await seedAgent(server, workspaceId, ana, `ov${n}`);
+      const agent = await principalIn(server, workspaceId);
       const scope = { kind: "workspace" as const, id: workspaceId, limitUsd: 1, period: "month" as const };
       const debateId = `deb_anon${n}`;
       await server.deps.db.insert(schema.debates).values({
@@ -279,8 +279,8 @@ describe("the workspace's month budget", () => {
     "the usage report's budget is the cap's own: an anonymous debate counts, an old index row doesn't",
     async () => {
       const { ana, me, workspaceId } = await team(0.1);
-      // Three agents on the default: a $0.30 cap.
-      const first = await seedAgent(server, workspaceId, ana, `cap${n}x1`);
+      // Three agents on the default (the workspace's Principal and two more): a $0.30 cap.
+      const first = await principalIn(server, workspaceId);
       for (const k of [2, 3]) await seedAgent(server, workspaceId, ana, `cap${n}x${k}`);
       const runOf = (id: string, costUsd: number, debateId: string | null) =>
         server.deps.db.insert(schema.runs).values({

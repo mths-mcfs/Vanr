@@ -1399,12 +1399,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
               return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
                 const res = await (value as (...a: unknown[]) => Promise<unknown>).call(target, fn, ...rest);
                 const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
-                if (
-                  !lostAckFired &&
-                  row?.authorKind === "agent" &&
-                  row?.authorId === agt.id &&
-                  Boolean(row?.runId)
-                ) {
+                if (!lostAckFired && row?.authorKind === "agent" && row?.authorId === agt.id && row?.runId) {
                   lostAckFired = true;
                   targetRunId = row.runId ?? null;
                   throw new Error("SIMULATED_PG_LOST_ACK");
@@ -1581,12 +1576,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
                     ...rest,
                   );
                   const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
-                  if (
-                    !lostAck3 &&
-                    row?.authorKind === "agent" &&
-                    row?.authorId === agt.id &&
-                    Boolean(row?.runId)
-                  ) {
+                  if (!lostAck3 && row?.authorKind === "agent" && row?.authorId === agt.id && row?.runId) {
                     lostAck3 = true;
                     targetRunId3 = row.runId ?? null;
                     throw new Error("SIMULATED_PG_LOST_ACK_ALL_DOWN");
@@ -1769,12 +1759,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
                     ...rest,
                   );
                   const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
-                  if (
-                    !lostAck &&
-                    row?.authorKind === "agent" &&
-                    row?.authorId === agt.id &&
-                    Boolean(row?.runId)
-                  ) {
+                  if (!lostAck && row?.authorKind === "agent" && row?.authorId === agt.id && row?.runId) {
                     lostAck = true;
                     unresolvedRunId = row.runId ?? null;
                     throw new Error("SIMULATED_PG_R4_LOST_ACK");

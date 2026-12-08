@@ -815,7 +815,18 @@ describe("an approval's item", () => {
   });
 
   test("D3: an approval's reader outside its sector does not see the sector or the run", async () => {
-    const { item } = await approvalItem(people.ana, true, { sector: otherSectorId });
+    // Asked outside any conversation, a sector's approval is the sector's (G10.3): Caio doesn't see it at all.
+    const hidden = await approvalItem(people.ana, true, { sector: otherSectorId });
+    expect(await status(getDecision(server.deps.db, people.caio, hidden.item.id))).toBe("404:not_found");
+    // Asked in a channel he reads, he sees it, without its sector or run.
+    const [workspace] = await server.deps.db
+      .select({ general: schema.workspaces.defaultChannelId })
+      .from(schema.workspaces)
+      .where(eq(schema.workspaces.id, ws));
+    const { item } = await approvalItem(people.ana, true, {
+      sector: otherSectorId,
+      channelId: workspace?.general ?? "",
+    });
     expect(await getDecision(server.deps.db, people.caio, item.id)).toMatchObject({
       sectorId: null,
       processRunId: null,

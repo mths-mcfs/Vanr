@@ -4,6 +4,7 @@
 import type { Role } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { type AgentRow, principalOf } from "../src/agents";
 import { openDm } from "../src/channels";
 import { createWorkspace, joinWorkspace } from "../src/members";
 import type { RunningServer } from "../src/server";
@@ -14,7 +15,10 @@ export interface Person {
   user: { id: string; name: string; email: string };
 }
 
-/** A new workspace with `owner` as its owner and its #general channel, as the workspace route creates it. */
+/**
+ * A new workspace with `owner` as its owner, its #general channel and its Principal Agent (owned by `owner`), as the
+ * workspace route creates it.
+ */
 export async function seedWorkspace(server: RunningServer, owner: Person, name = "Workspace") {
   const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
     name,
@@ -63,3 +67,10 @@ export async function seedChannel(
 /** The DM between two people, as the DM route opens it. */
 export const seedDm = (server: RunningServer, workspaceId: string, a: Person, b: Person) =>
   openDm(server.deps.db, { workspaceId, userId: a.user.id, other: { type: "person", id: b.user.id } });
+
+/** The workspace's Principal Agent, the one `createWorkspace` made with it unless the role moved since. */
+export async function principalIn(server: RunningServer, workspaceId: string): Promise<AgentRow> {
+  const row = await principalOf(server.deps.db, workspaceId);
+  if (!row) throw new Error("the workspace has no Principal Agent");
+  return row;
+}
