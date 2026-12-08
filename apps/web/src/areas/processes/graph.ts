@@ -82,14 +82,16 @@ export function graphToSpec(
   nodes: readonly GraphNodeInput[],
   edges: readonly GraphEdgeInput[],
   make: (id: string, kind: StepKind) => ProcessStep,
-  entry?: string,
+  entry?: string | null,
 ): { spec: ProcessSpec; issues: ProcessSpecIssue[] } {
   const known = new Map(base.steps.map((step) => [step.id, step]));
   const back = nodes.filter((node) => !known.has(node.id) && drawnStep(node) !== undefined);
-  const first =
-    (entry !== undefined && nodes.some((node) => node.id === entry) ? entry : undefined) ??
-    back.find((node) => node.data.entry === true)?.id ??
-    base.entry;
+  const clearEntry = entry === null;
+  const first = clearEntry
+    ? undefined
+    : ((entry !== undefined && nodes.some((node) => node.id === entry) ? entry : undefined) ??
+      back.find((node) => node.data.entry === true)?.id ??
+      base.entry);
   const flow: FlowGraph["nodes"] = [];
   for (const node of nodes) {
     const kind = node.data.stepKind;
@@ -103,7 +105,8 @@ export function graphToSpec(
     });
   }
   const kept = new Set(flow.map((node) => node.id));
-  return applyFlowEditToSpec(base, {
+  const targetBase = clearEntry ? (({ entry: _entry, ...rest }) => rest)(base) : base;
+  return applyFlowEditToSpec(targetBase, {
     nodes: flow,
     edges: edges
       .filter((edge) => kept.has(edge.source) && kept.has(edge.target))

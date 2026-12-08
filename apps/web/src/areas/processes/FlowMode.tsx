@@ -38,12 +38,12 @@ export function FlowMode({
   const open = useRef(onOpenStep);
   open.current = onOpenStep;
   const [emitted, setEmitted] = useState<{ spec: ProcessSpec; graph: ProcessGraph } | null>(null);
-  /** Entry stack in lockstep with GraphCanvas's past/future history so only Undo and Redo restore prior entries. */
+  /** Entry stack in lockstep with GraphCanvas's past/future history (`null` = explicitly unset entry). */
   const history = useRef<{
     spec: ProcessSpec;
-    past: (string | undefined)[];
-    current: string | undefined;
-    future: (string | undefined)[];
+    past: (string | null)[];
+    current: string | null;
+    future: (string | null)[];
   } | null>(null);
 
   const card = useMemo(
@@ -68,7 +68,7 @@ export function FlowMode({
     history.current = {
       spec,
       past: [],
-      current: spec.entry,
+      current: spec.entry ?? null,
       future: [],
     };
   }
@@ -88,23 +88,30 @@ export function FlowMode({
         remove: t("flow.remove"),
       },
       onGraphChange: (nodes, edges, kind: GraphChangeKind) => {
-        const track = history.current ?? { spec, past: [], current: spec.entry, future: [] };
-        let restored: string | undefined;
-        let nextPast: (string | undefined)[];
-        let nextFuture: (string | undefined)[];
+        const track = history.current ?? { spec, past: [], current: spec.entry ?? null, future: [] };
+        let restored: string | null | undefined;
+        let nextPast: (string | null)[];
+        let nextFuture: (string | null)[];
         if (kind === "undo" && track.past.length > 0) {
-          restored = track.past.at(-1);
+          restored = track.past.at(-1) ?? null;
           nextPast = track.past.slice(0, -1);
           nextFuture = [track.current, ...track.future];
         } else if (kind === "redo" && track.future.length > 0) {
-          [restored, ...nextFuture] = track.future;
+          const [head, ...tail] = track.future;
+          restored = head ?? null;
+          nextFuture = tail;
           nextPast = [...track.past, track.current];
         } else {
           nextPast = [...track.past, track.current];
           nextFuture = [];
         }
         const next = graphToSpec(spec, nodes, edges, (id, stepKind) => make(stepKind, id), restored).spec;
-        history.current = { spec: next, past: nextPast, current: next.entry, future: nextFuture };
+        history.current = {
+          spec: next,
+          past: nextPast,
+          current: next.entry ?? null,
+          future: nextFuture,
+        };
         setEmitted({ spec: next, graph: { nodes, edges } });
         onChange(next);
       },

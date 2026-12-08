@@ -319,6 +319,60 @@ describe("the canvas's Undo", () => {
     expect(spec.entry).toBe("agent_task-2");
     expect(spec.edges).toEqual([{ from: "agent_task-2", to: "agent_task-3" }]);
   });
+
+  test("undoing twice and redoing once to a no-entry draft clears entry so connecting B to C stays publishable", async () => {
+    const { app } = await openEditor(undefined, "usr_ana", ONBOARD, "Onboard a client");
+    await app.user.click(mode("Flow"));
+    const canvas = await screen.findByRole("region", { name: "Process flow" });
+    await app.user.click(
+      within(screen.getByRole("group", { name: "Add the first step" })).getByRole("button", {
+        name: "Agent task",
+      }),
+    );
+    const toolbar = within(await screen.findByRole("toolbar", { name: "Edit steps" }));
+    await app.user.click(toolbar.getByRole("button", { name: "Agent task" }));
+    await app.user.click(toolbar.getByRole("button", { name: "Agent task" }));
+    const card = (id: string) => {
+      const found = canvas.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`);
+      if (found === null) throw new Error(`no card ${id}`);
+      return found;
+    };
+    const handle = (id: string, side: string) => {
+      const found = card(id).querySelector<HTMLElement>(`.react-flow__handle[data-handleid="${side}"]`);
+      if (found === null) throw new Error(`no handle ${side} on ${id}`);
+      return found;
+    };
+
+    // Delete A (agent_task-1) -> B and C have no entry; connect C -> B (entry = C).
+    card("agent_task-1").focus();
+    await app.user.keyboard("{Enter}");
+    await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(canvas.querySelector('.react-flow__node[data-id="agent_task-1"]') === null).toBe(true),
+    );
+    await app.user.click(handle("agent_task-3", "source-right"));
+    await app.user.click(handle("agent_task-2", "target-left"));
+    expect(await screen.findByText("Ready to publish.")).toBeDefined();
+
+    // Undo twice (removes C -> B, then restores A), then Redo once (returns to B and C with NO entry).
+    await app.user.click(toolbar.getByRole("button", { name: "Undo" }));
+    await app.user.click(toolbar.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(card("agent_task-1")).toBeDefined());
+    await app.user.click(toolbar.getByRole("button", { name: "Redo" }));
+    await waitFor(() =>
+      expect(canvas.querySelector('.react-flow__node[data-id="agent_task-1"]') === null).toBe(true),
+    );
+
+    // Connect B -> C: entry must be B (agent_task-2), not stale C, so the draft is ready to publish.
+    await app.user.click(handle("agent_task-2", "source-right"));
+    await app.user.click(handle("agent_task-3", "target-left"));
+    expect(await screen.findByText("Ready to publish.")).toBeDefined();
+
+    await app.user.click(mode("Code"));
+    const spec = JSON.parse(code());
+    expect(spec.entry).toBe("agent_task-2");
+    expect(spec.edges).toEqual([{ from: "agent_task-2", to: "agent_task-3" }]);
+  });
 });
 
 describe("saving, publishing and the versions", () => {
