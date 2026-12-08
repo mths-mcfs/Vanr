@@ -564,9 +564,35 @@ export function seccompFilter(arch: string = process.arch): Buffer {
 
 const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
 
+/** Times a snapshot is retaken from a clean copy when an entry vanishes while it is taken. */
+export const SNAPSHOT_ATTEMPTS = 5;
+
+/** An entry listed and then gone before it was read: the snapshot is retaken, or fails with `error`. */
+class Vanished extends Error {
+  constructor(readonly error: RunnerError) {
+    super(error.message);
+  }
+}
+
+let beforeSnapshotEntryForTests: ((rel: string) => void) | null = null;
+
+/** Test-only: runs `hook` before each entry the snapshot reads, to change the tree mid-copy. */
+export function withSnapshotEntryHookForTests<T>(hook: (rel: string) => void, fn: () => T): T {
+  const prev = beforeSnapshotEntryForTests;
+  beforeSnapshotEntryForTests = hook;
+  try {
+    return fn();
+  } finally {
+    beforeSnapshotEntryForTests = prev;
+  }
+}
+
 /**
  * Copies `root` into `dest` through verified folder descriptors (a folder swapped for a link while it is read
- * fails the copy rather than leaving the root), then makes the copy read-only.
+ * fails the copy rather than leaving the root), then makes the copy read-only. An entry that vanishes while the
+ * copy is taken (a staging's promote in the same folder moves its temporary files away) restarts the copy from a
+ * clean `dest`, so the snapshot is one complete pass over the tree; after `SNAPSHOT_ATTEMPTS` passes the copy
+ * fails with `not_allowed`.
  */
 export function takeSnapshot(
   source: string,
@@ -574,7 +600,6 @@ export function takeSnapshot(
   opts: { secretPaths: string[]; secretMasks: [string, string][] },
 ): Omit<SnapshotInfo, "intact"> {
   const root = realExisting(source);
-  const masks = opts.secretMasks;
   const secrets = new Set<string>();
   for (const p of opts.secretPaths) {
     const raw = isAbsolute(p) ? p : `${root}/${p}`;
@@ -585,6 +610,23 @@ export function takeSnapshot(
       // A broken link at the target: the walk sees the link itself, which never leaves the root.
     }
   }
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return copyTree(root, dest, secrets, opts.secretMasks);
+    } catch (err) {
+      if (!(err instanceof Vanished)) throw err;
+      forceRemoveTree(dest);
+      if (attempt >= SNAPSHOT_ATTEMPTS) throw err.error;
+    }
+  }
+}
+
+function copyTree(
+  root: string,
+  dest: string,
+  secrets: Set<string>,
+  masks: [string, string][],
+): Omit<SnapshotInfo, "intact"> {
   const excluded: SnapshotInfo["excluded"] = [];
   const dirs: string[] = [];
   let files = 0;
@@ -597,24 +639,31 @@ export function takeSnapshot(
   };
 
   const walk = (srcDir: string, outDir: string) => {
+    const relDir = relative(root, srcDir) || ".";
     let opened: ReturnType<typeof openDirectorySafe>;
     try {
-      opened = openDirectorySafe(root, srcDir, relative(root, srcDir) || ".");
+      opened = openDirectorySafe(root, srcDir, relDir);
     } catch (err) {
-      // A folder removed after its parent was listed (a staging's rollback removes the folders it made) is not
-      // in the snapshot. The root itself must exist.
-      if (srcDir !== root && err instanceof RunnerError && err.code === "not_found") return;
+      if (srcDir !== root && err instanceof RunnerError && err.code === "not_found") throw new Vanished(err);
       throw err;
     }
     try {
       mkdirSync(outDir, { mode: 0o700 });
       dirs.push(outDir);
-      const entries: Dirent[] = readdirSync(opened.anchor, { withFileTypes: true });
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(opened.anchor, { withFileTypes: true });
+      } catch (err) {
+        if ((err as { code?: string }).code === "ENOENT")
+          throw new Vanished(new RunnerError("not_allowed", `Could not read ${relDir} for the snapshot`));
+        throw err;
+      }
       entries.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
       for (const e of entries) {
         const src = join(opened.openedPath, e.name);
         const rel = relative(root, src);
         const out = join(outDir, e.name);
+        beforeSnapshotEntryForTests?.(rel);
         if (secrets.has(src)) {
           excluded.push({ path: rel, reason: "secret_path" });
         } else if (e.isDirectory()) {
@@ -636,7 +685,6 @@ export function takeSnapshot(
           }
         } else if (e.isFile()) {
           const content = readFileAt(join(opened.anchor, e.name), rel);
-          if (content === GONE) continue;
           if (content === null) excluded.push({ path: rel, reason: "special_file" });
           else if (!maskBytes(content.bytes, masks).equals(content.bytes))
             excluded.push({ path: rel, reason: "secret_content" });
@@ -657,23 +705,17 @@ export function takeSnapshot(
   return { sha256: hashTree(dest), files, bytes, excluded };
 }
 
-/** A file removed between the listing of its folder and its open. */
-const GONE = Symbol("gone");
-
-/**
- * The file's bytes; `null` for a special file or a link put in its place; `GONE` when it no longer exists: a
- * staging's promote in the same folder moves its temporary files away while the snapshot is taken, and a file that
- * is gone is not in the snapshot.
- */
-function readFileAt(path: string, rel: string): { bytes: Buffer; executable: boolean } | null | typeof GONE {
+/** The file's bytes; `null` for a special file or a link put in its place. A file gone since its listing throws `Vanished`. */
+function readFileAt(path: string, rel: string): { bytes: Buffer; executable: boolean } | null {
   let fd: number;
   try {
     fd = openSync(path, READ_FLAGS);
   } catch (err) {
     const code = (err as { code?: string }).code;
     if (code === "ELOOP") return null;
-    if (code === "ENOENT") return GONE;
-    throw new RunnerError("not_allowed", `Could not read ${rel} for the snapshot`);
+    const error = new RunnerError("not_allowed", `Could not read ${rel} for the snapshot`);
+    if (code === "ENOENT") throw new Vanished(error);
+    throw error;
   }
   try {
     const st = fstatSync(fd);

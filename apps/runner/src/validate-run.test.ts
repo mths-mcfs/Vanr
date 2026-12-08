@@ -8,17 +8,27 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { RunnerError } from "./access";
 import { forceRemoveTree } from "./code-mode/fs-safe";
 import { which } from "./jobs";
 import { defaultPolicyContext, fsPolicy } from "./sandbox";
 import { realSandbox } from "./testing/sandbox";
-import { execute, openValidator, seccompFilter, takeSnapshot, type ValidateRunInput } from "./validate-run";
+import {
+  execute,
+  openValidator,
+  SNAPSHOT_ATTEMPTS,
+  seccompFilter,
+  takeSnapshot,
+  type ValidateRunInput,
+  withSnapshotEntryHookForTests,
+} from "./validate-run";
 
 setDefaultTimeout(30_000);
 
@@ -172,6 +182,76 @@ describe("snapshot", () => {
       secretMasks: [],
     });
     expect(snap.excluded).toContainEqual({ path: ".secrets/api.key", reason: "secret_path" });
+  });
+});
+
+describe("snapshot while the tree changes", () => {
+  const plain = { secretPaths: [], secretMasks: [] };
+
+  test("a file moved after its folder is listed retakes the snapshot instead of leaving it out", () => {
+    const root = fresh("moved");
+    writeFileSync(join(root, "a.txt"), "a");
+    writeFileSync(join(root, "b.txt"), "b");
+    const dest = join(fresh("snap"), "s");
+    const seen: string[] = [];
+    const snap = withSnapshotEntryHookForTests(
+      (rel) => {
+        seen.push(rel);
+        if (rel === "a.txt" && existsSync(join(root, "b.txt")))
+          renameSync(join(root, "b.txt"), join(root, "c.txt"));
+      },
+      () => takeSnapshot(root, dest, plain),
+    );
+    expect(seen.filter((r) => r === "a.txt")).toHaveLength(2);
+    expect(readdirSync(dest).sort()).toEqual(["a.txt", "c.txt"]);
+    expect(readFileSync(join(dest, "c.txt"), "utf8")).toBe("b");
+    expect(snap.files).toBe(2);
+    expect(snap.excluded).toEqual([]);
+  });
+
+  test("a folder moved after its parent is listed retakes the snapshot with its files", () => {
+    const root = fresh("moved-dir");
+    writeFileSync(join(root, "a.txt"), "a");
+    mkdirSync(join(root, "sub"));
+    writeFileSync(join(root, "sub/x.txt"), "x");
+    const dest = join(fresh("snap"), "s");
+    const snap = withSnapshotEntryHookForTests(
+      (rel) => {
+        if (rel === "a.txt" && existsSync(join(root, "sub")))
+          renameSync(join(root, "sub"), join(root, "sub2"));
+      },
+      () => takeSnapshot(root, dest, plain),
+    );
+    expect(readdirSync(dest).sort()).toEqual(["a.txt", "sub2"]);
+    expect(readFileSync(join(dest, "sub2/x.txt"), "utf8")).toBe("x");
+    expect(snap.files).toBe(2);
+  });
+
+  test("an entry that vanishes on every pass fails closed with not_allowed, never a partial snapshot", () => {
+    const root = fresh("flapping");
+    writeFileSync(join(root, "a.txt"), "a");
+    writeFileSync(join(root, "b.txt"), "b");
+    const dest = join(fresh("snap"), "s");
+    let passes = 0;
+    let caught: unknown = null;
+    try {
+      withSnapshotEntryHookForTests(
+        (rel) => {
+          if (rel !== "a.txt") return;
+          passes++;
+          const [from, to] = existsSync(join(root, "b.txt")) ? ["b.txt", "c.txt"] : ["c.txt", "b.txt"];
+          renameSync(join(root, from), join(root, to));
+        },
+        () => takeSnapshot(root, dest, plain),
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(RunnerError);
+    expect((caught as RunnerError).code).toBe("not_allowed");
+    expect((caught as RunnerError).message).toMatch(/Could not read [bc]\.txt for the snapshot/);
+    expect(passes).toBe(SNAPSHOT_ATTEMPTS);
+    expect(existsSync(dest)).toBe(false);
   });
 });
 
