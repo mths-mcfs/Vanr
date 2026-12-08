@@ -1,6 +1,8 @@
-// The agent's name, role, owner, appearance and audience, and archiving it. Whoever manages agents
-// changes all of it; the owner changes only the appearance and the audience (the server's rule, so the
-// save sends nothing else for them). An archived agent is read-only.
+// The agent's name, role, owner, appearance and audience, whether it is the workspace's Principal Agent,
+// and archiving it. Whoever manages agents changes all of it; the owner changes only the appearance and
+// the audience (the server's rule, so the save sends nothing else for them). Naming the Principal Agent
+// is a workspace setting, for whoever also configures the workspace. Its budget and operational
+// connectors are not here: the sectors own them. An archived agent is read-only.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentAppearance, AgentAudience, AgentDetail, AgentRole } from "@vanr/contract";
 import { Button, ConfirmDialog, Field, Input, Select, SelectItem, sameLook } from "@vanr/ui";
@@ -8,11 +10,13 @@ import { useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { AppearanceFields, AudienceFields } from "./fields.tsx";
+import { SectorLinks } from "./SectorLinks.tsx";
 import { type AgentRights, NAME_MAX, PartError, ROLES, Section, useOutcome } from "./shared.tsx";
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
 export function Settings(props: Props) {
+  const t = useMessages("agents");
   const { agent } = props;
   return (
     <>
@@ -20,6 +24,10 @@ export function Settings(props: Props) {
         key={JSON.stringify([agent.name, agent.role, agent.ownerUserId, agent.appearance, agent.audience])}
         {...props}
       />
+      <Principal {...props} />
+      <Section title={t("sectors.title")}>
+        <SectorLinks workspaceId={props.workspaceId} text={t("sectors.settings")} />
+      </Section>
       {props.rights.manage && agent.archivedAt === null && <Archive {...props} />}
     </>
   );
@@ -137,6 +145,64 @@ function Form({ agent, workspaceId, rights }: Props) {
           </div>
         )}
       </form>
+    </Section>
+  );
+}
+
+/**
+ * Whether this agent is the workspace's Principal Agent, the one that coordinates across sectors. Whoever
+ * names it (see `principal` in useAgentRights) gives it the role or takes it away; the server moves the role
+ * off any other agent in the same change. Everyone else only reads it, and only when it holds the role.
+ */
+function Principal({ agent, workspaceId, rights }: Props) {
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  const [asking, setAsking] = useState(false);
+  const save = useApiMutation("updateAgent", {
+    invalidates: () => [
+      { method: "getAgent" as const, args: { workspaceId, agentId: agent.id } },
+      { method: "getTeam" as const, args: { workspaceId } },
+      { method: "listAgents" as const, args: { workspaceId } },
+    ],
+  });
+  const primary = agent.isPrimary === true;
+  const change = rights.principal && agent.archivedAt === null;
+  if (!primary && !change) return null;
+  const naming = !primary;
+  return (
+    <Section title={t("principal.title")} help={t(primary ? "principal.isThis" : "principal.makeHelp")}>
+      {change && (
+        <div>
+          <Button variant={naming ? "primary" : "secondary"} onClick={() => setAsking(true)}>
+            {t(naming ? "principal.make" : "principal.unset", { name: agent.name })}
+          </Button>
+        </div>
+      )}
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={setAsking}
+        tone={naming ? "default" : "danger"}
+        title={t(naming ? "principal.makeTitle" : "principal.unsetTitle", { name: agent.name })}
+        description={t(naming ? "principal.makeBody" : "principal.unsetBody")}
+        confirmLabel={t(naming ? "principal.make" : "principal.unset", { name: agent.name })}
+        cancelLabel={t("instructions.discard")}
+        confirming={save.isPending}
+        onConfirm={() =>
+          save.mutate(
+            { workspaceId, agentId: agent.id, body: { isPrimary: naming } },
+            {
+              onSuccess: () => {
+                setAsking(false);
+                outcome.done(t(naming ? "principal.made" : "principal.unsetDone", { name: agent.name }));
+              },
+              onError: (error) => {
+                setAsking(false);
+                outcome.failed(error);
+              },
+            },
+          )
+        }
+      />
     </Section>
   );
 }

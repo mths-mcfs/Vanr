@@ -130,6 +130,22 @@
     white-space: nowrap;
   }
 
+  /* The sector a channel belongs to, beside its topic; a paused one adds a line under the head. */
+  .chat__sector {
+    display: inline-flex;
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .chat__sector-note {
+    flex-basis: 100%;
+    order: 1;
+    margin: 0;
+    color: var(--vr-warning-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
   /* ---------- A direct message with an agent: who it is ---------- */
 
   .chat-agent {

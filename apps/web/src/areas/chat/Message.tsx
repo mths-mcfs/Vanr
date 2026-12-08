@@ -52,6 +52,7 @@ import { SpecFromConversation } from "../work/issues/Ai.tsx";
 import { MessageBody } from "./body.tsx";
 import { useConversation } from "./context.tsx";
 import { SavedSteps } from "./Steps.tsx";
+import { pausedTemplate } from "./sector.tsx";
 
 /** The reason codes the server holds an agent back with, each worded in the catalog. */
 export const HELD_REASONS = ["not_in_channel", "audience", "personal_plan", "budget"] as const;
@@ -654,14 +655,19 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
   const t = useMessages("chat");
   const lookup = useLookup("chat");
   const { locale } = useLocale();
-  const { mention, directory, me } = useConversation();
+  const { mention, directory, me, sector } = useConversation();
   const authorName = useAuthorName();
   const name = authorName(message.author);
   const { meta } = message;
   const retracted = meta.retracted;
   const when = clockTime(message.createdAt, locale);
   const templated =
-    meta.bodyTemplate === undefined ? undefined : lookup(`template.${meta.bodyTemplate}`, meta.templateVars);
+    meta.bodyTemplate === undefined
+      ? undefined
+      : lookup(`template.${pausedTemplate(meta.bodyTemplate, sector)}`, {
+          sector: sector?.name ?? "",
+          ...meta.templateVars,
+        });
   const sending = message.local === "pending";
   const failed = message.local === "failed";
   const deleted = message.deletedAt != null;

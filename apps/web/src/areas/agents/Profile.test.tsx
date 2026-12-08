@@ -100,11 +100,16 @@ describe("an agent's profile", () => {
     expect(screen.queryByText("Spent") === null).toBe(true);
   });
 
-  test("an admin sees the month's runs, spend and budget", async () => {
+  test("an admin sees the month's runs and spend; the budget is the sectors'", async () => {
     await renderApp({ path: path("agt_scout"), signedInAs: "usr_jonas" });
     expect(await screen.findByRole("heading", { name: "This month" })).toBeDefined();
     expect(screen.getByText("Spent")).toBeDefined();
-    expect(screen.getByText("Budget")).toBeDefined();
+    expect(screen.queryByText("Budget") === null).toBe(true);
+    const month = screen.getByRole("region", { name: "This month" });
+    expect(within(month).getByText(/Sectors set the budgets/)).toBeDefined();
+    expect(within(month).getByRole("link", { name: "Open sectors" }).getAttribute("href")).toBe(
+      "/workspace/workspace_birchwood/sectors",
+    );
   });
 
   test("the tabs live in the address", async () => {
@@ -588,5 +593,55 @@ describe("the agent's settings", () => {
     await screen.findByRole("heading", { level: 1, name: "Agents" });
     expect(app.address()).toBe(BASE);
     expect(agentIn(app, "agt_tally").archivedAt === null).toBe(false);
+  });
+});
+
+describe("the Principal Agent", () => {
+  test("its cover says so, and its settings say what it does, to a member who can't change it", async () => {
+    const server = newServer();
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) tally.isPrimary = true;
+    await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Tally" });
+    const cover = document.querySelector(".agent-cover");
+    expect(cover?.textContent).toContain("Principal Agent");
+    const section = await screen.findByRole("region", { name: "Principal Agent" });
+    expect(within(section).getByText(/This agent coordinates the work/)).toBeDefined();
+    expect(within(section).queryByRole("button") === null).toBe(true);
+  });
+
+  test("a member sees no Principal Agent section on an ordinary agent", async () => {
+    await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_iris" });
+    await screen.findByRole("region", { name: "Settings" });
+    expect(screen.queryByRole("region", { name: "Principal Agent" }) === null).toBe(true);
+  });
+
+  test("an admin names it after confirming, and the change asks only for the role", async () => {
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
+    const section = await screen.findByRole("region", { name: "Principal Agent" });
+    await app.user.click(within(section).getByRole("button", { name: "Make Tally the Principal Agent" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
+    expect(within(dialog).getByText(/goes back to being a regular one/)).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Make Tally the Principal Agent" }));
+    expect(await screen.findByText("Tally is now the Principal Agent")).toBeDefined();
+    const sent = app.server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
+    expect(sent.isPrimary).toBe(true);
+    expect(Object.keys(sent).sort()).toEqual(["agentId", "isPrimary", "workspaceId"]);
+  });
+
+  test("an admin may take the role away from the agent that holds it", async () => {
+    const server = newServer();
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) tally.isPrimary = true;
+    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
+    const section = await screen.findByRole("region", { name: "Principal Agent" });
+    await app.user.click(within(section).getByRole("button", { name: "Remove the role from Tally" }));
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Remove the Principal Agent role from Tally?",
+    });
+    await app.user.click(within(dialog).getByRole("button", { name: "Remove the role from Tally" }));
+    expect(await screen.findByText("Tally is no longer the Principal Agent")).toBeDefined();
+    const sent = server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
+    expect(sent.isPrimary).toBe(false);
   });
 });

@@ -71,6 +71,8 @@ export type AgentRights = {
   editLook: boolean;
   /** Sees the owner's tools (the lab's cases, the agent's skills), archived or not. */
   editor: boolean;
+  /** Names the workspace's Principal Agent: whoever configures the workspace and manages agents (the server's rule). */
+  principal: boolean;
 };
 
 /** What the signed-in person may do in a workspace, and with one agent of it. The server decides; this hides. */
@@ -90,6 +92,7 @@ export function useAgentRights(
     editAll: manage && live,
     editLook: (manage || owner) && live,
     editor: manage || owner,
+    principal: manage && can(role, "configure"),
   };
 }
 

@@ -1,11 +1,11 @@
-// The team: every agent of the workspace, grouped by the person who answers for it, at work or idle,
-// with the delegations of the last day. Picking an agent opens its card beside the list (below it on a
-// narrow screen); Escape closes it. Who is at work comes from the active runs, which the run events
+// The team: the workspace's Principal Agent first, the coordinator across its sectors; then every other
+// agent, grouped by the person who answers for it, at work or idle, with the delegations of the last day.
+// Picking an agent opens its card beside the list (below it on a narrow screen); Escape closes it. Who is at work comes from the active runs, which the run events
 // refetch; a delegation refetches the team, and one that arrives after the first load is marked new.
 import { useApiQuery } from "@vanr/client/react";
 import type { Team, TeamAgent, WorkingRun } from "@vanr/contract";
 import { AgentSigil, Button, Chip, EmptyState, StatusBadge, Surface } from "@vanr/ui";
-import { X } from "lucide-react";
+import { Crown, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
@@ -22,15 +22,19 @@ function standing({ status }: WorkingRun) {
 
 type Group = { key: string; name: string | null; agents: TeamAgent[] };
 
-/** The agents by owner, in the team's order of people; agents whose owner is not a member go last. */
-export function groupByOwner(team: Team): Group[] {
+/**
+ * The agents by owner, in the team's order of people; agents whose owner is not a member go last. The
+ * Principal Agent (`principalId`) stands apart, so it is left out of the groups.
+ */
+export function groupByOwner(team: Team, principalId: string | null = null): Group[] {
   const groups: Group[] = [];
+  const others = team.agents.filter((agent) => agent.id !== principalId);
   for (const person of team.people) {
-    const agents = team.agents.filter((agent) => agent.ownerUserId === person.userId);
+    const agents = others.filter((agent) => agent.ownerUserId === person.userId);
     if (agents.length > 0) groups.push({ key: person.userId, name: person.name, agents });
   }
   const people = new Set(team.people.map((person) => person.userId));
-  const orphans = team.agents.filter((agent) => !people.has(agent.ownerUserId));
+  const orphans = others.filter((agent) => !people.has(agent.ownerUserId));
   if (orphans.length > 0) groups.push({ key: "", name: null, agents: orphans });
   return groups;
 }
@@ -52,6 +56,8 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
   const ago = useRelativeTime();
   const team = useApiQuery("getTeam", { workspaceId });
   const runs = useApiQuery("listActiveRuns", { workspaceId });
+  // Only the list of agents says which one is the Principal Agent; without it the team still shows.
+  const agents = useApiQuery("listAgents", { workspaceId });
   const [selected, setSelected] = useState<string | null>(null);
   // The delegations known at the first answer; any other one is new to this visit.
   const seen = useRef<Set<string> | null>(null);
@@ -88,6 +94,9 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
   const names = new Map(team.data.agents.map((agent) => [agent.id, agent.name]));
   const people = new Map(team.data.people.map((person) => [person.userId, person.name]));
   const card = team.data.agents.find((agent) => agent.id === selected);
+  const principalId = agents.data?.find((agent) => agent.isPrimary === true)?.id ?? null;
+  const principal = team.data.agents.find((agent) => agent.id === principalId);
+  const groups = groupByOwner(team.data, principal?.id ?? null);
   const add = rights.manage && (
     <Button variant="primary" onClick={() => void go("agentNew", { workspaceId })}>
       {t("team.add")}
@@ -110,8 +119,26 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
       ) : (
         <div className={card === undefined ? "team" : "team team--open"}>
           <div className="team__groups">
-            <p className="page__muted">{t("team.count", { count: team.data.agents.length })}</p>
-            {groupByOwner(team.data).map((group) => {
+            {principal !== undefined ? (
+              <PrincipalSpotlight
+                agent={principal}
+                doing={doing.get(principal.id)}
+                workspaceId={workspaceId}
+              />
+            ) : (
+              agents.isSuccess &&
+              rights.principal && <p className="team__no-principal page__muted">{t("principal.none")}</p>
+            )}
+            <div className="team__intro">
+              <p className="page__muted">{t("team.count", { count: team.data.agents.length })}</p>
+              <p className="page__muted">
+                {t("team.specialists")}{" "}
+                <AppLink className="app-link" route="sectors" params={{ workspaceId }}>
+                  {t("sectors.open")}
+                </AppLink>
+              </p>
+            </div>
+            {groups.map((group) => {
               const heading = group.name === null ? t("team.noOwner") : t("team.owner", { name: group.name });
               return (
                 <section key={group.key} className="page__section" aria-label={heading}>
@@ -173,6 +200,68 @@ function TeamView({ workspaceId }: { workspaceId: string }) {
   );
 }
 
+/** What an agent is doing now: idle, or its run's standing and what it is about. */
+function Now({ doing }: { doing: WorkingRun | undefined }) {
+  const t = useMessages("agents");
+  const now = doing && standing(doing);
+  return (
+    <div className="team-agent__now">
+      {now === undefined ? (
+        <span className="team-agent__idle">{t("team.idle")}</span>
+      ) : (
+        <>
+          <StatusBadge status={now.badge} label={t(now.label)} />
+          {doing?.what && <span className="team-agent__what">{doing.what}</span>}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The workspace's Principal Agent, above the others: who coordinates, what it is doing, and the way to it. */
+function PrincipalSpotlight({
+  agent,
+  doing,
+  workspaceId,
+}: {
+  agent: TeamAgent;
+  doing: WorkingRun | undefined;
+  workspaceId: string;
+}) {
+  const t = useMessages("agents");
+  const now = doing && standing(doing);
+  return (
+    <section className="team-principal" aria-label={t("principal.title")}>
+      <AgentSigil
+        agentId={agent.id}
+        appearance={agent.appearance}
+        name=""
+        aria-hidden="true"
+        size="lg"
+        working={now?.badge === "running"}
+      />
+      <div className="team-principal__text">
+        <Chip icon={<Crown size={14} aria-hidden="true" />}>{t("principal.badge")}</Chip>
+        <h2 className="page__heading">
+          {agent.name} <span className="listing__handle">@{agent.handle}</span>
+        </h2>
+        <p className="page__muted">{t("principal.body")}</p>
+        <Now doing={doing} />
+      </div>
+      <div className="team-principal__actions">
+        {agent.reachable && (
+          <AppLink className="app-link" route="dmAgent" params={{ workspaceId, agentId: agent.id }}>
+            {t("card.message", { name: agent.name })}
+          </AppLink>
+        )}
+        <AppLink className="app-link" route="agent" params={{ workspaceId, agentId: agent.id }}>
+          {t("card.profile")}
+        </AppLink>
+      </div>
+    </section>
+  );
+}
+
 /** One agent of the gallery: its face, its name and what it is doing now. Anywhere on it opens its card. */
 function AgentTile({
   agent,
@@ -186,7 +275,6 @@ function AgentTile({
   open: boolean;
   onToggle: () => void;
 }) {
-  const t = useMessages("agents");
   const now = doing && standing(doing);
   return (
     <li className="team-agent" data-open={open || undefined}>
@@ -205,16 +293,7 @@ function AgentTile({
           <span className="listing__handle">@{agent.handle}</span>
         </div>
       </div>
-      <div className="team-agent__now">
-        {now === undefined ? (
-          <span className="team-agent__idle">{t("team.idle")}</span>
-        ) : (
-          <>
-            <StatusBadge status={now.badge} label={t(now.label)} />
-            {doing?.what && <span className="team-agent__what">{doing.what}</span>}
-          </>
-        )}
-      </div>
+      <Now doing={doing} />
     </li>
   );
 }

@@ -17,7 +17,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "@vanr/ui";
-import { Send } from "lucide-react";
+import { Crown, Send } from "lucide-react";
 import { useRef } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
@@ -94,6 +94,9 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
             <span className="agent-cover__handle">@{a.handle}</span>
             <span>{t(`role.${a.role}`)}</span>
             <HarnessLabel agent={a} />
+            {a.isPrimary === true && (
+              <Chip icon={<Crown size={14} aria-hidden="true" />}>{t("principal.badge")}</Chip>
+            )}
             {a.busy && <Chip>{t("team.working")}</Chip>}
             {a.testModel && <Chip>{t("profile.testModel")}</Chip>}
           </p>
@@ -311,6 +314,7 @@ function Overview({
   const t = useMessages("agents");
   const { locale } = useLocale();
   const money = new Intl.NumberFormat(locale, { style: "currency", currency: "USD" });
+  // The month's runs and spend stay: they are what this agent did. Its budget is the sectors' to set.
   const channels = useApiQuery("listChannels", { workspaceId });
   const members = useApiQuery("listMembers", { workspaceId });
   const inbox = useApiQuery("getAgentInbox", { workspaceId, agentId: agent.id, query: { limit: 10 } });
@@ -323,7 +327,7 @@ function Overview({
   return (
     <div className="agent-grid">
       {/* The month's spend comes only to whoever may view usage: for the others the server sends nulls. */}
-      {(agent.monthRuns !== null || agent.costThisMonthUsd !== null || agent.budgetSpentPct !== null) && (
+      {(agent.monthRuns !== null || agent.costThisMonthUsd !== null) && (
         <Section title={t("overview.month")}>
           <dl className="agent-facts">
             {agent.monthRuns !== null && (
@@ -338,18 +342,13 @@ function Overview({
                 <dd>{money.format(agent.costThisMonthUsd)}</dd>
               </>
             )}
-            {agent.budgetSpentPct !== null && agent.budgetPerMonthUsd !== null && (
-              <>
-                <dt>{t("overview.budget")}</dt>
-                <dd>
-                  {t("overview.budgetUse", {
-                    percent: Math.round(agent.budgetSpentPct),
-                    budget: money.format(agent.budgetPerMonthUsd),
-                  })}
-                </dd>
-              </>
-            )}
           </dl>
+          <p className="page__muted">
+            {t("overview.budgetBySectors")}{" "}
+            <AppLink className="app-link" route="sectors" params={{ workspaceId }}>
+              {t("sectors.open")}
+            </AppLink>
+          </p>
         </Section>
       )}
       <Section title={t("overview.where")}>
