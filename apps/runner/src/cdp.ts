@@ -511,12 +511,12 @@ const CDP_EVENTS = {
 const personDriving = () => new RunnerError("person_driving", "A person has control of this browser");
 
 /**
- * The person's and the server's control of a browser, sent without a scope: a close by a person, the site rules
- * and who drives (`browser.policy`) and the live view.
+ * The person's live view of a browser, sent without a scope, reaches it from any scope. The site rules
+ * (`browser.policy`) and a close, a person's too, reach only the scope that opened it: the agent's own rules never
+ * replace a sector's, and closing the agent's own browser never closes a sector's.
  */
-function isControl(op: RunnerOp, args: unknown, agent: Principal): boolean {
-  if (op === "browser.close") return (args as OpArgs<"browser.close">).driver !== "agent";
-  return !agent.scope && (op === "browser.policy" || op.startsWith("live_view."));
+function isControl(op: RunnerOp, agent: Principal): boolean {
+  return !agent.scope && op.startsWith("live_view.");
 }
 
 /** The agent's browser is open in another scope (a sector, or outside one): this request does not touch it. */
@@ -569,10 +569,9 @@ export class CdpBrowser implements BrowserDriver {
   ): Promise<unknown> {
     if (signal?.aborted) throw canceled();
     // One browser per agent, bound to the scope that opened it: a request from another sector neither drives it
-    // nor reads it. The person's and the server's control (a close by a person, the site rules and who drives,
-    // the live view, all sent without a scope) reaches it from anywhere.
+    // nor reads it. Only the person's live view (sent without a scope) reaches it from anywhere.
     let open = this.sessions.get(agent.id)?.agent ?? this.launching.get(agent.id);
-    const control = isControl(op, args, agent);
+    const control = isControl(op, agent);
     // A browser a person's live view opened, with no person driving it, gives way to the agent's action of
     // another scope instead of keeping that scope out.
     if (

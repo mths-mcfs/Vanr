@@ -3,8 +3,11 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { judgeCommand } from "@vanr/engine/command-policy";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
+import { eq } from "drizzle-orm";
 import { createWorkspace } from "../members";
+import { commandPlan, pathPlan } from "./agent-tools";
 import { approvalPolicyFor } from "./approval";
+import { cloudToolsFor } from "./cloud-tools";
 
 let opened: OpenDb;
 let workspaceId = "";
@@ -81,8 +84,36 @@ test("each sector runs under its own command rules, and the agent's rules stay o
   expect(await verdict(null, "curl https://api.example.com")).toBe("ask");
 });
 
+const ctxIn = (sectorId: string | null) =>
+  ({ deps: { db: opened.db }, workspaceId, agent: { id: agentId }, channel: { sectorId } }) as never;
+
+test('an "always allow" given in one sector holds neither in another sector nor outside', async () => {
+  const keys = async (sectorId: string | null) => [
+    (await commandPlan(ctxIn(sectorId), { command: "ls" }, true)).rule?.key,
+    (await pathPlan(ctxIn(sectorId), "write_file", "a.txt", "x", true)).rule?.key,
+  ];
+  expect(await keys(null)).toEqual(["execute_code::ls", "write_file:a.txt"]);
+  expect(await keys(A)).toEqual([`sector:${A}:execute_code::ls`, `sector:${A}:write_file:a.txt`]);
+  expect(await keys(B)).toEqual([`sector:${B}:execute_code::ls`, `sector:${B}:write_file:a.txt`]);
+});
+
+test("the cloud machine keeps the agent's own command rules in a sector's channel", async () => {
+  await opened.db.insert(schema.agentEnvironments).values({ agentId, workspaceId, cloud: true });
+  await opened.db.insert(schema.sandboxPolicies).values({ workspaceId, enabled: true });
+  const [agent] = await opened.db.select().from(schema.agents).where(eq(schema.agents.id, agentId));
+  if (!agent) throw new Error("no agent");
+  const tools = await cloudToolsFor({ deps: { db: opened.db, cloud: {} } as never, agent });
+  const exec = tools.find((t) => t.name === "execute_code");
+  const inB = { ...(ctxIn(B) as object), deps: { db: opened.db, cloud: {} } } as never;
+  await expect(exec?.plan?.(inB, { command: "wget https://x" })).rejects.toThrow('start with "wget"');
+  expect((await exec?.plan?.(inB, { command: "cat a.txt" }))?.policy).toBe("ask");
+});
+
 test("a workspace that requires approval puts every sector in manual and lifts its allow rules", async () => {
-  await opened.db.insert(schema.sandboxPolicies).values({ workspaceId, requireApproval: true });
+  await opened.db
+    .insert(schema.sandboxPolicies)
+    .values({ workspaceId, requireApproval: true })
+    .onConflictDoUpdate({ target: schema.sandboxPolicies.workspaceId, set: { requireApproval: true } });
   expect(await policy(A)).toEqual({
     mode: "manual",
     rules: [{ kind: "command", prefix: "curl", action: "deny" }],

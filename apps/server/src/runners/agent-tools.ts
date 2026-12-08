@@ -393,6 +393,10 @@ export async function gated(ctx: ToolContext, tool: string, command: string) {
   }
 }
 
+/** An "always allow" given in a sector holds in that sector only; the agent's own keeps its old key. */
+const ruleKey = (sectorId: string | null, key: string) =>
+  sectorId === null ? key : `sector:${sectorId}:${key}`;
+
 /**
  * The agent's policy decides whether a person looks before the command runs: a delete the reader recognizes goes
  * up to K3 (a person decides), a "deny" rule refuses without running. The workspace that requires approval puts the agent in manual.
@@ -401,8 +405,10 @@ export async function commandPlan(
   ctx: ToolContext,
   input: { command: string; cwd?: string | undefined },
   sandboxed: boolean,
+  sectorId = scopeOf(ctx).sectorId,
 ): Promise<ToolPlan> {
-  const verdict = judgeCommand(input.command, await approvalPolicyFor(ctx.deps, scopeOf(ctx), sandboxed));
+  const scope = { ...scopeOf(ctx), sectorId };
+  const verdict = judgeCommand(input.command, await approvalPolicyFor(ctx.deps, scope, sandboxed));
   if (verdict.kind === "deny") throw new ToolInputError(deniedText(verdict));
   const { ask, ...fields } = planFields(verdict);
   return {
@@ -414,7 +420,7 @@ export async function commandPlan(
     reads: [{ flag: "A", source: "execute_code output" }],
     // "Always allow" covers this exact command, in this folder (what deletes is K3: never remembered).
     rule: {
-      key: `execute_code:${input.cwd ?? ""}:${input.command}`,
+      key: ruleKey(sectorId, `execute_code:${input.cwd ?? ""}:${input.command}`),
       label: input.command.length > 200 ? `${input.command.slice(0, 200)}…` : input.command,
     },
     preview: { title: "Run a command in your environment", body: input.command },
@@ -434,8 +440,9 @@ export async function pathPlan(
   body: string,
   sandboxed: boolean,
   home?: string,
+  sectorId = scopeOf(ctx).sectorId,
 ): Promise<ToolPlan> {
-  const policy = await approvalPolicyFor(ctx.deps, scopeOf(ctx), sandboxed);
+  const policy = await approvalPolicyFor(ctx.deps, { ...scopeOf(ctx), sectorId }, sandboxed);
   // Where relative paths start is known (the cloud machine's folder): the path and the rules are compared from
   // there, so a "deny" on /home/user/private also refuses private/notes.txt.
   const abs = (p: string) => (home === undefined || p.startsWith("/") ? p : `${home}/${p}`);
@@ -447,7 +454,7 @@ export async function pathPlan(
   const { ask, ...fields } = planFields(verdict);
   return {
     ...fields,
-    rule: { key: `${tool}:${path}`, label: path },
+    rule: { key: ruleKey(sectorId, `${tool}:${path}`), label: path },
     preview: { title: "Write a file in your environment", body },
     card: {
       scope: `environment:${tool}`,
@@ -1640,11 +1647,17 @@ function criticAim(url: string, el: ElementFacts | null, a: Aim): EffectPreview 
 }
 
 /** The site of the last page the agent's browser showed (the log keeps each step's URL). */
-async function lastSite(ctx: ToolContext): Promise<string> {
+export async function lastSite(ctx: ToolContext): Promise<string> {
   const [row] = await ctx.deps.db
     .select({ url: browserLogEntries.url })
     .from(browserLogEntries)
-    .where(and(eq(browserLogEntries.agentId, ctx.agent.id), isNotNull(browserLogEntries.url)))
+    .where(
+      and(
+        eq(browserLogEntries.agentId, ctx.agent.id),
+        inScope(browserLogEntries.sectorId, scopeOf(ctx).sectorId),
+        isNotNull(browserLogEntries.url),
+      ),
+    )
     .orderBy(desc(browserLogEntries.at))
     .limit(1);
   return siteOf(row?.url ?? "");

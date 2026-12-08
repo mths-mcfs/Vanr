@@ -125,7 +125,12 @@ const requestTo = (runner: ProtocolRunner, op: string, match: (args: Record<stri
       f.type === "request" && f.op === op && match(f.args as unknown as Record<string, unknown>),
   ) as Promise<Extract<ServerFrame, { type: "request" }>>;
 
-async function askSecret(t: Setup, sectorId: string | null, name: string) {
+async function askSecret(
+  t: Setup,
+  sectorId: string | null,
+  name: string,
+  targetUserId: string | null = null,
+) {
   const id = newId("sr");
   await server.deps.db.insert(schema.secretPrompts).values({
     id,
@@ -137,6 +142,7 @@ async function askSecret(t: Setup, sectorId: string | null, name: string) {
     purpose: "deploy",
     target: "env",
     publicKey: "pk",
+    targetUserId,
     expiresAt: new Date(server.deps.now().getTime() + 30 * 60_000),
   });
   return id;
@@ -145,6 +151,36 @@ async function askSecret(t: Setup, sectorId: string | null, name: string) {
 const box = { v: 1, epk: "e", iv: "i", ct: "c" };
 
 describe("two sectors on one runner", () => {
+  test(
+    "a sector's secret request is answered only by the sector's members",
+    async () => {
+      const t = await setup();
+      const open = await askSecret(t, t.A, "API_TOKEN");
+      const forBeto = await askSecret(t, t.A, "API_TOKEN", t.beto.user.id);
+      const call = (b: Browser, id: string, what: "deliver" | "decline") =>
+        api(b, "POST", `${t.ws}/secret-requests/${id}/${what}`, { box }).then((r) => r.status);
+      expect(await call(t.beto.browser, open, "deliver")).toBe(404);
+      expect(await call(t.beto.browser, open, "decline")).toBe(404);
+      expect(await call(t.beto.browser, forBeto, "decline")).toBe(404);
+      await server.deps.db
+        .delete(schema.sectorMembers)
+        .where(eq(schema.sectorMembers.userId, t.carla.user.id));
+      expect(await call(t.carla.browser, open, "deliver")).toBe(404);
+      const left = await server.deps.db
+        .select({ status: schema.secretPrompts.status })
+        .from(schema.secretPrompts)
+        .where(eq(schema.secretPrompts.agentId, t.agentId));
+      expect(left.map((r) => r.status)).toEqual(["pending", "pending"]);
+      expect(
+        await server.deps.db
+          .select()
+          .from(schema.runnerSecrets)
+          .where(eq(schema.runnerSecrets.agentId, t.agentId)),
+      ).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
   test(
     "a sector's secret goes to its own vault, and another sector can neither list nor delete it (S5)",
     async () => {

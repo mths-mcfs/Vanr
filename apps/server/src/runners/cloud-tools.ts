@@ -189,7 +189,8 @@ const executeCode = defineStored(
       cwd: z.string().max(1024).optional(),
       timeoutSeconds: z.number().int().min(1).max(3600).optional(),
     }),
-    plan: (ctx, input) => commandPlan(ctx, input, CLOUD_SANDBOXED),
+    // The cloud machine is the agent's own in any channel: its own rules, as its network and screen.
+    plan: (ctx, input) => commandPlan(ctx, input, CLOUD_SANDBOXED, null),
     async run(ctx, input) {
       await gated(ctx, "execute_code", input.command);
       // Read again after an assignment's approval wait: the admin may have turned the cloud off during it.
@@ -237,7 +238,7 @@ const writeFile = define(
       append: z.boolean().optional(),
     }),
     plan: (ctx, input) =>
-      pathPlan(ctx, "write_file", input.path, writeBody(input), CLOUD_SANDBOXED, CLOUD_HOME),
+      pathPlan(ctx, "write_file", input.path, writeBody(input), CLOUD_SANDBOXED, CLOUD_HOME, null),
     async run(ctx, input) {
       const data = await call(ctx, "write", {
         path: input.path,
@@ -297,6 +298,7 @@ const importFile = define(
         `${input.fileId} → ${input.path}`,
         CLOUD_SANDBOXED,
         CLOUD_HOME,
+        null,
       ),
     async run(ctx, input) {
       const { row, bytes } = await driveFileBytes(ctx, input.fileId);

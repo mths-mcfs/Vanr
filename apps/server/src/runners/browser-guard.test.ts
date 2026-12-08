@@ -5,6 +5,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import type { AppDeps } from "../context";
 import { createWorkspace } from "../members";
+import { lastSite } from "./agent-tools";
 import { driverOf, listSteps, openIntervention, policyFor, recordStep } from "./browser-guard";
 
 let opened: OpenDb;
@@ -115,4 +116,10 @@ test("a sector's browser steps list only in that sector", async () => {
   expect(await urls(A)).toEqual(["https://api.example.com/a"]);
   expect(await urls(B)).toEqual([]);
   expect(await urls(null)).toEqual(["https://agent.example.com/own"]);
+  // The site a sector's approval card names is its own last one, never another scope's.
+  const site = (sectorId: string | null) =>
+    lastSite({ deps, agent: { id: agentId }, channel: { sectorId } } as never);
+  expect(await site(A)).toContain("api.example.com");
+  expect(await site(B)).not.toContain("example.com");
+  expect(await site(null)).toContain("agent.example.com");
 });

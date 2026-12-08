@@ -162,6 +162,9 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         and(eq(secretPrompts.id, param(c, "secretRequestId")), eq(secretPrompts.workspaceId, me.workspaceId)),
       );
     if (!row) throw notFound("Secret request not found");
+    // A sector's request belongs to the sector: who isn't its member neither answers nor finds it.
+    if (row.sectorId !== null && !(await sectorOfMember(deps, me, row.sectorId)))
+      throw notFound("Secret request not found");
     const authorized = deps.runners.authorization(row.runnerId, row.agentId);
     const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId);
     if (!canTalkTo(await withPlanOwner(deps.db, agent), me.userId))
@@ -331,6 +334,9 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         and(eq(secretPrompts.id, param(c, "secretRequestId")), eq(secretPrompts.workspaceId, me.workspaceId)),
       );
     if (!row) throw notFound("Secret request not found");
+    // A sector's request belongs to the sector: who isn't its member neither answers nor finds it.
+    if (row.sectorId !== null && !(await sectorOfMember(deps, me, row.sectorId)))
+      throw notFound("Secret request not found");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId);
     if (!canTalkTo(await withPlanOwner(deps.db, agent), me.userId))
       throw notFound("Secret request not found");
@@ -916,6 +922,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         status: "canceled",
         handledAt: deps.now(),
       });
+    // Unscoped, the runner closes the agent's own browser only: one open for a sector refuses it.
     if (runner && deps.runners.isOnline(runner.id))
       await deps.runners
         .call(
