@@ -25,8 +25,11 @@ interface DeskServer {
   readonly url: string;
   /** The doubles' inspection server: `/outbound` (WhatsApp sends) and `/model` (what the model was asked). */
   readonly control: string;
-  /** The scripted desk reply. */
+  /** The scripted desk replies and debate reasons. */
   readonly reply: string;
+  readonly followupReply: string;
+  readonly financeObjection: string;
+  readonly commercialApproval: string;
   stop(): Promise<void>;
 }
 
@@ -47,7 +50,7 @@ async function startDeskServer(webDist: string, logPath: string): Promise<DeskSe
   const child = spawn("bun", [BOOT], {
     cwd: dir,
     stdio: ["pipe", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, WEB_DIST: webDist },
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, WEB_DIST: webDist, DESK_BOOT_SCRATCH_DIR: dir },
   });
   child.stderr?.pipe(log, { end: false });
   const stop = async () => {
@@ -76,8 +79,15 @@ async function startDeskServer(webDist: string, logPath: string): Promise<DeskSe
         }
       });
     });
-    const { url, control, reply } = JSON.parse(line) as { url: string; control: string; reply: string };
-    return { url, control, reply, stop };
+    const { url, control, reply, followupReply, financeObjection, commercialApproval } = JSON.parse(line) as {
+      url: string;
+      control: string;
+      reply: string;
+      followupReply: string;
+      financeObjection: string;
+      commercialApproval: string;
+    };
+    return { url, control, reply, followupReply, financeObjection, commercialApproval, stop };
   } catch (error) {
     await stop();
     throw error;
@@ -100,6 +110,7 @@ const FAQ_BODY = "Our list price is 1,200 per seat.";
 const RULE = "Discounts above 10% need Finance approval; up to 25% for annual contracts.";
 const ASK_PRICE = "How much is the Pro plan?";
 const ASK_DISCOUNT = "Can you give me 25% off if I sign today?";
+const ASK_FOLLOWUP = "What is the annual discount rule now?";
 
 /** A WhatsApp Cloud webhook with one text message, signed as Meta signs it (X-Hub-Signature-256). */
 function inbound(id: string, body: string) {
@@ -144,10 +155,12 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       webDist,
       join(testInfo.project.outputDir, `desk-server-${testInfo.project.name}-${testInfo.workerIndex}.log`),
     );
-    const api = await request.newContext({ baseURL: server.url, extraHTTPHeaders: { origin: server.url } });
-    const outside = await request.newContext();
-    let context: BrowserContext | null = null;
+    const cleanups: (() => Promise<void>)[] = [() => server.stop()];
     try {
+      const api = await request.newContext({ baseURL: server.url, extraHTTPHeaders: { origin: server.url } });
+      cleanups.push(() => api.dispose());
+      const outside = await request.newContext();
+      cleanups.push(() => outside.dispose());
       // The owner, a workspace and its Principal Agent, who speaks for each sector it is granted to.
       const id = `${testInfo.workerIndex}${Date.now().toString(36)}`;
       await json(
@@ -267,11 +280,12 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
         "bridge",
       );
 
-      context = await browser.newContext({
+      const context: BrowserContext = await browser.newContext({
         baseURL: server.url,
         storageState: await api.storageState(),
         ...(locale !== undefined && { locale }),
       });
+      cleanups.push(() => context.close());
       const page = await context.newPage();
       const runtimeDialog = async () => {
         await page.goto(`/workspace/${workspace.id}/settings/bridges`);
@@ -335,13 +349,17 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       const check = steps.find((step) => step.stepId === "finance_check");
       expect(check?.output?.outcome).toBe("blocked");
       expect(check?.output?.synthesis).toContain("Finance: blocked");
-      const asked = await json<{ desk: string[]; debate: string[] }>(
+      expect(check?.output?.synthesis).toContain(server.financeObjection);
+      expect(check?.output?.synthesis).toContain(server.commercialApproval);
+      const asked = await json<{ desk: string[]; deskSystems: string[]; debate: string[] }>(
         await outside.get(`${server.control}/model`),
         "model",
       );
       expect(asked.desk).toHaveLength(1);
       expect(asked.desk[0]).toContain(ASK_PRICE);
       expect(asked.desk[0]).toContain(ASK_DISCOUNT);
+      expect(asked.deskSystems[0]).toContain(FAQ_BODY);
+      expect(asked.deskSystems[0]).not.toContain(RULE);
       expect([...asked.debate].sort()).toEqual(["Commercial", "Finance"]);
       // Still one send after the whole burst settled.
       expect(await sent()).toHaveLength(1);
@@ -396,10 +414,28 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       expect(faqPage.docStatus).toBe("official");
       expect(faqPage.body.startsWith(RULE)).toBe(true);
 
-      // The desk answers from the recompiled FAQ: its preview leads with the new rule.
+      // The desk answers from the recompiled FAQ: its preview leads with the new rule, and a follow-up
+      // customer turn receives the updated rule in its compiled system prompt (proving prefix cache refresh).
       const after = await runtimeDialog();
       await expect(after.getByText(new RegExp(`^${literal(RULE)}`))).toBeVisible();
       await page.keyboard.press("Escape");
+
+      const followup = await outside.post(bridge.webhookUrl, inbound(`wamid.in.${id}.3`, ASK_FOLLOWUP));
+      expect(followup.status()).toBe(202);
+      expect(((await followup.json()) as { conversationId: string }).conversationId).toBe(conversationId);
+      await expect.poll(async () => (await sent()).length, { timeout: 30_000 }).toBe(2);
+      const afterSent = await sent();
+      expect(afterSent[1]?.url).toBe(`http://127.0.0.1:9/v21.0/${PHONE_ID}/messages`);
+      expect(afterSent[1]?.body.to).toBe(PHONE);
+      expect(afterSent[1]?.body.text.body).toBe(server.followupReply);
+      const afterModel = await json<{ desk: string[]; deskSystems: string[]; debate: string[] }>(
+        await outside.get(`${server.control}/model`),
+        "model",
+      );
+      expect(afterModel.desk).toHaveLength(2);
+      expect(afterModel.desk[1]).toContain(ASK_FOLLOWUP);
+      expect(afterModel.deskSystems[1]).toContain(RULE);
+
       await page.goto(`/workspace/${workspace.id}/desk/${conversationId}`);
       await expect(
         chips.getByText(
@@ -407,10 +443,13 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
         ),
       ).toBeVisible();
     } finally {
-      await context?.close();
-      await outside.dispose();
-      await api.dispose();
-      await server.stop();
+      for (const cleanup of cleanups.reverse()) {
+        try {
+          await cleanup();
+        } catch {
+          // Continue tearing down the remaining resources so the child server always stops.
+        }
+      }
     }
   });
 });

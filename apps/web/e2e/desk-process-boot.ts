@@ -14,6 +14,7 @@
 // as in bucket-main.ts: the server's modules are imported by a computed path, typed here only as far as
 // this file uses them.
 import { randomBytes } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
 
 type Content =
@@ -46,12 +47,15 @@ const { loadConfig } = (await import(configSource)) as {
   loadConfig: (env: Record<string, string | undefined>) => unknown;
 };
 
-/** The reply the desk sends the customer; the ready line hands it to the journey. */
+/** The replies and debate reasons the scripted model returns; the ready line hands them to the journey. */
 const DESK_REPLY = "Thanks! Our list price is 1,200 per seat. Finance will review the 25% discount.";
+const FOLLOWUP_REPLY =
+  "Updated policy confirmed: annual contracts can get up to 25% off with Finance approval.";
 const FINANCE_OBJECTION = "Discounts above 10% need Finance approval: 25% breaks the discount policy.";
+const COMMERCIAL_APPROVAL = "Commercial wants to close the deal.";
 
-/** What the scripted model was asked, by kind: the journey checks the burst made one desk turn. */
-const asked = { desk: [] as string[], debate: [] as string[], other: 0 };
+/** What the scripted model was asked, by kind: the journey checks the burst and the post-FAQ follow-up. */
+const asked = { desk: [] as string[], deskSystems: [] as string[], debate: [] as string[], other: 0 };
 /** The WhatsApp Cloud sends, as the Graph API got them. */
 const outbound: { url: string; body: unknown }[] = [];
 
@@ -84,20 +88,25 @@ const modelProvider: Provider = {
     const customer = /<customer_messages>\n([\s\S]*?)\n<\/customer_messages>/.exec(text)?.[1];
     if (customer !== undefined) {
       asked.desk.push(customer);
-      toolUses += 1;
-      yield turn([
-        { type: "text", text: DESK_REPLY },
-        {
-          type: "tool_use",
-          id: `tu_${toolUses}`,
-          name: "trigger_sector_process",
-          input: {
-            process: "intake",
-            summary: "The customer asks for a 25% discount, above the 10% policy.",
-            fields: { discount: "25%" },
+      asked.deskSystems.push(req.system);
+      if (asked.desk.length === 1) {
+        toolUses += 1;
+        yield turn([
+          { type: "text", text: DESK_REPLY },
+          {
+            type: "tool_use",
+            id: `tu_${toolUses}`,
+            name: "trigger_sector_process",
+            input: {
+              process: "intake",
+              summary: "The customer asks for a 25% discount, above the 10% policy.",
+              fields: { discount: "25%" },
+            },
           },
-        },
-      ]);
+        ]);
+        return;
+      }
+      yield turn([{ type: "text", text: FOLLOWUP_REPLY }]);
       return;
     }
     const seat = /You speak for the sector "([^"]+)"/.exec(text)?.[1];
@@ -106,7 +115,7 @@ const modelProvider: Provider = {
       const verdict =
         seat === "Finance"
           ? { outcome: "blocked", reason: FINANCE_OBJECTION, citations: [] }
-          : { outcome: "approved", reason: "Commercial wants to close the deal.", citations: [] };
+          : { outcome: "approved", reason: COMMERCIAL_APPROVAL, citations: [] };
       yield turn([{ type: "text", text: JSON.stringify(verdict) }]);
       return;
     }
@@ -175,7 +184,8 @@ async function boot(): Promise<Running> {
         modelProvider,
       });
     } catch (error) {
-      if (attempt === 3 || !String(error).includes("EADDRINUSE")) throw error;
+      const code = (error as { code?: string } | null)?.code;
+      if (attempt === 3 || (code !== "EADDRINUSE" && !String(error).includes("EADDRINUSE"))) throw error;
     }
   }
 }
@@ -192,7 +202,14 @@ const control = Bun.serve({
   },
 });
 console.log(
-  `DESK_PROCESS_BOOT ${JSON.stringify({ url: server.url, control: control.url.origin, reply: DESK_REPLY })}`,
+  `DESK_PROCESS_BOOT ${JSON.stringify({
+    url: server.url,
+    control: control.url.origin,
+    reply: DESK_REPLY,
+    followupReply: FOLLOWUP_REPLY,
+    financeObjection: FINANCE_OBJECTION,
+    commercialApproval: COMMERCIAL_APPROVAL,
+  })}`,
 );
 
 let leaving = false;
@@ -201,6 +218,8 @@ const leave = async () => {
   leaving = true;
   control.stop(true);
   await server.stop().catch(() => {});
+  const scratchDir = process.env.DESK_BOOT_SCRATCH_DIR;
+  if (scratchDir) await rm(scratchDir, { recursive: true, force: true }).catch(() => {});
   process.exit(0);
 };
 process.on("SIGTERM", leave);
