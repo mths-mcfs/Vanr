@@ -1,0 +1,245 @@
+// The wiki's CI and its watchers, in the project's language. A draft is written as freely as any page; making
+// it official runs the promotion check, which names the official page it contradicts, and the owner promotes it
+// with an exception. A premise of an official page, watched against a Base, is challenged when a row of that
+// Base breaks it.
+//
+// These journeys run on a server of their own (wiki-ci-boot.ts): the same server as the other journeys, with
+// a deterministic embedder and a scripted model that judges the two pages of each check, so the contradiction
+// is found the same way on every run and without a key.
+import { spawn } from "node:child_process";
+import { createWriteStream } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { APIRequestContext } from "@playwright/test";
+import { test as base, expect, type SeededMember } from "./fixtures.ts";
+import type { RunningServer } from "./server.ts";
+
+const BOOT = join(import.meta.dirname, "wiki-ci-boot.ts");
+const BOOT_MS = 60_000;
+const STOP_MS = 10_000;
+
+/** Boots wiki-ci-boot.ts in a temporary folder; its log goes to `logPath`. */
+async function startWikiCiServer(webDist: string, logPath: string): Promise<RunningServer> {
+  const dir = await mkdtemp(join(tmpdir(), "vanr-e2e-wiki-ci-"));
+  const log = createWriteStream(logPath);
+  // stdin stays open while this worker lives: the child stops its server when it closes.
+  const child = spawn("bun", [BOOT], {
+    cwd: dir,
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, WEB_DIST: webDist },
+  });
+  child.stderr?.pipe(log, { end: false });
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      child.kill("SIGTERM");
+      const timer = setTimeout(() => child.kill("SIGKILL"), STOP_MS);
+      await exited;
+      clearTimeout(timer);
+    }
+    log.end();
+    await rm(dir, { recursive: true, force: true });
+  };
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`the server did not start in ${BOOT_MS} ms`)), BOOT_MS);
+      child.once("exit", (code, signal) => {
+        clearTimeout(timer);
+        reject(new Error(`the server exited before it started (${code ?? signal})`));
+      });
+      let text = "";
+      child.stdout?.on("data", (chunk: Buffer) => {
+        text += chunk.toString("utf8");
+        const line = text.split("\n").find((each) => each.startsWith('{"url":'));
+        if (line === undefined) return;
+        clearTimeout(timer);
+        resolve((JSON.parse(line) as { url: string }).url);
+      });
+    });
+    return { url, dir, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
+const test = base.extend<object, { server: RunningServer }>({
+  server: [
+    // biome-ignore lint/correctness/noEmptyPattern: Playwright reads a fixture's dependencies from this pattern.
+    async ({}, use, workerInfo) => {
+      const webDist = process.env.VANR_E2E_WEB_DIST;
+      if (webDist === undefined)
+        throw new Error("VANR_E2E_WEB_DIST is not set: run through playwright.config.ts");
+      const server = await startWikiCiServer(
+        webDist,
+        join(
+          workerInfo.project.outputDir,
+          `wiki-ci-server-${workerInfo.project.name}-${workerInfo.workerIndex}.log`,
+        ),
+      );
+      await use(server);
+      await server.stop();
+    },
+    { scope: "worker", timeout: 90_000 },
+  ],
+});
+
+async function ok<T>(answer: Awaited<ReturnType<APIRequestContext["post"]>>, what: string): Promise<T> {
+  if (!answer.ok()) throw new Error(`${what}: HTTP ${answer.status()} ${await answer.text()}`);
+  return (await answer.json()) as T;
+}
+
+/** A policy page made through the API, as a draft. */
+async function createPolicy(api: APIRequestContext, owner: SeededMember, title: string, body: string) {
+  const created = await api.post(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages`, {
+    data: { title, body, docKind: "policy" },
+  });
+  return ok<{ slug: string; version: number }>(created, "create page");
+}
+
+const OFFICIAL_TITLE = "Discount policy";
+const OFFICIAL_BODY = "The maximum discount is 10% on any order.";
+const DRAFT_TITLE = "Seasonal sale";
+
+test("promote a policy that contradicts an official one: the draft saves freely, the check names the official page, and the owner promotes with an exception", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  test.setTimeout(60_000);
+  const owner = await seedUser({ workspace: "Corner Bookshop" });
+  const api = await apiAs(owner);
+  const official = await createPolicy(api, owner, OFFICIAL_TITLE, OFFICIAL_BODY);
+  const draft = await createPolicy(api, owner, DRAFT_TITLE, "The seasonal sale keeps the usual discount.");
+  await signIn(owner);
+
+  const governance = page.getByRole("region", { name: t("wiki", "governance.label") });
+  const status = (state: "draft" | "official") =>
+    governance.getByRole("note").filter({ hasText: t("wiki", `governance.status.${state}`) });
+  const drawerOf = (title: string) =>
+    page.getByRole("dialog", { name: t("wiki", "promotion.title", { title }) });
+
+  // The first policy has nothing official to meet: the check clears it and it becomes official.
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${official.slug}`);
+  await expect(status("draft")).toBeVisible();
+  await governance.getByRole("button", { name: t("wiki", "governance.promote") }).click();
+  const first = drawerOf(OFFICIAL_TITLE);
+  await expect(first.getByText(t("wiki", "promotion.clear"))).toBeVisible();
+  await first.getByRole("button", { name: t("wiki", "promotion.confirm") }).click();
+  await expect(first).toBeHidden();
+  await expect(status("official")).toBeVisible();
+
+  // The draft takes a change that contradicts the official page and publishes it: nothing checks a draft.
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}`);
+  const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title: DRAFT_TITLE }) });
+  await editor.click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" Loyal customers get a discount of up to 25%.");
+  await expect(page.getByRole("status").filter({ hasText: t("wiki", "draft.unpublished") })).toBeVisible();
+  await page.getByRole("button", { name: t("wiki", "draft.publish") }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 2 }) }),
+  ).toBeVisible();
+  await expect(status("draft")).toBeVisible();
+
+  // Making it official runs the check, which names the official page it contradicts and blocks the promotion.
+  await governance.getByRole("button", { name: t("wiki", "governance.promote") }).click();
+  const drawer = drawerOf(DRAFT_TITLE);
+  const conflicts = drawer.getByRole("region", { name: t("wiki", "promotion.contradictions") });
+  await expect(conflicts.getByText(t("wiki", "promotion.contradictionsCount", { count: 1 }))).toBeVisible();
+  await expect(conflicts.getByRole("link", { name: OFFICIAL_TITLE })).toBeVisible();
+  await expect(conflicts.getByText(`${DRAFT_TITLE} allows a discount of up to 25%`)).toBeVisible();
+  await expect(drawer.getByRole("button", { name: t("wiki", "promotion.confirm") })).toHaveCount(0);
+
+  // The owner makes it official anyway, with the reason the page's history keeps.
+  await drawer.getByRole("radio", { name: t("wiki", "promotion.override") }).click();
+  const promote = drawer.getByRole("button", { name: t("wiki", "promotion.confirmOverride") });
+  await expect(promote).toBeDisabled();
+  await drawer
+    .getByLabel(t("wiki", "promotion.reason"))
+    .fill("The loyalty campaign runs until the end of the month.");
+  await promote.click();
+  await expect(drawer).toBeHidden();
+  await expect(
+    page.getByText(t("wiki", "promotion.promotedException", { title: DRAFT_TITLE })),
+  ).toBeVisible();
+  await expect(status("official")).toBeVisible();
+});
+
+test("a Base row that breaks a watched premise challenges the official page", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  test.setTimeout(60_000);
+  const owner = await seedUser({ workspace: "Corner Bookshop" });
+  const api = await apiAs(owner);
+  const ws = `/api/v1/workspaces/${owner.workspace.id}`;
+  const policy = await createPolicy(api, owner, OFFICIAL_TITLE, OFFICIAL_BODY);
+  const promoted = await ok<{ outcome: string }>(
+    await api.post(`${ws}/wiki/pages/${policy.slug}/promote`, { data: { parentVersion: policy.version } }),
+    "promote",
+  );
+  expect(promoted.outcome).toBe("promoted");
+  const promotions = await ok<{ id: string }>(
+    await api.post(`${ws}/bases/import`, {
+      data: { title: "Promotions", csv: "Name,Discount\nSpring promo,8" },
+    }),
+    "import base",
+  );
+
+  // The owner watches the policy's premise on the page: the largest discount in Promotions stays at 10 or under.
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${policy.slug}`);
+  const watched = page.getByRole("region", { name: t("wiki", "watchers.title") });
+  await expect(watched.getByText(t("wiki", "watchers.none"))).toBeVisible();
+  await watched.getByRole("button", { name: t("wiki", "watchers.add") }).click();
+  const form = page.getByRole("dialog", { name: t("wiki", "watchers.newTitle") });
+  const pick = async (field: string, option: string) => {
+    await form.getByRole("combobox", { name: field }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  };
+  const name = "Discounts stay within the policy";
+  await form.getByLabel(t("wiki", "watchers.name")).fill(name);
+  await pick(t("wiki", "watchers.base"), "Promotions");
+  await pick(t("wiki", "watchers.agg"), t("wiki", "watchers.agg.max"));
+  await pick(t("wiki", "watchers.prop"), "Discount");
+  await pick(t("wiki", "watchers.assert"), t("wiki", "watchers.op.lte"));
+  await form.getByLabel(t("wiki", "watchers.threshold")).fill("10");
+  await form.getByRole("button", { name: t("wiki", "watchers.create") }).click();
+  await expect(form).toBeHidden();
+
+  const watcher = watched.getByRole("listitem", { name });
+  await watcher.getByRole("button", { name: t("wiki", "watchers.checkOne", { name }) }).click();
+  await expect(watcher.getByRole("status")).toHaveText(t("wiki", "watchers.holding", { value: "8" }));
+
+  // Someone raises the promotion's discount in the Base: the watcher sees the premise break.
+  const base = await ok<{ tables: { id: string; defs: { id: string; name: string }[] }[] }>(
+    await api.get(`${ws}/bases/${promotions.id}`),
+    "read base",
+  );
+  const table = base.tables[0];
+  const discount = table?.defs.find((def) => def.name === "Discount");
+  if (table === undefined || discount === undefined) throw new Error("the Base has no Discount column");
+  const rows = await ok<{ rows: { id: string }[] }>(
+    await api.post(`${ws}/bases/${promotions.id}/tables/${table.id}/query`, { data: {} }),
+    "query rows",
+  );
+  const row = rows.rows[0];
+  if (row === undefined) throw new Error("the Base has no row");
+  await ok(
+    await api.patch(`${ws}/bases/${promotions.id}/rows/${row.id}`, {
+      data: { props: { [discount.id]: 30 } },
+    }),
+    "update row",
+  );
+
+  await expect(watcher.getByText(t("wiki", "watchers.fired", { count: 1 }), { exact: false })).toBeVisible();
+  await watcher.getByRole("button", { name: t("wiki", "watchers.checkOne", { name }) }).click();
+  await expect(watcher.getByRole("status")).toHaveText(t("wiki", "watchers.challenged", { value: "30" }));
+});
