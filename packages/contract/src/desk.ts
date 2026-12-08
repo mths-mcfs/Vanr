@@ -1,4 +1,5 @@
 import type { InjectionSignal } from "./browser.ts";
+import type { ProcessRunStatus } from "./processes.ts";
 
 export type DeskPlatform = "whatsapp" | "instagram" | "facebook" | "email";
 export const DESK_PLATFORMS = ["whatsapp", "instagram", "facebook", "email"] as const;
@@ -140,6 +141,8 @@ export interface DeskBridgeInputFields {
 export interface UpdateDeskBridgeInput extends DeskBridgeInputFields {
   label?: string;
   clientToken?: string | null;
+  /** The `version` the change was made against: a bridge changed since then is refused (409 `version.stale`). */
+  expectedVersion?: number;
 }
 
 export interface CreateDeskBridgeInput extends DeskBridgeInputFields {
@@ -174,6 +177,24 @@ export interface DeskConversation {
   lastMessagePreview: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Where the conversation stands outside its messages. Only on the single conversation's read. */
+  runtime?: DeskConversationRuntime;
+}
+
+/** Why the bridge's runtime won't reply on its own: no sector, or its sector is paused or archived. */
+export type DeskAutoReplyStop = "no_sector" | "sector_paused" | "sector_archived";
+
+/**
+ * The conversation's customer-service state, as any member may read it: the sector its bridge answers for, why
+ * auto-reply stopped, and the open handoff and latest desk-started run of this conversation (whatever the bridge
+ * is bound to now). The handoff and the run show only to whoever sees their sector.
+ */
+export interface DeskConversationRuntime {
+  sectorId: string | null;
+  sectorName: string | null;
+  autoReplyStop: DeskAutoReplyStop | null;
+  handoffDecisionId: string | null;
+  processRun: { id: string; processId: string; processName: string; status: ProcessRunStatus } | null;
 }
 
 export interface UpdateDeskConversationInput {

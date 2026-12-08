@@ -1,4 +1,3 @@
-import { useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import * as UI from "@vanr/ui";
 import { Building2, HandHelping, Workflow } from "lucide-react";
@@ -9,62 +8,32 @@ import { useMessages } from "../../i18n/react.tsx";
 const LIVE_RUN: ReadonlySet<T.ProcessRunStatus> = new Set(["queued", "running", "waiting", "paused"]);
 
 /**
- * Where the conversation stands outside its messages: an open handoff to a person, a process the desk started,
- * and the sector the bridge answers for (or that it has none, so it never replies on its own).
+ * Where the conversation stands outside its messages, as the server reads it for this viewer: an open handoff to a
+ * person, the latest process run started from it, and the sector its bridge answers for, or why the bridge won't
+ * reply on its own (no sector, or a paused or archived one).
  */
 export function ConversationStatusChips({
   workspaceId,
   conversation,
-  bridge,
 }: {
   workspaceId: string;
   conversation: T.DeskConversation;
-  /** Known only to whoever may configure bridges. */
-  bridge: T.DeskBridge | undefined;
 }) {
   const t = useMessages("desk");
-  const sectorId = bridge?.sectorId ?? null;
-  const intakeProcessId = bridge?.intakeProcessId ?? null;
-
-  const handoffs = useApiQuery("listDecisions", {
-    workspaceId,
-    query: { status: "open", kind: "desk_handoff", ...(sectorId && { sectorId }) },
-  });
-  const handoff = handoffs.data?.decisions.find(
-    (d) => d.subjectKind === "desk_conversation" && d.subjectId === conversation.id,
-  );
-
-  const sector = useApiQuery("listSectors", { workspaceId }, { enabled: sectorId !== null }).data?.find(
-    (s) => s.id === sectorId,
-  );
-  const process = useApiQuery(
-    "getProcess",
-    { workspaceId, processId: intakeProcessId ?? "" },
-    { enabled: intakeProcessId !== null },
-  ).data;
-  const runs = useApiQuery(
-    "listProcessRuns",
-    { workspaceId, processId: intakeProcessId ?? "", query: {} },
-    { enabled: intakeProcessId !== null },
-  );
-  const run = runs.data?.runs.find((r) => r.trigger === "desk" && r.input.conversationId === conversation.id);
-  const loading = handoffs.isPending || (intakeProcessId !== null && runs.isPending);
-
-  const unbound = bridge !== undefined && sectorId === null;
-  if (!handoff && !run && !sectorId && !unbound) return null;
+  const r = conversation.runtime;
+  if (!r) return null;
+  const run = r.processRun;
+  const stop = r.autoReplyStop;
+  const name = r.sectorName ?? "";
 
   return (
-    <ul
-      className="desk-list desk-row desk-wrap desk-chips"
-      aria-label={t("chips.label")}
-      aria-busy={loading || undefined}
-    >
-      {handoff && (
+    <ul className="desk-list desk-row desk-wrap desk-chips" aria-label={t("chips.label")}>
+      {r.handoffDecisionId && (
         <li>
           <AppLink
             className="desk-chip-link"
             route="decision"
-            params={{ workspaceId, decisionId: handoff.id }}
+            params={{ workspaceId, decisionId: r.handoffDecisionId }}
           >
             <UI.Chip data-tone="warn" icon={<UI.Icon icon={HandHelping} size="sm" />}>
               {t("chips.handoff")}
@@ -72,35 +41,36 @@ export function ConversationStatusChips({
           </AppLink>
         </li>
       )}
-      {run && intakeProcessId && (
+      {run && (
         <li>
           <AppLink
             className="desk-chip-link"
             route="processRun"
-            params={{ workspaceId, processId: intakeProcessId, runId: run.id }}
+            params={{ workspaceId, processId: run.processId, runId: run.id }}
           >
             <UI.Chip
               data-tone={LIVE_RUN.has(run.status) ? "info" : run.status === "failed" ? "bad" : "ok"}
               icon={<UI.Icon icon={Workflow} size="sm" />}
             >
-              {t("chips.process", {
-                name: process?.name ?? t("chips.processUnnamed"),
-                status: t(`chips.run.${run.status}`),
-              })}
+              {t("chips.process", { name: run.processName, status: t(`chips.run.${run.status}`) })}
             </UI.Chip>
           </AppLink>
         </li>
       )}
-      {sectorId && (
+      {r.sectorId && (
         <li>
-          <AppLink className="desk-chip-link" route="sector" params={{ workspaceId, sectorId }}>
-            <UI.Chip icon={<UI.Icon icon={Building2} size="sm" />}>
-              {t("chips.sector", { name: sector?.name ?? t("bridges.sectorUnknown") })}
+          <AppLink className="desk-chip-link" route="sector" params={{ workspaceId, sectorId: r.sectorId }}>
+            <UI.Chip data-tone={stop ? "warn" : undefined} icon={<UI.Icon icon={Building2} size="sm" />}>
+              {stop === "sector_archived"
+                ? t("chips.sectorArchived", { name })
+                : stop === "sector_paused"
+                  ? t("chips.sectorPaused", { name })
+                  : t("chips.sector", { name })}
             </UI.Chip>
           </AppLink>
         </li>
       )}
-      {unbound && (
+      {stop === "no_sector" && (
         <li>
           <UI.Chip data-tone="warn" icon={<UI.Icon icon={Building2} size="sm" />}>
             {t("chips.unbound")}

@@ -9,7 +9,8 @@ import {
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
-import { errorBody, HttpError, param, readJson, readQuery } from "../http";
+import { deskConversationRuntime } from "../desk";
+import { conflict, errorBody, HttpError, param, readJson, readQuery } from "../http";
 import * as desk from "../integrations/desk-bridges";
 import { deskConfigBody, deskPersonaBody } from "../integrations/desk-compiler";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
@@ -53,7 +54,11 @@ const createBridgeBody = z
   })
   .strict() satisfies z.ZodType<T.CreateDeskBridgeInput>;
 const updateBridgeBody = z
-  .object({ ...bridgeBase, clientToken: bridgeBase.clientToken.nullable() })
+  .object({
+    ...bridgeBase,
+    clientToken: bridgeBase.clientToken.nullable(),
+    expectedVersion: z.number().int().nonnegative(),
+  })
   .partial()
   .strict() satisfies z.ZodType<T.UpdateDeskBridgeInput>;
 const rotateBody = z
@@ -160,9 +165,18 @@ export function registerDesk(app: Hono<AppEnv>) {
   );
   app.patch(
     `${B}/:bridgeId`,
-    adm(async (d, me, c) =>
-      c.json(await desk.updateDeskBridge(d, me, param(c, "bridgeId"), await readJson(c, updateBridgeBody))),
-    ),
+    adm(async (d, me, c) => {
+      const bridgeId = param(c, "bridgeId");
+      const { expectedVersion, ...body } = await readJson(c, updateBridgeBody);
+      // A change made against an older read (another admin saved since) would put back what they removed. The
+      // check is before the update's own transaction: it narrows the race to the request, not the dialog.
+      if (
+        expectedVersion !== undefined &&
+        (await desk.deskBridgeById(d.db, me.workspaceId, bridgeId)).version !== expectedVersion
+      )
+        throw conflict("version.stale", "Someone else changed this bridge since you read it");
+      return c.json(await desk.updateDeskBridge(d, me, bridgeId, body));
+    }),
   );
   app.delete(
     `${B}/:bridgeId`,
@@ -221,13 +235,15 @@ export function registerDesk(app: Hono<AppEnv>) {
   );
   app.get(
     `${C}/:conversationId`,
-    mem(async (d, me, c) =>
-      c.json({
-        conversation: desk.toDeskConversation(
-          await desk.deskConversationById(d.db, me.workspaceId, param(c, "conversationId")),
-        ),
-      }),
-    ),
+    mem(async (d, me, c) => {
+      const row = await desk.deskConversationById(d.db, me.workspaceId, param(c, "conversationId"));
+      return c.json({
+        conversation: {
+          ...desk.toDeskConversation(row),
+          runtime: await deskConversationRuntime(d.db, me, row),
+        },
+      });
+    }),
   );
   app.patch(
     `${C}/:conversationId`,

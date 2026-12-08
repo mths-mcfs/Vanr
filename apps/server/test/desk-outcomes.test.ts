@@ -1,0 +1,285 @@
+// The desk runtime's outcomes as the workspace acts on them (desk.ts), through the real bus and routes on PGlite: a
+// handoff queues a decision, a process request starts the intake process, and a conversation's read says where it
+// stands (its sector, why auto-reply stopped, its open handoff and its latest run) to whoever may see each part.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { ProcessLaunchInput, ProcessLaunchPort } from "@vanr/contract";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import { and, eq } from "drizzle-orm";
+import { deskOutcomes } from "../src/desk";
+import { toBusEvent } from "../src/events/bus";
+import { bindDeskRuntime, resetDeskRuntimeForTest } from "../src/integrations/desk-compiler";
+import type { RunningServer } from "../src/server";
+import { type ScriptedDesk, scriptedDesk } from "./desk-kit";
+import { deskWorld } from "./desk-runtime-scenarios";
+import { SERVER_TEST_MS, settle, startTestServer, waitFor } from "./harness";
+import { call } from "./route-calls";
+import type { Person } from "./seed";
+
+const { decisionItems, domainEvents, processes, processRuns, processVersions, sectors } = schema;
+
+const okFetch: typeof fetch = Object.assign(async () => Response.json({ ok: true }), {
+  preconnect: () => {},
+});
+
+let server: RunningServer;
+let model: ScriptedDesk;
+
+beforeAll(async () => {
+  server = await startTestServer({
+    fetchExternal: okFetch,
+    env: { ALLOW_PRIVATE_NETWORKS: "true", ALLOW_PLAINTEXT_INTEGRATIONS: "true" },
+  });
+  model = scriptedDesk();
+  bindDeskRuntime(server.deps, { model: model.port });
+}, SERVER_TEST_MS);
+afterAll(async () => {
+  resetDeskRuntimeForTest(server.deps);
+  await server.stop();
+}, SERVER_TEST_MS);
+
+type World = Awaited<ReturnType<typeof deskWorld>>;
+
+/** Publishes the world's intake process: one step that waits an hour, so the run stays live. */
+async function publishIntake(world: World) {
+  const { db } = server.deps;
+  await db.insert(processVersions).values({
+    id: newId("pver"),
+    workspaceId: world.workspaceId,
+    processId: world.intakeId,
+    n: 1,
+    spec: {
+      version: 1,
+      name: "Trial signup",
+      triggers: [{ kind: "manual" }],
+      entry: "wait",
+      steps: [{ id: "wait", title: "Wait", kind: "wait_duration", config: { durationMs: 3_600_000 } }],
+      edges: [],
+    },
+    specHash: "0",
+    author: { type: "person", id: world.admin.user.id },
+  });
+  await db.update(processes).set({ version: 1 }).where(eq(processes.id, world.intakeId));
+}
+
+const handoffs = (world: World, cid: string) =>
+  server.deps.db
+    .select()
+    .from(decisionItems)
+    .where(
+      and(
+        eq(decisionItems.workspaceId, world.workspaceId),
+        eq(decisionItems.kind, "desk_handoff"),
+        eq(decisionItems.subjectId, cid),
+      ),
+    );
+const runsOf = (world: World) =>
+  server.deps.db.select().from(processRuns).where(eq(processRuns.processId, world.intakeId));
+const conversation = async (world: World, who: Person, cid: string) => {
+  const res = await call(who, "GET", `${world.w}/desk/conversations/${cid}`);
+  expect(res.status).toBe(200);
+  return res.body.conversation;
+};
+const eventOf = async (world: World, type: string) => {
+  const [row] = await world.events(type);
+  if (!row) throw new Error(`no ${type}`);
+  return toBusEvent(row);
+};
+const launches: ProcessLaunchInput[] = [];
+const recorder: ProcessLaunchPort = {
+  async launch(input) {
+    launches.push(input);
+    return { ok: false, reason: "not_found" };
+  },
+};
+
+describe("desk outcomes", () => {
+  test(
+    "a handoff queues one desk_handoff decision in the sector, shown on the conversation to whoever sees the sector",
+    async () => {
+      const world = await deskWorld(server, model);
+      const res = await world.post(
+        `[[handoff:customer_request:Wants a human]] [[reply:One moment ${world.tag}]]`,
+      );
+      const cid = res.body.conversationId as string;
+      await settle(server);
+      await waitFor(async () => (await handoffs(world, cid)).length > 0);
+      const [item] = await handoffs(world, cid);
+      const event = await eventOf(world, "desk.handoff_requested");
+      expect(item).toMatchObject({
+        status: "pending",
+        sectorId: world.sectorId,
+        subjectKind: "desk_conversation",
+        summary: "Wants a human",
+        payload: {
+          bridgeId: world.bridgeId,
+          conversationId: cid,
+          sectorId: world.sectorId,
+          reason: "customer_request",
+          eventId: event.id,
+        },
+      });
+
+      const open = await call(world.admin, "GET", `${world.w}/decisions?status=open&kind=desk_handoff`);
+      expect(open.body.decisions.map((d: { id: string }) => d.id)).toContain(item?.id);
+      expect((await conversation(world, world.admin, cid)).runtime).toEqual({
+        sectorId: world.sectorId,
+        sectorName: "Sales",
+        autoReplyStop: null,
+        handoffDecisionId: item?.id,
+        processRun: null,
+      });
+      // A member outside the sector learns why the bridge stopped, never the sector's queue.
+      expect((await conversation(world, world.member, cid)).runtime).toMatchObject({
+        sectorName: "Sales",
+        handoffDecisionId: null,
+      });
+
+      // Redelivered, the event queues nothing more, open or resolved.
+      const sub = deskOutcomes(server.deps, recorder);
+      await sub.handle(event);
+      expect(await handoffs(world, cid)).toHaveLength(1);
+      await server.deps.db
+        .update(decisionItems)
+        .set({ status: "resolved" })
+        .where(eq(decisionItems.id, item?.id ?? ""));
+      await sub.handle(event);
+      expect(await handoffs(world, cid)).toHaveLength(1);
+      expect((await conversation(world, world.admin, cid)).runtime.handoffDecisionId).toBeNull();
+
+      // An event the runtime didn't write (another source, or an actor) does nothing.
+      await sub.handle({ ...event, id: newId("dev"), source: "routine" });
+      await sub.handle({ ...event, id: newId("dev"), actor: { type: "person", id: world.admin.user.id } });
+      expect(await handoffs(world, cid)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a process request starts the bound intake process once, with trigger desk, and the conversation keeps its run after a rebind",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      const res = await world.post(`[[process:Wants a trial]] [[reply:Starting ${world.tag}]]`);
+      const cid = res.body.conversationId as string;
+      await settle(server);
+      await waitFor(async () => (await runsOf(world)).length > 0);
+      const event = await eventOf(world, "desk.process_requested");
+      const [run] = await runsOf(world);
+      expect(run).toMatchObject({
+        trigger: "desk",
+        sectorId: world.sectorId,
+        sourceEventId: event.id,
+        dedupeKey: `desk:${event.id}`,
+        input: {
+          conversationId: cid,
+          bridgeId: world.bridgeId,
+          summary: "Wants a trial",
+          fields: { plan: "pro" },
+        },
+      });
+      const listed = await call(world.admin, "GET", `${world.w}/processes/${world.intakeId}/runs`);
+      expect(listed.body.runs.map((r: { id: string; trigger: string }) => [r.id, r.trigger])).toEqual([
+        [run?.id, "desk"],
+      ]);
+      expect((await conversation(world, world.admin, cid)).runtime.processRun).toEqual({
+        id: run?.id,
+        processId: world.intakeId,
+        processName: "Trial signup",
+        status: run?.status,
+      });
+      expect((await conversation(world, world.member, cid)).runtime.processRun).toBeNull();
+
+      // The motor's dedupe key holds a redelivery to one run.
+      const sub = deskOutcomes(server.deps, recorder);
+      launches.length = 0;
+      await sub.handle(event);
+      expect(launches.map((l) => [l.trigger, l.dedupeKey, l.sourceEventId, l.untrusted])).toEqual([
+        ["desk", `desk:${event.id}`, event.id, true],
+      ]);
+
+      // Unbound since, the bridge starts nothing more, and the conversation still shows its run and why it stopped.
+      expect((await world.patch({ sectorId: null })).status).toBe(200);
+      launches.length = 0;
+      await sub.handle(event);
+      expect(launches).toEqual([]);
+      const after = (await conversation(world, world.admin, cid)).runtime;
+      expect([after.sectorId, after.autoReplyStop, after.processRun?.id]).toEqual([
+        null,
+        "no_sector",
+        run?.id,
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a paused or archived sector reads as stopped, with its name, and a run a routine started on the conversation's event counts",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      const res = await world.post(`[[reply:Hello ${world.tag}]]`);
+      const cid = res.body.conversationId as string;
+      await settle(server);
+      const sourceEventId = newId("dev");
+      await server.deps.db.insert(domainEvents).values({
+        id: sourceEventId,
+        workspaceId: world.workspaceId,
+        type: "desk.lead_captured",
+        subjectKind: "desk_conversation",
+        subjectId: cid,
+        payload: {},
+      });
+      const runId = newId("prun");
+      await server.deps.db.insert(processRuns).values({
+        id: runId,
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        processId: world.intakeId,
+        version: 1,
+        status: "succeeded",
+        trigger: "event",
+        sourceEventId,
+        workflowId: `proc:${runId}`,
+      });
+
+      await server.deps.db
+        .update(sectors)
+        .set({ status: "paused", pausedAt: new Date() })
+        .where(eq(sectors.id, world.sectorId));
+      const paused = (await conversation(world, world.member, cid)).runtime;
+      expect([paused.sectorName, paused.autoReplyStop]).toEqual(["Sales", "sector_paused"]);
+      expect((await conversation(world, world.admin, cid)).runtime.processRun).toMatchObject({
+        id: runId,
+        status: "succeeded",
+      });
+
+      await server.deps.db
+        .update(sectors)
+        .set({ archivedAt: new Date() })
+        .where(eq(sectors.id, world.sectorId));
+      const archived = (await conversation(world, world.member, cid)).runtime;
+      expect([archived.sectorId, archived.sectorName, archived.autoReplyStop]).toEqual([
+        world.sectorId,
+        "Sales",
+        "sector_archived",
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a bridge change made against an older version is refused, so a stale dialog can't put back a removed grant",
+    async () => {
+      const world = await deskWorld(server, model);
+      const version = (await world.bridgeRow())?.version ?? 0;
+      expect((await world.patch({ deskConfig: { debounceMs: 2_000 } })).status).toBe(200);
+      const stale = await world.patch({ deskConfig: { debounceMs: 3_000 }, expectedVersion: version });
+      expect([stale.status, stale.body.error?.code]).toEqual([409, "version.stale"]);
+      expect((await world.bridgeRow())?.deskConfig).toMatchObject({ debounceMs: 2_000 });
+      const fresh = await world.patch({ deskConfig: { debounceMs: 3_000 }, expectedVersion: version + 1 });
+      expect([fresh.status, fresh.body.bridge?.version]).toEqual([200, version + 2]);
+    },
+    SERVER_TEST_MS,
+  );
+});

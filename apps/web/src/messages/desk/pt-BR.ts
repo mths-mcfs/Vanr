@@ -179,6 +179,12 @@ export default {
     "De onde esta ponte tira as respostas e o que ela pode usar quando responde sozinha. Ela nunca vê as ferramentas internas do workspace.",
   "deskRuntime.save": "Salvar configurações",
   "deskRuntime.saved": "Configurações de atendimento salvas.",
+  "deskRuntime.savedEditing": "Salvo. O que você mudou enquanto salvava continua aberto.",
+  "deskRuntime.stale.title": "Outra pessoa mudou esta ponte",
+  "deskRuntime.stale.body":
+    "Outro admin salvou depois que você abriu estas configurações. Suas mudanças continuam aqui; confira com as configurações atuais e salve de novo.",
+  "deskRuntime.stale.review": "Ver as configurações atuais",
+  "deskRuntime.stale.saveBlocked": "Confira as configurações atuais antes de salvar.",
   "deskRuntime.unbound.title": "Sem setor vinculado",
   "deskRuntime.unbound.body":
     "A resposta automática fica pausada até a ponte atender por um setor. O time continua respondendo à mão.",
@@ -194,6 +200,17 @@ export default {
   "deskRuntime.intake.hint": "Opcional. O único processo que uma conversa nova pode iniciar.",
   "deskRuntime.intake.needsSector": "Escolha um setor antes.",
   "deskRuntime.intake.none": "Nenhum processo de entrada",
+  "deskRuntime.intake.inactiveOption": "{name} ({status})",
+  "deskRuntime.intake.inactiveNotice":
+    "{name} está {status}, então a ponte não consegue iniciá-lo. Escolha um processo ativo.",
+  "deskRuntime.intake.missing": "Processo desconhecido",
+  "deskRuntime.intake.missingNotice":
+    "O processo de entrada vinculado não existe mais. Escolha um processo ativo.",
+  "deskRuntime.intake.failed":
+    "Não foi possível carregar os processos, então o processo de entrada não foi conferido.",
+  "deskRuntime.intake.status.draft": "em rascunho",
+  "deskRuntime.intake.status.paused": "pausado",
+  "deskRuntime.intake.status.archived": "arquivado",
   "deskRuntime.faq.section": "FAQ oficial",
   "deskRuntime.faq.lead":
     "As páginas de FAQ externo oficiais do setor, compiladas no que a ponte usa para responder.",
@@ -201,7 +218,8 @@ export default {
   "deskRuntime.faq.failed": "Não foi possível carregar o FAQ",
   "deskRuntime.faq.emptyTitle": "Ainda não há FAQ oficial",
   "deskRuntime.faq.emptyBody":
-    "Publique páginas de FAQ externo como oficiais na wiki. Até lá, a ponte passa as perguntas para uma pessoa.",
+    "Publique páginas de FAQ externo como oficiais na wiki. Até lá, a ponte responde só com o que as ferramentas dela encontram e passa as outras perguntas para uma pessoa.",
+  "deskRuntime.faq.fullText": "Texto compilado do FAQ",
   "deskRuntime.faq.summary": { one: "{count} página", other: "{count} páginas" },
   "deskRuntime.faq.compiled": "compilado {when}",
   "deskRuntime.faq.listLabel": "Páginas do FAQ",
@@ -222,23 +240,39 @@ export default {
   "deskRuntime.grants.section": "O que a ponte pode ler",
   "deskRuntime.grants.lead":
     "Libere só visualizações e colunas específicas de uma Base, e só os horários livres e ocupados de uma agenda.",
+  "deskRuntime.grants.reach":
+    "Ao responder, a ponte só lê uma Base que seja do setor vinculado ou liberada para ele, e só uma agenda cujo dono seja membro desse setor. O resto fica fechado.",
   "deskRuntime.grants.bases": "Bases",
   "deskRuntime.grants.basesNone": "Nenhuma Base liberada.",
   "deskRuntime.grants.base": "Base",
   "deskRuntime.grants.addBase": "Liberar uma Base",
   "deskRuntime.grants.remove": "Remover",
   "deskRuntime.grants.removeBase": "Remover {name}",
-  "deskRuntime.grants.baseFailed": "Não foi possível carregar esta Base.",
+  "deskRuntime.grants.baseFailed":
+    "Não foi possível carregar esta Base. Tente de novo, ou remova-a para salvar as outras mudanças.",
+  "deskRuntime.grants.retry": "Tentar de novo",
+  "deskRuntime.grants.staleView": "Visualização removida",
+  "deskRuntime.grants.staleColumn": "Coluna removida",
+  "deskRuntime.grants.derivedColumn": "{name} (calculada, não pode ser liberada)",
+  "deskRuntime.grants.removeItem": "Remover {name}",
+  "deskRuntime.grants.staleNotice":
+    "Algumas visualizações ou colunas liberadas não existem mais ou não podem mais ser liberadas. Remova-as para salvar.",
   "deskRuntime.grants.views": "Visualizações",
   "deskRuntime.grants.columns": "Colunas",
   "deskRuntime.grants.pickBoth": "Escolha pelo menos uma visualização e uma coluna.",
   "deskRuntime.grants.needsText": "Inclua uma coluna de texto para a ponte conseguir buscar nesta Base.",
+  "deskRuntime.grants.basesInvalid": "Corrija as Bases liberadas antes de salvar.",
   "deskRuntime.grants.baseIncomplete":
     "Cada Base liberada precisa de pelo menos uma visualização e uma coluna.",
   "deskRuntime.grants.calendars": "Disponibilidade da agenda",
   "deskRuntime.grants.calendarsHint":
     "A ponte vê só horários livres e ocupados, nunca os detalhes dos eventos.",
   "deskRuntime.grants.calendarsNone": "Nenhuma agenda externa conectada.",
+  "deskRuntime.grants.calendarOther": "Agenda de outra pessoa ou removida",
+  "deskRuntime.grants.calendarOtherHint":
+    "Não é uma das suas agendas ({id}). Desmarque para tirar a liberação.",
+  "deskRuntime.grants.calendarOutsideSector":
+    "Você não é membro de {sector}, então a ponte não consegue ler as suas agendas.",
   "deskRuntime.tuning.section": "Respostas e ferramentas",
   "deskRuntime.debounce.label": "Esperar antes de responder",
   "deskRuntime.debounce.hint": "As mensagens que chegam nesse intervalo são respondidas juntas.",
@@ -268,6 +302,8 @@ export default {
   "deskRuntime.toolNeeds.bases": "Libere uma Base para esta ferramenta funcionar.",
   "deskRuntime.toolNeeds.calendars": "Libere uma agenda para esta ferramenta funcionar.",
   "deskRuntime.toolNeeds.intake": "Escolha um processo de entrada para esta ferramenta funcionar.",
+  "deskRuntime.toolNeeds.intakeInactive":
+    "O processo de entrada não está ativo, então esta ferramenta não consegue iniciá-lo.",
   "deskRuntime.error.sectorId": "Não dá para vincular esse setor. Escolha um setor ativo.",
   "deskRuntime.error.intakeProcessId": "O processo de entrada precisa ser um dos processos ativos do setor.",
   "deskRuntime.error.outboundPersona":
@@ -277,7 +313,6 @@ export default {
   "chips.label": "Situação da conversa",
   "chips.handoff": "Passada para uma pessoa",
   "chips.process": "{name}: {status}",
-  "chips.processUnnamed": "Processo de entrada",
   "chips.run.queued": "na fila",
   "chips.run.running": "em andamento",
   "chips.run.waiting": "aguardando",
@@ -287,4 +322,6 @@ export default {
   "chips.run.canceled": "cancelado",
   "chips.sector": "Setor: {name}",
   "chips.unbound": "Sem setor · resposta automática pausada",
+  "chips.sectorPaused": "Setor pausado: {name} · resposta automática parada",
+  "chips.sectorArchived": "Setor arquivado: {name} · resposta automática parada",
 } satisfies TranslationOf<typeof en>;

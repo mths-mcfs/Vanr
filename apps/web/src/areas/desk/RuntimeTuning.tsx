@@ -29,8 +29,11 @@ export function RuntimeTuning({
 }: {
   debounceMs: number | null;
   tools: DeskTool[];
-  /** What is granted, so a tool switched on without it can say so. */
-  has: { bases: boolean; calendars: boolean; intake: boolean };
+  /**
+   * What is granted, so a tool switched on without it can say so. `intake`: an active intake process; one that
+   * isn't active (or couldn't be checked) is `intakeInactive`.
+   */
+  has: { bases: boolean; calendars: boolean; intake: boolean; intakeInactive: boolean };
   onDebounceChange: (ms: number | null) => void;
   onToolsChange: (next: DeskTool[]) => void;
 }) {
@@ -101,6 +104,7 @@ export function RuntimeTuning({
           const on = always || tools.includes(tool);
           const need = NEEDS[tool];
           const missing = on && need !== undefined && !has[need];
+          const needKey = need === "intake" && has.intakeInactive ? "intakeInactive" : need;
           return (
             <div key={tool} className="desk-grid">
               <UI.Switch
@@ -110,9 +114,9 @@ export function RuntimeTuning({
                 disabled={always}
                 onCheckedChange={(v) => onToolsChange(v ? [...tools, tool] : tools.filter((x) => x !== tool))}
               />
-              {missing && (
+              {missing && needKey && (
                 <p className="desk-tone desk-sm" data-tone="warn">
-                  {t(`deskRuntime.toolNeeds.${need}`)}
+                  {t(`deskRuntime.toolNeeds.${needKey}`)}
                 </p>
               )}
             </div>

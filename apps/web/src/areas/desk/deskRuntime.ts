@@ -102,7 +102,7 @@ export function problemsOf(f: DeskRuntimeForm): FormProblem[] {
   return out;
 }
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+export const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Only the binding fields that changed: the server re-checks every grant of a `deskConfig` it receives. */
 export function patchOf(b: T.DeskBridge, f: DeskRuntimeForm): T.UpdateDeskBridgeInput {
@@ -116,6 +116,62 @@ export function patchOf(b: T.DeskBridge, f: DeskRuntimeForm): T.UpdateDeskBridge
   return body;
 }
 
+/**
+ * The form moved onto a newer read of the bridge (another admin saved meanwhile): what this admin changed since
+ * `opened` stays, everything else takes the newer value, so an untouched grant someone removed stays removed.
+ */
+export function rebaseForm(opened: T.DeskBridge, live: T.DeskBridge, f: DeskRuntimeForm): DeskRuntimeForm {
+  const was = formOf(opened);
+  const now = formOf(live);
+  const pick = <K extends keyof DeskRuntimeForm>(k: K): DeskRuntimeForm[K] =>
+    same(f[k], was[k]) ? now[k] : f[k];
+  // The intake process goes with its sector: a sector this admin chose keeps the process they chose with it, and
+  // a process they chose stays only while the sector it belongs to is still the bridge's.
+  const mineSector = !same(f.sectorId, was.sectorId);
+  const mineIntake = !same(f.intakeProcessId, was.intakeProcessId) && now.sectorId === was.sectorId;
+  return {
+    sectorId: mineSector ? f.sectorId : now.sectorId,
+    intakeProcessId: mineSector || mineIntake ? f.intakeProcessId : now.intakeProcessId,
+    persona: pick("persona"),
+    bases: pick("bases"),
+    calendarIds: pick("calendarIds"),
+    debounceMs: pick("debounceMs"),
+    tools: pick("tools"),
+  };
+}
+
+/**
+ * Where a Base grant stands against the Base as it is now. The server refuses a `deskConfig` whose grant names a
+ * view or column the Base no longer has (or one now derived), or has no searchable column.
+ */
+export type BaseGrantStatus = "loading" | "failed" | "incomplete" | "stale" | "needs_text" | "ok";
+
+/** The granted ids the Base no longer offers: views gone, and columns gone or now derived. */
+export function staleOf(grant: T.DeskBaseGrant, base: T.Base | undefined) {
+  if (!base) return { viewIds: [], columns: [] };
+  const table = base.tables.find((tb) => tb.id === base.tableId);
+  const views = new Set(base.views.filter((v) => v.tableId === table?.id).map((v) => v.id));
+  const usable = new Set((table?.defs ?? []).filter((d) => !isDerivedColumn(d)).map((d) => d.id));
+  return {
+    viewIds: grant.viewIds.filter((id) => !views.has(id)),
+    columns: grant.columns.filter((id) => !usable.has(id)),
+  };
+}
+
+export function baseGrantStatus(
+  grant: T.DeskBaseGrant,
+  q: { base: T.Base | undefined; pending: boolean; failed: boolean },
+): BaseGrantStatus {
+  if (q.failed) return "failed";
+  if (q.pending || !q.base) return "loading";
+  const stale = staleOf(grant, q.base);
+  if (stale.viewIds.length || stale.columns.length) return "stale";
+  if (grant.viewIds.length === 0 || grant.columns.length === 0) return "incomplete";
+  const table = q.base.tables.find((tb) => tb.id === q.base?.tableId);
+  const searchable = (table?.defs ?? []).some((d) => isSearchableColumn(d) && grant.columns.includes(d.id));
+  return searchable ? "ok" : "needs_text";
+}
+
 export interface FaqEntry {
   title: string;
   snippet: string;
@@ -123,18 +179,49 @@ export interface FaqEntry {
 
 const SNIPPET_LEN = 140;
 
-/** The pages of a compiled FAQ: the compiler writes each as `## <title>` and its body. */
-export function faqEntries(text: string): FaqEntry[] {
-  return text
-    .split(/^## /m)
-    .slice(1)
-    .map((chunk) => {
-      const [head = "", ...rest] = chunk.split("\n");
-      const body = rest.join(" ").replace(/\s+/g, " ").trim();
-      return {
-        title: head.trim(),
-        snippet: body.length > SNIPPET_LEN ? `${body.slice(0, SNIPPET_LEN).trimEnd()}…` : body,
-      };
-    })
-    .filter((e) => e.title);
+const snippet = (body: string) => {
+  const flat = body.replace(/\s+/g, " ").trim();
+  return flat.length > SNIPPET_LEN ? `${flat.slice(0, SNIPPET_LEN).trimEnd()}…` : flat;
+};
+
+const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * The titles of the pages a sector's FAQ compiles, in the compiler's order (`compileExternalFaqPackage`): the
+ * official, unrestricted `faq_external` pages of the workspace, then the sector's, each by slug.
+ */
+export function faqTitles(pages: readonly T.WikiPageSummary[], sectorId: string): string[] {
+  return pages
+    .filter(
+      (p) =>
+        p.docKind === "faq_external" &&
+        p.docStatus === "official" &&
+        !p.restricted &&
+        (!p.sectorId || p.sectorId === sectorId),
+    )
+    .sort((a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug))
+    .map((p) => p.title);
+}
+
+/**
+ * The pages of a compiled FAQ, given their titles in order: the compiler writes each as `## <title>`, a blank
+ * line and its body, joined by blank lines. A page's own `##` subheadings stay in its body. Null when the text
+ * doesn't hold those pages in that order (then the preview shows the whole text).
+ */
+export function faqEntries(text: string, titles: readonly string[]): FaqEntry[] | null {
+  const heads = titles.map((title, i) => `${i === 0 ? "" : "\n\n"}## ${title}\n\n`);
+  const starts: number[] = [];
+  let at = 0;
+  for (const [i, head] of heads.entries()) {
+    const found = i === 0 ? (text.startsWith(head) ? 0 : -1) : text.indexOf(head, at);
+    if (found < 0) return null;
+    starts.push(found);
+    at = found + head.length;
+  }
+  return titles.map((title, i) => {
+    const from = (starts[i] ?? 0) + (heads[i]?.length ?? 0);
+    const to = starts[i + 1] ?? text.length;
+    // The last page's body runs to the end; an empty body leaves its trailing blank line before the next head.
+    return { title, snippet: snippet(text.slice(Math.min(from, to), to)) };
+  });
 }

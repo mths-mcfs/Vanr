@@ -1,8 +1,41 @@
 import { useApiQuery } from "@vanr/client/react";
+import type * as T from "@vanr/contract";
 import * as UI from "@vanr/ui";
 import { useMessages } from "../../i18n/react.tsx";
 
 const NONE = "__none__";
+
+/**
+ * Where the bound intake process stands. The runtime offers `trigger_sector_process` only for an active process,
+ * so a draft, paused, archived or vanished one never starts.
+ */
+export type IntakeState =
+  | { kind: "none" | "loading" | "failed" | "active" | "missing" }
+  | { kind: "inactive"; process: T.Process };
+
+/** The sector's processes a bridge may start (the active ones), and where the bound one stands. */
+export function useIntake(workspaceId: string, sectorId: string | null, intakeProcessId: string | null) {
+  const q = useApiQuery(
+    "listProcesses",
+    { workspaceId, query: { sectorId: sectorId ?? "" } },
+    { enabled: sectorId !== null },
+  );
+  const all = (q.data ?? []).filter((p) => p.sectorId === sectorId);
+  const bound = all.find((p) => p.id === intakeProcessId);
+  const state: IntakeState =
+    intakeProcessId === null
+      ? { kind: "none" }
+      : q.isError
+        ? { kind: "failed" }
+        : q.isPending
+          ? { kind: "loading" }
+          : !bound
+            ? { kind: "missing" }
+            : bound.status === "active"
+              ? { kind: "active" }
+              : { kind: "inactive", process: bound };
+  return { active: all.filter((p) => p.status === "active"), state };
+}
 
 /** The banner of a bridge with no sector: it never replies on its own until it has one (P4). */
 export function UnboundBanner() {
@@ -27,16 +60,24 @@ export function SectorBinding({
 }) {
   const t = useMessages("desk");
   const sectorsQuery = useApiQuery("listSectors", { workspaceId, query: {} });
-  const processesQuery = useApiQuery(
-    "listProcesses",
-    { workspaceId, query: { sectorId: sectorId ?? "" } },
-    { enabled: sectorId !== null },
-  );
+  const intake = useIntake(workspaceId, sectorId, intakeProcessId);
   const sectors = (sectorsQuery.data ?? []).filter((s) => s.archivedAt === null);
-  const processes = (processesQuery.data ?? []).filter(
-    (p) => p.sectorId === sectorId && p.status !== "archived",
-  );
   const bound = sectors.find((s) => s.id === sectorId);
+  const status = (p: T.Process) => (p.status === "active" ? "" : t(`deskRuntime.intake.status.${p.status}`));
+  const st = intake.state;
+  // The bound process stays visible (and selected) when it is not one the bridge may start, so the warning has a name.
+  const stuck =
+    st.kind === "inactive"
+      ? {
+          id: st.process.id,
+          label: t("deskRuntime.intake.inactiveOption", {
+            name: st.process.name,
+            status: status(st.process),
+          }),
+        }
+      : st.kind === "missing" && intakeProcessId
+        ? { id: intakeProcessId, label: t("deskRuntime.intake.missing") }
+        : null;
 
   return (
     <section className="desk-grid" aria-label={t("deskRuntime.sector.section")}>
@@ -73,13 +114,27 @@ export function SectorBinding({
           onValueChange={(v) => onChange({ sectorId, intakeProcessId: v === NONE ? null : v })}
         >
           <UI.SelectItem value={NONE}>{t("deskRuntime.intake.none")}</UI.SelectItem>
-          {processes.map((p) => (
+          {intake.active.map((p) => (
             <UI.SelectItem key={p.id} value={p.id}>
               {p.name}
             </UI.SelectItem>
           ))}
+          {stuck && (
+            <UI.SelectItem key={stuck.id} value={stuck.id} disabled>
+              {stuck.label}
+            </UI.SelectItem>
+          )}
         </UI.Select>
       </UI.Field>
+      {st.kind === "inactive" && (
+        <UI.Callout tone="warning">
+          {t("deskRuntime.intake.inactiveNotice", { name: st.process.name, status: status(st.process) })}
+        </UI.Callout>
+      )}
+      {st.kind === "missing" && (
+        <UI.Callout tone="warning">{t("deskRuntime.intake.missingNotice")}</UI.Callout>
+      )}
+      {st.kind === "failed" && <UI.Callout tone="warning">{t("deskRuntime.intake.failed")}</UI.Callout>}
     </section>
   );
 }
