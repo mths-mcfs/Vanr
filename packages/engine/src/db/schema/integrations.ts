@@ -2,6 +2,8 @@ import type { McpScope } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -13,6 +15,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { agents } from "./agents";
 import { createdAt, ts, updatedAt } from "./columns";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 const workspace = () =>
@@ -280,12 +283,25 @@ export const integrationUsage = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    agentId: text("agent_id").notNull(),
+    /** Null for a sector's own use (no agent): then `sectorId` is set and the quota counts per sector. */
+    agentId: text("agent_id"),
+    sectorId: text("sector_id"),
     resourceId: text("resource_id").notNull(),
     kind: text("kind", { enum: ["mail_send", "db_query"] }).notNull(),
     at: ts("at").notNull(),
   },
-  (t) => [index("integration_usage_idx").on(t.agentId, t.resourceId, t.kind, t.at)],
+  (t) => [
+    index("integration_usage_idx").on(t.agentId, t.resourceId, t.kind, t.at),
+    index("integration_usage_sector_idx")
+      .on(t.sectorId, t.resourceId, t.kind, t.at)
+      .where(sql`sector_id is not null`),
+    foreignKey({
+      name: "integration_usage_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("restrict"),
+    check("integration_usage_actor_chk", sql`${t.agentId} is not null or ${t.sectorId} is not null`),
+  ],
 );
 
 export interface S3ConfigRow {

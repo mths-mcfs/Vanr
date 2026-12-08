@@ -58,7 +58,7 @@ export function isAgents(entry: Entry): boolean {
 export function doerOf(entry: Entry): ActorRef | null {
   switch (entry.kind) {
     case "run":
-      return { type: "agent", id: entry.run.agentId };
+      return entry.run.agentId === null ? null : { type: "agent", id: entry.run.agentId };
     case "session":
       return { type: "agent", id: entry.session.agentId };
     case "due":

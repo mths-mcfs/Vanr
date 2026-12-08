@@ -13,6 +13,8 @@ export interface CreateSectorGrantBody {
   resourceKind: T.SectorGrantKind;
   resourceId: string;
   mode?: T.SectorGrantMode;
+  /** Limits on how the sector uses the resource (quotas, allowed operations). */
+  policy?: Record<string, unknown>;
 }
 
 export const sectors = {

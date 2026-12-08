@@ -554,6 +554,7 @@ describe("who may call each runner route", () => {
         at: server.deps.now(),
       });
       await server.deps.db.insert(schema.runnerSecrets).values({
+        id: newId("rsec"),
         agentId: t.lia.id,
         runnerId: paired.runnerId,
         name: "API_TOKEN",
@@ -1255,6 +1256,7 @@ describe("a secret delivered against a decline", () => {
         const agentPath = `${t.ws}/agents/${subject.id}`;
         const id = await request(t, subject.id, runner.runnerId);
         await server.deps.db.insert(schema.runnerSecrets).values({
+          id: newId("rsec"),
           agentId: subject.id,
           runnerId: runner.runnerId,
           name: "SAVED_TOKEN",

@@ -17,6 +17,7 @@ function sector(id: string, name: string, status: Sector["status"]): Sector {
     budgetPerMonthUsd: 200,
     createdAt: "2026-11-01T09:00:00.000Z",
     description: "",
+    executionProfile: {},
     pausedAt: status === "paused" ? "2026-11-10T09:00:00.000Z" : null,
     pausedReason: null,
     policy: {},

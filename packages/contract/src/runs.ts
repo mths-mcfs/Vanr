@@ -11,7 +11,8 @@ export type RunStatus =
 
 export interface Run {
   id: string;
-  agentId: string;
+  /** Null for a sector's own run (no agent). */
+  agentId: string | null;
   blockedRepo: string | null;
   /** Spend: null without view_usage (also the tokens). */
   cachedTokens: number | null;

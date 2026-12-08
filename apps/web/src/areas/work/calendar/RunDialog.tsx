@@ -80,8 +80,12 @@ export function RunDialog({
         <dl className="work-facts">
           <dt>{t("run.when")}</dt>
           <dd className={skipped ? "work-run--skipped" : undefined}>{when}</dd>
-          <dt>{t("run.agent")}</dt>
-          <dd>{actors.name({ type: "agent", id: run.agentId })}</dd>
+          {run.agentId !== null && (
+            <>
+              <dt>{t("run.agent")}</dt>
+              <dd>{actors.name({ type: "agent", id: run.agentId })}</dd>
+            </>
+          )}
           <dt>{t("run.where")}</dt>
           <dd>{t(`run.target.${run.target.kind}`)}</dd>
           <dt>{t("recur.cost")}</dt>

@@ -501,6 +501,8 @@ export const debates = pgTable(
     requesterUserId: text("requester_user_id"),
     leadUserId: text("lead_user_id"),
     agentIds: jsonb("agent_ids").$type<string[]>().notNull().default([]),
+    /** Sectors seated at a cross-sector debate: each argues from its own official policies and precedents. */
+    sectorIds: jsonb("sector_ids").$type<string[]>().notNull().default([]),
     userIds: jsonb("user_ids").$type<string[]>().notNull().default([]),
     /**
      * Speaking order in each round: agents and the people who took a speaker slot (the rest only comment).

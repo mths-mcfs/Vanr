@@ -13,7 +13,7 @@ type Open = (typeof OPEN_STATES)[number];
 const OPEN: ReadonlySet<string> = new Set(OPEN_STATES);
 
 /** The tone an agent's entries are drawn in, when the agent is known. */
-export type Tones = (agentId: string) => string | undefined;
+export type Tones = (agentId: string | null) => string | undefined;
 
 export function DayEntry({
   workspaceId,

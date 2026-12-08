@@ -1144,7 +1144,9 @@ export function SavedRunSteps({ workspaceId, runId }: { workspaceId: string; run
   return (
     <>
       <RunStepsView steps={steps} label={t("steps.label")} />
-      {browsed && <BrowserHistory workspaceId={workspaceId} agentId={run.data.run.agentId} runId={runId} />}
+      {browsed && run.data.run.agentId !== null && (
+        <BrowserHistory workspaceId={workspaceId} agentId={run.data.run.agentId} runId={runId} />
+      )}
     </>
   );
 }

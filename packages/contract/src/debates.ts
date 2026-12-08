@@ -6,9 +6,10 @@ export type DebateStatus = "canceled" | "done" | "open" | "stalled";
 
 export type DebateFormat = "decision" | "plan";
 
+/** `sector`: a sector seated at a cross-sector debate, arguing from its own official policies and precedents. */
 export interface DebateSpeaker {
   id: string;
-  type: "agent" | "person";
+  type: "agent" | "person" | "sector";
 }
 
 /** `standard`: the plain debate. `calibrated`: a different lens per agent in round 0 and calibrated confidence after. */
@@ -122,6 +123,8 @@ export interface Debate {
   roles: DebateRoleEntry[];
   round: number;
   roundLimit: number;
+  /** Sectors seated at a cross-sector debate. */
+  sectorIds?: string[];
   speakers: DebateSpeaker[];
   spendCapPercent: number | null;
   spendCapUsd: number | null;

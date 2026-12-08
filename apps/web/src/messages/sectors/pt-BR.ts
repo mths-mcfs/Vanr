@@ -115,7 +115,7 @@ export default {
   "delete.done": "{name} excluído",
   "delete.hasHistory.title": "Este setor tem histórico",
   "delete.hasHistory.body":
-    "Ele já rodou trabalho, gastou ou decidiu algo, então não pode ser excluído. Arquive-o para guardar esse histórico.",
+    "Ele já tem rotinas, rodou trabalho, gastou ou decidiu algo, então não pode ser excluído. Arquive-o para guardar esse histórico.",
 
   "processes.intro":
     "O trabalho repetível do setor, passo a passo. Novas execuções começam pela versão publicada.",
@@ -234,12 +234,13 @@ export default {
   "grants.kind.agent": "Agente",
   "grants.kind.connection": "Conector",
   "grants.kind.credential": "Credencial",
+  "grants.kind.data_source": "Fonte de dados",
   "grants.kind.database": "Base",
   "grants.kind.mail_connection": "Caixa de e-mail",
   "grants.kind.runner": "Runner",
   "grants.kind.runner_folder": "Pasta do runner",
 
-  "error.sector.has_history": "Este setor tem histórico, então não pode ser excluído. Arquive-o.",
+  "error.sector.has_history": "Este setor tem histórico ou rotinas, então não pode ser excluído. Arquive-o.",
   "error.sector.slug_taken": "Outro setor já usa este nome. Escolha outro.",
   "error.sector.archived": "Este setor está arquivado, então não aceita mais mudanças.",
   "error.sector.in_use": "Há trabalho deste setor rodando agora. Arquive-o ou tente de novo daqui a pouco.",

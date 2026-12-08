@@ -18,6 +18,7 @@ function sector(id: string, name: string, fields: Partial<Sector> = {}): Sector 
     budgetPerMonthUsd: 200,
     createdAt: "2026-11-01T09:00:00.000Z",
     description: "",
+    executionProfile: {},
     pausedAt: null,
     pausedReason: null,
     policy: {},

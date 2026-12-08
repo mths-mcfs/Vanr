@@ -134,7 +134,8 @@ function Details({
   const going = live !== undefined ? live.endedAt === null : run?.finishedAt === null;
   const now = useTicker(going, 1000);
 
-  if (agentId === undefined)
+  // Not loaded yet, or a sector's own run (no agent): the panel shows no agent's work.
+  if (agentId === undefined || agentId === null)
     return (
       <>
         <header className="run-panel__head">

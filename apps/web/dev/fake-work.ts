@@ -565,7 +565,7 @@ export class FakeWork {
         return issue === undefined || !this.sees(scope, issue) ? missing() : handler(scope, issue, params);
       });
     const me = (scope: Scope): T.ActorRef => ({ type: "person", id: scope.user.id });
-    const talks = (scope: Scope, agentId: string) =>
+    const talks = (scope: Scope, agentId: string | null) =>
       this.host
         .agents(scope.workspaceId, scope.user.id)
         .find((agent) => agent.id === agentId && agent.reachable);

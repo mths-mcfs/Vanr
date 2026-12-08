@@ -36,8 +36,8 @@ export const isFinished = (debate: Pick<Debate, "status">) =>
   debate.status === "done" || debate.status === "canceled";
 
 export type Directory = {
-  /** A person's or an agent's name; "Someone" while unknown. */
-  name: (actor: ActorRef) => string;
+  /** A person's or an agent's name; "Someone" while unknown (a sector seat, until sectors are listed here). */
+  name: (actor: ActorRef | DebateSpeaker) => string;
   people: readonly { id: string; name: string }[];
   /** The agents the signed-in person can seat: live and reachable by them. */
   seatable: readonly { id: string; name: string }[];

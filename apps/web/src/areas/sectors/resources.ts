@@ -1,7 +1,8 @@
 // What a sector can be granted, by kind, with the names the person knows them by. Each kind's list is
 // asked only while it is needed: for a grant on screen or the kind picked in the form. Only what the
 // server would grant is offered: no revoked credential or runner, the workspace's own connectors next to
-// the catalog's, and each folder a runner shares as `<runnerId>:<path>`, the id the server checks.
+// the catalog's, and each folder a runner shares as `<runnerId>:<path>`, the id the server checks. A data source
+// grant is only named here: the sector screens don't offer one yet.
 import { useApiQuery } from "@vanr/client/react";
 import type { SectorGrantKind, SectorGrantMode } from "@vanr/contract";
 
@@ -43,6 +44,7 @@ export function useResources(workspaceId: string, wanted: ReadonlySet<SectorGran
   const custom = useApiQuery("getConnectorCustom", args, on("connection"));
   const credentials = useApiQuery("listCredentials", args, on("credential"));
   const bases = useApiQuery("listBases", args, on("database"));
+  const dataSources = useApiQuery("listDatabases", args, on("data_source"));
   const mail = useApiQuery("listMailAccounts", args, on("mail_connection"));
   const runners = useApiQuery("listRunners", args, on("runner", "runner_folder"));
 
@@ -70,6 +72,7 @@ export function useResources(workspaceId: string, wanted: ReadonlySet<SectorGran
       name: each.label,
       live: each.revokedAt === null,
     })),
+    data_source: dataSources.data?.map((source) => ({ id: source.id, name: source.label, live: true })),
     database: bases.data?.map((base) => ({ id: base.id, name: base.title, live: true })),
     mail_connection: mail.data?.map((account) => ({
       id: account.id,

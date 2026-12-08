@@ -77,14 +77,16 @@ export const emailKey = (accountId: string, folder: string, uidValidity: number 
 
 async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
   const trigger = emailTrigger(triggersOf(row));
-  if (!trigger) return 0;
+  // An email routine reads through its agent's mailbox: one without an agent has none.
+  const agentId = row.agentId;
+  if (!trigger || !agentId) return 0;
   const [account] = await deps.db
     .select()
     .from(mailConnections)
     .where(and(eq(mailConnections.id, trigger.accountId), eq(mailConnections.workspaceId, row.workspaceId)));
   if (account?.status !== "active" || account.via !== "imap") return 0;
   // The routine acts as the agent: it only sees what the agent's mailbox allows.
-  const box = (await mailboxesOf(deps.db, row.agentId)).find((b) => b.accountId === account.id);
+  const box = (await mailboxesOf(deps.db, agentId)).find((b) => b.accountId === account.id);
   if (!box || box.level === "none") return 0;
   const { policy } = box;
   if (policy.folders.length > 0 && !policy.folders.includes(trigger.folder)) return 0;
@@ -92,7 +94,7 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
   const [agent] = await deps.db
     .select({ archivedAt: agents.archivedAt })
     .from(agents)
-    .where(eq(agents.id, row.agentId));
+    .where(eq(agents.id, agentId));
   if (!agent || agent.archivedAt) return 0;
 
   const found = await withImap(deps, account, async (imap) => {

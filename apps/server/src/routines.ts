@@ -514,7 +514,7 @@ export function draftOf(row: Pick<RoutineRow, "draft">): StoredDraft | null {
   return {
     name: String(d.name ?? ""),
     prompt: d.prompt,
-    agentId: String(d.agentId ?? ""),
+    agentId: typeof d.agentId === "string" && d.agentId !== "" ? d.agentId : null,
     target: target.data,
     triggers: triggers.data,
     policy: policyOf({ policy: (d.policy ?? {}) as Record<string, unknown> }),
@@ -823,17 +823,22 @@ async function fireChannel(
   // A process run has no conversation: the run follows the routine's own visibility.
   if (target.kind === "process") return null;
   if (target.kind === "channel" && !test) return target.channelId;
-  if (test || target.kind === "dm" || target.kind === "conversation" || target.kind === "channel") {
+  // Only a process routine runs without an agent, and it has no conversation (above).
+  const agentId = row.agentId;
+  if (
+    agentId &&
+    (test || target.kind === "dm" || target.kind === "conversation" || target.kind === "channel")
+  ) {
     const dm = {
       workspaceId: row.workspaceId,
       userId: test ? testerOf(row, fire?.params) : row.createdBy,
-      other: { type: "agent" as const, id: row.agentId },
+      other: { type: "agent" as const, id: agentId },
     };
     // An archived agent's fire fails (`agent_gone`): it keeps a DM that exists and doesn't open a new one.
     const [agent] = await db
       .select({ archivedAt: agents.archivedAt })
       .from(agents)
-      .where(eq(agents.id, row.agentId));
+      .where(eq(agents.id, agentId));
     return !open || !agent || agent.archivedAt ? existingDm(db, dm) : openDm(db, dm);
   }
   return null;
@@ -1589,7 +1594,7 @@ async function afterRun(
       userId: routine.createdBy,
       kind: "routine_alert",
       groupKey: `routine:${routine.id}`,
-      actor: { type: "agent", id: routine.agentId },
+      ...(routine.agentId ? { actor: { type: "agent" as const, id: routine.agentId } } : {}),
       source: { routineId: routine.id, label: routine.name },
       latest: {
         title: routine.name,
@@ -1608,7 +1613,7 @@ async function afterRun(
         userId: routine.createdBy,
         kind: "routine_report",
         groupKey: `routine:${routine.id}`,
-        actor: { type: "agent", id: routine.agentId },
+        ...(routine.agentId ? { actor: { type: "agent" as const, id: routine.agentId } } : {}),
         source: { routineId: routine.id, label: routine.name },
         latest: { title: routine.name, ...(run.summary ? { text: run.summary.slice(0, 160) } : {}) },
       },
@@ -1659,6 +1664,8 @@ async function alertFailure(
   const streak = await failureStreak(deps, routine.id);
   if (!paused && streak !== 1 && streak % 3 !== 0) return;
   const { db } = deps;
+  // The alert comes from the routine's agent: a sector's process routine has none to send it.
+  if (!routine.agentId) return;
   const [agent] = await db
     .select()
     .from(agents)
@@ -2285,10 +2292,13 @@ async function execute(
   const { db } = deps;
   // The column's type predates `data`; the row holds a whole `RoutineContext`.
   const context = (run.payload as RoutineContext | null) ?? undefined;
-  const [agent] = await db
-    .select()
-    .from(agents)
-    .where(and(eq(agents.id, row.agentId), isNull(agents.archivedAt)));
+  // Without an agent (a sector's process routine) there is nobody to run it yet: it fails as an archived one does.
+  const [agent] = row.agentId
+    ? await db
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, row.agentId), isNull(agents.archivedAt)))
+    : [];
   if (!agent) return fail("routines.run.agent_gone", "The agent was archived", "agent_gone");
   // A personal-plan agent only runs the routine of whoever paired its runner (before posting the request).
   const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;

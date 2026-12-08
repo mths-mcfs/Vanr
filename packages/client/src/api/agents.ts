@@ -69,6 +69,8 @@ export const agents = {
   listAgents: e("GET", "/api/v1/workspaces/:workspaceId/agents", s.field("agents", s.array(C.Agent))),
   getTeam: e("GET", "/api/v1/workspaces/:workspaceId/team", C.Team),
   createAgent: e("POST", "/api/v1/workspaces/:workspaceId/agents", C.Agent).body<CreateAgentBody>(),
+  /** The workspace's principal agent (comes before `getAgent`: `principal` is not an agent id). */
+  getPrincipalAgent: e("GET", "/api/v1/workspaces/:workspaceId/agents/principal", C.AgentDetail),
   getAgent: e("GET", "/api/v1/workspaces/:workspaceId/agents/:agentId", C.AgentDetail),
   updateAgent: e("PATCH", "/api/v1/workspaces/:workspaceId/agents/:agentId", C.Agent).body<UpdateAgentBody>(),
   deleteAgent: e("DELETE", "/api/v1/workspaces/:workspaceId/agents/:agentId", NOTHING),

@@ -818,6 +818,9 @@ export function registerRunners(app: Hono<AppEnv>) {
     isAuthorized: boolean;
   }> => {
     const run = await readableRun(me.workspaceId, me.userId, runId, deps.db);
+    // The terminal is an agent's runner session: a sector's own run (no agent) has none.
+    const agentId = run.agentId;
+    if (!agentId) throw notFound("Run not found");
     const nowMs = deps.now().getTime();
     const session = deps.runners.getTerminalStatus(me.workspaceId, run.id, nowMs);
     const live = deps.runtime.liveInfo(run.id);
@@ -847,11 +850,11 @@ export function registerRunners(app: Hono<AppEnv>) {
     const [agentRow] = await deps.db
       .select({ archivedAt: agents.archivedAt })
       .from(agents)
-      .where(and(eq(agents.id, run.agentId), eq(agents.workspaceId, me.workspaceId)));
+      .where(and(eq(agents.id, agentId), eq(agents.workspaceId, me.workspaceId)));
     const agentArchived = !agentRow || agentRow.archivedAt !== null;
     return {
       runId: run.id,
-      agentId: run.agentId,
+      agentId,
       agentArchived,
       session,
       isAuthorized: isOperator && runnerAllowed,

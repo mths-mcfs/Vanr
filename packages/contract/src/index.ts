@@ -548,6 +548,9 @@ export {
 export type { AgentSecret, SecretBox, SecretBrowserBinding, SecretRequest, SecretTarget } from "./secrets.ts";
 export type {
   Sector,
+  SectorBrowserPolicy,
+  SectorCommandPolicy,
+  SectorExecutionProfile,
   SectorGrant,
   SectorGrantKind,
   SectorGrantMode,

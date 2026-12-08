@@ -304,6 +304,11 @@
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/messages/:messageId/reactions"
     },
+    {
+      "name": "createPrincipalThread",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/agents/principal/threads"
+    },
     { "name": "createProcess", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/processes" },
     {
       "name": "createProcessDraft",
@@ -737,6 +742,11 @@
     },
     { "name": "getOverview", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/overview" },
     { "name": "getPeople", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/people" },
+    {
+      "name": "getPrincipalAgent",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/agents/principal"
+    },
     { "name": "getProcess", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/processes/:processId" },
     {
       "name": "getProcessRun",
@@ -1057,6 +1067,11 @@
       "path": "/api/v1/workspaces/:workspaceId/notifications/counts"
     },
     { "name": "listNotifications", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/notifications" },
+    {
+      "name": "listPrincipalThreads",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/agents/principal/threads"
+    },
     {
       "name": "listProcessRunSteps",
       "verb": "GET",

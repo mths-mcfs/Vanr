@@ -391,6 +391,7 @@ describe("the writes an archived agent still takes", () => {
       const base = `${t.w}/agents/${t.lia.id}`;
       const pending = await intervention(t, runner, { targetUserId: t.ana.user.id });
       await server.deps.db.insert(schema.runnerSecrets).values({
+        id: newId("rsec"),
         workspaceId: t.workspaceId,
         agentId: t.lia.id,
         runnerId: runner,

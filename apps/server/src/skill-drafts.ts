@@ -8,7 +8,7 @@ import { z } from "zod";
 import { jsonFrom } from "./agent-lab";
 import { agentInWorkspace, requireActiveAgent } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { HttpError } from "./http";
+import { HttpError, notFound } from "./http";
 import { readableRun } from "./run-access";
 
 const { runEvents, channels } = schema;
@@ -99,6 +99,8 @@ export async function draftSkillFromRun(
 ): Promise<SkillDraft> {
   const run = await readableRun(me.workspaceId, me.userId, runId, deps.db);
   if (run.status !== "done") throw new HttpError(409, "skill_draft.run_not_done", "The run has not finished");
+  // A sector's own run has no agent to write the draft.
+  if (!run.agentId) throw notFound("Agent not found");
   const agent = await agentInWorkspace(deps.db, me.workspaceId, run.agentId);
   // The draft is written by the run's agent and spends from it: an archived agent doesn't answer anymore.
   requireActiveAgent(agent);

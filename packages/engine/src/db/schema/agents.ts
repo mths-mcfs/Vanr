@@ -103,9 +103,8 @@ export const runs = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    agentId: text("agent_id")
-      .notNull()
-      .references(() => agents.id, { onDelete: "cascade" }),
+    /** Null for a sector's own run (no agent): then `sectorId` is set. */
+    agentId: text("agent_id").references(() => agents.id, { onDelete: "cascade" }),
     channelId: text("channel_id"),
     /**
      * Run with no channel of its own, requested from inside a channel (agent-to-agent delegation): whoever
@@ -172,6 +171,8 @@ export const runs = pgTable(
       foreignColumns: [processRuns.workspaceId, processRuns.sectorId, processRuns.id],
     }).onDelete("set null"),
     check("runs_process_run_sector_chk", sql`${t.processRunId} is null or ${t.sectorId} is not null`),
+    // Every run works for an agent or a sector.
+    check("runs_actor_chk", sql`${t.agentId} is not null or ${t.sectorId} is not null`),
   ],
 );
 

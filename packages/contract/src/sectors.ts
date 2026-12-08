@@ -1,14 +1,21 @@
 // Sectors: the parts of a workspace that own budgets, grants, local policies and processes.
 
+import type { BrowserLevel, SiteRule } from "./browser.ts";
+import type { CommandApprovalMode, CommandRule } from "./runners.ts";
+
 export type SectorStatus = "active" | "paused";
 
 export type SectorMemberRole = "lead" | "member";
 
-/** What a sector may be granted: a connector, a credential, a base, a mailbox, a runner or one of its folders, an agent. */
+/**
+ * What a sector may be granted: a connector, a credential, a base, an external data source, a mailbox, a runner or
+ * one of its folders, an agent.
+ */
 export type SectorGrantKind =
   | "agent"
   | "connection"
   | "credential"
+  | "data_source"
   | "database"
   | "mail_connection"
   | "runner"
@@ -16,12 +23,42 @@ export type SectorGrantKind =
 
 export type SectorGrantMode = "read" | "use" | "write";
 
+/** Which sites the sector's browser executions may read or act on. */
+export interface SectorBrowserPolicy {
+  /** Outside the list: strict blocks, balanced allows reading, free allows acting. */
+  level: BrowserLevel;
+  sites: SiteRule[];
+}
+
+/** When the sector's runner commands and file writes wait for a person. */
+export interface SectorCommandPolicy {
+  mode: CommandApprovalMode;
+  rules: CommandRule[];
+}
+
 /** The sector's local rules. */
 export interface SectorPolicy {
+  /** Browser rules of the sector's runner executions; missing means the runner's defaults. */
+  browser?: SectorBrowserPolicy;
+  /** Command approval of the sector's runner executions; missing means the runner's defaults. */
+  commands?: SectorCommandPolicy;
   /** Every runner execution of the sector runs sandboxed. */
   requireSandbox?: boolean;
   /** Secrets the sector's runner executions may read; missing means none. */
   secretAllowlist?: string[];
+}
+
+/**
+ * How the sector's own model calls run: model, effort, token cap, and the credential and runner they use (each one
+ * must be granted to the sector). Missing fields fall back to the workspace's defaults.
+ */
+export interface SectorExecutionProfile {
+  credentialId?: string | null;
+  effort?: "high" | "low" | "medium";
+  fastModel?: string;
+  maxTokens?: number;
+  model?: string;
+  runnerId?: string | null;
 }
 
 export interface Sector {
@@ -31,6 +68,7 @@ export interface Sector {
   budgetPerMonthUsd: number | null;
   createdAt: string;
   description: string;
+  executionProfile: SectorExecutionProfile;
   name: string;
   pausedAt: string | null;
   pausedReason: string | null;
@@ -52,6 +90,8 @@ export interface SectorGrant {
   createdAt: string;
   createdBy: string | null;
   mode: SectorGrantMode;
+  /** Limits on how the sector uses the resource (quotas, allowed operations). */
+  policy?: Record<string, unknown>;
   resourceId: string;
   resourceKind: SectorGrantKind;
   revokedAt: string | null;
@@ -61,6 +101,7 @@ export interface SectorGrant {
 export interface SectorInput {
   budgetPerMonthUsd?: number | null;
   description?: string;
+  executionProfile?: SectorExecutionProfile;
   name: string;
   policy?: SectorPolicy;
   slug?: string;
@@ -69,6 +110,7 @@ export interface SectorInput {
 export interface SectorPatch {
   budgetPerMonthUsd?: number | null;
   description?: string;
+  executionProfile?: SectorExecutionProfile;
   name?: string;
   policy?: SectorPolicy;
 }
