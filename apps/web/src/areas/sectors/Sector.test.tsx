@@ -266,7 +266,30 @@ describe("a sector's tabs", () => {
         "The sector's decisions are shown to its members and the workspace's admins.",
       ),
     ).toBeDefined();
-    expect(decisions.queryByText("Nothing waits on a person")).toBeNull();
+    expect(decisions.queryByText("Nothing waits on a person") === null).toBe(true);
+    expect(decisions.queryByText("Nothing settled yet.") === null).toBe(true);
+  });
+
+  test("decisions: revoking sector membership clears cached sector-only decisions", async () => {
+    const { server, sectors } = setup();
+    sectors.members.push({ sectorId: "sec_print", userId: "usr_tomas", role: "member", createdAt: "" });
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_tomas", server });
+    const tab = await openTab(app, "Decisions");
+    const pending = within(await tab.findByRole("list", { name: "Waiting on someone" }));
+    expect(pending.getByRole("article", { name: "Can we print on recycled card?" })).toBeDefined();
+
+    // Tomás is removed from the sector while Decisions is open.
+    sectors.members = sectors.members.filter(
+      (each) => !(each.sectorId === "sec_print" && each.userId === "usr_tomas"),
+    );
+    server.emit(WORKSPACE, { type: "sector.updated", sectorId: "sec_print" });
+    await waitFor(() =>
+      expect(tab.queryByRole("article", { name: "Can we print on recycled card?" }) === null).toBe(true),
+    );
+    expect(
+      await tab.findByText("The sector's decisions are shown to its members and the workspace's admins."),
+    ).toBeDefined();
+    expect(tab.queryByText("Nothing settled yet.") === null).toBe(true);
   });
 
   test("decisions: an outsider who owns an agent still sees its approval in the sector", async () => {

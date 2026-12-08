@@ -21,6 +21,7 @@ type Status = "open" | "closed";
 export function DecisionsTab({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
   const outside = access.known && !access.member;
+  const scope = outside ? "outside" : "member";
   return (
     <section className="sector-tab" aria-label={t("tab.decisions")}>
       <div className="sector-tab__head">
@@ -34,6 +35,7 @@ export function DecisionsTab({ workspaceId, sector, access }: SectorTabProps) {
         workspaceId={workspaceId}
         sectorId={sector.id}
         status="open"
+        scope={scope}
         label={t("decisions.pending")}
         empty={
           outside ? (
@@ -47,14 +49,20 @@ export function DecisionsTab({ workspaceId, sector, access }: SectorTabProps) {
         }
         row={(decision) => <PendingDecision workspaceId={workspaceId} decision={decision} />}
       />
-      <h3 className="sector-tab__title">{t("decisions.closed")}</h3>
-      <p className="sector-tab__note">{t("decisions.closed.order")}</p>
       <DecisionList
         workspaceId={workspaceId}
         sectorId={sector.id}
         status="closed"
+        scope={scope}
         label={t("decisions.closed")}
-        empty={<p className="sector-tab__note">{t("decisions.closed.empty")}</p>}
+        heading={
+          <>
+            <h3 className="sector-tab__title">{t("decisions.closed")}</h3>
+            <p className="sector-tab__note">{t("decisions.closed.order")}</p>
+          </>
+        }
+        hideHeadingWhenEmpty={outside}
+        empty={outside ? null : <p className="sector-tab__note">{t("decisions.closed.empty")}</p>}
         row={(decision) => <ClosedDecision workspaceId={workspaceId} decision={decision} />}
       />
     </section>
@@ -66,14 +74,21 @@ function DecisionList({
   workspaceId,
   sectorId,
   status,
+  scope,
   label,
+  heading,
+  hideHeadingWhenEmpty = false,
   empty,
   row,
 }: {
   workspaceId: string;
   sectorId: string;
   status: Status;
+  /** Separates member and outsider caches so revoking sector access immediately clears sector-only items. */
+  scope: "member" | "outside";
   label: string;
+  heading?: ReactNode;
+  hideHeadingWhenEmpty?: boolean;
   empty: ReactNode;
   row: (decision: DecisionItem) => ReactNode;
 }) {
@@ -82,7 +97,7 @@ function DecisionList({
   const client = useVanrClient();
   const query = { sectorId, status, limit: PAGE };
   const pages = useInfiniteQuery({
-    queryKey: [...queryKey(client, "listDecisions", { workspaceId, query }), "pages"],
+    queryKey: [...queryKey(client, "listDecisions", { workspaceId, query }), "pages", scope],
     queryFn: ({ pageParam, signal }) =>
       client.call(
         "listDecisions",
@@ -103,9 +118,13 @@ function DecisionList({
     >
       {(list) =>
         list.length === 0 ? (
-          empty
+          <>
+            {!hideHeadingWhenEmpty && heading}
+            {empty}
+          </>
         ) : (
           <>
+            {heading}
             <ul className="sector-rows" aria-label={label}>
               {list.map((decision) => (
                 <li key={decision.id}>{row(decision)}</li>

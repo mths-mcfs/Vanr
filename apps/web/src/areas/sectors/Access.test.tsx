@@ -305,4 +305,13 @@ describe("an archived sector's access", () => {
     expect(await grantForm.findByRole("combobox", { name: "Resource" })).toBeDefined();
     expect(grantForm.queryByRole("textbox", { name: "Resource" }) === null).toBe(true);
   });
+
+  test("when catalog connectors fail and custom connectors are empty, Resource stays a manual ID input", async () => {
+    const { app, server, tab } = await openAccess("usr_ana", () => {});
+    server.force("listConnectors", { kind: "error", status: 500, code: "internal" }, 4);
+    const grantForm = within(tab.getByRole("form", { name: "Grant" }));
+    await chooseOption(app, grantForm.getByRole("combobox", { name: "Kind" }), "Connector");
+    expect(await grantForm.findByRole("textbox", { name: "Resource" })).toBeDefined();
+    expect(grantForm.queryByRole("combobox", { name: "Resource" }) === null).toBe(true);
+  });
 });

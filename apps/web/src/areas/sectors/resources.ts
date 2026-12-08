@@ -46,25 +46,25 @@ export function useResources(workspaceId: string, wanted: ReadonlySet<SectorGran
   const mail = useApiQuery("listMailAccounts", args, on("mail_connection"));
   const runners = useApiQuery("listRunners", args, on("runner", "runner_folder"));
 
+  const catalog = connections.data?.map((each) => ({
+    id: each.id,
+    name: each.label || each.connector,
+    live: true,
+  }));
+  const customList = custom.data?.map((each) => ({
+    id: each.id,
+    name: each.label || each.serverUrl,
+    live: true,
+  }));
+  const combinedConnectors = [...(catalog ?? []), ...(customList ?? [])];
+  const connectorsReady =
+    (catalog !== undefined && customList !== undefined) ||
+    (((catalog !== undefined && custom.isError) || (customList !== undefined && connections.isError)) &&
+      combinedConnectors.length > 0);
+
   const lists: Record<SectorGrantKind, Known[] | undefined> = {
     agent: agents.data?.map((agent) => ({ id: agent.id, name: agent.name, live: agent.archivedAt === null })),
-    connection:
-      (connections.data === undefined && custom.data === undefined) ||
-      (connections.isPending && !custom.isError) ||
-      (custom.isPending && !connections.isError)
-        ? undefined
-        : [
-            ...(connections.data ?? []).map((each) => ({
-              id: each.id,
-              name: each.label || each.connector,
-              live: true,
-            })),
-            ...(custom.data ?? []).map((each) => ({
-              id: each.id,
-              name: each.label || each.serverUrl,
-              live: true,
-            })),
-          ],
+    connection: connectorsReady ? combinedConnectors : undefined,
     credential: credentials.data?.map((each) => ({
       id: each.id,
       name: each.label,
