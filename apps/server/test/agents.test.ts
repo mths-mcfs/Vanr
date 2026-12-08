@@ -758,6 +758,10 @@ describe("agent registry", () => {
       ).toBe(400);
       expect((await call(ana, "DELETE", `${creds}/${cred.id}?purge=true`)).status).toBe(204);
       expect((await ok<{ credentials: unknown[] }>(call(ana, "GET", creds))).credentials).toEqual([]);
+      // A payer that still names the purged key stops; it never falls back to the platform's key.
+      expect(await lookup({ ANTHROPIC_API_KEY: "sk-ant-platform" })(liaRow)).toEqual({
+        error: "no_credential",
+      });
     },
     SERVER_TEST_MS,
   );

@@ -107,6 +107,13 @@ describe("a sector's own model call", () => {
       await server.deps.db.delete(sectorGrants).where(eq(sectorGrants.id, read));
       const use = await w.grant("use");
       expect(await w.ask()).toMatchObject({ ok: true });
+      // A purged key (its row gone, the grant left) fails closed too, never onto the platform key.
+      const [key] = await server.deps.db
+        .delete(credentials)
+        .where(eq(credentials.id, w.credentialId))
+        .returning();
+      await refused();
+      if (key) await server.deps.db.insert(credentials).values(key);
       await server.deps.db
         .update(sectorGrants)
         .set({ revokedAt: new Date() })

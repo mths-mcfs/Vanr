@@ -147,6 +147,7 @@ const WRITES: Record<string, How> = {
   "members.ts ensurePrincipal: insert(agents)": {
     creates: "a workspace's Principal Agent, under lockPrincipal",
   },
+  "members.ts ensurePrincipal: insert(agentGrants)": { creates: "the new Principal Agent's built-in scopes" },
   "members.ts ensurePrincipal: update(agents)": {
     locked: "under lockPrincipal; only clears the flag of archived agents",
   },

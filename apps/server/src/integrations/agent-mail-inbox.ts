@@ -535,10 +535,11 @@ export async function deliverAgentMail(
   item: AgentMailItem,
 ): Promise<void> {
   const [agent] = await deps.db
-    .select({ archivedAt: agents.archivedAt })
+    .select({ archivedAt: agents.archivedAt, isPrimary: agents.isPrimary })
     .from(agents)
     .where(and(eq(agents.id, row.agentId), eq(agents.workspaceId, row.workspaceId)));
-  if (!agent || agent.archivedAt) throw new Error("The agent can no longer send email");
+  // The Principal Agent sends no email (S8), even one queued before it took the role.
+  if (!agent || agent.archivedAt || agent.isPrimary) throw new Error("The agent can no longer send email");
   const [box] = await deps.db
     .select()
     .from(agentMailInboxes)

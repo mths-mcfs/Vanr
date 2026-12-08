@@ -51,7 +51,7 @@ import {
   storeWhere,
 } from "../agent-memory";
 import type { AgentRow } from "../agents";
-import { agentCanPost, type ChannelRow } from "../channels";
+import { agentCanPost, type ChannelRow, canReadChannel } from "../channels";
 import type { AppDeps } from "../context";
 import { proposalTrail, publishProposal } from "../control";
 import { HttpError } from "../http";
@@ -1042,6 +1042,19 @@ async function channelByName(ctx: ToolContext, raw: string): Promise<ChannelRow>
       ),
     );
   if (!row) throw new ToolInputError(`No channel #${name}`);
+  // The Principal Agent posts for whoever asked: only where that person reads, checked again when it runs.
+  if (
+    ctx.agent.isPrimary &&
+    !(
+      ctx.personId &&
+      (await canReadChannel(ctx.deps.db, {
+        workspaceId: ctx.workspaceId,
+        userId: ctx.personId,
+        channelId: row.id,
+      }))
+    )
+  )
+    throw new ToolInputError(`No channel #${name}`);
   if (!(await agentCanPost(ctx.deps.db, row, ctx.agent.id)))
     throw new ToolInputError(`You are not in #${name}`);
   return row;

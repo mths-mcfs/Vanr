@@ -447,7 +447,7 @@ export async function toAgentDetail(
             eq(schema.approvals.status, "pending"),
             (await decidesFor(db, row, input.viewer))
               ? undefined
-              : sql`(${row.isPrimary ? sql`${schema.approvals.requesterUserId} is not distinct from ${input.viewer.userId} or ` : sql``}${schema.approvals.channelId} is null or ${schema.approvals.channelId} in ${readableChannelsSql({ workspaceId: row.workspaceId, userId: input.viewer.userId })})`,
+              : sql`(${row.isPrimary ? sql`${schema.approvals.requesterUserId} is not distinct from ${input.viewer.userId} or ` : sql``}(${schema.approvals.channelId} is null and ${input.viewer.seesAll ? sql`true` : sql`(${schema.approvals.sectorId} is null or ${schema.approvals.sectorId} in (select ${schema.sectorMembers.sectorId} from ${schema.sectorMembers} where ${schema.sectorMembers.userId} = ${input.viewer.userId}))`}) or ${schema.approvals.channelId} in ${readableChannelsSql({ workspaceId: row.workspaceId, userId: input.viewer.userId })})`,
           ),
         )
     ).length,

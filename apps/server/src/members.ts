@@ -9,6 +9,7 @@ import { type AgentRow, lockPrincipal } from "./agents";
 import { RECONNECT } from "./calendar-google";
 import { archiveOrphans, lockPrivateChannels } from "./channels";
 import { conflict, forbidden, HttpError, notFound } from "./http";
+import { BUILTIN_SCOPES } from "./integrations/catalog";
 
 const {
   members,
@@ -116,7 +117,7 @@ export const PRINCIPAL_NAME = "Principal";
  * archived rows) comes off first. It starts with no grants: the Principal Agent never holds connector access.
  */
 export async function ensurePrincipal(db: Db, workspaceId: string, ownerUserId: string): Promise<AgentRow> {
-  const { agents } = schema;
+  const { agents, agentGrants } = schema;
   return db.transaction(async (tx) => {
     await lockPrincipal(tx, workspaceId);
     const [current] = await tx
@@ -150,6 +151,10 @@ export async function ensurePrincipal(db: Db, workspaceId: string, ownerUserId: 
       })
       .returning();
     if (!created) throw new Error("principal insert returned nothing");
+    // Every built-in area of the workspace, no connector and no `*`.
+    await tx
+      .insert(agentGrants)
+      .values(BUILTIN_SCOPES.map((s) => ({ agentId: id, workspaceId, connectionId: "", scope: s.id })));
     await initialInstructions(
       tx,
       at,

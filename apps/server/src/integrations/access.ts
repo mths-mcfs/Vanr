@@ -68,7 +68,11 @@ export async function activeConnections(db: Db, workspaceId: string): Promise<Co
 
 /** An agent's own accounts. The Principal Agent has none it may use: it never acts through an account. */
 export async function agentConnections(db: Db, agentId: string): Promise<ConnectionRow[]> {
-  if (await isPrincipal(db, agentId)) return [];
+  return (await isPrincipal(db, agentId)) ? [] : ownedConnections(db, agentId);
+}
+
+/** Every live own account of the agent, the Principal Agent's included: what revoking its identity takes away. */
+export async function ownedConnections(db: Db, agentId: string): Promise<ConnectionRow[]> {
   return db
     .select()
     .from(connections)
@@ -105,7 +109,9 @@ export async function replaceGrants(
 ) {
   await db.transaction(async (tx) => {
     await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("no key update");
-    const current = await storedGrants(tx, agentId);
+    // The Principal Agent's list is the one `grantsOf` shows: a save of it drops `*` and its connector scopes.
+    const stored = await storedGrants(tx, agentId);
+    const current = (await isPrincipal(tx, agentId)) ? principalGrants(stored) : stored;
     if (expected !== undefined) checkVersion(expected, current);
     const list = typeof grants === "function" ? grants(current) : grants;
     const unique = new Map(list.map((g) => [`${g.connectionId}|${g.scope}`, g]));

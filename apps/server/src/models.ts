@@ -70,6 +70,8 @@ export function createProviderLookup(
     // A revoked credential stops the run: falling back to the platform key would spend the installation's
     // money on a workspace that turned its own key off.
     if (cred?.revokedAt) return { error: "no_credential" };
+    // A key named but gone (purged) stops it the same way.
+    if (agent.credentialId && !cred) return { error: "no_credential" };
     if (cred) {
       if (!runs(cred.provider)) return { error: "unsupported_provider" };
       const cacheKey = `${cred.id}:${cred.secret}`;

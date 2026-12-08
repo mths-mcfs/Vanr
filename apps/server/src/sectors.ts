@@ -263,12 +263,7 @@ async function nextProfile(
     throw forbidden("Only an admin sets a sector's credential and runner");
   const granted = async (kind: "credential" | "runner", id: string) => {
     const sector = access?.sector;
-    if (
-      sector &&
-      (await sectorUses(db, sector, kind, id)) &&
-      (await grantable(db, sector.workspaceId, kind, id))
-    )
-      return;
+    if (sector && (await sectorUses(db, sector, kind, id))) return;
     throw new HttpError(400, "sector.not_granted", `Grant the ${kind} to the sector for use first`, {
       field: `${kind}Id`,
     });
@@ -552,7 +547,9 @@ async function grantable(
       const [runner] = await db
         .select({ access: t.access })
         .from(t)
-        .where(and(eq(t.workspaceId, workspaceId), eq(t.id, runnerId), isNull(t.revokedAt)));
+        .where(
+          and(eq(t.workspaceId, workspaceId), eq(t.id, runnerId), isNull(t.revokedAt), isNull(t.removedAt)),
+        );
       if (!runner) return false;
       return kind === "runner" || runner.access.folders.some((f) => f.path === id.slice(at + 1));
     }
@@ -675,7 +672,8 @@ export async function sectorUses(
       ),
     )
     .limit(1);
-  return row !== undefined;
+  // The grant outlives a purged key or a removed runner: the resource must still be live.
+  return row !== undefined && (await grantable(db, sector.workspaceId, kind, resourceId));
 }
 
 // ---- Budget port ----

@@ -296,7 +296,7 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     const id = newId("rn");
     await opened.db
       .insert(schema.runners)
-      .values({ id, workspaceId, name: "Box", tokenHash: "h", storeKey: "k", pairedByUserId: ana.id });
+      .values({ id, workspaceId, name: "Box", tokenHash: id, storeKey: "k", pairedByUserId: ana.id });
     return id;
   };
   const dataSource = async (workspaceId: string) => {
@@ -370,6 +370,16 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     const runnerGrant = grants.find((g) => g.resourceId === rn);
     await call(ana, "DELETE", `${path}/grants/${runnerGrant?.id}`);
     expect((await patch(ana, { runnerId: rn })).json.error.code).toBe("sector.not_granted");
+    // A removed runner is neither granted nor set (R4).
+    const gone = await runner(ws);
+    await call(ana, "POST", `${path}/grants`, { resourceKind: "runner", resourceId: gone });
+    await opened.db.update(schema.runners).set({ removedAt: at }).where(eq(schema.runners.id, gone));
+    expect((await patch(ana, { runnerId: gone })).json.error.code).toBe("sector.not_granted");
+    const removed = await runner(ws);
+    await opened.db.update(schema.runners).set({ removedAt: at }).where(eq(schema.runners.id, removed));
+    expect(
+      (await call(ana, "POST", `${path}/grants`, { resourceKind: "runner", resourceId: removed })).status,
+    ).toBe(404);
     // Null clears.
     const cleared = await patch(ana, { credentialId: null, runnerId: null });
     expect(cleared.json.sector.executionProfile).toEqual({});
