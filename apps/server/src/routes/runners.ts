@@ -18,8 +18,8 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { lockActiveAgent } from "../agent-memory";
 import { agentInWorkspace, requireActiveAgent, requireAgentEditor } from "../agents";
-import { type AppDeps, type AppEnv, requireUser } from "../context";
-import { conflict, forbidden, HttpError, notFound, param, readJson } from "../http";
+import { type AppDeps, type AppEnv, requireUser, type WorkspaceMember } from "../context";
+import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
 import { readableRun } from "../run-access";
 import { commandPolicyInput, storedPolicy, workspaceRequiresApproval } from "../runners/approval";
@@ -56,7 +56,9 @@ import {
   toRunner,
   toRunners,
 } from "../runners/runners";
+import { inScope } from "../runners/sector-scope";
 import { latestManifest } from "../runners/update";
+import { type SectorAccess, sectorAccess, sectorIn } from "../sectors";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
 const {
@@ -79,6 +81,30 @@ const notClosed = (how: "paused" | "deleted") =>
     "sandbox.not_closed",
     `Saved, but the cloud machine could not be ${how}. Try again in a moment.`,
   );
+/**
+ * What the member may do on a sector, or null when its runner rows aren't theirs to see: a sector of another
+ * workspace, or one they are not a member of (an admin is a member of every sector).
+ */
+export async function sectorOfMember(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  sectorId: string,
+): Promise<SectorAccess | null> {
+  if (!(await sectorIn(deps.db, me.workspaceId, sectorId))) return null;
+  const access = await sectorAccess(deps.db, me, sectorId);
+  return access.member ? access : null;
+}
+
+/** `?sectorId=` on a runner list: that sector's rows, or the agent's own (outside any sector) when missing. */
+export const sectorQuery = z.object({ sectorId: z.string().min(1).max(64).optional() });
+
+/** The scope a list reads: the sector the caller may see (404 otherwise), or null for the agent's own rows. */
+export async function listScope(deps: AppDeps, me: WorkspaceMember, sectorId: string | undefined) {
+  if (sectorId === undefined) return null;
+  if (!(await sectorOfMember(deps, me, sectorId))) throw notFound("Sector not found");
+  return sectorId;
+}
+
 export function runnerError(err: unknown): never {
   if (err instanceof RunnerCallError) {
     if (err.code === "offline") throw offline();
@@ -702,12 +728,14 @@ export function registerRunners(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
+    const sectorId = await listScope(deps, me, readQuery(c, sectorQuery).sectorId);
     const rows = await deps.db
       .select()
       .from(networkRequests)
       .where(
         and(
           eq(networkRequests.agentId, agent.id),
+          inScope(networkRequests.sectorId, sectorId),
           inArray(networkRequests.status, ["pending", "allowed", "denied"]),
         ),
       )
@@ -730,7 +758,14 @@ export function registerRunners(app: Hono<AppEnv>) {
       );
     if (!row) throw notFound("Request not found");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId);
-    requireAgentEditor(me, agent);
+    if (row.sectorId === null) requireAgentEditor(me, agent);
+    else {
+      // A sector's domain opens the network to that sector's commands only: its lead (or an admin) decides, and a
+      // member of another sector doesn't see it.
+      const access = await sectorOfMember(deps, me, row.sectorId);
+      if (!access) throw notFound("Request not found");
+      if (!access.manage) throw forbidden("Only the sector's lead or an admin decides its domains");
+    }
     // Allowing opens the network to the agent; denying and removing only take it away, as on any archived agent.
     if (decision === "allowed") requireActiveAgent(agent);
     const updated = await decideNetwork(deps, row, decision, me.userId);

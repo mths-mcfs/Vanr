@@ -12,7 +12,7 @@ import {
 } from "@vanr/engine/browser-policy";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { type AgentRow, agentInWorkspace, requireActiveAgent, requireAgentEditor } from "../agents";
@@ -42,9 +42,15 @@ import {
   toSecretRequest,
 } from "../runners/requests";
 import { canManageRunner, canUseRunner, requireRunnerUse } from "../runners/runners";
+import {
+  type AuthorizedSectorScope,
+  authorizeSectorScope,
+  inScope,
+  removalSectorScope,
+} from "../runners/sector-scope";
 import { canTalkTo } from "../runtime/route";
 import { requireMember, WORKSPACE } from "../workspace-scope";
-import { runnerError } from "./runners";
+import { listScope, runnerError, sectorOfMember, sectorQuery } from "./runners";
 
 const {
   secretPrompts,
@@ -96,6 +102,9 @@ async function interventionIn(
     .from(browserInterventions)
     .where(and(eq(browserInterventions.id, id), eq(browserInterventions.workspaceId, me.workspaceId)));
   if (!row) throw notFound("Browser request not found");
+  // A sector's request belongs to the sector: who isn't its member doesn't see it.
+  if (row.sectorId !== null && !(await sectorOfMember(deps, me, row.sectorId)))
+    throw notFound("Browser request not found");
   const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId);
   if (!canTalkTo(await withPlanOwner(deps.db, agent), me.userId)) throw notFound("Browser request not found");
   if ((row.status === "pending" || row.status === "active") && row.expiresAt <= deps.now()) {
@@ -153,6 +162,9 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         and(eq(secretPrompts.id, param(c, "secretRequestId")), eq(secretPrompts.workspaceId, me.workspaceId)),
       );
     if (!row) throw notFound("Secret request not found");
+    // A sector's request belongs to the sector: who isn't its member neither answers nor finds it.
+    if (row.sectorId !== null && !(await sectorOfMember(deps, me, row.sectorId)))
+      throw notFound("Secret request not found");
     const authorized = deps.runners.authorization(row.runnerId, row.agentId);
     const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId);
     if (!canTalkTo(await withPlanOwner(deps.db, agent), me.userId))
@@ -172,6 +184,22 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
       throw secretClosed("expired");
     }
     if (!deps.runners.isOnline(row.runnerId)) throw runnerOffline();
+    // A sector's secret goes to that sector's vault on the runner (sealed with the sector), never to the agent's own:
+    // the agent must still be allowed to work for the sector there.
+    let sector: AuthorizedSectorScope | undefined;
+    if (row.sectorId !== null) {
+      const res = await authorizeSectorScope(deps.db, {
+        workspaceId: me.workspaceId,
+        sectorId: row.sectorId,
+        agentId: agent.id,
+        runnerId: row.runnerId,
+      });
+      if (!res.ok)
+        throw conflict("secret.sector_unavailable", "This secret's sector can't take it on this runner now", {
+          reason: res.reason,
+        });
+      sector = res.scope;
+    }
     // The database decides first: one statement takes the request out of `pending` (a decline, or another
     // attempt to deliver, that lost gets `secret.closed`), and the secret's row is written with it, so a secret on the
     // runner's disk always has its row. Only the winner sends the box to the runner.
@@ -258,7 +286,12 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
           browser: row.browser ?? null,
           box,
         },
-        { agent: { id: agent.id, handle: agent.handle }, timeoutMs: 20_000, authorized },
+        {
+          agent: { id: agent.id, handle: agent.handle },
+          timeoutMs: 20_000,
+          authorized,
+          ...(sector ? { sector } : {}),
+        },
       );
     } catch (err) {
       // The runner didn't store it: the request can be answered again. When the runner answered with an error
@@ -301,6 +334,9 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         and(eq(secretPrompts.id, param(c, "secretRequestId")), eq(secretPrompts.workspaceId, me.workspaceId)),
       );
     if (!row) throw notFound("Secret request not found");
+    // A sector's request belongs to the sector: who isn't its member neither answers nor finds it.
+    if (row.sectorId !== null && !(await sectorOfMember(deps, me, row.sectorId)))
+      throw notFound("Secret request not found");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId);
     if (!canTalkTo(await withPlanOwner(deps.db, agent), me.userId))
       throw notFound("Secret request not found");
@@ -316,14 +352,16 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     return c.json(toSecretRequest(next));
   });
 
+  /** The agent's own secrets, or one sector's with `?sectorId=` (only for that sector's members). */
   app.get(`${WORKSPACE}/agents/:agentId/secrets`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
+    const sectorId = await listScope(deps, me, readQuery(c, sectorQuery).sectorId);
     const rows = await deps.db
       .select()
       .from(runnerSecrets)
-      .where(eq(runnerSecrets.agentId, agent.id))
+      .where(and(eq(runnerSecrets.agentId, agent.id), inScope(runnerSecrets.sectorId, sectorId)))
       .orderBy(runnerSecrets.name);
     const secrets: AgentSecret[] = rows.map((r) => ({
       name: r.name,
@@ -340,29 +378,68 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
-    const { runnerId } = readQuery(c, z.object({ runnerId: z.string().min(1).max(64) }));
-    // The secret is keyed by its name on the agent and the runner.
+    const query = readQuery(c, z.object({ runnerId: z.string().min(1).max(64) }).extend(sectorQuery.shape));
+    const { runnerId } = query;
+    // The secret is keyed by its name on the agent, the runner and the scope: one sector's (`?sectorId=`), or the
+    // agent's own outside any sector. A delete never reaches another scope's row.
+    const sectorId = await listScope(deps, me, query.sectorId);
     const name = param(c, "secretId");
     const [runner] = await deps.db
       .select()
       .from(runners)
       .where(and(eq(runners.id, runnerId), eq(runners.workspaceId, me.workspaceId)));
-    // Who edits the agent deletes it; so does who paired the runner (it is their disk).
-    if (!isEditor(me, agent) && !(runner && canManageRunner(me, runner))) throw forbidden();
+    // Who edits the agent deletes it; so does who paired the runner (it is their disk); a sector's, also its lead.
+    const lead = sectorId !== null && (await sectorOfMember(deps, me, sectorId))?.manage === true;
+    if (!lead && !isEditor(me, agent) && !(runner && canManageRunner(me, runner))) throw forbidden();
     const key = and(
       eq(runnerSecrets.agentId, agent.id),
       eq(runnerSecrets.runnerId, runnerId),
       eq(runnerSecrets.name, name),
+      inScope(runnerSecrets.sectorId, sectorId),
     );
     const [row] = await deps.db.select().from(runnerSecrets).where(key);
     if (!row) throw notFound("Secret not found");
+    // The runner deletes a sector's secret only in that sector's vault. Without a scope it takes the name out of
+    // every vault of the agent, so the agent's own secret can't go while a sector keeps one with the same name.
+    const sector =
+      sectorId === null
+        ? undefined
+        : await removalSectorScope(deps.db, {
+            workspaceId: me.workspaceId,
+            sectorId,
+            agentId: agent.id,
+            runnerId,
+          });
+    if (sectorId === null) {
+      const [shared] = await deps.db
+        .select({ id: runnerSecrets.id })
+        .from(runnerSecrets)
+        .where(
+          and(
+            eq(runnerSecrets.agentId, agent.id),
+            eq(runnerSecrets.runnerId, runnerId),
+            eq(runnerSecrets.name, name),
+            isNotNull(runnerSecrets.sectorId),
+          ),
+        )
+        .limit(1);
+      if (shared)
+        throw conflict(
+          "secret.in_sectors",
+          "A sector has a secret with this name on this runner: delete the sector's first",
+        );
+    } else if (!sector) throw notFound("Secret not found");
     if (runner && !runner.removedAt) {
       await deps.runners
         .call(
           runnerId,
           "secret.remove",
           { name },
-          { agent: { id: agent.id, handle: agent.handle }, timeoutMs: 15_000 },
+          {
+            agent: { id: agent.id, handle: agent.handle },
+            timeoutMs: 15_000,
+            ...(sector ? { sector } : {}),
+          },
         )
         .catch((err) => {
           if (err instanceof RunnerCallError && err.code === "not_found") return;
@@ -522,13 +599,17 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     if (!(await canSeeLog(deps, me, agent))) throw forbidden();
     const q = readQuery(
       c,
-      z.object({
-        runId: z.string().max(64).optional(),
-        before: z.string().max(64).optional(),
-        limit: z.coerce.number().int().min(1).max(STEPS_PAGE_MAX).default(50),
-      }),
+      z
+        .object({
+          runId: z.string().max(64).optional(),
+          before: z.string().max(64).optional(),
+          limit: z.coerce.number().int().min(1).max(STEPS_PAGE_MAX).default(50),
+        })
+        .extend(sectorQuery.shape),
     );
-    const rows = await listSteps(deps.db, agent.id, q, me);
+    // The agent's own browser, or one sector's with `?sectorId=` (only for that sector's members).
+    const sectorId = await listScope(deps, me, q.sectorId);
+    const rows = await listSteps(deps.db, agent.id, { ...q, sectorId }, me);
     return c.json({ entries: rows.map(toBrowserLogEntry) });
   });
 
@@ -538,7 +619,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     if (!(await canSeeLog(deps, me, agent))) throw forbidden();
     const [row] = await deps.db
-      .select({ shotKey: browserLogEntries.shotKey })
+      .select({ shotKey: browserLogEntries.shotKey, sectorId: browserLogEntries.sectorId })
       .from(browserLogEntries)
       .where(
         and(
@@ -547,7 +628,9 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
           readableSteps(deps.db, me),
         ),
       );
-    const blob = row?.shotKey ? await deps.blobs.get(row.shotKey) : null;
+    // A sector's step shows only to that sector's members.
+    const hidden = row?.sectorId != null && !(await sectorOfMember(deps, me, row.sectorId));
+    const blob = row?.shotKey && !hidden ? await deps.blobs.get(row.shotKey) : null;
     if (!blob) throw notFound("No screenshot for this step");
     return c.body(blob.bytes as Uint8Array<ArrayBuffer>, 200, {
       "content-type": "image/jpeg",
@@ -559,6 +642,8 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
+    // The agent's own browser, or one sector's with `?sectorId=` (only for that sector's members).
+    const sectorId = await listScope(deps, me, readQuery(c, sectorQuery).sectorId);
     if (!canTalkTo(await withPlanOwner(deps.db, agent), me.userId)) return c.json({ intervention: null });
     const [row] = await deps.db
       .select()
@@ -566,6 +651,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
       .where(
         and(
           eq(browserInterventions.agentId, agent.id),
+          inScope(browserInterventions.sectorId, sectorId),
           inArray(browserInterventions.status, ["pending", "active"]),
         ),
       )
@@ -699,8 +785,9 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
           .from(runs)
           .where(and(eq(runs.id, runId), eq(runs.workspaceId, me.workspaceId), eq(runs.agentId, agent.id)))
       : [];
-    // At most one open intervention per agent: reading the open one and taking it (or opening a new one) is
-    // one step, under the agent's lock, so two people taking over at once leave one of them in control.
+    // At most one open intervention per agent on its own browser (the live view's; a sector's browser has its own
+    // requests): reading the open one and taking it (or opening a new one) is one step, under the agent's lock, so
+    // two people taking over at once leave one of them in control.
     const expired: InterventionRow[] = [];
     const outcome = await deps.db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`intervention:${agent.id}`}, 0))`);
@@ -730,6 +817,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
           .where(
             and(
               eq(browserInterventions.agentId, agent.id),
+              isNull(browserInterventions.sectorId),
               inArray(browserInterventions.status, ["pending", "active"]),
               lte(browserInterventions.expiresAt, deps.now()),
             ),
@@ -742,6 +830,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         .where(
           and(
             eq(browserInterventions.agentId, agent.id),
+            isNull(browserInterventions.sectorId),
             inArray(browserInterventions.status, ["pending", "active"]),
           ),
         );
@@ -813,8 +902,8 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
       ? await deps.db.select().from(runners).where(eq(runners.id, agent.environmentId))
       : [];
     if (runner) requireRunnerUse(me, runner);
-    // Only the interventions on a runner the person may use: one opened on another runner (after a move, or with
-    // no runner when this read) isn't theirs to end.
+    // Only the interventions of the agent's own browser (the one closed here) on a runner the person may use: one
+    // opened on another runner (after a move, or with no runner when this read) isn't theirs to end, nor a sector's.
     const open = (
       await deps.db
         .select({ id: browserInterventions.id, runner: runners })
@@ -823,6 +912,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         .where(
           and(
             eq(browserInterventions.agentId, agent.id),
+            isNull(browserInterventions.sectorId),
             inArray(browserInterventions.status, ["pending", "active"]),
           ),
         )
@@ -832,6 +922,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         status: "canceled",
         handledAt: deps.now(),
       });
+    // Unscoped, the runner closes the agent's own browser only: one open for a sector refuses it.
     if (runner && deps.runners.isOnline(runner.id))
       await deps.runners
         .call(

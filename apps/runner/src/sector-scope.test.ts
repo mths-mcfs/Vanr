@@ -336,17 +336,27 @@ function fakeBrowser(open: Principal | null, launching: Principal | null = null)
   return { browser, session, applied, handle };
 }
 
-test("the agent's browser answers only the scope that opened it; the person's and the server's control reach it", async () => {
+test("the agent's browser answers only the scope that opened it, a person's live view included", async () => {
   const { handle, applied } = fakeBrowser(inSector("sec_a"));
   expect(await handle("browser.inspect", inSector("sec_b"), { action: "click" })).toBe("not_allowed");
   expect(await handle("browser.open", agent, { url: "https://x.test", policy: {} })).toBe("not_allowed");
   expect(await handle("browser.policy", inSector("sec_b"), { policy: {} })).toBe("not_allowed");
   expect(await handle("live_view.stop", inSector("sec_b"), {})).toBe("not_allowed");
   expect(await handle("browser.close", inSector("sec_b"), { driver: "agent" })).toBe("not_allowed");
-  // Without a scope: the site rules and who drives, and the live view, reach the sector's browser.
-  expect(await handle("browser.policy", agent, { policy: { driver: "person" } })).toBe("went");
+  // Without a scope, nothing reaches the sector's browser: the agent's own site rules don't replace the sector's,
+  // a person closing the agent's own browser doesn't close it, and a live view neither watches, drives nor stops it.
+  const free = { driver: "person", level: "free", privateRanges: ["10.0.0.0/8"] };
+  expect(await handle("browser.policy", agent, { policy: free })).toBe("not_allowed");
+  expect(await handle("browser.close", agent, {})).toBe("not_allowed");
+  expect(await handle("live_view.start", agent, { policy: free, fps: 15 })).toBe("not_allowed");
+  expect(await handle("live_view.input", agent, { events: [{ type: "insertText", text: "x" }] })).toBe(
+    "not_allowed",
+  );
+  expect(await handle("live_view.stop", agent, {})).toBe("not_allowed");
+  expect(applied).toEqual([]);
+  // The sector's own rules still reach it.
+  expect(await handle("browser.policy", inSector("sec_a"), { policy: { driver: "person" } })).toBe("went");
   expect(applied).toEqual([{ driver: "person" }]);
-  expect(await handle("live_view.stop", agent, {})).toBe("went");
   // A browser still launching counts with the scope that launches it.
   const launching = fakeBrowser(null, inSector("sec_a"));
   expect(await launching.handle("browser.close", inSector("sec_b"), { driver: "agent" })).toBe("not_allowed");

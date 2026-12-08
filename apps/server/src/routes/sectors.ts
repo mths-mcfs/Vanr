@@ -3,12 +3,14 @@
 // the holds are for whoever may `view_usage` (admins), as with agents: anyone else reads the cap as null.
 import type { SectorExecutionProfile, SectorInput, SectorPatch, SectorPolicy } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { BROWSER_LEVELS, SITES_MAX, siteRule } from "@vanr/engine/browser-policy";
 import { findModel } from "@vanr/engine/models/catalog";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
 import { forbidden, param, readJson, readQuery } from "../http";
 import { sectorChanged } from "../realtime/signals";
+import { commandPolicyInput } from "../runners/approval";
 import {
   archiveSector,
   createSector,
@@ -40,6 +42,11 @@ const budget = z.number().finite().min(0).max(1_000_000).nullable();
 
 const policy = z
   .object({
+    browser: z
+      .object({ level: z.enum(BROWSER_LEVELS), sites: z.array(siteRule).max(SITES_MAX * 2) })
+      .strict()
+      .optional(),
+    commands: commandPolicyInput.strict().optional(),
     requireSandbox: z.boolean().optional(),
     secretAllowlist: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
   })

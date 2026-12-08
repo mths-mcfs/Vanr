@@ -87,7 +87,11 @@ export async function startJob(
   const row = inserted;
   emitJob(deps, row);
   try {
-    const network = await networkPolicyFor(deps, input.workspaceId, input.agent.id);
+    const network = await networkPolicyFor(deps, {
+      workspaceId: input.workspaceId,
+      agentId: input.agent.id,
+      sectorId: null,
+    });
     // The agent's "deny" rule holds in the job's Claude Code too.
     const deny = (await storedPolicy(deps, input.agent.id)).rules
       .filter((rule) => rule.kind === "command" && rule.action === "deny")
@@ -247,6 +251,7 @@ export async function finishJob(deps: AppDeps, runnerId: string, snap: JobSnapsh
     await recordBlocked(deps, {
       workspaceId: updated.workspaceId,
       agentId: updated.agentId,
+      sectorId: null,
       hosts: snap.blocked,
       context: updated.title,
       channelId: updated.channelId,
