@@ -1,0 +1,327 @@
+/*
+ * The sectors area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this
+ * file too).
+ *
+ * The hub is a grid of cards, one per sector: its badge, whether it runs, and its cap. A sector's page is
+ * a column of tabs; the overview stacks its blocks (kill switch, budget, coverage, settings) as panels,
+ * and the other tabs are lists of rows, each with its title on the left and its state on the right.
+ */
+@layer vanr.app {
+  .sectors__head,
+  .sector__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--vr-space-4);
+  }
+
+  .sectors__lead,
+  .sector__lead {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--vr-space-2);
+    max-width: 44rem;
+  }
+
+  .sector__lead .page__title,
+  .sector__lead .page__muted {
+    margin: 0;
+  }
+
+  .sectors__tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--vr-space-4);
+  }
+
+  .sectors__search {
+    flex: 1 1 16rem;
+    max-width: 28rem;
+  }
+
+  .sectors__note,
+  .sector-tab__note {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .sectors__loading,
+  .sector-tab__loading {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .sector-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr));
+    gap: var(--vr-space-4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .sector-grid > li {
+    display: flex;
+  }
+
+  .sector-card {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-4) var(--vr-space-5);
+  }
+
+  .sector-card__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+  }
+
+  .sector-card__link {
+    border-radius: var(--vr-radius-pill);
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .sector-card__link:hover .vr-sector__name {
+    text-decoration: underline;
+  }
+
+  .sector-card__description {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .sector-card__facts {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: auto 0 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .sector-card__facts > div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  .sector-card__facts dt {
+    color: var(--vr-fg-subtle);
+  }
+
+  .sector-card__facts dd {
+    margin: 0;
+  }
+
+  .sector__back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    align-self: flex-start;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    text-decoration: none;
+  }
+
+  .sector__back:hover {
+    color: var(--vr-fg);
+  }
+
+  .sector__tabs {
+    flex-wrap: wrap;
+  }
+
+  .sector__panel {
+    padding-block-start: var(--vr-space-4);
+  }
+
+  .sector-overview {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+    gap: var(--vr-space-4);
+    align-items: start;
+  }
+
+  .sector-block {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-4) var(--vr-space-5);
+  }
+
+  .sector-block__row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .sector-block__title,
+  .sector-tab__title {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .sector-block__intro,
+  .sector-tab__intro {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .sector-block__note {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .sector-budget__figure {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sector-budget__meter {
+    inline-size: 100%;
+    block-size: var(--vr-space-2);
+    accent-color: var(--vr-accent);
+  }
+
+  .sector-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+  }
+
+  .sector-form__actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .sector-tab,
+  .sector-access {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+    max-width: 56rem;
+  }
+
+  .sector-tab + .sector-tab,
+  .sector-access + .sector-access {
+    margin-block-start: var(--vr-space-6);
+  }
+
+  .sector-tab__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .sector-rows {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .sector-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--vr-space-2) var(--vr-space-4);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+  }
+
+  .sector-row__main {
+    display: flex;
+    flex: 1 1 18rem;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    min-width: 0;
+  }
+
+  .sector-row__title {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .sector-row__detail {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .sector-row__side {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  /* A page's or a decision's state, in words; official and resolved read as settled, the rest as open. */
+  .sector-doc-status {
+    padding: 0 var(--vr-space-2);
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-neutral-wash);
+    color: var(--vr-neutral-fg);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .sector-doc-status[data-status="official"],
+  .sector-doc-status[data-status="resolved"] {
+    background-color: var(--vr-success-wash);
+    color: var(--vr-success-fg);
+  }
+
+  .sector-doc-status[data-status="draft"],
+  .sector-doc-status[data-status="pending"] {
+    background-color: var(--vr-warning-wash);
+    color: var(--vr-warning-fg);
+  }
+
+  .sector-inline-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-3);
+  }
+
+  .sector-inline-form > .vr-field {
+    flex: 1 1 12rem;
+  }
+}

@@ -1,5 +1,11 @@
-// The sectors area: the parts of the business, each with its people, budget, agents and connections.
-// Its screens come with the area's own PR; until then each route shows what the area is for.
+// The sectors area: the hub of the business's parts, and one sector's workspace with its kill switch,
+// budget, knowledge coverage, processes, local knowledge, decisions, exception chat and access.
+import "../../styles/sectors.css";
 import type { AreaModule } from "../../app/areas.ts";
+import { SectorScreen } from "./Sector.tsx";
+import { SectorsScreen } from "./Sectors.tsx";
 
-export const screens: AreaModule<"sectors">["screens"] = {};
+export const screens: AreaModule<"sectors">["screens"] = {
+  sectors: SectorsScreen,
+  sector: SectorScreen,
+};
