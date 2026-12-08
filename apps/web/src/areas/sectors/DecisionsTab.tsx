@@ -1,7 +1,7 @@
 // The sector's decisions: what waits on a person first, each on the decision rail, then the settled ones.
 // Both come newest raised first, the order the server pages them in, with more on request. Each opens on
 // the decision's own page, where it is answered. The server lists a sector's decisions only to its members.
-import { type QueryClient, useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { queryKey, shouldRetry, useVanrClient } from "@vanr/client/react";
 import type { DecisionItem } from "@vanr/contract";
 import { Button, Callout, DecisionRailCard, EmptyState } from "@vanr/ui";
@@ -19,37 +19,11 @@ const PAGE = 20;
 type Status = "open" | "closed";
 type AccessScope = "member" | "outside";
 
-/**
- * Tracks a monotonic generation per QueryClient + viewer + sector so an access transition
- * ("outside" <-> "member") never reuses an earlier cached response from the previous scope.
- */
-const scopeGenerations = new WeakMap<QueryClient, Map<string, { scope: AccessScope; gen: number }>>();
-
-function scopeGeneration(queryClient: QueryClient, key: string, scope: AccessScope): number {
-  let bySector = scopeGenerations.get(queryClient);
-  if (bySector === undefined) {
-    bySector = new Map();
-    scopeGenerations.set(queryClient, bySector);
-  }
-  const previous = bySector.get(key);
-  if (previous === undefined) {
-    bySector.set(key, { scope, gen: 0 });
-    return 0;
-  }
-  if (previous.scope !== scope) {
-    const next = { scope, gen: previous.gen + 1 };
-    bySector.set(key, next);
-    return next.gen;
-  }
-  return previous.gen;
-}
-
 export function DecisionsTab({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
-  const queryClient = useQueryClient();
   const outside = access.known && !access.member;
   const scope: AccessScope = outside ? "outside" : "member";
-  const generation = scopeGeneration(queryClient, `${workspaceId}:${sector.id}:${access.me}`, scope);
+  const generation = access.accessGeneration;
   return (
     <section className="sector-tab" aria-label={t("tab.decisions")}>
       <div className="sector-tab__head">
@@ -151,6 +125,7 @@ function DecisionList({
       ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
+    gcTime: 0,
     retry: shouldRetry,
   });
   const decisions = pages.data?.pages.flatMap((page) => page.decisions);
