@@ -4,7 +4,18 @@
 // goes in the same transaction as the decision: all of it is written, or none.
 import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem, WikiDocKind } from "@vanr/contract";
-import { Checkbox, Field, Input, Radio, RadioGroup, Select, SelectItem, Textarea } from "@vanr/ui";
+import {
+  Button,
+  Callout,
+  Checkbox,
+  Field,
+  Input,
+  Radio,
+  RadioGroup,
+  Select,
+  SelectItem,
+  Textarea,
+} from "@vanr/ui";
 import { useEffect } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import {
@@ -22,7 +33,8 @@ import { WikiDiff } from "./WikiDiff.tsx";
 type Target = "new" | "existing";
 
 export type WikiFields = { title: string; body: string; docKind: WikiDocKind };
-export type LoadedPage = WikiFields & { slug: string; version: number };
+export type LoadedPage = WikiFields & { id: string; slug: string; version: number };
+export type PageSync = "idle" | "loading" | "ready" | "failed" | "replaced";
 
 export type Capture = {
   precedentOn: boolean;
@@ -35,6 +47,8 @@ export type Capture = {
   picked: string | null;
   /** The picked page as loaded (the diff's left side and the version the edit is made over); null until then. */
   page: LoadedPage | null;
+  /** Live sync state of the picked page: blocks editing and submission while refreshing, failed or replaced. */
+  pageSync: PageSync;
   /** The edit of the loaded page. It never goes to a new page. */
   edit: WikiFields;
   /** The page moved while the person was editing it: the edit is kept, compared with the newer version. */
@@ -58,14 +72,17 @@ export function newCapture(item: Pick<DecisionItem, "title">): Capture {
     fresh: { title: item.title, body: "", docKind: "policy" },
     picked: null,
     page: null,
+    pageSync: "idle",
     edit: { title: "", body: "", docKind: "doc" },
     refreshed: false,
   };
 }
 
-/** The picked page, once the page loaded is that one: an edit is made over nothing else. */
+/** The picked page, once it is loaded and synced: an edit is made over nothing else. */
 const editedPage = (capture: Capture): LoadedPage | null =>
-  capture.page !== null && capture.page.slug === capture.picked ? capture.page : null;
+  capture.page !== null && capture.page.slug === capture.picked && capture.pageSync === "ready"
+    ? capture.page
+    : null;
 
 /** The drafts to send: null for what is not ticked. */
 export function draftsOf(capture: Capture): { precedent: PrecedentDraft | null; wiki: WikiDraft | null } {
@@ -75,10 +92,10 @@ export function draftsOf(capture: Capture): { precedent: PrecedentDraft | null; 
     : capture.target === "new"
       ? { pageId: null, ...capture.fresh, version: null }
       : page === null
-        ? // No page picked, or the picked one has not loaded: held back.
+        ? // No page picked, or the picked one is loading, failed, or replaced: held back.
           { pageId: "", ...capture.edit, version: null }
-        : // The wiki addresses a page by its slug.
-          { pageId: page.slug, ...capture.edit, version: page.version };
+        : // Bound to the page's immutable id so a reused slug can never overwrite another page.
+          { pageId: page.id, ...capture.edit, version: page.version };
   return { precedent: capture.precedentOn ? capture.precedent : null, wiki };
 }
 
@@ -103,13 +120,29 @@ export function GapResolver({
       ? set({ fresh: { ...capture.fresh, ...next } })
       : set({ edit: { ...capture.edit, ...next } });
   const page = editedPage(capture);
-  /** A page arrived for the picked slug: the first load fills the edit; a newer version keeps the person's. */
+  /**
+   * A page arrived for the picked slug: the first load fills the edit; a reload of the same page merges
+   * untouched fields from the server and keeps only the fields the person edited; a different page id at
+   * the same slug never receives the old draft.
+   */
   const loaded = (next: LoadedPage) => {
-    const current = editedPage(capture);
+    const current = capture.page;
     if (current === null || current.slug !== next.slug)
-      return set({ page: next, edit: fieldsOf(next), refreshed: false });
-    const untouched = sameFields(capture.edit, current);
-    set({ page: next, ...(untouched ? { edit: fieldsOf(next), refreshed: false } : { refreshed: true }) });
+      return set({ page: next, edit: fieldsOf(next), refreshed: false, pageSync: "ready" });
+    if (current.id !== next.id) return set({ pageSync: "replaced" });
+    const nextEdit: WikiFields = {
+      title: capture.edit.title === current.title ? next.title : capture.edit.title,
+      body: capture.edit.body === current.body ? next.body : capture.edit.body,
+      docKind: capture.edit.docKind === current.docKind ? next.docKind : capture.edit.docKind,
+    };
+    const keptOwn =
+      nextEdit.title !== next.title || nextEdit.body !== next.body || nextEdit.docKind !== next.docKind;
+    set({
+      page: next,
+      edit: nextEdit,
+      refreshed: keptOwn && (next.version !== current.version || !sameFields(next, current)),
+      pageSync: "ready",
+    });
   };
   // A precedent lives in a sector's memory: an item with no sector can't keep one.
   const precedentAllowed = item.sectorId !== null;
@@ -204,11 +237,19 @@ export function GapResolver({
               workspaceId={workspaceId}
               picked={capture.picked}
               page={capture.page}
+              pageSync={capture.pageSync}
               // A new pick empties the editor until that page loads: nothing of the last one is sent.
               onPick={(slug) =>
-                set({ picked: slug, page: null, edit: newCapture({ title: "" }).edit, refreshed: false })
+                set({
+                  picked: slug,
+                  page: null,
+                  pageSync: "loading",
+                  edit: newCapture({ title: "" }).edit,
+                  refreshed: false,
+                })
               }
               onLoaded={loaded}
+              onSync={(pageSync) => set({ pageSync })}
             />
           )}
           {capture.target === "existing" && page !== null && capture.refreshed && (
@@ -219,14 +260,34 @@ export function GapResolver({
           {(capture.target === "new" || page !== null) && (
             <>
               <div className="decision-capture__row">
-                <Field label={t("wiki.title")}>
+                <Field
+                  label={t("wiki.title")}
+                  hint={
+                    capture.target === "existing" &&
+                    capture.refreshed &&
+                    page !== null &&
+                    draft.title !== page.title
+                      ? t("wiki.conflict.title", { latest: page.title })
+                      : undefined
+                  }
+                >
                   <Input
                     value={draft.title}
                     maxLength={TITLE_MAX}
                     onChange={(event) => setWiki({ title: event.target.value })}
                   />
                 </Field>
-                <Field label={t("wiki.docKind")}>
+                <Field
+                  label={t("wiki.docKind")}
+                  hint={
+                    capture.target === "existing" &&
+                    capture.refreshed &&
+                    page !== null &&
+                    draft.docKind !== page.docKind
+                      ? t("wiki.conflict.docKind", { latest: t(`wiki.docKind.${page.docKind}`) })
+                      : undefined
+                  }
+                >
                   <Select
                     value={draft.docKind}
                     size="sm"
@@ -267,14 +328,18 @@ function PagePicker({
   workspaceId,
   picked,
   page,
+  pageSync,
   onPick,
   onLoaded,
+  onSync,
 }: {
   workspaceId: string;
   picked: string | null;
   page: LoadedPage | null;
+  pageSync: PageSync;
   onPick: (slug: string) => void;
   onLoaded: (page: LoadedPage) => void;
+  onSync: (sync: PageSync) => void;
 }) {
   const t = useMessages("decisions");
   const pages = useApiQuery("listWikiPages", { workspaceId });
@@ -284,39 +349,86 @@ function PagePicker({
     { enabled: picked !== null, retry: false },
   );
   const data = read.data;
+  const loadedFields =
+    data === undefined ? null : { title: data.title, body: data.body, docKind: data.docKind ?? "doc" };
+  const replaced =
+    page !== null &&
+    page.slug === picked &&
+    data !== undefined &&
+    data.slug === picked &&
+    data.id !== undefined &&
+    data.id !== page.id;
+  const matchesLoaded =
+    page !== null &&
+    page.slug === picked &&
+    data !== undefined &&
+    loadedFields !== null &&
+    data.slug === picked &&
+    data.id === page.id &&
+    data.version === page.version &&
+    sameFields(page, loadedFields);
+  const nextSync: PageSync =
+    picked === null
+      ? "idle"
+      : read.isFetching
+        ? "loading"
+        : replaced
+          ? "replaced"
+          : read.isError || (data !== undefined && data.id === undefined)
+            ? "failed"
+            : matchesLoaded
+              ? "ready"
+              : "loading";
+
   useEffect(() => {
-    if (data === undefined || data.slug !== picked) return;
-    if (page !== null && page.slug === data.slug && page.version === data.version) return;
+    if (nextSync !== pageSync) onSync(nextSync);
+  }, [nextSync, pageSync, onSync]);
+
+  useEffect(() => {
+    if (read.isFetching || read.isError || replaced || data === undefined || data.slug !== picked) return;
+    if (data.id === undefined || matchesLoaded) return;
     onLoaded({
+      id: data.id,
       slug: data.slug,
       title: data.title,
       body: data.body,
-      version: data.version,
       docKind: data.docKind ?? "doc",
+      version: data.version,
     });
-  }, [data, picked, page, onLoaded]);
+  }, [read.isFetching, read.isError, replaced, data, picked, matchesLoaded, onLoaded]);
+
   const list = pages.data ?? [];
-  const waiting = picked !== null && (page === null || page.slug !== picked);
   return (
-    <Field
-      label={t("wiki.page")}
-      hint={
-        pages.isError
-          ? t("wiki.page.failed")
-          : waiting && read.isError
-            ? t("wiki.page.unavailable")
-            : waiting
-              ? t("wiki.page.loading")
-              : undefined
-      }
-    >
-      <Select value={picked ?? undefined} onValueChange={onPick} placeholder={t("wiki.page.placeholder")}>
-        {list.map((each) => (
-          <SelectItem key={each.slug} value={each.slug}>
-            {each.title}
-          </SelectItem>
-        ))}
-      </Select>
-    </Field>
+    <>
+      <Field
+        label={t("wiki.page")}
+        hint={
+          pages.isError ? t("wiki.page.failed") : nextSync === "loading" ? t("wiki.page.loading") : undefined
+        }
+      >
+        <Select value={picked ?? undefined} onValueChange={onPick} placeholder={t("wiki.page.placeholder")}>
+          {list.map((each) => (
+            <SelectItem key={each.slug} value={each.slug}>
+              {each.title}
+            </SelectItem>
+          ))}
+        </Select>
+      </Field>
+      {(nextSync === "failed" || nextSync === "replaced") && (
+        <Callout
+          tone="danger"
+          role="alert"
+          actions={
+            nextSync === "failed" ? (
+              <Button size="sm" onClick={() => void read.refetch()}>
+                {t("action.retry")}
+              </Button>
+            ) : undefined
+          }
+        >
+          {t(nextSync === "replaced" ? "wiki.page.replaced" : "wiki.page.unavailable")}
+        </Callout>
+      )}
+    </>
   );
 }

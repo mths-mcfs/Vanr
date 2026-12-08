@@ -1025,11 +1025,10 @@ describe("routes", () => {
     expect(await body(dismissed)).toMatchObject({ status: "dismissed", resolution: { note: "dup" } });
   });
 
-  test("A1: a gap answered with an edit of a page named by its slug (past 64 characters) commits both together", async () => {
+  test("A1/S9: a gap answered with a wiki edit binds to the immutable page id and resists slug reuse", async () => {
     const real = mount({ wiki: wikiTxWriter(server.deps), memory: recordingPorts().ports.memory });
     const { db } = server.deps;
-    const slug = `${"press-checklist-".repeat(5)}end`.slice(0, 80);
-    expect(slug.length).toBe(80);
+    const slug = "press-checklist";
     const pageId = newId("pg");
     await db.insert(schema.knowledgePages).values({
       id: pageId,
@@ -1054,38 +1053,83 @@ describe("routes", () => {
           }),
         )
       ).row.id;
-    const edit = (version: number, text: string) => ({
+    const edit = (ref: string, version: number, text: string) => ({
       choice: "The lead signs it",
-      wiki: { pageId: slug, title: "Press checklist", body: text, docKind: "doc", version },
+      wiki: { pageId: ref, title: "Press checklist", body: text, docKind: "doc", version },
     });
-    const page = async () => {
-      const [row] = await db.select().from(schema.knowledgePages).where(eq(schema.knowledgePages.id, pageId));
+    const page = async (id = pageId) => {
+      const [row] = await db.select().from(schema.knowledgePages).where(eq(schema.knowledgePages.id, id));
       return row;
     };
 
     // A stale version: nothing is written, the item stays open.
     const stale = await gap(newId("subj"));
-    const refused = await call(people.bia, `/decisions/${stale}/resolve`, edit(7, "Stale text"), real);
+    const refused = await call(
+      people.bia,
+      `/decisions/${stale}/resolve`,
+      edit(pageId, 7, "Stale text"),
+      real,
+    );
     expect(refused.status).toBe(409);
     expect((await itemRow(stale)).status).toBe("pending");
     expect(await page()).toMatchObject({ body: "Old text", version: 1 });
 
+    // Resolving with the page's immutable id commits both together and keeps the page's sector.
     const open = await gap(newId("subj"));
-    const resolved = await call(people.bia, `/decisions/${open}/resolve`, edit(1, "The lead signs it"), real);
-    expect(resolved.status).toBe(200);
-    expect(await body(resolved)).toMatchObject({ status: "resolved", resolution: { wikiPageId: pageId } });
-    // The page keeps its sector: an edit does not move it.
-    expect(await page()).toMatchObject({ body: "The lead signs it", version: 2, sectorId });
-    // A slug that names no page is a 404, and the item stays open.
-    const missing = await gap(newId("subj"));
-    const nowhere = await call(
+    const resolved = await call(
       people.bia,
-      `/decisions/${missing}/resolve`,
-      { ...edit(2, "x"), wiki: { ...edit(2, "x").wiki, pageId: `${slug}-gone` } },
+      `/decisions/${open}/resolve`,
+      edit(pageId, 1, "The lead signs it"),
       real,
     );
-    expect(nowhere.status).toBe(404);
-    expect((await itemRow(missing)).status).toBe("pending");
+    expect(resolved.status).toBe(200);
+    expect(await body(resolved)).toMatchObject({ status: "resolved", resolution: { wikiPageId: pageId } });
+    expect(await page()).toMatchObject({ body: "The lead signs it", version: 2, sectorId });
+
+    // Passing a slug instead of the immutable page id is rejected (404), and a reused slug after restricting
+    // the original page can never redirect an edit onto the new page at that slug.
+    await db
+      .update(schema.knowledgePages)
+      .set({
+        slug: `${slug}-restricted`,
+        access: { kind: "private", principals: [`user:${people.ana.userId}`] } as never,
+      })
+      .where(eq(schema.knowledgePages.id, pageId));
+    const replacementId = newId("pg");
+    await db.insert(schema.knowledgePages).values({
+      id: replacementId,
+      workspaceId: ws,
+      slug,
+      title: "New press checklist",
+      body: "Fresh page at reused slug",
+      version: 2,
+      sectorId,
+      updatedBy: { type: "person", id: people.ana.userId },
+    });
+
+    const bySlug = await gap(newId("subj"));
+    expect(
+      (await call(people.bia, `/decisions/${bySlug}/resolve`, edit(slug, 2, "Overwrite via slug"), real))
+        .status,
+    ).toBe(404);
+    expect((await itemRow(bySlug)).status).toBe("pending");
+    expect(await page(replacementId)).toMatchObject({ body: "Fresh page at reused slug", version: 2 });
+
+    // Even using the original immutable id after restriction, a non-reader gets 404 and touches neither page.
+    const byRestrictedId = await gap(newId("subj"));
+    expect(
+      (
+        await call(
+          people.bia,
+          `/decisions/${byRestrictedId}/resolve`,
+          edit(pageId, 2, "Overwrite restricted"),
+          real,
+        )
+      ).status,
+    ).toBe(404);
+    expect((await itemRow(byRestrictedId)).status).toBe("pending");
+    expect(await page(pageId)).toMatchObject({ body: "The lead signs it", version: 2 });
+    expect(await page(replacementId)).toMatchObject({ body: "Fresh page at reused slug", version: 2 });
   });
 
   test("S4: resolving or dismissing a promotion conflict answers without the pages the caller does not read", async () => {

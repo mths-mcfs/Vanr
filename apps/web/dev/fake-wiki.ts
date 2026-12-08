@@ -17,7 +17,9 @@ type Version = {
 };
 export type FakePage = {
   workspaceId: string;
+  id?: string;
   slug: string;
+  docKind?: T.WikiDocKind;
   title: string;
   folder: string;
   tags: string[];
@@ -259,10 +261,12 @@ export class FakeWiki {
         .trim()
         .slice(0, 160),
       folder: page.folder,
+      id: page.id ?? `pg_${page.slug}`,
       locked: page.locked,
       pinned: page.pinned,
       props: page.props,
       restricted: (page.access ?? null) !== null,
+      ...(page.docKind !== undefined && { docKind: page.docKind }),
       slug: page.slug,
       sourceType: null,
       tags: page.tags,

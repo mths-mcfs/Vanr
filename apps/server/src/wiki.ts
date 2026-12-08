@@ -158,6 +158,7 @@ export const canEditPage = (row: WikiRow, me: WorkspaceMember | null) =>
 
 export function toSummary(row: WikiRow): WikiPageSummary {
   return {
+    id: row.id,
     slug: row.slug,
     title: row.title,
     folder: row.folder,

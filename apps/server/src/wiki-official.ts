@@ -444,26 +444,6 @@ async function openProposals(
   });
 }
 
-/**
- * The live page a write names in the workspace, by its id or by its slug (the address the web reads pages
- * by). Unlocked: the caller locks the row by the id this returns and checks it still answers to the name.
- */
-async function pageIdOf(tx: Tx, workspaceId: string, ref: string): Promise<string> {
-  const rows = await tx
-    .select({ id: knowledgePages.id })
-    .from(knowledgePages)
-    .where(
-      and(
-        eq(knowledgePages.workspaceId, workspaceId),
-        isNull(knowledgePages.deletedAt),
-        or(eq(knowledgePages.id, ref), eq(knowledgePages.slug, ref)),
-      ),
-    );
-  const row = rows.find((each) => each.id === ref) ?? rows[0];
-  if (!row) throw notFound("Page not found");
-  return row.id;
-}
-
 /** An agent writes a page directly only where the page lets agents edit and the agent reads it. */
 async function requireAgentWriter(tx: Tx, workspaceId: string, agentId: string, page: WikiRow | null) {
   const [agent] = await tx
@@ -512,13 +492,8 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
           at,
         );
       } else {
-        const current = await livePage(tx, await pageIdOf(tx, input.workspaceId, input.pageId));
-        // A rename between the lookup and the lock leaves the slug on no page.
-        if (
-          current.workspaceId !== input.workspaceId ||
-          (current.id !== input.pageId && current.slug !== input.pageId)
-        )
-          throw notFound("Page not found");
+        const current = await livePage(tx, input.pageId);
+        if (current.workspaceId !== input.workspaceId) throw notFound("Page not found");
         // Before the lock and the version: an agent that doesn't read the page learns nothing about it.
         if (input.actor.type === "agent")
           await requireAgentWriter(tx, input.workspaceId, input.actor.id, current);

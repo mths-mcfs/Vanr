@@ -4,8 +4,8 @@
 // nothing to show. The tool cards are the chat's: their styles come along, for a decision opened before
 // any conversation.
 import "../../styles/chat.css";
-import { useApiQuery } from "@vanr/client/react";
-import { useMemo } from "react";
+import { useApiQuery, useRealtime } from "@vanr/client/react";
+import { useEffect, useMemo } from "react";
 import { stepsOf } from "../../frame/RunStepsView.tsx";
 import { useChannelSubscription } from "../../realtime/react.tsx";
 import { ToolOutputCards } from "../chat/ToolCards.tsx";
@@ -38,13 +38,28 @@ export function RunReceipt({
 }) {
   const me = useMe(workspaceId);
   const directory = useDirectory(workspaceId);
+  const realtime = useRealtime();
   const messages = useApiQuery(
     "listChannelMessages",
     { workspaceId, channelId, query: threadId === null ? {} : { threadId } },
     { retry: false },
   );
   // Only a conversation the person reads: its messages loaded.
-  useChannelSubscription(messages.data === undefined ? undefined : channelId);
+  const readable = messages.data !== undefined;
+  useChannelSubscription(readable ? channelId : undefined);
+  const { refetch } = messages;
+  useEffect(() => {
+    if (!readable || realtime === null) return;
+    // The initial read ran before subscribing. Re-read once the server acknowledges the subscription
+    // so a receipt posted between the first snapshot and `subscribed` is never missed.
+    if (realtime.isChannelSubscribed(channelId)) {
+      void refetch();
+      return;
+    }
+    return realtime.onChannelSubscribed((subscribedId) => {
+      if (subscribedId === channelId) void refetch();
+    });
+  }, [readable, realtime, channelId, refetch]);
   const answer = messages.data?.find((message) => message.runId === runId && message.actions.length > 0);
   if (answer === undefined) return null;
   return <ActionReceipt workspaceId={workspaceId} message={answer} me={me} directory={directory} />;

@@ -161,9 +161,12 @@ export default {
   "wiki.page.placeholder": "Pick a page",
   "wiki.page.loading": "Loading the page…",
   "wiki.page.failed": "The pages could not be loaded.",
-  "wiki.page.unavailable": "This page could not be loaded. Pick it again or pick another.",
+  "wiki.page.unavailable": "This page could not be loaded. Try again or pick another.",
+  "wiki.page.replaced": "A different page now uses this address. Pick another page to edit.",
   "wiki.page.refreshed":
     "The page changed since you started. The changes below compare your text with its latest version.",
+  "wiki.conflict.title": "Latest title on the page: {latest}",
+  "wiki.conflict.docKind": "Latest kind on the page: {latest}",
   "wiki.title": "Title",
   "wiki.docKind": "Kind of page",
   "wiki.docKind.doc": "Document",

@@ -35,12 +35,27 @@ export function ApprovalView({
   return (
     <>
       <Effect approval={a} />
+      {a.status === "approved" && <ApprovalResult approval={a} />}
       {a.runId !== null && <RunEvidence workspaceId={workspaceId} runId={a.runId} />}
       {a.status === "approved" && a.channelId !== null && a.runId !== null && (
         <RunReceipt workspaceId={workspaceId} channelId={a.channelId} threadId={a.threadId} runId={a.runId} />
       )}
       {isOpen(item) && a.status === "pending" && <ApprovalDecide approval={a} decide={decide} />}
     </>
+  );
+}
+
+/** Whether an approved action finished, is still running, or failed when it ran (A13). */
+function ApprovalResult({ approval }: { approval: Approval }) {
+  const control = useMessages("control");
+  if (approval.result === null) return <p className="decision-section__text">{control("result.running")}</p>;
+  if (approval.result.ok) return <p className="decision-section__text">{control("result.done")}</p>;
+  return (
+    <Callout tone="danger" role="alert">
+      {approval.result.text === ""
+        ? control("result.failed")
+        : control("result.failedWith", { text: approval.result.text })}
+    </Callout>
   );
 }
 

@@ -161,9 +161,12 @@ export default {
   "wiki.page.placeholder": "Escolha uma página",
   "wiki.page.loading": "Carregando a página…",
   "wiki.page.failed": "Não deu pra carregar as páginas.",
-  "wiki.page.unavailable": "Não deu pra carregar esta página. Escolha de novo ou escolha outra.",
+  "wiki.page.unavailable": "Não deu pra carregar esta página. Tente de novo ou escolha outra.",
+  "wiki.page.replaced": "Outra página agora usa este endereço. Escolha outra página para editar.",
   "wiki.page.refreshed":
     "A página mudou desde que você começou. As mudanças abaixo comparam o seu texto com a versão mais nova.",
+  "wiki.conflict.title": "Título mais recente na página: {latest}",
+  "wiki.conflict.docKind": "Tipo mais recente na página: {latest}",
   "wiki.title": "Título",
   "wiki.docKind": "Tipo de página",
   "wiki.docKind.doc": "Documento",

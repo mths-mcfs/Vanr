@@ -376,4 +376,108 @@ describe("who answers", () => {
     expect(await screen.findByText("This decision does not exist, or you can't see it")).toBeDefined();
     expect(screen.getByRole("heading", { level: 1, name: "Decision" })).toBeDefined();
   });
+
+  test("A13: an approved action whose execution failed shows the failure callout", async () => {
+    await openItem("dec_approval", {
+      setup: (fake) => {
+        const item = fake.state.items.find((each) => each.id === "dec_approval");
+        if (item) {
+          item.status = "resolved";
+          item.resolvedAt = "2026-11-14T11:00:00.000Z";
+          item.resolvedBy = "usr_ana";
+          item.resolution = { choice: "approve", note: null };
+        }
+        editApproval(fake, (approval) => ({
+          ...approval,
+          status: "approved",
+          appliedAt: "2026-11-14T11:00:05.000Z",
+          result: { ok: false, text: "SMTP rejected" },
+        }));
+      },
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("SMTP rejected");
+  });
+
+  test("S8: a receipt posted after the initial read and before the channel subscription is acked still appears", async () => {
+    const fake = decisionsServer();
+    const item = fake.state.items.find((each) => each.id === "dec_approval");
+    if (item) {
+      item.status = "resolved";
+      item.resolvedAt = "2026-11-14T11:00:00.000Z";
+      item.resolvedBy = "usr_ana";
+      item.resolution = { choice: "approve", note: null };
+    }
+    editApproval(fake, (approval) => ({
+      ...approval,
+      status: "approved",
+      channelId: "ch_general",
+      threadId: null,
+      runId: "run_receipt_gap",
+      appliedAt: "2026-11-14T11:00:05.000Z",
+      result: { ok: true, text: "Queued." },
+    }));
+
+    // Intercept channel subscribe: inject the receipt message right before the server sends `subscribed`
+    // (simulating a message posted after the first HTTP read and before the subscription became active),
+    // with NO live `message.created` event emitted.
+    const originalFactory = fake.server.socketFactory.bind(fake.server);
+    let injectedBeforeSubscribed = false;
+    fake.server.socketFactory = (jar) => {
+      const inner = originalFactory(jar);
+      return (url) => {
+        const socket = inner(url);
+        const origSend = socket.send.bind(socket);
+        socket.send = (data: string) => {
+          const parsed = JSON.parse(data) as { type?: string; channelId?: string };
+          if (parsed.type === "subscribe" && parsed.channelId === "ch_general" && !injectedBeforeSubscribed) {
+            injectedBeforeSubscribed = true;
+            fake.server.state.messages.push({
+              id: "msg_run_receipt_gap",
+              actions: [
+                {
+                  id: "act_receipt_gap",
+                  agentId: "agt_scout",
+                  createdAt: "2026-11-14T11:00:06.000Z",
+                  kind: "message_posted",
+                  messageId: "msg_run_receipt_gap",
+                  params: { outboxId: "out_gap", sendAt: "2026-11-14T11:02:00.000Z" },
+                  requesterUserId: "usr_ana",
+                  revertedAt: null,
+                  reverterUserId: null,
+                  revertibleUntil: "2026-11-15T11:00:06.000Z",
+                  target: { id: "out_gap", title: "#receipt-proof", type: "outbox" },
+                },
+              ],
+              agentMentionIds: [],
+              author: { type: "agent", id: "agt_scout" },
+              body: "Done.",
+              channelId: "ch_general",
+              clientId: null,
+              createdAt: "2026-11-14T11:00:06.000Z",
+              editedAt: null,
+              memories: [],
+              meta: {},
+              reactions: [],
+              receipts: { claimedBy: [], handled: [], viewedBy: [] },
+              replyCount: 0,
+              runId: "run_receipt_gap",
+              threadId: null,
+              usage: null,
+            });
+          }
+          origSend(data);
+        };
+        return socket;
+      };
+    };
+
+    await renderApp({ path: page("dec_approval"), signedInAs: "usr_ana", server: fake.server });
+    await waitFor(() => expect(injectedBeforeSubscribed).toBe(true));
+    // The follow-up read after `subscribed` fetches the receipt even with zero live events emitted.
+    expect(await screen.findByText(/#receipt-proof/)).toBeDefined();
+    expect(
+      fake.server.calls.filter((call) => call.method === "listChannelMessages").length,
+    ).toBeGreaterThanOrEqual(2);
+  });
 });
