@@ -23,6 +23,7 @@ import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
 import memoryBitemporalAndArchives from "./fixtures/catalog-memory-bitemporal-and-archives.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
 import postBotsCore from "./fixtures/catalog-post-bots-core.json";
+import principalSectorsCore from "./fixtures/catalog-principal-sectors-core.json";
 import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
 import secureRunnerP1 from "./fixtures/catalog-secure-runner-p1.json";
@@ -31,10 +32,17 @@ import { MIGRATIONS_DIR, openDb } from "./index";
 
 // The fixture is the catalog of the database the product ran on before the port, with every name
 // translated to the Vanr vocabulary. The initial migration alone has to rebuild it exactly; each later
-// migration adds what its own fixture lists, or redefines an object of the same table and name (an index whose
-// condition changed), and changes nothing else, so the whole chain builds the historical catalog plus those.
+// migration adds what its own fixture lists, redefines an object of the same table and name (an index whose
+// condition changed), or drops what its fixture lists under `removed`, and changes nothing else, so the whole
+// chain builds the historical catalog plus those.
 const fixture: Catalog = expected;
-const durableHardening: Partial<Catalog> = {
+
+type Section = (typeof sections)[number];
+type Ref = string | { table: string; name: string };
+/** What one migration changes: objects it adds or redefines, and objects it drops (`removed`). */
+type MigrationDelta = Partial<Catalog> & { removed?: Partial<Record<Section, Ref[]>> };
+
+const durableHardening: MigrationDelta = {
   columns: [
     {
       table: "debates",
@@ -85,8 +93,8 @@ const durableHardening: Partial<Catalog> = {
   ],
 };
 
-/** What each migration after the initial one adds, in the order of the journal. */
-const additions: Partial<Catalog>[] = [
+/** What each migration after the initial one changes, in the order of the journal. */
+const additions: MigrationDelta[] = [
   basesRelations,
   wikiAnnotations,
   identityFirstAttempt,
@@ -107,6 +115,7 @@ const additions: Partial<Catalog>[] = [
   atendimentoBridges,
   durableHardening,
   postBotsCore,
+  principalSectorsCore,
 ];
 
 const sections = [
@@ -129,15 +138,19 @@ const sorted = <T>(xs: readonly T[]) =>
 
 /**
  * Compares section by section, so a failure names what differs instead of dumping the whole catalog. With
- * `added`, the expected catalog is the fixture plus those additions.
+ * `added`, the expected catalog is the fixture with each migration's changes applied in order.
  */
-async function expectFixture(query: CatalogQuery, added: readonly Partial<Catalog>[] = []) {
+async function expectFixture(query: CatalogQuery, added: readonly MigrationDelta[] = []) {
   const actual = await readCatalog(query);
   for (const section of sections) {
     let want: unknown[] = [...fixture[section]];
-    // A later entry with the same table and name replaces the earlier one (the migration redefined it).
-    for (const item of added.flatMap((a): unknown[] => a[section] ?? []))
-      want = [...want.filter((w) => !sameObject(w, item)), item];
+    for (const delta of added) {
+      // A dropped object leaves; one with the same table and name as an earlier entry replaces it (redefined).
+      for (const gone of delta.removed?.[section] ?? [])
+        want = want.filter((w) => (typeof gone === "string" ? w !== gone : !sameObject(w, gone)));
+      for (const item of (delta[section] ?? []) as unknown[])
+        want = [...want.filter((w) => !sameObject(w, item)), item];
+    }
     const got: unknown[] = actual[section];
     expect({ [section]: added.length ? sorted(got) : got }).toEqual({
       [section]: added.length ? sorted(want) : want,
@@ -878,6 +891,167 @@ describe("the migrations", () => {
       await pg.exec("delete from workspaces where id = 'w1'");
       for (const table of ["sectors", "processes", "process_run_steps", ...history])
         expect((await pg.query(`select 1 from ${table} where workspace_id = 'w1'`)).rows).toHaveLength(0);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0020 lets sectors run without an agent, scopes runner state by sector, and keeps the append-only log apart", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+          "--> statement-breakpoint",
+        ))
+          if (st.trim()) await pg.exec(st);
+      };
+      const target = tags.find((t) => t.startsWith("0020_")) ?? "";
+      expect(target).toStartWith("0020_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values
+          ('ag1', 'w1', 'Lia', 'lia', 'm', 'u1', '{}');
+        insert into sectors (id, workspace_id, name, slug) values
+          ('sec_a', 'w1', 'Sales', 'sales'), ('sec_b', 'w1', 'Finance', 'finance'), ('sec_x', 'w2', 'Other', 'other');
+        insert into runner_secrets (agent_id, runner_id, name, workspace_id, target) values
+          ('ag1', 'rn1', 'TOKEN', 'w1', 'env');
+        insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id) values
+          ('sg_old', 'w1', 'sec_a', 'connection', 'conn1');`);
+      await run(target);
+      // Rows from before 0020 keep working: a stable id for the old secret, empty policies and profiles.
+      expect((await pg.query("select id, sector_id from runner_secrets")).rows).toEqual([
+        { id: new Bun.CryptoHasher("md5").update("ag1:rn1:TOKEN").digest("hex"), sector_id: null },
+      ]);
+      expect((await pg.query("select policy_json from sector_grants where id = 'sg_old'")).rows).toEqual([
+        { policy_json: {} },
+      ]);
+      expect((await pg.query("select execution_profile_json from sectors where id = 'sec_a'")).rows).toEqual([
+        { execution_profile_json: {} },
+      ]);
+      const fails = async (statement: string, message: string) =>
+        expect(pg.exec(statement)).rejects.toThrow(message);
+
+      // A run, a routine and quota usage need an agent or a sector; a routine without an agent only runs a process.
+      await pg.exec(`
+        insert into runs (id, workspace_id, agent_id, model, sector_id) values ('run_s', 'w1', null, 'm', 'sec_a');
+        insert into routines (id, workspace_id, name, prompt, agent_id, sector_id, target, trigger, created_by) values
+          ('rt_s', 'w1', 'Weekly', '', null, 'sec_a', '{"kind":"process","processId":"p","inputMapping":{}}',
+            '{"kind":"webhook"}', 'u1');
+        insert into integration_usage (id, workspace_id, agent_id, sector_id, resource_id, kind, at) values
+          ('iu_s', 'w1', null, 'sec_a', 'mail1', 'mail_send', now());`);
+      await fails(
+        "insert into runs (id, workspace_id, agent_id, model) values ('run_none', 'w1', null, 'm')",
+        "runs_actor_chk",
+      );
+      await fails(
+        `insert into routines (id, workspace_id, name, prompt, agent_id, sector_id, target, trigger, created_by) values
+          ('rt_f', 'w1', 'File', '', null, 'sec_a', '{"kind":"file"}', '{"kind":"webhook"}', 'u1')`,
+        "routines_actor_chk",
+      );
+      await fails(
+        `insert into routines (id, workspace_id, name, prompt, agent_id, target, trigger, created_by) values
+          ('rt_n', 'w1', 'None', '', null, '{"kind":"process","processId":"p","inputMapping":{}}', '{"kind":"webhook"}', 'u1')`,
+        "routines_actor_chk",
+      );
+      await fails(
+        "insert into integration_usage (id, workspace_id, resource_id, kind, at) values ('iu_n', 'w1', 'mail1', 'db_query', now())",
+        "integration_usage_actor_chk",
+      );
+      // A sector can't point at another workspace's sector.
+      await fails(
+        "insert into runs (id, workspace_id, agent_id, model, sector_id) values ('run_x', 'w1', null, 'm', 'sec_x')",
+        "runs_sector_tenant_fk",
+      );
+
+      // The sector grants a data source with its own limits; policies and profiles stay objects.
+      await pg.exec(`insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id, policy_json)
+        values ('sg_ds', 'w1', 'sec_a', 'data_source', 'db1', '{"maxQueriesPerDay":50}')`);
+      await fails(
+        `insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id, policy_json)
+          values ('sg_bad', 'w1', 'sec_a', 'database', 'b1', '[]')`,
+        "sector_grants_policy_chk",
+      );
+      await fails(
+        "update sectors set execution_profile_json = '\"fast\"' where id = 'sec_a'",
+        "sectors_execution_profile_chk",
+      );
+
+      // One secret per agent, runner, name and sector, the agent's own (null sector) included: the upsert's target.
+      const upsert = (sector: string | null, by: string) =>
+        pg.query(
+          `insert into runner_secrets (id, agent_id, runner_id, name, workspace_id, target, sector_id, delivered_by)
+           values (md5(random()::text), 'ag1', 'rn1', 'TOKEN', 'w1', 'env', $1, $2)
+           on conflict (agent_id, runner_id, name, sector_id) do update set delivered_by = excluded.delivered_by`,
+          [sector, by],
+        );
+      await upsert(null, "u2");
+      await upsert("sec_a", "u3");
+      await upsert("sec_a", "u4");
+      expect(
+        (await pg.query("select sector_id, delivered_by from runner_secrets order by sector_id nulls first"))
+          .rows,
+      ).toEqual([
+        { sector_id: null, delivered_by: "u2" },
+        { sector_id: "sec_a", delivered_by: "u4" },
+      ]);
+
+      // One open request per agent, sector and domain: the agent's own and a sector's are apart.
+      await pg.exec(`insert into network_requests (id, workspace_id, agent_id, domain, sector_id) values
+        ('nr_own', 'w1', 'ag1', 'api.example.com', null), ('nr_a', 'w1', 'ag1', 'api.example.com', 'sec_a')`);
+      await fails(
+        "insert into network_requests (id, workspace_id, agent_id, domain) values ('nr_dup', 'w1', 'ag1', 'api.example.com')",
+        "network_requests_open_uq",
+      );
+
+      // Deleting a sector: its runner state goes, its open prompts and interventions only lose the sector, and the
+      // append-only log (no foreign key) is never touched.
+      await pg.exec(`
+        insert into runner_secrets (id, agent_id, runner_id, name, workspace_id, target, sector_id) values
+          ('rs_b', 'ag1', 'rn1', 'TOKEN', 'w1', 'env', 'sec_b');
+        insert into network_requests (id, workspace_id, agent_id, domain, sector_id) values
+          ('nr_b', 'w1', 'ag1', 'api.example.com', 'sec_b');
+        insert into secret_prompts (id, workspace_id, agent_id, runner_id, name, target, public_key, expires_at, sector_id)
+          values ('sp_b', 'w1', 'ag1', 'rn1', 'KEY', 'env', 'pk', now(), 'sec_b');
+        insert into browser_interventions (id, workspace_id, agent_id, runner_id, kind, expires_at, sector_id)
+          values ('bi_b', 'w1', 'ag1', 'rn1', 'login', now(), 'sec_b');
+        insert into browser_log_entries (id, workspace_id, agent_id, runner_id, tool, action, outcome, at, sector_id)
+          values ('bl_b', 'w1', 'ag1', 'rn1', 'browser_click', '{}', 'ok', now(), 'sec_b');`);
+      await pg.exec("delete from sectors where id = 'sec_b'");
+      expect((await pg.query("select 1 from runner_secrets where id = 'rs_b'")).rows).toHaveLength(0);
+      expect((await pg.query("select 1 from network_requests where id = 'nr_b'")).rows).toHaveLength(0);
+      expect((await pg.query("select workspace_id, sector_id from secret_prompts")).rows).toEqual([
+        { workspace_id: "w1", sector_id: null },
+      ]);
+      expect((await pg.query("select workspace_id, sector_id from browser_interventions")).rows).toEqual([
+        { workspace_id: "w1", sector_id: null },
+      ]);
+      expect((await pg.query("select sector_id from browser_log_entries")).rows).toEqual([
+        { sector_id: "sec_b" },
+      ]);
+      // An agentless routine or quota line keeps its sector, as a run does: that sector can only be archived.
+      await fails("delete from sectors where id = 'sec_a'", "runs_sector_tenant_fk");
+      await pg.exec("delete from runs where id = 'run_s'; delete from integration_usage where id = 'iu_s'");
+      await fails("delete from sectors where id = 'sec_a'", "routines_sector_tenant_fk");
+      await pg.exec(`delete from routines where id = 'rt_s';
+        insert into integration_usage (id, workspace_id, sector_id, resource_id, kind, at) values
+          ('iu_s', 'w1', 'sec_a', 'mail1', 'mail_send', now())`);
+      await fails("delete from sectors where id = 'sec_a'", "integration_usage_sector_tenant_fk");
+
+      // Deleting the workspace still takes everything with it, but the log stays.
+      await pg.exec("delete from workspaces where id = 'w1'");
+      for (const table of [
+        "sectors",
+        "runs",
+        "routines",
+        "integration_usage",
+        "runner_secrets",
+        "network_requests",
+      ])
+        expect((await pg.query(`select 1 from ${table} where workspace_id = 'w1'`)).rows).toHaveLength(0);
+      expect((await pg.query("select id from browser_log_entries")).rows).toEqual([{ id: "bl_b" }]);
     } finally {
       await pg.close();
     }

@@ -21,6 +21,15 @@ export interface ThreadsQuery {
   limit?: number;
 }
 
+export interface CreatePrincipalThreadBody {
+  body: string;
+  /** Chosen by the client so a retried start is stored once and the echo can be matched. */
+  clientId: string;
+  /** File ids. */
+  attachments?: string[];
+  title?: string;
+}
+
 export interface PostMessageBody {
   body: string;
   /** Chosen by the client so a retried post is stored once and the echo can be matched. */
@@ -151,6 +160,18 @@ export const chat = {
   ),
 
   listThreads: e("GET", "/api/v1/workspaces/:workspaceId/threads", ThreadPage).query<ThreadsQuery>(),
+  /** The requester's threads with the principal agent, newest first (only those in their own DM with it). */
+  listPrincipalThreads: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/agents/principal/threads",
+    ThreadPage,
+  ).query<{ cursor?: string; limit?: number }>(),
+  /** Starts a thread with the principal agent from its first message; the agent answers inside the thread. */
+  createPrincipalThread: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/agents/principal/threads",
+    C.ThreadInfo,
+  ).body<CreatePrincipalThreadBody>(),
   listChannelThreads: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/channels/:channelId/threads",

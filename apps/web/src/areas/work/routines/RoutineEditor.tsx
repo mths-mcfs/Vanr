@@ -295,7 +295,9 @@ export function RoutineEditor({
   const [active, setActive] = useState(false);
   // Whoever sets the workspace up may edit a routine whose agent they can't set to work: it stays listed.
   const agents =
-    start === undefined || actors.reachable.some((agent) => agent.id === start.agentId)
+    start === undefined ||
+    start.agentId === null ||
+    actors.reachable.some((agent) => agent.id === start.agentId)
       ? actors.reachable
       : [
           ...actors.reachable,

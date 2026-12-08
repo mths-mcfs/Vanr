@@ -163,7 +163,7 @@ function RoutineCard({
     hour: "2-digit",
     minute: "2-digit",
   });
-  const agentName = actors.name({ type: "agent", id: routine.agentId });
+  const agentName = routine.agentId === null ? "" : actors.name({ type: "agent", id: routine.agentId });
 
   return (
     <article className="work-routine" aria-label={routine.name}>

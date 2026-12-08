@@ -223,7 +223,7 @@ async function checkInput(
   deps: AppDeps,
   me: WorkspaceMember,
   input: {
-    agentId: string;
+    agentId: string | null;
     target: StoredTarget;
     triggers: RoutineTrigger[];
     policy?: Partial<RoutinePolicy>;
@@ -244,6 +244,8 @@ async function checkInput(
     );
   if (input.target.kind === "process")
     await requireRoutineProcess(deps.db, me.workspaceId, input.target, sectorId);
+  // Agentless (sector) process routines don't run yet: one without an agent is refused as a missing agent.
+  if (!input.agentId) throw notFound("Agent not found");
   const agent = await agentInWorkspace(deps.db, me.workspaceId, input.agentId);
   if (agent.archivedAt) throw notFound("Agent not found");
   await requireCanTalk(deps.db, agent, me.userId);
@@ -971,7 +973,9 @@ export function registerRoutines(app: Hono<AppEnv>) {
     // The sender keeps the message and delivers it again once the sector resumes.
     if (await sectorStop(deps.db, row.workspaceId, row.sectorId))
       return c.json(errorBody("routine.sector_paused", "This routine's sector is paused"), 409);
-    const [agent] = await deps.db.select({ id: agents.id }).from(agents).where(eq(agents.id, row.agentId));
+    const [agent] = row.agentId
+      ? await deps.db.select({ id: agents.id }).from(agents).where(eq(agents.id, row.agentId))
+      : [];
     if (!agent) return c.json(errorBody("not_found", "Unknown webhook"), 404);
     const reg = await registerFire(deps, row.id, {
       trigger: "webhook",

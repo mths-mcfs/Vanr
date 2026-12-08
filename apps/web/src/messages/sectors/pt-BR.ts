@@ -234,6 +234,7 @@ export default {
   "grants.kind.agent": "Agente",
   "grants.kind.connection": "Conector",
   "grants.kind.credential": "Credencial",
+  "grants.kind.data_source": "Fonte de dados",
   "grants.kind.database": "Base",
   "grants.kind.mail_connection": "Caixa de e-mail",
   "grants.kind.runner": "Runner",

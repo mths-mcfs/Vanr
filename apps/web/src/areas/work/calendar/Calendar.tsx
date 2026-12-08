@@ -270,7 +270,7 @@ function useTones(workspaceId: string): Tones {
     const byId = new Map(
       (agents.data ?? []).map((agent) => [agent.id, TONES[normalizeLook(agent.appearance).color]]),
     );
-    return (agentId) => byId.get(agentId);
+    return (agentId) => (agentId === null ? undefined : byId.get(agentId));
   }, [agents.data]);
 }
 

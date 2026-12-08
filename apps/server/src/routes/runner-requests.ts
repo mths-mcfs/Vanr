@@ -12,7 +12,7 @@ import {
 } from "@vanr/engine/browser-policy";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, gt, inArray, lte, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { type AgentRow, agentInWorkspace, requireActiveAgent, requireAgentEditor } from "../agents";
@@ -176,10 +176,12 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     // attempt to deliver, that lost gets `secret.closed`), and the secret's row is written with it, so a secret on the
     // runner's disk always has its row. Only the winner sends the box to the runner.
     const at = deps.now();
+    // The secret belongs to the request's sector, or to the agent itself (null sector): one row each.
     const key = and(
       eq(runnerSecrets.agentId, agent.id),
       eq(runnerSecrets.runnerId, row.runnerId),
       eq(runnerSecrets.name, row.name),
+      row.sectorId === null ? isNull(runnerSecrets.sectorId) : eq(runnerSecrets.sectorId, row.sectorId),
     );
     const won = await deps.db.transaction(async (tx) => {
       const [runner] = await tx.select().from(runners).where(eq(runners.id, row.runnerId)).for("share");
@@ -221,14 +223,17 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
       await tx
         .insert(runnerSecrets)
         .values({
+          id: newId("rsec"),
           agentId: agent.id,
           runnerId: row.runnerId,
           name: row.name,
+          sectorId: row.sectorId,
           workspaceId: me.workspaceId,
           ...values,
         })
         .onConflictDoUpdate({
-          target: [runnerSecrets.agentId, runnerSecrets.runnerId, runnerSecrets.name],
+          // `runner_secrets_scope_uq` (NULLS NOT DISTINCT): the agent's own secret is one row too.
+          target: [runnerSecrets.agentId, runnerSecrets.runnerId, runnerSecrets.name, runnerSecrets.sectorId],
           set: values,
         });
       return { next: taken, previous: previous ?? null, revision };

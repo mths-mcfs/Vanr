@@ -25,6 +25,7 @@ export const sector = (id: string, name: string, extra: Partial<Sector> = {}): S
   budgetPerMonthUsd: null,
   createdAt: AT,
   description: "",
+  executionProfile: {},
   name,
   pausedAt: null,
   pausedReason: null,

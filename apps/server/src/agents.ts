@@ -251,6 +251,7 @@ export async function monthUsage(db: Db, agentIds: string[], now: Date): Promise
     )
     .groupBy(runs.agentId);
   for (const r of rows) {
+    if (r.agentId === null) continue;
     out.set(r.agentId, { runs: r.runs, tokens: Number(r.tokens ?? 0), costUsd: Number(r.cost ?? 0) });
   }
   return out;

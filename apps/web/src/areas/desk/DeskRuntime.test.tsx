@@ -30,6 +30,7 @@ const sector = (id: string, name: string, extra: Partial<T.Sector> = {}): T.Sect
   budgetPerMonthUsd: null,
   createdAt: AT,
   description: "",
+  executionProfile: {},
   name,
   pausedAt: null,
   pausedReason: null,

@@ -491,6 +491,7 @@ describe("the home of a workspace", () => {
     budgetPerMonthUsd: null,
     createdAt: AT,
     description: "",
+    executionProfile: {},
     name,
     pausedAt: paused ? AT : null,
     pausedReason: paused ? "Printer jam" : null,

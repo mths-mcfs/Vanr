@@ -9,6 +9,8 @@ export interface CreateDebateBody {
   title: string;
   goal: string;
   agentIds: string[];
+  /** Sectors seated at a cross-sector debate. */
+  sectorIds?: string[];
   userIds?: string[];
   rounds?: number;
   format?: T.DebateFormat;
@@ -31,6 +33,7 @@ export const debates = {
   /** The most opening a debate with these agents and rounds can cost. */
   estimateDebate: e("GET", "/api/v1/workspaces/:workspaceId/debates/estimate", C.DebateEstimate).query<{
     agentIds: readonly string[];
+    sectorIds?: readonly string[];
     rounds: number;
     format?: T.DebateFormat;
   }>(),
@@ -55,6 +58,8 @@ export const debates = {
   ).body<{
     agentsToAdd?: string[];
     agentsToRemove?: string[];
+    sectorsToAdd?: string[];
+    sectorsToRemove?: string[];
     peopleToAdd?: string[];
     peopleToRemove?: string[];
     addSpeakerUserIds?: string[];

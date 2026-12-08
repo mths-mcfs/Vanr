@@ -22,6 +22,7 @@ const sector = (id: string, name: string): Sector => ({
   name,
   slug: id,
   description: "",
+  executionProfile: {},
   status: "active",
   archivedAt: null,
   budgetPerMonthUsd: null,

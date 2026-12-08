@@ -6,12 +6,12 @@
 // policy, and grants resources; a sector lead (or an admin) renames it, pauses and resumes it and manages its
 // members. Money (the cap, the spend, the holds) is only for whoever has `view_usage`, as for agents.
 //
-// Deleting: the ledger, the wiki, memories, runs, gate decisions, domain events, decisions and process runs keep
-// their sector (`ON DELETE RESTRICT`), and so do its processes and a model call in flight, so a sector with any of
-// that is archived, never deleted. One without deletes cleanly: its members and grants go with it, and the
-// channels, routines, bases, approvals and desk bridges that pointed at it keep their workspace and lose only the
-// sector. An archived sector takes no more edits, members or grants; removing a member or revoking a grant still
-// works.
+// Deleting: the ledger, the wiki, memories, runs, routines, integration usage, gate decisions, domain events,
+// decisions and process runs keep their sector (`ON DELETE RESTRICT`), and so do its processes and a model call in
+// flight, so a sector with any of that is archived, never deleted. One without deletes cleanly: its members, grants
+// and runner secrets and network requests go with it, and the channels, bases, approvals, desk bridges, secret
+// prompts and browser interventions that pointed at it keep their workspace and lose only the sector. An archived
+// sector takes no more edits, members or grants; removing a member or revoking a grant still works.
 import type {
   CredentialCandidate,
   Sector,
@@ -65,6 +65,7 @@ export function toSector(row: SectorRow, money: boolean): Sector {
     budgetPerMonthUsd: money ? row.budgetPerMonthUsd : null,
     createdAt: row.createdAt.toISOString(),
     description: row.description,
+    executionProfile: row.executionProfile,
     name: row.name,
     pausedAt: iso(row.pausedAt),
     pausedReason: row.pausedReason,
@@ -90,6 +91,7 @@ export function toSectorGrant(row: GrantRow): SectorGrant {
     createdAt: row.createdAt.toISOString(),
     createdBy: row.createdBy,
     mode: row.mode,
+    policy: row.policy,
     resourceId: row.resourceId,
     resourceKind: row.resourceKind,
     revokedAt: iso(row.revokedAt),
@@ -424,7 +426,8 @@ export async function grantsOf(db: Db, sector: SectorRow, opts: { revoked?: bool
 
 /**
  * Whether the resource exists in the workspace and can be granted. A connection must be a workspace account (an
- * agent's own account stays the agent's); a runner folder is `<runnerId>:<path>`, one of the runner's folders.
+ * agent's own account stays the agent's); a data source is an external SQL database; a runner folder is
+ * `<runnerId>:<path>`, one of the runner's folders.
  */
 async function grantable(
   db: Db | Tx,
@@ -468,6 +471,15 @@ async function grantable(
           .select({ id: t.id })
           .from(t)
           .where(and(eq(t.workspaceId, workspaceId), eq(t.id, id), isNull(t.revokedAt))),
+      );
+    }
+    case "data_source": {
+      const t = schema.dataSources;
+      return one(
+        db
+          .select({ id: t.id })
+          .from(t)
+          .where(and(eq(t.workspaceId, workspaceId), eq(t.id, id))),
       );
     }
     case "database": {

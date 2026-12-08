@@ -73,6 +73,8 @@ export interface DeskConfig {
   calendarAvailability?: { calendarIds: string[] } | null;
   /** Wait this long after a customer message for more before replying. */
   debounceMs?: number;
+  /** Model of the bridge's replies; missing means the sector's execution profile. */
+  model?: string;
   /** Desk tools the runtime may call. */
   tools?: string[];
 }

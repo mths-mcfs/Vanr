@@ -196,6 +196,17 @@ export interface MessageMeta {
   testModel?: boolean;
   memoryEdits?: { itemId: string; kind: string; text: string }[];
   debate?: { debateId: string; title: string };
+  /** A process draft the principal agent wrote or changed: the card opens it in the process editor. */
+  processDraft?: {
+    dryRunSummary?: string | null;
+    name: string;
+    processId: string;
+    sectorId: string;
+    stepCount: number;
+    steps: { id: string; kind: string; title: string }[];
+    /** The published version the draft was written over; null for a process never published. */
+    version: number | null;
+  };
   debateSuggestion?: {
     agentIds: string[];
     debateId?: string | null;

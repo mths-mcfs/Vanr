@@ -57,7 +57,13 @@ export type RoutineTarget =
   | { channelId: string; kind: "channel" }
   | { kind: "dm" }
   | { kind: "file" }
-  | { agentIds: string[]; kind: "debate"; roundLimit: number }
+  | {
+      agentIds: string[];
+      kind: "debate";
+      roundLimit: number;
+      /** Sectors seated at the debate, each arguing from its own policies. */
+      sectorIds?: string[];
+    }
   | { kind: "conversation" }
   | ProcessRoutineTarget;
 
@@ -113,7 +119,8 @@ export interface RoutinePolicy {
 
 /** What a version of the routine holds (and its draft). */
 export interface RoutineContent {
-  agentId: string;
+  /** Null only for a sector's process routine. */
+  agentId: string | null;
   name: string;
   policy: RoutinePolicy;
   prompt: string;
@@ -144,7 +151,8 @@ export interface RoutineVersion {
 export interface Routine {
   id: string;
   active: boolean;
-  agentId: string;
+  /** Null only for a sector's process routine. */
+  agentId: string | null;
   createdAt: string;
   createdBy: string;
   /** The unpublished edit, only for whoever may change the routine. */
@@ -174,7 +182,8 @@ export interface Routine {
 
 /** What a routine is made of, as the screen sends it. */
 export interface RoutineFields {
-  agentId: string;
+  /** Null only for a sector's process routine. */
+  agentId: string | null;
   name?: string;
   policy?: Partial<RoutinePolicy>;
   prompt: string;

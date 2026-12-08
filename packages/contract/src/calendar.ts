@@ -45,7 +45,8 @@ export interface CalendarProposal {
 
 /** A future run of a routine the person sees, or one already registered and waiting (`queued`). */
 export interface CalendarRoutineRun {
-  agentId: string;
+  /** Null for a sector's process routine. */
+  agentId: string | null;
   at: string;
   /** Whoever may change the routine skips this time (not one already in the queue). */
   canSkip: boolean;
@@ -71,7 +72,12 @@ export interface CalendarRange {
     title: string;
   }[];
   /** Routines without a time: they run when something happens (event, webhook, email). */
-  eventRoutines: { agentId: string; kind: "email" | "event" | "webhook"; name: string; routineId: string }[];
+  eventRoutines: {
+    agentId: string | null;
+    kind: "email" | "event" | "webhook";
+    name: string;
+    routineId: string;
+  }[];
   events: CalendarEvent[];
   proposals: CalendarProposal[];
   /** The routines' future runs (schedule and one-off, by the scheduler's rule) and the ones already queued. */

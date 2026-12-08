@@ -4,6 +4,7 @@ import type { IssueFilter, RecurrenceRule } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
   doublePrecision,
   foreignKey,
   index,
@@ -253,9 +254,8 @@ export const routines = pgTable(
     workspaceId: workspace(),
     name: text("name").notNull(),
     prompt: text("prompt").notNull(),
-    agentId: text("agent_id")
-      .notNull()
-      .references(() => agents.id, { onDelete: "cascade" }),
+    /** Null only for a sector's process routine: the process runs without an agent. */
+    agentId: text("agent_id").references(() => agents.id, { onDelete: "cascade" }),
     target: jsonb("target").$type<Record<string, unknown>>().notNull(),
     /** The first trigger (the one the list shows). The others are in `extraTriggers`. */
     trigger: jsonb("trigger").$type<Record<string, unknown>>().notNull(),
@@ -307,11 +307,16 @@ export const routines = pgTable(
     index("routines_due_idx").on(t.nextFireAt).where(sql`active`),
     uniqueIndex("routines_hook_uq").on(t.hookId),
     index("routines_sector_idx").on(t.workspaceId, t.sectorId).where(sql`sector_id is not null`),
+    // An agentless routine has nothing but its sector: the sector can't be deleted from under it.
     foreignKey({
       name: "routines_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
-    }).onDelete("set null"),
+    }).onDelete("restrict"),
+    check(
+      "routines_actor_chk",
+      sql`${t.agentId} is not null or (${t.sectorId} is not null and ${t.target}->>'kind' = 'process')`,
+    ),
   ],
 );
 

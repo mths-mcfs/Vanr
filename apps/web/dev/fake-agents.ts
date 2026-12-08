@@ -604,7 +604,8 @@ export class FakeAgents {
         const run = this.runs.find(
           (candidate) => candidate.workspaceId === scope.workspaceId && candidate.id === text(params.runId),
         );
-        if (run === undefined) return notFound("Run");
+        // A sector's own run has no agent to write the draft, as on the server.
+        if (run === undefined || run.agentId === null) return notFound("Run");
         const draft: T.SkillDraft = {
           agentId: run.agentId,
           runId: run.id,

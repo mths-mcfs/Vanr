@@ -151,7 +151,7 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
     .where(and(eq(routines.workspaceId, me.workspaceId), eq(routines.active, true)));
   const visible = [];
   for (const r of active) if (await canSeeRoutine(deps, me, r)) visible.push(r);
-  const names = await agentNames(db, [...new Set(visible.map((r) => r.agentId))]);
+  const names = await agentNames(db, [...new Set(visible.flatMap((r) => (r.agentId ? [r.agentId] : [])))]);
   // A run someone skipped won't happen: it leaves the feed, as it is struck through on the calendar.
   const skipped = await skippedRuns(
     deps,
@@ -162,7 +162,7 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
   );
   for (const r of visible) {
     const anchor = anchorOf(r);
-    const agent = names.get(r.agentId)?.name ?? "";
+    const agent = (r.agentId && names.get(r.agentId)?.name) || "";
     // Every timed trigger of the routine counts, wherever it sits in the list.
     const times = new Set<number>();
     for (const trigger of triggersOf(r)) {

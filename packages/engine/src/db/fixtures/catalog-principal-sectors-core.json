@@ -1,0 +1,271 @@
+{
+  "columns": [
+    {
+      "table": "browser_interventions",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_log_entries",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "debates",
+      "name": "sector_ids",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "integration_usage",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "integration_usage",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "network_requests",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "routines",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "runner_secrets",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "runner_secrets",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "runs",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "secret_prompts",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "sector_grants",
+      "name": "policy_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "sectors",
+      "name": "execution_profile_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "browser_interventions",
+      "name": "browser_interventions_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "debates",
+      "name": "debates_sector_ids_not_null",
+      "type": "n",
+      "definition": "NOT NULL sector_ids"
+    },
+    {
+      "table": "integration_usage",
+      "name": "integration_usage_actor_chk",
+      "type": "c",
+      "definition": "CHECK (((agent_id IS NOT NULL) OR (sector_id IS NOT NULL)))"
+    },
+    {
+      "table": "integration_usage",
+      "name": "integration_usage_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "network_requests",
+      "name": "network_requests_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "routines",
+      "name": "routines_actor_chk",
+      "type": "c",
+      "definition": "CHECK (((agent_id IS NOT NULL) OR ((sector_id IS NOT NULL) AND ((target ->> 'kind'::text) = 'process'::text))))"
+    },
+    {
+      "table": "routines",
+      "name": "routines_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "runner_secrets",
+      "name": "runner_secrets_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "runner_secrets",
+      "name": "runner_secrets_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "runner_secrets",
+      "name": "runner_secrets_scope_uq",
+      "type": "u",
+      "definition": "UNIQUE NULLS NOT DISTINCT (agent_id, runner_id, name, sector_id)"
+    },
+    {
+      "table": "runner_secrets",
+      "name": "runner_secrets_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "runs",
+      "name": "runs_actor_chk",
+      "type": "c",
+      "definition": "CHECK (((agent_id IS NOT NULL) OR (sector_id IS NOT NULL)))"
+    },
+    {
+      "table": "secret_prompts",
+      "name": "secret_prompts_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((resource_kind = ANY (ARRAY['agent'::text, 'connection'::text, 'credential'::text, 'data_source'::text, 'database'::text, 'mail_connection'::text, 'runner'::text, 'runner_folder'::text])))"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_policy_chk",
+      "type": "c",
+      "definition": "CHECK ((jsonb_typeof(policy_json) = 'object'::text))"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_policy_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL policy_json"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_execution_profile_chk",
+      "type": "c",
+      "definition": "CHECK ((jsonb_typeof(execution_profile_json) = 'object'::text))"
+    },
+    {
+      "table": "sectors",
+      "name": "sectors_execution_profile_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL execution_profile_json"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "browser_log_entries",
+      "name": "browser_log_entries_sector_idx",
+      "definition": "CREATE INDEX browser_log_entries_sector_idx ON public.browser_log_entries USING btree (sector_id, at) WHERE (sector_id IS NOT NULL)"
+    },
+    {
+      "table": "integration_usage",
+      "name": "integration_usage_sector_idx",
+      "definition": "CREATE INDEX integration_usage_sector_idx ON public.integration_usage USING btree (sector_id, resource_id, kind, at) WHERE (sector_id IS NOT NULL)"
+    },
+    {
+      "table": "network_requests",
+      "name": "network_requests_open_uq",
+      "definition": "CREATE UNIQUE INDEX network_requests_open_uq ON public.network_requests USING btree (agent_id, COALESCE(sector_id, ''::text), domain) WHERE (status = ANY (ARRAY['pending'::text, 'allowed'::text]))"
+    },
+    {
+      "table": "runner_secrets",
+      "name": "runner_secrets_pkey",
+      "definition": "CREATE UNIQUE INDEX runner_secrets_pkey ON public.runner_secrets USING btree (id)"
+    },
+    {
+      "table": "runner_secrets",
+      "name": "runner_secrets_scope_uq",
+      "definition": "CREATE UNIQUE INDEX runner_secrets_scope_uq ON public.runner_secrets USING btree (agent_id, runner_id, name, sector_id) NULLS NOT DISTINCT"
+    }
+  ],
+  "removed": {
+    "constraints": [
+      {
+        "table": "integration_usage",
+        "name": "integration_usage_agent_id_not_null"
+      },
+      {
+        "table": "routines",
+        "name": "routines_agent_id_not_null"
+      },
+      {
+        "table": "runner_secrets",
+        "name": "runner_secrets_agent_id_runner_id_name_pk"
+      },
+      {
+        "table": "runs",
+        "name": "runs_agent_id_not_null"
+      }
+    ],
+    "indexes": [
+      {
+        "table": "runner_secrets",
+        "name": "runner_secrets_agent_id_runner_id_name_pk"
+      }
+    ]
+  }
+}

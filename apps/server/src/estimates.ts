@@ -138,7 +138,7 @@ export async function estimateRoutine(
   const extra = contextChars(triggersOf(row));
   let bound: { upToUsd: number | null; calls: number } | null = null;
   if (target.kind === "file") {
-    const [agent] = await speakerAgents(db, workspaceId, [row.agentId]);
+    const [agent] = row.agentId ? await speakerAgents(db, workspaceId, [row.agentId]) : [];
     if (agent && priced([agent], at))
       bound = { upToUsd: fileUpToUsd(agent, fileRoutineSystem(agent), row.prompt, extra, at), calls: 1 };
   } else if (target.kind === "debate")

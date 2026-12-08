@@ -1,6 +1,6 @@
 // Visual flow graph of a debate: participants (preserving anonymity while blind), round-by-round
 // positions and replies, synthesis/outcome verdict, and proposed destinations/issues.
-import type { DebateDetail, DebatePost } from "@vanr/contract";
+import type { DebateDetail, DebatePost, DebateSpeaker } from "@vanr/contract";
 import { useMemo } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import {
@@ -18,7 +18,7 @@ export interface DebateGraphLabels {
   participant: string;
   roundName: (round: number) => string;
   speakerName: (post: DebatePost) => string;
-  seatName: (seat: { type: "agent" | "person"; id: string }) => string;
+  seatName: (seat: DebateSpeaker) => string;
   skipped: string;
   noAnswer: string;
   confidence: (percent: number) => string;

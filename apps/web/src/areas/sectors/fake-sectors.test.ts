@@ -31,6 +31,7 @@ const sector = (fields: Partial<T.Sector> & Pick<T.Sector, "id" | "name" | "slug
   budgetPerMonthUsd: null,
   createdAt: AT,
   description: "",
+  executionProfile: {},
   pausedAt: null,
   pausedReason: null,
   policy: {},

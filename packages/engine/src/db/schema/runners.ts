@@ -9,10 +9,22 @@ import type {
   SecretBrowserBinding,
 } from "@vanr/contract";
 import { sql } from "drizzle-orm";
-import { boolean, index, integer, jsonb, pgTable, primaryKey, text, uniqueIndex } from "drizzle-orm/pg-core";
+import {
+  boolean,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
 import { agents } from "./agents";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { BlockedLoad } from "./json";
+import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
 
 const workspace = () =>
@@ -123,6 +135,8 @@ export const networkRequests = pgTable(
     threadId: text("thread_id"),
     messageId: text("message_id"),
     runId: text("run_id"),
+    /** Sector the blocked process worked for: an allowed domain then joins only that sector's list. */
+    sectorId: text("sector_id"),
     decidedBy: text("decided_by"),
     decidedAt: ts("decided_at"),
     createdAt: createdAt(),
@@ -130,8 +144,13 @@ export const networkRequests = pgTable(
   (t) => [
     index("network_requests_agent_idx").on(t.agentId, t.status),
     uniqueIndex("network_requests_open_uq")
-      .on(t.agentId, t.domain)
+      .on(t.agentId, sql`coalesce(${t.sectorId}, '')`, t.domain)
       .where(sql`${t.status} in ('pending', 'allowed')`),
+    foreignKey({
+      name: "network_requests_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("cascade"),
   ],
 );
 
@@ -345,17 +364,30 @@ export const secretPrompts = pgTable(
     decidedBy: text("decided_by"),
     /** Browser secret: only typed on these sites and in this kind of field (sealed along with the value). */
     browser: jsonb("browser").$type<SecretBrowserBinding>(),
+    /** Sector the secret is asked for: once delivered it belongs to that sector's executions only. */
+    sectorId: text("sector_id"),
     createdAt: createdAt(),
     expiresAt: ts("expires_at").notNull(),
     fulfilledAt: ts("fulfilled_at"),
   },
-  (t) => [index("secret_prompts_agent_idx").on(t.agentId)],
+  (t) => [
+    index("secret_prompts_agent_idx").on(t.agentId),
+    foreignKey({
+      name: "secret_prompts_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+  ],
 );
 
-/** What the agent has stored on each runner (name only: the value never passes here in the clear). */
+/**
+ * What the agent has stored on each runner (name only: the value never passes here in the clear). One secret per
+ * agent, runner, name and sector; null `sectorId` is the agent's own, and counts as one value in the key.
+ */
 export const runnerSecrets = pgTable(
   "runner_secrets",
   {
+    id: text("id").primaryKey(),
     agentId: text("agent_id")
       .notNull()
       .references(() => agents.id, { onDelete: "cascade" }),
@@ -366,9 +398,17 @@ export const runnerSecrets = pgTable(
     filePath: text("file_path"),
     deliveredBy: text("delivered_by"),
     browser: jsonb("browser").$type<SecretBrowserBinding>(),
+    sectorId: text("sector_id"),
     updatedAt: updatedAt(),
   },
-  (t) => [primaryKey({ columns: [t.agentId, t.runnerId, t.name] })],
+  (t) => [
+    unique("runner_secrets_scope_uq").on(t.agentId, t.runnerId, t.name, t.sectorId).nullsNotDistinct(),
+    foreignKey({
+      name: "runner_secrets_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 /** Why the person couldn't do it: the agent decides its next step from this. */
@@ -405,13 +445,21 @@ export const browserInterventions = pgTable(
     threadId: text("thread_id"),
     messageId: text("message_id"),
     runId: text("run_id"),
+    sectorId: text("sector_id"),
     createdAt: createdAt(),
     /** When the person took control: the deadline (`expiresAt`) starts again from here. */
     takenAt: ts("taken_at"),
     expiresAt: ts("expires_at").notNull(),
     handledAt: ts("handled_at"),
   },
-  (t) => [index("browser_interventions_agent_idx").on(t.agentId)],
+  (t) => [
+    index("browser_interventions_agent_idx").on(t.agentId),
+    foreignKey({
+      name: "browser_interventions_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+  ],
 );
 
 export const browserPolicies = pgTable("browser_policies", {
@@ -436,8 +484,8 @@ export const browserPolicies = pgTable("browser_policies", {
 
 /**
  * The agent's browser log, one entry per action. Append-only: a database trigger rejects UPDATE and DELETE
- * (`browser_log_entries_append_only`), and no route writes here. No foreign key: deleting an agent or a
- * workspace does not take the log with it. Thumbnails live in the blob store, outside the files
+ * (`browser_log_entries_append_only`), and no route writes here. No foreign key (not even to the sector): deleting
+ * an agent, a sector or a workspace does not take the log with it. Thumbnails live in the blob store, outside the files
  * (`browser-log/<workspace>/<agent>/<entry>.jpg`).
  */
 export const browserLogEntries = pgTable(
@@ -449,6 +497,7 @@ export const browserLogEntries = pgTable(
     runnerId: text("runner_id").notNull(),
     runId: text("run_id"),
     channelId: text("channel_id"),
+    sectorId: text("sector_id"),
     /** Tool (`browser_click`) and what it asked for, without secret values. */
     tool: text("tool").notNull(),
     action: jsonb("action").$type<Record<string, unknown>>().notNull(),
@@ -464,5 +513,6 @@ export const browserLogEntries = pgTable(
   (t) => [
     index("browser_log_entries_agent_idx").on(t.agentId, t.at),
     index("browser_log_entries_run_idx").on(t.runId),
+    index("browser_log_entries_sector_idx").on(t.sectorId, t.at).where(sql`sector_id is not null`),
   ],
 );
