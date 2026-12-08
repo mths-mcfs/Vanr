@@ -510,15 +510,6 @@ const CDP_EVENTS = {
 
 const personDriving = () => new RunnerError("person_driving", "A person has control of this browser");
 
-/**
- * The person's live view of a browser, sent without a scope, reaches it from any scope. The site rules
- * (`browser.policy`) and a close, a person's too, reach only the scope that opened it: the agent's own rules never
- * replace a sector's, and closing the agent's own browser never closes a sector's.
- */
-function isControl(op: RunnerOp, agent: Principal): boolean {
-  return !agent.scope && op.startsWith("live_view.");
-}
-
 /** The agent's browser is open in another scope (a sector, or outside one): this request does not touch it. */
 function sameScope(open: Principal, asked: Principal) {
   if (scopeKey(open.scope) !== scopeKey(asked.scope))
@@ -568,10 +559,9 @@ export class CdpBrowser implements BrowserDriver {
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (signal?.aborted) throw canceled();
-    // One browser per agent, bound to the scope that opened it: a request from another sector neither drives it
-    // nor reads it. Only the person's live view (sent without a scope) reaches it from anywhere.
+    // One browser per agent, bound to the scope that opened it: a request from another scope (a sector, or outside
+    // one) neither drives, reads, watches, rules nor closes it; a person's too, live view included.
     let open = this.sessions.get(agent.id)?.agent ?? this.launching.get(agent.id);
-    const control = isControl(op, agent);
     // A browser a person's live view opened, with no person driving it, gives way to the agent's action of
     // another scope instead of keeping that scope out.
     if (
@@ -584,7 +574,7 @@ export class CdpBrowser implements BrowserDriver {
         open = this.sessions.get(agent.id)?.agent ?? this.launching.get(agent.id);
       }
     }
-    if (open && !control) sameScope(open, agent);
+    if (open) sameScope(open, agent);
     switch (op) {
       case "browser.close": {
         // The agent does not close a browser a person took over; the person (without `driver`) closes it.
@@ -615,11 +605,12 @@ export class CdpBrowser implements BrowserDriver {
       }
       case "live_view.start": {
         const a = args as OpArgs<"live_view.start">;
-        const watch = control && !this.sessions.has(agent.id) && !this.starting.has(agent.id);
+        // A person's live view that opens the agent's own browser only to watch it gives way to a sector's agent.
+        const watch = !agent.scope && !this.sessions.has(agent.id) && !this.starting.has(agent.id);
         if (watch) this.watching.add(agent.id);
         let s: Session;
         try {
-          s = await this.session(agent, send, a.policy, control);
+          s = await this.session(agent, send, a.policy);
         } finally {
           if (watch) this.watching.delete(agent.id);
         }
@@ -798,12 +789,11 @@ export class CdpBrowser implements BrowserDriver {
     agent: Principal,
     send: (frame: RunnerFrame) => boolean,
     policy: BrowserPolicy,
-    control = false,
   ): Promise<Session> {
     if (this.closing) throw canceled();
     const live = this.sessions.get(agent.id);
     if (live && !live.cdp.closed) {
-      if (!control) sameScope(live.agent, agent);
+      sameScope(live.agent, agent);
       live.send = send;
       return live;
     }
@@ -818,7 +808,7 @@ export class CdpBrowser implements BrowserDriver {
     }
     const s = await start;
     if (this.closing) throw canceled();
-    if (!control) sameScope(s.agent, agent);
+    sameScope(s.agent, agent);
     s.send = send;
     return s;
   }
