@@ -534,6 +534,78 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
   });
 
+  test("an unresolved Base conflict survives a second stale review and clears when the admin edits that Base", async () => {
+    const { server } = withDeskRuntime();
+    Object.assign(bridge(server, "brg_wa_uazapi"), {
+      sectorId: "sec_sales",
+      deskConfig: {
+        bases: [{ databaseId: "base_catalog", viewIds: ["view_public"], columns: ["p_name"] }],
+      },
+    });
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
+    const dialog = await openRuntime(app, "WhatsApp Comercial");
+    const opened = bridge(server, "brg_wa_uazapi").version;
+
+    // First conflict: other admin adds view_internal while this admin adds column Preço.
+    Object.assign(bridge(server, "brg_wa_uazapi"), {
+      deskConfig: {
+        bases: [
+          {
+            databaseId: "base_catalog",
+            viewIds: ["view_public", "view_internal"],
+            columns: ["p_name"],
+          },
+        ],
+      },
+      version: opened + 1,
+    });
+    const catalog = await within(dialog).findByRole("listitem", { name: "Catálogo" });
+    await app.user.click(
+      within(await within(catalog).findByRole("group", { name: "Columns" })).getByRole("button", {
+        name: "Preço",
+      }),
+    );
+    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(await within(dialog).findByRole("button", { name: "Review the latest settings" }));
+    expect(await within(dialog).findByText("Review concurrent Base grant changes")).toBeDefined();
+
+    // Second unrelated change arrives while the Base conflict is still unresolved.
+    await act(async () => {
+      Object.assign(bridge(server, "brg_wa_uazapi"), {
+        deskConfig: {
+          bases: [
+            {
+              databaseId: "base_catalog",
+              viewIds: ["view_public", "view_internal"],
+              columns: ["p_name"],
+            },
+          ],
+          debounceMs: 5000,
+        },
+        version: opened + 2,
+      });
+      server.emit(WS, { type: "desk.bridge_updated", bridgeId: "brg_wa_uazapi" });
+    });
+    await app.user.click(await within(dialog).findByRole("button", { name: "Review the latest settings" }));
+
+    // The unresolved Base conflict must still block Save after the second review.
+    expect(within(dialog).getByText("Review concurrent Base grant changes")).toBeDefined();
+    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    expect(save.hasAttribute("disabled")).toBe(true);
+
+    // Explicitly editing the conflicted Base clears the conflict and re-enables Save.
+    const refreshedCatalog = await within(dialog).findByRole("listitem", { name: "Catálogo" });
+    await app.user.click(
+      within(await within(refreshedCatalog).findByRole("group", { name: "Columns" })).getByRole("button", {
+        name: "Preço",
+      }),
+    );
+    await waitFor(() =>
+      expect(within(dialog).queryByText("Review concurrent Base grant changes") === null).toBe(true),
+    );
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+  });
+
   test("reviewing stale settings disables Save when merged calendars exceed the 10-calendar limit", async () => {
     const { server, patches } = withDeskRuntime();
     const nine = Array.from({ length: 9 }, (_, i) => `cal_ext_${i + 1}`);

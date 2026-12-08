@@ -57,18 +57,23 @@ export function DeskRuntimeDialog({
   const bridges = useApiQuery("listDeskBridges", { workspaceId });
   const [opened, setOpened] = useState(bridge);
   const live = bridges.data?.find((b) => b.id === bridge.id) ?? opened;
-  const [f, setF] = useState<DeskRuntimeForm>(() => formOf(bridge));
+  const [draft, setDraft] = useState<{ form: DeskRuntimeForm; baseConflicts: string[] }>(() => ({
+    form: formOf(bridge),
+    baseConflicts: [],
+  }));
+  const f = draft.form;
+  const baseConflicts = draft.baseConflicts;
   const current = useRef(f);
   current.current = f;
   // Bumped when the form moves onto newer settings, so the sections that keep their own state start over.
   const [rev, setRev] = useState(0);
-  const [baseConflicts, setBaseConflicts] = useState<string[]>([]);
   const [baseStatus, setBaseStatus] = useState<Record<string, BaseGrantStatus>>({});
   const onBaseStatus = useCallback(
     (id: string, s: BaseGrantStatus) => setBaseStatus((cur) => (cur[id] === s ? cur : { ...cur, [id]: s })),
     [],
   );
-  const set = (patch: Partial<DeskRuntimeForm>) => setF((cur) => ({ ...cur, ...patch }));
+  const set = (patch: Partial<DeskRuntimeForm>) =>
+    setDraft((cur) => ({ ...cur, form: { ...cur.form, ...patch } }));
   const update = useApiMutation("updateDeskBridge", {
     invalidates: () => [{ method: "listDeskBridges" as const, args: { workspaceId } }],
     gcTime: 0,
@@ -98,9 +103,14 @@ export function DeskRuntimeDialog({
       : (limitProblem ?? (grantsInvalid ? "deskRuntime.grants.basesInvalid" : null));
 
   const review = () => {
-    const next = rebaseFormWithConflicts(opened, live, current.current);
-    setF(next.form);
-    setBaseConflicts(next.baseConflicts);
+    setDraft((cur) => {
+      const next = rebaseFormWithConflicts(opened, live, cur.form);
+      const surviving = cur.baseConflicts.filter((id) => next.form.bases.some((g) => g.databaseId === id));
+      return {
+        form: next.form,
+        baseConflicts: [...new Set([...surviving, ...next.baseConflicts])],
+      };
+    });
     setOpened(live);
     setRev((r) => r + 1);
   };
@@ -186,7 +196,11 @@ export function DeskRuntimeDialog({
               role="alert"
               title={t("deskRuntime.stale.baseConflictTitle")}
               actions={
-                <UI.Button size="sm" disabled={busy} onClick={() => setBaseConflicts([])}>
+                <UI.Button
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setDraft((cur) => ({ ...cur, baseConflicts: [] }))}
+                >
                   {t("deskRuntime.stale.baseConflictKeep")}
                 </UI.Button>
               }
@@ -209,16 +223,16 @@ export function DeskRuntimeDialog({
               sectorId={f.sectorId}
               bases={f.bases}
               calendarIds={f.calendarIds}
-              onBasesChange={(bases) => {
-                setBaseConflicts((ids) =>
-                  ids.filter((id) => {
-                    const prev = current.current.bases.find((g) => g.databaseId === id);
+              onBasesChange={(bases) =>
+                setDraft((cur) => ({
+                  form: { ...cur.form, bases },
+                  baseConflicts: cur.baseConflicts.filter((id) => {
+                    const prev = cur.form.bases.find((g) => g.databaseId === id);
                     const next = bases.find((g) => g.databaseId === id);
                     return prev !== undefined && next !== undefined && same(prev, next);
                   }),
-                );
-                set({ bases });
-              }}
+                }))
+              }
               onCalendarsChange={(calendarIds) => set({ calendarIds })}
               onBaseStatus={onBaseStatus}
             />
