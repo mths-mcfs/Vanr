@@ -1,6 +1,6 @@
 // Visual graph view of a routine: models ONLY the actual contract flow
-// triggers -> agent -> target channel/destination (packages/contract/src/routines.ts:105-113),
-// with zero invented multi-step chains.
+// triggers -> agent -> target channel/destination or the process it starts
+// (packages/contract/src/routines.ts), with zero invented multi-step chains.
 import { useApiQuery } from "@vanr/client/react";
 import type { Routine, RoutineTrigger } from "@vanr/contract";
 import { useMemo } from "react";
@@ -12,6 +12,7 @@ import {
   type GraphNodeInput,
 } from "../GraphCanvas.tsx";
 import type { Actors } from "../issues/shared.tsx";
+import { onDomainEvent, startsProcess, useRoutineProcesses } from "./processes.ts";
 import { useTargetText, useTriggerText } from "./words.ts";
 
 export interface RoutineGraphLabels {
@@ -30,10 +31,16 @@ export interface RoutineGraphLabels {
   targetLabel: string;
   debateAgents?: string;
   debateRounds?: string;
+  /** The process a routine starts: its sector, whether it runs and the run's input, already worded. */
+  processDetails?: GraphCardDetail[];
+  /** The label of a domain event's raw type. */
+  eventTypeLabel?: string;
 }
 
-function triggerDetails(trigger: RoutineTrigger): GraphCardDetail[] {
+function triggerDetails(trigger: RoutineTrigger, eventTypeLabel?: string): GraphCardDetail[] {
   const out: GraphCardDetail[] = [];
+  if (eventTypeLabel !== undefined && onDomainEvent(trigger))
+    out.push({ label: eventTypeLabel, value: trigger.event });
   if (trigger.kind === "email") {
     out.push({ label: "folder", value: trigger.folder });
     if (trigger.filter?.from && trigger.filter.from.length > 0) {
@@ -67,7 +74,7 @@ export function buildRoutineGraph(
 
   triggers.forEach((trigger, index) => {
     const id = `trigger:${index}`;
-    const details = triggerDetails(trigger);
+    const details = triggerDetails(trigger, labels.eventTypeLabel);
     nodes.push({
       id,
       data: {
@@ -111,6 +118,8 @@ export function buildRoutineGraph(
     if (labels.debateAgents) targetDetails.push({ label: labels.agent, value: labels.debateAgents });
     if (labels.debateRounds) targetDetails.push({ label: labels.policyLabel, value: labels.debateRounds });
   }
+  if (routine.target.kind === "process" && labels.processDetails)
+    targetDetails.push(...labels.processDetails);
 
   nodes.push({
     id: targetNodeId,
@@ -147,6 +156,7 @@ export default function RoutineGraph({
   const channels = useApiQuery("listChannels", { workspaceId });
   const triggerText = useTriggerText();
   const targetText = useTargetText();
+  const processes = useRoutineProcesses(workspaceId, startsProcess(routine.target));
 
   const graph = useMemo(() => {
     const channelName = (id: string) => channels.data?.find((channel) => channel.id === id)?.name;
@@ -166,6 +176,24 @@ export default function RoutineGraph({
       routine.target.kind === "debate"
         ? t("recur.graph.rounds", { count: routine.target.roundLimit })
         : undefined;
+    const started = startsProcess(routine.target) ? processes.process(routine.target.processId) : undefined;
+    const processDetails: GraphCardDetail[] | undefined = startsProcess(routine.target)
+      ? [
+          ...(started === undefined
+            ? []
+            : [
+                {
+                  label: t("recur.linked.sector"),
+                  value: processes.sectorName(started.sectorId) ?? t("recur.process.sectorHidden"),
+                },
+                { label: t("recur.linked.status"), value: t(`recur.process.status.${started.status}`) },
+              ]),
+          ...Object.entries(routine.target.inputMapping).map(([field, path]) => ({
+            label: t("recur.linked.input"),
+            value: t("recur.linked.mapped", { field, path }),
+          })),
+        ]
+      : undefined;
 
     return buildRoutineGraph(routine, {
       trigger: t("recur.graph.trigger"),
@@ -180,11 +208,13 @@ export default function RoutineGraph({
       policyLabel: t("recur.graph.policy"),
       reviewOnLabel: t("recur.graph.reviewOn"),
       triggerLabel: triggerText,
-      targetLabel: targetText(routine.target, channelName),
+      targetLabel: targetText(routine.target, channelName, (id) => processes.process(id)?.name),
+      eventTypeLabel: t("recur.linked.eventType"),
       ...(debateAgents !== undefined && { debateAgents }),
       ...(debateRounds !== undefined && { debateRounds }),
+      ...(processDetails !== undefined && { processDetails }),
     });
-  }, [routine, actors, channels.data, t, triggerText, targetText]);
+  }, [routine, actors, channels.data, t, triggerText, targetText, processes]);
 
   return (
     <GraphCanvas

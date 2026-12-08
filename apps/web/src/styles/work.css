@@ -1603,6 +1603,76 @@
     min-width: 0;
   }
 
+  /* ---------- the process a routine starts, and what it is linked to ---------- */
+
+  .work-process-target {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    min-width: 0;
+    margin: 0;
+    padding: var(--vr-space-3);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .work-process-target > legend {
+    float: left;
+    padding: 0;
+  }
+
+  .work-process-target > .vr-button {
+    align-self: flex-start;
+  }
+
+  .work-mapping {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-mapping__row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+    align-items: end;
+    gap: var(--vr-space-2);
+  }
+
+  .work-linked__head {
+    margin: var(--vr-space-3) 0 var(--vr-space-1);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-linked__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-linked code {
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+  }
+
+  @media (max-width: 40rem) {
+    .work-mapping__row {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .work-mapping__row > :nth-child(2) {
+      grid-column: 1;
+    }
+  }
+
   /* ---------- what a test would do; the versions ---------- */
 
   .work-run__would {

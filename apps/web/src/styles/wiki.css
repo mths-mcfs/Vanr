@@ -960,6 +960,310 @@
     color: var(--vr-fg-muted);
   }
 
+  /* ---------- where the page stands: scope, kind, status ---------- */
+
+  .wiki-governance {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-2) var(--vr-space-3);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+  }
+
+  .wiki-governance[data-status="official"] {
+    border-color: var(--vr-success-fg);
+    background-color: var(--vr-success-wash);
+  }
+
+  .wiki-governance__status {
+    display: inline-flex;
+    align-items: center;
+    align-self: center;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-neutral-wash);
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .wiki-governance__status[data-status="official"] {
+    background-color: var(--vr-bg-canvas);
+    color: var(--vr-success-fg);
+  }
+
+  .wiki-governance__status[data-status="archived"] {
+    background-color: var(--vr-warning-wash);
+    color: var(--vr-warning-fg);
+  }
+
+  .wiki-governance__facts {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    align-self: center;
+    gap: var(--vr-space-2);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .wiki-governance__actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1);
+    margin-left: auto;
+  }
+
+  .wiki-governance__note {
+    flex-basis: 100%;
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  /* ---------- the promotion's check ---------- */
+
+  .wiki-promotion {
+    display: flex;
+    flex-direction: column;
+    width: min(36rem, 100vw);
+  }
+
+  .wiki-promotion__head,
+  .wiki-promotion__foot {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-3) var(--vr-space-4);
+  }
+
+  .wiki-promotion__head {
+    justify-content: space-between;
+    border-bottom: var(--vr-border) solid var(--vr-line);
+  }
+
+  .wiki-promotion__foot {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    border-top: var(--vr-border) solid var(--vr-line);
+  }
+
+  .wiki-promotion__title {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .wiki-promotion__body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    min-height: 0;
+    padding: var(--vr-space-4);
+    overflow-y: auto;
+  }
+
+  .wiki-promotion__lead,
+  .wiki-promotion__summary {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .wiki-promotion__checking {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .wiki-promotion__section,
+  .wiki-promotion__resolve {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .wiki-promotion__subhead {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .wiki-promotion__subhead[data-tone="danger"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .wiki-promotion__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .wiki-promotion__finding {
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-left: 3px solid var(--vr-danger-fg);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .wiki-promotion__fix {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    margin: 0;
+    padding: var(--vr-space-3);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .wiki-promotion__fix-title {
+    float: left;
+    padding: 0;
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .wiki-promotion__fix > .vr-button,
+  .wiki-promotion__edit > .vr-button {
+    align-self: flex-start;
+  }
+
+  .wiki-promotion__edit {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  /* ---------- premises watched against a Base ---------- */
+
+  .wiki-watchers__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+  }
+
+  .wiki-watchers__head > .wiki-side__heading {
+    margin: 0;
+  }
+
+  .wiki-watchers__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: var(--vr-space-2) 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .wiki-watcher {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-2);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .wiki-watcher__head {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .wiki-watcher__name {
+    flex: 1;
+    min-width: 0;
+    font-weight: var(--vr-weight-strong);
+    overflow-wrap: anywhere;
+  }
+
+  .wiki-watcher__rule,
+  .wiki-watcher__meta,
+  .wiki-watcher__verdict {
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .wiki-watcher__meta {
+    color: var(--vr-fg-muted);
+  }
+
+  .wiki-watcher__verdict {
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-neutral-wash);
+    color: var(--vr-neutral-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .wiki-watcher__verdict[data-tone="success"] {
+    background-color: var(--vr-success-wash);
+    color: var(--vr-success-fg);
+  }
+
+  .wiki-watcher__verdict[data-tone="danger"] {
+    background-color: var(--vr-danger-wash);
+    color: var(--vr-danger-fg);
+  }
+
+  .wiki-watcher__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1);
+  }
+
+  .wiki-watcher-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .wiki-watcher-form__lead {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .wiki-watcher-form__row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+    align-items: end;
+    gap: var(--vr-space-2);
+  }
+
+  .wiki-watcher-form__filter {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .wiki-watcher-form__legend {
+    padding: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
   /* ---------- history ---------- */
 
   .wiki-history {

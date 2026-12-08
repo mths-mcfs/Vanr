@@ -1,0 +1,478 @@
+// Where a wiki page stands as the workspace's knowledge: its scope (the workspace or a sector), its kind, its
+// status, the promotion's check with each way out of its findings, and the premises watched against a Base.
+// The fake server keeps none of the document fields, the check, the promotion, sectors or watchers: this file
+// answers those, over the fake's own page reads and writes.
+import { describe, expect, test } from "bun:test";
+import { screen, waitFor, within } from "@testing-library/react";
+import type { WikiPromotionReport } from "@vanr/client";
+import type { KnowledgeWatcher, Sector, SectorMember } from "@vanr/contract";
+import type { FakeServer } from "../../../../dev/fake-server.ts";
+import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
+
+const PAGE = "/workspace/workspace_birchwood/wiki/press-checklist";
+type App = Awaited<ReturnType<typeof renderApp>>;
+
+const sector = (id: string, name: string): Sector => ({
+  id,
+  name,
+  slug: id,
+  description: "",
+  status: "active",
+  archivedAt: null,
+  budgetPerMonthUsd: null,
+  createdAt: "2026-11-01T10:00:00.000Z",
+  updatedAt: "2026-11-01T10:00:00.000Z",
+  pausedAt: null,
+  pausedReason: null,
+  policy: {} as Sector["policy"],
+});
+const SECTORS = [sector("sec_ops", "Operations"), sector("sec_sales", "Sales")];
+
+const report = (over: Partial<WikiPromotionReport> = {}): WikiPromotionReport => ({
+  pageId: "kp_press",
+  version: 2,
+  document: { docKind: "policy", sectorId: null, policySpec: null },
+  brokenLinks: [],
+  contradictions: [],
+  neighbors: [{ slug: "ink-suppliers", title: "Ink suppliers", docKind: "doc", sectorId: null }],
+  impactedProcesses: [],
+  impactedBases: [],
+  modelChecked: true,
+  uncheckedNeighbors: 0,
+  officialSnapshot: "snap",
+  outOfBudget: false,
+  testModel: false,
+  ...over,
+});
+const CONFLICT = report({
+  contradictions: [
+    {
+      page: { slug: "ink-suppliers", title: "Ink suppliers" },
+      summary: "Ink suppliers says rollers are cleaned weekly; this page says daily.",
+    },
+  ],
+  impactedProcesses: [{ id: "prc_print", name: "Print run", sectorId: "sec_ops", status: "active" }],
+});
+
+type Call = { verb: string; path: string; body: Record<string, unknown> };
+type Answer = { status?: number; body: unknown };
+type Options = {
+  meta?: { docKind?: string; docStatus?: string; sectorId?: string | null };
+  members?: SectorMember[];
+  check?: () => WikiPromotionReport;
+  /** The promotion's answer; `page` reads the page as it is now (for a promoted outcome). */
+  promote?: (body: Record<string, unknown>, page: () => Promise<unknown>) => Answer;
+  watchers?: KnowledgeWatcher[];
+  watcherValue?: number;
+};
+
+/** Answers what the fake server doesn't keep, and records each such call. */
+function governed(server: FakeServer, options: Options = {}) {
+  const meta = { docKind: "doc", docStatus: "draft", sectorId: null as string | null, ...options.meta };
+  const watchers = [...(options.watchers ?? [])];
+  const calls: Call[] = [];
+  const original = server.fetch.bind(server);
+  server.fetch = (jar) => {
+    const inner = original(jar);
+    const readPage = async (url: string) => {
+      const res = await inner(url, { method: "GET" });
+      return { ...((await res.json()) as object), ...meta };
+    };
+    return async (url, init) => {
+      const target = new URL(url, "https://vanr.test");
+      const path = target.pathname.replace("/api/v1/workspaces/workspace_birchwood", "");
+      const verb = (init.method ?? "GET").toUpperCase();
+      const body =
+        typeof init.body === "string" && init.body !== ""
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      const json = (answer: Answer) => Response.json(answer.body, { status: answer.status ?? 200 });
+      const record = () => calls.push({ verb, path, body });
+      const pageUrl = target.href.replace(/\/(meta|promote|promotion\/check)$/, "");
+      if (verb === "GET" && path === "/wiki/pages/press-checklist")
+        return json({ body: await readPage(target.href) });
+      if (verb === "PATCH" && path === "/wiki/pages/press-checklist/meta") {
+        record();
+        const res = await inner(url, init);
+        if (!res.ok) return res;
+        for (const key of ["docKind", "docStatus", "sectorId"] as const)
+          if (key in body) Object.assign(meta, { [key]: body[key] });
+        return json({ body: await readPage(pageUrl) });
+      }
+      if (verb === "GET" && path === "/sectors") return json({ body: { sectors: SECTORS } });
+      if (verb === "GET" && /^\/sectors\/[^/]+\/members$/.test(path))
+        return json({ body: { members: options.members ?? [] } });
+      if (verb === "POST" && path === "/wiki/pages/press-checklist/promotion/check") {
+        record();
+        return json({ body: (options.check ?? (() => report()))() });
+      }
+      if (verb === "POST" && path === "/wiki/pages/press-checklist/promote") {
+        record();
+        const answer = (options.promote ?? ((): Answer => ({ body: { outcome: "cancelled" } })))(
+          body,
+          async () => {
+            meta.docStatus = "official";
+            return readPage(pageUrl);
+          },
+        );
+        return json({
+          body: await Promise.resolve(answer.body),
+          ...(answer.status && { status: answer.status }),
+        });
+      }
+      if (path.startsWith("/wiki/watchers")) {
+        record();
+        const id = path.split("/")[3];
+        const watcher = watchers.find((each) => each.id === id);
+        if (verb === "GET") return json({ body: { watchers } });
+        if (verb === "POST" && id === undefined) {
+          const made: KnowledgeWatcher = {
+            id: `kw_${watchers.length + 1}`,
+            name: String(body.name),
+            databaseId: String(body.databaseId),
+            pageId: "kp_press",
+            sectorId: null,
+            query: body.query as Record<string, unknown>,
+            assertion: body.assertion as Record<string, unknown>,
+            status: "active",
+            fireCount: 0,
+            lastCheckedAt: null,
+            lastFiredAt: null,
+            createdAt: "2026-11-14T12:00:00.000Z",
+            updatedAt: "2026-11-14T12:00:00.000Z",
+            createdBy: { type: "person", id: "usr_ana" },
+          };
+          watchers.push(made);
+          return json({ status: 201, body: made });
+        }
+        if (watcher === undefined)
+          return json({ status: 404, body: { error: { code: "not_found", message: "" } } });
+        if (verb === "PATCH") {
+          Object.assign(watcher, body);
+          return json({ body: watcher });
+        }
+        if (verb === "DELETE") {
+          watchers.splice(watchers.indexOf(watcher), 1);
+          return new Response(null, { status: 204 });
+        }
+        const value = options.watcherValue ?? 0;
+        const limit = Number(watcher.assertion.value);
+        const holds = watcher.assertion.op === "lt" ? value < limit : value >= limit;
+        watcher.lastCheckedAt = "2026-11-14T12:00:00.000Z";
+        return json({ body: { watcher, value, holds, fired: !holds, skipped: null } });
+      }
+      return inner(url, init);
+    };
+  };
+  return { calls, meta, watchers };
+}
+
+async function open(options: Options = {}, signedInAs = "usr_ana") {
+  const server = newServer();
+  const state = governed(server, options);
+  const app = await renderApp({ path: PAGE, signedInAs, server });
+  const bar = within(await screen.findByRole("region", { name: "Where this page stands" }));
+  return { app, bar, ...state };
+}
+
+async function startPromotion(app: App, bar: ReturnType<typeof within>) {
+  await app.user.click(bar.getByRole("button", { name: "Make official" }));
+  const drawer = within(await screen.findByRole("dialog", { name: "Make Press checklist official" }));
+  await drawer.findByText(/Version 2 checked against 1 official page/);
+  return drawer;
+}
+
+describe("where a wiki page stands", () => {
+  test("a draft is put in a sector and made a policy, each a write over the version read", async () => {
+    const { app, bar, calls } = await open();
+    expect(bar.getByRole("note").textContent).toBe("Draft");
+    await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "Operations");
+    await waitFor(() =>
+      expect(calls.find((call) => call.verb === "PATCH")?.body).toEqual({
+        parentVersion: 2,
+        sectorId: "sec_ops",
+      }),
+    );
+    await waitFor(() =>
+      expect(bar.getByRole("combobox", { name: "Belongs to" }).textContent).toBe("Operations"),
+    );
+    await chooseOption(app, bar.getByRole("combobox", { name: "Kind" }), "Policy");
+    await waitFor(() =>
+      expect(calls.filter((call) => call.verb === "PATCH")[1]?.body).toMatchObject({ docKind: "policy" }),
+    );
+    // Back to the whole workspace is a null sector, not a missing one.
+    await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "The whole workspace");
+    await waitFor(() =>
+      expect(calls.filter((call) => call.verb === "PATCH")[2]?.body).toMatchObject({ sectorId: null }),
+    );
+  });
+
+  test("archived and back to draft through the page's fields, never official", async () => {
+    const { app, bar, calls } = await open();
+    await app.user.click(bar.getByRole("button", { name: "Archive" }));
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Archived"));
+    await app.user.click(bar.getByRole("button", { name: "Back to draft" }));
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Draft"));
+    expect(calls.filter((call) => call.verb === "PATCH").map((call) => call.body.docStatus)).toEqual([
+      "archived",
+      "draft",
+    ]);
+  });
+
+  test("a member who doesn't govern the page reads where it stands and is told who makes it official", async () => {
+    const { bar } = await open({}, "usr_iris");
+    expect(bar.queryByRole("button", { name: "Make official" }) === null).toBe(true);
+    expect(bar.getByText("Only an admin can make the workspace's pages official.")).toBeDefined();
+  });
+
+  test("the lead of the page's sector governs it; an official page is theirs to change", async () => {
+    const lead: SectorMember = {
+      sectorId: "sec_ops",
+      userId: "usr_iris",
+      role: "lead",
+      createdAt: "2026-11-01T10:00:00.000Z",
+    };
+    const first = await open({ meta: { sectorId: "sec_ops" }, members: [lead] }, "usr_iris");
+    expect(await first.bar.findByRole("button", { name: "Make official" })).toBeDefined();
+    first.app.unmount();
+
+    const member = { ...lead, role: "member" as const };
+    const official = await open(
+      { meta: { sectorId: "sec_ops", docStatus: "official", docKind: "policy" }, members: [member] },
+      "usr_iris",
+    );
+    expect(official.bar.getByRole("note").textContent).toBe("Official");
+    // Not the governor: no fields to change and no way back to draft.
+    expect(official.bar.queryByRole("combobox", { name: "Kind" }) === null).toBe(true);
+    expect(official.bar.queryByRole("button", { name: "Back to draft" }) === null).toBe(true);
+    expect(official.bar.getByText("Policy")).toBeDefined();
+    expect(official.bar.getByLabelText("Belongs to Operations")).toBeDefined();
+  });
+});
+
+describe("making a page official", () => {
+  test("nothing found: the governor promotes the version checked", async () => {
+    const { app, bar, calls } = await open({
+      promote: (_body, page) => ({
+        body: page().then((read) => ({
+          outcome: "promoted",
+          report: report(),
+          exception: false,
+          page: read,
+        })),
+      }),
+    });
+    const drawer = await startPromotion(app, bar);
+    expect(drawer.getByText("Nothing blocks it")).toBeDefined();
+    await app.user.click(drawer.getByRole("button", { name: "Make official" }));
+    expect(await screen.findByText("Press checklist is official")).toBeDefined();
+    expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toEqual({ parentVersion: 2 });
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Official"));
+    expect(screen.queryByRole("dialog", { name: "Make Press checklist official" }) === null).toBe(true);
+  });
+
+  test("a contradiction blocks it until the governor cancels: nothing is written", async () => {
+    const { app, bar, calls } = await open({
+      check: () => CONFLICT,
+      promote: () => ({ body: { outcome: "cancelled" } }),
+    });
+    const drawer = await startPromotion(app, bar);
+    expect(drawer.getByText("Contradicts 1 official page")).toBeDefined();
+    expect(drawer.getByText(/rollers are cleaned weekly/)).toBeDefined();
+    expect(drawer.getByText("The process Print run")).toBeDefined();
+    // Nothing is chosen for the governor.
+    expect(drawer.queryByRole("button", { name: /^Make official/ }) === null).toBe(true);
+    await app.user.click(drawer.getByRole("radio", { name: "Cancel" }));
+    await app.user.click(drawer.getByRole("button", { name: "Cancel the promotion" }));
+    expect(await screen.findByText("Promotion cancelled. Nothing changed.")).toBeDefined();
+    expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toEqual({
+      parentVersion: 2,
+      resolution: "cancel",
+    });
+    expect(bar.getByRole("note").textContent).toBe("Draft");
+  });
+
+  test("promoted over its conflicts only with a reason, as an exception", async () => {
+    const { app, bar, calls } = await open({
+      check: () => CONFLICT,
+      promote: (_body, page) => ({
+        body: page().then((read) => ({ outcome: "promoted", report: CONFLICT, exception: true, page: read })),
+      }),
+    });
+    const drawer = await startPromotion(app, bar);
+    await app.user.click(drawer.getByRole("radio", { name: "Make it official anyway" }));
+    const confirm = drawer.getByRole("button", { name: "Make official with an exception" });
+    expect(confirm.hasAttribute("disabled")).toBe(true);
+    await app.user.type(
+      drawer.getByRole("textbox", { name: "Why it is official over the conflicts" }),
+      "The supplier page is outdated.",
+    );
+    await app.user.click(confirm);
+    expect(await screen.findByText("Press checklist is official, with an exception")).toBeDefined();
+    expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toEqual({
+      parentVersion: 2,
+      resolution: "override",
+      reason: "The supplier page is outdated.",
+    });
+  });
+
+  test("fixes are proposed to the page in conflict, written inline, and the page stays a draft", async () => {
+    const { app, bar, calls } = await open({
+      check: () => CONFLICT,
+      promote: () => ({
+        body: { outcome: "proposed", report: CONFLICT, proposals: [{ slug: "ink-suppliers", id: "ann_1" }] },
+      }),
+    });
+    const drawer = await startPromotion(app, bar);
+    await app.user.click(drawer.getByRole("radio", { name: "Propose fixes to the pages in conflict" }));
+    const fix = within(drawer.getByRole("group", { name: "Change to Ink suppliers" }));
+    const send = drawer.getByRole("button", { name: "Propose changes to 0 pages" });
+    expect(send.hasAttribute("disabled")).toBe(true);
+    await app.user.type(fix.getByRole("textbox", { name: "Passage to replace (1)" }), "cleaned weekly");
+    await app.user.type(fix.getByRole("textbox", { name: "Replace with (1)" }), "cleaned daily");
+    await app.user.click(fix.getByRole("button", { name: "Add another change" }));
+    await app.user.type(fix.getByRole("textbox", { name: "Passage to replace (2)" }), "once a week");
+    await app.user.type(fix.getByRole("textbox", { name: "Replace with (2)" }), "every day");
+    await app.user.type(
+      fix.getByRole("textbox", { name: "Note for its editors" }),
+      "Matches the press checklist",
+    );
+    await app.user.click(drawer.getByRole("button", { name: "Propose changes to 1 page" }));
+    expect(await screen.findByText("Changes proposed to 1 page")).toBeDefined();
+    expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toEqual({
+      parentVersion: 2,
+      resolution: "propose",
+      proposals: [
+        {
+          slug: "ink-suppliers",
+          note: "Matches the press checklist",
+          edits: [
+            { oldStr: "cleaned weekly", newStr: "cleaned daily" },
+            { oldStr: "once a week", newStr: "every day" },
+          ],
+        },
+      ],
+    });
+    expect(bar.getByRole("note").textContent).toBe("Draft");
+  });
+
+  test("a newer version saved meanwhile asks for the check again, on the page as it is now", async () => {
+    let checks = 0;
+    const { app, bar, calls } = await open({
+      check: () => {
+        checks += 1;
+        return report({ version: checks === 1 ? 2 : 3 });
+      },
+      promote: () => ({
+        status: 409,
+        body: {
+          error: {
+            code: "wiki.stale_draft",
+            message: "Someone saved a newer version",
+            params: { currentVersion: 3 },
+          },
+        },
+      }),
+    });
+    const drawer = await startPromotion(app, bar);
+    await app.user.click(drawer.getByRole("button", { name: "Make official" }));
+    expect(await drawer.findByText("The page changed")).toBeDefined();
+    expect(drawer.queryByRole("button", { name: "Make official" }) === null).toBe(true);
+    await app.user.click(drawer.getByRole("button", { name: "Check again" }));
+    expect(await drawer.findByText(/Version 3 checked/)).toBeDefined();
+    expect(calls.filter((call) => call.path.endsWith("/promotion/check")).length).toBe(2);
+  });
+});
+
+describe("premises watched against a Base", () => {
+  test("a watcher is made on the page, checked now, changed, paused and deleted", async () => {
+    const { app, calls, watchers } = await open({ watcherValue: 12 });
+    const side = within(screen.getByRole("complementary", { name: "About this page" }));
+    expect(await side.findByText(/Nothing watched yet/)).toBeDefined();
+    await app.user.click(side.getByRole("button", { name: "Watch a premise" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Watch a premise" }));
+    expect(dialog.getByRole("button", { name: "Start watching" }).hasAttribute("disabled")).toBe(true);
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Open hours");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Base" }), "Tasks");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Number" }), "Sum");
+    await chooseOption(app, await dialog.findByRole("combobox", { name: "Column" }), "Hours");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Only rows where" }), "Hours");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Condition" }), "is over");
+    await app.user.type(dialog.getByRole("textbox", { name: "Value" }), "1");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Holds while it is" }), "under");
+    const threshold = dialog.getByRole("textbox", { name: "This number" });
+    await app.user.type(threshold, "ten");
+    expect(dialog.getByText("Write a number, like 15 or 2.5.")).toBeDefined();
+    await app.user.clear(threshold);
+    await app.user.type(threshold, "10,5");
+    await app.user.click(dialog.getByRole("button", { name: "Start watching" }));
+
+    const item = within(await side.findByRole("listitem", { name: "Open hours" }));
+    const made = calls.find((call) => call.verb === "POST" && call.path === "/wiki/watchers");
+    expect(made?.body).toMatchObject({
+      name: "Open hours",
+      pageId: "press-checklist",
+      query: { agg: "sum", prop: "hours", filter: { prop: "hours", op: "gt", value: 1 } },
+      assertion: { op: "lt", value: 10.5 },
+    });
+    expect(String(made?.body.databaseId)).not.toBe("");
+    expect(await item.findByText("Sum of Hours in Tasks stays under 10.5")).toBeDefined();
+    expect(item.getByText("Only rows where Hours is over 1")).toBeDefined();
+
+    await app.user.click(item.getByRole("button", { name: "Check Open hours now" }));
+    expect(await item.findByText("Challenged: the number is 12 now.")).toBeDefined();
+
+    await app.user.click(item.getByRole("button", { name: "Edit Open hours" }));
+    const edit = within(await screen.findByRole("dialog", { name: "Edit Open hours" }));
+    expect(edit.getByRole("combobox", { name: "Base" }).hasAttribute("disabled")).toBe(true);
+    const limit = edit.getByRole("textbox", { name: "This number" });
+    await app.user.clear(limit);
+    await app.user.type(limit, "20");
+    await app.user.click(edit.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(calls.find((call) => call.verb === "PATCH")?.body).toMatchObject({
+        name: "Open hours",
+        assertion: { op: "lt", value: 20 },
+        query: { agg: "sum", prop: "hours" },
+      }),
+    );
+    expect(await item.findByText("Sum of Hours in Tasks stays under 20")).toBeDefined();
+
+    await app.user.click(item.getByRole("button", { name: "Pause Open hours" }));
+    expect(await item.findByText("Paused")).toBeDefined();
+    expect(watchers[0]?.status).toBe("paused");
+
+    await app.user.click(item.getByRole("button", { name: "Delete Open hours" }));
+    const confirm = within(await screen.findByRole("alertdialog"));
+    await app.user.click(confirm.getByRole("button", { name: "Delete" }));
+    expect(await side.findByText(/Nothing watched yet/)).toBeDefined();
+    expect(calls.some((call) => call.verb === "DELETE")).toBe(true);
+  });
+
+  test("whoever didn't make a watcher and doesn't govern only checks it", async () => {
+    const watcher: KnowledgeWatcher = {
+      id: "kw_1",
+      name: "Few refunds",
+      databaseId: "db_x",
+      pageId: "kp_press",
+      sectorId: null,
+      query: { agg: "count" },
+      assertion: { op: "lt", value: 5 },
+      status: "active",
+      fireCount: 2,
+      lastCheckedAt: null,
+      lastFiredAt: null,
+      createdAt: "2026-11-14T12:00:00.000Z",
+      updatedAt: "2026-11-14T12:00:00.000Z",
+      createdBy: { type: "person", id: "usr_ana" },
+    };
+    const { app } = await open({ watchers: [watcher], watcherValue: 3 }, "usr_iris");
+    const item = within(await screen.findByRole("listitem", { name: "Few refunds" }));
+    expect(item.getByText("Rows in a Base you can't open stays under 5")).toBeDefined();
+    expect(item.getByText(/challenged 2 times/)).toBeDefined();
+    expect(item.queryByRole("button", { name: "Edit Few refunds" }) === null).toBe(true);
+    expect(item.queryByRole("button", { name: "Delete Few refunds" }) === null).toBe(true);
+    await app.user.click(item.getByRole("button", { name: "Check Few refunds now" }));
+    expect(await item.findByText("Holding: the number is 3 now.")).toBeDefined();
+  });
+});

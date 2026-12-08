@@ -2,7 +2,9 @@
 // shared draft, kept in sync with everyone on the page and saved by the server on its own; "Publish"
 // makes it a version. A change an agent proposes stands by its passage in the text too, to accept or
 // reject there. The header says who changed it last, the version, the lock, who is here and
-// where the draft stands. Beside it, the outline, the links and who reads it.
+// where the draft stands. Under the title, whose knowledge it is (the workspace's or a sector's), its kind and
+// whether it is official, made so through the wiki's CI. Beside it, the outline, the links, who reads it and the
+// premises of the page watched against a Base.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -66,9 +68,12 @@ import {
   useReview,
 } from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
+import { GovernanceBar, useGoverns } from "./Governance.tsx";
 import { HistoryDialog } from "./History.tsx";
+import { PromotionDrawer } from "./Promotion.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
 import { SidePanel } from "./SidePanel.tsx";
+import { Watchers } from "./Watchers.tsx";
 
 const IMAGE = /\.(png|jpe?g|gif|webp|svg|avif)$/i;
 /** A target with a file extension other than Markdown names an attachment. */
@@ -123,6 +128,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [picked, setPicked] = useState<Picked | null>(null);
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
   const [showProvenance, setShowProvenance] = useState(false);
+  const [promoting, setPromoting] = useState(false);
   const editor = useRef<EditorHandle>(null);
   const pending = useRef(new Set<Exclude<Busy, null>>());
   const queue = useRef<Promise<void>>(Promise.resolve());
@@ -245,6 +251,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     return { human, agent };
   }, [provenanceData]);
 
+  const governs = useGoverns(workspaceId, p?.sectorId ?? null, role, userId);
   const pages = tree.data ?? [];
   const resolveSlug = useMemo(() => linkResolver(pages), [pages]);
   const resolve = useCallback(
@@ -665,6 +672,15 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               </span>
             )}
           </p>
+          <GovernanceBar
+            workspaceId={workspaceId}
+            page={p}
+            editable={canWrite}
+            governs={governs}
+            busy={busy.has("meta")}
+            onMeta={writeMeta}
+            onPromote={() => setPromoting(true)}
+          />
           {schema.data !== undefined && (
             <PropsBar
               workspaceId={workspaceId}
@@ -830,6 +846,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             onDraftDone={() => setAnchor(null)}
             review={review}
           />
+          <Watchers
+            workspaceId={workspaceId}
+            page={p}
+            userId={userId}
+            governs={governs}
+            editable={canWrite}
+          />
         </SidePanel>
       </div>
       {sharing && (
@@ -853,6 +876,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               void go("wikiPage", { workspaceId, pageId: saved.slug }, { replace: true });
             } else setSharing(false);
           }}
+        />
+      )}
+      {promoting && governs && (
+        <PromotionDrawer
+          workspaceId={workspaceId}
+          page={p}
+          onClose={() => setPromoting(false)}
+          onDone={() => void refresh()}
         />
       )}
       {openWhiteboardId !== null && (

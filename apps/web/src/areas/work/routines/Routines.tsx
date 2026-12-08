@@ -13,6 +13,7 @@ import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/scree
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { type Actors, useActors, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
+import { startsProcess, useRoutineProcesses } from "./processes.ts";
 import { RoutineDetails } from "./RoutineDetails.tsx";
 import { RoutineEditor } from "./RoutineEditor.tsx";
 import { RoutineTest } from "./RoutineTest.tsx";
@@ -135,6 +136,7 @@ function RoutineCard({
   const outcome = useOutcome();
   const triggersText = useTriggersText();
   const targetText = useTargetText();
+  const processes = useRoutineProcesses(workspaceId, startsProcess(routine.target));
   const [open, setOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -201,7 +203,7 @@ function RoutineCard({
         <dt>{t("recur.trigger")}</dt>
         <dd>{triggersText(routine.triggers)}</dd>
         <dt>{t("recur.target")}</dt>
-        <dd>{targetText(routine.target, channelName)}</dd>
+        <dd>{targetText(routine.target, channelName, (id) => processes.process(id)?.name)}</dd>
         <dt>{t("recur.version")}</dt>
         <dd>{routine.version}</dd>
       </dl>
