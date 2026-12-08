@@ -8,15 +8,28 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { deskOutcomes } from "../src/desk";
 import { toBusEvent } from "../src/events/bus";
+import { updateDeskBridge } from "../src/integrations/desk-bridges";
 import { bindDeskRuntime, resetDeskRuntimeForTest } from "../src/integrations/desk-compiler";
 import type { RunningServer } from "../src/server";
-import { type ScriptedDesk, scriptedDesk } from "./desk-kit";
+import { type ScriptedDesk, scriptedDesk, seedDeskSector } from "./desk-kit";
 import { deskWorld } from "./desk-runtime-scenarios";
 import { SERVER_TEST_MS, settle, startTestServer, waitFor } from "./harness";
 import { call } from "./route-calls";
 import type { Person } from "./seed";
 
-const { decisionItems, domainEvents, processes, processRuns, processVersions, sectors } = schema;
+const {
+  dbDatabases,
+  decisionItems,
+  domainEvents,
+  knowledgePages,
+  outsideCalendars,
+  processes,
+  processRuns,
+  processVersions,
+  sectorGrants,
+  sectorMembers,
+  sectors,
+} = schema;
 
 const okFetch: typeof fetch = Object.assign(async () => Response.json({ ok: true }), {
   preconnect: () => {},
@@ -279,6 +292,202 @@ describe("desk outcomes", () => {
       expect((await world.bridgeRow())?.deskConfig).toMatchObject({ debounceMs: 2_000 });
       const fresh = await world.patch({ deskConfig: { debounceMs: 3_000 }, expectedVersion: version + 1 });
       expect([fresh.status, fresh.body.bridge?.version]).toEqual([200, version + 2]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the expected version is checked on the locked row, so a save racing a revocation can't bring the tool back",
+    async () => {
+      const world = await deskWorld(server, model, { tools: ["catalog_search", "save_lead_field"] });
+      const version = (await world.bridgeRow())?.version ?? 0;
+      const me = {
+        workspaceId: world.workspaceId,
+        userId: world.admin.user.id,
+        role: "owner",
+        handle: "ana",
+      } as const;
+      // Both admins read `version`. One revokes catalog_search; the other, past any route check, re-sends it.
+      await updateDeskBridge(server.deps, me, world.bridgeId, {
+        deskConfig: { debounceMs: 0, tools: ["save_lead_field"] },
+        expectedVersion: version,
+      });
+      const late = await updateDeskBridge(server.deps, me, world.bridgeId, {
+        deskConfig: { debounceMs: 0, tools: ["catalog_search", "save_lead_field"] },
+        expectedVersion: version,
+      }).catch((err: { status?: number; code?: string }) => err);
+      expect([(late as { status?: number }).status, (late as { code?: string }).code]).toEqual([
+        409,
+        "version.stale",
+      ]);
+      expect((await world.bridgeRow())?.deskConfig.tools).toEqual(["save_lead_field"]);
+
+      // Sent at once against the same read, exactly one lands.
+      const at = (await world.bridgeRow())?.version ?? 0;
+      const both = await Promise.all([
+        world.patch({ deskConfig: { debounceMs: 0, tools: [] }, expectedVersion: at }),
+        world.patch({ deskConfig: { debounceMs: 0, tools: ["catalog_search"] }, expectedVersion: at }),
+      ]);
+      expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+      const won = both.find((r) => r.status === 200)?.body.bridge.deskConfig.tools;
+      expect((await world.bridgeRow())?.deskConfig.tools).toEqual(won);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "after a rebind, a handoff queues a new item in the new sector while the old sector's is still open",
+    async () => {
+      const world = await deskWorld(server, model);
+      const res = await world.post(
+        `[[handoff:customer_request:First in A]] [[reply:One moment ${world.tag}]]`,
+      );
+      const cid = res.body.conversationId as string;
+      await settle(server);
+      await waitFor(async () => (await handoffs(world, cid)).length > 0);
+      const event = await eventOf(world, "desk.handoff_requested");
+      const [inA] = await handoffs(world, cid);
+
+      const sectorB = await seedDeskSector(server, world.workspaceId, { name: "Support" });
+      await server.deps.db.insert(sectorMembers).values({
+        workspaceId: world.workspaceId,
+        sectorId: sectorB,
+        userId: world.member.user.id,
+        role: "lead",
+      });
+      expect((await world.patch({ sectorId: sectorB })).status).toBe(200);
+      const sub = deskOutcomes(server.deps, recorder);
+      await sub.handle({
+        ...event,
+        id: newId("dev"),
+        sectorId: sectorB,
+        payload: { ...event.payload, summary: "Again in B" },
+      });
+
+      const items = await handoffs(world, cid);
+      expect(items.map((i) => [i.sectorId, i.status, i.summary]).sort()).toEqual(
+        [
+          [world.sectorId, "pending", "First in A"],
+          [sectorB, "pending", "Again in B"],
+        ].sort(),
+      );
+      const inB = items.find((i) => i.sectorId === sectorB);
+      expect(inB?.id).not.toBe(inA?.id);
+      const queue = await call(world.member, "GET", `${world.w}/decisions?status=open&kind=desk_handoff`);
+      expect(queue.body.decisions.map((d: { id: string }) => d.id)).toEqual([inB?.id]);
+      expect((await conversation(world, world.member, cid)).runtime).toMatchObject({
+        sectorId: sectorB,
+        sectorName: "Support",
+        handoffDecisionId: inB?.id,
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a process request starts nothing once the bridge is paused or no longer allowed to trigger the process",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      await world.post(`[[process:Wants a trial]] [[reply:Starting ${world.tag}]]`);
+      await settle(server);
+      await waitFor(async () => (await runsOf(world)).length > 0);
+      const event = await eventOf(world, "desk.process_requested");
+      const sub = deskOutcomes(server.deps, recorder);
+      const launched = async () => {
+        launches.length = 0;
+        await sub.handle(event);
+        return launches.length;
+      };
+
+      expect((await world.patch({ enabled: false })).status).toBe(200);
+      expect(await launched()).toBe(0);
+      expect((await world.patch({ enabled: true, deskConfig: { tools: ["save_lead_field"] } })).status).toBe(
+        200,
+      );
+      expect(await launched()).toBe(0);
+      expect((await world.patch({ deskConfig: { tools: ["trigger_sector_process"] } })).status).toBe(200);
+      expect(await launched()).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an admin reads the sector's FAQ page by page, its members' calendars and the Bases it can reach",
+    async () => {
+      const world = await deskWorld(server, model);
+      const { db } = server.deps;
+      const ws = world.workspaceId;
+      await db
+        .insert(sectorMembers)
+        .values({ workspaceId: ws, sectorId: world.sectorId, userId: world.member.user.id, role: "member" });
+      const cal = (userId: string, name: string) => ({
+        id: newId("ocal"),
+        workspaceId: ws,
+        userId,
+        name,
+        url: "sealed",
+        host: "cal.example",
+      });
+      const teammate = cal(world.member.user.id, "Beto at work");
+      await db.insert(outsideCalendars).values([teammate, cal(world.admin.user.id, "Ana personal")]);
+      const by = { type: "person" as const, id: world.admin.user.id };
+      const base = (sectorId: string | null) => ({
+        id: newId("db"),
+        workspaceId: ws,
+        title: "B",
+        sectorId,
+        createdBy: by,
+      });
+      const [owned, granted, revoked, closed] = [base(world.sectorId), base(null), base(null), base(null)];
+      await db.insert(dbDatabases).values([owned, granted, revoked, closed]);
+      const grant = (resourceId: string, revokedAt: Date | null) => ({
+        id: newId("sgr"),
+        workspaceId: ws,
+        sectorId: world.sectorId,
+        resourceKind: "database" as const,
+        resourceId,
+        mode: "read" as const,
+        revokedAt,
+      });
+      await db.insert(sectorGrants).values([grant(granted.id, null), grant(revoked.id, new Date())]);
+      // Delivery has a `## Returns` subheading of its own, before the real Returns page.
+      const faq = (slug: string, title: string, body: string, sectorId: string | null) => ({
+        id: newId("wiki"),
+        workspaceId: ws,
+        slug,
+        title,
+        body,
+        sectorId,
+        updatedBy: by,
+        docKind: "faq_external" as const,
+        docStatus: "official" as const,
+      });
+      const delivery = faq("delivery", "Delivery", "Five days.\n\n## Returns\n\nAsk the courier.", null);
+      const returns = faq("returns", "Returns", "Thirty days, with the receipt.", world.sectorId);
+      await db.insert(knowledgePages).values([returns, delivery]);
+
+      const res = await call(world.admin, "GET", `${world.w}/desk/sectors/${world.sectorId}/resources`);
+      expect(res.status).toBe(200);
+      expect(res.body.faq.pages).toEqual([
+        { id: delivery.id, title: "Delivery", body: "Five days.\n\n## Returns\n\nAsk the courier." },
+        { id: returns.id, title: "Returns", body: "Thirty days, with the receipt." },
+      ]);
+      expect(res.body.calendars).toEqual([
+        { id: teammate.id, name: "Beto at work", ownerUserId: world.member.user.id, ownerName: "Beto" },
+      ]);
+      expect(res.body.reachableBaseIds).toEqual([owned.id, granted.id].sort());
+
+      // The admin is outside the sector, and may still grant the teammate's calendar.
+      const saved = await world.patch({
+        deskConfig: { calendarAvailability: { calendarIds: [teammate.id] } },
+      });
+      expect(saved.status).toBe(200);
+
+      expect(
+        (await call(world.member, "GET", `${world.w}/desk/sectors/${world.sectorId}/resources`)).status,
+      ).toBe(403);
+      expect((await call(world.admin, "GET", `${world.w}/desk/sectors/sec_nope/resources`)).status).toBe(404);
     },
     SERVER_TEST_MS,
   );

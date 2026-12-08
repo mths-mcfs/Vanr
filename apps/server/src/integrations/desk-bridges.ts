@@ -11,7 +11,7 @@ import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { agentInWorkspace, requireActiveAgent } from "../agents";
 import type { AppDeps, WorkspaceMember } from "../context";
-import { badRequest, HttpError, notFound } from "../http";
+import { badRequest, conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { personalPlanError, requireCanTalk, withPlanOwner } from "../runners/plans";
 import { talkBlock } from "../runtime/route";
@@ -660,6 +660,9 @@ export async function updateDeskBridge(
   const res = await deps.db.transaction(async (tx) => {
     const [curRow] = await tx.select().from(bridges).where(byBridge(me.workspaceId, bridgeId)).for("update");
     if (!curRow) throw notFound("Bridge not found");
+    // Checked on the locked row: a change made against an older read would put back what was removed since.
+    if (input.expectedVersion !== undefined && curRow.version !== input.expectedVersion)
+      throw conflict("version.stale", "Someone else changed this bridge since you read it");
     const isEmail = curRow.provider === "email_imap";
     const nextAgent = input.agentId !== undefined ? input.agentId : curRow.agentId;
     const traffic =

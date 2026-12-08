@@ -1,32 +1,44 @@
 // What the desk runtime's outcomes become in the workspace, and a conversation's customer-service state as the Desk
 // header reads it.
 //
-// - `desk.handoff_requested` queues a `desk_handoff` decision in the conversation's sector: one open item per bridge
-//   and conversation (`fromDeskHandoff`'s key), and none twice for the same event.
+// - `desk.handoff_requested` queues a `desk_handoff` decision in the conversation's sector: one open item per bridge,
+//   conversation and sector (`fromDeskHandoff`'s key), and none twice for the same event.
 // - `desk.process_requested` starts the bridge's intake process with `trigger: "desk"`, once per event (the run's
-//   dedupe key), and only while the bridge is still bound to that sector and process.
+//   dedupe key), and only while the bridge is still on, bound to that sector and process, and allowed the tool.
 // Both events are untrusted (flag A: the customer's words reach them through the model), and both come only from the
 // runtime (`source` `desk:<bridgeId>`, no actor). Neither does what the customer wrote: the decision waits for a
 // person, and the run reads its provenance back from its trigger.
-import { can, type DeskConversationRuntime, type ProcessLaunchPort } from "@vanr/contract";
+import {
+  can,
+  type DeskConversationRuntime,
+  type DeskSectorResources,
+  type ProcessLaunchPort,
+} from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, desc, eq, inArray, isNull, ne, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, type SQL, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { fromDeskHandoff } from "./decisions/projectors";
 import { enqueueDecision } from "./decisions/service";
 import type { BusEvent, Subscriber } from "./events/bus";
+import { notFound } from "./http";
 import { log } from "./logger";
 import { decisionChanged } from "./realtime/signals";
+import { externalFaqPages } from "./wiki-official";
 
 const {
+  dbDatabases,
   decisionItems,
   domainEvents,
   externalBridges: bridges,
   externalConversations: convs,
+  members,
+  outsideCalendars,
   processes,
   processRuns,
+  sectorGrants,
   sectorMembers,
   sectors,
+  users,
 } = schema;
 
 export const DESK_HANDOFF_REQUESTED = "desk.handoff_requested";
@@ -122,13 +134,27 @@ async function startIntake(deps: AppDeps, launcher: ProcessLaunchPort, event: Bu
   const p = event.payload;
   const processId = str(p.processId);
   if (!processId) return;
-  // The bridge as it is now: a rebind or an unbound intake since the turn starts nothing.
+  // The bridge as it is now: a rebind, an unbound intake, a paused bridge or a withdrawn tool since the turn starts
+  // nothing.
   const [bridge] = await deps.db
-    .select({ sectorId: bridges.sectorId, intakeProcessId: bridges.intakeProcessId })
+    .select({
+      sectorId: bridges.sectorId,
+      intakeProcessId: bridges.intakeProcessId,
+      enabled: bridges.enabled,
+      deskConfig: bridges.deskConfig,
+    })
     .from(bridges)
     .where(and(eq(bridges.workspaceId, event.workspaceId), eq(bridges.id, conv.bridgeId)));
-  if (bridge?.sectorId !== event.sectorId || bridge.intakeProcessId !== processId) {
-    log.info("desk.intake_skipped", { eventId: event.id, reason: "rebound" });
+  const skip =
+    bridge?.sectorId !== event.sectorId || bridge.intakeProcessId !== processId
+      ? "rebound"
+      : !bridge.enabled
+        ? "bridge_paused"
+        : !(bridge.deskConfig.tools ?? []).includes("trigger_sector_process")
+          ? "tool_withdrawn"
+          : null;
+  if (skip) {
+    log.info("desk.intake_skipped", { eventId: event.id, reason: skip });
     return;
   }
   const out = await launcher.launch({
@@ -244,5 +270,77 @@ export async function deskConversationRuntime(
           : null,
     handoffDecisionId: handoff?.id ?? null,
     processRun: run ?? null,
+  };
+}
+
+// ---- What a bound sector offers ----
+
+/**
+ * What a bridge bound to the sector answers from and may reach, as the runtime checks it on every turn: the
+ * sector's external FAQ page by page, the outside calendars of its members (names only, never their address), and
+ * the Bases it owns or holds a live grant on. For workspace admins configuring a bridge.
+ */
+export async function deskSectorResources(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  sectorId: string,
+): Promise<DeskSectorResources> {
+  const { db } = deps;
+  const [sector] = await db
+    .select({ id: sectors.id })
+    .from(sectors)
+    .where(and(eq(sectors.workspaceId, me.workspaceId), eq(sectors.id, sectorId)));
+  if (!sector) throw notFound("Sector not found");
+  const pages = await externalFaqPages(deps, { workspaceId: me.workspaceId, sectorId });
+  const calendars = await db
+    .select({
+      id: outsideCalendars.id,
+      name: outsideCalendars.name,
+      ownerUserId: outsideCalendars.userId,
+      ownerName: users.name,
+    })
+    .from(outsideCalendars)
+    .innerJoin(
+      members,
+      and(eq(members.workspaceId, outsideCalendars.workspaceId), eq(members.userId, outsideCalendars.userId)),
+    )
+    .innerJoin(
+      sectorMembers,
+      and(
+        eq(sectorMembers.workspaceId, outsideCalendars.workspaceId),
+        eq(sectorMembers.userId, outsideCalendars.userId),
+        eq(sectorMembers.sectorId, sectorId),
+      ),
+    )
+    .innerJoin(users, eq(users.id, outsideCalendars.userId))
+    .where(eq(outsideCalendars.workspaceId, me.workspaceId))
+    .orderBy(asc(users.name), asc(outsideCalendars.name), asc(outsideCalendars.id));
+  const granted = db
+    .select({ id: sectorGrants.resourceId })
+    .from(sectorGrants)
+    .where(
+      and(
+        eq(sectorGrants.workspaceId, me.workspaceId),
+        eq(sectorGrants.sectorId, sectorId),
+        eq(sectorGrants.resourceKind, "database"),
+        isNull(sectorGrants.revokedAt),
+      ),
+    );
+  const bases = await db
+    .select({ id: dbDatabases.id })
+    .from(dbDatabases)
+    .where(
+      and(
+        eq(dbDatabases.workspaceId, me.workspaceId),
+        eq(dbDatabases.kind, "database"),
+        or(eq(dbDatabases.sectorId, sectorId), inArray(dbDatabases.id, granted)),
+      ),
+    )
+    .orderBy(asc(dbDatabases.id));
+  return {
+    sectorId,
+    faq: { compiledAt: deps.now().toISOString(), pages },
+    calendars,
+    reachableBaseIds: bases.map((b) => b.id),
   };
 }

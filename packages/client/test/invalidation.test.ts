@@ -2280,4 +2280,30 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(k2)?.isInvalidated).toBe(false);
     qc.clear();
   });
+
+  test("a sector or bridge change refreshes every open desk conversation's header", async () => {
+    const client = createClient();
+    const conv = queryKey(client, "getDeskConversation", { workspaceId: "w", conversationId: "ecv_1" });
+    const other = queryKey(client, "getDeskConversation", { workspaceId: "w2", conversationId: "ecv_1" });
+    for (const ev of [
+      {
+        type: "sector.updated" as const,
+        payload: { sectorId: "sec_1" },
+        scope: { kind: "workspace" as const },
+      },
+      {
+        type: "desk.bridge_updated" as const,
+        payload: { bridgeId: "ebr_1" },
+        scope: { kind: "workspace" as const },
+      },
+    ]) {
+      const qc = new QueryClient();
+      qc.setQueryData(conv, { id: "ecv_1" });
+      qc.setQueryData(other, { id: "ecv_1" });
+      await invalidateForEvent(qc, ev, "w", client);
+      expect([ev.type, qc.getQueryState(conv)?.isInvalidated]).toEqual([ev.type, true]);
+      expect(qc.getQueryState(other)?.isInvalidated).toBe(false);
+      qc.clear();
+    }
+  });
 });

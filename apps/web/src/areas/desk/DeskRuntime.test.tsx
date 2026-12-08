@@ -1,9 +1,9 @@
 // The desk-runtime settings of a bridge (sector, intake process, persona, FAQ, grants, debounce, tools) and the
-// status chips of a conversation. The fake server has no sectors, processes, FAQ or conversation runtime state, so
-// these tests answer them here, keep the binding fields a bridge PATCH sends, and refuse one sent against an older
+// status chips of a conversation. The fake server has no sectors, processes, sector resources or conversation runtime
+// state, so these tests answer them here, keep the binding fields a bridge PATCH sends, and refuse one sent against an older
 // version of the bridge as the server does.
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import type * as T from "@vanr/contract";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
@@ -11,7 +11,6 @@ import {
   baseGrantStatus,
   type DeskRuntimeForm,
   faqEntries,
-  faqTitles,
   formOf,
   patchOf,
   rebaseForm,
@@ -65,40 +64,46 @@ const PROCESSES = [
   proc("prc_ops", "sec_ops", "Expedição"),
 ];
 
-// The first page has a subheading of its own: it stays in that page, and never takes the second page's place.
-const FAQ: Record<string, { pageIds: string[]; text: string }> = {
-  sec_sales: {
-    pageIds: ["kp_1", "kp_2"],
-    text: "## Prazos de entrega\n\nEntregamos em 5 dias úteis.\n\n## Sábados\n\nSó retirada.\n\n## Formas de pagamento\n\nPix, boleto e cartão.",
-  },
-  sec_ops: { pageIds: [], text: "" },
-};
-const page = (slug: string, title: string, extra: Partial<T.WikiPageSummary> = {}): T.WikiPageSummary => ({
-  agentEdits: "direct",
-  altTitles: [],
-  excerpt: "",
-  folder: "",
-  locked: false,
-  pinned: false,
-  props: {},
-  restricted: false,
-  slug,
-  sourceType: null,
-  tags: [],
-  title,
-  updatedAt: AT,
-  updatedBy: actor,
-  version: 1,
-  ...extra,
+const faqPage = (id: string, title: string, body: string): T.DeskFaqPage => ({ id, title, body });
+const calendar = (
+  id: string,
+  name: string,
+  ownerUserId: string,
+  ownerName: string,
+): T.DeskSectorCalendar => ({
+  id,
+  name,
+  ownerUserId,
+  ownerName,
 });
-const faqPage = { docKind: "faq_external", docStatus: "official" } as const;
-const WIKI_PAGES = [
-  page("formas", "Formas de pagamento", { ...faqPage, sectorId: "sec_sales" }),
-  page("prazos", "Prazos de entrega", { ...faqPage, sectorId: null }),
-  page("rascunho", "Rascunho", { docKind: "faq_external", docStatus: "draft", sectorId: "sec_sales" }),
-  page("expedicao", "Expedição", { ...faqPage, sectorId: "sec_ops" }),
-  page("manual", "Manual interno"),
-];
+// What each sector answers from and reaches. The first FAQ page has a subheading named like the next page: it
+// stays in the first page's body, and the real page keeps its own.
+const RESOURCES: Record<string, Omit<T.DeskSectorResources, "sectorId">> = {
+  sec_sales: {
+    faq: {
+      compiledAt: AT,
+      pages: [
+        faqPage(
+          "kp_1",
+          "Prazos de entrega",
+          "Entregamos em 5 dias úteis.\n\n## Formas de pagamento\n\nSó na retirada.",
+        ),
+        faqPage("kp_2", "Formas de pagamento", "Pix, boleto e cartão."),
+      ],
+    },
+    calendars: [
+      calendar("cal_team", "Agenda do time", "usr_jonas", "Jonas Lind"),
+      calendar("cal_owner", "Agenda da Ana", "usr_ana", "Ana Beatriz Souza"),
+    ],
+    reachableBaseIds: ["base_catalog", "base_prices"],
+  },
+  // Jonas isn't a member of Operações; Iris is.
+  sec_ops: {
+    faq: { compiledAt: AT, pages: [] },
+    calendars: [calendar("cal_iris", "Agenda da Iris", "usr_iris", "Iris Prado")],
+    reachableBaseIds: ["base_prices"],
+  },
+};
 
 const summary = (id: string, title: string, kind: "database" | "linked", tableId: string | null) => ({
   id,
@@ -160,14 +165,6 @@ const BASE_DETAIL: Record<string, T.Base> = {
     views: [view("view_prices", "Tabela de preços", "base_prices", "tbl_prices")],
   },
 };
-const CALENDARS: T.OutsideCalendar[] = [
-  { id: "cal_team", busyCount: 4, error: null, fetchedAt: AT, host: "cal.example", name: "Agenda do time" },
-  { id: "cal_owner", busyCount: 1, error: null, fetchedAt: AT, host: "cal.example", name: "Agenda da Ana" },
-];
-const SECTOR_MEMBERS: T.SectorMember[] = [
-  { sectorId: "sec_sales", userId: "usr_jonas", role: "lead", createdAt: AT },
-];
-
 /**
  * Answers the desk runtime's reads, and keeps what each bridge PATCH sends (also on the stored bridge), with the
  * version it was made against apart. `hold` keeps the next PATCH's answer until it is released.
@@ -216,12 +213,13 @@ function withDeskRuntime(server: FakeServer = newServer()) {
       }
       const one = /^\/processes\/([^/]+)$/.exec(path);
       if (one) return json({ process: PROCESSES.find((p) => p.id === one[1]) });
-      if (path === "/wiki/faq") {
-        const sectorId = u.searchParams.get("sectorId") ?? "";
-        const pkg = FAQ[sectorId] ?? { pageIds: [], text: "" };
-        return json({ ...pkg, compiledAt: AT, hash: "h", sectorId, workspaceId: WS });
+      const reach = /^\/desk\/sectors\/([^/]+)\/resources$/.exec(path);
+      if (reach) {
+        const found = RESOURCES[reach[1] ?? ""];
+        return found
+          ? json({ sectorId: reach[1], ...found })
+          : Response.json({ error: { code: "not_found", message: "Sector not found" } }, { status: 404 });
       }
-      if (path === "/wiki/pages") return json({ pages: WIKI_PAGES });
       if (path === "/bases") return json({ bases: BASES });
       const base = /^\/bases\/([^/]+)$/.exec(path);
       if (base) {
@@ -230,9 +228,6 @@ function withDeskRuntime(server: FakeServer = newServer()) {
           ? json(found)
           : Response.json({ error: { code: "not_found", message: "Base not found" } }, { status: 404 });
       }
-      const members = /^\/sectors\/([^/]+)\/members$/.exec(path);
-      if (members) return json({ members: SECTOR_MEMBERS.filter((m) => m.sectorId === members[1]) });
-      if (path === "/calendar/outside-calendars") return json({ calendars: CALENDARS });
       return fetch(url, init);
     };
   };
@@ -284,11 +279,12 @@ describe("Settings -> Bridges: desk runtime", () => {
     const faq = await within(dialog).findByRole("list", { name: "FAQ pages" });
     expect(within(dialog).getByText(/2 pages/)).toBeDefined();
     expect(within(faq).getByText("Prazos de entrega")).toBeDefined();
+    // A subheading named like the next page stays in its own page, and the real page shows its own body.
+    expect(
+      within(faq).getByText("Entregamos em 5 dias úteis. ## Formas de pagamento Só na retirada."),
+    ).toBeDefined();
+    expect(within(faq).getAllByText("Formas de pagamento")).toHaveLength(1);
     expect(within(faq).getByText("Pix, boleto e cartão.")).toBeDefined();
-    // A page's own subheading stays in that page: both real pages show, the subheading isn't one.
-    expect(within(faq).getByText("Formas de pagamento")).toBeDefined();
-    expect(within(faq).queryByText("Sábados") === null).toBe(true);
-    expect(within(faq).getByText("Entregamos em 5 dias úteis. ## Sábados Só retirada.")).toBeDefined();
     expect(within(dialog).getByRole("link", { name: "Open the wiki" }).getAttribute("href")).toBe(
       `/workspace/${WS}/wiki`,
     );
@@ -512,7 +508,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     expect(patches[0]?.body).toEqual({ outboundPersona: { name: "First", signature: null, tone: null } });
   });
 
-  test("a granted calendar this admin can't list (a colleague's, or one deleted) shows checked and can be removed", async () => {
+  test("a granted calendar the sector can't read (someone outside it, or one deleted) shows checked and can be removed", async () => {
     const { server, patches } = withDeskRuntime();
     Object.assign(bridge(server, "brg_wa_uazapi"), {
       sectorId: "sec_sales",
@@ -520,17 +516,17 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     });
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
     const dialog = await openRuntime(app, "WhatsApp Comercial");
-    const other = await within(dialog).findByRole("checkbox", {
-      name: "Another person's or removed calendar",
-    });
+    const other = await within(dialog).findByRole("checkbox", { name: "Calendar outside this sector" });
     expect(other.getAttribute("aria-checked")).toBe("true");
     expect(
-      within(dialog).getByText("Not one of your calendars (cal_colleague). Uncheck it to remove the grant."),
+      within(dialog).getByText(
+        "The bridge can't read cal_colleague: its owner isn't a member of the sector, or it was removed. Uncheck it to remove the grant.",
+      ),
     ).toBeDefined();
     await app.user.click(other);
-    expect(
-      within(dialog).queryByRole("checkbox", { name: "Another person's or removed calendar" }) === null,
-    ).toBe(true);
+    expect(within(dialog).queryByRole("checkbox", { name: "Calendar outside this sector" }) === null).toBe(
+      true,
+    );
     await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
     await screen.findByText("Customer service settings saved.");
     expect(patches[0]?.body.deskConfig?.calendarAvailability).toEqual({ calendarIds: ["cal_team"] });
@@ -626,24 +622,49 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     ]);
   });
 
-  test("the grants say what the bound sector can reach, and warn when this admin's calendars are outside it", async () => {
-    const { server } = withDeskRuntime();
+  test("an admin outside the sector can grant a member's calendar, and what the sector can't reach says so", async () => {
+    const { server, patches } = withDeskRuntime();
     Object.assign(bridge(server, "brg_wa_uazapi"), {
       sectorId: "sec_ops",
-      deskConfig: { calendarAvailability: { calendarIds: ["cal_team"] } },
+      deskConfig: {
+        bases: [{ databaseId: "base_catalog", viewIds: ["view_public"], columns: ["p_name"] }],
+        calendarAvailability: { calendarIds: ["cal_team"] },
+      },
     });
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
     const dialog = await openRuntime(app, "WhatsApp Comercial");
     expect(
       within(dialog).getByText(/reads a Base only if it belongs to the bound sector or is granted to it/),
     ).toBeDefined();
+    const outside =
+      "Not granted to Operações: the bridge won't read this Base until Operações owns it or is granted it.";
+    const catalog = await within(dialog).findByRole("listitem", { name: "Catálogo" });
+    expect(await within(catalog).findByText(outside)).toBeDefined();
+    // Jonas isn't in Operações: Iris's calendar is offered, and his own granted one can't be read there.
+    expect(await within(dialog).findByRole("checkbox", { name: "Agenda da Iris" })).toBeDefined();
+    expect(within(dialog).getByText("Iris Prado's calendar")).toBeDefined();
     expect(
-      await within(dialog).findByText(
-        "You're not a member of Operações, so the bridge can't read your calendars.",
-      ),
-    ).toBeDefined();
-    await chooseOption(app, within(dialog).getByRole("combobox", { name: "Answers for" }), "Vendas");
-    await waitFor(() => expect(within(dialog).queryByText(/You're not a member of/) === null).toBe(true));
+      within(dialog)
+        .getByRole("checkbox", { name: "Calendar outside this sector" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+
+    // Bound to Vendas, both are within reach, and his calendar is one of the sector's.
+    const answersFor = within(dialog).getByRole("combobox", { name: "Answers for" });
+    await chooseOption(app, answersFor, "Vendas");
+    await waitFor(() => expect(within(catalog).queryByText(/Not granted to/) === null).toBe(true));
+    expect(
+      (await within(dialog).findByRole("checkbox", { name: "Agenda do time" })).getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(within(dialog).getByText("Your calendar")).toBeDefined();
+    await chooseOption(app, answersFor, "Operações (paused)");
+
+    await app.user.click(await within(dialog).findByRole("checkbox", { name: "Agenda da Iris" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await screen.findByText("Customer service settings saved.");
+    expect(patches[0]?.body.deskConfig?.calendarAvailability).toEqual({
+      calendarIds: ["cal_team", "cal_iris"],
+    });
   });
 
   test("only active processes can be chosen for intake, and a paused one already bound says it won't start", async () => {
@@ -723,6 +744,29 @@ describe("Desk conversation status chips", () => {
     expect(within(other).getByText("No sector · auto-reply paused")).toBeDefined();
     expect(within(other).queryByText("Handed off to a person") === null).toBe(true);
     expect(within(other).queryByText("Sector: Vendas") === null).toBe(true);
+  });
+
+  test("pausing the sector or rebinding the bridge updates an open conversation's chips without a new message", async () => {
+    const { server } = withDeskRuntime();
+    const c = conv(server, "conv_wa_1");
+    c.runtime = runtime({ sectorId: "sec_sales", sectorName: "Vendas" });
+    await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server });
+    const chips = await screen.findByRole("list", { name: "Conversation status" });
+    await within(chips).findByRole("link", { name: "Sector: Vendas" });
+
+    await act(async () => {
+      c.runtime = runtime({ sectorId: "sec_sales", sectorName: "Vendas", autoReplyStop: "sector_paused" });
+      server.emit(WS, { type: "sector.updated", sectorId: "sec_sales" });
+    });
+    expect(
+      await within(chips).findByRole("link", { name: "Sector paused: Vendas · auto-reply stopped" }),
+    ).toBeDefined();
+
+    await act(async () => {
+      c.runtime = runtime({ autoReplyStop: "no_sector" });
+      server.emit(WS, { type: "desk.bridge_updated", bridgeId: c.bridgeId });
+    });
+    expect(await within(chips).findByText("No sector · auto-reply paused")).toBeDefined();
   });
 
   test("a paused or archived sector reads as stopped, with its name", async () => {
@@ -823,16 +867,68 @@ describe("desk runtime form", () => {
     ).toBe("failed");
   });
 
-  test("the compiled FAQ splits at its pages' headings only", () => {
-    expect(faqEntries("## A\n\nfirst line\n## sub\nsecond\n\n## B\n\n", ["A", "B"])).toEqual([
-      { title: "A", snippet: "first line ## sub second" },
-      { title: "B", snippet: "" },
+  test("a rebase applies only this admin's own additions and removals over the newer grants and tools", () => {
+    // Opened with two Bases, two calendars and two tools. Another admin then revoked the customers Base, cal_ana
+    // and catalog_search; this admin, meanwhile, added a column, a calendar and a tool, and dropped a view.
+    const opened = {
+      ...base(),
+      deskConfig: {
+        bases: [
+          { databaseId: "prices", viewIds: ["v1", "v0"], columns: ["name"] },
+          { databaseId: "customers", viewIds: ["v2"], columns: ["name", "phone"] },
+        ],
+        calendarAvailability: { calendarIds: ["cal_ana", "cal_bia"] },
+        tools: ["catalog_search", "calendar_check"],
+      },
+    } as T.DeskBridge;
+    const live = {
+      ...opened,
+      version: opened.version + 1,
+      deskConfig: {
+        bases: [{ databaseId: "prices", viewIds: ["v1", "v0", "v3"], columns: ["name"] }],
+        calendarAvailability: { calendarIds: ["cal_bia"] },
+        tools: ["calendar_check"],
+      },
+    } as T.DeskBridge;
+    const was = formOf(opened);
+    const mine: DeskRuntimeForm = {
+      ...was,
+      bases: [
+        { databaseId: "prices", viewIds: ["v1"], columns: ["name", "price"] },
+        { databaseId: "customers", viewIds: ["v2"], columns: ["name", "phone"] },
+        { databaseId: "orders", viewIds: ["v9"], columns: ["id"] },
+      ],
+      calendarIds: ["cal_ana", "cal_bia", "cal_me"],
+      tools: ["catalog_search", "calendar_check", "save_lead_field"],
+    };
+    const merged = rebaseForm(opened, live, mine);
+    expect(merged.bases).toEqual([
+      { databaseId: "prices", viewIds: ["v1", "v3"], columns: ["name", "price"] },
+      { databaseId: "orders", viewIds: ["v9"], columns: ["id"] },
     ]);
+    expect(merged.calendarIds).toEqual(["cal_bia", "cal_me"]);
+    expect(merged.tools).toEqual(["calendar_check", "save_lead_field"]);
+    // What Save then sends never names what the other admin revoked.
+    const sent = JSON.stringify(patchOf(live, merged));
+    for (const revoked of ["customers", "cal_ana", "catalog_search"]) expect(sent).not.toContain(revoked);
+    // This admin's own removal of a Base holds too, even when the other admin changed it meanwhile.
+    expect(rebaseForm(opened, live, { ...was, bases: [] }).bases).toEqual([]);
+  });
+
+  test("the FAQ preview lists each compiled page with the start of its own body", () => {
+    const long = "x".repeat(200);
     expect(
-      faqEntries("## A\n\none\n\n## Sub\n\ntwo\n\n## B\n\nthree", ["A", "B"])?.map((e) => e.snippet),
-    ).toEqual(["one ## Sub two", "three"]);
-    expect(faqEntries("## A\n\none", ["Z"])).toBeNull();
-    expect(faqEntries("", [])).toEqual([]);
-    expect(faqTitles(WIKI_PAGES, "sec_sales")).toEqual(["Prazos de entrega", "Formas de pagamento"]);
+      faqEntries([
+        { id: "kp_1", title: "Delivery", body: "Five days.\n\n## Returns\n\nAsk the courier." },
+        { id: "kp_2", title: "Returns", body: "Thirty days." },
+        { id: "kp_3", title: "Empty", body: "" },
+        { id: "kp_4", title: "Long", body: long },
+      ]),
+    ).toEqual([
+      { id: "kp_1", title: "Delivery", snippet: "Five days. ## Returns Ask the courier." },
+      { id: "kp_2", title: "Returns", snippet: "Thirty days." },
+      { id: "kp_3", title: "Empty", snippet: "" },
+      { id: "kp_4", title: "Long", snippet: `${"x".repeat(140)}…` },
+    ]);
   });
 });

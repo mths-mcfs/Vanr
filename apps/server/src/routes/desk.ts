@@ -9,8 +9,8 @@ import {
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
-import { deskConversationRuntime } from "../desk";
-import { conflict, errorBody, HttpError, param, readJson, readQuery } from "../http";
+import { deskConversationRuntime, deskSectorResources } from "../desk";
+import { errorBody, HttpError, param, readJson, readQuery } from "../http";
 import * as desk from "../integrations/desk-bridges";
 import { deskConfigBody, deskPersonaBody } from "../integrations/desk-compiler";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
@@ -165,18 +165,9 @@ export function registerDesk(app: Hono<AppEnv>) {
   );
   app.patch(
     `${B}/:bridgeId`,
-    adm(async (d, me, c) => {
-      const bridgeId = param(c, "bridgeId");
-      const { expectedVersion, ...body } = await readJson(c, updateBridgeBody);
-      // A change made against an older read (another admin saved since) would put back what they removed. The
-      // check is before the update's own transaction: it narrows the race to the request, not the dialog.
-      if (
-        expectedVersion !== undefined &&
-        (await desk.deskBridgeById(d.db, me.workspaceId, bridgeId)).version !== expectedVersion
-      )
-        throw conflict("version.stale", "Someone else changed this bridge since you read it");
-      return c.json(await desk.updateDeskBridge(d, me, bridgeId, body));
-    }),
+    adm(async (d, me, c) =>
+      c.json(await desk.updateDeskBridge(d, me, param(c, "bridgeId"), await readJson(c, updateBridgeBody))),
+    ),
   );
   app.delete(
     `${B}/:bridgeId`,
@@ -210,6 +201,12 @@ export function registerDesk(app: Hono<AppEnv>) {
         bridge: (await desk.updateDeskBridge(d, me, param(c, "bridgeId"), { enabled: true })).bridge,
       }),
     ),
+  );
+
+  // What the sector a bridge is bound (or about to be bound) to answers from and may reach.
+  app.get(
+    `${WORKSPACE}/desk/sectors/:sectorId/resources`,
+    adm(async (d, me, c) => c.json(await deskSectorResources(d, me, param(c, "sectorId")))),
   );
 
   app.get(

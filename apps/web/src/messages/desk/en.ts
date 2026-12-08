@@ -216,7 +216,6 @@ export default {
   "deskRuntime.faq.emptyTitle": "No official FAQ yet",
   "deskRuntime.faq.emptyBody":
     "Publish external FAQ pages as official in the wiki. Until then the bridge answers only from what its tools find, and hands other questions to a person.",
-  "deskRuntime.faq.fullText": "Compiled FAQ text",
   "deskRuntime.faq.summary": { one: "{count} page", other: "{count} pages" },
   "deskRuntime.faq.compiled": "compiled {when}",
   "deskRuntime.faq.listLabel": "FAQ pages",
@@ -261,11 +260,17 @@ export default {
   "deskRuntime.grants.baseIncomplete": "Every granted Base needs at least one view and one column.",
   "deskRuntime.grants.calendars": "Calendar availability",
   "deskRuntime.grants.calendarsHint": "The bridge sees only free and busy times, never event details.",
-  "deskRuntime.grants.calendarsNone": "No outside calendar is connected.",
-  "deskRuntime.grants.calendarOther": "Another person's or removed calendar",
-  "deskRuntime.grants.calendarOtherHint": "Not one of your calendars ({id}). Uncheck it to remove the grant.",
-  "deskRuntime.grants.calendarOutsideSector":
-    "You're not a member of {sector}, so the bridge can't read your calendars.",
+  "deskRuntime.grants.calendarsNone": "No member of this sector has connected an outside calendar.",
+  "deskRuntime.grants.calendarsNeedSector":
+    "Bind a sector to choose calendars: the bridge reads only its members' calendars.",
+  "deskRuntime.grants.calendarMine": "Your calendar",
+  "deskRuntime.grants.calendarOwner": "{name}'s calendar",
+  "deskRuntime.grants.calendarOther": "Calendar outside this sector",
+  "deskRuntime.grants.calendarOtherHint":
+    "The bridge can't read {id}: its owner isn't a member of the sector, or it was removed. Uncheck it to remove the grant.",
+  "deskRuntime.grants.resourcesFailed": "What the sector can reach could not be loaded.",
+  "deskRuntime.grants.baseOutsideSector":
+    "Not granted to {sector}: the bridge won't read this Base until {sector} owns it or is granted it.",
   "deskRuntime.tuning.section": "Replies and tools",
   "deskRuntime.debounce.label": "Wait before replying",
   "deskRuntime.debounce.hint": "Messages that arrive in this window are answered together.",

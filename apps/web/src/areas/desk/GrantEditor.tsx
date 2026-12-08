@@ -2,7 +2,7 @@ import { useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import * as UI from "@vanr/ui";
 import { Plus, Trash2 } from "lucide-react";
-import { useEffect } from "react";
+import { type ReactNode, useEffect } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { useSession } from "../../session/react.tsx";
 import {
@@ -21,8 +21,9 @@ const toggle = (xs: readonly string[], x: string, on: boolean) =>
 
 /**
  * What the bridge's runtime may read: chosen views and columns of a few Bases, and the free/busy slots of a few
- * calendars. Never the workspace at large. Every granted id stays visible and removable, also one this admin can't
- * list (a colleague's calendar) or that no longer exists (a deleted calendar, view or column).
+ * calendars. Never the workspace at large. The calendars offered are those the bound sector's members connected,
+ * whoever the admin is, and a Base the sector can't reach says so. Every granted id stays visible and removable,
+ * also one the sector can't read (a calendar of someone outside it, or one deleted, view or column gone).
  */
 export function GrantEditor({
   workspaceId,
@@ -46,27 +47,59 @@ export function GrantEditor({
   const t = useMessages("desk");
   const { me } = useSession();
   const basesQuery = useApiQuery("listBases", { workspaceId });
-  const calendarsQuery = useApiQuery("listOutsideCalendars", { workspaceId });
   const sector = useApiQuery("listSectors", { workspaceId, query: {} }).data?.find((s) => s.id === sectorId);
-  const sectorMembers = useApiQuery(
-    "listSectorMembers",
+  const resources = useApiQuery(
+    "getDeskSectorResources",
     { workspaceId, sectorId: sectorId ?? "" },
     { enabled: sectorId !== null },
-  ).data;
+  );
   const available = (basesQuery.data ?? []).filter((b) => b.kind === "database" && b.tableId !== null);
-  const calendars = calendarsQuery.data ?? [];
+  const calendars = resources.data?.calendars ?? [];
   const listed = new Set(calendars.map((c) => c.id));
-  // Granted, but not one of this admin's calendars: a colleague's, or one deleted since.
-  const others = calendarsQuery.isSuccess ? calendarIds.filter((id) => !listed.has(id)) : [];
+  // Granted, but not a calendar of the sector's members: someone outside it, or one deleted since.
+  const others = sectorId === null || resources.isSuccess ? calendarIds.filter((id) => !listed.has(id)) : [];
+  const reachable = resources.isSuccess ? new Set(resources.data.reachableBaseIds) : null;
   const granted = new Set(bases.map((g) => g.databaseId));
   const nextBase = available.find((b) => !granted.has(b.id));
-  // The runtime reads a calendar only when its owner is a member of the bound sector.
-  const myId = me?.user.id;
-  const outsideSector =
-    sectorMembers !== undefined && myId !== undefined && !sectorMembers.some((m) => m.userId === myId);
 
   const replace = (i: number, grant: T.DeskBaseGrant) =>
     onBasesChange(bases.map((g, j) => (j === i ? grant : g)));
+
+  let calendarChoices: ReactNode;
+  if (sectorId === null)
+    calendarChoices = <p className="desk-sm desk-muted">{t("deskRuntime.grants.calendarsNeedSector")}</p>;
+  else if (resources.isPending) calendarChoices = <UI.Skeleton />;
+  else if (resources.isError)
+    calendarChoices = (
+      <div className="desk-row desk-wrap">
+        <p className="desk-tone desk-sm" data-tone="bad">
+          {t("deskRuntime.grants.resourcesFailed")}
+        </p>
+        <UI.Button size="sm" variant="ghost" onClick={() => void resources.refetch()}>
+          {t("deskRuntime.grants.retry")}
+        </UI.Button>
+      </div>
+    );
+  else if (calendars.length === 0)
+    calendarChoices = <p className="desk-sm desk-muted">{t("deskRuntime.grants.calendarsNone")}</p>;
+  else
+    calendarChoices = calendars.map((c) => {
+      const on = calendarIds.includes(c.id);
+      return (
+        <UI.Checkbox
+          key={c.id}
+          label={c.name}
+          hint={
+            c.ownerUserId === me?.user.id
+              ? t("deskRuntime.grants.calendarMine")
+              : t("deskRuntime.grants.calendarOwner", { name: c.ownerName })
+          }
+          checked={on}
+          disabled={!on && calendarIds.length >= MAX_CALENDARS}
+          onCheckedChange={(v) => onCalendarsChange(toggle(calendarIds, c.id, v === true))}
+        />
+      );
+    });
 
   return (
     <section className="desk-grid" aria-label={t("deskRuntime.grants.section")}>
@@ -84,6 +117,11 @@ export function GrantEditor({
               workspaceId={workspaceId}
               grant={g}
               choices={available.filter((b) => b.id === g.databaseId || !granted.has(b.id))}
+              outsideSector={
+                sector && reachable && g.databaseId !== "" && !reachable.has(g.databaseId)
+                  ? sector.name
+                  : null
+              }
               onChange={(next) => replace(i, next)}
               onRemove={() => onBasesChange(bases.filter((_, j) => j !== i))}
               onStatus={onBaseStatus}
@@ -108,38 +146,18 @@ export function GrantEditor({
       <fieldset className="desk-fieldset desk-grid">
         <legend className="desk-strong desk-sm">{t("deskRuntime.grants.calendars")}</legend>
         <p className="desk-sm desk-muted">{t("deskRuntime.grants.calendarsHint")}</p>
-        {outsideSector && sector && calendars.some((c) => calendarIds.includes(c.id)) && (
-          <p className="desk-tone desk-sm" data-tone="warn">
-            {t("deskRuntime.grants.calendarOutsideSector", { sector: sector.name })}
-          </p>
-        )}
-        {calendars.length === 0 && others.length === 0 ? (
-          <p className="desk-sm desk-muted">{t("deskRuntime.grants.calendarsNone")}</p>
-        ) : (
-          <div className="desk-grid">
-            {calendars.map((c) => {
-              const on = calendarIds.includes(c.id);
-              return (
-                <UI.Checkbox
-                  key={c.id}
-                  label={c.name}
-                  checked={on}
-                  disabled={!on && calendarIds.length >= MAX_CALENDARS}
-                  onCheckedChange={(v) => onCalendarsChange(toggle(calendarIds, c.id, v === true))}
-                />
-              );
-            })}
-            {others.map((id) => (
-              <UI.Checkbox
-                key={id}
-                label={t("deskRuntime.grants.calendarOther")}
-                hint={t("deskRuntime.grants.calendarOtherHint", { id })}
-                checked
-                onCheckedChange={(v) => onCalendarsChange(toggle(calendarIds, id, v === true))}
-              />
-            ))}
-          </div>
-        )}
+        <div className="desk-grid">
+          {calendarChoices}
+          {others.map((id) => (
+            <UI.Checkbox
+              key={id}
+              label={t("deskRuntime.grants.calendarOther")}
+              hint={t("deskRuntime.grants.calendarOtherHint", { id })}
+              checked
+              onCheckedChange={(v) => onCalendarsChange(toggle(calendarIds, id, v === true))}
+            />
+          ))}
+        </div>
       </fieldset>
     </section>
   );
@@ -149,6 +167,7 @@ function BaseGrantRow({
   workspaceId,
   grant,
   choices,
+  outsideSector,
   onChange,
   onRemove,
   onStatus,
@@ -156,6 +175,8 @@ function BaseGrantRow({
   workspaceId: string;
   grant: T.DeskBaseGrant;
   choices: readonly T.BaseSummary[];
+  /** The bound sector's name when it neither owns this Base nor holds a grant on it. */
+  outsideSector: string | null;
   onChange: (next: T.DeskBaseGrant) => void;
   onRemove: () => void;
   onStatus: (databaseId: string, status: BaseGrantStatus) => void;
@@ -206,6 +227,11 @@ function BaseGrantRow({
           {t("deskRuntime.grants.remove")}
         </UI.Button>
       </div>
+      {outsideSector && (
+        <p className="desk-tone desk-sm" data-tone="warn">
+          {t("deskRuntime.grants.baseOutsideSector", { sector: outsideSector })}
+        </p>
+      )}
       {baseQuery.isPending ? (
         <UI.Skeleton />
       ) : baseQuery.isError ? (

@@ -205,7 +205,8 @@ export const fromDeskHandoff = (h: {
   subjectKind: "desk_conversation",
   subjectId: h.conversationId,
   payload: { bridgeId: h.bridgeId },
-  dedupeKey: `handoff:${h.bridgeId}:${h.conversationId}`,
+  // Per sector: after a rebind, the new sector gets its own item while the old one is still open.
+  dedupeKey: `handoff:${h.bridgeId}:${h.conversationId}:${h.sectorId}`,
   createdBy: null,
 });
 

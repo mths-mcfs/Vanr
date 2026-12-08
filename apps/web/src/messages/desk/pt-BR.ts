@@ -219,7 +219,6 @@ export default {
   "deskRuntime.faq.emptyTitle": "Ainda não há FAQ oficial",
   "deskRuntime.faq.emptyBody":
     "Publique páginas de FAQ externo como oficiais na wiki. Até lá, a ponte responde só com o que as ferramentas dela encontram e passa as outras perguntas para uma pessoa.",
-  "deskRuntime.faq.fullText": "Texto compilado do FAQ",
   "deskRuntime.faq.summary": { one: "{count} página", other: "{count} páginas" },
   "deskRuntime.faq.compiled": "compilado {when}",
   "deskRuntime.faq.listLabel": "Páginas do FAQ",
@@ -267,12 +266,17 @@ export default {
   "deskRuntime.grants.calendars": "Disponibilidade da agenda",
   "deskRuntime.grants.calendarsHint":
     "A ponte vê só horários livres e ocupados, nunca os detalhes dos eventos.",
-  "deskRuntime.grants.calendarsNone": "Nenhuma agenda externa conectada.",
-  "deskRuntime.grants.calendarOther": "Agenda de outra pessoa ou removida",
+  "deskRuntime.grants.calendarsNone": "Nenhum membro deste setor conectou uma agenda externa.",
+  "deskRuntime.grants.calendarsNeedSector":
+    "Vincule um setor para escolher agendas: a ponte só lê as agendas dos membros dele.",
+  "deskRuntime.grants.calendarMine": "Sua agenda",
+  "deskRuntime.grants.calendarOwner": "Agenda de {name}",
+  "deskRuntime.grants.calendarOther": "Agenda fora deste setor",
   "deskRuntime.grants.calendarOtherHint":
-    "Não é uma das suas agendas ({id}). Desmarque para tirar a liberação.",
-  "deskRuntime.grants.calendarOutsideSector":
-    "Você não é membro de {sector}, então a ponte não consegue ler as suas agendas.",
+    "A ponte não consegue ler {id}: o dono não é membro do setor, ou a agenda foi removida. Desmarque para tirar a liberação.",
+  "deskRuntime.grants.resourcesFailed": "Não foi possível carregar o que o setor alcança.",
+  "deskRuntime.grants.baseOutsideSector":
+    "Não liberada para {sector}: a ponte só lê esta Base quando {sector} for dono dela ou tiver acesso liberado.",
   "deskRuntime.tuning.section": "Respostas e ferramentas",
   "deskRuntime.debounce.label": "Esperar antes de responder",
   "deskRuntime.debounce.hint": "As mensagens que chegam nesse intervalo são respondidas juntas.",

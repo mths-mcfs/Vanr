@@ -197,6 +197,32 @@ export interface DeskConversationRuntime {
   processRun: { id: string; processId: string; processName: string; status: ProcessRunStatus } | null;
 }
 
+/** One official `faq_external` page the sector's channel answers from, in the compiler's order. */
+export interface DeskFaqPage {
+  id: string;
+  title: string;
+  body: string;
+}
+
+/** An outside calendar of a sector member: the runtime reads its free/busy while its owner is in the sector. */
+export interface DeskSectorCalendar {
+  id: string;
+  name: string;
+  ownerUserId: string;
+  ownerName: string;
+}
+
+/**
+ * What a bridge bound to the sector answers from and may reach, for the admin configuring it: its external FAQ page
+ * by page, its members' outside calendars (names only), and the Bases it owns or was granted.
+ */
+export interface DeskSectorResources {
+  sectorId: string;
+  faq: { compiledAt: string; pages: DeskFaqPage[] };
+  calendars: DeskSectorCalendar[];
+  reachableBaseIds: string[];
+}
+
 export interface UpdateDeskConversationInput {
   status?: DeskConversationStatus;
   assignedUserId?: string | null;

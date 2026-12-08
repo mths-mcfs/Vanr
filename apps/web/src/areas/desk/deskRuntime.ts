@@ -117,8 +117,45 @@ export function patchOf(b: T.DeskBridge, f: DeskRuntimeForm): T.UpdateDeskBridge
 }
 
 /**
+ * A list as this admin changed it, moved onto a newer one: what they added since `base` is added to `live`, and
+ * what they removed is removed from it. Everything else is `live`'s, so an item someone else removed stays removed.
+ */
+export function rebaseSet<X>(base: readonly X[], mine: readonly X[], live: readonly X[]): X[] {
+  const removed = base.filter((x) => !mine.includes(x));
+  const added = mine.filter((x) => !base.includes(x) && !live.includes(x));
+  return [...live.filter((x) => !removed.includes(x)), ...added];
+}
+
+/** `rebaseSet` over Base grants by Base, and over the views and columns of each Base both sides still grant. */
+function rebaseBases(
+  base: readonly T.DeskBaseGrant[],
+  mine: readonly T.DeskBaseGrant[],
+  live: readonly T.DeskBaseGrant[],
+): T.DeskBaseGrant[] {
+  const find = (gs: readonly T.DeskBaseGrant[], id: string) => gs.find((g) => g.databaseId === id);
+  const kept = live.flatMap((l) => {
+    const was = find(base, l.databaseId);
+    const now = find(mine, l.databaseId);
+    if (!now) return was ? [] : [l];
+    return [
+      {
+        databaseId: l.databaseId,
+        viewIds: rebaseSet(was?.viewIds ?? [], now.viewIds, l.viewIds),
+        columns: rebaseSet(was?.columns ?? [], now.columns, l.columns),
+      },
+    ];
+  });
+  // A Base this admin granted that neither the opened nor the newer read has (a new row may not have one yet).
+  const added = mine.filter(
+    (g) => g.databaseId === "" || (!find(base, g.databaseId) && !find(live, g.databaseId)),
+  );
+  return [...kept, ...added];
+}
+
+/**
  * The form moved onto a newer read of the bridge (another admin saved meanwhile): what this admin changed since
- * `opened` stays, everything else takes the newer value, so an untouched grant someone removed stays removed.
+ * `opened` stays, everything else takes the newer value. Grants and tools merge item by item, so a grant or tool
+ * someone else removed stays removed even when this admin added another one beside it.
  */
 export function rebaseForm(opened: T.DeskBridge, live: T.DeskBridge, f: DeskRuntimeForm): DeskRuntimeForm {
   const was = formOf(opened);
@@ -133,10 +170,10 @@ export function rebaseForm(opened: T.DeskBridge, live: T.DeskBridge, f: DeskRunt
     sectorId: mineSector ? f.sectorId : now.sectorId,
     intakeProcessId: mineSector || mineIntake ? f.intakeProcessId : now.intakeProcessId,
     persona: pick("persona"),
-    bases: pick("bases"),
-    calendarIds: pick("calendarIds"),
+    bases: rebaseBases(was.bases, f.bases, now.bases),
+    calendarIds: rebaseSet(was.calendarIds, f.calendarIds, now.calendarIds),
     debounceMs: pick("debounceMs"),
-    tools: pick("tools"),
+    tools: rebaseSet(was.tools, f.tools, now.tools),
   };
 }
 
@@ -173,6 +210,7 @@ export function baseGrantStatus(
 }
 
 export interface FaqEntry {
+  id: string;
   title: string;
   snippet: string;
 }
@@ -184,44 +222,6 @@ const snippet = (body: string) => {
   return flat.length > SNIPPET_LEN ? `${flat.slice(0, SNIPPET_LEN).trimEnd()}…` : flat;
 };
 
-const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-
-/**
- * The titles of the pages a sector's FAQ compiles, in the compiler's order (`compileExternalFaqPackage`): the
- * official, unrestricted `faq_external` pages of the workspace, then the sector's, each by slug.
- */
-export function faqTitles(pages: readonly T.WikiPageSummary[], sectorId: string): string[] {
-  return pages
-    .filter(
-      (p) =>
-        p.docKind === "faq_external" &&
-        p.docStatus === "official" &&
-        !p.restricted &&
-        (!p.sectorId || p.sectorId === sectorId),
-    )
-    .sort((a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug))
-    .map((p) => p.title);
-}
-
-/**
- * The pages of a compiled FAQ, given their titles in order: the compiler writes each as `## <title>`, a blank
- * line and its body, joined by blank lines. A page's own `##` subheadings stay in its body. Null when the text
- * doesn't hold those pages in that order (then the preview shows the whole text).
- */
-export function faqEntries(text: string, titles: readonly string[]): FaqEntry[] | null {
-  const heads = titles.map((title, i) => `${i === 0 ? "" : "\n\n"}## ${title}\n\n`);
-  const starts: number[] = [];
-  let at = 0;
-  for (const [i, head] of heads.entries()) {
-    const found = i === 0 ? (text.startsWith(head) ? 0 : -1) : text.indexOf(head, at);
-    if (found < 0) return null;
-    starts.push(found);
-    at = found + head.length;
-  }
-  return titles.map((title, i) => {
-    const from = (starts[i] ?? 0) + (heads[i]?.length ?? 0);
-    const to = starts[i + 1] ?? text.length;
-    // The last page's body runs to the end; an empty body leaves its trailing blank line before the next head.
-    return { title, snippet: snippet(text.slice(Math.min(from, to), to)) };
-  });
-}
+/** The compiled FAQ's pages as the preview lists them: each page's title and the start of its own body. */
+export const faqEntries = (pages: readonly T.DeskFaqPage[]): FaqEntry[] =>
+  pages.map((p) => ({ id: p.id, title: p.title, snippet: snippet(p.body) }));
