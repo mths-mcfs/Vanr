@@ -57,6 +57,10 @@ export const fromKnowledgeGap = (g: {
   /** What the evaluator was deciding (a step, an action), for the dedupe key. */
   subjectKind: string;
   subjectId: string;
+  /** A process step's attempt: each attempt asks once, and a later one gets its own item. */
+  attempt?: number | null;
+  /** The process of `processRunId`, so the queue links to the run. */
+  processId?: string | null;
   createdBy?: ActorRef | null;
 }): DecisionInput => ({
   workspaceId: g.workspaceId,
@@ -67,10 +71,15 @@ export const fromKnowledgeGap = (g: {
   processRunId: g.processRunId ?? null,
   subjectKind: g.subjectKind,
   subjectId: g.subjectId,
-  payload: { gap: g.gap, ...(g.channelId ? { channelId: g.channelId } : {}) },
+  payload: {
+    gap: g.gap,
+    ...(g.channelId ? { channelId: g.channelId } : {}),
+    ...(g.processId ? { processId: g.processId } : {}),
+    ...(typeof g.attempt === "number" ? { attempt: g.attempt } : {}),
+  },
   // Per waiting run: two runs at the same step each get their item; a retry of one run finds its own.
   dedupeKey: g.processRunId
-    ? `gap:${g.processRunId}:${g.subjectKind}:${g.subjectId}`
+    ? `gap:${g.processRunId}:${g.subjectKind}:${g.subjectId}${typeof g.attempt === "number" ? `:${g.attempt}` : ""}`
     : `gap:${g.subjectKind}:${g.subjectId}`,
   createdBy: g.createdBy ?? null,
 });
@@ -100,18 +109,26 @@ export const fromWikiPromoteConflict = (w: {
   createdBy: w.createdBy ?? null,
 });
 
-/** A headless debate between sectors concluded with an objection a person settles. */
-export const fromCrossSectorDebate = (d: {
-  workspaceId: string;
-  sectorId: string | null;
-  processRunId?: string | null;
-  debateId: string;
-  question: string;
-  synthesis: string;
-  objection: string;
-  sectors: string[];
-  effect?: EffectClass | null;
-}): DecisionInput => ({
+/** What a cross-sector objection is about: a debate of its own, or a process step's `debate_check`. */
+type DebateSubject =
+  | { subjectKind?: "debate"; debateId: string; processRunId?: string | null }
+  | { subjectKind: "process_step"; processRunId: string; processId: string; stepId: string; attempt: number };
+
+/**
+ * A headless debate between sectors concluded with an objection a person settles. A process step's objection
+ * is an item of the step (`process_step`), one per attempt, that links to the run: there is no debate page.
+ */
+export const fromCrossSectorDebate = (
+  d: DebateSubject & {
+    workspaceId: string;
+    sectorId: string | null;
+    question: string;
+    synthesis: string;
+    objection: string;
+    sectors: string[];
+    effect?: EffectClass | null;
+  },
+): DecisionInput => ({
   workspaceId: d.workspaceId,
   kind: "cross_sector_debate",
   title: d.question,
@@ -119,10 +136,25 @@ export const fromCrossSectorDebate = (d: {
   sectorId: d.sectorId,
   processRunId: d.processRunId ?? null,
   effect: d.effect ?? null,
-  subjectKind: "debate",
-  subjectId: d.debateId,
-  payload: { objection: d.objection, sectors: d.sectors },
-  dedupeKey: `debate:${d.debateId}`,
+  ...(d.subjectKind === "process_step"
+    ? {
+        subjectKind: "process_step",
+        subjectId: d.stepId,
+        payload: {
+          objection: d.objection,
+          sectors: d.sectors,
+          processId: d.processId,
+          stepId: d.stepId,
+          attempt: d.attempt,
+        },
+        dedupeKey: `debate:${d.processRunId}:${d.stepId}:${d.attempt}`,
+      }
+    : {
+        subjectKind: "debate",
+        subjectId: d.debateId,
+        payload: { objection: d.objection, sectors: d.sectors },
+        dedupeKey: `debate:${d.debateId}`,
+      }),
   createdBy: null,
 });
 

@@ -1191,3 +1191,138 @@ describe("routes", () => {
     expect(await body(all)).toMatchObject({ sectorId: null, window: "7d" });
   });
 });
+
+describe("a process step's gap or objection (S1, S2, G2)", () => {
+  const stepGap = async () => {
+    const { processId, runId } = await processRun();
+    return (
+      await enqueueDecision(
+        server.deps.db,
+        fromKnowledgeGap({
+          workspaceId: ws,
+          sectorId,
+          processRunId: runId,
+          processId,
+          gap: "gap_criterion",
+          question: "CI: no policy decides this",
+          subjectKind: "process_step",
+          subjectId: "ci",
+          attempt: 1,
+        }),
+      )
+    ).row;
+  };
+  const stepDebate = async (sectors: string[], sector = sectorId) => {
+    const { processId, runId } = await processRun(sector);
+    return (
+      await enqueueDecision(
+        server.deps.db,
+        fromCrossSectorDebate({
+          subjectKind: "process_step",
+          workspaceId: ws,
+          sectorId: sector,
+          processRunId: runId,
+          processId,
+          stepId: "deb",
+          attempt: 1,
+          question: "Ship the discount?",
+          synthesis: "",
+          objection: "Margin",
+          sectors,
+        }),
+      )
+    ).row;
+  };
+  const answer = (choice: string): ResolveInput => ({ outcome: "resolved", choice, note: null });
+
+  test("takes approve or reject only, never free text", async () => {
+    const { ports } = recordingPorts();
+    for (const item of [await stepGap(), await stepDebate([sectorId])]) {
+      expect(await status(resolveDecision(server.deps, ports, people.bia, item.id, answer("ship it")))).toBe(
+        "400:invalid_request",
+      );
+      expect(await status(resolveDecision(server.deps, ports, people.bia, item.id, answer("approve")))).toBe(
+        200,
+      );
+    }
+  });
+
+  test("only a new policy approved for a step's gap is written official (S8)", async () => {
+    const { db } = server.deps;
+    const ports: DecisionPorts = { ...recordingPorts().ports, wiki: wikiTxWriter(server.deps) };
+    const page = async (id: string | null | undefined) =>
+      (
+        await db
+          .select()
+          .from(schema.knowledgePages)
+          .where(eq(schema.knowledgePages.id, id ?? ""))
+      )[0];
+    const policy = (pageId: string | null = null) => ({
+      pageId,
+      title: `Refunds abroad ${newId("t")}`,
+      body: "Refunds abroad need a manager.",
+      docKind: "policy" as const,
+    });
+    const statusAfter = async (item: { id: string }, choice: string, pageId: string | null = null) =>
+      (
+        await page(
+          (
+            await resolveDecision(server.deps, ports, people.bia, item.id, {
+              ...answer(choice),
+              wiki: policy(pageId),
+            })
+          ).resolution?.wikiPageId,
+        )
+      )?.docStatus;
+    expect(await statusAfter(await stepGap(), "approve")).toBe("official");
+    expect(await statusAfter(await stepGap(), "reject")).toBe("draft");
+    const chat = (
+      await enqueueDecision(
+        db,
+        fromKnowledgeGap({
+          workspaceId: ws,
+          sectorId,
+          gap: "gap_criterion",
+          question: "Q",
+          subjectKind: "agent_call",
+          subjectId: newId("run"),
+        }),
+      )
+    ).row;
+    expect(await statusAfter(chat, "approve")).toBe("draft");
+    const archived = newId("wiki");
+    await db.insert(schema.knowledgePages).values({
+      id: archived,
+      workspaceId: ws,
+      sectorId,
+      slug: archived,
+      title: "Old refunds",
+      body: "Old rule.",
+      updatedBy: { type: "person", id: people.ana.userId },
+      docKind: "policy",
+      docStatus: "archived",
+    });
+    expect(await statusAfter(await stepGap(), "approve", archived)).toBe("archived");
+  });
+
+  test("a debate naming another sector stays with the calling sector; only an admin settles it (S9, D1)", async () => {
+    const { db } = server.deps;
+    const ids = async (me: WorkspaceMember) =>
+      (await listDecisions(db, me, { status: "open" })).decisions.map((d) => d.id);
+    // Raised in Sales against Finance: Finance's members don't see Sales' process data.
+    const elsewhere = await stepDebate([otherSectorId, sectorId], otherSectorId);
+    expect(await ids(people.caio)).not.toContain(elsewhere.id);
+    expect(await status(getDecision(db, people.caio, elsewhere.id))).toBe("404:not_found");
+    // Raised in Finance against Sales: Finance's lead reads it but can't overrule Sales; an admin can.
+    const item = await stepDebate([sectorId, otherSectorId]);
+    expect(await ids(people.bia)).toContain(item.id);
+    const { ports } = recordingPorts();
+    expect(await status(resolveDecision(server.deps, ports, people.bia, item.id, answer("approve")))).toBe(
+      "403:forbidden",
+    );
+    expect(await ids(people.dani)).toContain(item.id);
+    expect(await status(resolveDecision(server.deps, ports, people.dani, item.id, answer("approve")))).toBe(
+      200,
+    );
+  });
+});

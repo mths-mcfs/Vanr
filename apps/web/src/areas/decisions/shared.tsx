@@ -4,6 +4,7 @@ import { useApiQuery } from "@vanr/client/react";
 import { can, type DecisionItem, type Role, type Sector } from "@vanr/contract";
 import { EffectScaleBar, SECTOR_TONES, SectorBadge, type SectorTone } from "@vanr/ui";
 import { useMemo } from "react";
+import { namesOtherSector } from "../../frame/waiting.ts";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useClock } from "../../platform/clock.tsx";
@@ -47,16 +48,17 @@ export type MayResolve = { state: "yes" | "no" | "loading" } | { state: "failed"
 
 /**
  * Whether the person may resolve an item that is not an approval: a workspace admin, or a lead of the
- * item's sector. The server decides; this only keeps the answer form away from who would be refused.
+ * item's sector unless it is a debate naming another sector. The server decides; this only keeps the answer form
+ * away from who would be refused.
  * An approval's item asks the approval itself (`decidable`).
  */
 export function useMayResolve(
   workspaceId: string,
-  item: Pick<DecisionItem, "kind" | "sectorId">,
+  item: Pick<DecisionItem, "kind" | "payload" | "sectorId">,
 ): MayResolve {
   const me = useMe(workspaceId);
   const admin = can(me.role, "configure");
-  const sectorId = item.kind === "action_approval" || admin ? null : item.sectorId;
+  const sectorId = item.kind === "action_approval" || admin || namesOtherSector(item) ? null : item.sectorId;
   const members = useApiQuery(
     "listSectorMembers",
     { workspaceId, sectorId: sectorId ?? "" },

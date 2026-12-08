@@ -133,8 +133,19 @@ export async function seesSector(db: Db, me: WorkspaceMember, sectorId: string):
   return (await sectorRoles(db, me)).has(sectorId);
 }
 
+/** Another sector's objection is no lead's to overrule: only an admin settles a debate that names one. */
+const namesOtherSector = (row: DecisionRow) =>
+  row.kind === "cross_sector_debate" &&
+  Array.isArray(row.payload.sectors) &&
+  row.payload.sectors.some((id) => id !== row.sectorId);
+
 const mayResolve = (me: WorkspaceMember, roles: Map<string, SectorMemberRole>, row: DecisionRow) =>
-  can(me.role, "configure") || (row.sectorId !== null && roles.get(row.sectorId) === "lead");
+  can(me.role, "configure") ||
+  (row.sectorId !== null && roles.get(row.sectorId) === "lead" && !namesOtherSector(row));
+
+/** A process step's gap or objection: the step goes on only on `approve`, so a person answers that or `reject`. */
+const stepCheck = (row: DecisionRow) =>
+  row.subjectKind === "process_step" && (row.kind === "knowledge_gap" || row.kind === "cross_sector_debate");
 
 type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork: boolean };
 
@@ -406,8 +417,14 @@ export async function resolveDecision(
     throw badRequest("A precedent needs the item's sector", { field: "precedent" });
   if (input.precedent?.scope === "process" && !row.processRunId)
     throw badRequest("Only an item of a process run keeps a process precedent", { field: "precedent" });
-  // A process question with options takes one of them, unless it also allows a free answer.
-  const options = row.kind === "process_ask" && Array.isArray(row.payload.options) ? row.payload.options : [];
+  // A process question with options takes one of them, unless it also allows a free answer; a step's gap or
+  // objection takes approve or reject.
+  const options =
+    row.kind === "process_ask" && Array.isArray(row.payload.options)
+      ? row.payload.options
+      : stepCheck(row)
+        ? ["approve", "reject"]
+        : [];
   const choice = input.choice.trim();
   if (
     input.outcome === "resolved" &&
@@ -446,6 +463,15 @@ export async function resolveDecision(
         title: input.wiki.title,
         body: input.wiki.body,
         ...(input.wiki.docKind ? { docKind: input.wiki.docKind } : {}),
+        // A new policy approved as the answer to a step's gap is the rule its Business CI was missing: official,
+        // under the wiki's own governor check, so the check that waits on it reads it. An edit keeps its status.
+        ...(stepCheck(locked) &&
+        locked.kind === "knowledge_gap" &&
+        choice === "approve" &&
+        input.wiki.docKind === "policy" &&
+        input.wiki.pageId === null
+          ? { docStatus: "official" as const }
+          : {}),
         ...(input.wiki.version !== undefined ? { version: input.wiki.version } : {}),
       });
       after.push(page.afterCommit);

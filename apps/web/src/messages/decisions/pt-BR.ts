@@ -121,6 +121,8 @@ export default {
   "answer.checking": "Conferindo se você decide isto…",
   "answer.checkFailed": "Não deu pra conferir se você decide isto.",
 
+  "preset.approve": "Aprovar: o passo segue",
+  "preset.reject": "Recusar: o passo para",
   "preset.accept_synthesis": "Aceitar a síntese",
   "preset.uphold_objection": "Manter a objeção",
   "preset.update_page": "A página precisa ser atualizada",

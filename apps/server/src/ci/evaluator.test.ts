@@ -121,7 +121,7 @@ function fakePorts(
         await ports.model({
           stage: "debate",
           sectorId: seat.sectorId,
-          agentId: seat.agentId,
+          agentId: seat.agentId ?? null,
           system: "",
           prompt: "",
           what: "",
@@ -1068,6 +1068,10 @@ for (const target of targets) {
       ])
         expect(await verify(text)).toMatchObject({ outcome: "gap_evidence", modelCalls: 0 });
       expect(await verify("short")).toMatchObject({ outcome: "approved", modelCalls: 1 });
+      expect(calls).toBe(1);
+      // A paused sector is a block whatever the material's size: the seats are checked first (S3).
+      await db.update(schema.sectors).set({ status: "paused" }).where(eq(schema.sectors.id, "sec_v"));
+      expect(await verify("x".repeat(12_500))).toMatchObject({ outcome: "blocked", modelCalls: 0 });
       expect(calls).toBe(1);
     });
 

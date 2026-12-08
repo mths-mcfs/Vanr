@@ -68,8 +68,8 @@ export function seedItems(): DecisionItem[] {
       summary: "The refund policy says nothing about rush orders.",
       payload: { gap: "gap_criterion", channelId: "ch_general" },
       processRunId: "prun_1",
-      subjectKind: "process_step",
-      subjectId: "step_refund",
+      subjectKind: "agent_call",
+      subjectId: "run_1:refund",
       createdAt: "2026-11-14T09:00:00.000Z",
     }),
     item("dec_ask", "process_ask", {

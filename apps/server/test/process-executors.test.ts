@@ -6,8 +6,10 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import type { CompleteInput } from "../src/context";
+import { resolveDecision } from "../src/decisions/service";
 import type { ProcessMotor } from "../src/processes/motor";
 import type { RunningServer } from "../src/server";
+import { wikiTxWriter } from "../src/wiki-official";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { type Person, seedWorkspace } from "./seed";
 import { seedAgent } from "./tool-run";
@@ -395,5 +397,269 @@ describe("connector_action read-only sector grant (C0-D3)", () => {
     const [afterStep] = await db.select().from(processRunSteps).where(eq(processRunSteps.runId, runId));
     expect(afterRun?.status).toBe("failed");
     expect(afterStep?.error).toContain("only reads");
+  });
+});
+
+describe("business_ci on the server's evaluator (S2)", () => {
+  test("a gap answered with a text-only policy is checked by the model on it; a model's block fails the run", async () => {
+    const { db } = server.deps;
+    const ops = newId("sec");
+    await db.insert(sectors).values({ id: ops, workspaceId, name: "Ops", slug: `ops-${++n}` });
+    const [primary] = await db
+      .select()
+      .from(agents)
+      .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true)));
+    const principal = primary ?? (await seedAgent(server, workspaceId, ana, { name: `Principal${++n}` }));
+    await db.update(agents).set({ isPrimary: true }).where(eq(agents.id, principal.id));
+    await db.insert(sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId,
+      sectorId: ops,
+      resourceKind: "agent",
+      resourceId: principal.id,
+      mode: "use",
+    });
+    const base = newId("wiki");
+    await db.insert(knowledgePages).values({
+      id: base,
+      workspaceId,
+      sectorId: ops,
+      slug: `refunds-${n}`,
+      title: "Refunds",
+      body: "Refunds follow the receipt.",
+      updatedBy: by(),
+      docKind: "policy",
+      docStatus: "official",
+    });
+    // Only the reviewer's model is fake: it decides on what the prompt shows it.
+    const reviews: string[] = [];
+    const complete = server.deps.runtime.complete;
+    server.deps.runtime.complete = async (input: CompleteInput) => {
+      if (input.source !== "review") return complete(input);
+      reviews.push(input.prompt);
+      const cited = [...input.prompt.matchAll(/wiki_[a-z0-9]+/g)].map((m) => m[0]);
+      const answer = input.prompt.includes("without a receipt")
+        ? { outcome: "blocked", reason: "Refunds need the receipt", citations: [base] }
+        : input.prompt.includes("Refunds abroad need a manager")
+          ? { outcome: "approved", reason: "The new policy covers it", citations: [...new Set(cited)] }
+          : { outcome: "gap_criterion", reason: "No policy covers refunds abroad", citations: [] };
+      return { ok: true, text: JSON.stringify(answer), runId: "run_review" };
+    };
+    try {
+      const launch = async (action: string, policyPageIds = [base]) => {
+        const processId = newId("proc");
+        await db.insert(processes).values({
+          id: processId,
+          workspaceId,
+          sectorId: ops,
+          name: `P${++n}`,
+          status: "active",
+          version: 1,
+        });
+        await db.insert(processVersions).values({
+          id: newId("pver"),
+          workspaceId,
+          processId,
+          n: 1,
+          spec: {
+            version: 1,
+            name: `P${n}`,
+            triggers: [{ kind: "manual" }],
+            entry: "ci",
+            steps: [
+              { id: "ci", title: "CI", kind: "business_ci", config: { action, policyPageIds } },
+              { id: "pay", title: "Pay", kind: "deterministic_code", config: { source: '{"paid":true}' } },
+            ],
+            edges: [{ from: "ci", to: "pay" }],
+          },
+          specHash: "0",
+          author: by(),
+        });
+        const launched = await motor.launch({
+          workspaceId,
+          processId,
+          input: {},
+          startedBy: by(),
+          trigger: "manual",
+        });
+        if (!launched.ok) throw new Error(`launch: ${launched.reason}`);
+        return launched.run.id;
+      };
+      const runOf = async (id: string) =>
+        (await db.select().from(processRuns).where(eq(processRuns.id, id)))[0];
+      const settled = async (id: string, status: string) => {
+        for (let i = 0; i < 500 && (await runOf(id))?.status !== status; i++) await Bun.sleep(10);
+        return runOf(id);
+      };
+
+      // (a) The reviewer finds no policy for refunds abroad: the step waits on a gap.
+      const id = await launch("Refund an order shipped abroad");
+      expect((await settled(id, "waiting"))?.status).toBe("waiting");
+      const [gap] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, id));
+      if (!gap) throw new Error("no gap");
+      const me = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+      const noMemory = {
+        writePrecedent: async (): Promise<never> => {
+          throw new Error("no precedent here");
+        },
+      };
+      // The person approves and writes the missing rule as a text-only policy, as the queue's form does.
+      const resolved = await resolveDecision(
+        server.deps,
+        { wiki: wikiTxWriter(server.deps), memory: noMemory },
+        me,
+        gap.id,
+        {
+          outcome: "resolved",
+          choice: "approve",
+          note: null,
+          wiki: {
+            pageId: null,
+            title: "Refunds abroad",
+            body: "Refunds abroad need a manager.",
+            docKind: "policy",
+          },
+        },
+      );
+      const written = await pageRow(resolved.resolution?.wikiPageId ?? "");
+      expect(written).toMatchObject({
+        docKind: "policy",
+        docStatus: "official",
+        sectorId: ops,
+        policySpec: null,
+      });
+      await motor.wake(id, "decision");
+      expect((await settled(id, "succeeded"))?.status).toBe("succeeded");
+      expect(reviews.at(-1)).toContain("Refunds abroad need a manager.");
+
+      // (c) A named page that isn't an official policy is a gap before any model call.
+      const before = reviews.length;
+      const gone = await launch("Refund a gift card", [base, "wiki_gone"]);
+      expect((await settled(gone, "waiting"))?.status).toBe("waiting");
+      expect(reviews.length).toBe(before);
+
+      // (b) The reviewer blocks: the run fails closed, nothing is queued.
+      const blocked = await launch("Refund an order without a receipt");
+      expect(await settled(blocked, "failed")).toMatchObject({ errorCode: "business_ci.blocked" });
+      expect(await db.select().from(decisionItems).where(eq(decisionItems.processRunId, blocked))).toEqual(
+        [],
+      );
+    } finally {
+      server.deps.runtime.complete = complete;
+    }
+  });
+});
+
+describe("business_ci facts, restricted policies and missing pages (R1-R3)", () => {
+  test("upstream facts win, a restricted policy stays hidden, a block beats a missing page", async () => {
+    const { db } = server.deps;
+    const ops = newId("sec");
+    await db.insert(sectors).values({ id: ops, workspaceId, name: "Ops", slug: `ops-${++n}` });
+    const [primary] = await db
+      .select()
+      .from(agents)
+      .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true)));
+    const principal = primary ?? (await seedAgent(server, workspaceId, ana, { name: `Principal${++n}` }));
+    await db.update(agents).set({ isPrimary: true }).where(eq(agents.id, principal.id));
+    const grant = { workspaceId, sectorId: ops, resourceKind: "agent" as const, mode: "use" as const };
+    await db.insert(sectorGrants).values({ ...grant, id: newId("sgr"), resourceId: principal.id });
+    const page = { workspaceId, sectorId: ops, docKind: "policy", docStatus: "official" } as const;
+    const policy = async (policySpec: unknown, body = "", access: unknown = null) => {
+      const id = newId("wiki");
+      const values = { ...page, id, slug: `p-${++n}`, title: `Policy ${n}`, body, updatedBy: by() };
+      await db
+        .insert(knowledgePages)
+        .values({ ...values, policySpec: policySpec as never, access: access as never });
+      return id;
+    };
+    const cap = { kind: "compare", id: "cap", left: { fact: "amount" }, op: "<=", right: { value: 100 } };
+    const capped = await policy({ version: 1, rules: [{ ...cap, message: "Up to 100" }] });
+    const mine = { kind: "private", principals: [`user:${ana.user.id}`] };
+    const secret = await policy(null, "Secret threshold 91827.", mine);
+    const reviews: string[] = [];
+    const complete = server.deps.runtime.complete;
+    server.deps.runtime.complete = async (input: CompleteInput) => {
+      if (input.source !== "review") return complete(input);
+      reviews.push(input.prompt);
+      const answer = input.prompt.includes("91827")
+        ? { outcome: "gap_criterion", reason: "Secret threshold 91827 does not cover this", citations: [] }
+        : { outcome: "approved", reason: "Within policy", citations: [capped] };
+      return { ok: true, text: JSON.stringify(answer), runId: "run_review" };
+    };
+    const code = (id: string, out: unknown) => ({
+      id,
+      title: id,
+      kind: "deterministic_code",
+      config: { source: JSON.stringify(out) },
+    });
+    const launch = async (ids: string[], input: Record<string, unknown>, calc?: object, gapEdge = false) => {
+      const processId = newId("proc");
+      const proc = { id: processId, workspaceId, sectorId: ops, name: `P${++n}`, status: "active" as const };
+      await db.insert(processes).values({ ...proc, version: 1 });
+      const steps = [
+        ...(calc ? [code("calc", calc)] : []),
+        { id: "ci", title: "CI", kind: "business_ci", config: { action: "Refund", policyPageIds: ids } },
+        code("pay", { paid: true }),
+        ...(gapEdge ? [code("fallback", { fallback: true })] : []),
+      ];
+      const edges = [
+        ...(calc ? [{ from: "calc", to: "ci" }] : []),
+        { from: "ci", to: "pay", when: "approved" },
+        ...(gapEdge ? [{ from: "ci", to: "fallback", when: "gap_criterion" }] : []),
+      ];
+      const spec = {
+        version: 1,
+        name: "P",
+        triggers: [{ kind: "manual" }],
+        entry: steps[0]?.id,
+        steps,
+        edges,
+      };
+      const ver = { id: newId("pver"), workspaceId, processId, n: 1, specHash: "0", author: by() };
+      await db.insert(processVersions).values({ ...ver, spec: spec as never });
+      const go = await motor.launch({ workspaceId, processId, input, startedBy: by(), trigger: "manual" });
+      if (!go.ok) throw new Error(`launch: ${go.reason}`);
+      await motor.idle();
+      const runId = go.run.id;
+      const [run] = await db.select().from(processRuns).where(eq(processRuns.id, runId));
+      const [ci] = await db
+        .select()
+        .from(processRunSteps)
+        .where(and(eq(processRunSteps.runId, runId), eq(processRunSteps.stepId, "ci")));
+      return {
+        run,
+        ci,
+        items: await db.select().from(decisionItems).where(eq(decisionItems.processRunId, runId)),
+      };
+    };
+    const blocked = { status: "failed", errorCode: "business_ci.blocked" };
+    try {
+      // R1: the upstream step's amount overrides the run input's, as in the dry run.
+      expect((await launch([capped], { amount: 1 }, { amount: 5000 })).run).toMatchObject(blocked);
+      expect((await launch([capped], {}, { amount: 50 })).run?.status).toBe("succeeded");
+
+      // R3: a sibling's block wins over a missing page, with or without a gap edge, and no model is asked.
+      const before = reviews.length;
+      for (const gapEdge of [false, true]) {
+        const r = await launch(
+          [capped, "wiki_missing", "wiki_missing"],
+          { amount: 5000 },
+          undefined,
+          gapEdge,
+        );
+        expect(r.run).toMatchObject(blocked);
+        expect(r.items).toEqual([]);
+      }
+      expect(reviews.length).toBe(before);
+
+      // R2: a restricted policy the starter reads still leaves no trace in what the sector reads.
+      const texted = await launch([secret], {});
+      expect(texted.run?.status).toBe("waiting");
+      expect(texted.items).toHaveLength(1);
+      for (const seen of [texted.ci?.output, texted.items[0]?.summary])
+        for (const word of ["91827", secret]) expect(JSON.stringify(seen)).not.toContain(word);
+    } finally {
+      server.deps.runtime.complete = complete;
+    }
   });
 });

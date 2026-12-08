@@ -15,11 +15,19 @@ export const PRESETS = {
   desk_handoff: ["taken"],
 } as const;
 
+/** A process step's gap or objection: the step goes on only on a yes, so the person approves or rejects. */
+const STEP_PRESETS = ["approve", "reject"] as const;
+
 type PresetKind = keyof typeof PRESETS;
-export type Preset = (typeof PRESETS)[PresetKind][number];
+export type Preset = (typeof PRESETS)[PresetKind][number] | (typeof STEP_PRESETS)[number];
 const hasPresets = (kind: DecisionItem["kind"]): kind is PresetKind => Object.hasOwn(PRESETS, kind);
-export const presetsOf = (kind: DecisionItem["kind"]): readonly Preset[] | null =>
-  hasPresets(kind) ? PRESETS[kind] : null;
+export const presetsOf = (item: Pick<DecisionItem, "kind" | "subjectKind">): readonly Preset[] | null =>
+  item.subjectKind === "process_step" &&
+  (item.kind === "knowledge_gap" || item.kind === "cross_sector_debate")
+    ? STEP_PRESETS
+    : hasPresets(item.kind)
+      ? PRESETS[item.kind]
+      : null;
 
 /** The kinds whose context already shows the item's summary (as the synthesis, the fact, the reason). */
 export const contextShowsSummary = (kind: DecisionItem["kind"]) =>

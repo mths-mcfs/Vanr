@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import { renderApp } from "../../../test/app.tsx";
 import { decisionsServer, WORKSPACE } from "./testing.test.ts";
 
@@ -145,6 +145,56 @@ describe("an item's page, by kind", () => {
     expect(screen.getByRole("link", { name: "Debate" }).getAttribute("href")).toBe(
       `/workspace/${WORKSPACE}/debates/deb_rush`,
     );
+  });
+
+  test("a process step's objection links to its run, never to a debate page (G13)", async () => {
+    await openItem("dec_debate", {
+      setup: ({ state }) => {
+        const debate = state.items.find((each) => each.id === "dec_debate");
+        if (debate)
+          Object.assign(debate, {
+            subjectKind: "process_step",
+            subjectId: "step_check",
+            processRunId: "prun_7",
+            payload: { ...debate.payload, processId: "prc_rush", stepId: "step_check", attempt: 2 },
+          });
+      },
+    });
+    expect(screen.queryByRole("link", { name: "Debate" }) === null).toBe(true);
+    expect(
+      within(screen.getByRole("main")).getByRole("link", { name: "Processes" }).getAttribute("href"),
+    ).toBe(`/workspace/${WORKSPACE}/processes/prc_rush/runs/prun_7`);
+    // An empty process id names no run: the link falls back to the processes list (G5).
+    cleanup();
+    await openItem("dec_gap", {
+      setup: ({ state }) => {
+        const gap = state.items.find((each) => each.id === "dec_gap");
+        if (gap) gap.payload = { ...gap.payload, processId: "" };
+      },
+    });
+    expect(
+      within(screen.getByRole("main")).getByRole("link", { name: "Processes" }).getAttribute("href"),
+    ).toBe(`/workspace/${WORKSPACE}/processes`);
+  });
+
+  test("a process step's gap or objection offers approve or reject only (S1)", async () => {
+    for (const id of ["dec_gap", "dec_debate"]) {
+      const { app, state } = await openItem(id, {
+        setup: ({ state }) => {
+          const each = state.items.find((item) => item.id === id);
+          if (each)
+            Object.assign(each, { subjectKind: "process_step", subjectId: "step_x", processRunId: "prun_7" });
+        },
+      });
+      expect(screen.getByRole("radio", { name: "Approve: the step goes on" })).toBeDefined();
+      expect(screen.getByRole("radio", { name: "Reject: the step stops" })).toBeDefined();
+      expect(screen.queryByRole("textbox", { name: "Decision" }) === null).toBe(true);
+      expect(screen.queryByRole("radio", { name: "Accept the synthesis" }) === null).toBe(true);
+      await app.user.click(screen.getByRole("radio", { name: "Approve: the step goes on" }));
+      await app.user.click(screen.getByRole("button", { name: "Decide" }));
+      await waitFor(() => expect(state.resolved.at(-1)?.body).toMatchObject({ choice: "approve" }));
+      cleanup();
+    }
   });
 
   test("a contradicted page shows the fact that contradicts it", async () => {
@@ -317,6 +367,37 @@ describe("who answers", () => {
       true,
     );
     await app.user.click(within(screen.getByRole("main")).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
+  });
+
+  test("a debate naming another sector: the calling sector's lead reads it without the form, an admin answers", async () => {
+    const lead = {
+      sectorId: "sec_print",
+      userId: "usr_iris",
+      role: "lead" as const,
+      createdAt: "2026-11-01T00:00:00Z",
+    };
+    const { app } = await openItem("dec_debate", {
+      as: "usr_iris",
+      setup: ({ state }) => state.members.push(lead),
+    });
+    expect(
+      await screen.findByText("Only the sector's leads and workspace admins decide this."),
+    ).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Decide" }) === null).toBe(true);
+    cleanup();
+    // The same debate kept to the lead's own sector is theirs to answer.
+    await openItem("dec_debate", {
+      as: "usr_iris",
+      setup: ({ state }) => {
+        state.members.push(lead);
+        const debate = state.items.find((each) => each.id === "dec_debate");
+        if (debate) debate.payload = { ...debate.payload, sectors: ["sec_print"] };
+      },
+    });
+    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
+    cleanup();
+    await openItem("dec_debate");
     expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
   });
 

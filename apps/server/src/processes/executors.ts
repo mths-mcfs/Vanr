@@ -6,6 +6,8 @@
 // - agent_task asks an agent granted to the sector for a text, on a run row that carries the process run and the
 //   sector. It gets no tools: the step's effects are the process's own `connector_action` and `mutate_workspace`
 //   steps, which go through the motor's gate, so nothing an agent task does can leave without that gate.
+// - business_ci runs the Business CI evaluator (ci/evaluator.ts) on the official policies the step names, the
+//   semantic stage through the sector's agent on the step's model.
 // - debate_check is the headless verification debate (debates.ts), one seat per sector named.
 // - connector_action calls a tool of the connection the sector holds for the service, reads included. A tool the
 //   workspace turned off, a missing connection or a session that never opened throws `EffectNotSent`: nothing left.
@@ -14,13 +16,25 @@
 // and a destination is only one the sector holds a credential for.
 import type { ActorRef, EffectClass, MemoryKind, SectorBudgetPort, SectorGrantMode } from "@vanr/contract";
 import { effectiveFilter } from "@vanr/engine/bases/view";
+import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, schema } from "@vanr/engine/db";
+import type { GateCall } from "@vanr/engine/effects";
+import { utilityModel } from "@vanr/engine/models/catalog";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { memoryTxWriter } from "../agent-memory";
 import type { AgentRow } from "../agents";
 import { queryRows } from "../bases/query";
-import { BUSINESS_CI_ESTIMATE_USD, baseReadable, filterColumns, readsOtherBases } from "../ci/evaluator";
+import {
+  BUSINESS_CI_ESTIMATE_USD,
+  type BusinessCIPorts,
+  baseReadable,
+  businessCIPorts,
+  evaluateBusinessCI,
+  filterColumns,
+  officialPolicies,
+  readsOtherBases,
+} from "../ci/evaluator";
 import type { AppDeps } from "../context";
 import { runHeadlessVerificationDebate } from "../debates";
 import { HttpError } from "../http";
@@ -28,11 +42,12 @@ import type { ConnectionRow } from "../integrations/access";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { mcpFor, secretsSentBy } from "../integrations/connectors";
 import { redactToolOutput } from "../integrations/tools";
-import { REVIEWER_MODEL } from "../runtime/reviewer";
+import { BusinessCIReviewCache, REVIEWER_MODEL } from "../runtime/reviewer";
 import { sectorCredentials, sectorIn, sectorScope, sectorStopped } from "../sectors";
 import { wikiTxWriter } from "../wiki-official";
 import {
   type AgentTaskPort,
+  type BusinessCiPort,
   type ConnectorActionPort,
   type DebateCheckPort,
   EffectNotSent,
@@ -43,6 +58,7 @@ import {
   StepError,
   type WorkspaceMutationPort,
 } from "./motor";
+import { factsOf } from "./simulate";
 
 const { agents, connections, dbTables, dbViews, sectorGrants } = schema;
 
@@ -361,7 +377,127 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
           outcome: result.outcome,
           synthesis: result.synthesis,
           strongestObjection: result.strongestObjection,
+          positions: result.positions,
         },
+      };
+    },
+  };
+}
+
+// ---- Business CI ----
+
+/** Verdicts by policy hash, shared by this server's process runs: a key names the model, the policies, the action. */
+const ciCache = new BusinessCIReviewCache();
+
+const record = (v: unknown): Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+
+/**
+ * Business CI on the official policies the step names, and only those: a named page that isn't an official policy
+ * of the sector or the workspace is a `gap_criterion` with no model call. Each effect the check gates is judged
+ * (or the check's own action when it gates none) and the worst verdict wins; the semantic stage reads text-only
+ * policies through the sector's agent on the step's model, paid by the sector and failing closed without one.
+ */
+function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): BusinessCiPort {
+  return {
+    async evaluate(ctx) {
+      const deps = getDeps();
+      const speaker = await sectorAgent(deps.db, ctx, null).catch(() => null);
+      const actor: ActorRef | null = ctx.actor ?? (speaker ? { type: "agent", id: speaker.id } : null);
+      const finding = (
+        outcome: BusinessCIFinding["outcome"],
+        message: string,
+        policyId: string | null = null,
+      ) => ({
+        outcome,
+        message,
+        policyId,
+        ruleId: null,
+      });
+      if (!actor)
+        return { outcome: "blocked", findings: [finding("blocked", "No agent speaks for the sector")] };
+      const actingFor = personOf(ctx.actor);
+      const where = { workspaceId: ctx.workspaceId, sectorIds: [ctx.sectorId], actor, actingFor };
+      const named = (await officialPolicies(deps.db)(where)).filter((p) => ctx.policyPageIds.includes(p.id));
+      const missing = [...new Set(ctx.policyPageIds)].filter((id) => !named.some((p) => p.id === id));
+      // The run's steps and decision items are read by the whole sector: a page with an access list is enforced,
+      // but its ids, rules and the model's words about it stay out of them, whoever started the run.
+      const shielded = named.map((p) => (p.restricted ? { ...p, readable: false } : p));
+      const provider = await deps.runtime.providerForWorkspace(ctx.workspaceId);
+      const model = ctx.model?.model ?? REVIEWER_MODEL;
+      const modelId = "error" in provider ? null : `${provider.kind}:${utilityModel(provider.kind, model)}`;
+      const ports: BusinessCIPorts = {
+        ...businessCIPorts(
+          deps.db,
+          async (m) => {
+            if (!speaker) return { ok: false, error: "No agent speaks for the sector" };
+            const payer = await sectorIn(deps.db, ctx.workspaceId, ctx.sectorId);
+            if (!payer || sectorStopped(payer))
+              return { ok: false, error: "The sector is paused or archived" };
+            const scope = sectorScope(payer);
+            const res = await deps.runtime.complete({
+              agent: speaker,
+              initiatedBy: actingFor,
+              system: m.system,
+              prompt: m.prompt,
+              what: m.what,
+              source: "review",
+              model,
+              ...(scope ? { scopes: [scope] } : {}),
+              processRunId: ctx.runId,
+              sectorId: ctx.sectorId,
+            });
+            return res.ok ? { ok: true, text: res.text } : { ok: false, error: res.error };
+          },
+          { cache: ciCache, modelId },
+        ),
+        policies: async () => shielded,
+        budget,
+      };
+      const own: GateCall = {
+        tool: "process.business_ci",
+        effect: "K0",
+        destination: { kind: "none" },
+        input: { action: ctx.action },
+        preview: { title: ctx.action },
+      };
+      const run = { flags: new Set(ctx.risk.flags), reasons: ctx.risk.reasons };
+      const judge = async (p: BusinessCIPorts) => {
+        const evaluations = [];
+        for (const call of ctx.calls?.length ? ctx.calls : [own])
+          evaluations.push(
+            await evaluateBusinessCI(p, {
+              workspaceId: ctx.workspaceId,
+              sectorId: ctx.sectorId,
+              processId: ctx.processId,
+              run,
+              action: { ...call, facts: factsOf(ctx, [record(call.input)]) },
+              actor,
+              actingFor,
+              at: deps.now(),
+            }),
+          );
+        return evaluations;
+      };
+      if (missing.length > 0) {
+        // Stage 1 only (pause, budget, the rules): no model reads a set with a page missing, and a block still wins.
+        const unreviewed = {
+          ...ports,
+          model: async () => ({ ok: false as const, error: "A policy is missing" }),
+        };
+        const stage1 = (await judge(unreviewed)).filter((e) => e.stage === "deterministic");
+        const findings = [
+          ...missing.map((id) =>
+            finding("gap_criterion", `Policy page ${id} is missing, not official or outside this sector`, id),
+          ),
+          ...stage1.flatMap((e) => e.verdict.findings),
+        ];
+        return { outcome: worstOutcome(findings.map((f) => f.outcome)), findings };
+      }
+      const verdicts = (await judge(ports)).map((e) => e.verdict);
+      return {
+        outcome: worstOutcome(verdicts.map((v) => v.outcome)),
+        findings: verdicts.flatMap((v) => v.findings),
       };
     },
   };
@@ -456,6 +592,7 @@ export function processExecutors(
     executors: {
       queryBase: queryBasePort(getDeps),
       agentTask: agentTaskPort(getDeps),
+      businessCi: businessCiPort(getDeps, budget),
       debate: debatePort(getDeps, budget),
       connector: connectorPort(getDeps),
       mutate: mutationPort(getDeps),
