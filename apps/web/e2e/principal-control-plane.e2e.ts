@@ -8,6 +8,8 @@
 // the sector's WhatsApp desk, bound to no agent, what its FAQ does not answer: a knowledge gap waits in the
 // Decision Queue, raised by no one.
 import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 
@@ -72,6 +74,28 @@ function inbound(id: string, body: string) {
   });
   const signature = `sha256=${createHmac("sha256", SECRET).update(raw).digest("hex")}`;
   return { data: raw, headers: { "content-type": "application/json", "x-hub-signature-256": signature } };
+}
+
+/** WhatsApp Cloud's Graph API on this machine: it takes the desk's sends, so nothing leaves for the network. */
+async function graphStub(): Promise<{ baseUrl: string; sends: string[]; close(): Promise<void> }> {
+  const sends: string[] = [];
+  const server = createServer((req, res) => {
+    sends.push(req.url ?? "");
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({ messaging_product: "whatsapp", messages: [{ id: `wamid.stub${sends.length}` }] }),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v21.0`,
+    sends,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
 }
 
 test.describe("the Principal Agent's control plane", () => {
@@ -260,58 +284,77 @@ test.describe("the Principal Agent's control plane", () => {
       "grants",
     );
     expect(grants.filter((grant) => grant.resourceKind === "agent")).toEqual([]);
+    // The run's page lists each step by its id, with its kind and how it ended.
     await page.goto(`${home}/processes/${processId}/runs/${started.run.id}`);
-    for (const title of STEPS) await expect(page.getByText(title, { exact: true }).first()).toBeVisible();
+    const timeline = page.getByRole("list", { name: t("processes", "run.steps") });
+    for (const [stepId, kind] of [
+      ["write", "agent_task"],
+      ["check", "business_ci"],
+      ["log", "deterministic_code"],
+    ] as const) {
+      const step = timeline.getByRole("article", { name: stepId, exact: true });
+      await expect(step.getByText(t("processes", `kind.${kind}`), { exact: true })).toBeVisible();
+      await expect(step.getByText(t("processes", "step.status.succeeded"), { exact: true })).toBeVisible();
+    }
 
     // 5. The sector's WhatsApp desk, bound to no agent: a question its FAQ does not answer waits for a person.
-    await officialPage(api, base, {
-      title: "Front desk FAQ",
-      body: "We open from 9 to 18 on weekdays.",
-      docKind: "faq_external",
-      sectorId: sector.id,
-    });
-    const { bridge } = await json<{ bridge: { webhookUrl: string; agentId: string | null } }>(
-      await api.post(`${base}/desk/bridges`, {
-        data: {
-          platform: "whatsapp",
-          provider: "whatsapp_cloud",
-          label: "Front desk WhatsApp",
-          baseUrl: "https://example.com/v21.0",
-          accountRef: PHONE_ID,
-          apiToken: "wa-control-plane-token",
-          webhookSecret: SECRET,
-          autoReplyEnabled: true,
-          allowlist: [PHONE],
-          sectorId: sector.id,
-          deskConfig: { debounceMs: 500 },
-        },
-      }),
-      "bridge",
-    );
-    expect(bridge.agentId).toBeNull();
-    // The fake model plays the desk: the customer's words carry its handoff.
-    const handoff = directive("handoff_human", {
-      reason: "knowledge_gap",
-      summary: "The customer asks about parking.",
-      question: QUESTION,
-    });
-    const delivered = await api.post(bridge.webhookUrl, inbound("wamid.control1", `${QUESTION} ${handoff}`));
-    expect(delivered.ok(), `webhook: HTTP ${delivered.status()}`).toBe(true);
-    await expect
-      .poll(
-        async () => {
-          const { decisions } = await json<{
-            decisions: { kind: string; title: string; sectorId: string | null; createdBy: unknown }[];
-          }>(await api.get(`${base}/decisions?status=open`), "decisions");
-          const gap = decisions.find((each) => each.kind === "knowledge_gap" && each.title === QUESTION);
-          return gap === undefined ? null : { sectorId: gap.sectorId, createdBy: gap.createdBy };
-        },
-        { timeout: 60_000 },
-      )
-      .toEqual({ sectorId: sector.id, createdBy: null });
-    await page.goto(`${home}/decisions`);
-    await page.getByRole("link", { name: QUESTION }).click();
-    await expect(page.getByRole("heading", { level: 1, name: QUESTION })).toBeVisible();
-    await expect(page.getByText(t("decisions", "kind.knowledge_gap")).first()).toBeVisible();
+    // Its sends go to a stub of the Graph API on this machine.
+    const graph = await graphStub();
+    try {
+      await officialPage(api, base, {
+        title: "Front desk FAQ",
+        body: "We open from 9 to 18 on weekdays.",
+        docKind: "faq_external",
+        sectorId: sector.id,
+      });
+      const { bridge } = await json<{ bridge: { webhookUrl: string; agentId: string | null } }>(
+        await api.post(`${base}/desk/bridges`, {
+          data: {
+            platform: "whatsapp",
+            provider: "whatsapp_cloud",
+            label: "Front desk WhatsApp",
+            baseUrl: graph.baseUrl,
+            accountRef: PHONE_ID,
+            apiToken: "wa-control-plane-token",
+            webhookSecret: SECRET,
+            autoReplyEnabled: true,
+            allowlist: [PHONE],
+            sectorId: sector.id,
+            deskConfig: { debounceMs: 500 },
+          },
+        }),
+        "bridge",
+      );
+      expect(bridge.agentId).toBeNull();
+      // The fake model plays the desk: the customer's words carry its handoff.
+      const handoff = directive("handoff_human", {
+        reason: "knowledge_gap",
+        summary: "The customer asks about parking.",
+        question: QUESTION,
+      });
+      const delivered = await api.post(
+        bridge.webhookUrl,
+        inbound("wamid.control1", `${QUESTION} ${handoff}`),
+      );
+      expect(delivered.ok(), `webhook: HTTP ${delivered.status()}`).toBe(true);
+      await expect
+        .poll(
+          async () => {
+            const { decisions } = await json<{
+              decisions: { kind: string; title: string; sectorId: string | null; createdBy: unknown }[];
+            }>(await api.get(`${base}/decisions?status=open`), "decisions");
+            const gap = decisions.find((each) => each.kind === "knowledge_gap" && each.title === QUESTION);
+            return gap === undefined ? null : { sectorId: gap.sectorId, createdBy: gap.createdBy };
+          },
+          { timeout: 60_000 },
+        )
+        .toEqual({ sectorId: sector.id, createdBy: null });
+      await page.goto(`${home}/decisions`);
+      await page.getByRole("link", { name: QUESTION }).click();
+      await expect(page.getByRole("heading", { level: 1, name: QUESTION })).toBeVisible();
+      await expect(page.getByText(t("decisions", "kind.knowledge_gap")).first()).toBeVisible();
+    } finally {
+      await graph.close();
+    }
   });
 });

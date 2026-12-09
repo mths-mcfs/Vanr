@@ -134,7 +134,21 @@ describe("an old address", () => {
 
   test("a thread that is no id is dropped, never followed up the path", () => {
     const dm = from("/dm/agent/$agentId");
-    for (const thread of ["..", ".", "", "  ", "x".repeat(65), 7])
+    for (const thread of [
+      "..",
+      ".",
+      "",
+      "  ",
+      "x".repeat(65),
+      7,
+      "../settings/billing",
+      "foo/bar",
+      "//evil.com",
+      "%2e%2e",
+      "foo?bar#baz",
+      "\\settings",
+      " msg_root ",
+    ])
       expect(redirectDestination(dm, { ...ws, agentId: "agt_scout" }, { thread }).to).toBe(
         ROUTES.principal.path,
       );

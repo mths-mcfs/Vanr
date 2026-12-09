@@ -373,11 +373,9 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
               open={runId !== undefined}
               panelId={RUN_PANEL}
               onToggle={() => {
-                // The Principal Agent's run first, when it is in one.
-                const principalId = typeof working === "object" ? working.principal?.id : undefined;
-                const first = runs.data?.find((each) => each.agentId === principalId) ?? runs.data?.[0];
+                const open = typeof working === "object" ? working.open : null;
                 if (runId !== undefined) closeRunPanel();
-                else if (first !== undefined) openRunPanel(first.runId);
+                else if (open !== null) openRunPanel(open);
               }}
               onRetry={() => {
                 void agents.refetch();

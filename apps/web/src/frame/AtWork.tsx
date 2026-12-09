@@ -1,12 +1,12 @@
 // Who is at work, on the right of the tabs: the Principal Agent's face while it is in a run, and how many
 // runs are going. Pressed, it opens what they are doing (see FloatingRunPanel.tsx).
-import type { Agent } from "@vanr/contract";
 import { AgentSigil, Skeleton, Ticker } from "@vanr/ui";
 import { useMessages } from "../i18n/react.tsx";
+import type { AtWorkNow } from "./at-work.ts";
 
 export type AtWorkProps = {
-  /** The Principal Agent while it is in a run, and the runs the person may see. */
-  atWork: { principal: Agent | null; runs: number } | "loading" | "failed";
+  /** The Principal Agent while it is in a run, the runs the person may see and the one the panel opens. */
+  atWork: AtWorkNow | "loading" | "failed";
   open: boolean;
   /** The id of the panel it opens. */
   panelId: string;
@@ -32,6 +32,12 @@ export function AtWork({ atWork, open, panelId, onToggle, onRetry }: AtWorkProps
         </p>
       ) : atWork.runs === 0 ? (
         <p className="vr-visually-hidden">{t("working.none")}</p>
+      ) : atWork.open === null ? (
+        // Only sectors' own runs: there is no agent's work to open, so it only counts.
+        <p className="at-work__button">
+          <Ticker />
+          <span className="at-work__count">{t("working.count", { count: atWork.runs })}</span>
+        </p>
       ) : (
         <button
           type="button"

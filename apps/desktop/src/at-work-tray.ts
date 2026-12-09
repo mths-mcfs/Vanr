@@ -15,7 +15,10 @@ import { sanitizeLogLine } from "./log-buffer.ts";
 import type { NotificationBridge } from "./notifications.ts";
 import { computeCrashBackoffMs, type RunnerStatus } from "./runner-supervisor.ts";
 
-export type AtWorkAgent = Pick<Agent, "id" | "name" | "handle" | "archivedAt">;
+export type AtWorkAgent = Pick<Agent, "id" | "name" | "handle" | "archivedAt"> & {
+  /** Whether it is the workspace's Principal Agent; an older server leaves it out. */
+  readonly isPrimary?: boolean;
+};
 export type AtWorkRun = Pick<WorkingRun, "runId" | "status"> & {
   /** Null for a sector's own run, which has no agent. */
   readonly agentId: string | null;
@@ -227,6 +230,7 @@ const agentsPayloadSchema = z.object({
         name: z.string(),
         handle: z.string(),
         archivedAt: z.string().nullable(),
+        isPrimary: z.boolean().optional(),
       })
       .passthrough(),
   ),
@@ -352,6 +356,16 @@ export function selectAgentsAtWork<T extends AtWorkAgent>(
 ): T[] {
   const busy = new Set(runs.map((run) => run.agentId));
   return agents.filter((agent) => busy.has(agent.id) && agent.archivedAt === null);
+}
+
+/**
+ * The Principal Agent among the busy agents: the one marked `isPrimary`. An older server marks none, and then the
+ * busy agent stands for it, as the workspace has only one.
+ */
+export function principalOf<T extends AtWorkAgent>(agents: readonly T[]): T | undefined {
+  const marked = agents.find((agent) => agent.isPrimary === true);
+  if (marked !== undefined) return marked;
+  return agents.every((agent) => agent.isPrimary === undefined) ? agents[0] : undefined;
 }
 
 /** Builds Vanr's realtime WebSocket URL (`ws(s)://<origin>/api/v1/realtime?workspaceId=...`). */
@@ -1490,23 +1504,26 @@ export function buildTrayPresentation(
   runner: RunnerStatus,
   options: { readonly notificationsEnabled: boolean },
 ): TrayPresentation {
-  const activeCount = atWork.status === "auth_required" ? 0 : atWork.activeAgents.length;
   const live = atWork.status === "ok";
   // The workspace has one agent, its Principal Agent: no other face is shown, and other runs only count.
-  const principal = live ? atWork.activeAgents[0] : undefined;
-  const runs = live ? atWork.activeRuns.length : 0;
+  const principal = principalOf(atWork.activeAgents);
+  // A busy Principal is at least one run, even when the list of runs came without it.
+  const runs =
+    atWork.status === "auth_required"
+      ? 0
+      : Math.max(atWork.activeRuns.length, principal === undefined ? 0 : 1);
   const runsLabel = `${runs} run${runs === 1 ? "" : "s"}`;
   const operations = live ? (atWork.operations ?? null) : null;
   const badge = formatDecisionBadge(operations?.decisions);
   const titleBadge = badge !== null && badge !== "…" ? ` · ${badge} to decide` : "";
-  const title = `${activeCount > 0 ? `${PRODUCT.name} (${activeCount})` : PRODUCT.name}${titleBadge}`;
+  const title = `${runs > 0 ? `${PRODUCT.name} (${runs})` : PRODUCT.name}${titleBadge}`;
 
   let workSummary: string;
   if (atWork.status === "auth_required") {
     workSummary = "Sign in required";
   } else if (atWork.status === "degraded") {
     workSummary = "Offline (retrying)";
-  } else if (principal !== undefined) {
+  } else if (live && principal !== undefined) {
     const name = safeLabel(principal.name || principal.handle, 28);
     workSummary = runs > 1 ? `${name} at work (${runsLabel})` : `${name} at work`;
   } else if (runs > 0) {
@@ -1537,11 +1554,11 @@ export function buildTrayPresentation(
     menu.push({ type: "normal", id: "status.at_work", label: "At Work: Sign in required", enabled: false });
   } else if (atWork.status === "degraded") {
     menu.push({ type: "normal", id: "status.at_work", label: "At Work: Offline (retrying)", enabled: false });
-  } else if (principal === undefined && runs === 0) {
+  } else if (runs === 0) {
     menu.push({ type: "normal", id: "status.at_work", label: "At Work: Idle", enabled: false });
   } else {
     menu.push({ type: "normal", id: "status.at_work", label: `At Work: ${runsLabel}`, enabled: false });
-    if (principal !== undefined) {
+    if (live && principal !== undefined) {
       const displayName = safeLabel(principal.name || principal.handle, 40);
       const handle = safeLabel(principal.handle, 24);
       menu.push({
@@ -2011,7 +2028,8 @@ export class AtWorkTrayController {
     this.onTransition?.({ started, finished, active: activeAgents });
 
     if (this.notifications) {
-      for (const agent of finished) {
+      // Only the Principal Agent tells it finished: an older agent's run only counts.
+      for (const agent of finished.filter((each) => principalOf([each]) === each)) {
         const displayName = agent.name || agent.handle;
         this.notifications.notify({
           title: `${displayName} finished working`,

@@ -121,7 +121,7 @@ describe("AtWork system tray controller", () => {
       { notificationsEnabled: true },
     );
 
-    expect(pres.title).toBe("Vanr (1)");
+    expect(pres.title).toBe("Vanr (3)");
     expect(pres.tooltip).toContain("Vanr: Ada at work (3 runs)");
     expect(pres.tooltip).not.toContain("agents");
     expect(pres.tooltip).toContain("Runner: running");
@@ -174,6 +174,63 @@ describe("AtWork system tray controller", () => {
     expect(unpairedIds).not.toContain("runner.start");
   });
 
+  test("buildTrayPresentation names only the agent marked Principal, and a busy Principal is at least one run", () => {
+    const snapshot = (activeAgents: AtWorkAgent[], activeRuns: AtWorkRun[]): AtWorkSnapshot => ({
+      status: "ok",
+      activeAgents,
+      activeRuns,
+      lastUpdatedAt: "2026-01-01T00:00:00Z",
+      lastError: null,
+      consecutiveFailures: 0,
+    });
+    const items = (pres: ReturnType<typeof buildTrayPresentation>) =>
+      pres.menu.flatMap((item) => (item.type === "divider" ? [] : [item]));
+    const legacy: AtWorkAgent = {
+      id: "a2",
+      name: "Old Bot",
+      handle: "old",
+      archivedAt: null,
+      isPrimary: false,
+    };
+    const ada: AtWorkAgent = { id: "a1", name: "Ada", handle: "ada", archivedAt: null, isPrimary: true };
+
+    // An older agent busy while the Principal is idle: its run counts, and nobody is named.
+    const older = buildTrayPresentation(
+      snapshot([legacy], [{ agentId: "a2", runId: "r1", status: "running" }]),
+      makeRunnerStatus("stopped"),
+      { notificationsEnabled: true },
+    );
+    expect(older.tooltip).toContain("Vanr: 1 run in progress");
+    expect(older.tooltip).not.toContain("Old Bot");
+    expect(items(older).some((item) => item.id.startsWith("agent:"))).toBe(false);
+
+    // Both busy: the one marked Principal is named, whatever the order.
+    const both = buildTrayPresentation(
+      snapshot(
+        [legacy, ada],
+        [
+          { agentId: "a2", runId: "r1", status: "running" },
+          { agentId: "a1", runId: "r2", status: "running" },
+        ],
+      ),
+      makeRunnerStatus("stopped"),
+      { notificationsEnabled: true },
+    );
+    expect(both.tooltip).toContain("Vanr: Ada at work (2 runs)");
+    expect(
+      items(both)
+        .filter((item) => item.id.startsWith("agent:"))
+        .map((item) => item.id),
+    ).toEqual(["agent:a1"]);
+
+    // A busy Principal whose runs did not come along is still one run, never "0 runs" above its name.
+    const bare = buildTrayPresentation(snapshot([ada], []), makeRunnerStatus("stopped"), {
+      notificationsEnabled: true,
+    });
+    expect(bare.title).toBe("Vanr (1)");
+    expect(items(bare).find((item) => item.id === "status.at_work")?.label).toBe("At Work: 1 run");
+  });
+
   test("buildTrayPresentation counts a sector's own runs with no face, and is idle without runs", () => {
     const snapshot = (activeRuns: AtWorkRun[]): AtWorkSnapshot => ({
       status: "ok",
@@ -188,7 +245,7 @@ describe("AtWork system tray controller", () => {
     const one = buildTrayPresentation(snapshot([sectorRun("r1")]), makeRunnerStatus("stopped"), {
       notificationsEnabled: true,
     });
-    expect(one.title).toBe("Vanr");
+    expect(one.title).toBe("Vanr (1)");
     expect(one.tooltip).toContain("Vanr: 1 run in progress");
     const oneItems = one.menu.flatMap((item) => (item.type === "divider" ? [] : [item]));
     expect(oneItems.find((item) => item.id === "status.at_work")?.label).toBe("At Work: 1 run");
@@ -201,6 +258,7 @@ describe("AtWork system tray controller", () => {
         notificationsEnabled: true,
       },
     );
+    expect(two.title).toBe("Vanr (2)");
     expect(two.tooltip).toContain("Vanr: 2 runs in progress");
 
     const idle = buildTrayPresentation(snapshot([]), makeRunnerStatus("stopped"), {

@@ -158,6 +158,8 @@ function Details({
       </>
     );
 
+  // A sector's own run has no agent to switch to: the switcher lists the agents' runs.
+  const agentRuns = working.filter((each) => each.agentId !== null);
   const name = directory.agentName(agentId);
   const what = listed?.what || run?.what || name;
   const badge =
@@ -191,10 +193,10 @@ function Details({
         </div>
         <ClosePanel onClose={onClose} />
       </header>
-      {working.length > 1 && (
+      {agentRuns.length > 1 && (
         <fieldset className="run-panel__runs">
           <legend className="vr-visually-hidden">{t("run.others")}</legend>
-          {working.map((each) => (
+          {agentRuns.map((each) => (
             <button
               key={each.runId}
               type="button"

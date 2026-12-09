@@ -271,11 +271,12 @@ export function fillPath(path: string, params: Record<string, string>, search?: 
   return `${filled === "" ? "/" : filled}${text === "" ? "" : `?${text}`}`;
 }
 
-/** A thread an address may name: an id, never empty or a dot segment that would climb the path. */
+/** The shape of an id (`msg_…`): letters, digits, `_` and `-`, nothing a path, a query or an escape reads. */
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** A thread an address may name: only an id, so no slash, dot segment, escape or space reaches the path. */
 function isThreadId(value: unknown): value is string {
-  return (
-    typeof value === "string" && value.trim() !== "" && value.length <= 64 && value !== "." && value !== ".."
-  );
+  return typeof value === "string" && ID.test(value);
 }
 
 /** Where an old address leads, with the parameters its destination takes. */
