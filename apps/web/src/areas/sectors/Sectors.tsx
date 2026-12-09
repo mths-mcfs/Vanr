@@ -46,16 +46,24 @@ function SectorList({ workspaceId, admin }: { workspaceId: string; admin: boolea
   useDocumentTitle(shell("route.sectors"));
   const list = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
 
+  // The screen's heading, in every state, for assistive tech and the outline: the screen shows no title.
+  const heading = <h1 className="vr-visually-hidden">{shell("route.sectors")}</h1>;
+
   if (list.data === undefined) {
-    return list.isError ? (
-      <ScreenError
-        title={t("list.failed")}
-        error={list.error}
-        onRetry={() => void list.refetch()}
-        namespace="sectors"
-      />
-    ) : (
-      <ScreenLoading />
+    return (
+      <>
+        {heading}
+        {list.isError ? (
+          <ScreenError
+            title={t("list.failed")}
+            error={list.error}
+            onRetry={() => void list.refetch()}
+            namespace="sectors"
+          />
+        ) : (
+          <ScreenLoading />
+        )}
+      </>
     );
   }
 
@@ -65,8 +73,7 @@ function SectorList({ workspaceId, admin }: { workspaceId: string; admin: boolea
   const archived = shown.filter(isArchived);
   return (
     <Screen className="sectors">
-      {/* The screen's heading, for assistive tech and the outline: the screen shows no title. */}
-      <h1 className="vr-visually-hidden">{shell("route.sectors")}</h1>
+      {heading}
       {(admin || searchable) && (
         <div className="sectors__bar">
           {searchable && (
