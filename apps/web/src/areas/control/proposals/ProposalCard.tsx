@@ -1,26 +1,23 @@
-// A change an agent proposes to its instructions or to what the workspace remembers: the line diff
-// from today's text, why, what it saw, and for whoever the server lets decide, accept (after editing
-// the final text, if they want) or reject, which becomes a lesson. A proposal whose text changed
-// since can only be rejected. Once accepted, whoever accepted, the agent's lead or an admin can undo
-// it while the window is open (the server says so in `canUndo`), and redo it after.
+// A change the agent proposes to its instructions or to what the workspace remembers, as one group:
+// what it changes and where, why, what it saw, the line diff from today's text, and for whoever the
+// server lets decide, the decision in place: apply it (after editing the final text, if they want)
+// or refuse it, which becomes a lesson. A proposal whose text changed since can only be refused. Once
+// applied, whoever applied it, the agent's lead or an admin can undo it while the window is open (the
+// server says so in `canUndo`), and redo it after.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useVanrClient } from "@vanr/client/react";
 import type { Proposal } from "@vanr/contract";
-import { AgentSigil, Button, Callout, Field, StatusBadge, Textarea, type WorkStatus } from "@vanr/ui";
+import { Button, Field, Group, GroupActions, IdentityRow, Row, Textarea } from "@vanr/ui";
+import { PenLine } from "lucide-react";
 import { useMemo, useState } from "react";
-import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
-import { lineDiff, shortDateTime, trailText } from "../format.ts";
-import { Block, type Directory, useOutcome } from "../shared.tsx";
+import { useLookup, useMessages } from "../../../i18n/react.tsx";
+import { useRelativeTime } from "../../../i18n/relative-time.tsx";
+import { lineDiff, trailText } from "../format.ts";
+import { type Directory, Line, Passage, SourceTile, Trail, useOutcome } from "../shared.tsx";
 import { ProposalEval } from "./ProposalEval.tsx";
 
 /** The server's limit for the final text. */
 const TEXT_MAX = 20_000;
-
-const BADGE: Record<Proposal["status"], WorkStatus> = {
-  pending: "awaiting-approval",
-  accepted: "done",
-  rejected: "failed",
-};
 
 function useTarget(proposal: Proposal, directory: Directory): string {
   const t = useMessages("control");
@@ -41,7 +38,7 @@ export function ProposalCard({
 }) {
   const t = useMessages("control");
   const lookup = useLookup("control");
-  const { locale } = useLocale();
+  const ago = useRelativeTime();
   const outcome = useOutcome();
   const client = useVanrClient();
   const queryClient = useQueryClient();
@@ -64,6 +61,7 @@ export function ProposalCard({
   const redo = useApiMutation("redoAction", { invalidates: changed });
   const busy = accept.isPending || reject.isPending || undo.isPending || redo.isPending;
   const pending = proposal.status === "pending";
+  const deciding = pending && proposal.decidable;
 
   /** A refused decision (stale or decided meanwhile) shows the list as it is now, without waiting a minute. */
   const refused = (error: unknown) => {
@@ -98,30 +96,26 @@ export function ProposalCard({
 
   const status = t(`proposal.status.${proposal.status}`);
   return (
-    <article className="proposal" data-status={proposal.status} aria-label={proposal.title}>
-      <header className="approval__head">
-        <AgentSigil agentId={proposal.agentId} name="" aria-hidden="true" size="sm" />
-        <span className="approval__asks">
-          {t("proposal.proposes", { agent: directory.agentName(proposal.agentId) })}
-        </span>
-        <time className="approval__when" dateTime={proposal.createdAt}>
-          {shortDateTime(proposal.createdAt, locale)}
-        </time>
-        <StatusBadge status={BADGE[proposal.status]} label={status} />
-      </header>
-      <h3 className="approval__title">{proposal.title}</h3>
-      <p className="proposal__target">{target}</p>
+    <Group role="article" aria-label={proposal.title} className="control-item" data-status={proposal.status}>
+      <IdentityRow
+        tile={<SourceTile agentId={proposal.agentId} icon={PenLine} />}
+        name={proposal.title}
+        nameAs="h3"
+        description={t("proposal.from", { target, when: ago(proposal.createdAt) })}
+        value={pending ? (proposal.stale ? t("proposal.status.stale") : undefined) : status}
+      />
       {proposal.why !== "" && (
-        <Block label={t("proposal.why")}>
-          <p>{proposal.why}</p>
-        </Block>
+        <Row kind="property" className="control-fact" title={t("proposal.why")} value={proposal.why} />
       )}
       {proposal.evidence !== "" && (
-        <Block label={t("proposal.evidence")}>
-          <p>{proposal.evidence}</p>
-        </Block>
+        <Row
+          kind="property"
+          className="control-fact"
+          title={t("proposal.evidence")}
+          value={proposal.evidence}
+        />
       )}
-      <Block label={t("proposal.diff")}>
+      <Passage label={t("proposal.diff")}>
         <pre className="control-exact control-diff">
           {diff.map((line, index) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: the lines of one diff, rebuilt as a whole
@@ -133,39 +127,35 @@ export function ProposalCard({
             </span>
           ))}
         </pre>
-      </Block>
-      {pending && proposal.stale && <Callout tone="warning">{t("proposal.stale")}</Callout>}
+      </Passage>
+      {pending && proposal.stale && <Line tone="decision">{t("proposal.stale")}</Line>}
       {/* The test cases run the saved proposal: while the final text is being edited they would not match it. */}
-      {pending && proposal.decidable && !editing && proposal.target.kind === "agent_prompt" && (
+      {deciding && !editing && proposal.target.kind === "agent_prompt" && (
         <ProposalEval workspaceId={workspaceId} proposal={proposal} />
       )}
-      {pending && proposal.decidable && editing && !proposal.stale && (
-        <Field label={t("proposal.finalText")} hint={t("proposal.textHint", { max: TEXT_MAX })}>
-          <Textarea
-            rows={8}
-            value={text}
-            maxLength={TEXT_MAX}
-            onChange={(event) => setText(event.target.value)}
-          />
-        </Field>
+      {deciding && editing && !proposal.stale && (
+        <div className="control-passage">
+          <Field label={t("proposal.finalText")} hint={t("proposal.textHint", { max: TEXT_MAX })}>
+            <Textarea
+              rows={8}
+              value={text}
+              maxLength={TEXT_MAX}
+              onChange={(event) => setText(event.target.value)}
+            />
+          </Field>
+        </div>
       )}
       {pending &&
         (proposal.decidable ? (
-          <div className="approval__actions">
-            <span className="approval__left">{t("proposal.rejectHelp")}</span>
+          <GroupActions>
+            <Button variant="quiet" loading={reject.isPending} disabled={busy} onClick={onReject}>
+              {t("proposal.reject")}
+            </Button>
             {!proposal.stale && !editing && (
-              <Button variant="ghost" disabled={busy} onClick={() => setEditing(true)}>
+              <Button variant="quiet" disabled={busy} onClick={() => setEditing(true)}>
                 {t("proposal.edit")}
               </Button>
             )}
-            <Button
-              variant={proposal.stale ? "secondary" : "ghost"}
-              loading={reject.isPending}
-              disabled={busy}
-              onClick={onReject}
-            >
-              {t("proposal.reject")}
-            </Button>
             {!proposal.stale && (
               <Button
                 variant="primary"
@@ -173,49 +163,38 @@ export function ProposalCard({
                 disabled={busy || (editing && text.trim() === "")}
                 onClick={onAccept}
               >
-                {t("proposal.accept")}
+                {t(`proposal.accept.${proposal.target.kind}`)}
               </Button>
             )}
-          </div>
+          </GroupActions>
         ) : (
-          <p className="control-note">{t("proposal.waiting")}</p>
+          <Line>{t("proposal.waiting")}</Line>
         ))}
       {!pending && (
-        <p className="control-note">
-          {t("proposal.decidedBy", { status, name: directory.personName(proposal.decidedBy) })}
-        </p>
+        <Line>{t("proposal.decidedBy", { status, name: directory.personName(proposal.decidedBy) })}</Line>
       )}
-      {proposal.status === "accepted" && proposal.undone && (
-        <p className="control-note">{t("proposal.undone")}</p>
-      )}
+      {proposal.status === "accepted" && proposal.undone && <Line>{t("proposal.undone")}</Line>}
       {proposal.status === "accepted" && proposal.actionId !== null && proposal.canUndo && (
-        <div className="approval__actions">
+        <GroupActions>
           <Button
-            variant="secondary"
+            variant="quiet"
             loading={undo.isPending || redo.isPending}
             disabled={busy}
             onClick={onToggle}
           >
             {proposal.undone ? t("proposal.redo") : t("proposal.undo")}
           </Button>
-        </div>
+        </GroupActions>
       )}
       {proposal.trail.length > 0 && (
-        <footer className="approval__foot">
-          <details className="control-trail">
-            <summary>{t("proposal.trail")}</summary>
-            <ol>
-              {proposal.trail.map((entry, index) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: a trail only grows at its end
-                <li key={index}>
-                  <time dateTime={entry.at}>{shortDateTime(entry.at, locale)}</time>{" "}
-                  {trailText(entry, "proposal", lookup)}
-                </li>
-              ))}
-            </ol>
-          </details>
-        </footer>
+        <Trail
+          label={t("proposal.trail")}
+          entries={proposal.trail.map((entry) => ({
+            at: entry.at,
+            text: trailText(entry, "proposal", lookup),
+          }))}
+        />
       )}
-    </article>
+    </Group>
   );
 }

@@ -55,7 +55,7 @@ export function RejectDialog({
             />
           </Field>
           <fieldset className="control-suggest">
-            <legend className="control-block__label">{t("reject.suggestions")}</legend>
+            <legend className="control-passage__label">{t("reject.suggestions")}</legend>
             {SUGGESTIONS.map((key) => (
               <Button key={key} size="sm" variant="secondary" onClick={() => setReason(t(`suggest.${key}`))}>
                 {t(`suggest.${key}`)}

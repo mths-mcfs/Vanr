@@ -2,8 +2,7 @@
 // known tools, the "always allow" rule, the steps of a trail and the line diff of a proposal. Each
 // function takes the area's lookup, so a code the catalog does not know falls back to the server's
 // own text.
-import type { Approval, ApprovalStatus, ApprovalTrailEntry, ProposalTrailEntry } from "@vanr/contract";
-import type { WorkStatus } from "@vanr/ui";
+import type { Approval, ApprovalTrailEntry, ProposalTrailEntry } from "@vanr/contract";
 import type { MessageParams } from "../../i18n/format.ts";
 
 export type Lookup = (key: string, params?: MessageParams) => string | undefined;
@@ -50,20 +49,11 @@ const ALLOWANCES = [
 ] as const;
 export type Allowance = (typeof ALLOWANCES)[number][0] | "anything";
 
-/** The approve button names what it lets the agent do: "Let it send", "Let it deploy". */
+/** The approve button names what it lets the agent do: "Approve sending", "Approve the deploy". */
 export function allowanceFor(tool: string): Allowance {
   const name = tool.toLowerCase();
   return ALLOWANCES.find(([, words]) => words.some((word) => name.includes(word)))?.[0] ?? "anything";
 }
-
-/** The badge an approval's status wears. */
-export const APPROVAL_BADGE: Record<ApprovalStatus, WorkStatus> = {
-  pending: "awaiting-approval",
-  approved: "done",
-  rejected: "failed",
-  expired: "paused",
-  canceled: "paused",
-};
 
 /** A link written as "label → destination" points somewhere its text does not say. */
 export const isMisleading = (link: string) => link.includes(" → ");
@@ -78,18 +68,6 @@ export function timeLeft(until: string, now: number, locale: string): string {
 
 export const shortDateTime = (iso: string, locale: string) =>
   new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(iso));
-
-/** "1.2 s", "4 min": a duration in milliseconds, for the time to a decision. */
-export function duration(ms: number, locale: string): string {
-  const [value, unit] =
-    ms < 60_000 ? [ms / 1000, "second"] : ms < 3_600_000 ? [ms / 60_000, "minute"] : [ms / 3_600_000, "hour"];
-  return new Intl.NumberFormat(locale, {
-    style: "unit",
-    unit,
-    unitDisplay: "short",
-    maximumFractionDigits: 1,
-  }).format(value);
-}
 
 export type DiffLine = { kind: "same" | "add" | "del"; text: string };
 

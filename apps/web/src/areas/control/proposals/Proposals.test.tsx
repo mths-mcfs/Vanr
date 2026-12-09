@@ -1,5 +1,6 @@
 // The proposals page against the fake server. In Birchwood, Scout (Ana's) proposes to end its answers
-// with the shop's hours, and Ledger's change to the workspace's context went stale.
+// with the shop's hours, and Ledger's change to the workspace's context went stale. Each proposal is a
+// group decided in place; the decided ones follow under their own label.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -11,23 +12,28 @@ const absent = (element: HTMLElement | null) => element === null;
 const titles = () => screen.getAllByRole("article").map((each) => each.getAttribute("aria-label"));
 
 describe("the proposals page", () => {
-  test("pending first, the diff from today's text, and what only can be rejected", async () => {
+  test("pending first, the diff from today's text, and what only can be refused", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
     const tone = await card("Answer print questions with the shop's hours");
-    expect(within(tone).getByText("Scout proposes")).toBeDefined();
-    expect(within(tone).getByText("Instructions of Scout")).toBeDefined();
+    expect(
+      within(tone).getByRole("heading", { name: "Answer print questions with the shop's hours" }),
+    ).toBeDefined();
+    expect(within(tone).getByText("Instructions of Scout, proposed 2 hours ago")).toBeDefined();
     expect(within(tone).getByText("Three people asked for the hours this week.")).toBeDefined();
     expect(within(tone).getByText("Added:", { exact: false }).closest("[data-kind]")?.textContent).toBe(
       "Added: + End with the opening hours: 9 to 18.\n",
     );
-    expect(within(tone).getByRole("button", { name: "Accept" })).toBeDefined();
+    expect(within(tone).getByRole("button", { name: "Change the instructions" })).toBeDefined();
+    expect(within(tone).getByRole("button", { name: "Refuse" })).toBeDefined();
 
     const stale = await card("Mention the new address");
-    expect(within(stale).getByText(/can only be rejected/)).toBeDefined();
-    expect(absent(within(stale).queryByRole("button", { name: "Accept" }))).toBe(true);
-    expect(within(stale).getByRole("button", { name: "Reject" })).toBeDefined();
-    // The stale one is not counted: it can't be accepted.
-    expect(screen.getByText("1 to decide.")).toBeDefined();
+    expect(within(stale).getByText("Out of date")).toBeDefined();
+    expect(within(stale).getByText(/can only be refused/)).toBeDefined();
+    expect(absent(within(stale).queryByRole("button", { name: "Change the context" }))).toBe(true);
+    expect(within(stale).getByRole("button", { name: "Refuse" })).toBeDefined();
+    // No count and no picker among agents: the groups are the page.
+    expect(absent(screen.queryByText(/to decide\./))).toBe(true);
+    expect(absent(screen.queryByRole("combobox"))).toBe(true);
     expect(document.title).toBe("Proposals | Birchwood Labs | Vanr");
   });
 
@@ -38,21 +44,23 @@ describe("the proposals page", () => {
     const final = within(tone).getByRole("textbox", { name: "Final text" });
     await app.user.clear(final);
     await app.user.type(final, "You help the print shop.{enter}Be brief.{enter}Open 9 to 17.");
-    await app.user.click(within(tone).getByRole("button", { name: "Accept" }));
-    expect(await within(tone).findByText("Accepted by Ana Beatriz Souza.")).toBeDefined();
+    await app.user.click(within(tone).getByRole("button", { name: "Change the instructions" }));
+    // Accepted moves under "Decided": the stale one is still pending, so it comes first.
+    const decided = await screen.findByRole("list", { name: "Decided" });
+    const applied = await within(decided).findByRole("article", {
+      name: "Answer print questions with the shop's hours",
+    });
+    expect(await within(applied).findByText("Accepted by Ana Beatriz Souza.")).toBeDefined();
     expect(app.server.control.proposals[0]?.proposal.after).toBe(
       "You help the print shop.\nBe brief.\nOpen 9 to 17.",
     );
-    // Accepted moves below nothing pending: the stale one is still pending, so it comes first.
-    await waitFor(() =>
-      expect(titles()).toEqual(["Mention the new address", "Answer print questions with the shop's hours"]),
-    );
+    expect(titles()).toEqual(["Mention the new address", "Answer print questions with the shop's hours"]);
 
-    await app.user.click(within(tone).getByRole("button", { name: "Undo" }));
-    expect(await within(tone).findByText("Undone: the text is back to what it was.")).toBeDefined();
-    await app.user.click(within(tone).getByRole("button", { name: "Redo" }));
+    await app.user.click(within(applied).getByRole("button", { name: "Undo" }));
+    expect(await within(applied).findByText("Undone: the text is back to what it was.")).toBeDefined();
+    await app.user.click(within(applied).getByRole("button", { name: "Redo" }));
     await waitFor(() =>
-      expect(absent(within(tone).queryByText("Undone: the text is back to what it was."))).toBe(true),
+      expect(absent(within(applied).queryByText("Undone: the text is back to what it was."))).toBe(true),
     );
     expect(app.server.control.proposals[0]?.proposal.undone).toBe(false);
   });
@@ -63,41 +71,38 @@ describe("the proposals page", () => {
     const stored = app.server.control.proposals[0]?.proposal;
     if (stored === undefined) throw new Error("no proposal");
     stored.stale = true;
-    await app.user.click(within(tone).getByRole("button", { name: "Accept" }));
+    await app.user.click(within(tone).getByRole("button", { name: "Change the instructions" }));
     expect(
-      await screen.findByText("The text changed since this was proposed, so it can only be rejected."),
+      await screen.findByText("The text changed since this was proposed, so it can only be refused."),
     ).toBeDefined();
-    expect(await within(tone).findByText(/can only be rejected\. Ask the agent/)).toBeDefined();
-    expect(absent(within(tone).queryByRole("button", { name: "Accept" }))).toBe(true);
+    expect(await within(tone).findByText(/can only be refused\. Ask the agent/)).toBeDefined();
+    expect(absent(within(tone).queryByRole("button", { name: "Change the instructions" }))).toBe(true);
   });
 
-  test("rejecting becomes a lesson", async () => {
+  test("refusing becomes a lesson", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     const stale = await card("Mention the new address");
-    await app.user.click(within(stale).getByRole("button", { name: "Reject" }));
+    await app.user.click(within(stale).getByRole("button", { name: "Refuse" }));
     expect(await screen.findByText("Rejected. The agent learns from it.")).toBeDefined();
-    expect(await within(stale).findByText("Rejected by Ana Beatriz Souza.")).toBeDefined();
+    const decided = await screen.findByRole("list", { name: "Decided" });
+    const refused = within(decided).getByRole("article", { name: "Mention the new address" });
+    expect(within(refused).getByText("Rejected by Ana Beatriz Souza.")).toBeDefined();
+    expect(within(refused).getByText("Rejected")).toBeDefined();
   });
 
   test("a member sees the wait, not the decision", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_iris" });
     const tone = await card("Answer print questions with the shop's hours");
     expect(within(tone).getByText("Waiting for someone who can decide.")).toBeDefined();
-    expect(absent(within(tone).queryByRole("button", { name: /Accept|Reject|Edit/ }))).toBe(true);
-    expect(screen.getByText("Nothing to decide.")).toBeDefined();
+    expect(absent(within(tone).queryByRole("button", { name: /Change|Refuse|Edit/ }))).toBe(true);
   });
 
-  test("the filter by agent", async () => {
-    const app = await renderApp({ path: `${PATH}?agent=agt_ledger`, signedInAs: "usr_ana" });
-    await card("Mention the new address");
-    expect(titles()).toEqual(["Mention the new address"]);
-    expect(app.address()).toBe(`${PATH}?agent=agt_ledger`);
-  });
-
-  test("a filter that matches nothing can be cleared", async () => {
-    await renderApp({ path: `${PATH}?agent=agt_tally`, signedInAs: "usr_ana" });
-    expect(await screen.findByText("No proposals from Tally")).toBeDefined();
-    expect(screen.getByRole("combobox", { name: "Agent" }).textContent).toBe("Tally");
+  test("nothing waiting: one sentence, and the decided ones below", async () => {
+    const server = newServer();
+    for (const each of server.control.proposals) each.proposal.status = "rejected";
+    await renderApp({ path: PATH, server, signedInAs: "usr_ana" });
+    expect(await screen.findByText("Nothing waits for a decision.")).toBeDefined();
+    expect(within(screen.getByRole("list", { name: "Decided" })).getAllByRole("article")).toHaveLength(2);
   });
 
   test("no proposals yet", async () => {

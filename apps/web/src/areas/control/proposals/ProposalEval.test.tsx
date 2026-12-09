@@ -1,4 +1,4 @@
-// The test cases on the card of a pending change to Scout's instructions, against the fake server: nothing to
+// The test cases in the group of a pending change to Scout's instructions, against the fake server: nothing to
 // compare without cases, a run read again every 1.5 s until it ends, a run that can't start, and the cases that
 // got worse listed first.
 import { describe, expect, test } from "bun:test";
