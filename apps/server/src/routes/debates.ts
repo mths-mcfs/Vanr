@@ -563,6 +563,11 @@ export function registerDebates(app: Hono<AppEnv>) {
     await checkSectors(deps, me, sectorIds);
     if (new Set(named).size !== named.length)
       throw new HttpError(400, "debate.sector_repeated", "Seat each sector once", { field: "sectorIds" });
+    // The cap holds however the sectors come in (`sectorIds`, speaker slots or both).
+    if (sectorIds.length > DEBATE_SECTORS_MAX)
+      throw new HttpError(400, "debate.too_many_sectors", `Seat at most ${DEBATE_SECTORS_MAX} sectors`, {
+        field: "speakers",
+      });
     checkRoles(input);
     // A cross-sector debate is summed up by the workspace's Principal Agent.
     const principal = sectorIds.length ? await principalOf(deps.db, me.workspaceId) : null;
@@ -782,7 +787,8 @@ export function registerDebates(app: Hono<AppEnv>) {
         ]),
       ];
       // Any agent leaving changes the role list against the old and new letters, which names a pseudonym (#173, E10).
-      const heldRole = fresh.speakers.some((s) => s.type === "agent" && fresh.roles[speakerKey(s)]);
+      // A sector's role counts as an agent's: its letter is recast with the agents'.
+      const heldRole = fresh.speakers.some((s) => modelSeat(s) && fresh.roles[speakerKey(s)]);
       if (removeAgents.size > 0 && heldRole && isAnonymous(fresh))
         throw conflict(
           "debate.role_held",

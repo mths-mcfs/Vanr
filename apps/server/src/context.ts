@@ -141,6 +141,10 @@ export interface SectorCompleteInput {
   scopes?: readonly BudgetScope[];
   /** A process step's call: the run row carries the process run. */
   processRunId?: string;
+  /** A debate turn's call: the run row carries the debate, so its cost counts in the debate's metrics. */
+  debateId?: string | null;
+  /** The channel the call answers in: a run from a private channel stays hidden from people outside it. */
+  sourceChannelId?: string | null;
   /** The call's time limit (default 15 min). */
   timeoutMs?: number;
 }

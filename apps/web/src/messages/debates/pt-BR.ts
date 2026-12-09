@@ -327,6 +327,7 @@ export default {
   "error.debate.no_debaters": "Mantenha pelo menos um setor ou agente debatendo.",
   "error.debate.no_seats": "Ponha pelo menos um setor à mesa.",
   "error.debate.sector_repeated": "Ponha cada setor uma vez só.",
+  "error.debate.too_many_sectors": "Ponha no máximo 8 setores.",
   "error.debate.role_held":
     "Enquanto um agente tiver papel, nenhum agente sai da mesa até o debate terminar.",
   "error.debate.role_repeated": "Dê um papel só a cada participante.",

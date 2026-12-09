@@ -319,6 +319,7 @@ export default {
   "error.debate.no_debaters": "Keep at least one sector or agent as a debater.",
   "error.debate.no_seats": "Seat at least one sector at the table.",
   "error.debate.sector_repeated": "Seat each sector once.",
+  "error.debate.too_many_sectors": "Seat at most 8 sectors.",
   "error.debate.role_held": "While an agent holds a role, no agent leaves the table until the debate ends.",
   "error.debate.role_repeated": "Give each speaker one role.",
   "error.debate.role_not_speaking": "A role goes only to someone at the table.",

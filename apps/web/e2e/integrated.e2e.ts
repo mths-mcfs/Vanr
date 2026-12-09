@@ -233,8 +233,13 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       "Bisque on Monday.",
     );
 
-    // A debate with the agent and the member: the member answers on their turn, the agent writes the
-    // synthesis, and the owner accepts the verdict.
+    // A debate between the Kilns sector and the member: the member answers on their turn, the Principal Agent
+    // writes the synthesis, and the owner accepts the verdict. The fake model reads the sector's position from its
+    // description.
+    const kilns = await ownerApi.post(`${base}/sectors`, {
+      data: { name: "Kilns", description: "Firing schedule. [[debate:Yes|Yes]]" },
+    });
+    expect(kilns.ok()).toBe(true);
     const question = "Do we buy a second kiln?";
     await page.goto(`${home}/debates`);
     await page
@@ -246,7 +251,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await table.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await table.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
     await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
-    await table.getByRole("checkbox", { name: "Kiln Bot" }).click();
+    await table.getByRole("checkbox", { name: "Kilns" }).click();
     await table.getByRole("checkbox", { name: member.name }).click();
     await table.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: question })).toBeVisible();

@@ -85,7 +85,7 @@ import { reindex } from "./search-index";
 import { sectorIn } from "./sectors";
 import { readablePagesSql } from "./wiki-access";
 
-const { debates, debatePosts, agents, issues, channelMemberships, knowledgePages } = schema;
+const { debates, debatePosts, agents, sectors, issues, channelMemberships, knowledgePages } = schema;
 export type DebateRow = typeof debates.$inferSelect;
 export type DebatePostRow = typeof debatePosts.$inferSelect;
 type DebateSet = Partial<typeof debates.$inferInsert>;
@@ -657,6 +657,19 @@ export async function leaveRound(
   );
 }
 
+/** Whether the agent or sector behind a model seat is still active, read FOR SHARE so an archive waits for the post. */
+async function seatLive(tx: Tx, type: "agent" | "sector", id: string): Promise<boolean> {
+  const [row] =
+    type === "agent"
+      ? await tx.select({ archivedAt: agents.archivedAt }).from(agents).where(eq(agents.id, id)).for("share")
+      : await tx
+          .select({ archivedAt: sectors.archivedAt })
+          .from(sectors)
+          .where(eq(sectors.id, id))
+          .for("share");
+  return !!row && !row.archivedAt;
+}
+
 /**
  * The (hidden) post and leaving the queue in one transaction: both or neither. Without it the round could close
  * without the post (left the queue before saving) or the post could be there twice (the server fell after saving
@@ -675,16 +688,9 @@ export async function answerRound(
   const done = await deps.db.transaction(async (tx) => {
     const locked = await lockDebate(tx, row.id);
     if (!locked || !inQueue(locked, row.round, who)) return null;
-    // An agent's post goes in its name only while it is active, read under its row lock (`archiveAgent` takes it
-    // FOR UPDATE): an archive that landed after the turn's own check still keeps the post out.
-    if (who.type === "agent") {
-      const [author] = await tx
-        .select({ archivedAt: agents.archivedAt })
-        .from(agents)
-        .where(eq(agents.id, who.id))
-        .for("share");
-      if (!author || author.archivedAt) return "archived" as const;
-    }
+    // A model seat's post goes in its name only while the agent or sector is active, read under its row lock (the
+    // archive's update takes it): an archive that landed after the turn's own check still keeps the post out.
+    if (who.type !== "person" && !(await seatLive(tx, who.type, who.id))) return "archived" as const;
     const change = { ...set, pendingSpeakers: locked.pendingSpeakers.filter((s) => !same(s, who)) };
     const [debate] = await tx
       .update(debates)
@@ -1733,10 +1739,19 @@ async function sectorTurn(deps: AppDeps, row: DebateRow, sectorId: string): Prom
                 ...prompt,
                 what: "Debate turn",
                 source: "debate",
+                debateId: row.id,
+                sourceChannelId: row.channelId,
                 scopes,
               }),
           };
         });
+  // An archive that landed while the sector thought: nothing is posted in its name, and it leaves the round.
+  const still = await sectorIn(db, row.workspaceId, sectorId);
+  if (!still || still.archivedAt) {
+    await forget(db, key);
+    await leaveRound(deps, row, who);
+    return true;
+  }
   if (!result.ok && result.code !== "budget") {
     // The stall names nobody while the debate is blind: the sector's name would say whose letter it is.
     const named = sector.name.trim() ? sector.name : null;
@@ -2197,8 +2212,10 @@ async function synthesize(
         runId = null;
       }
     }
+    // A sector debate has no agents at the table: its lead (the Principal Agent) is the only one who may sign.
+    const candidates = fresh.agentIds.length ? fresh.agentIds : leadId ? [leadId] : [];
     if (!signer)
-      for (const id of fresh.agentIds)
+      for (const id of candidates)
         if (id !== lead?.id || !leadWrote)
           if (await holds(id)) {
             signer = id;
@@ -2209,9 +2226,9 @@ async function synthesize(
       lead && signer === lead.id && drafts.length && !privateDebate
         ? drafts.map((d) => newDestination(d, { type: "agent", id: lead.id }))
         : [];
-    // A debate of people only has no agent to sign: its post goes out as it always did. One whose agents were all
-    // archived gets none.
-    const peopleOnly = fresh.agentIds.length === 0;
+    // A debate of people only has no agent to sign: its post goes out as it always did. One whose agents (or, at a
+    // sector debate, whose lead) were all archived gets none: no post goes out without a real author.
+    const peopleOnly = fresh.agentIds.length === 0 && fresh.sectorIds.length === 0;
     if (signer || peopleOnly) {
       const [inserted] = await tx
         .insert(debatePosts)
@@ -2889,7 +2906,7 @@ export function recastPseudonyms(
 }
 
 /**
- * Writes on each agent post of the debate the pseudonym it shows now (posts that already carry one keep it), and
+ * Writes on each model seat's post (an agent's or a sector's) the pseudonym it shows now (posts that already carry one keep it), and
  * returns every label the debate has shown. Runs under the debate's lock, before the map changes.
  */
 export async function freezePseudonyms(tx: Tx, row: Pick<DebateRow, "id" | "pseudonyms">): Promise<string[]> {
@@ -2898,7 +2915,7 @@ export async function freezePseudonyms(tx: Tx, row: Pick<DebateRow, "id" | "pseu
     update ${debatePosts}
     set meta = ${debatePosts.meta} || jsonb_build_object('pseudonym', ${map}::jsonb ->> (${debatePosts.author} ->> 'id'))
     where ${debatePosts.debateId} = ${row.id}
-      and ${debatePosts.author} ->> 'type' = 'agent'
+      and ${debatePosts.author} ->> 'type' in ('agent', 'sector')
       and not (${debatePosts.meta} ? 'pseudonym')
       and ${map}::jsonb ? (${debatePosts.author} ->> 'id')`);
   const shown = await tx

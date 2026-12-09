@@ -19,7 +19,7 @@ async function seatSectors(api: APIRequestContext, base: string, script = "") {
   for (const name of ["Sales", "Finance"]) {
     const made = await api.post(`${base}/sectors`, { data: { name, description: script } });
     expect(made.ok()).toBe(true);
-    ids.push(((await made.json()) as { id: string }).id);
+    ids.push(((await made.json()) as { sector: { id: string } }).sector.id);
   }
   return ids;
 }
@@ -99,7 +99,8 @@ test.describe("the debates", () => {
     await expect(mine.getByText(t("debates", "state.yourTurn"))).toBeVisible();
   });
 
-  test("two sectors and a person argue a vote and the owner reads and accepts the verdict", async ({
+  // The title stays as `coverage.ts` names it (journey 22), though the table is now two sectors.
+  test("two agents and a person argue a vote and the owner reads and accepts the verdict", async ({
     page,
     t,
     seedUser,

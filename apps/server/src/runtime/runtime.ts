@@ -1043,6 +1043,8 @@ export class AgentRuntime implements RuntimePort {
         agentId: null,
         processRunId: input.processRunId ?? null,
         sectorId: sector.id,
+        debateId: input.debateId ?? null,
+        sourceChannelId: input.sourceChannelId ?? null,
         status: "running",
         what: whatOf(input.what),
         model,
