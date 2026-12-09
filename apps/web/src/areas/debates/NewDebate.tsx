@@ -524,7 +524,7 @@ function SeatPicker({
       ) : state.status === "failed" ? (
         <div className="debate-text" data-tone="danger" role="alert">
           <div className="debate-text__body">
-            {failed}: {describe(state.error)}
+            <span>{failed}</span>: {describe(state.error)}
           </div>
           <Button size="sm" variant="quiet" onClick={onRetry}>
             {common("action.retry")}

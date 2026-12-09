@@ -3,7 +3,7 @@
 // conclude, try again or cancel), then the outcome when there is one, the positions round by round, the
 // person's turn, the people's vote, what was said and who sits at the table with their roles. Two
 // sub-views have their own address: `?view=graph` draws the debate as a flow and `?view=blind` is the
-// blind read. A debate the person can't see (a channel they don't read) is one that isn't here, and its
+// blind read; the page stays mounted behind them. A debate the person can't see (a channel they don't read) is one that isn't here, and its
 // cached read goes with the page.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
@@ -166,8 +166,10 @@ function DebatePage({
     [go, workspaceId, debateId],
   );
 
-  if (view === "graph")
-    return (
+  // A sub-view sits in front of the page, which stays mounted and hidden behind it, so an unsent turn,
+  // vote or comment is still there on the way back.
+  const sub =
+    view === "graph" ? (
       <Screen width="full" className="debates debate-page">
         <h1 className="vr-visually-hidden">{debate.title}</h1>
         <BackLink route="debate" params={params}>
@@ -177,9 +179,7 @@ function DebatePage({
           <DebateGraph debate={debate} directory={directory} onJumpToPost={jumpToPost} />
         </Suspense>
       </Screen>
-    );
-  if (view === "blind" && debate.status === "done" && debate.synthesis !== null)
-    return (
+    ) : view === "blind" && debate.status === "done" && debate.synthesis !== null ? (
       <Screen width="narrow" className="debates debate-page">
         <h1 className="vr-visually-hidden">{debate.title}</h1>
         <BackLink route="debate" params={params}>
@@ -187,32 +187,35 @@ function DebatePage({
         </BackLink>
         <BlindRead workspaceId={workspaceId} debateId={debate.id} />
       </Screen>
-    );
+    ) : null;
 
   const myTurn = debate.waitingUserIds.includes(me.id);
   const open = !isFinished(debate) && debate.status === "open" && debate.phase !== "concluding";
   return (
-    <Screen className="debates debate-page">
-      <Identity
-        workspaceId={workspaceId}
-        debate={debate}
-        directory={directory}
-        steers={steers}
-        talk={talk.length}
-      />
-      <Outcome workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
-      <Positions
-        debate={debate}
-        directory={directory}
-        graph={<AppLink route="debate" params={params} search={{ view: "graph" }} />}
-      />
-      <Notes debate={debate} />
-      {open && myTurn && <Composer workspaceId={workspaceId} debate={debate} />}
-      <PeopleVote workspaceId={workspaceId} debate={debate} />
-      <Talk directory={directory} posts={talk} />
-      {open && !myTurn && <Composer workspaceId={workspaceId} debate={debate} />}
-      <TableGroup workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
-    </Screen>
+    <>
+      {sub}
+      <Screen className="debates debate-page" hidden={sub !== null}>
+        <Identity
+          workspaceId={workspaceId}
+          debate={debate}
+          directory={directory}
+          steers={steers}
+          talk={talk.length}
+        />
+        <Outcome workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
+        <Positions
+          debate={debate}
+          directory={directory}
+          graph={<AppLink route="debate" params={params} search={{ view: "graph" }} />}
+        />
+        <Notes debate={debate} />
+        {open && myTurn && <Composer workspaceId={workspaceId} debate={debate} />}
+        <PeopleVote workspaceId={workspaceId} debate={debate} />
+        <Talk directory={directory} posts={talk} />
+        {open && !myTurn && <Composer workspaceId={workspaceId} debate={debate} />}
+        <TableGroup workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
+      </Screen>
+    </>
   );
 }
 

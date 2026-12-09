@@ -2,7 +2,7 @@ import type { Catalog } from "../../i18n/format.ts";
 
 /** Debates: the list, its numbers and starting one. `area.purpose` is shown on the routes not built yet. */
 export default {
-  "area.purpose": "Questions that sectors and people argue in rounds until there is a verdict.",
+  "area.purpose": "Questions that agents and people argue in rounds until there is a verdict.",
 
   someone: "Someone",
 
