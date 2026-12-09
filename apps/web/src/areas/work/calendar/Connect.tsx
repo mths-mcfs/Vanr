@@ -33,10 +33,8 @@ export function ConnectView({ workspaceId }: { workspaceId: string }) {
   const shell = useMessages("shell");
   return (
     <Screen width="narrow" className="work-cal-connect">
-      <section aria-labelledby="work-cal-connect">
-        <h1 id="work-cal-connect" className="vr-visually-hidden">
-          {t("connect.title")}
-        </h1>
+      <h1 className="vr-visually-hidden">{shell("route.calendar")}</h1>
+      <section aria-label={t("connect.title")}>
         <AppLink route="calendar" params={{ workspaceId }} className="work-cal-back">
           <ChevronLeft size={16} aria-hidden="true" />
           {shell("route.calendar")}

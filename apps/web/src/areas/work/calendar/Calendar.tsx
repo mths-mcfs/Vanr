@@ -85,7 +85,7 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setCreating(at === undefined ? { day } : { day, at });
   };
-  useDocumentTitle(connect === undefined ? shell("route.calendar") : t("connect.title"));
+  useDocumentTitle(shell("route.calendar"));
   useGoogleReturn(workspaceId);
 
   const { from, to, days } = rangeOf(view, anchor);
