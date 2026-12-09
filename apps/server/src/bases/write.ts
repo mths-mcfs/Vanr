@@ -74,7 +74,7 @@ import {
 } from "./links";
 import { groupable, validateFilter, validateSorts } from "./query";
 
-const { dbDatabases, dbTables, dbRows, dbViews, knowledgePages, files, members, agents } = schema;
+const { dbDatabases, dbTables, dbRows, dbViews, knowledgePages, files, members, agents, sectors } = schema;
 
 /** Up to how many rows the recalculation runs inside the request (beyond that it goes to the background). */
 const INLINE_RECALC = 2_000;
@@ -266,6 +266,21 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
         .where(eq(dbTables.id, linked.id))
         .for("share");
       if (!source) throw notFound("Table not found");
+    }
+    // the owning sector, active and in the workspace, held until the commit (an archive waits for it)
+    if (input.sectorId) {
+      const [sector] = await tx
+        .select({ id: sectors.id })
+        .from(sectors)
+        .where(
+          and(
+            eq(sectors.workspaceId, input.workspaceId),
+            eq(sectors.id, input.sectorId),
+            isNull(sectors.archivedAt),
+          ),
+        )
+        .for("share");
+      if (!sector) throw bad("base.sector", "Pick an active sector of this workspace");
     }
     const [created] = await tx
       .insert(dbDatabases)

@@ -24,9 +24,14 @@ import type { WorkspaceMember } from "../../context";
 import { HttpError } from "../../http";
 import { viewerOf, type WikiRow } from "../../wiki";
 import { canReadPage, readablePagesSql } from "../../wiki-access";
-import { blocksPromotion, checkWikiPromotion, type PromotionReport } from "../../wiki-checks";
+import {
+  blocksPromotion,
+  checkWikiPromotion,
+  officialSnapshot,
+  type PromotionReport,
+} from "../../wiki-checks";
 import { promotePage, requireGovernorOf } from "../../wiki-official";
-import { createWatcher, listWatchers } from "../../wiki-watchers";
+import { createWatcher, listWatchers, watcherQuery } from "../../wiki-watchers";
 import { toFilter } from "../base-tools";
 import { type ToolContext, ToolInputError } from "../tools";
 import { coordinatorRequester, findSector, type Requester, scoped, sectorRef, short } from "./requester";
@@ -58,17 +63,22 @@ async function memberOf(ctx: ToolContext, r: Requester): Promise<WorkspaceMember
 
 const person = (r: Requester): ActorRef => ({ type: "person", id: r.userId });
 
-/** Whether the person is in the sector, or configures the workspace. */
+/** Whether the person is in the sector (an archived one has no members), or configures the workspace. */
 async function inSector(ctx: ToolContext, r: Requester, sectorId: string): Promise<boolean> {
   if (can(r.role, "configure")) return true;
   const [m] = await ctx.deps.db
     .select({ userId: sectorMembers.userId })
     .from(sectorMembers)
+    .innerJoin(
+      sectors,
+      and(eq(sectors.workspaceId, sectorMembers.workspaceId), eq(sectors.id, sectorMembers.sectorId)),
+    )
     .where(
       and(
         eq(sectorMembers.workspaceId, ctx.workspaceId),
         eq(sectorMembers.sectorId, sectorId),
         eq(sectorMembers.userId, r.userId),
+        isNull(sectors.archivedAt),
       ),
     );
   return !!m;
@@ -121,6 +131,7 @@ async function findBase(
     .select({ tableId: dbViews.tableId })
     .from(dbViews)
     .where(eq(dbViews.databaseId, base.id))
+    .orderBy(sql`${dbViews.position} collate "C"`, dbViews.id)
     .limit(1);
   const [shown] = view
     ? await ctx.deps.db
@@ -352,9 +363,22 @@ const promoteInput = storable(
 
 type PromoteInput = z.infer<typeof promoteInput>;
 
-/** What the approval pins: the page at the version the preview checked, and the person's choice on conflicts. */
+/**
+ * What the approval pins: the page at the version the preview checked, the official pages it was checked against
+ * and what the check found, and the person's choice on those conflicts. A plan made again after the approval that
+ * finds anything else has another hash, so it doesn't run; an override covers only conflicts the person saw.
+ */
 type PlannedPromotion =
-  | { pageId: string; version: number; override: boolean; reason: string | null }
+  | {
+      pageId: string;
+      version: number;
+      officialSnapshot: string;
+      brokenLinks: PromotionReport["brokenLinks"];
+      contradictionSlugs: string[];
+      uncheckedNeighbors: number;
+      override: boolean;
+      reason: string | null;
+    }
   | { refused: string };
 
 /** The live page the person reads, by its slug or id. One they don't read is missing. */
@@ -403,16 +427,35 @@ async function planPromotion(
       return { payload: { refused: `"${page.title}" is already official.` } };
     if (input.override && !input.reason)
       return { payload: { refused: "Say why the page is promoted over its conflicts (reason)." } };
-    // A governor only: nobody else gets as far as a request, nor pays for the check.
+    // A governor only: nobody else gets as far as a request, nor pays for the check. A locked page stays as it is
+    // for whoever doesn't configure the workspace (`promotePage` refuses it at the commit).
     await domain(requireGovernorOf(ctx.deps, page, me));
+    if (page.locked && !can(r.role, "configure")) return { payload: { refused: "This page is locked." } };
     const report = await checkWikiPromotion(ctx.deps, page, viewerOf(me), {
       model: () => ctx.deps.runtime.providerForWorkspace(ctx.workspaceId),
     });
+    const blocked = blocksPromotion(report);
+    // Conflicts without an override would only stop at the commit: no request for that.
+    if (blocked && input.override !== true)
+      return {
+        payload: {
+          refused: [
+            `"${page.title}" was not promoted: the check found conflicts.`,
+            ...reportLines(report),
+            "Not promoted while these conflicts stand (ask again with override and a reason).",
+          ].join("\n"),
+        },
+      };
+    const override = blocked && input.override === true;
     const payload = {
       pageId: page.id,
       version: page.version,
-      override: input.override === true,
-      reason: input.reason ?? null,
+      officialSnapshot: report.officialSnapshot,
+      brokenLinks: report.brokenLinks,
+      contradictionSlugs: report.contradictions.map((c) => c.page.slug).sort(),
+      uncheckedNeighbors: report.uncheckedNeighbors,
+      override,
+      reason: override ? (input.reason ?? null) : null,
     };
     return { payload, page, report, scope: await sectorName(ctx, page.sectorId) };
   } catch (err) {
@@ -434,11 +477,9 @@ export const promoteWikiPage = () =>
       if ("refused" in payload || !page || !report)
         return { effect: "K0", destination: { kind: "none" }, payload };
       const findings = reportLines(report);
-      const outcome = !blocksPromotion(report)
-        ? "No conflicts found: it becomes official."
-        : payload.override
-          ? `Promoted over the conflicts, with the reason: ${payload.reason}`
-          : "Not promoted while these conflicts stand (ask again with override and a reason).";
+      const outcome = payload.override
+        ? `Promoted over the conflicts, with the reason: ${payload.reason}`
+        : "No conflicts found: it becomes official.";
       return {
         // Official policy changes production: a person approves every time, and the request is never remembered.
         policy: "ask",
@@ -462,6 +503,11 @@ export const promoteWikiPage = () =>
       const r = await coordinatorRequester(ctx);
       const me = await memberOf(ctx, r);
       const page = await readablePage(ctx, r, payload.pageId, true);
+      // The official pages may have changed since the plan was made again: then the approval covers other conflicts.
+      if ((await officialSnapshot(ctx.deps.db, page, viewerOf(me))) !== payload.officialSnapshot)
+        throw new ToolInputError(
+          `The official pages changed since "${page.title}" was checked; nothing was promoted. Ask again.`,
+        );
       const out = await domain(
         promotePage(ctx.deps, {
           row: page,
@@ -534,6 +580,8 @@ export const listKnowledgeWatchers = () =>
         : [];
       const lines: string[] = [];
       for (const w of rows) {
+        // A sector's watcher (named, or taken from its page) is its members', even on a workspace Base.
+        if (w.sectorId && !(await inSector(ctx, r, w.sectorId))) continue;
         const b = bases.find((x) => x.id === w.databaseId);
         if (!b || !(await reachesBase(ctx, r, b))) continue;
         const q = w.query as { tableId?: string; agg: string; prop?: string };
@@ -599,18 +647,21 @@ export const createKnowledgeWatcher = () =>
       if (input.agg !== "count" && !input.column)
         throw new ToolInputError(`Name the column to ${input.agg}.`);
       const prop = input.column ? columnOf(table, input.column) : null;
+      // Checked as the watcher stores it: a filter past its limits is the model's to fix, not a crash.
+      const query = watcherQuery.safeParse({
+        tableId: table.id,
+        filter: input.filter === undefined ? null : toFilter(table, input.filter),
+        agg: input.agg,
+        ...(prop ? { prop: prop.id } : {}),
+      });
+      if (!query.success) throw new ToolInputError(`Invalid watcher query: ${z.prettifyError(query.error)}`);
       const row = await domain(
         createWatcher(ctx.deps, me, {
           name: input.name,
           databaseId: base.id,
           pageSlug: input.page ?? null,
           sectorId: sector?.id ?? null,
-          query: {
-            tableId: table.id,
-            filter: input.filter === undefined ? null : toFilter(table, input.filter),
-            agg: input.agg,
-            ...(prop ? { prop: prop.id } : {}),
-          },
+          query: query.data,
           assertion: { op: input.op, value: input.value },
         }),
       );

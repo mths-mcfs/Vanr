@@ -15,6 +15,7 @@ import { wikiApi } from "../../../test/wiki-api";
 import { type AgentRow, lockPrincipal, takePrincipal } from "../../agents";
 import { createDatabase } from "../../bases/write";
 import { openDm } from "../../channels";
+import { HttpError } from "../../http";
 import type { RunningServer } from "../../server";
 import { type ApprovalRequest, planOf, type ToolContext, type ToolDef } from "../tools";
 import { knowledgeTools } from "./knowledge";
@@ -321,6 +322,60 @@ describe("knowledge tools: Bases built in conversation", () => {
   );
 
   test(
+    "attack: an archived or another workspace's sector never owns a new Base; an oversized watcher filter is a tool error",
+    async () => {
+      const w = await world();
+      const other = await world();
+      const archived = newId("sec");
+      await db()
+        .insert(sectors)
+        .values({
+          id: archived,
+          workspaceId: w.workspaceId,
+          name: "Old",
+          slug: `old-${++n}`,
+          archivedAt: new Date(),
+        });
+      for (const sectorId of [archived, other.sales]) {
+        const err = await createDatabase(server.deps, {
+          workspaceId: w.workspaceId,
+          title: "Ghost",
+          sectorId,
+          actor: { type: "person", id: w.ana.user.id },
+        }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(HttpError);
+        expect((err as HttpError).code).toBe("base.sector");
+      }
+      expect(
+        await db()
+          .select()
+          .from(dbDatabases)
+          .where(and(eq(dbDatabases.workspaceId, w.workspaceId), eq(dbDatabases.title, "Ghost"))),
+      ).toEqual([]);
+
+      const ana = await w.as(w.ana);
+      const id = baseId(
+        (await ana("create_base", { title: "Sales log", columns: [{ name: "Amount", type: "number" }] }))
+          .content,
+      );
+      const huge = await ana("create_knowledge_watcher", {
+        name: "Huge",
+        base: id,
+        agg: "count",
+        filter: { and: Array.from({ length: 60 }, (_, i) => ({ prop: "Amount", op: "gt", value: i })) },
+        op: "gte",
+        value: 0,
+      });
+      expect(huge.isError).toBe(true);
+      expect(huge.content).toContain("Invalid watcher query");
+      expect(await db().select().from(knowledgeWatchers).where(eq(knowledgeWatchers.databaseId, id))).toEqual(
+        [],
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "attack: list_knowledge_watchers never shows a watcher on a private page, a trashed page or another sector",
     async () => {
       const w = await world();
@@ -347,22 +402,55 @@ describe("knowledge tools: Bases built in conversation", () => {
         },
       );
       const salesBase = baseId((await beto("create_base", { title: "Quotes", sector: w.salesSlug })).content);
-      const watch = (name: string, base: string, page?: string) =>
-        ana("create_knowledge_watcher", { name, base, page, agg: "count", op: "gte", value: 0 });
+      // A Sales page everyone reads: a watcher on it takes its sector, even over the workspace's Base.
+      const salesPremise = await route(w.beto, "POST", `${W(w.workspaceId)}/pages`, {
+        title: "Sales premise",
+        body: "Quotes flow.",
+        sectorId: w.sales,
+      });
+      expect(salesPremise.status).toBe(201);
+      const watch = (name: string, base: string, page?: string, sector?: string) =>
+        ana("create_knowledge_watcher", { name, base, page, sector, agg: "count", op: "gte", value: 0 });
       for (const out of [
         await watch("Open", open),
         await watch("On premise", open, premise.slug),
         await watch("On board", open, hidden.slug),
         await watch("In sales", salesBase),
+        await watch("Sales named", open, undefined, w.salesSlug),
+        await watch("Sales page", open, salesPremise.body.slug),
       ])
         expect([out.isError, out.content]).toEqual([false, out.content]);
+      const onOpen = await db()
+        .select()
+        .from(knowledgeWatchers)
+        .where(eq(knowledgeWatchers.databaseId, open));
+      expect(
+        onOpen
+          .filter((k) => k.sectorId === w.sales)
+          .map((k) => k.name)
+          .sort(),
+      ).toEqual(["Sales named", "Sales page"]);
 
       const names = async (who: Person) =>
         [
           ...(await (await w.as(who))("list_knowledge_watchers", {})).content.matchAll(/"([^"]+)" · active/g),
         ].map((m) => m[1]);
-      expect((await names(w.ana)).sort()).toEqual(["In sales", "On board", "On premise", "Open"]);
-      expect((await names(w.beto)).sort()).toEqual(["In sales", "On premise", "Open"]);
+      expect((await names(w.ana)).sort()).toEqual([
+        "In sales",
+        "On board",
+        "On premise",
+        "Open",
+        "Sales named",
+        "Sales page",
+      ]);
+      expect((await names(w.beto)).sort()).toEqual([
+        "In sales",
+        "On premise",
+        "Open",
+        "Sales named",
+        "Sales page",
+      ]);
+      // Carla reads the workspace's Base and the Sales page, but isn't in Sales: neither sector watcher shows.
       expect((await names(w.carla)).sort()).toEqual(["On premise", "Open"]);
       await db()
         .update(knowledgePages)
@@ -427,6 +515,14 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
           return { id: `apr_${asked.length}`, decision: decide, reason: null, byName: "Ana" };
         },
       });
+      // An override on a clean check pins none: the approval can't turn into one at the commit.
+      const cleanOverride = await planOf(ctx(), tool, {
+        page: clean,
+        override: true,
+        reason: "just in case",
+      });
+      expect(cleanOverride.payload).toMatchObject({ override: false, reason: null, contradictionSlugs: [] });
+
       const rejected = await call("promote_wiki_page", { page: clean }, over("rejected"));
       expect(rejected.isError).toBe(true);
       expect(asked[0]).toMatchObject({
@@ -446,16 +542,37 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect(asked.every((a) => a.rule === null)).toBe(true);
       expect(consulted).toBe(0);
 
-      // A conflicting official page: the preview names it, and the gate still asks.
+      // A conflicting official page. Without an override the call is refused with the findings, and nobody is asked.
       const conflicted = await conflictedDraft(w);
-      const plan = await planOf(ctx(), tool, { page: conflicted });
+      const bare = await planOf(ctx(), tool, { page: conflicted });
+      expect([bare.effect, bare.destination.kind, bare.policy]).toEqual(["K0", "none", undefined]);
+      const stopped = await call("promote_wiki_page", { page: conflicted }, over("approved"));
+      expect(stopped.isError).toBe(true);
+      expect(stopped.content).toContain('Contradicts "Refund rule" (refund-rule)');
+      expect(stopped.content).toContain("Not promoted while these conflicts stand");
+      expect(asked).toHaveLength(2);
+      expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("draft");
+
+      // With an override, the preview names the conflicts and the gate asks; the plan pins what the check saw.
+      const overriding = {
+        page: conflicted,
+        override: true,
+        reason: "The 7-day window replaces the old rule",
+      };
+      const plan = await planOf(ctx(), tool, overriding);
       expect(plan.policy).toBe("ask");
       expect(plan.rule).toBeUndefined();
       expect(plan.effect).toBe("K2");
       expect(plan.preview.body).toContain(
         'Contradicts "Refund rule" (refund-rule): Refund rule says 30 days',
       );
-      expect(plan.preview.body).toContain("Not promoted while these conflicts stand");
+      expect(plan.preview.body).toContain("Promoted over the conflicts");
+      expect(plan.payload).toMatchObject({
+        contradictionSlugs: ["refund-rule"],
+        brokenLinks: [],
+        uncheckedNeighbors: 0,
+        override: true,
+      });
       const decision = gate(ctx().risk, {
         tool: tool.name,
         effect: plan.effect,
@@ -467,16 +584,7 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       });
       expect(decision).toMatchObject({ kind: "ask", reason: "policy", effect: "K2" });
 
-      // Approved without override, the conflict still stops it; with override and a reason it goes through.
-      const stopped = await call("promote_wiki_page", { page: conflicted }, over("approved"));
-      expect(stopped.isError).toBe(true);
-      expect(stopped.content).toContain("was not promoted");
-      expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("draft");
-      const forced = await call(
-        "promote_wiki_page",
-        { page: conflicted, override: true, reason: "The 7-day window replaces the old rule" },
-        over("approved"),
-      );
+      const forced = await call("promote_wiki_page", overriding, over("approved"));
       expect(forced.content).toContain("promoted over its conflicts");
       expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("official");
 
@@ -493,6 +601,53 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       );
       expect(typeof unapproved === "string" ? unapproved : unapproved.isError).toBe(true);
       expect((await pageRow(w.workspaceId, third.slug)).docStatus).toBe("draft");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: a conflicting policy made official between the plan and the approval stops the override",
+    async () => {
+      const w = await world();
+      const conflicted = await conflictedDraft(w);
+      const { ctx, call } = await w.session(w.ana);
+      const tool = toolNamed(w, "promote_wiki_page");
+      const overriding = {
+        page: conflicted,
+        override: true,
+        reason: "The 7-day window replaces the old rule",
+      };
+      const wiki = wikiApi(w.ana.browser);
+      const newConflict = async (title: string) => {
+        const slug = (
+          await wiki.createWikiPage(w.workspaceId, {
+            title,
+            body: `Refunds are accepted within 14 days of purchase. [[reply:${title} says 14 days]]`,
+          })
+        ).slug;
+        await official(w.workspaceId, slug);
+      };
+
+      // Through runTool: the person approves what they saw; a new official page lands before the approval.
+      let asked = 0;
+      const out = await call("promote_wiki_page", overriding, {
+        async requestApproval(req) {
+          asked++;
+          expect(req.preview.body).not.toContain("Board refunds");
+          await newConflict("Board refunds");
+          return { id: "apr_1", decision: "approved", reason: null, byName: "Ana" };
+        },
+      });
+      expect(asked).toBe(1);
+      expect(out.isError).toBe(true);
+      expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("draft");
+
+      // Straight into `run` with the approved plan: the official pages changed, so nothing is promoted.
+      const planned = await planOf(ctx(), tool, overriding);
+      await newConflict("Store refunds");
+      const ran = await tool.run(ctx(), overriding, { payload: planned.payload, approved: true });
+      expect(typeof ran === "string" ? ran : ran.content).toContain("The official pages changed");
+      expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("draft");
     },
     SERVER_TEST_MS,
   );
@@ -564,6 +719,11 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
         .update(sectorMembers)
         .set({ role: "lead" })
         .where(and(eq(sectorMembers.sectorId, w.sales), eq(sectorMembers.userId, w.beto.user.id)));
+      // A locked page stays as it is for a lead who isn't an admin: refused before any request.
+      await db().update(knowledgePages).set({ locked: true }).where(eq(knowledgePages.slug, salesPage));
+      const locked = await beto.call("promote_wiki_page", { page: salesPage });
+      expect([locked.isError, locked.content]).toEqual([true, "This page is locked."]);
+      await db().update(knowledgePages).set({ locked: false }).where(eq(knowledgePages.slug, salesPage));
       const lead = await beto.call("promote_wiki_page", { page: salesPage }, approve);
       expect(lead.isError).toBe(false);
       expect((await pageRow(w.workspaceId, salesPage)).docStatus).toBe("official");
