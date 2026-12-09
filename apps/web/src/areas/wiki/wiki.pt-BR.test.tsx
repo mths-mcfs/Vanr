@@ -16,7 +16,7 @@ describe("a wiki em português", () => {
 
   test("o índice mostra todas as páginas, com a nova página como ação", async () => {
     await renderApp({ path: W, ...pt });
-    const tree = await screen.findByRole("navigation", { name: "Todas as páginas" });
+    const tree = await screen.findByRole("navigation", { name: "Páginas por pasta" });
     expect(within(tree).getAllByRole("link")).toHaveLength(4);
     expect(screen.queryByRole("list", { name: "Alteradas há pouco" }) === null).toBe(true);
     expect(within(tree).getByRole("button", { name: /Print/ })).toBeDefined();

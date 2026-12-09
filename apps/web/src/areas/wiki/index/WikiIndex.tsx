@@ -2,8 +2,8 @@
 // owns it and when it changed, folders by indentation. Above them the search on the server (title,
 // body and tags), a filter by tag, the "more" menu and the one primary action, a new page
 // (`?new=Title` opens the form filled in, which is where a [[link]] with no page sends). The menu
-// imports notes or a vault, exports the wiki, opens the whiteboards, and opens the trash and the Git
-// sync as sub-views of this screen (`?view=trash`, `?view=git`). There is no wiki event: the tree is
+// imports notes or a vault, exports the wiki, opens the whiteboards, opens the trash as a sub-view of
+// this screen (`?view=trash`) and the Git sync as a dialog over it (`?view=git`). There is no wiki event: the tree is
 // asked again on open and about once a minute.
 import { useApiQuery } from "@vanr/client/react";
 import { can, type WikiPageSummary } from "@vanr/contract";
@@ -50,7 +50,7 @@ import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { FOLDER_MAX, REFRESH_MS, SEARCH_MAX, TITLE_MAX, useActorName, useRole } from "../shared.tsx";
 import { WhiteboardDialog } from "../whiteboard/WhiteboardDialog.tsx";
 import { CreatePageDialog } from "./CreatePage.tsx";
-import { GitSyncView } from "./GitSync.tsx";
+import { GitSyncDialog } from "./GitSync.tsx";
 import { TrashView } from "./Trash.tsx";
 import { useWikiTransfer } from "./transfer.ts";
 import { treeLines } from "./tree.ts";
@@ -162,14 +162,17 @@ function WikiIndex({ workspaceId }: { workspaceId: string }) {
         <TrashView workspaceId={workspaceId} />
       </Screen>
     );
-  if (view === "git")
-    return (
-      <Screen className="wiki-index">
-        {back}
-        <GitSyncView workspaceId={workspaceId} />
-      </Screen>
-    );
-  return <PageList workspaceId={workspaceId} address={address} admin={admin} />;
+  return (
+    <>
+      <PageList workspaceId={workspaceId} address={address} admin={admin} />
+      {view === "git" && (
+        <GitSyncDialog
+          workspaceId={workspaceId}
+          onClose={() => void go("wiki", { workspaceId }, { search: {} })}
+        />
+      )}
+    </>
+  );
 }
 
 function PageList({
@@ -384,7 +387,7 @@ function PageList({
         {status}
         {lines.length > 0 && (
           <nav aria-label={t("index.tree")}>
-            <Group label={t("index.tree")} list>
+            <Group label={t("index.all")} list>
               {lines.map((line) =>
                 line.kind === "page" ? (
                   <PageRow

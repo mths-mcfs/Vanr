@@ -8,7 +8,7 @@ import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const PATH = "/workspace/workspace_birchwood/wiki";
 const TITLES = ["Press checklist", "Ink suppliers", "Holidays", "Salaries", "Guillotine"];
-const tree = () => screen.findByRole("navigation", { name: "All pages" });
+const tree = () => screen.findByRole("navigation", { name: "Pages by folder" });
 /** The pages in the tree, top to bottom, by title: a row also reads its owner and when it changed. */
 const treePages = async () =>
   within(await tree())
@@ -281,34 +281,36 @@ describe("the wiki index", () => {
     expect(screen.queryByRole("button", { name: "Restore Old price list" }) === null).toBe(true);
   });
 
-  test("the Git sync: the switch asks for the repository, then its settings show as rows and it syncs", async () => {
+  test("the Git sync opens over the index at its own address: a repository, its settings as rows, a sync, and the switch removes it", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await tree();
     await openMenu(app, "Git sync…");
     await waitFor(() => expect(app.address()).toBe(`${PATH}?view=git`));
-    const connected = await screen.findByRole("switch", { name: "Connected" });
-    expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual([
-      "Git sync",
-    ]);
-    expect(connected.getAttribute("aria-checked")).toBe("false");
-    await app.user.click(connected);
-    await app.user.type(screen.getByLabelText("Repository URL"), "https://git.example/wiki.git");
-    await app.user.type(screen.getByLabelText("Access token"), "secret-token-1234");
-    await app.user.click(screen.getByRole("button", { name: "Save settings" }));
-    expect(await screen.findByText("https://git.example/wiki.git, branch main")).toBeDefined();
-    expect(screen.getByText("Saved, ending in …1234")).toBeDefined();
-    expect(screen.getByText("Never")).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: "Sync now" }));
-    expect(await screen.findByText("3 pushed, 0 created, 0 updated, 1 restricted skipped")).toBeDefined();
-    await app.user.click(screen.getByRole("switch", { name: "Connected" }));
+    const dialog = await screen.findByRole("dialog", { name: "Wiki Git sync" });
+    expect(within(dialog).getByText("Not connected")).toBeDefined();
+    expect(within(dialog).queryByRole("switch", { name: "Connected" }) === null).toBe(true);
+    await app.user.type(within(dialog).getByLabelText("Repository URL"), "https://git.example/wiki.git");
+    await app.user.type(within(dialog).getByLabelText("Access token"), "secret-token-1234");
+    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    expect(await within(dialog).findByText("https://git.example/wiki.git")).toBeDefined();
+    expect(within(dialog).getByText("Branch main")).toBeDefined();
+    expect(within(dialog).getByText("Saved, ending in …1234")).toBeDefined();
+    expect(within(dialog).getByText("Never")).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Sync now" }));
+    expect(await within(dialog).findByText("3 pushed")).toBeDefined();
+    expect(within(dialog).getByText("1 restricted skipped")).toBeDefined();
+    await app.user.click(within(dialog).getByRole("switch", { name: "Connected" }));
     await waitFor(() => expect(app.server.wiki.gitConfigs.size).toBe(0));
-    expect(screen.getByRole("switch", { name: "Connected" }).getAttribute("aria-checked")).toBe("false");
+    expect(await within(dialog).findByText("Not connected")).toBeDefined();
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(app.address()).toBe(PATH));
   });
 
   test("only an admin is offered the Git sync, even at its address", async () => {
     const app = await renderApp({ path: `${PATH}?view=git`, signedInAs: "usr_iris" });
     expect(await tree()).toBeDefined();
-    expect(screen.queryByRole("switch", { name: "Connected" }) === null).toBe(true);
+    expect(screen.queryByRole("dialog", { name: "Wiki Git sync" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "More wiki actions" }));
     expect(await screen.findByRole("menuitem", { name: "Trash" })).toBeDefined();
     expect(screen.queryByRole("menuitem", { name: "Git sync…" }) === null).toBe(true);

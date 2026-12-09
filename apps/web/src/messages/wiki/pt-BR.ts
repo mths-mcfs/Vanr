@@ -10,7 +10,8 @@ export default {
   "index.failed": "Não foi possível carregar a wiki",
   "index.empty.title": "Nenhuma página ainda",
   "index.empty.body": "Escreva a primeira página ou importe notas Markdown ou um cofre.",
-  "index.tree": "Todas as páginas",
+  "index.tree": "Páginas por pasta",
+  "index.all": "Todas as páginas",
   "index.search": "Buscar páginas",
   "index.searching": "Buscando…",
   "index.searchFailed": "A busca não deu certo",
@@ -322,7 +323,7 @@ export default {
   "whiteboard.rawToggle": "Ver texto bruto",
 
   "git.open": "Sincronizar com Git…",
-  "git.title": "Sincronização com Git",
+  "git.title": "Sincronização Git da wiki",
   "git.lead":
     "Sincronize manualmente as páginas abertas do espaço de trabalho com um repositório Git HTTPS. Páginas restritas nunca são exportadas.",
   "git.loadFailed": "Não foi possível carregar a configuração do Git",
@@ -345,7 +346,8 @@ export default {
   },
   "git.lastErrorTitle": "A última sincronização falhou",
   "git.switch": "Conectada",
-  "git.connectedTo": "{remote}, branch {branch}",
+  "git.notConnected": "Não conectada",
+  "git.branchOf": "Branch {branch}",
   "git.settings": "Repositório",
   "git.folder": "Pasta",
   "git.repoRoot": "Raiz do repositório",

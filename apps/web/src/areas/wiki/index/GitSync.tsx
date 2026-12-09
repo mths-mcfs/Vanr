@@ -1,12 +1,15 @@
-// The wiki's Git sync, a sub-view of the index for admins (`?view=git`): manual, ACL-bound and
-// SSRF-guarded on the server. An identity row says where the wiki syncs to, with a switch: on asks for
-// the repository, off removes it. Then the settings as key-value rows, the last sync, and the
-// actions. Editing the settings swaps the rows for a form in a group of its own.
+// The wiki's Git sync, a dialog over the index for admins (`?view=git`): manual, ACL-bound and
+// SSRF-guarded on the server. An identity row says where the wiki syncs to; once connected it carries
+// a switch, and turning it off removes the repository. Then the settings as key-value rows, the last
+// sync, and the actions. Before a repository is set, and while the settings are edited, a form in a
+// group of its own takes the rows' place.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WikiGitConfig, WikiGitSyncSummary } from "@vanr/contract";
 import {
   Button,
   Callout,
+  Dialog,
+  DialogContent,
   Field,
   Group,
   GroupActions,
@@ -19,8 +22,8 @@ import {
   useToast,
 } from "@vanr/ui";
 import { GitBranch, RefreshCw } from "lucide-react";
-import { useState } from "react";
-import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
+import { Fragment, type ReactNode, useState } from "react";
+import { ScreenError, ScreenLoading, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useWikiRefresh } from "../shared.tsx";
@@ -38,7 +41,7 @@ const draftOf = (cfg: WikiGitConfig): Draft => ({
 });
 
 /** What the last sync did, in one sentence of counts. */
-function useOutcome(): (summary: WikiGitSyncSummary) => string {
+function useOutcome(): (summary: WikiGitSyncSummary) => ReactNode {
   const t = useMessages("wiki");
   return (summary) =>
     [
@@ -49,10 +52,29 @@ function useOutcome(): (summary: WikiGitSyncSummary) => string {
       summary.skippedRestricted > 0 && t("git.stats.restricted", { count: summary.skippedRestricted }),
     ]
       .filter((part) => part !== false)
-      .join(", ");
+      .map((part, index) => (
+        <Fragment key={part}>
+          {index > 0 && ", "}
+          <span>{part}</span>
+        </Fragment>
+      ));
 }
 
-export function GitSyncView({ workspaceId }: { workspaceId: string }) {
+export function GitSyncDialog({ workspaceId, onClose }: { workspaceId: string; onClose: () => void }) {
+  const t = useMessages("wiki");
+  const common = useMessages("common");
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="md" title={t("git.title")} closeLabel={common("action.close")}>
+        <div className="wiki-git">
+          <GitSync workspaceId={workspaceId} />
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function GitSync({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("wiki");
   const common = useMessages("common");
   const describe = useErrorMessage("wiki");
@@ -60,15 +82,10 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
   const when = useRelativeTime();
   const outcome = useOutcome();
   const refreshWiki = useWikiRefresh(workspaceId);
-  useDocumentTitle(t("git.title"));
 
   const configQuery = useApiQuery("getWikiGitConfig", { workspaceId }, { refetchOnMount: "always" });
   /** The settings being written, or null while they are only shown. */
   const [draft, setDraft] = useState<Draft | null>(null);
-  const edit = (field: keyof Draft) => (event: React.ChangeEvent<HTMLInputElement>) => {
-    const value = event.target.value;
-    setDraft((before) => (before === null ? before : { ...before, [field]: value }));
-  };
 
   const save = useApiMutation("setWikiGitConfig", {
     invalidates: () => [{ method: "getWikiGitConfig", args: { workspaceId } }],
@@ -98,40 +115,35 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
     },
   });
 
-  // The identity row names the screen once it loads; until then a hidden heading does.
-  const heading = <h1 className="vr-visually-hidden">{t("git.title")}</h1>;
-  if (configQuery.isPending)
-    return (
-      <>
-        {heading}
-        <ScreenLoading />
-      </>
-    );
+  if (configQuery.isPending) return <ScreenLoading />;
   const cfg = configQuery.data;
   if (configQuery.isError || cfg === undefined)
     return (
-      <>
-        {heading}
-        <ScreenError
-          title={t("git.loadFailed")}
-          error={configQuery.error}
-          onRetry={() => void configQuery.refetch()}
-          namespace="wiki"
-        />
-      </>
+      <ScreenError
+        title={t("git.loadFailed")}
+        error={configQuery.error}
+        onRetry={() => void configQuery.refetch()}
+        namespace="wiki"
+      />
     );
+  // With no repository yet, the form is all there is to do.
+  const form = draft ?? (cfg.configured ? null : draftOf(cfg));
+  const edit = (field: keyof Draft) => (event: React.ChangeEvent<HTMLInputElement>) => {
+    const value = event.target.value;
+    setDraft((before) => ({ ...(before ?? draftOf(cfg)), [field]: value }));
+  };
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
-    if (draft === null || draft.remoteUrl.trim() === "") return;
+    if (form === null || form.remoteUrl.trim() === "") return;
     save.mutate({
       workspaceId,
       body: {
-        remoteUrl: draft.remoteUrl.trim(),
-        branch: draft.branch.trim() || "main",
-        baseDir: draft.baseDir.trim(),
-        username: draft.username.trim() === "" ? null : draft.username.trim(),
-        ...(draft.token !== "" && { token: draft.token }),
+        remoteUrl: form.remoteUrl.trim(),
+        branch: form.branch.trim() || "main",
+        baseDir: form.baseDir.trim(),
+        username: form.username.trim() === "" ? null : form.username.trim(),
+        ...(form.token !== "" && { token: form.token }),
       },
     });
   };
@@ -153,28 +165,24 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
       <Group>
         <IdentityRow
           tile={<Tile icon={GitBranch} className="wiki-git__tile" />}
-          name={t("git.title")}
-          nameAs="h1"
-          description={
-            cfg.configured && cfg.remoteUrl !== null
-              ? t("git.connectedTo", { remote: cfg.remoteUrl, branch: cfg.branch || "main" })
-              : t("git.lead")
-          }
+          name={cfg.configured && cfg.remoteUrl !== null ? cfg.remoteUrl : t("git.notConnected")}
+          nameAs="h3"
+          description={cfg.configured ? t("git.branchOf", { branch: cfg.branch || "main" }) : t("git.lead")}
           trailing={
-            <Switch
-              label={t("git.switch")}
-              labelPosition="start"
-              checked={cfg.configured || draft !== null}
-              disabled={remove.isPending}
-              onCheckedChange={(on) => {
-                if (on) setDraft(draftOf(cfg));
-                else if (cfg.configured) remove.mutate({ workspaceId });
-                else setDraft(null);
-              }}
-            />
+            cfg.configured ? (
+              <Switch
+                label={t("git.switch")}
+                labelPosition="start"
+                checked
+                disabled={remove.isPending}
+                onCheckedChange={(on) => {
+                  if (!on) remove.mutate({ workspaceId });
+                }}
+              />
+            ) : null
           }
         />
-        {cfg.configured && draft === null && (
+        {form === null && (
           <>
             <Row kind="property" title={t("git.folder")} value={cfg.baseDir || t("git.repoRoot")} />
             <Row kind="property" title={t("git.username")} value={cfg.username ?? t("git.none")} />
@@ -214,13 +222,13 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
         )}
       </Group>
 
-      {draft !== null && (
+      {form !== null && (
         <Group label={t("git.settings")}>
           <form id={FORM_ID} className="wiki-git__form" onSubmit={submit}>
             <Field label={t("git.remoteUrl")} hint={t("git.remoteUrlHint")}>
               <Input
                 type="url"
-                value={draft.remoteUrl}
+                value={form.remoteUrl}
                 maxLength={1000}
                 placeholder="https://github.com/org/wiki.git"
                 onChange={edit("remoteUrl")}
@@ -228,11 +236,11 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
             </Field>
             <div className="wiki-git__pair">
               <Field label={t("git.branch")}>
-                <Input value={draft.branch} maxLength={120} placeholder="main" onChange={edit("branch")} />
+                <Input value={form.branch} maxLength={120} placeholder="main" onChange={edit("branch")} />
               </Field>
               <Field label={t("git.baseDir")}>
                 <Input
-                  value={draft.baseDir}
+                  value={form.baseDir}
                   maxLength={160}
                   placeholder="docs/wiki"
                   onChange={edit("baseDir")}
@@ -242,7 +250,7 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
             <div className="wiki-git__pair">
               <Field label={t("git.username")}>
                 <Input
-                  value={draft.username}
+                  value={form.username}
                   maxLength={120}
                   autoComplete="off"
                   placeholder="x-access-token"
@@ -259,7 +267,7 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
               >
                 <Input
                   type="password"
-                  value={draft.token}
+                  value={form.token}
                   maxLength={2000}
                   autoComplete="new-password"
                   placeholder={cfg.hasToken ? "••••••••" : ""}
@@ -269,15 +277,17 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
             </div>
           </form>
           <GroupActions>
-            <Button variant="quiet" onClick={() => setDraft(null)}>
-              {common("action.cancel")}
-            </Button>
+            {cfg.configured && (
+              <Button variant="quiet" onClick={() => setDraft(null)}>
+                {common("action.cancel")}
+              </Button>
+            )}
             <Button
               type="submit"
               form={FORM_ID}
               variant="primary"
               loading={save.isPending}
-              disabled={draft.remoteUrl.trim() === ""}
+              disabled={form.remoteUrl.trim() === ""}
             >
               {t("git.save")}
             </Button>
@@ -285,7 +295,7 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
         </Group>
       )}
 
-      {draft === null && last !== null && last.conflicts.length > 0 && (
+      {form === null && last !== null && last.conflicts.length > 0 && (
         <Group label={t("git.conflictsTitle", { count: last.conflicts.length })}>
           {last.conflicts.map((conflict) => (
             <Row

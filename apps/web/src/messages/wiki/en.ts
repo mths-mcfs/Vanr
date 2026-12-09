@@ -10,7 +10,8 @@ export default {
   "index.failed": "The wiki could not be loaded",
   "index.empty.title": "No pages yet",
   "index.empty.body": "Write the first page, or import Markdown notes or a vault.",
-  "index.tree": "All pages",
+  "index.tree": "Pages by folder",
+  "index.all": "All pages",
   "index.search": "Search pages",
   "index.searching": "Searching…",
   "index.searchFailed": "The search did not go through",
@@ -314,7 +315,7 @@ export default {
   "whiteboard.rawToggle": "View raw text",
 
   "git.open": "Git sync…",
-  "git.title": "Git sync",
+  "git.title": "Wiki Git sync",
   "git.lead":
     "Sync workspace-wide wiki pages manually with an HTTPS Git repository. Restricted pages are never exported.",
   "git.loadFailed": "Git sync settings could not be loaded",
@@ -337,7 +338,8 @@ export default {
   },
   "git.lastErrorTitle": "Last sync failed",
   "git.switch": "Connected",
-  "git.connectedTo": "{remote}, branch {branch}",
+  "git.notConnected": "Not connected",
+  "git.branchOf": "Branch {branch}",
   "git.settings": "Repository",
   "git.folder": "Folder",
   "git.repoRoot": "Repository root",
