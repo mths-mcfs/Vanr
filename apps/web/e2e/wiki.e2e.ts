@@ -2,7 +2,7 @@
 import type { APIRequestContext } from "@playwright/test";
 import type { SeededMember } from "./fixtures.ts";
 import { expect, test } from "./fixtures.ts";
-import { browserOf } from "./helpers.ts";
+import { browserOf, principalAgent } from "./helpers.ts";
 
 /** A page made through the API, as the owner would through the form. */
 async function createPage(
@@ -276,13 +276,8 @@ test("who reads a page by channel offers channels, not direct messages", async (
   const owner = await seedUser({ workspace: "Harbour Café" });
   const api = await apiAs(owner);
   const base = `/api/v1/workspaces/${owner.workspace.id}`;
-  const agent = await api.post(`${base}/agents`, {
-    data: { name: "Scribe", handle: "scribe", role: "content" },
-  });
-  if (!agent.ok()) throw new Error(`create agent: HTTP ${agent.status()} ${await agent.text()}`);
-  const dm = await api.post(`${base}/dms`, {
-    data: { agentId: ((await agent.json()) as { id: string }).id },
-  });
+  const agent = await principalAgent(api, owner);
+  const dm = await api.post(`${base}/dms`, { data: { agentId: agent.id } });
   if (!dm.ok()) throw new Error(`open DM: HTTP ${dm.status()} ${await dm.text()}`);
   const { channelId: dmId } = (await dm.json()) as { channelId: string };
   const listed = (await (await api.get(`${base}/channels`)).json()) as {
@@ -457,11 +452,7 @@ async function propose(
   edit: { oldStr: string; newStr: string },
 ) {
   const base = `/api/v1/workspaces/${owner.workspace.id}`;
-  const made = await api.post(`${base}/agents`, {
-    data: { name: "Scribe", handle: "scribe", role: "content" },
-  });
-  if (!made.ok()) throw new Error(`create agent: HTTP ${made.status()} ${await made.text()}`);
-  const agent = (await made.json()) as { id: string };
+  const agent = await principalAgent(api, owner, { name: "Scribe" });
   const meta = await api.patch(`${base}/wiki/pages/${slug}/meta`, {
     data: { parentVersion: 1, agentEdits: "propose" },
   });

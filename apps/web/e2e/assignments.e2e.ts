@@ -3,6 +3,7 @@
 // then shows it among the closed ones, and the server holds the outcome. In another, the agent asks a
 // decision and a review (the fake model calls the tools its goal names) and the owner answers both.
 import { expect, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 test.describe("the assignments", () => {
   // Starting hands the goal to the runtime: more than the usual 30 s on a busy machine.
@@ -16,15 +17,7 @@ test.describe("the assignments", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const made = await api.post(`${base}/agents`, {
-      data: {
-        name: "Ledger",
-        handle: `ledger${Date.now().toString(36)}`,
-        role: "assistant",
-        channelIds: [general],
-      },
-    });
-    expect(made.ok()).toBe(true);
+    await principalAgent(api, owner, { channelIds: [general] });
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/assignments`);
 
@@ -85,16 +78,7 @@ test.describe("the assignments", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const agent = await api.post(`${base}/agents`, {
-      data: {
-        name: "Scout",
-        handle: `scout${Date.now().toString(36)}`,
-        role: "assistant",
-        channelIds: [general],
-      },
-    });
-    expect(agent.ok()).toBe(true);
-    const { id: agentId } = (await agent.json()) as { id: string };
+    const { id: agentId } = await principalAgent(api, owner, { channelIds: [general] });
     // The fake model calls the tools named in what it reads: the goal is in the planning turn.
     const goal = [
       "Restock the paper room.",

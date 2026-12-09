@@ -8,7 +8,7 @@
 // in their direct conversation.
 import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
-import { dayRegion } from "./helpers.ts";
+import { dayRegion, principalAgent } from "./helpers.ts";
 
 async function occurrences(api: APIRequestContext, workspaceId: string, title: string, from: Date, to: Date) {
   const answer = await api.get(
@@ -104,12 +104,7 @@ test.describe("the calendar", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const handle = `tally${Date.now().toString(36)}`;
-    const agent = await api.post(`${base}/agents`, {
-      data: { name: "Tally", handle, role: "assistant", channelIds: [general] },
-    });
-    expect(agent.ok()).toBe(true);
-    const agentId = ((await agent.json()) as { id: string }).id;
+    const { id: agentId, handle } = await principalAgent(api, owner, { channelIds: [general] });
 
     // A routine that answers in the direct conversation, every day late in the evening.
     const made = await api.post(`${base}/routines`, {
@@ -237,15 +232,7 @@ test.describe("the routines", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const made = await api.post(`${base}/agents`, {
-      data: {
-        name: "Ledger",
-        handle: `ledger${Date.now().toString(36)}`,
-        role: "assistant",
-        channelIds: [general],
-      },
-    });
-    expect(made.ok()).toBe(true);
+    await principalAgent(api, owner, { channelIds: [general] });
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/routines`);
 
@@ -296,16 +283,7 @@ test.describe("the routines", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const agent = await api.post(`${base}/agents`, {
-      data: {
-        name: "Tally",
-        handle: `tally${Date.now().toString(36)}`,
-        role: "assistant",
-        channelIds: [general],
-      },
-    });
-    expect(agent.ok()).toBe(true);
-    const agentId = ((await agent.json()) as { id: string }).id;
+    const { id: agentId } = await principalAgent(api, owner, { channelIds: [general] });
     const created = await api.post(`${base}/routines`, {
       data: {
         name: "Paper count",

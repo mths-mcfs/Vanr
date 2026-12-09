@@ -4,6 +4,7 @@
 // without asking.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 type Setup = {
   api: APIRequestContext;
@@ -13,8 +14,15 @@ type Setup = {
   post: (text: string) => Promise<void>;
 };
 
-/** A workspace with #general and #announce, and an agent of the owner's in both. */
-async function agentAsking(api: APIRequestContext, owner: SeededMember): Promise<Setup> {
+/**
+ * A workspace with #general and #announce, and an agent in both: the workspace's Principal Agent, or with `own` an
+ * agent of the owner's. Remembered rules never apply to the Principal Agent, which acts for whoever asked it.
+ */
+async function agentAsking(
+  api: APIRequestContext,
+  owner: SeededMember,
+  agent: "principal" | "own" = "principal",
+): Promise<Setup> {
   const workspaceId = owner.workspace.id;
   const base = `/api/v1/workspaces/${workspaceId}`;
   const listed = await api.get(`${base}/channels`);
@@ -25,11 +33,15 @@ async function agentAsking(api: APIRequestContext, owner: SeededMember): Promise
   const created = await api.post(`${base}/channels`, { data: { name: "announce", visibility: "public" } });
   expect(created.ok()).toBe(true);
   const announce = ((await created.json()) as { id: string }).id;
-  const handle = `herald${Date.now().toString(36)}`;
-  const agent = await api.post(`${base}/agents`, {
-    data: { name: "Herald", handle, role: "assistant", channelIds: [general, announce] },
-  });
-  expect(agent.ok()).toBe(true);
+  const channelIds = [general, announce];
+  let handle = `herald${Date.now().toString(36)}`;
+  if (agent === "principal") ({ handle } = await principalAgent(api, owner, { channelIds }));
+  else {
+    const made = await api.post(`${base}/agents`, {
+      data: { name: "Herald", handle, role: "assistant", channelIds },
+    });
+    expect(made.ok()).toBe(true);
+  }
   let sent = 0;
   const post = async (text: string) => {
     sent += 1;
@@ -113,7 +125,7 @@ test.describe("the control center", () => {
     apiAs,
   }) => {
     const owner = await seedUser({ workspace: "Always Allow Journey" });
-    const { api, workspaceId, general, post } = await agentAsking(await apiAs(owner), owner);
+    const { api, workspaceId, general, post } = await agentAsking(await apiAs(owner), owner, "own");
     await post("Proofs are on the table.");
 
     await signIn(owner);
