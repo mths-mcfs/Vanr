@@ -182,6 +182,8 @@ function AgentPlace({
     return (
       <Column fullScreen={fullScreen}>
         {title}
+        {/* A screen of its own still names itself when the agent did not arrive. */}
+        {fullScreen && <h1 className="vr-visually-hidden">{t("profile.title")}</h1>}
         <PartError title={t("profile.failed")} error={agent.error} onRetry={() => void agent.refetch()} />
       </Column>
     );

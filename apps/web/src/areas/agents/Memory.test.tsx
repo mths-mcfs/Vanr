@@ -287,7 +287,7 @@ describe("the agent's memory", () => {
     const cards = within(queue).getAllByRole("listitem");
     expect(cards).toHaveLength(3);
     // Uses #193 decision Callout with Existing vs Proposed comparison.
-    expect(cards[0]?.querySelector('[data-tone="decision"]')).not.toBeNull();
+    expect(cards[0]?.querySelector('[data-tone="decision"]') != null).toBe(true);
     expect(cards[0]?.textContent).toContain("Existing");
     expect(cards[0]?.textContent).toContain("The shop orders paper on Mondays.");
     expect(cards[0]?.textContent).toContain("Proposed");
@@ -312,7 +312,7 @@ describe("the agent's memory", () => {
     );
     await app.user.click(within(afterTwo[0] as HTMLElement).getByRole("button", { name: "Keep both" }));
     expect(await screen.findByText("Kept both memories")).toBeDefined();
-    await waitFor(() => expect(screen.queryByRole("list", { name: /^Pending reviews/ })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("list", { name: /^Pending reviews/ }) === null).toBe(true));
 
     expect(decisions).toEqual([
       { id: "mrv_1", action: "approve", body: { resolution: "supersede" } },
@@ -593,7 +593,7 @@ describe("the agent's memory", () => {
     const scheduledList = screen.getByRole("list", { name: "Scheduled (1)" });
     expect(scheduledList.textContent).toContain("Summer hours start next quarter.");
     expect(scheduledList.textContent).toContain("Scheduled");
-    expect(within(scheduledList).queryByRole("button", { name: "Restore" })).toBeNull();
+    expect(within(scheduledList).queryByRole("button", { name: "Restore" }) === null).toBe(true);
     expect(within(scheduledList).getByRole("button", { name: "Archive" })).toBeDefined();
 
     // Same-path contradiction disables Keep both while leaving Supersede old and Keep existing enabled.

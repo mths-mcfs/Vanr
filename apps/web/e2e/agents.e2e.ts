@@ -31,7 +31,8 @@ test("an owner finds the Principal Agent in the workspace's settings, with no te
   await page.goto(settings);
   // One place, no tabs: the agent opens with what it is, then rows into its model and its instructions.
   await expect(page.getByText(t("agents", "principal.sentence"))).toBeVisible();
-  await expect(page.getByRole("tablist")).toHaveCount(0);
+  // The frame keeps its own tab bar; the agent's place has none.
+  await expect(page.getByRole("main").getByRole("tablist")).toHaveCount(0);
 
   // The model is picked among the key's models: no harness on a runner to switch to.
   await page.getByRole("link", { name: new RegExp(`^${t("agents", "model.title")}`) }).click();
