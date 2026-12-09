@@ -59,6 +59,7 @@ import {
   type RoutineEdit,
   type RoutineRow,
   readsContent,
+  readsSector,
   rebased,
   registerFire,
   requireRoutineProcess,
@@ -93,7 +94,7 @@ import { requireCanTalk, requirePlanOwners } from "../runners/plans";
 import { newWebhookSecret, verifyWebhook } from "../webhook-signature";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { routines, routineExecutions, agents, channelMemberships, reversibleActions } = schema;
+const { routines, routineExecutions, agents, channelMemberships, reversibleActions, sectors } = schema;
 
 /**
  * The most the webhook reads of a body (the origin's limit). The signature covers the body, so it is read whole
@@ -279,6 +280,27 @@ async function checkInput(
       });
   }
   if (target.kind === "debate") {
+    // Each seated sector is one the editor reads (404 for any other, as for one that doesn't exist), and one its
+    // creator reads too: the debate spends from its month in the creator's name.
+    const sectorIds = target.sectorIds ?? [];
+    for (const sectorId of sectorIds) {
+      const [sector] = await deps.db
+        .select({ archivedAt: sectors.archivedAt })
+        .from(sectors)
+        .where(and(eq(sectors.workspaceId, me.workspaceId), eq(sectors.id, sectorId)));
+      if (!sector || sector.archivedAt || !(await readsSector(deps.db, me.workspaceId, me.userId, sectorId)))
+        throw notFound("Sector not found");
+    }
+    if (new Set(sectorIds).size !== sectorIds.length)
+      throw new HttpError(400, "routine.sector_repeated", "Seat each sector once", { field: "target" });
+    for (const sectorId of sectorIds)
+      if (askedBy !== me.userId && !(await readsSector(deps.db, me.workspaceId, askedBy, sectorId)))
+        throw new HttpError(
+          400,
+          "routine.debate_sector_creator",
+          "Who created this routine must read every sector at its debate",
+          { sectorId },
+        );
     const table: AgentRow[] = [];
     for (const id of target.agentIds) {
       const a = await agentInWorkspace(deps.db, me.workspaceId, id);

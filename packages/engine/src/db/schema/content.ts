@@ -40,6 +40,12 @@ export interface Actor {
   id: string;
 }
 
+/** Who speaks at a debate: a person, an agent, or a sector seated at a cross-sector debate. */
+export interface DebateSeat {
+  type: "person" | "agent" | "sector";
+  id: string;
+}
+
 /** Who reads a restricted page: whoever reads a channel, or a list of principals. */
 export type WikiAccess = { kind: "channel"; channelId: string } | { kind: "private"; principals: string[] };
 
@@ -507,10 +513,10 @@ export const debates = pgTable(
     /**
      * Speaking order in each round: agents and the people who took a speaker slot (the rest only comment).
      */
-    speakers: jsonb("speakers").$type<Actor[]>().notNull().default([]),
+    speakers: jsonb("speakers").$type<DebateSeat[]>().notNull().default([]),
     leadAgentId: text("lead_agent_id"),
     /** Who still speaks in this round, in order. */
-    pendingSpeakers: jsonb("pending_speakers").$type<Actor[]>().notNull().default([]),
+    pendingSpeakers: jsonb("pending_speakers").$type<DebateSeat[]>().notNull().default([]),
     /** `synthesis`: the lead stalled writing the synthesis (absent: an agent's turn in a round). */
     stallInfo: jsonb("stall_info").$type<{
       agentId: string;
@@ -579,7 +585,7 @@ export const debatePosts = pgTable(
     debateId: text("debate_id")
       .notNull()
       .references(() => debates.id, { onDelete: "cascade" }),
-    author: jsonb("author").$type<Actor>().notNull(),
+    author: jsonb("author").$type<DebateSeat>().notNull(),
     kind: text("kind", {
       enum: ["turn", "free", "speaker", "comment", "synthesis", "out_of_budget", "check"],
     }).notNull(),

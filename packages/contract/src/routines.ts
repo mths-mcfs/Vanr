@@ -58,10 +58,11 @@ export type RoutineTarget =
   | { kind: "dm" }
   | { kind: "file" }
   | {
+      /** The agents at the table of a debate routine made before sectors sat at debates; empty with `sectorIds`. */
       agentIds: string[];
       kind: "debate";
       roundLimit: number;
-      /** Sectors seated at the debate, each arguing from its own policies. */
+      /** Sectors seated at the debate, each arguing from its own official policies. */
       sectorIds?: string[];
     }
   | { kind: "conversation" }
