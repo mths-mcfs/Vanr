@@ -946,6 +946,7 @@ export default {
   "summary.routines.run.sector_authority_lost": "Falhou: quem roda esta rotina não lidera mais o setor dela.",
   "summary.routines.run.sector_context": "Falhou: quem criou a rotina não lê mais o setor do evento.",
   "summary.routines.run.creator_gone": "Falhou: quem roda esta rotina saiu do espaço de trabalho.",
+  "summary.routines.run.debate_sector": "Falhou: quem criou a rotina não lê mais um setor do debate.",
   "summary.routines.run.debate": "Abriu o debate “{title}”.",
   "summary.routines.run.file": "Escreveu o documento “{title}”.",
   "asg.tab.settings": "Configurações",
@@ -1125,6 +1126,18 @@ export default {
   "recur.domain.other": "acontece {type}",
   "recur.where.processNamed": "Inicia o processo {process}",
   "recur.form.process": "Processo",
+  "recur.where.debateSectors": "Como um debate entre setores",
+  "recur.form.debateSectors": "Setores à mesa",
+  "recur.form.debateSectorsHint":
+    "Cada um argumenta pelas próprias políticas oficiais, e o Agente Principal faz a síntese. Só aparecem os seus setores.",
+  "recur.form.debateSectorsNone":
+    "Você ainda não está em nenhum setor. Só um setor de que você faz parte senta à mesa.",
+  "recur.form.debateSectorsFailed": "Não deu para carregar os setores.",
+  "recur.form.debateRounds": "Rodadas de contestação",
+  "recur.form.legacyAgent": "Roda pelo {agent}, o agente com que foi criada.",
+  "error.routine.sector_repeated": "Ponha cada setor uma vez só.",
+  "error.routine.debate_sector_creator":
+    "Quem criou esta rotina precisa fazer parte de todos os setores do debate.",
   "recur.form.processTitle": "O processo que ela inicia",
   "recur.form.processPick": "Escolha um processo",
   "recur.form.processOption": "{name} · {sector} · {status}",

@@ -1,8 +1,10 @@
-// A routine's editor, new or existing: its name, the agent (only one the person may set to work), the instruction,
+// A routine's editor, new or existing: its name, the instruction (it answers through the workspace's Principal
+// Agent, or through the agent an older routine was made with; a sector's process runs with no agent),
 // what makes it run (up to 8 triggers: a schedule in plain words read back by the server with its next run, an
 // email in one of the agent's inboxes, a call to its web address, and any number of events, each with a filter:
 // an issue or a debate, or any domain event the workspace records, such as a Base's row or a process run),
-// where it answers or which process of a sector it starts (with the run's input mapped from what fired it), its
+// where it answers, which process of a sector it starts (with the run's input mapped from what fired it) or which
+// of the person's sectors debate it (the Principal Agent sums the debate up), its
 // limits, how a failure is told and whether each write asks first. A new one is created off
 // unless the person turns it on here. An existing one is saved as a draft (what's published keeps running) or
 // published as its next version, over the version the screen opened.
@@ -38,6 +40,7 @@ import { type Actors, actorValue, useOutcome } from "../issues/shared.tsx";
 import { decimalMark, formatLimit, readLimit } from "../limits.ts";
 import { browserTimezone } from "../time.ts";
 import { type RoutineProcesses, useOfferedProcesses, useRoutineProcesses } from "./processes.ts";
+import { useSeatableSectors } from "./sectors.ts";
 import { DOMAIN_EVENTS, EVENT_TYPE, ROUTINE_EVENTS, useTriggerText } from "./words.ts";
 
 export const ROUTINE_NAME_MAX = 120;
@@ -53,14 +56,20 @@ const SEVERAL = "several";
 /** The domain event select's "type it in" value: never an event type (those have a dot). */
 const CUSTOM = "custom";
 const EVENT_TYPE_MAX = 163;
+/** Sectors at a debate routine's table, and its rounds of challenge (the server's limits). */
+const DEBATE_SECTORS_MAX = 8;
+const DEBATE_ROUNDS = [1, 2, 3, 5, 10] as const;
 
 /** `domain`: an event trigger on a domain event (a Base's row, a process run, a challenged premise). */
 const KINDS = ["schedule", "event", "domain", "email", "webhook"] as const;
 type Kind = (typeof KINDS)[number];
 /** Kinds a routine has at most one of. */
 const SINGLE: readonly Kind[] = ["schedule", "email", "webhook"];
-const TARGETS = ["dm", "channel", "file", "process"] as const;
-/** "kept": a target this form doesn't set up (a debate, a new thread), kept as it is until changed. */
+const TARGETS = ["dm", "channel", "file", "process", "debate"] as const;
+/**
+ * "kept": a target this form doesn't set up (a new thread, a debate between agents made before sectors sat at
+ * debates), kept as it is until changed.
+ */
 type TargetKind = (typeof TARGETS)[number] | "kept";
 
 /** The server's defaults, shown so the person sees what they change. */
@@ -235,22 +244,39 @@ export function RoutineEditor({
   const start: RoutineContent | undefined = routine?.draft ?? routine;
   const startPolicy = start?.policy ?? DEFAULT_POLICY;
   const [name, setName] = useState(start?.name ?? "");
-  const [agentId, setAgentId] = useState(start?.agentId ?? actors.reachable[0]?.id ?? "");
+  // A new routine names no agent: the server gives it the Principal Agent (or none, for a sector's process). An
+  // existing one keeps the agent it was made with.
+  const agentId = start?.agentId ?? null;
+  const agentList = useApiQuery("listAgents", { workspaceId });
+  const principalId = agentList.data?.find((agent) => agent.isPrimary && agent.archivedAt === null)?.id;
   const [prompt, setPrompt] = useState(start?.prompt ?? "");
   const [rows, setRows] = useState<TriggerDraft[]>(() =>
     start === undefined ? [draftOf("schedule")] : start.triggers.map((each) => draftOf(kindOf(each), each)),
   );
   const startTarget = start?.target;
+  const sectorDebate = startTarget?.kind === "debate" && (startTarget.sectorIds?.length ?? 0) > 0;
   const [keptTarget] = useState(() =>
-    startTarget?.kind === "debate" || startTarget?.kind === "conversation" ? startTarget : undefined,
+    (startTarget?.kind === "debate" && !sectorDebate) || startTarget?.kind === "conversation"
+      ? startTarget
+      : undefined,
   );
   const [targetKind, setTargetKind] = useState<TargetKind>(
     keptTarget !== undefined
       ? "kept"
-      : startTarget?.kind === "channel" || startTarget?.kind === "file" || startTarget?.kind === "process"
+      : startTarget?.kind === "channel" ||
+          startTarget?.kind === "file" ||
+          startTarget?.kind === "process" ||
+          startTarget?.kind === "debate"
         ? startTarget.kind
         : "dm",
   );
+  const [debateSectors, setDebateSectors] = useState<string[]>(
+    startTarget?.kind === "debate" ? (startTarget.sectorIds ?? []) : [],
+  );
+  const [debateRounds, setDebateRounds] = useState(
+    startTarget?.kind === "debate" ? startTarget.roundLimit : 1,
+  );
+  const seatable = useSeatableSectors(workspaceId, targetKind === "debate");
   const [processId, setProcessId] = useState(startTarget?.kind === "process" ? startTarget.processId : "");
   const [mapping, setMapping] = useState<MappingRow[]>(() =>
     startTarget?.kind === "process"
@@ -293,16 +319,11 @@ export function RoutineEditor({
   ) as Record<NumberKey, number | undefined>;
   const limitsValid = NUMBERS.every((each) => limits[each.key] !== undefined);
   const [active, setActive] = useState(false);
-  // Whoever sets the workspace up may edit a routine whose agent they can't set to work: it stays listed.
-  const agents =
-    start === undefined ||
-    start.agentId === null ||
-    actors.reachable.some((agent) => agent.id === start.agentId)
-      ? actors.reachable
-      : [
-          ...actors.reachable,
-          { id: start.agentId, name: actors.name({ type: "agent", id: start.agentId }), handle: "" },
-        ];
+  // An older routine made with another agent than the Principal Agent still runs through it: said, not offered.
+  const legacyAgent =
+    agentId !== null && principalId !== undefined && agentId !== principalId ? agentId : null;
+  // The inbox is read as the agent the routine answers through.
+  const mailAgent = agentId ?? principalId ?? "";
   const timezone = browserTimezone();
 
   // One schedule and one inbox at most: their reads belong to that row.
@@ -317,8 +338,8 @@ export function RoutineEditor({
   );
   const mailboxes = useApiQuery(
     "getAgentMail",
-    { workspaceId, agentId },
-    { enabled: emailRow !== undefined && agentId !== "", retry: false },
+    { workspaceId, agentId: mailAgent },
+    { enabled: emailRow !== undefined && mailAgent !== "", retry: false },
   );
   const readable = (mailboxes.data ?? []).filter((box) => box.level !== "none");
 
@@ -413,16 +434,21 @@ export function RoutineEditor({
               processId,
               inputMapping: Object.fromEntries(filled.map((row) => [row.field.trim(), row.path.trim()])),
             }
-        : targetKind === "kept"
-          ? keptTarget
-          : { kind: targetKind };
+        : targetKind === "debate"
+          ? debateSectors.length === 0
+            ? undefined
+            : { kind: "debate", agentIds: [], sectorIds: debateSectors, roundLimit: debateRounds }
+          : targetKind === "kept"
+            ? keptTarget
+            : { kind: targetKind };
   const noTool = targetKind === "file" || targetKind === "process" || target?.kind === "debate";
   const content = () =>
     triggers === undefined || target === undefined
       ? undefined
       : {
           name: name.trim(),
-          agentId,
+          // A sector's process runs with no agent; anything else keeps its agent, or gets the Principal Agent.
+          agentId: target.kind === "process" ? null : agentId,
           prompt: prompt.trim(),
           triggers,
           target,
@@ -482,7 +508,6 @@ export function RoutineEditor({
   const sector = moves ? { sectorId: started.sectorId } : {};
   const ready =
     name.trim() !== "" &&
-    agentId !== "" &&
     prompt.trim() !== "" &&
     triggers !== undefined &&
     target !== undefined &&
@@ -666,22 +691,12 @@ export function RoutineEditor({
                 onChange={(changed) => setName(changed.target.value)}
               />
             </Field>
-            <Field label={t("recur.form.agent")}>
-              <Select
-                value={agentId}
-                onValueChange={(value) => {
-                  setAgentId(value);
-                  setRows(rows.map((row) => (row.kind === "email" ? { ...row, accountId: "" } : row)));
-                }}
-              >
-                {agents.map((agent) => (
-                  <SelectItem key={agent.id} value={agent.id}>
-                    {agent.name}
-                  </SelectItem>
-                ))}
-              </Select>
-            </Field>
           </div>
+          {legacyAgent !== null && targetKind !== "process" && (
+            <p className="work-triggers__hint">
+              {t("recur.form.legacyAgent", { agent: actors.name({ type: "agent", id: legacyAgent }) })}
+            </p>
+          )}
           <Field label={t("recur.form.instruction")} hint={t("recur.form.instructionHint")} required>
             <Textarea
               rows={4}
@@ -814,7 +829,9 @@ export function RoutineEditor({
                       ? t("recur.form.channel")
                       : each === "process"
                         ? t("recur.form.process")
-                        : t(`recur.where.${each}`)}
+                        : each === "debate"
+                          ? t("recur.where.debateSectors")
+                          : t(`recur.where.${each}`)}
                   </SelectItem>
                 ))}
               </Select>
@@ -831,6 +848,69 @@ export function RoutineEditor({
               </Field>
             )}
           </div>
+          {targetKind === "debate" && (
+            <fieldset className="work-triggers">
+              <legend className="work-subhead">{t("recur.form.debateSectors")}</legend>
+              <p className="work-triggers__hint">{t("recur.form.debateSectorsHint")}</p>
+              {seatable.status === "loading" ? (
+                <p className="work-triggers__hint" role="status">
+                  {common("state.loading")}
+                </p>
+              ) : seatable.status === "failed" ? (
+                <Callout
+                  tone="danger"
+                  actions={
+                    <Button size="sm" onClick={seatable.retry}>
+                      {common("action.retry")}
+                    </Button>
+                  }
+                >
+                  {t("recur.form.debateSectorsFailed")}
+                </Callout>
+              ) : seatable.list.length === 0 && debateSectors.length === 0 ? (
+                <p className="work-triggers__hint">{t("recur.form.debateSectorsNone")}</p>
+              ) : (
+                [
+                  ...seatable.list,
+                  // A sector already at the table stays shown, even one this person can't seat (to take it off).
+                  ...debateSectors
+                    .filter((id) => !seatable.list.some((sector) => sector.id === id))
+                    .map((id) => ({ id, name: seatable.name(id) ?? t("someone") })),
+                ].map((sector) => {
+                  const picked = debateSectors.includes(sector.id);
+                  return (
+                    <Checkbox
+                      key={sector.id}
+                      label={sector.name}
+                      checked={picked}
+                      disabled={!picked && debateSectors.length >= DEBATE_SECTORS_MAX}
+                      onCheckedChange={(on) =>
+                        setDebateSectors(
+                          on === true
+                            ? [...debateSectors.filter((id) => id !== sector.id), sector.id]
+                            : debateSectors.filter((id) => id !== sector.id),
+                        )
+                      }
+                    />
+                  );
+                })
+              )}
+              <Field label={t("recur.form.debateRounds")}>
+                <Select
+                  value={String(debateRounds)}
+                  onValueChange={(value) => setDebateRounds(Number(value) || 1)}
+                >
+                  {[...new Set([...DEBATE_ROUNDS, debateRounds])]
+                    .sort((a, b) => a - b)
+                    .map((count) => (
+                      <SelectItem key={count} value={String(count)}>
+                        {String(count)}
+                      </SelectItem>
+                    ))}
+                </Select>
+              </Field>
+            </fieldset>
+          )}
           {targetKind === "process" && (
             <ProcessFields
               processes={processes}

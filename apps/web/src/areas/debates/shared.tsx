@@ -17,12 +17,13 @@ import { useCallback, useMemo, useRef } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useSession } from "../../session/react.tsx";
+import { useSectorRoles } from "../wiki/page/Governance.tsx";
 
 /** The server's own limits on opening a debate: the form stops at them instead of being refused. */
 export const QUESTION_MAX = 200;
 export const GOAL_MAX = 4_000;
-export const AGENTS_MAX = 8;
-/** Seats at the table, agents and people together. */
+export const SECTORS_MAX = 8;
+/** Seats at the table, sectors and people together. */
 export const SEATS_MAX = 20;
 export const OPTION_MAX = 200;
 export const OPTIONS_MIN = 2;
@@ -36,14 +37,14 @@ export const isFinished = (debate: Pick<Debate, "status">) =>
   debate.status === "done" || debate.status === "canceled";
 
 export type Directory = {
-  /** A person's or an agent's name; "Someone" while unknown (a sector seat, until sectors are listed here). */
+  /** A person's, an agent's or a sector's name; "Someone" while unknown. */
   name: (actor: ActorRef | DebateSpeaker) => string;
   people: readonly { id: string; name: string }[];
-  /** The agents the signed-in person can seat: live and reachable by them. */
-  seatable: readonly { id: string; name: string }[];
+  /** The sectors the signed-in person can seat: live, and theirs (an admin, any). */
+  sectors: readonly { id: string; name: string }[];
   /** Each list's state: loading, failed (with its error) or there. */
   peopleState: ListState;
-  agentsState: ListState;
+  sectorsState: ListState;
   retry: () => void;
 };
 
@@ -54,35 +55,52 @@ function listState(query: { data: unknown; isError: boolean; error: unknown }): 
   return query.isError ? { status: "failed", error: query.error } : { status: "loading" };
 }
 
-/** The workspace's people and agents by name, and the agents a person can bring to a table. */
+/**
+ * The workspace's people, agents and sectors by name, and the sectors a person can bring to a table: the server
+ * seats only a sector the person reads (an admin, or one of its members), so only those are offered.
+ */
 export function useDirectory(workspaceId: string): Directory {
   const t = useMessages("debates");
+  const me = useMe(workspaceId);
+  const admin = can(me.role, "configure");
   const peopleQuery = useApiQuery("listMembers", { workspaceId });
   const agentsQuery = useApiQuery("listAgents", { workspaceId });
+  // Archived ones too: an old debate still names the sectors that sat at it.
+  const sectorsQuery = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
+  const live = useMemo(
+    () => (sectorsQuery.data ?? []).filter((sector) => sector.archivedAt === null),
+    [sectorsQuery.data],
+  );
+  const liveIds = useMemo(() => live.map((sector) => sector.id), [live]);
+  const roles = useSectorRoles(workspaceId, liveIds, me.id || undefined, !admin && sectorsQuery.isSuccess);
   return useMemo(() => {
     const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name);
     const people = (peopleQuery.data ?? []).map((m) => ({ id: m.userId, name: m.name })).sort(byName);
-    // An archived agent, or one on someone else's personal plan, is refused at the table: neither is offered.
-    const seatable = (agentsQuery.data ?? [])
-      .filter((agent) => agent.archivedAt === null && agent.reachable)
-      .map((agent) => ({ id: agent.id, name: agent.name }))
+    const sectors = live
+      .filter((sector) => admin || roles?.has(sector.id))
+      .map((sector) => ({ id: sector.id, name: sector.name }))
       .sort(byName);
     const names = new Map<string, string>([
       ...people.map((p) => [`person:${p.id}`, p.name] as const),
       ...(agentsQuery.data ?? []).map((a) => [`agent:${a.id}`, a.name] as const),
+      ...(sectorsQuery.data ?? []).map((sector) => [`sector:${sector.id}`, sector.name] as const),
     ]);
+    const sectorsState =
+      sectorsQuery.data !== undefined && !admin && roles === undefined
+        ? ({ status: "loading" } as const)
+        : listState(sectorsQuery);
     return {
       name: (actor) => names.get(`${actor.type}:${actor.id}`) ?? t("someone"),
       people,
-      seatable,
+      sectors,
       peopleState: listState(peopleQuery),
-      agentsState: listState(agentsQuery),
+      sectorsState,
       retry: () => {
         if (peopleQuery.data === undefined) void peopleQuery.refetch();
-        if (agentsQuery.data === undefined) void agentsQuery.refetch();
+        if (sectorsQuery.data === undefined) void sectorsQuery.refetch();
       },
     };
-  }, [peopleQuery, agentsQuery, t]);
+  }, [peopleQuery, agentsQuery, sectorsQuery, live, roles, admin, t]);
 }
 
 /** The signed-in person and their role in this workspace. */

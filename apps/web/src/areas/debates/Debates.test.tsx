@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { can } from "@vanr/contract";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
+import { FakeSectors } from "../sectors/fake-sectors.test.ts";
 import { optionsFit, optionsOf } from "./NewDebate.tsx";
 import { usdText } from "./shared.tsx";
 
@@ -8,6 +10,23 @@ const WORKSPACE = "workspace_birchwood";
 const LIST = `/workspace/${WORKSPACE}/debates`;
 
 const article = (name: string) => screen.queryByRole("article", { name });
+
+/**
+ * A fake server with the workspace's sectors (Print, which Íris leads and Jonas is in; Support, paused; Shipping;
+ * Wholesale, archived) and the server's rule on who seats one: an admin any, anyone else only their own.
+ */
+function withSectors(server = newServer()) {
+  const sectors = new FakeSectors(server);
+  server.debates.sectorReader = (userId, role, sectorId) =>
+    can(role, "configure") || sectors.members.some((m) => m.sectorId === sectorId && m.userId === userId);
+  return { server, sectors };
+}
+
+/** Reads everything again, as a socket event would. */
+const refresh = (app: Awaited<ReturnType<typeof renderApp>>) =>
+  act(async () => {
+    await app.runtime.queryClient.invalidateQueries();
+  });
 
 describe("the debates", () => {
   test("what needs the person and what is being argued come first, and are not listed again", async () => {
@@ -170,20 +189,23 @@ describe("the debates", () => {
 });
 
 describe("starting a debate", () => {
-  test("two agents and a person, in the order picked, then the debate's page", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
+  test("two sectors and a person, in the order picked, then the debate's page", async () => {
+    const { server } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    expect(dialog.getByText("Pick an agent to see what this can cost.")).toBeDefined();
+    expect(dialog.getByText("Pick a sector to see what this can cost.")).toBeDefined();
+    // No agent is offered: sectors sit at the table, and the Principal Agent sums it up.
+    expect(dialog.queryByRole("checkbox", { name: "Scout" }) === null).toBe(true);
     await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Do we print on recycled paper?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Tally" }));
-    await app.user.click(dialog.getByRole("checkbox", { name: "Scout" }));
-    expect(dialog.getByRole("checkbox", { name: "1. Tally" })).toBeDefined();
-    expect(dialog.getByRole("checkbox", { name: "2. Scout" })).toBeDefined();
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Shipping" }));
+    await app.user.click(dialog.getByRole("checkbox", { name: "Print" }));
+    expect(dialog.getByRole("checkbox", { name: "1. Shipping" })).toBeDefined();
+    expect(dialog.getByRole("checkbox", { name: "2. Print" })).toBeDefined();
     await app.user.click(dialog.getByRole("checkbox", { name: "Íris Valença" }));
     expect(dialog.getByRole("checkbox", { name: "3. Íris Valença" })).toBeDefined();
     await chooseOption(app, dialog.getByRole("combobox", { name: "Rounds of challenge" }), "2 rounds");
-    // The owner sees the ceiling in dollars: 2 agents × 3 rounds + the synthesis.
+    // The owner sees the ceiling in dollars: 2 sectors × 3 rounds + the synthesis.
     expect(await dialog.findByText("At most 7 model calls, up to $0.2975")).toBeDefined();
     await app.user.click(dialog.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
@@ -192,97 +214,83 @@ describe("starting a debate", () => {
     // A blank goal is the question.
     expect(made?.goal).toBe("Do we print on recycled paper?");
     expect(made?.roundLimit).toBe(2);
+    expect(made?.agentIds).toEqual([]);
+    expect(made?.sectorIds).toEqual(["sec_shipping", "sec_print"]);
     expect(made?.speakers).toEqual([
-      { type: "agent", id: "agt_tally" },
-      { type: "agent", id: "agt_scout" },
+      { type: "sector", id: "sec_shipping" },
+      { type: "sector", id: "sec_print" },
       { type: "person", id: "usr_iris" },
     ]);
     expect(made?.userIds).toEqual(["usr_iris"]);
+    // The page shows each sector at the table by name.
+    const table = within(await screen.findByRole("list", { name: "At the table" }));
+    expect(table.getByText(/Shipping/)).toBeDefined();
+    expect(table.getByText(/Print/)).toBeDefined();
   });
 
-  test("an agent that leaves the list while the form is open no longer counts", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
+  test("a sector archived while the form is open no longer counts", async () => {
+    const { server, sectors } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
     await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
-    await app.user.click(dialog.getByRole("checkbox", { name: "Tally" }));
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
+    await app.user.click(dialog.getByRole("checkbox", { name: "Shipping" }));
     expect(await dialog.findByText("At most 5 model calls, up to $0.2125")).toBeDefined();
-    const tally = app.server.agents.find((agent) => agent.id === "agt_tally");
-    if (tally === undefined) throw new Error("the seed has no Tally");
-    tally.archivedAt = "2026-11-14T12:00:00.000Z";
-    await act(async () =>
-      app.server.emit(WORKSPACE, {
-        type: "budget.cap_reached",
-        agentId: "agt_tally",
-        spentUsd: null,
-        budgetUsd: null,
-      }),
-    );
-    await waitFor(() => expect(dialog.queryByRole("checkbox", { name: /Tally/ }) === null).toBe(true));
-    expect(dialog.getByText("Tally is no longer available and was taken off the table.")).toBeDefined();
-    // Only Scout is left at the table: the ceiling and what is sent drop Tally.
+    const shipping = sectors.sectors.find((sector) => sector.id === "sec_shipping");
+    if (shipping === undefined) throw new Error("the seed has no Shipping");
+    shipping.archivedAt = "2026-11-14T12:00:00.000Z";
+    await refresh(app);
+    await waitFor(() => expect(dialog.queryByRole("checkbox", { name: /Shipping/ }) === null).toBe(true));
+    expect(dialog.getByText("Shipping is no longer available and was taken off the table.")).toBeDefined();
+    // Only Print is left at the table: the ceiling and what is sent drop Shipping.
     expect(await dialog.findByText("At most 3 model calls, up to $0.1275")).toBeDefined();
-    // Tally coming back doesn't bring the pick back: it stays off the table until picked again.
-    tally.archivedAt = null;
-    await act(async () =>
-      app.server.emit(WORKSPACE, {
-        type: "budget.cap_reached",
-        agentId: "agt_tally",
-        spentUsd: null,
-        budgetUsd: null,
-      }),
-    );
-    const back = await dialog.findByRole("checkbox", { name: "Tally" });
+    // Shipping coming back doesn't bring the pick back: it stays off the table until picked again.
+    shipping.archivedAt = null;
+    await refresh(app);
+    const back = await dialog.findByRole("checkbox", { name: "Shipping" });
     expect(back.getAttribute("aria-checked")).toBe("false");
-    expect(dialog.getByRole("checkbox", { name: "1. Scout" })).toBeDefined();
+    expect(dialog.getByRole("checkbox", { name: "1. Print" })).toBeDefined();
     await app.user.click(dialog.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
-    expect(app.server.debates.debates.at(-1)?.agentIds).toEqual(["agt_scout"]);
+    expect(app.server.debates.debates.at(-1)?.sectorIds).toEqual(["sec_print"]);
   });
 
   test("a pick that left the lists comes back unpicked, so the table never goes over", async () => {
-    const server = newServer();
-    const base = server.agents.find((agent) => agent.id === "agt_scout");
-    if (base === undefined) throw new Error("the seed has no Scout");
-    const names = ["Ash", "Birch", "Cedar", "Dogwood", "Elm", "Fir", "Gum"];
+    const { server, sectors } = withSectors();
+    const base = sectors.sectors.find((sector) => sector.id === "sec_shipping");
+    if (base === undefined) throw new Error("the seed has no Shipping");
+    const names = ["Ash", "Birch", "Cedar", "Dogwood", "Elm", "Fir"];
     for (const name of names)
-      server.agents.push({ ...base, id: `agt_${name.toLowerCase()}`, name, handle: name.toLowerCase() });
+      sectors.sectors.push({ ...base, id: `sec_${name.toLowerCase()}`, name, slug: name.toLowerCase() });
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
     await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which tree?");
-    for (const name of ["Scout", ...names])
+    for (const name of ["Shipping", "Print", ...names])
       await app.user.click(await dialog.findByRole("checkbox", { name }));
-    const refresh = () =>
-      act(async () =>
-        app.server.emit(WORKSPACE, {
-          type: "budget.cap_reached",
-          agentId: "agt_scout",
-          spentUsd: null,
-          budgetUsd: null,
-        }),
-      );
-    // Scout leaves while the form is open, and an eighth agent takes its place.
+    // Shipping leaves while the form is open, and a ninth sector takes its place.
     base.archivedAt = "2026-11-14T12:00:00.000Z";
-    await refresh();
-    await waitFor(() => expect(dialog.queryByRole("checkbox", { name: /Scout/ }) === null).toBe(true));
-    await app.user.click(dialog.getByRole("checkbox", { name: "Ledger" }));
+    await refresh(app);
+    await waitFor(() => expect(dialog.queryByRole("checkbox", { name: /Shipping/ }) === null).toBe(true));
+    await app.user.click(dialog.getByRole("checkbox", { name: "Support" }));
     expect(dialog.getByRole("button", { name: "Start" }).hasAttribute("disabled")).toBe(false);
-    // Scout comes back, but not picked: it left the table and stays off it, so the table stays at eight.
+    // Shipping comes back, but not picked: it left the table and stays off it, so the table stays at eight.
     base.archivedAt = null;
-    await refresh();
-    const back = await dialog.findByRole("checkbox", { name: "Scout" });
+    await refresh(app);
+    const back = await dialog.findByRole("checkbox", { name: "Shipping" });
     expect(back.getAttribute("aria-checked")).toBe("false");
+    expect(back.hasAttribute("disabled")).toBe(true);
     expect(dialog.getByRole("button", { name: "Start" }).hasAttribute("disabled")).toBe(false);
   });
 
   test("a person removed from the workspace leaves the table, and the order closes up", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
+    const { server } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
     await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
     await app.user.click(await dialog.findByRole("checkbox", { name: /Íris/ }));
     await app.user.click(await dialog.findByRole("checkbox", { name: /Tomás/ }));
     expect(dialog.getByRole("checkbox", { name: "3. Tomás Eriksen" })).toBeDefined();
@@ -290,9 +298,7 @@ describe("starting a debate", () => {
       (m) => m.workspaceId === WORKSPACE && m.userId === "usr_iris",
     );
     app.server.state.members.splice(at, 1);
-    await act(async () => {
-      await app.runtime.queryClient.invalidateQueries();
-    });
+    await refresh(app);
     await waitFor(() => expect(dialog.queryByRole("checkbox", { name: /Íris/ }) === null).toBe(true));
     expect(dialog.getByRole("checkbox", { name: "2. Tomás Eriksen" })).toBeDefined();
     expect(
@@ -303,27 +309,32 @@ describe("starting a debate", () => {
     const made = app.server.debates.debates.at(-1);
     expect(made?.userIds).toEqual(["usr_tomas"]);
     expect(made?.speakers).toEqual([
-      { type: "agent", id: "agt_scout" },
+      { type: "sector", id: "sec_print" },
       { type: "person", id: "usr_tomas" },
     ]);
   });
 
-  test("a member sees how many calls it can take, never the money", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_iris" });
+  test("a member is offered only their own sectors and sees how many calls it can take, never the money", async () => {
+    const { server } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_iris", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
+    // Íris leads Print: Shipping and Support aren't hers to seat.
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
+    expect(dialog.queryByRole("checkbox", { name: "Shipping" }) === null).toBe(true);
+    expect(dialog.queryByRole("checkbox", { name: "Support" }) === null).toBe(true);
     expect(await dialog.findByText("At most 3 model calls")).toBeDefined();
     expect(dialog.queryByText(/\$/) === null).toBe(true);
   });
 
   test("wrong answers, cap and deadline hold the form, and say why", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
+    const { server } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
     const start = dialog.getByRole("button", { name: "Start" });
     await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
     expect(start.hasAttribute("disabled")).toBe(false);
 
     await app.user.type(dialog.getByRole("textbox", { name: "Possible answers" }), "Laser\n Laser \n");
@@ -346,30 +357,26 @@ describe("starting a debate", () => {
   });
 
   test("a refused start stays in the form with the server's reason", async () => {
-    const server = newServer();
-    // Scout runs on Jonas's personal plan: only Jonas can seat it.
-    server.debates.planOwners.set("agt_scout", "usr_jonas");
+    const { server } = withSectors();
+    server.force("createDebate", { kind: "error", status: 400, code: "debate.sector_repeated" }, 1);
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
     await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
     await app.user.click(dialog.getByRole("button", { name: "Start" }));
-    expect(
-      await dialog.findByText(
-        "One of these agents runs on someone else's personal plan and can't join your debate.",
-      ),
-    ).toBeDefined();
+    expect(await dialog.findByText("Seat each sector once.")).toBeDefined();
     expect(dialog.getByRole("textbox", { name: /^Question/ })).toBeDefined();
     expect(server.debates.debates.some((row) => row.title === "Which printer first?")).toBe(false);
   });
 
   test("two clicks on Start before the screen redraws open one debate", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
+    const { server } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
     await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
     const start = dialog.getByRole("button", { name: "Start" });
     // Both in the same tick: the button's pending state has not reached the screen yet.
     await act(async () => {
@@ -380,25 +387,29 @@ describe("starting a debate", () => {
     expect(app.server.calls.filter((call) => call.method === "createDebate").length).toBe(1);
   });
 
-  test("no agent to seat: the form says why, and archived agents are never offered", async () => {
-    const server = newServer();
-    for (const agent of server.agents) agent.archivedAt = "2026-11-01T00:00:00.000Z";
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+  test("no sector to seat: the form says why, and archived sectors are never offered", async () => {
+    const { server } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_tomas", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    expect(await dialog.findByText(/No agent can join a debate you start/)).toBeDefined();
-    expect(dialog.queryByRole("checkbox", { name: "Scout" }) === null).toBe(true);
+    expect(await dialog.findByText(/You aren't in any sector yet/)).toBeDefined();
+    app.unmount();
+    await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
+    const admin = within(await screen.findByRole("dialog", { name: "Start a debate" }));
+    expect(await admin.findByRole("checkbox", { name: "Print" })).toBeDefined();
+    expect(admin.queryByRole("checkbox", { name: "Wholesale" }) === null).toBe(true);
   });
 
-  test("the agents that did not load say so and load on retry", async () => {
-    const server = newServer();
-    server.force("listAgents", { kind: "error", status: 503, code: "unavailable" }, 4);
+  test("the sectors that did not load say so and load on retry", async () => {
+    const { server } = withSectors();
+    server.force("listSectors", { kind: "error", status: 503, code: "unavailable" }, 4);
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    expect(await dialog.findByText("The agents could not be loaded")).toBeDefined();
+    expect(await dialog.findByText("The sectors could not be loaded")).toBeDefined();
     await app.user.click(dialog.getAllByRole("button", { name: "Retry" })[0] as HTMLElement);
-    expect(await dialog.findByRole("checkbox", { name: "Scout" })).toBeDefined();
+    expect(await dialog.findByRole("checkbox", { name: "Print" })).toBeDefined();
   });
 
   test("money the server leaves out is never shown as zero", () => {
@@ -421,44 +432,45 @@ describe("starting a debate", () => {
   });
 
   test("a new table's cost never shows the last table's figure while it loads", async () => {
-    const server = newServer();
+    const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
     expect(await dialog.findByText("At most 3 model calls, up to $0.1275")).toBeDefined();
     const held = server.hold("estimateDebate");
-    await app.user.click(dialog.getByRole("checkbox", { name: "Tally" }));
+    await app.user.click(dialog.getByRole("checkbox", { name: "Shipping" }));
     expect(await dialog.findByText("Working out the cost…")).toBeDefined();
     expect(dialog.queryByText("At most 3 model calls, up to $0.1275") === null).toBe(true);
     held.release();
     expect(await dialog.findByText("At most 5 model calls, up to $0.2125")).toBeDefined();
   });
 
-  test("roles and the calibrated style go with the start, and a table with no agent debating can't start", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
+  test("roles and the calibrated style go with the start, and a table with no sector debating can't start", async () => {
+    const { server } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
     expect(dialog.getByText("Pick who sits at the table first.")).toBeDefined();
     await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
-    await app.user.click(dialog.getByRole("checkbox", { name: "Tally" }));
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
+    await app.user.click(dialog.getByRole("checkbox", { name: "Shipping" }));
     const start = dialog.getByRole("button", { name: "Start" });
 
-    await chooseOption(app, dialog.getByRole("combobox", { name: "Scout" }), "Devil's advocate");
-    await chooseOption(app, dialog.getByRole("combobox", { name: "Tally" }), "Checker");
-    expect(dialog.getByRole("alert").textContent).toBe("Keep at least one agent as a debater.");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Print" }), "Devil's advocate");
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Shipping" }), "Devil's advocate");
+    expect(dialog.getByRole("alert").textContent).toBe("Keep at least one sector as a debater.");
     expect(start.hasAttribute("disabled")).toBe(true);
 
-    await chooseOption(app, dialog.getByRole("combobox", { name: "Tally" }), "Debater");
-    expect(dialog.queryByText("Keep at least one agent as a debater.") === null).toBe(true);
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Shipping" }), "Debater");
+    expect(dialog.queryByText("Keep at least one sector as a debater.") === null).toBe(true);
     await chooseOption(app, dialog.getByRole("combobox", { name: "How they argue" }), "Calibrated");
     await app.user.click(start);
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
     const call = app.server.calls.filter((each) => each.method === "createDebate").at(-1);
     expect(call?.params).toMatchObject({
       style: "calibrated",
-      roles: [{ speaker: { type: "agent", id: "agt_scout" }, role: "devil" }],
+      roles: [{ speaker: { type: "sector", id: "sec_print" }, role: "devil" }],
     });
   });
 });

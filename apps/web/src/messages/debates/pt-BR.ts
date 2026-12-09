@@ -76,20 +76,21 @@ export default {
   "start.options.hint": "Uma por linha, de 2 a 8. Em branco, vale qualquer resposta.",
   "start.options.bad": "Dê de 2 a 8 respostas diferentes, com até 200 caracteres cada, ou nenhuma.",
   "start.cap": "Teto de gasto (%)",
-  "start.cap.hint": "Parte do orçamento mensal do agente mais barato da mesa, de 0,1 a 100.",
+  "start.cap.hint": "Parte do orçamento mensal do setor mais barato da mesa, de 0,1 a 100.",
   "start.cap.bad": "Use um número de 0,1 a 100.",
-  "start.agents": "Agentes à mesa",
-  "start.agents.hint": "Escolha de 1 a 8. Eles falam na ordem em que você escolher.",
-  "start.agents.none":
-    "Nenhum agente pode entrar num debate aberto por você. Agentes arquivados, ou que rodam no plano pessoal de outra pessoa, não sentam à sua mesa.",
-  "start.agents.failed": "Não deu para carregar os agentes",
+  "start.sectors": "Setores à mesa",
+  "start.sectors.hint":
+    "Escolha de 1 a 8 dos seus setores. Cada um argumenta pelas próprias políticas oficiais, na ordem em que você escolher, e o Agente Principal faz a síntese.",
+  "start.sectors.none":
+    "Você ainda não está em nenhum setor. Só um setor de que você faz parte senta à sua mesa.",
+  "start.sectors.failed": "Não deu para carregar os setores",
   "start.people": "Pessoas à mesa",
   "start.people.hint":
-    "Respondem depois dos agentes, na ordem em que você escolher. Até 20 lugares no total.",
+    "Respondem depois dos setores, na ordem em que você escolher. Até 20 lugares no total.",
   "start.people.failed": "Não deu para carregar os membros",
   "start.seat": "{order}. {name}",
   "start.you": "{name} (você)",
-  "start.estimate.pick": "Escolha um agente para ver quanto isso pode custar.",
+  "start.estimate.pick": "Escolha um setor para ver quanto isso pode custar.",
   "start.estimate.calls": {
     one: "No máximo {count} chamada ao modelo",
     other: "No máximo {count} chamadas ao modelo",
@@ -117,7 +118,7 @@ export default {
   "page.fromRoutine": "Aberto por uma rotina",
   "page.inChannel": "Em #{channel}",
   "page.blind":
-    "Enquanto o debate corre, os agentes falam sob uma letra. Quem disse o quê aparece quando ele termina.",
+    "Enquanto o debate corre, setores e agentes falam sob uma letra. Quem disse o quê aparece quando ele termina.",
   "page.sealed": {
     one: "{count} resposta está lacrada até todos desta rodada responderem.",
     other: "{count} respostas estão lacradas até todos desta rodada responderem.",
@@ -223,10 +224,9 @@ export default {
   "start.style.hint":
     "O calibrado dá a cada agente um ponto de partida diferente e pesa as posições pelo histórico de cada agente.",
   "start.roles": "Papéis",
-  "start.roles.hint":
-    "O advogado do diabo argumenta contra a resposta que lidera e não vota. O verificador confere a evidência nas páginas abertas da wiki depois de cada rodada e não vota.",
+  "start.roles.hint": "O advogado do diabo argumenta contra a resposta que lidera e não vota.",
   "start.roles.none": "Escolha primeiro quem senta à mesa.",
-  "start.roles.noDebater": "Mantenha pelo menos um agente debatendo.",
+  "start.roles.noDebater": "Mantenha pelo menos um setor debatendo.",
   "role.debater": "Debatedor",
   "role.devil": "Advogado do diabo",
   "role.checker": "Verificador",
@@ -324,7 +324,9 @@ export default {
   "error.debate.destination_changed": "A proposta mudou. Revise de novo.",
   "error.debate.too_many_destinations": "Este debate já tem propostas demais.",
   "error.debate.empty_answer": "Escreva uma resposta.",
-  "error.debate.no_debaters": "Mantenha pelo menos um agente debatendo.",
+  "error.debate.no_debaters": "Mantenha pelo menos um setor ou agente debatendo.",
+  "error.debate.no_seats": "Ponha pelo menos um setor à mesa.",
+  "error.debate.sector_repeated": "Ponha cada setor uma vez só.",
   "error.debate.role_held":
     "Enquanto um agente tiver papel, nenhum agente sai da mesa até o debate terminar.",
   "error.debate.role_repeated": "Dê um papel só a cada participante.",

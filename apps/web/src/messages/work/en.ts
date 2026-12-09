@@ -949,6 +949,8 @@ export default {
   "summary.routines.run.sector_context":
     "Failed: who created the routine no longer reads the event's sector.",
   "summary.routines.run.creator_gone": "Failed: who runs this routine left the workspace.",
+  "summary.routines.run.debate_sector":
+    "Failed: who created the routine no longer reads a sector at its debate.",
   "summary.routines.run.debate": "Opened the debate “{title}”.",
   "summary.routines.run.file": "Wrote the document “{title}”.",
   "asg.tab.settings": "Settings",
@@ -1126,6 +1128,18 @@ export default {
   "recur.domain.other": "{type} happens",
   "recur.where.processNamed": "Starts the process {process}",
   "recur.form.process": "Process",
+  "recur.where.debateSectors": "As a debate between sectors",
+  "recur.form.debateSectors": "Sectors at the table",
+  "recur.form.debateSectorsHint":
+    "Each argues from its own official policies, and the Principal Agent sums it up. Only your sectors are offered.",
+  "recur.form.debateSectorsNone":
+    "You aren't in any sector yet. Only a sector you belong to can sit at the table.",
+  "recur.form.debateSectorsFailed": "The sectors could not be loaded.",
+  "recur.form.debateRounds": "Rounds of challenge",
+  "recur.form.legacyAgent": "Runs through {agent}, the agent it was made with.",
+  "error.routine.sector_repeated": "Seat each sector once.",
+  "error.routine.debate_sector_creator":
+    "Who created this routine must belong to every sector at its debate.",
   "recur.form.processTitle": "The process it starts",
   "recur.form.processPick": "Pick a process",
   "recur.form.processOption": "{name} · {sector} · {status}",

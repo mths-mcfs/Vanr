@@ -1002,8 +1002,13 @@ export class FakeWork {
         }),
       ),
       createRoutine: within((scope, params) => {
-        const agentId = text(params.agentId) ?? "";
-        if (talks(scope, agentId) === undefined)
+        // As the server: a sector's process runs with no agent, anything else with none gets the Principal Agent.
+        const target = params.target as T.RoutineTarget;
+        const principal = this.host
+          .agents(scope.workspaceId, scope.user.id)
+          .find((agent) => agent.isPrimary === true && agent.archivedAt === null)?.id;
+        const agentId = text(params.agentId) ?? (target.kind === "process" ? null : (principal ?? ""));
+        if (agentId !== null && talks(scope, agentId) === undefined)
           return fail(403, "forbidden", "You can't talk to this agent");
         const triggers = (params.triggers as T.RoutineTrigger[] | undefined) ?? [
           params.trigger as T.RoutineTrigger,
@@ -1017,11 +1022,11 @@ export class FakeWork {
           prompt: text(params.prompt) ?? "",
           trigger,
           triggers,
-          target: params.target as T.RoutineTarget,
+          target,
           active: params.active === true,
           ...(params.policy !== undefined && { policy: params.policy as T.RoutinePolicy }),
           ...(triggers.some((each) => each.kind === "webhook") && {
-            webhookUrl: `https://vanr.test/api/v1/hooks/routines/${agentId}`,
+            webhookUrl: `https://vanr.test/api/v1/hooks/routines/${agentId ?? "process"}`,
           }),
         });
         this.routines.push(routine);

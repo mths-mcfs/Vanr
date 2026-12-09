@@ -90,6 +90,7 @@ export function useTargetText(): (
         ? t("recur.where.channelHidden")
         : t("recur.where.channel", { channel: name });
     }
+    if (target.kind === "debate" && target.sectorIds?.length) return t("recur.where.debateSectors");
     return t(`recur.where.${target.kind}`);
   };
 }

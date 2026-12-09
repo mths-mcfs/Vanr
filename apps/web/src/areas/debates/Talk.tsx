@@ -8,6 +8,7 @@ import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useSpeaker } from "./Positions.tsx";
+import { SectorMark } from "./parts.tsx";
 import {
   type Directory,
   debateKeys,
@@ -79,6 +80,7 @@ function Face({ post, directory }: { post: DebatePost; directory: Directory }) {
       </span>
     );
   const name = directory.name(post.author);
+  if (post.author.type === "sector") return <SectorMark />;
   return post.author.type === "agent" ? (
     <AgentSigil agentId={post.author.id} name={name} aria-hidden="true" />
   ) : (
