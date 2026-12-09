@@ -524,8 +524,9 @@
     color: var(--vr-fg-subtle);
   }
 
+  /* The browser's own clear button paints a color of its own; Escape clears the field. */
   .files-search__input::-webkit-search-cancel-button {
-    cursor: pointer;
+    appearance: none;
   }
 
   .files-search__operator {
