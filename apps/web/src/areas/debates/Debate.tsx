@@ -101,7 +101,7 @@ function DebateView({ workspaceId, debateId }: { workspaceId: string; debateId: 
 
   if (gone) {
     return (
-      <Screen>
+      <Screen className="debates">
         <h1 className="vr-visually-hidden">{shell("route.debate")}</h1>
         <EmptyState
           title={t("page.missing.title")}

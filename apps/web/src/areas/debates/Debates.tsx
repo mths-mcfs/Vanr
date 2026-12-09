@@ -96,7 +96,7 @@ function DebateList({
   const all = list.data;
   if (all.length === 0)
     return (
-      <Screen>
+      <Screen className="debates">
         <EmptyState title={t("list.empty")} action={start} />
       </Screen>
     );
