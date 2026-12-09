@@ -251,7 +251,7 @@
   .usage-note {
     margin: var(--vr-space-3) 4px 0;
     font-size: 0.8125rem;
-    line-height: 1.25rem;
+    line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
   }
 

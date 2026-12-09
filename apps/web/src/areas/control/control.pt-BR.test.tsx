@@ -136,7 +136,7 @@ test("the usage section, in Portuguese", async () => {
   expect(await within(month).findByText("de US$ 60,00")).toBeDefined();
   expect(within(month).getByText(/^Orçamento de /)).toBeDefined();
   const scout = within(await screen.findByRole("list", { name: "Gasto neste mês" })).getByRole("listitem");
-  expect(scout.textContent).toContain("de US$ 20,00, o padrão");
+  expect(scout.textContent).toMatch(/de US\$\s20,00, o padrão/);
   const kinds = await screen.findByRole("list", { name: "Para onde foi" });
   expect(within(kinds).getByText("4 chamadas, não conta no orçamento")).toBeDefined();
   expect(screen.getByRole("combobox", { name: "Período" }).textContent).toBe("Este mês");

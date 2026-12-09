@@ -190,7 +190,11 @@ function Month({ workspaceId, report }: { workspaceId: string; report: UsageRepo
       </Group>
       {exhausted && <p className="usage-note">{t("use.spentAll")}</p>}
       {(mine !== undefined || live.length > 0) && (
-        <Group label={t("use.spentThisMonth")}>
+        <Group
+          // Each sector's row is its own component, so the group is told it is a list.
+          list
+          label={t("use.spentThisMonth")}
+        >
           {principal !== undefined && mine !== undefined && (
             <Row
               title={principal.name}
