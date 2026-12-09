@@ -27,6 +27,9 @@ export default {
   "general.saved": "Configurações do espaço de trabalho salvas.",
   "general.saveFailed": "As configurações não foram salvas",
   "general.approvals": "Aprovações",
+  "general.edit.name": "Renomear o espaço de trabalho",
+  "general.edit.context": "O que os agentes sabem deste espaço de trabalho",
+  "general.edit.timezone": "Mudar o fuso horário",
   "general.reviewer": "Revisor de aprovações",
   "general.reviewerHint":
     "Um modelo pequeno decide os pedidos de aprovação marcados como risco baixo ou médio, lendo só o que a pessoa pediu. Pedidos de risco alto e as regras do espaço de trabalho continuam com as pessoas.",
@@ -44,6 +47,9 @@ export default {
   "profile.timezone": "Seu fuso horário",
   "profile.timezoneHint": "Deixe vazio para usar o do espaço de trabalho.",
   "profile.timezoneWorkspace": "O do espaço de trabalho",
+  "profile.edit.name": "Mudar seu nome",
+  "profile.edit.handle": "Mudar seu identificador",
+  "profile.edit.timezone": "Mudar seu fuso horário",
   "profile.saved": "Seu perfil foi salvo.",
   "profile.saveFailed": "O seu perfil não foi salvo",
 

@@ -331,19 +331,9 @@ function MemberDialog({
         description={`@${member.handle} · ${member.email}`}
         closeLabel={common("action.close")}
         footer={
-          <>
-            <Button
-              variant="quiet"
-              className="settings-remove"
-              aria-label={t("members.remove", { name: member.name })}
-              onClick={onRemove}
-            >
-              {t("members.removeAction")}
-            </Button>
-            <Button variant="quiet" onClick={onClose}>
-              {common("action.close")}
-            </Button>
-          </>
+          <Button variant="quiet" aria-label={t("members.remove", { name: member.name })} onClick={onRemove}>
+            {t("members.removeAction")}
+          </Button>
         }
       >
         <Field label={t("members.role")}>

@@ -1569,11 +1569,6 @@
     gap: var(--vr-space-4);
   }
 
-  /* Remove, in a person's dialog: apart from Close, at the start. */
-  .settings-remove {
-    margin-inline-end: auto;
-  }
-
   /* A page that holds a form or a list beside its own navigation. */
   .page--wide {
     max-width: 72rem;

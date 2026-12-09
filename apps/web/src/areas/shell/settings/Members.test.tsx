@@ -39,8 +39,8 @@ describe("members", () => {
   test("an admin changes a member's role; owners and themselves stay as they are", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
     await screen.findByRole("list", { name: "People" });
-    expect(within(row("Ana Beatriz Souza") as HTMLElement).queryByRole("button")).toBeNull();
-    expect(within(row("Jonas Lind") as HTMLElement).queryByRole("button")).toBeNull();
+    expect(within(row("Ana Beatriz Souza") as HTMLElement).queryByRole("button") === null).toBe(true);
+    expect(within(row("Jonas Lind") as HTMLElement).queryByRole("button") === null).toBe(true);
     const dialog = await open(app, "Tomás Eriksen");
     const role = within(dialog).getByRole("combobox", { name: "Change Tomás Eriksen's role" });
     expect(role.textContent).toBe("Member");
@@ -212,8 +212,8 @@ describe("invitations", () => {
     await screen.findByRole("list", { name: "Open invitations" });
     expect(screen.getByText("boss@birchwood.example")).toBeDefined();
     expect(
-      screen.queryByRole("button", { name: "Withdraw the invitation for boss@birchwood.example" }),
-    ).toBeNull();
+      screen.queryByRole("button", { name: "Withdraw the invitation for boss@birchwood.example" }) === null,
+    ).toBe(true);
     expect(
       screen.getByRole("button", { name: "Withdraw the invitation for mel@birchwood.example" }),
     ).toBeDefined();

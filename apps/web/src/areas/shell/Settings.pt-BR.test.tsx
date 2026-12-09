@@ -14,7 +14,7 @@ describe("em português", () => {
     });
     expect(await screen.findByText("Esta seção é para admins")).toBeDefined();
     const nav = screen.getByRole("navigation", { name: "Seções" });
-    expect(within(nav).queryByRole("link", { name: "Armazenamento" })).toBeNull();
+    expect(within(nav).queryByRole("link", { name: "Armazenamento" }) === null).toBe(true);
   });
 
   test("um admin muda o papel de alguém", async () => {

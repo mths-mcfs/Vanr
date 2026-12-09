@@ -171,7 +171,7 @@ function Editor({
       onOpenChange={(next) => {
         if (!next) onClose();
       }}
-      title={t(`general.${field}`)}
+      title={t(`general.edit.${field}`)}
       size={field === "context" ? "lg" : "sm"}
       {...(editable && { onSubmit: submit })}
       saving={save.isPending}

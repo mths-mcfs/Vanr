@@ -26,6 +26,9 @@ export default {
   "general.saved": "Workspace settings saved.",
   "general.saveFailed": "The settings were not saved",
   "general.approvals": "Approvals",
+  "general.edit.name": "Rename the workspace",
+  "general.edit.context": "What the agents know about this workspace",
+  "general.edit.timezone": "Change the time zone",
   "general.reviewer": "Approval reviewer",
   "general.reviewerHint":
     "A small model decides the approval requests flagged as low or medium risk, reading only what the person asked. High-risk requests and the workspace's own rules stay with people.",
@@ -42,6 +45,9 @@ export default {
   "profile.timezone": "Your time zone",
   "profile.timezoneHint": "Leave it empty to use the workspace's.",
   "profile.timezoneWorkspace": "The workspace's",
+  "profile.edit.name": "Change your name",
+  "profile.edit.handle": "Change your handle",
+  "profile.edit.timezone": "Change your time zone",
   "profile.saved": "Your profile is saved.",
   "profile.saveFailed": "Your profile was not saved",
 

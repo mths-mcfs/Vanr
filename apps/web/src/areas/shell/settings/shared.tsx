@@ -48,7 +48,7 @@ export function WorkspaceTile({ name, logo }: { name: string; logo: string | nul
 /**
  * The editor a key-value row opens: a small form in a dialog, with Cancel and Save. Save is the
  * form's submit, so Enter in a field saves too. Without `onSubmit` the dialog only shows the value
- * (someone who may read it but not change it) and offers Close.
+ * (someone who may read it but not change it), with no buttons of its own.
  */
 export function EditDialog({
   open,
@@ -101,11 +101,8 @@ export function EditDialog({
         closeLabel={common("action.close")}
         size={size}
         footer={
-          onSubmit === undefined ? (
-            <Button variant="quiet" onClick={() => onOpenChange(false)}>
-              {common("action.close")}
-            </Button>
-          ) : (
+          // Read only: the header's close button is the way out.
+          onSubmit === undefined ? undefined : (
             <>
               <Button variant="quiet" onClick={() => onOpenChange(false)}>
                 {common("action.cancel")}

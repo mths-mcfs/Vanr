@@ -156,7 +156,7 @@ function Editor({
       onOpenChange={(next) => {
         if (!next) onClose();
       }}
-      title={t(`profile.${field}`)}
+      title={t(`profile.edit.${field}`)}
       onSubmit={submit}
       saving={save.isPending}
       invalid={error !== undefined || value === initial}
