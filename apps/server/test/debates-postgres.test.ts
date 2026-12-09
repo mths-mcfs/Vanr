@@ -317,7 +317,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("accepting a debate suggestion on
       const { workspaceId, general } = await seedWorkspace(server, ana, "Suggestions");
       const beto = await memberOf(server, workspaceId, "Beto", "beto@deb-sugg.test");
       const lia = await seedAgent(server, workspaceId, ana, "lia", [general]);
-      const rui = await seedAgent(server, workspaceId, ana, "rui", [general]);
       const [m] = await server.deps.db
         .insert(schema.messages)
         .values({
@@ -327,7 +326,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("accepting a debate suggestion on
           authorKind: "agent",
           authorId: lia.id,
           body: "How about a debate?",
-          meta: { debateSuggestion: { title: "Race", goal: "x", agentIds: [lia.id, rui.id] } },
+          meta: { debateSuggestion: { title: "Race", goal: "x", agentIds: [lia.id] } },
         })
         .returning();
       const path = `${ws(workspaceId)}/debate-suggestions/${m?.id ?? ""}`;
