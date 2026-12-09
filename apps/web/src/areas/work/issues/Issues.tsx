@@ -252,16 +252,27 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
     [issues.data, moves],
   );
 
-  if (issues.isPending || columns.isPending) return <ScreenLoading />;
+  // The screen's name, for assistive tech, in every state: the shell names the place, so it shows no title.
+  const heading = <h1 className="vr-visually-hidden">{shell("route.issues")}</h1>;
+  if (issues.isPending || columns.isPending)
+    return (
+      <>
+        {heading}
+        <ScreenLoading />
+      </>
+    );
   const failed = [issues, columns].find((query) => query.isError && query.data === undefined);
   if (failed !== undefined) {
     return (
-      <ScreenError
-        title={t("tracker.failed")}
-        error={failed.error}
-        onRetry={() => void failed.refetch()}
-        namespace="work"
-      />
+      <>
+        {heading}
+        <ScreenError
+          title={t("tracker.failed")}
+          error={failed.error}
+          onRetry={() => void failed.refetch()}
+          namespace="work"
+        />
+      </>
     );
   }
   const allColumns = columns.data ?? [];
@@ -331,8 +342,7 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
       width={view === "board" && !showsSessions ? "full" : peeking ? "wide" : "default"}
       className="work"
     >
-      {/* The screen's name, for assistive tech: the place is already named by the shell, so it shows no title. */}
-      <h1 className="vr-visually-hidden">{shell("route.issues")}</h1>
+      {heading}
       {showsSessions ? (
         <MySessions workspaceId={workspaceId} actors={actors} onBack={() => show({})} />
       ) : (
