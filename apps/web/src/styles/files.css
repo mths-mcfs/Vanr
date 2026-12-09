@@ -615,7 +615,7 @@
   .bases__name {
     margin: 0;
     font-size: var(--vr-text-lg);
-    line-height: 1.375rem;
+    line-height: var(--vr-text-lg-lh);
     font-weight: var(--vr-weight-strong);
     letter-spacing: -0.006em;
   }
@@ -627,8 +627,8 @@
   .bases__sentence,
   .bases__note {
     margin: 0;
-    font-size: 0.8125rem;
-    line-height: 1.25rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     color: var(--vr-fg-muted);
   }
 
@@ -699,14 +699,14 @@
   }
 
   .bases .vr-empty__title {
-    font-family: inherit;
+    font-family: var(--vr-font-ui);
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
     font-weight: var(--vr-weight-medium);
   }
 
   .bases .vr-empty__description {
-    font-size: 0.8125rem;
+    font-size: var(--vr-text-md);
     color: var(--vr-fg-muted);
   }
 
@@ -741,7 +741,7 @@
   .bases__drawer-title {
     margin: 0;
     font-size: var(--vr-text-lg);
-    line-height: 1.375rem;
+    line-height: var(--vr-text-lg-lh);
     font-weight: var(--vr-weight-strong);
   }
 
@@ -750,7 +750,7 @@
     align-items: center;
     gap: var(--vr-space-2);
     color: var(--vr-fg-muted);
-    font-size: 0.8125rem;
+    font-size: var(--vr-text-md);
     text-decoration: none;
   }
 
@@ -805,8 +805,8 @@
     overflow: hidden;
     border-bottom: var(--vr-border) solid var(--vr-line);
     color: var(--vr-fg-subtle);
-    font-size: 0.8125rem;
-    line-height: 1rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     font-weight: var(--vr-weight-medium);
     text-overflow: ellipsis;
   }
@@ -1256,7 +1256,7 @@
     --fc-button-active-bg-color: var(--vr-accent-hover);
     --fc-button-active-border-color: var(--vr-accent-hover);
     --fc-event-bg-color: var(--vr-accent-wash);
-    --fc-event-border-color: var(--vr-line-control);
+    --fc-event-border-color: var(--vr-accent-wash);
     --fc-event-text-color: var(--vr-fg);
     --fc-event-selected-overlay-color: var(--vr-bg-active);
     --fc-event-resizer-thickness: var(--vr-space-2);
@@ -1320,8 +1320,8 @@
     gap: var(--vr-space-2);
     margin: 0;
     color: var(--vr-fg-subtle);
-    font-size: 0.8125rem;
-    line-height: 1rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     font-weight: var(--vr-weight-medium);
   }
 
@@ -1443,7 +1443,7 @@
   /* Where a card goes, for the keyboard and the screen reader: a quiet fill, no edge. */
   .bases__card-move {
     background: var(--vr-bg-hover);
-    font-size: 0.8125rem;
+    font-size: var(--vr-text-md);
     color: var(--vr-fg-muted);
   }
 
@@ -1475,9 +1475,9 @@
     padding: 0;
     border: 0;
     border-radius: var(--vr-radius-1);
-    font-size: inherit;
-    line-height: inherit;
-    font-weight: inherit;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
   }
 
   .bases__row-title:focus-visible {
