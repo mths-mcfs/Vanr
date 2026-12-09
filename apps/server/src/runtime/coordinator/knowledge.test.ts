@@ -77,6 +77,24 @@ const tableOf = async (databaseId: string) => {
   if (!t) throw new Error("no table");
   return t;
 };
+/**
+ * The server's deps with a write that lands right before the `nth` transaction the call opens (1: the first), so
+ * the reads before it happened and the transaction's own locked reads see it.
+ */
+function racingAt(nth: number, before: () => Promise<unknown>): RunningServer["deps"] {
+  let opened = 0;
+  const db = new Proxy(server.deps.db, {
+    get(target, prop) {
+      if (prop !== "transaction") return Reflect.get(target, prop, target);
+      return async (...args: Parameters<typeof target.transaction>) => {
+        if (++opened === nth) await before();
+        return target.transaction(...args);
+      };
+    },
+  });
+  return { ...server.deps, db };
+}
+
 const baseId = (text: string) => /Base (dbs_\w+)/.exec(text)?.[1] ?? "";
 
 /** Makes a page official without the check (a page that already went through it). */
@@ -336,7 +354,7 @@ describe("knowledge tools: Bases built in conversation", () => {
           slug: `old-${++n}`,
           archivedAt: new Date(),
         });
-      for (const sectorId of [archived, other.sales]) {
+      for (const sectorId of [archived, other.sales, ""]) {
         const err = await createDatabase(server.deps, {
           workspaceId: w.workspaceId,
           title: "Ghost",
@@ -648,6 +666,86 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       const ran = await tool.run(ctx(), overriding, { payload: planned.payload, approved: true });
       expect(typeof ran === "string" ? ran : ran.content).toContain("The official pages changed");
       expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("draft");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "attack: an approved override never commits over a link broken or a conflict made official once run started",
+    async () => {
+      const w = await world();
+      const wiki = wikiApi(w.ana.browser);
+      await wiki.createWikiPage(w.workspaceId, {
+        title: "Policy target",
+        body: "Where refunds are explained.",
+      });
+      await conflictedDraft(w);
+      const linked = (
+        await wiki.createWikiPage(w.workspaceId, {
+          title: "Refund note",
+          body: "Refunds are accepted within 7 days of purchase. See [[Policy target]].",
+        })
+      ).slug;
+      const { ctx } = await w.session(w.ana);
+      const tool = toolNamed(w, "promote_wiki_page");
+      const overriding = { page: linked, override: true, reason: "The note replaces the old rule" };
+      const approvedRun = async (deps?: RunningServer["deps"]) => {
+        const planned = await planOf(ctx(), tool, overriding);
+        expect(planned.payload).toMatchObject({ override: true, brokenLinks: [] });
+        const out = await tool.run(ctx(deps ? { deps } : {}), overriding, {
+          payload: planned.payload,
+          approved: true,
+        });
+        return typeof out === "string" ? { content: out, isError: false } : out;
+      };
+      const trash = (slug: string, deletedAt: Date | null) =>
+        db()
+          .update(knowledgePages)
+          .set({ deletedAt })
+          .where(and(eq(knowledgePages.workspaceId, w.workspaceId), eq(knowledgePages.slug, slug)));
+      const stopped = (out: { content: string; isError?: boolean }) => {
+        expect(out.isError).toBe(true);
+        expect(out.content).toContain("changed against the official pages since it was approved");
+      };
+
+      // (1) The link's target goes to the trash between the plan and the run.
+      const planned = await planOf(ctx(), tool, overriding);
+      await trash("policy-target", new Date());
+      const ran = await tool.run(ctx(), overriding, { payload: planned.payload, approved: true });
+      stopped(typeof ran === "string" ? { content: ran } : ran);
+      expect((await pageRow(w.workspaceId, linked)).docStatus).toBe("draft");
+      await trash("policy-target", null);
+
+      // (1b) ...or after the check, right before the promotion's transaction (the run's second one).
+      stopped(await approvedRun(racingAt(2, () => trash("policy-target", new Date()))));
+      expect((await pageRow(w.workspaceId, linked)).docStatus).toBe("draft");
+      await trash("policy-target", null);
+
+      // (2) A contradicting page made official once the run started, before `promotePage` checks.
+      const later = racingAt(1, async () => {
+        const slug = (
+          await wiki.createWikiPage(w.workspaceId, {
+            title: "Board refunds",
+            body: "Refunds are accepted within 14 days of purchase. [[reply:Board refunds says 14 days]]",
+          })
+        ).slug;
+        await official(w.workspaceId, slug);
+      });
+      stopped(await approvedRun(later));
+      expect((await pageRow(w.workspaceId, linked)).docStatus).toBe("draft");
+      expect(
+        (
+          await db()
+            .select()
+            .from(schema.domainEvents)
+            .where(eq(schema.domainEvents.workspaceId, w.workspaceId))
+        ).filter((e) => e.type === "wiki.promotion_overridden"),
+      ).toEqual([]);
+
+      // Nothing changed: the same approval goes through, over the conflict the person saw.
+      const fine = await approvedRun();
+      expect(fine.content).toContain("promoted over its conflicts");
+      expect((await pageRow(w.workspaceId, linked)).docStatus).toBe("official");
     },
     SERVER_TEST_MS,
   );

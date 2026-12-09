@@ -255,7 +255,24 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
   const w = input.rows?.length
     ? { actor: input.actor, names: await namesOf(db, input.workspaceId), at }
     : null;
+  const sectorId = input.sectorId ?? null;
   const { row, table, inserted } = await writeTx(db, async (tx) => {
+    // the owning sector first (the lock order of a sector's delete: the sector, then its databases), active and in
+    // the workspace, held until the commit (an archive waits for it); "" is no sector of this workspace either
+    if (sectorId !== null) {
+      const [sector] = await tx
+        .select({ id: sectors.id })
+        .from(sectors)
+        .where(
+          and(
+            eq(sectors.workspaceId, input.workspaceId),
+            eq(sectors.id, sectorId),
+            isNull(sectors.archivedAt),
+          ),
+        )
+        .for("share");
+      if (!sector) throw bad("base.sector", "Pick an active sector of this workspace");
+    }
     // a linked database: the source's database is locked, then the source read again (the lock order): a
     // delete of it meanwhile waits, then this answers 404 instead of a view pointing at nothing
     if (linked) {
@@ -267,21 +284,6 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
         .for("share");
       if (!source) throw notFound("Table not found");
     }
-    // the owning sector, active and in the workspace, held until the commit (an archive waits for it)
-    if (input.sectorId) {
-      const [sector] = await tx
-        .select({ id: sectors.id })
-        .from(sectors)
-        .where(
-          and(
-            eq(sectors.workspaceId, input.workspaceId),
-            eq(sectors.id, input.sectorId),
-            isNull(sectors.archivedAt),
-          ),
-        )
-        .for("share");
-      if (!sector) throw bad("base.sector", "Pick an active sector of this workspace");
-    }
     const [created] = await tx
       .insert(dbDatabases)
       .values({
@@ -291,7 +293,7 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
         icon: input.icon ?? null,
         kind: linked ? "linked" : "database",
         pageId,
-        sectorId: input.sectorId ?? null,
+        sectorId,
         sourceFileId: input.sourceFileId ?? null,
         createdBy: input.actor,
         createdAt: at,

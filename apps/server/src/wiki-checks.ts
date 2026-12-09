@@ -429,7 +429,7 @@ export function neighborQuery(title: string, body: string): string {
 }
 
 /** The page's own links that lead nowhere for the viewer (the panel's rule): missing or in the trash. */
-async function brokenLinksOf(
+export async function brokenLinksOf(
   db: Db,
   page: WikiRow,
   viewer: WikiViewer,

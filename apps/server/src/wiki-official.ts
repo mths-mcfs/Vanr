@@ -50,7 +50,13 @@ import {
 import { canReadPage, viewerOfActor } from "./wiki-access";
 import { MAX_HUNKS } from "./wiki-annotations";
 import { logChange } from "./wiki-changes";
-import { blocksPromotion, checkWikiPromotion, officialSnapshot, type PromotionReport } from "./wiki-checks";
+import {
+  blocksPromotion,
+  brokenLinksOf,
+  checkWikiPromotion,
+  officialSnapshot,
+  type PromotionReport,
+} from "./wiki-checks";
 
 const { sectors, sectorGrants, agents, knowledgePages, pageAnnotations } = schema;
 
@@ -250,6 +256,18 @@ export interface ConflictProposal {
   edits: { oldStr: string; newStr: string }[];
 }
 
+/** What an approval of a promotion saw: `promotePage` refuses to commit over anything else. */
+export interface PromotionExpectation {
+  officialSnapshot: string;
+  brokenLinks: readonly PromotionReport["brokenLinks"][number][];
+  contradictionSlugs: readonly string[];
+  uncheckedNeighbors: number;
+}
+
+const slugsKey = (slugs: readonly string[]) => JSON.stringify([...slugs].sort());
+const linksKey = (links: readonly { target: string; state: string }[]) =>
+  slugsKey(links.map((l) => `${l.state}:${l.target}`));
+
 export type PromotionOutcome =
   | { outcome: "cancelled" }
   | { outcome: "conflicts"; report: PromotionReport }
@@ -261,6 +279,10 @@ export type PromotionOutcome =
  * (`parentVersion`); a save in between is 409. Without findings it promotes. With findings it promotes only
  * on `override` (with the reason, recorded as `wiki.promotion_overridden`), or opens the owner's proposals
  * on the pages in conflict (`propose`) and keeps the draft. `cancel` writes nothing.
+ *
+ * `expect`: what an approval saw (the official pages compared, the broken links, the pages in conflict). A check
+ * that finds anything else, or links that broke before the commit, is `wiki.official.changed`: an override never
+ * covers a conflict nobody approved.
  */
 export async function promotePage(
   deps: AppDeps,
@@ -271,9 +293,14 @@ export async function promotePage(
     resolution?: "cancel" | "override" | "propose";
     reason?: string;
     proposals?: ConflictProposal[];
+    expect?: PromotionExpectation;
   },
 ): Promise<PromotionOutcome> {
-  const { row, me } = input;
+  const { row, me, expect } = input;
+  const changed = () =>
+    new HttpError(409, "wiki.official.changed", "The check found something else than what was approved", {
+      retry: true,
+    });
   const who: ActorRef = { type: "person", id: me.userId };
   if (row.docStatus === "official")
     throw new HttpError(409, "wiki.official.already", "The page is already official");
@@ -287,6 +314,14 @@ export async function promotePage(
   const report = await checkWikiPromotion(deps, row, viewerOf(me), {
     model: () => deps.runtime.providerForWorkspace(row.workspaceId),
   });
+  if (
+    expect &&
+    (report.officialSnapshot !== expect.officialSnapshot ||
+      report.uncheckedNeighbors !== expect.uncheckedNeighbors ||
+      linksKey(report.brokenLinks) !== linksKey(expect.brokenLinks) ||
+      slugsKey(report.contradictions.map((c) => c.page.slug)) !== slugsKey(expect.contradictionSlugs))
+  )
+    throw changed();
   // Proposals never promote: with no page in conflict left there is nothing to propose to.
   if (input.resolution === "propose") {
     if (!report.contradictions.length)
@@ -322,6 +357,9 @@ export async function promotePage(
       throw new HttpError(409, "wiki.official.changed", "The official pages changed; check the page again", {
         retry: true,
       });
+    // A link target trashed or restricted after the check: the approval didn't see that link broken.
+    if (expect && linksKey(await brokenLinksOf(tx, locked, viewerOf(me))) !== linksKey(expect.brokenLinks))
+      throw changed();
     // A version of its own: what was written before it (an agent's draft, its undo) no longer stands alone.
     const { row: updated } = await writeVersion(
       tx,

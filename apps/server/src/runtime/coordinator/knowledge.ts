@@ -30,7 +30,7 @@ import {
   officialSnapshot,
   type PromotionReport,
 } from "../../wiki-checks";
-import { promotePage, requireGovernorOf } from "../../wiki-official";
+import { type PromotionOutcome, promotePage, requireGovernorOf } from "../../wiki-official";
 import { createWatcher, listWatchers, watcherQuery } from "../../wiki-watchers";
 import { toFilter } from "../base-tools";
 import { type ToolContext, ToolInputError } from "../tools";
@@ -508,14 +508,34 @@ export const promoteWikiPage = () =>
         throw new ToolInputError(
           `The official pages changed since "${page.title}" was checked; nothing was promoted. Ask again.`,
         );
-      const out = await domain(
-        promotePage(ctx.deps, {
+      let out: PromotionOutcome;
+      try {
+        out = await promotePage(ctx.deps, {
           row: page,
           me,
           parentVersion: payload.version,
-          ...(payload.override ? { resolution: "override" as const, reason: payload.reason ?? "" } : {}),
-        }),
-      );
+          // An override covers only what the person approved: the same check, up to the commit.
+          ...(payload.override
+            ? {
+                resolution: "override" as const,
+                reason: payload.reason ?? "",
+                expect: {
+                  officialSnapshot: payload.officialSnapshot,
+                  brokenLinks: payload.brokenLinks,
+                  contradictionSlugs: payload.contradictionSlugs,
+                  uncheckedNeighbors: payload.uncheckedNeighbors,
+                },
+              }
+            : {}),
+        });
+      } catch (err) {
+        if (err instanceof HttpError && err.code === "wiki.official.changed")
+          throw new ToolInputError(
+            `"${page.title}" changed against the official pages since it was approved; nothing was promoted. Ask again.`,
+          );
+        if (err instanceof HttpError) throw new ToolInputError(err.message);
+        throw err;
+      }
       if (out.outcome === "promoted")
         return `"${page.title}" is official now (v${out.page.version})${out.exception ? ", promoted over its conflicts" : ""}.`;
       if (out.outcome === "conflicts")
