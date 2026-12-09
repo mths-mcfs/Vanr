@@ -3,22 +3,15 @@
 // readers are the sector's members and workspace admins, the sector's leads and admins change and launch. A process
 // the caller may not see answers 404, like one that doesn't exist.
 import type { ProcessLaunchResult } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
-import { validateProcessSpec } from "@vanr/engine/process-spec";
+import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, isNull, or } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import type { AppEnv, Ctx } from "../context";
+import type { AppEnv, Ctx, WorkspaceMember } from "../context";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
 import { type BuilderCompleter, type BuilderContext, draftProcess } from "../processes/builder";
-import {
-  allowedServicesFor,
-  effectTools,
-  type ProcessMotor,
-  policiesFor,
-  toolPoliciesFor,
-} from "../processes/motor";
+import type { ProcessMotor } from "../processes/motor";
 import {
   archiveProcess,
   createProcess,
@@ -41,7 +34,7 @@ import {
   toVersion,
   updateProcess,
 } from "../processes/service";
-import { MAX_INPUT_BYTES, simulateProcess } from "../processes/simulate";
+import { boundedInput, simulateFor } from "../processes/simulate-service";
 import { processChanged, processRunChanged } from "../realtime/signals";
 import { canReadPage } from "../wiki-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
@@ -61,15 +54,6 @@ const name = z.string().trim().min(1).max(200);
 const description = z.string().max(4000);
 const note = z.string().trim().max(2000).nullable().optional();
 const input = z.record(z.string(), z.unknown());
-
-/** A launch's or a simulation's input past `MAX_INPUT_BYTES` answers 413 before anything runs. */
-function boundedInput(value: Record<string, unknown>): Record<string, unknown> {
-  if (Buffer.byteLength(JSON.stringify(value)) > MAX_INPUT_BYTES)
-    throw new HttpError(413, "process.input_too_large", `The input passes ${MAX_INPUT_BYTES} bytes`, {
-      field: "input",
-    });
-  return value;
-}
 
 const access = (c: Ctx) => processAccess(c.get("deps").db, requireMember(c), param(c, "processId"));
 const versionParam = (c: Ctx) => {
@@ -169,7 +153,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
       description: body.description,
       ...(body.name ? { name: body.name } : {}),
       ...(body.language ? { language: body.language } : {}),
-      context: await builderContext(c, body.sectorId),
+      context: await builderContext(db, me, body.sectorId),
       completer: ports.completer ?? null,
       caller: {
         workspaceId: me.workspaceId,
@@ -292,34 +276,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
         })
         .strict(),
     );
-    const { db } = c.get("deps");
-    const me = requireMember(c);
-    boundedInput(body.input);
-    if (body.draft && !a.manage) throw forbidden("Only those who may change the process see its draft");
-    const raw = body.draft
-      ? a.process.draftSpec
-      : (await getVersion(db, a, body.version ?? a.process.version ?? 0).catch(() => null))?.spec;
-    if (!raw)
-      throw conflict("process.not_published", body.draft ? "There is no draft" : "Publish the process first");
-    const checked = validateProcessSpec(raw);
-    if (!checked.ok)
-      throw new HttpError(400, "process.invalid_spec", "The process can't run yet", {
-        issues: checked.issues,
-      });
-    // The caller's own reading of the policies: a page they can't read is checked only in a live run.
-    const scope = { workspaceId: a.workspaceId, sectorId: a.sectorId };
-    const viewer = { workspaceId: me.workspaceId, userId: me.userId };
-    return c.json({
-      simulation: simulateProcess({
-        spec: checked.spec,
-        input: body.input,
-        policies: await policiesFor(db, scope, checked.spec, viewer),
-        toolPolicies: await toolPoliciesFor(db, scope, effectTools(checked.spec), viewer),
-        allowedServices: await allowedServicesFor(db, scope),
-        trigger: "manual",
-        ...(body.answers ? { answers: body.answers } : {}),
-      }),
-    });
+    return c.json({ simulation: await simulateFor(c.get("deps").db, a, requireMember(c), body) });
   });
 
   app.post(`${PROCESS}/runs`, async (c) => {
@@ -408,9 +365,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
  * What the drafter may use from the sector: its Bases, the official policy pages of the sector and of the workspace
  * the caller can read (a restricted page's title never reaches the model), its granted agents and connections.
  */
-async function builderContext(c: Ctx, sectorId: string): Promise<BuilderContext> {
-  const { db } = c.get("deps");
-  const me = requireMember(c);
+export async function builderContext(db: Db, me: WorkspaceMember, sectorId: string): Promise<BuilderContext> {
   const { dbDatabases, knowledgePages, sectorGrants, connections, agents } = schema;
   const [bases, pages, grants, granted] = await Promise.all([
     db

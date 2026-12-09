@@ -539,11 +539,20 @@ async function writeVersion(
 const invalidForPublish = (issues: ProcessSpecIssue[]) =>
   new HttpError(400, "process.invalid_spec", "The process can't be published yet", { issues });
 
-/** Publishes the draft as the next version. A draft equal to the published version answers 409. */
+/**
+ * Publishes the draft as the next version. A draft equal to the published version answers 409. `expect` pins what an
+ * approval covered: the draft's hash and the version it was written over, checked under the row lock (409
+ * `process.changed` when either moved).
+ */
 export async function publishProcess(
   db: Db,
   access: ProcessAccess,
-  input: { by: string; note: string | null; at: Date },
+  input: {
+    by: string;
+    note: string | null;
+    at: Date;
+    expect?: { specHash: string; version: number | null };
+  },
 ): Promise<{ row: ProcessRow; version: ProcessVersionRow }> {
   requireManage(access);
   return db.transaction(async (tx) => {
@@ -555,6 +564,11 @@ export async function publishProcess(
     if (!locked.draftSpec) throw conflict("process.no_draft", "There is no draft to publish");
     const result = validateProcessSpec(locked.draftSpec);
     if (!result.ok) throw invalidForPublish(result.issues);
+    if (
+      input.expect &&
+      (input.expect.version !== locked.version || input.expect.specHash !== specHash(result.spec))
+    )
+      throw conflict("process.changed", "The process changed since this publish was planned");
     if (locked.version !== null) {
       const current = await versionOf(tx, locked.workspaceId, locked.id, locked.version);
       if (current?.specHash === specHash(result.spec))
