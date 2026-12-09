@@ -457,7 +457,13 @@ function ThreadPage({ workspaceId, threadId }: { workspaceId: string; threadId: 
         {back}
       </Screen>
     );
-  if (info.isPending || channels.isPending) return <ScreenLoading />;
+  if (info.isPending || channels.isPending)
+    return (
+      <>
+        <h1 className="vr-visually-hidden">{t("thread.untitled")}</h1>
+        <ScreenLoading />
+      </>
+    );
   if (info.isError || channels.isError)
     return (
       <Screen width="narrow" className="chat-thread-gone">
