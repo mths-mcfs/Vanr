@@ -1046,6 +1046,51 @@ describe("review round 2", () => {
     expect(pages.every((p) => p.sectorId === sales)).toBe(true);
   });
 
+  test("S7: a requester outside the workspace, or outside the page's sector, changes no document field through the agent", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: beto, role: "lead" }]);
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    const write = (
+      requester: Person,
+      input: Partial<Parameters<ReturnType<typeof wikiTxWriter>["writePage"]>[1]>,
+    ) =>
+      db().transaction(async (tx) => {
+        const out = await wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          requesterUserId: requester.user.id,
+          pageId: null,
+          title: "Page",
+          body: "Notes",
+          ...input,
+        });
+        return out.value;
+      });
+    // Someone signed in but not a member of the workspace makes no workspace policy draft.
+    const stranger = await signedIn(server, "Uri", email("uri"));
+    await expect(
+      write(stranger, { title: "Stranger policy", docKind: "policy", policySpec: { rule: "x" } }),
+    ).rejects.toMatchObject({ status: 403 });
+    // A member outside Sales turns no Sales draft into a policy, though the sector stays the same.
+    const draft = await write(beto, { title: "Sales notes", sectorId: sales });
+    const outsider = await memberOf(server, workspaceId, "Dora", email("dora"));
+    await expect(
+      write(outsider, {
+        pageId: draft.pageId,
+        version: draft.version,
+        title: "Sales notes",
+        docKind: "policy",
+        policySpec: { rule: "x" },
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    const pages = await db()
+      .select({ title: schema.knowledgePages.title, docKind: schema.knowledgePages.docKind })
+      .from(schema.knowledgePages)
+      .where(eq(schema.knowledgePages.workspaceId, workspaceId));
+    expect(pages.map((p) => p.title)).toEqual(["Sales notes"]);
+    expect(pages[0]?.docKind).not.toBe("policy");
+  });
+
   test("setting an active watcher active again keeps its break: no new event", async () => {
     const { workspaceId, ana } = await team();
     const base = await basesApi(ana.browser).create(workspaceId, { title: "Empty" });

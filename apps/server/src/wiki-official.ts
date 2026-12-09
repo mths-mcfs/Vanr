@@ -139,10 +139,15 @@ async function checkDocChange(
     after.status !== before.status;
   if (!touched) return;
   const authority = who.type === "agent" ? requesterOf(requesterUserId) : who;
+  // The requester an agent stands on must still be a member of the workspace (S7).
+  if (who.type === "agent") await requireWriter(tx, workspaceId, authority);
   if (after.sectorId !== before.sectorId) {
     if (after.sectorId) await requireSector(tx, workspaceId, after.sectorId);
     for (const id of [before.sectorId, after.sectorId])
       if (id) await requireInSector(tx, workspaceId, authority, id);
+  } else if (after.sectorId && who.type === "agent") {
+    // A sector page's kind or limits change for a requester in that sector only, as a move would.
+    await requireInSector(tx, workspaceId, authority, after.sectorId);
   }
   if (before.status !== "draft") await requireGovernor(tx, workspaceId, authority, before.sectorId);
   if (after.status !== "draft") await requireGovernor(tx, workspaceId, authority, after.sectorId);
@@ -628,9 +633,13 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
       } else {
         const current = await livePage(tx, input.pageId);
         if (current.workspaceId !== input.workspaceId) throw notFound("Page not found");
-        // Before the lock and the version: an agent that doesn't read the page learns nothing about it.
-        if (input.actor.type === "agent")
+        // Before the lock and the version: an agent that doesn't read the page learns nothing about it, and
+        // neither does the person it writes for (a restricted page answers as missing).
+        if (input.actor.type === "agent") {
           await requireAgentWriter(tx, input.workspaceId, input.actor.id, current);
+          if (input.requesterUserId)
+            await requireReader(tx, current, { type: "person", id: input.requesterUserId });
+        }
         checkVersion({ ...version, title: input.title }, current);
         const saved = await writeVersion(
           tx,
