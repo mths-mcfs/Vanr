@@ -662,6 +662,7 @@ export class FakeDesk {
         return ok(200, {
           draft: {
             text: `Olá ${c.contactName ?? c.contactHandle}, já conferi seu pedido e sigo à disposição com o boleto atualizado.`,
+            agentId: null,
             runId: this.host.id("run"),
           },
         });
