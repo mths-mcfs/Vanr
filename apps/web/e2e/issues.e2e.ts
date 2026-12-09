@@ -5,7 +5,7 @@
 // side: the owner peeks at a card from the keyboard, saves a view whose filter is an OR, and delegates an
 // issue to an agent, whose session moves from working to done on the issue's page.
 import { expect, test } from "./fixtures.ts";
-import { card, lane } from "./helpers.ts";
+import { card, lane, principalAgent } from "./helpers.ts";
 
 test.describe("the issues board", () => {
   test("write an issue, drag it, move it from the keyboard and open it", async ({
@@ -144,11 +144,7 @@ test.describe("the issues board", () => {
     const owner = await seedUser({ workspace: "Delegate Journey" });
     const api = await apiAs(owner);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
-    const handle = `quill${Date.now().toString(36)}`;
-    const agent = await api.post(`${base}/agents`, {
-      data: { name: "Quill", handle, role: "assistant", instructions: "" },
-    });
-    expect(agent.ok()).toBe(true);
+    const { handle } = await principalAgent(api, owner, { name: "Quill" });
     // The `[[slow:…]]` marker keeps the fake model's run going long enough to see the session working.
     const hot = "[[slow:300]] Restock the paper";
     for (const data of [

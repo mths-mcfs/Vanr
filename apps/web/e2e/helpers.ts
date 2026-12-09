@@ -3,6 +3,36 @@ import type { APIRequestContext, Browser, Locator, Page } from "@playwright/test
 import { expect, type Text } from "./fixtures.ts";
 import type { RunningServer } from "./server.ts";
 
+export type PrincipalAgent = { id: string; handle: string; name: string };
+
+/**
+ * The workspace's own Principal Agent, made with the workspace, through `api` (signed in as someone who manages
+ * agents). `name` renames it; `channelIds` puts it in those channels, answering when mentioned. Its @ never changes:
+ * write `@${handle}` with the one this returns.
+ */
+export async function principalAgent(
+  api: APIRequestContext,
+  user: { workspace: { id: string } },
+  setup: { name?: string; channelIds?: string[] } = {},
+): Promise<PrincipalAgent> {
+  const base = `/api/v1/workspaces/${user.workspace.id}/agents`;
+  const found = await api.get(`${base}/principal`);
+  expect(found.ok(), `principal agent: HTTP ${found.status()}`).toBe(true);
+  let agent = (await found.json()) as PrincipalAgent;
+  if (setup.name !== undefined) {
+    const patched = await api.patch(`${base}/${agent.id}`, { data: { name: setup.name } });
+    expect(patched.ok(), `rename principal agent: HTTP ${patched.status()}`).toBe(true);
+    agent = (await patched.json()) as PrincipalAgent;
+  }
+  if (setup.channelIds !== undefined) {
+    const placed = await api.put(`${base}/${agent.id}/channels`, {
+      data: { channels: setup.channelIds.map((channelId) => ({ channelId, replyMode: "mention" })) },
+    });
+    expect(placed.ok(), `principal agent's channels: HTTP ${placed.status()}`).toBe(true);
+  }
+  return { id: agent.id, handle: agent.handle, name: agent.name };
+}
+
 /**
  * A second browser, signed in as the person (through their API client), in the same language as the
  * first. `viewport` sets its size, as for a tablet.

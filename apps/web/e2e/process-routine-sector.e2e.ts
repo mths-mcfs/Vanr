@@ -8,6 +8,7 @@
 // start a run; resumed, it accepts runs again.
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 const SECTOR = "Fulfilment";
 const PROCESS = "Open orders follow-up";
@@ -57,20 +58,12 @@ test.describe("processes, routines and the sector kill switch", () => {
     const api = await apiAs(owner);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
     const home = `/workspace/${owner.workspace.id}`;
-    // The routine's form asks for an agent; the owner's own will do.
+    // The routine's form asks for an agent; the workspace's Principal Agent will do.
     const { channels } = (await (await api.get(`${base}/channels`)).json()) as {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const agent = await api.post(`${base}/agents`, {
-      data: {
-        name: "Dispatch",
-        handle: `dispatch${Date.now().toString(36)}`,
-        role: "assistant",
-        channelIds: [general],
-      },
-    });
-    expect(agent.ok()).toBe(true);
+    await principalAgent(api, owner, { channelIds: [general] });
     await signIn(owner);
 
     // 1. A sector made in the hub opens on its own page, and shows in the hub and on the home's pulse.

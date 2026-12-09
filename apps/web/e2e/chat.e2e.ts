@@ -6,6 +6,7 @@
 // and a deleted message leaves search.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 type Channels = { general: string; announce: string };
 
@@ -19,16 +20,6 @@ async function channelsOf(api: APIRequestContext, owner: SeededMember): Promise<
   const created = await api.post(`${base}/channels`, { data: { name: "announce", visibility: "public" } });
   expect(created.ok()).toBe(true);
   return { general, announce: ((await created.json()) as { id: string }).id };
-}
-
-/** An agent of the owner's in the channels given. */
-async function agentIn(api: APIRequestContext, owner: SeededMember, name: string, channelIds: string[]) {
-  const handle = `${name.toLowerCase()}${Date.now().toString(36)}`;
-  const created = await api.post(`/api/v1/workspaces/${owner.workspace.id}/agents`, {
-    data: { name, handle, role: "assistant", channelIds },
-  });
-  expect(created.ok()).toBe(true);
-  return { id: ((await created.json()) as { id: string }).id, handle, name };
 }
 
 test.describe("chat", () => {
@@ -45,7 +36,7 @@ test.describe("chat", () => {
     const owner = await seedUser({ workspace: "Chat Journey" });
     const api = await apiAs(owner);
     const { general } = await channelsOf(api, owner);
-    const agent = await agentIn(api, owner, "Kiln", [general]);
+    const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
 
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
@@ -104,7 +95,7 @@ test.describe("chat", () => {
     const owner = await seedUser({ workspace: "Small Windows" });
     const api = await apiAs(owner);
     const { general } = await channelsOf(api, owner);
-    const agent = await agentIn(api, owner, "Kiln", [general]);
+    const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
     const field = page.getByRole("textbox", { name: t("chat", "composer.hintDm") });
@@ -142,7 +133,7 @@ test.describe("chat", () => {
     const member = await seedUser({ joins: { by: owner } });
     const api = await apiAs(owner);
     const { general, announce } = await channelsOf(api, owner);
-    const agent = await agentIn(api, owner, "Herald", [general, announce]);
+    const agent = await principalAgent(api, owner, { name: "Herald", channelIds: [general, announce] });
     // The member reads #announce too, to see the post go and then go away.
     await (await apiAs(member)).post(`/api/v1/workspaces/${owner.workspace.id}/channels/${announce}/join`);
 
@@ -251,7 +242,7 @@ test.describe("chat", () => {
     const api = await apiAs(owner);
     const { general, announce } = await channelsOf(api, owner);
     // The agent lives in #general only; the author calls it from #announce.
-    const agent = await agentIn(api, owner, "Quill", [general]);
+    const agent = await principalAgent(api, owner, { name: "Quill", channelIds: [general] });
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/channel/${announce}`);
     const field = page.getByRole("textbox", {
@@ -280,7 +271,7 @@ test.describe("chat", () => {
     const other = await apiAs(member);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
     const { general } = await channelsOf(api, owner);
-    const agent = await agentIn(api, owner, "Kiln", [general]);
+    const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
     const drafting = await api.put(`${base}/agents/${agent.id}/channels`, {
       data: { channels: [{ channelId: general, replyMode: "mention", draftFirst: true }] },
     });
@@ -423,7 +414,7 @@ test.describe("chat", () => {
     const other = await apiAs(member);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
     const { general } = await channelsOf(api, owner);
-    const agent = await agentIn(api, owner, "Kiln", [general]);
+    const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
 
     // Seed 105 messages so the channel has an older page (> PAGE = 100) to prepend.
     const batch = async (from: number, to: number) => {
