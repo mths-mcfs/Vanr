@@ -14,6 +14,7 @@ async function openList(
   setUp(fake);
   const app = await renderApp({ path: LIST, signedInAs, server });
   await screen.findByRole("list", { name: "Finance" });
+  expect(screen.getByRole("heading", { level: 1, name: "Processes" })).toBeDefined();
   return { app, fake };
 }
 
@@ -21,6 +22,7 @@ async function openForm(signedInAs = "usr_ana") {
   const opened = await openList(signedInAs);
   await opened.app.user.click(screen.getByRole("button", { name: "New process" }));
   await screen.findByRole("region", { name: "Draft from a description" });
+  expect(screen.getByRole("heading", { level: 1, name: "New process" })).toBeDefined();
   return opened;
 }
 

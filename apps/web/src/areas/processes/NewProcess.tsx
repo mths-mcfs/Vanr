@@ -24,6 +24,11 @@ import { blankSpec } from "./spec.ts";
 
 export const NAME_MAX = 200;
 
+/** The page's one level-1 heading, for screen readers and the shell: no screen shows a title. */
+export function PageTitle({ children }: { children: string }) {
+  return <h1 className="vr-visually-hidden">{children}</h1>;
+}
+
 export function NewProcess({
   workspaceId,
   preset,
@@ -68,6 +73,7 @@ export function NewProcess({
   if (sectorId === undefined)
     return (
       <Screen width="narrow" className="processes-new">
+        <PageTitle>{t("new.title")}</PageTitle>
         <p className="processes__note">{t("new.noSectors")}</p>
       </Screen>
     );
@@ -121,6 +127,8 @@ export function NewProcess({
           {describe(create.error)}
         </Callout>
       )}
+      {/* Last, so the label above the composer stays the first block of the column. */}
+      <PageTitle>{t("new.title")}</PageTitle>
     </Screen>
   );
 }

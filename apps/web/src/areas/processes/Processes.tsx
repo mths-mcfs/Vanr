@@ -12,7 +12,7 @@ import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
-import { NAME_MAX, NewProcess } from "./NewProcess.tsx";
+import { NAME_MAX, NewProcess, PageTitle } from "./NewProcess.tsx";
 import { useManagedSectors, useSectors } from "./shared.tsx";
 import { type ProcessTrigger, readSpec } from "./spec.ts";
 
@@ -37,6 +37,7 @@ export function ProcessesScreen() {
 }
 
 function ProcessesView({ workspaceId }: { workspaceId: string }) {
+  const t = useMessages("processes");
   const search = useSearch(ScreenSearch, LIST);
   const go = useGo();
   const sectors = useSectors(workspaceId);
@@ -49,7 +50,13 @@ function ProcessesView({ workspaceId }: { workspaceId: string }) {
 
   if (search.new === "1") {
     // Whether the person may make one is known once the sectors and their leads are read.
-    if (sectors.query.isPending || !access.settled) return <ScreenLoading />;
+    if (sectors.query.isPending || !access.settled)
+      return (
+        <>
+          <PageTitle>{t("new.title")}</PageTitle>
+          <ScreenLoading />
+        </>
+      );
     // Anyone who may not make a process and opens the form's address gets the list.
     if (mayCreate) return <NewProcess workspaceId={workspaceId} preset={search.sector} onCancel={toList} />;
   }
@@ -84,16 +91,22 @@ function ProcessList({
     query: shelf === "archived" ? { archived: "1" } : {},
   });
 
+  const title = <PageTitle>{shell("route.processes")}</PageTitle>;
   if (list.data === undefined || sectors.query.isPending) {
-    return list.isError ? (
-      <ScreenError
-        title={t("list.failed")}
-        error={list.error}
-        onRetry={() => void list.refetch()}
-        namespace="processes"
-      />
-    ) : (
-      <ScreenLoading />
+    return (
+      <>
+        {title}
+        {list.isError ? (
+          <ScreenError
+            title={t("list.failed")}
+            error={list.error}
+            onRetry={() => void list.refetch()}
+            namespace="processes"
+          />
+        ) : (
+          <ScreenLoading />
+        )}
+      </>
     );
   }
 
@@ -116,6 +129,7 @@ function ProcessList({
 
   return (
     <Screen className="processes-list">
+      {title}
       <div className="processes-list__bar">
         <Select
           className="processes-list__shelf"
