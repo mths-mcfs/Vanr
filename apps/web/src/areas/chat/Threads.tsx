@@ -153,7 +153,11 @@ function Which({ search, onChange }: { search: ListSearch; onChange: (next: List
   return (
     <Menu>
       <MenuTrigger asChild>
-        <Button variant="quiet" aria-label={t("threads.which", { picked: picked.join(", ") })}>
+        <Button
+          variant="quiet"
+          className="chat-threads__which"
+          aria-label={t("threads.which", { picked: picked.join(", ") })}
+        >
           {picked.join(" · ")}
           <Icon icon={ChevronDown} size="sm" />
         </Button>

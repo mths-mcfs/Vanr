@@ -1507,6 +1507,11 @@
     min-width: 0;
   }
 
+  .chat-threads__which {
+    flex: none;
+    gap: var(--vr-space-2);
+  }
+
   /* A thread an agent is working in: a lit dot where the chevron would be, as in the sidebar. */
   .chat-threads__working {
     display: inline-grid;
