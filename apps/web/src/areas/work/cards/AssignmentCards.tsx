@@ -327,7 +327,7 @@ export function CommandCard({ command, ...base }: CardBase & { command: Assignme
             description={t("card.command.lead")}
             {...waits(base.rights.act)}
           />
-          <Row kind="property" title={<code className="work-code">{command.command}</code>} />
+          <Row kind="property" title={<code className="work-code work-asg__code">{command.command}</code>} />
           {base.rights.act && (
             <GroupActions>
               <Button
@@ -357,7 +357,7 @@ export function CommandCard({ command, ...base }: CardBase & { command: Assignme
       ) : (
         <QuietLine>
           <span>{t(`card.command.${command.state}`)}</span>
-          <code className="work-code">{command.command}</code>
+          <code className="work-code work-asg__code">{command.command}</code>
           {command.state === "denied" && base.rights.act && (
             <Button
               size="sm"

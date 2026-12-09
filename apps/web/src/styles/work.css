@@ -1771,16 +1771,22 @@
     border-radius: var(--vr-radius-1);
   }
 
-  /* What was asked and what it produced: text at reading width, straight on the sheet. */
+  /* What was asked and what it produced: text at reading width, straight on the sheet, on the labels' edge. */
   .work-asg__text {
-    margin-inline: 4px;
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
     overflow-wrap: anywhere;
   }
 
   .work-asg__text > :not(.vr-group-label) {
-    margin-block: 0 var(--vr-space-3);
+    margin: 0 4px var(--vr-space-3);
+  }
+
+  /* A command inside a row reads as text in the mono face, not as a sunken block. */
+  .work-code.work-asg__code {
+    display: inline;
+    padding: 0;
+    background-color: transparent;
   }
 
   .work-asg__lead-action {

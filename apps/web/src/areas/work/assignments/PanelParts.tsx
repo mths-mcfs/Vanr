@@ -607,7 +607,7 @@ function SettingsForm({ workspaceId, assignment }: Part) {
               <Row
                 key={rule.id}
                 kind="property"
-                title={<code className="work-code">{rule.rule}</code>}
+                title={<code className="work-code work-asg__code">{rule.rule}</code>}
                 trailing={
                   <Button
                     size="sm"
