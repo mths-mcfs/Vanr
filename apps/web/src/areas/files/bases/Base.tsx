@@ -1,6 +1,7 @@
-// A base: its title, the tabs of its views, what the open view shows (filter, sort, group, visible
-// properties), its rows in the view's shape and the row open beside it (`?row=`). A change to a view
-// shows at once and is then saved for everyone; a change to the properties saves the table's schema.
+// A base: its title, a switch between its views, what the open view shows (filter, sort, group, visible
+// properties, in drawers opened from the "more" menu), its rows in the view's shape and the row open
+// beside it (`?row=`). A change to a view shows at once and is then saved for everyone; a change to the
+// properties saves the table's schema.
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -12,11 +13,29 @@ import type {
   BaseViewConfig,
   BaseViewType,
 } from "@vanr/contract";
-import { Button, Callout, ConfirmDialog, EmptyState, Icon, Input, useToast } from "@vanr/ui";
+import {
+  Button,
+  Callout,
+  ConfirmDialog,
+  EmptyState,
+  Icon,
+  Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuSeparator,
+  MenuTrigger,
+  Screen,
+  useToast,
+} from "@vanr/ui";
 import {
   BarChart3,
   CalendarDays,
   ChartColumn,
+  ChevronDown,
   ClipboardList,
   Download,
   FileSpreadsheet,
@@ -27,6 +46,7 @@ import {
   Plus,
   SquareKanban,
   Table2,
+  Trash2,
   UnfoldHorizontal,
   Upload,
 } from "lucide-react";
@@ -38,12 +58,13 @@ import { DOCKED_SIDEBAR_QUERY, useFrameLayout, useMediaQuery } from "../../../fr
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { href } from "../../../routes.ts";
 import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
+import { MoreMenu, ScreenBar } from "./bar.tsx";
 import { downloadBlob, downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
 import { FormView } from "./FormView.tsx";
 import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./model.ts";
 import { PropertyDialog } from "./PropertyDialog.tsx";
 import { RowPanel } from "./Row.tsx";
-import { type Panel, panelsOf, QuickFilters, ViewPanel } from "./toolbar.tsx";
+import { type Panel, panelsOf, useFilterSummary, ViewPanel } from "./toolbar.tsx";
 import { GalleryView, ListView, TableView, type ViewProps } from "./views.tsx";
 
 // Each brings a library of its own, so it loads with the first view that needs it.
@@ -100,9 +121,9 @@ export function BaseScreen() {
   const table = base.data.tables.find((each) => each.id === view?.tableId);
   if (view === undefined || table === undefined) {
     return (
-      <div className="page">
-        <p className="page__muted">{t("base.noTable")}</p>
-      </div>
+      <Screen>
+        <p className="bases__note">{t("base.noTable")}</p>
+      </Screen>
     );
   }
   return <Loaded workspaceId={workspaceId} base={base.data} view={view} table={table} address={address} />;
@@ -161,7 +182,6 @@ function Loaded({
   const [schemaError, setSchemaError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [adding, setAdding] = useState(false);
   const [biOpen, setBiOpen] = useState(false);
   const [imported, setImported] = useState<{
     baseId: string;
@@ -212,6 +232,7 @@ function Loaded({
   const conditions =
     flatFilter(view.config.filter).conditions.length + (view.config.quickFilters?.length ?? 0);
   const filtered = conditions > 0 || search !== "";
+  const summary = useFilterSummary(table, view.config);
 
   const setConfig = (config: BaseViewConfig) => {
     if (checking !== null) return;
@@ -302,10 +323,7 @@ function Loaded({
   });
   const addView = useApiMutation("createBaseView", {
     invalidates: () => [{ method: "getBase", args: { workspaceId, baseId: base.id } }],
-    onSuccess: (created) => {
-      setAdding(false);
-      open({ view: created.id });
-    },
+    onSuccess: (created) => open({ view: created.id }),
   });
   const removeView = useApiMutation("deleteBaseView", {
     invalidates: () => [{ method: "getBase", args: { workspaceId, baseId: base.id } }],
@@ -398,176 +416,261 @@ function Loaded({
   const importedResult =
     imported !== null && imported.baseId === base.id && imported.tableId === table.id ? imported : null;
 
+  const named = (each: BaseView) => viewName(each, (type) => t(`view.type.${type}`));
+  const clearFilters = () => {
+    setQuery("");
+    setConfig({ ...view.config, filter: null, quickFilters: [] });
+  };
+  const exportBody = checking === null ? { viewId: view.id } : {};
+
   return (
-    <div className="page files bases">
-      <header className="files__head">
-        <div className="files__stack">
-          {renaming === null ? (
-            <h1 className="page__title">
-              <button
-                type="button"
-                className="bases__rename"
-                aria-label={t("base.rename", { title: base.title })}
-                onClick={() => setRenaming(base.title)}
-              >
-                {base.title}
-              </button>
-            </h1>
-          ) : (
-            <Input
-              autoFocus
-              aria-label={t("base.name")}
-              value={renaming}
-              maxLength={TITLE_MAX}
-              onChange={(event) => setRenaming(event.target.value)}
-              onBlur={() => setRenaming(null)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") setRenaming(null);
-                if (event.key === "Enter" && renaming.trim() !== "") {
-                  if (renaming.trim() !== base.title) {
-                    rename.mutate({ workspaceId, baseId: base.id, body: { title: renaming.trim() } });
+    <Screen width="full" className="bases bases--base">
+      <ScreenBar
+        start={
+          <div className="bases__identity">
+            {renaming === null ? (
+              <h1 className="bases__name">
+                <button
+                  type="button"
+                  className="bases__rename"
+                  aria-label={t("base.rename", { title: base.title })}
+                  onClick={() => setRenaming(base.title)}
+                >
+                  {base.title}
+                </button>
+              </h1>
+            ) : (
+              <Input
+                autoFocus
+                size="sm"
+                className="bases__name-field"
+                aria-label={t("base.name")}
+                value={renaming}
+                maxLength={TITLE_MAX}
+                onChange={(event) => setRenaming(event.target.value)}
+                onBlur={() => setRenaming(null)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") setRenaming(null);
+                  if (event.key === "Enter" && renaming.trim() !== "") {
+                    if (renaming.trim() !== base.title) {
+                      rename.mutate({ workspaceId, baseId: base.id, body: { title: renaming.trim() } });
+                    }
+                    setRenaming(null);
                   }
-                  setRenaming(null);
-                }
-              }}
-            />
-          )}
-          <p className="page__muted">
-            {count !== undefined && t("bases.rows", { count })}
-            {base.kind === "linked" && ` ${t("base.linkedNote")}`}
-            {table.recalc.pending && (
-              <span className="bases__recalc" role="status">
-                {" "}
-                {t("base.recalc")}
-              </span>
+                }}
+              />
             )}
-          </p>
-        </div>
-        <div className="files__actions">
+            <p className="bases__sentence">
+              {count !== undefined && t("bases.rows", { count })}
+              {base.kind === "linked" && ` ${t("base.linkedNote")}`}
+              {table.recalc.pending && <span role="status"> {t("base.recalc")}</span>}
+            </p>
+          </div>
+        }
+      >
+        <Menu>
+          <MenuTrigger asChild>
+            <Button
+              size="sm"
+              variant="quiet"
+              className="bases__switch"
+              icon={<Icon icon={VIEW_ICON[view.type] ?? Table2} size="sm" />}
+              aria-label={t("view.switch", { name: named(view) })}
+            >
+              {named(view)}
+              <Icon icon={ChevronDown} size="sm" />
+            </Button>
+          </MenuTrigger>
+          <MenuContent align="end" className="bases__menu">
+            <MenuLabel>{t("view.list")}</MenuLabel>
+            <MenuRadioGroup
+              value={view.id}
+              onValueChange={(id) => {
+                if (checking !== null) check(null);
+                open({ view: id });
+              }}
+            >
+              {base.views.map((each) => (
+                <MenuRadioItem key={each.id} value={each.id}>
+                  <Icon icon={VIEW_ICON[each.type] ?? Table2} size="sm" /> {named(each)}
+                </MenuRadioItem>
+              ))}
+            </MenuRadioGroup>
+            <MenuSeparator />
+            <MenuLabel>{t("view.new")}</MenuLabel>
+            {VIEW_TYPES.map((type) => (
+              <MenuItem
+                key={type}
+                icon={<Icon icon={VIEW_ICON[type] ?? Table2} size="sm" />}
+                disabled={addView.isPending}
+                onSelect={() => createView(type)}
+              >
+                {t(`view.type.${type}`)}
+              </MenuItem>
+            ))}
+            {base.views.length > 1 && (
+              <>
+                <MenuSeparator />
+                <MenuItem
+                  tone="danger"
+                  icon={<Icon icon={Trash2} size="sm" />}
+                  disabled={removeView.isPending}
+                  onSelect={() => removeView.mutate({ workspaceId, baseId: base.id, viewId: view.id })}
+                >
+                  {t("view.delete", { name: named(view) })}
+                </MenuItem>
+              </>
+            )}
+          </MenuContent>
+        </Menu>
+        {view.type !== "form" && (
+          <Input
+            type="search"
+            size="sm"
+            className="bases__search"
+            aria-label={t("base.search")}
+            placeholder={t("base.search")}
+            value={query}
+            maxLength={TITLE_MAX}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        )}
+        <Button
+          variant="primary"
+          icon={<Icon icon={Plus} />}
+          loading={newRow.isPending}
+          onClick={() => addRow()}
+        >
+          {t("row.new")}
+        </Button>
+        <MoreMenu>
+          {(checking === null ? panelsOf(view.type) : []).map((each) => (
+            <MenuItem key={each} onSelect={() => setPanel(each)}>
+              {each === "filter" && conditions > 0
+                ? t("panel.filterCount", { count: conditions })
+                : t(`panel.${each}`)}
+            </MenuItem>
+          ))}
+          <MenuItem icon={<Icon icon={BarChart3} />} onSelect={() => setBiOpen(true)}>
+            {t("base.bi")}
+          </MenuItem>
+          <MenuSeparator />
           {/* On a narrow window the list is a drawer over the sheet: there is no room to win back. */}
           {listDocked && (
-            <Button
-              variant="ghost"
+            <MenuItem
               icon={<Icon icon={listCollapsed ? FoldHorizontal : UnfoldHorizontal} />}
-              onClick={toggleList}
+              onSelect={toggleList}
             >
               {t(listCollapsed ? "base.showList" : "base.expand")}
-            </Button>
+            </MenuItem>
           )}
-          <Button
-            variant="ghost"
+          <MenuItem
             icon={<Icon icon={Download} />}
-            loading={exportCsv.isPending}
-            onClick={() =>
-              exportCsv.mutate({
-                workspaceId,
-                baseId: base.id,
-                tableId: table.id,
-                body: checking === null ? { viewId: view.id } : {},
-              })
+            disabled={exportCsv.isPending}
+            onSelect={() =>
+              exportCsv.mutate({ workspaceId, baseId: base.id, tableId: table.id, body: exportBody })
             }
           >
             {t("base.export")}
-          </Button>
-          <Button
-            variant="ghost"
+          </MenuItem>
+          <MenuItem
             icon={<Icon icon={FileSpreadsheet} />}
-            loading={exportXlsx.isPending}
-            onClick={() =>
-              exportXlsx.mutate({
-                workspaceId,
-                baseId: base.id,
-                tableId: table.id,
-                query: checking === null ? { viewId: view.id } : {},
-              })
+            disabled={exportXlsx.isPending}
+            onSelect={() =>
+              exportXlsx.mutate({ workspaceId, baseId: base.id, tableId: table.id, query: exportBody })
             }
           >
             {t("base.exportXlsx")}
-          </Button>
+          </MenuItem>
           {base.kind === "database" && (
             <>
-              <Button
-                variant="ghost"
+              <MenuItem
                 icon={<Icon icon={Upload} />}
-                loading={importCsv.isPending}
-                onClick={() => picker.current?.click()}
+                disabled={importCsv.isPending}
+                onSelect={() => picker.current?.click()}
               >
                 {t("base.import")}
-              </Button>
-              <Button
-                variant="ghost"
+              </MenuItem>
+              <MenuItem
                 icon={<Icon icon={Upload} />}
-                loading={importXlsx.isPending}
-                onClick={() => xlsxPicker.current?.click()}
+                disabled={importXlsx.isPending}
+                onSelect={() => xlsxPicker.current?.click()}
               >
                 {t("base.importXlsx")}
-              </Button>
-              <input
-                ref={picker}
-                type="file"
-                accept=".csv,text/csv"
-                hidden
-                aria-label={t("base.import")}
-                onChange={async (event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = "";
-                  if (file !== undefined) {
-                    const seq = ++importSeq.current;
-                    const targetBaseId = base.id;
-                    const targetTableId = table.id;
-                    try {
-                      const csv = await file.text();
-                      const result = await importCsv.mutateAsync({
-                        workspaceId,
-                        baseId: targetBaseId,
-                        tableId: targetTableId,
-                        body: { csv },
-                      });
-                      applyImportResult(seq, targetBaseId, targetTableId, result);
-                    } catch {
-                      // Mutation error state is rendered via `failure`.
-                    }
-                  }
-                }}
-              />
-              <input
-                ref={xlsxPicker}
-                type="file"
-                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                hidden
-                aria-label={t("base.importXlsx")}
-                onChange={async (event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = "";
-                  if (file !== undefined) {
-                    const seq = ++importSeq.current;
-                    const targetBaseId = base.id;
-                    const targetTableId = table.id;
-                    try {
-                      const result = await importXlsx.mutateAsync({
-                        workspaceId,
-                        baseId: targetBaseId,
-                        tableId: targetTableId,
-                        body: file,
-                      });
-                      applyImportResult(seq, targetBaseId, targetTableId, result);
-                    } catch {
-                      // Mutation error state is rendered via `failure`.
-                    }
-                  }
-                }}
-              />
+              </MenuItem>
             </>
           )}
           {base.deletable && (
-            <Button variant="danger" onClick={() => setDeleting(true)}>
-              {t("base.delete")}
-            </Button>
+            <>
+              <MenuSeparator />
+              <MenuItem tone="danger" icon={<Icon icon={Trash2} />} onSelect={() => setDeleting(true)}>
+                {t("base.delete")}
+              </MenuItem>
+            </>
           )}
-        </div>
-      </header>
+        </MoreMenu>
+        {base.kind === "database" && (
+          <>
+            <input
+              ref={picker}
+              type="file"
+              accept=".csv,text/csv"
+              hidden
+              aria-label={t("base.import")}
+              onChange={async (event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file !== undefined) {
+                  const seq = ++importSeq.current;
+                  const targetBaseId = base.id;
+                  const targetTableId = table.id;
+                  try {
+                    const csv = await file.text();
+                    const result = await importCsv.mutateAsync({
+                      workspaceId,
+                      baseId: targetBaseId,
+                      tableId: targetTableId,
+                      body: { csv },
+                    });
+                    applyImportResult(seq, targetBaseId, targetTableId, result);
+                  } catch {
+                    // Mutation error state is rendered via `failure`.
+                  }
+                }
+              }}
+            />
+            <input
+              ref={xlsxPicker}
+              type="file"
+              accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              hidden
+              aria-label={t("base.importXlsx")}
+              onChange={async (event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file !== undefined) {
+                  const seq = ++importSeq.current;
+                  const targetBaseId = base.id;
+                  const targetTableId = table.id;
+                  try {
+                    const result = await importXlsx.mutateAsync({
+                      workspaceId,
+                      baseId: targetBaseId,
+                      tableId: targetTableId,
+                      body: file,
+                    });
+                    applyImportResult(seq, targetBaseId, targetTableId, result);
+                  } catch {
+                    // Mutation error state is rendered via `failure`.
+                  }
+                }
+              }}
+            />
+          </>
+        )}
+      </ScreenBar>
       {importedResult !== null && (
-        <p className="files__meta" role="status">
+        <p className="bases__note" role="status">
           {t("base.imported", { created: importedResult.created, skipped: importedResult.skipped })}
         </p>
       )}
@@ -576,110 +679,27 @@ function Loaded({
           {describe(failure.error)}
         </p>
       )}
-      <div className="bases__tabs">
-        <div role="tablist" aria-label={t("view.list")} className="bases__tablist">
-          {base.views.map((each) => (
-            <button
-              key={each.id}
-              type="button"
-              role="tab"
-              aria-selected={each.id === view.id}
-              className="bases__tab"
-              onClick={() => {
-                if (checking !== null) check(null);
-                open({ view: each.id });
-              }}
-            >
-              <Icon icon={VIEW_ICON[each.type] ?? Table2} size="sm" />
-              {viewName(each, (type) => t(`view.type.${type}`))}
-            </button>
-          ))}
-        </div>
-        {adding ? (
-          <fieldset className="files__toggle">
-            <legend className="vr-visually-hidden">{t("view.new")}</legend>
-            {VIEW_TYPES.map((type) => (
-              <Button
-                key={type}
-                size="sm"
-                loading={addView.isPending && addView.variables?.body.type === type}
-                onClick={() => createView(type)}
-              >
-                {t(`view.type.${type}`)}
-              </Button>
-            ))}
-            <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>
-              {common("action.cancel")}
-            </Button>
-          </fieldset>
-        ) : (
-          <Button size="sm" variant="ghost" icon={<Icon icon={Plus} />} onClick={() => setAdding(true)}>
-            {t("view.new")}
+      {checking === null && saved.type !== "form" && summary.length > 0 && (
+        <p className="bases__note bases__filtered">
+          <span>{t("base.filtered", { filters: summary.join(", ") })}</span>
+          <Button size="sm" variant="quiet" onClick={() => setPanel("filter")}>
+            {t("base.editFilters")}
           </Button>
-        )}
-        {base.views.length > 1 && (
-          <Button
-            size="sm"
-            variant="ghost"
-            loading={removeView.isPending}
-            onClick={() => removeView.mutate({ workspaceId, baseId: base.id, viewId: view.id })}
-          >
-            {t("view.delete", { name: viewName(view, (type) => t(`view.type.${type}`)) })}
+          <Button size="sm" variant="quiet" onClick={clearFilters}>
+            {t("base.clearFilters")}
           </Button>
-        )}
-      </div>
-      <div className="files__toolbar">
-        {view.type !== "form" && (
-          <Input
-            type="search"
-            aria-label={t("base.search")}
-            placeholder={t("base.search")}
-            value={query}
-            maxLength={TITLE_MAX}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        )}
-        {(checking === null ? panelsOf(view.type) : []).map((each) => (
-          <Button key={each} size="sm" variant="ghost" onClick={() => setPanel(each)}>
-            {each === "filter" && conditions > 0
-              ? t("panel.filterCount", { count: conditions })
-              : t(`panel.${each}`)}
-          </Button>
-        ))}
-        <Button size="sm" variant="ghost" icon={<Icon icon={BarChart3} />} onClick={() => setBiOpen(true)}>
-          {t("base.bi")}
-        </Button>
-        <Button size="sm" icon={<Icon icon={Plus} />} onClick={() => edit("new")}>
-          {t("property.new")}
-        </Button>
-      </div>
-      {saved.type !== "form" && <QuickFilters table={table} config={view.config} onChange={setConfig} />}
+        </p>
+      )}
       {checking !== null && (
         <Callout
           role="status"
           title={t("form.checking")}
           actions={
-            <Button size="sm" onClick={() => check(null)}>
+            <Button size="sm" variant="quiet" onClick={() => check(null)}>
               {t("form.back")}
             </Button>
           }
         />
-      )}
-      {(view.type !== "table" || all.length === 0) && (
-        <fieldset className="bases__defs">
-          <legend className="vr-visually-hidden">{t("property.list")}</legend>
-          {table.defs.map((def) => (
-            <Button
-              key={def.id}
-              size="sm"
-              variant="ghost"
-              aria-label={t("property.editNamed", { name: def.name })}
-              onClick={() => edit(def)}
-            >
-              {def.name}
-            </Button>
-          ))}
-        </fieldset>
       )}
       {ownData ? (
         <Suspense fallback={<ScreenLoading />}>
@@ -706,35 +726,19 @@ function Loaded({
           onRetry={() => void rows.refetch()}
           namespace="files"
         />
+      ) : all.length === 0 && filtered ? (
+        <EmptyState
+          title={t("base.none")}
+          action={
+            <Button variant="quiet" onClick={clearFilters}>
+              {t("base.clearFilters")}
+            </Button>
+          }
+        />
       ) : all.length === 0 &&
-        (filtered || view.config.groupBy == null || view.config.groupBy.hideEmpty === true) ? (
-        filtered ? (
-          <EmptyState
-            className="page__narrow"
-            title={t("base.none")}
-            action={
-              <Button
-                onClick={() => {
-                  setQuery("");
-                  setConfig({ ...view.config, filter: null, quickFilters: [] });
-                }}
-              >
-                {t("drive.none.clear")}
-              </Button>
-            }
-          />
-        ) : (
-          <EmptyState
-            className="page__narrow"
-            title={t("base.empty.title")}
-            description={t("base.empty.body")}
-            action={
-              <Button variant="primary" loading={newRow.isPending} onClick={() => addRow()}>
-                {t("row.new")}
-              </Button>
-            }
-          />
-        )
+        view.type !== "table" &&
+        (view.config.groupBy == null || view.config.groupBy.hideEmpty === true) ? (
+        <EmptyState title={t("base.empty.title")} description={t("base.empty.body")} />
       ) : (
         <>
           {view.type === "board" ? (
@@ -748,8 +752,17 @@ function Loaded({
           ) : (
             <TableView {...viewProps} />
           )}
+          {/* An empty grid still shows its columns, where a property is added. */}
+          {all.length === 0 && view.type === "table" && view.config.groupBy == null && (
+            <EmptyState title={t("base.empty.title")} description={t("base.empty.body")} />
+          )}
           {rows.hasNextPage && (
-            <Button loading={rows.isFetchingNextPage} onClick={() => void rows.fetchNextPage()}>
+            <Button
+              variant="quiet"
+              className="bases__more"
+              loading={rows.isFetchingNextPage}
+              onClick={() => void rows.fetchNextPage()}
+            >
               {t("base.more")}
             </Button>
           )}
@@ -759,8 +772,13 @@ function Loaded({
         <ViewPanel
           panel={panel}
           table={table}
+          type={view.type}
           config={view.config}
           onChange={setConfig}
+          onEditProperty={(def) => {
+            setPanel(null);
+            edit(def);
+          }}
           onClose={() => setPanel(null)}
         />
       )}
@@ -833,6 +851,6 @@ function Loaded({
         confirming={remove.isPending}
         onConfirm={() => remove.mutate({ workspaceId, baseId: base.id })}
       />
-    </div>
+    </Screen>
   );
 }

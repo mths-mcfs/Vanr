@@ -1,15 +1,30 @@
-// The workspace's bases: each one's name, rows, the wiki page or source it belongs to, who made it and
-// when it last changed. A new base starts from a name, a CSV file, a table in Files, or as a linked
-// view of another base, whose rows it shares: an edit on either side shows on both.
+// The workspace's bases: one row each, with where it lives as the detail and how many rows it has. A new
+// base starts from a name (the screen's one primary action), or from the "more" menu: a CSV or XLSX
+// file, a table in Files, or a linked view of another base, whose rows it shares: an edit on either
+// side shows on both.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Base } from "@vanr/contract";
-import { Button, Callout, Dialog, DialogContent, EmptyState, Field, Icon, Input } from "@vanr/ui";
-import { FileSpreadsheet, Link2, Plus, Table2, Upload } from "lucide-react";
+import {
+  Button,
+  Callout,
+  Dialog,
+  DialogContent,
+  EmptyState,
+  Field,
+  Group,
+  Icon,
+  Input,
+  MenuItem,
+  Row,
+  Screen,
+} from "@vanr/ui";
+import { FileSpreadsheet, Link2, Plus, Upload } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { TITLE_MAX, useActorName, useRelativeTime } from "../shared.tsx";
+import { TITLE_MAX, useRelativeTime } from "../shared.tsx";
+import { MoreMenu, ScreenBar } from "./bar.tsx";
 
 type Making = "new" | "fromFile" | "linked" | null;
 
@@ -17,7 +32,6 @@ export function BasesScreen() {
   const t = useMessages("files");
   const { workspaceId } = useRouteParams("bases");
   const go = useGo();
-  const name = useActorName(workspaceId);
   const when = useRelativeTime();
   const describe = useErrorMessage("files");
   const bases = useApiQuery("listBases", { workspaceId });
@@ -36,31 +50,24 @@ export function BasesScreen() {
   });
 
   const actions = (
-    <div className="files__actions">
-      <Button icon={<Icon icon={Link2} />} variant="ghost" onClick={() => setMaking("linked")}>
-        {t("bases.linked")}
-      </Button>
-      <Button icon={<Icon icon={FileSpreadsheet} />} variant="ghost" onClick={() => setMaking("fromFile")}>
-        {t("bases.fromFile")}
-      </Button>
-      <Button
-        icon={<Icon icon={Upload} />}
-        loading={importCsv.isPending}
-        onClick={() => picker.current?.click()}
-      >
-        {t("bases.importCsv")}
-      </Button>
-      <Button
-        icon={<Icon icon={Upload} />}
-        variant="ghost"
-        loading={importXlsx.isPending}
-        onClick={() => xlsxPicker.current?.click()}
-      >
-        {t("bases.importXlsx")}
-      </Button>
+    <ScreenBar>
       <Button variant="primary" icon={<Icon icon={Plus} />} onClick={() => setMaking("new")}>
         {t("bases.new")}
       </Button>
+      <MoreMenu>
+        <MenuItem icon={<Icon icon={Upload} />} onSelect={() => picker.current?.click()}>
+          {t("bases.importCsv")}
+        </MenuItem>
+        <MenuItem icon={<Icon icon={Upload} />} onSelect={() => xlsxPicker.current?.click()}>
+          {t("bases.importXlsx")}
+        </MenuItem>
+        <MenuItem icon={<Icon icon={FileSpreadsheet} />} onSelect={() => setMaking("fromFile")}>
+          {t("bases.fromFile")}
+        </MenuItem>
+        <MenuItem icon={<Icon icon={Link2} />} onSelect={() => setMaking("linked")}>
+          {t("bases.linked")}
+        </MenuItem>
+      </MoreMenu>
       <input
         ref={picker}
         type="file"
@@ -101,7 +108,7 @@ export function BasesScreen() {
           });
         }}
       />
-    </div>
+    </ScreenBar>
   );
 
   let body: React.ReactNode;
@@ -118,8 +125,6 @@ export function BasesScreen() {
   } else if (bases.data.length === 0) {
     body = (
       <EmptyState
-        className="page__narrow"
-        icon={<Icon icon={Table2} size="lg" />}
         title={t("bases.empty.title")}
         description={t("bases.empty.body")}
         action={
@@ -131,39 +136,30 @@ export function BasesScreen() {
     );
   } else {
     body = (
-      <ul className="files__rows bases__list" aria-label={t("bases.list")}>
+      <Group aria-label={t("bases.list")}>
         {bases.data.map((base) => (
-          <li key={base.id} className="files__row bases__list-row">
-            <AppLink className="app-link files__name" route="base" params={{ workspaceId, baseId: base.id }}>
-              {base.title}
-            </AppLink>
-            <span className="files__meta">{t("bases.rows", { count: base.rowCount })}</span>
-            <span className="files__meta bases__wide">
-              {base.page !== null
+          <Row
+            key={base.id}
+            title={base.title}
+            detail={
+              base.page !== null
                 ? t("bases.onPage", { page: base.page.title })
                 : base.kind === "linked"
                   ? t("bases.isLinked")
-                  : ""}
-            </span>
-            <span className="files__meta bases__wide">{name(base.createdBy)}</span>
-            <time className="files__meta bases__wide" dateTime={base.updatedAt}>
-              {when(base.updatedAt)}
-            </time>
-          </li>
+                  : t("bases.changed", { when: when(base.updatedAt) })
+            }
+            value={base.kind === "linked" ? undefined : t("bases.rows", { count: base.rowCount })}
+            link={<AppLink route="base" params={{ workspaceId, baseId: base.id }} />}
+          />
         ))}
-      </ul>
+      </Group>
     );
   }
 
   return (
-    <div className="page files">
-      <header className="files__head">
-        <div>
-          <h1 className="page__title">{t("bases.title")}</h1>
-          <p className="page__muted">{t("bases.lead")}</p>
-        </div>
-        {actions}
-      </header>
+    <Screen className="bases">
+      <h1 className="vr-visually-hidden">{t("bases.title")}</h1>
+      {actions}
       {(importCsv.isError || importXlsx.isError) && (
         <Callout tone="danger" role="alert" title={t("bases.importFailed")}>
           {describe(importXlsx.error ?? importCsv.error)}
@@ -179,7 +175,7 @@ export function BasesScreen() {
       {making === "linked" && (
         <LinkedView workspaceId={workspaceId} onClose={() => setMaking(null)} onDone={opened} />
       )}
-    </div>
+    </Screen>
   );
 }
 
@@ -202,7 +198,7 @@ function NewBase({ workspaceId, onClose, onDone }: Making2) {
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="quiet" onClick={onClose}>
               {common("action.cancel")}
             </Button>
             <Button
@@ -259,21 +255,25 @@ function FromFile({ workspaceId, onClose, onDone }: Making2) {
         ) : tables.data.length === 0 ? (
           <p className="page__muted">{t("bases.noTables")}</p>
         ) : (
-          <ul className="files__rows" aria-label={t("bases.tables")}>
+          <Group aria-label={t("bases.tables")}>
             {tables.data.map((file) => (
-              <li key={file.id} className="bases__pick-row">
-                <span className="files__name">{file.title}</span>
-                <Button
-                  size="sm"
-                  loading={convert.isPending && convert.variables?.body.fileId === file.id}
-                  aria-label={t("bases.useTable", { title: file.title })}
-                  onClick={() => convert.mutate({ workspaceId, body: { fileId: file.id } })}
-                >
-                  {t("bases.use")}
-                </Button>
-              </li>
+              <Row
+                key={file.id}
+                title={file.title}
+                trailing={
+                  <Button
+                    size="sm"
+                    variant="quiet"
+                    loading={convert.isPending && convert.variables?.body.fileId === file.id}
+                    aria-label={t("bases.useTable", { title: file.title })}
+                    onClick={() => convert.mutate({ workspaceId, body: { fileId: file.id } })}
+                  >
+                    {t("bases.use")}
+                  </Button>
+                }
+              />
             ))}
-          </ul>
+          </Group>
         )}
         {convert.isError && (
           <Callout tone="danger" role="alert">
@@ -308,7 +308,7 @@ function LinkedView({ workspaceId, onClose, onDone }: Making2) {
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="quiet" onClick={onClose}>
               {common("action.cancel")}
             </Button>
             <Button

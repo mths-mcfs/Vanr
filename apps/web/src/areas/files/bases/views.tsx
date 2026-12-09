@@ -51,8 +51,8 @@ export type ViewProps = {
   onSave: (row: BaseRow, propId: string, value: unknown) => void;
   onMove: (row: BaseRow, move: Move) => void;
   onNewRow: (props?: Record<string, unknown>) => void;
-  /** The grid's column headers open their property. */
-  onEditProperty: (def: BasePropDef) => void;
+  /** The grid's column headers open their property; its last header adds one ("new"). */
+  onEditProperty: (def: BasePropDef | "new") => void;
   /** The view's name as shown (a nameless view goes by its type). */
   name: string;
 };
@@ -295,7 +295,7 @@ export function TableView(props: ViewProps) {
         }}
       >
         {row === null ? (
-          <th scope="rowgroup" colSpan={defs.length}>
+          <th scope="rowgroup" colSpan={defs.length + 1}>
             <GroupHead group={group} onNewRow={props.onNewRow} />
           </th>
         ) : (
@@ -303,6 +303,7 @@ export function TableView(props: ViewProps) {
             .getRow(row.id)
             .getAllCells()
             .map((cell) => <table.FlexRender key={cell.id} cell={cell} />)
+            .concat(<td key="end" className="bases__end" />)
         )}
       </tr>
     );
@@ -311,7 +312,7 @@ export function TableView(props: ViewProps) {
   const gap = (from: number, to: number) => (
     // biome-ignore lint/a11y/noAriaHiddenOnFocusable: an empty row, with nothing to focus.
     <tr key={`gap:${from}`} className="bases__gap" aria-hidden="true">
-      <td colSpan={defs.length} style={{ height: skipped(from, to) }} />
+      <td colSpan={defs.length + 1} style={{ height: skipped(from, to) }} />
     </tr>
   );
   // One body per group. A line never changes body while it is mounted: it would start over, without its draft.
@@ -337,6 +338,7 @@ export function TableView(props: ViewProps) {
           {defs.map((def) => (
             <col key={def.id} style={{ width: `${columnWidth(def, def.id === base.titlePropId)}rem` }} />
           ))}
+          <col className="bases__end-col" />
         </colgroup>
         <thead ref={head}>
           {table.getHeaderGroups().map((group) => (
@@ -344,6 +346,15 @@ export function TableView(props: ViewProps) {
               {group.headers.map((header) => (
                 <table.FlexRender key={header.id} header={header} />
               ))}
+              <th scope="col" className="bases__end">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<Icon icon={Plus} />}
+                  aria-label={t("property.new")}
+                  onClick={() => props.onEditProperty("new")}
+                />
+              </th>
             </tr>
           ))}
         </thead>
@@ -353,11 +364,6 @@ export function TableView(props: ViewProps) {
           </tbody>
         ))}
       </table>
-      {grouped === undefined && (
-        <Button size="sm" variant="ghost" icon={<Icon icon={Plus} />} onClick={() => props.onNewRow()}>
-          {t("row.new")}
-        </Button>
-      )}
     </div>
   );
 }

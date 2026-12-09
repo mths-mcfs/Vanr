@@ -1,5 +1,6 @@
-// What a view shows: conditions joined by "all" or "any", up to ten sorts, one group, and which
-// properties are visible. Every choice is saved in the view, so everyone who opens it sees the same.
+// What a view shows: conditions joined by "all" or "any", quick filters, up to ten sorts, one group, and
+// which properties are visible. Every choice is saved in the view, so everyone who opens it sees the
+// same. Each opens from the base's "more" menu as a drawer of groups and rows.
 import type {
   BaseFilterCondition,
   BasePropDef,
@@ -8,8 +9,9 @@ import type {
   BaseViewConfig,
   BaseViewType,
 } from "@vanr/contract";
-import { Button, Chip, Dialog, DialogContent } from "@vanr/ui";
-import { useEffect, useState } from "react";
+import { Button, Drawer, DrawerContent, Group, Icon, Row, SwitchRow } from "@vanr/ui";
+import { Plus } from "lucide-react";
+import { type ReactNode, useEffect, useId, useState } from "react";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
 import { formatEditable, parseNumber } from "./cells.tsx";
 import {
@@ -35,12 +37,14 @@ const ROW_PANELS: readonly Panel[] = ["filter", "sort", "group", "properties"];
 /** What each kind of view lets a person choose; the ones that show rows choose the same things. */
 export const panelsOf = (type: BaseViewType): readonly Panel[] =>
   type === "chart"
-    ? ["filter", "chart"]
+    ? ["filter", "chart", "properties"]
     : type === "calendar"
-      ? ["filter", "calendar"]
+      ? ["filter", "calendar", "properties"]
       : type === "form"
-        ? ["form"]
+        ? ["form", "properties"]
         : ROW_PANELS;
+/** The views whose rows show the visible properties. */
+const SHOWS_COLUMNS: ReadonlySet<BaseViewType> = new Set(["table", "board", "list", "gallery", "timeline"]);
 const CHART_KINDS: readonly Chart["kind"][] = ["column", "bar", "line", "donut", "number"];
 const CHART_AGGS: readonly Chart["agg"][] = ["count", "sum", "avg", "min", "max"];
 /** The operators that take several options as their value. */
@@ -50,34 +54,97 @@ const SORTS_MAX = 10;
 export function ViewPanel({
   panel,
   table,
+  type,
   config,
   onChange,
+  onEditProperty,
   onClose,
 }: {
   panel: Panel;
   table: BaseTable;
+  type: BaseViewType;
   config: BaseViewConfig;
   onChange: (config: BaseViewConfig) => void;
+  /** A property, or "new" for a new one. */
+  onEditProperty: (def: BasePropDef | "new") => void;
   onClose: () => void;
 }) {
   const t = useMessages("files");
   const common = useMessages("common");
+  const props = { table, config, onChange };
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent title={t(`panel.${panel}`)} closeLabel={common("action.close")}>
-        {panel === "filter" && <FilterPanel table={table} config={config} onChange={onChange} />}
-        {panel === "sort" && <SortPanel table={table} config={config} onChange={onChange} />}
-        {panel === "group" && <GroupPanel table={table} config={config} onChange={onChange} />}
-        {panel === "properties" && <PropertiesPanel table={table} config={config} onChange={onChange} />}
-        {panel === "chart" && <ChartPanel table={table} config={config} onChange={onChange} />}
-        {panel === "calendar" && <CalendarPanel table={table} config={config} onChange={onChange} />}
-        {panel === "form" && <FormPanel table={table} config={config} onChange={onChange} />}
-      </DialogContent>
-    </Dialog>
+    <Drawer open onOpenChange={(open) => !open && onClose()}>
+      <DrawerContent side="right" variant="floating" title={t(`panel.${panel}`)} className="bases__drawer">
+        <div className="bases__drawer-head">
+          <h2 className="bases__drawer-title">{t(`panel.${panel}`)}</h2>
+          <Button size="sm" variant="quiet" onClick={onClose}>
+            {common("action.close")}
+          </Button>
+        </div>
+        {panel === "filter" && <FilterPanel {...props} />}
+        {panel === "sort" && <SortPanel {...props} />}
+        {panel === "group" && <GroupPanel {...props} />}
+        {panel === "properties" && (
+          <PropertiesPanel {...props} columns={SHOWS_COLUMNS.has(type)} onEdit={onEditProperty} />
+        )}
+        {panel === "chart" && <ChartPanel {...props} />}
+        {panel === "calendar" && <CalendarPanel {...props} />}
+        {panel === "form" && <FormPanel {...props} />}
+      </DrawerContent>
+    </Drawer>
   );
 }
 
 type PanelProps = { table: BaseTable; config: BaseViewConfig; onChange: (config: BaseViewConfig) => void };
+
+/** A sentence on the sheet of the drawer, outside any group. */
+function Note({ children }: { children: ReactNode }) {
+  return <p className="bases__note">{children}</p>;
+}
+
+/** A property row whose value is a choice: the row's title is the choice's label. */
+function SelectRow({
+  label,
+  value,
+  onChange,
+  children,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  children: ReactNode;
+}) {
+  const id = useId();
+  return (
+    <Row
+      kind="property"
+      title={<label htmlFor={id}>{label}</label>}
+      value={
+        <select
+          id={id}
+          className="bases__select"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        >
+          {children}
+        </select>
+      }
+    />
+  );
+}
+
+/** The last row of a list group: adds one more. */
+function AddRow({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <Row
+      className="bases__add"
+      title={label}
+      leading={<Icon icon={Plus} size="sm" />}
+      trailing={null}
+      onClick={onClick}
+    />
+  );
+}
 
 /** A condition's value, by what the operator and the property need. */
 function ConditionValue({
@@ -208,114 +275,117 @@ function FilterPanel({ table, config, onChange }: PanelProps) {
   const t = useMessages("files");
   const lookup = useLookup("files");
   const { mode, conditions, nested } = flatFilter(config.filter);
-  if (nested) {
-    // Groups inside groups can't be shown here; rewriting them from a flat list would lose them.
-    return (
-      <div className="files__stack">
-        <p className="page__muted">{t("filter.nested")}</p>
-        <Button size="sm" onClick={() => onChange({ ...config, filter: null })}>
-          {t("filter.clear")}
-        </Button>
-      </div>
-    );
-  }
   const write = (nextMode: "and" | "or", next: BaseFilterCondition[]) =>
     onChange({ ...config, filter: toFilter(nextMode, next) });
   const first = table.defs[0];
   return (
-    <div className="files__stack">
-      {conditions.length > 1 && (
-        <label className="bases__inline">
-          {t("filter.match")}
-          <select
-            className="bases__select"
-            value={mode}
-            onChange={(event) => write(event.target.value as "and" | "or", conditions)}
-          >
-            <option value="and">{t("filter.all")}</option>
-            <option value="or">{t("filter.any")}</option>
-          </select>
-        </label>
-      )}
-      {conditions.length === 0 && <p className="page__muted">{t("filter.none")}</p>}
-      <ul className="bases__conditions" aria-label={t("panel.filter")}>
-        {conditions.map((condition, index) => {
-          const def = table.defs.find((each) => each.id === condition.prop);
-          const replace = (next: BaseFilterCondition) =>
-            write(
-              mode,
-              conditions.map((each, at) => (at === index ? next : each)),
-            );
-          return (
-            // biome-ignore lint/suspicious/noArrayIndexKey: a condition has no id; it is its place in the list.
-            <li key={index} className="bases__condition">
-              <select
-                className="bases__select"
-                aria-label={t("filter.prop", { n: index + 1 })}
-                value={condition.prop}
-                onChange={(event) => {
-                  const next = table.defs.find((each) => each.id === event.target.value);
-                  if (next !== undefined) replace(newCondition(next));
-                }}
+    <>
+      {nested ? (
+        // Groups inside groups can't be shown here; rewriting them from a flat list would lose them.
+        <>
+          <Note>{t("filter.nested")}</Note>
+          <Button size="sm" variant="quiet" onClick={() => onChange({ ...config, filter: null })}>
+            {t("filter.clear")}
+          </Button>
+        </>
+      ) : (
+        <>
+          {conditions.length === 0 && <Note>{t("filter.none")}</Note>}
+          {conditions.length > 1 && (
+            <Group>
+              <SelectRow
+                label={t("filter.match")}
+                value={mode}
+                onChange={(next) => write(next as "and" | "or", conditions)}
               >
-                {table.defs.map((each) => (
-                  <option key={each.id} value={each.id}>
-                    {each.name}
-                  </option>
-                ))}
-              </select>
-              {def !== undefined && (
-                <select
-                  className="bases__select"
-                  aria-label={t("filter.op", { n: index + 1 })}
-                  value={condition.op}
-                  onChange={(event) => {
-                    // Switching between one option and several keeps what was chosen, in the shape the
-                    // new operator takes.
-                    const op = event.target.value;
-                    const current = condition.value;
-                    const value = MANY.has(op)
-                      ? Array.isArray(current)
-                        ? current
-                        : typeof current === "string"
-                          ? [current]
-                          : []
-                      : Array.isArray(current)
-                        ? (current[0] ?? def.options?.[0]?.id ?? "")
-                        : current;
-                    replace({ ...condition, op, ...(value !== undefined && { value }) });
-                  }}
-                >
-                  {operatorsFor(def).map((op) => (
-                    <option key={op} value={op}>
-                      {lookup(`op.${op}`) ?? op}
-                    </option>
-                  ))}
-                </select>
-              )}
-              <ConditionValue table={table} condition={condition} onChange={replace} />
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() =>
-                  write(
-                    mode,
-                    conditions.filter((_, at) => at !== index),
-                  )
-                }
-              >
-                {t("filter.remove")}
-              </Button>
-            </li>
-          );
-        })}
-      </ul>
-      {first !== undefined && (
-        <Button size="sm" onClick={() => write(mode, [...conditions, newCondition(first)])}>
-          {t("filter.add")}
-        </Button>
+                <option value="and">{t("filter.all")}</option>
+                <option value="or">{t("filter.any")}</option>
+              </SelectRow>
+            </Group>
+          )}
+          <Group list aria-label={t("panel.filter")}>
+            {conditions.map((condition, index) => {
+              const def = table.defs.find((each) => each.id === condition.prop);
+              const replace = (next: BaseFilterCondition) =>
+                write(
+                  mode,
+                  conditions.map((each, at) => (at === index ? next : each)),
+                );
+              return (
+                // biome-ignore lint/suspicious/noArrayIndexKey: a condition has no id; it is its place in the list.
+                <li key={index} className="bases__condition">
+                  <select
+                    className="bases__select"
+                    aria-label={t("filter.prop", { n: index + 1 })}
+                    value={condition.prop}
+                    onChange={(event) => {
+                      const next = table.defs.find((each) => each.id === event.target.value);
+                      if (next !== undefined) replace(newCondition(next));
+                    }}
+                  >
+                    {table.defs.map((each) => (
+                      <option key={each.id} value={each.id}>
+                        {each.name}
+                      </option>
+                    ))}
+                  </select>
+                  {def !== undefined && (
+                    <select
+                      className="bases__select"
+                      aria-label={t("filter.op", { n: index + 1 })}
+                      value={condition.op}
+                      onChange={(event) => {
+                        // Switching between one option and several keeps what was chosen, in the shape the
+                        // new operator takes.
+                        const op = event.target.value;
+                        const current = condition.value;
+                        const value = MANY.has(op)
+                          ? Array.isArray(current)
+                            ? current
+                            : typeof current === "string"
+                              ? [current]
+                              : []
+                          : Array.isArray(current)
+                            ? (current[0] ?? def.options?.[0]?.id ?? "")
+                            : current;
+                        replace({ ...condition, op, ...(value !== undefined && { value }) });
+                      }}
+                    >
+                      {operatorsFor(def).map((op) => (
+                        <option key={op} value={op}>
+                          {lookup(`op.${op}`) ?? op}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <ConditionValue table={table} condition={condition} onChange={replace} />
+                  <Button
+                    size="sm"
+                    variant="quiet"
+                    className="bases__condition-remove"
+                    onClick={() =>
+                      write(
+                        mode,
+                        conditions.filter((_, at) => at !== index),
+                      )
+                    }
+                  >
+                    {t("filter.remove")}
+                  </Button>
+                </li>
+              );
+            })}
+            {first !== undefined && (
+              <AddRow
+                label={t("filter.add")}
+                onClick={() => write(mode, [...conditions, newCondition(first)])}
+              />
+            )}
+          </Group>
+        </>
       )}
-    </div>
+      <QuickFilters table={table} config={config} onChange={onChange} />
+    </>
   );
 }
 
@@ -325,9 +395,9 @@ function SortPanel({ table, config, onChange }: PanelProps) {
   const write = (next: BaseSort[]) => onChange({ ...config, sorts: next });
   const unused = table.defs.find((def) => !sorts.some((sort) => sort.prop === def.id));
   return (
-    <div className="files__stack">
-      {sorts.length === 0 && <p className="page__muted">{t("sort.none")}</p>}
-      <ol className="bases__conditions" aria-label={t("panel.sort")}>
+    <>
+      {sorts.length === 0 && <Note>{t("sort.none")}</Note>}
+      <Group list aria-label={t("panel.sort")}>
         {sorts.map((sort, index) => (
           <li key={sort.prop} className="bases__condition">
             <select
@@ -359,18 +429,21 @@ function SortPanel({ table, config, onChange }: PanelProps) {
               <option value="asc">{t("sort.asc")}</option>
               <option value="desc">{t("sort.desc")}</option>
             </select>
-            <Button size="sm" variant="ghost" onClick={() => write(sorts.filter((_, at) => at !== index))}>
+            <Button
+              size="sm"
+              variant="quiet"
+              className="bases__condition-remove"
+              onClick={() => write(sorts.filter((_, at) => at !== index))}
+            >
               {t("filter.remove")}
             </Button>
           </li>
         ))}
-      </ol>
-      {unused !== undefined && sorts.length < SORTS_MAX && (
-        <Button size="sm" onClick={() => write([...sorts, { prop: unused.id, dir: "asc" }])}>
-          {t("sort.add")}
-        </Button>
-      )}
-    </div>
+        {unused !== undefined && sorts.length < SORTS_MAX && (
+          <AddRow label={t("sort.add")} onClick={() => write([...sorts, { prop: unused.id, dir: "asc" }])} />
+        )}
+      </Group>
+    </>
   );
 }
 
@@ -382,62 +455,71 @@ function GroupPanel({ table, config, onChange }: PanelProps) {
   const [hideEmpty, setHideEmpty] = useState(config.groupBy?.hideEmpty === true);
   const prop = config.groupBy?.prop ?? "";
   return (
-    <div className="files__stack">
-      <label className="bases__inline">
-        {t("group.by")}
-        <select
-          className="bases__select"
-          value={prop}
-          onChange={(event) =>
-            onChange({
-              ...config,
-              groupBy: event.target.value === "" ? null : { prop: event.target.value, hideEmpty },
-            })
-          }
-        >
-          <option value="">{t("group.none")}</option>
-          {choices.map((def) => (
-            <option key={def.id} value={def.id}>
-              {def.name}
-            </option>
-          ))}
-        </select>
-      </label>
+    <Group>
+      <SelectRow
+        label={t("group.by")}
+        value={prop}
+        onChange={(next) => onChange({ ...config, groupBy: next === "" ? null : { prop: next, hideEmpty } })}
+      >
+        <option value="">{t("group.none")}</option>
+        {choices.map((def) => (
+          <option key={def.id} value={def.id}>
+            {def.name}
+          </option>
+        ))}
+      </SelectRow>
       {prop !== "" && (
-        <label className="bases__choice">
-          <input
-            type="checkbox"
-            checked={hideEmpty}
-            onChange={(event) => {
-              setHideEmpty(event.target.checked);
-              onChange({ ...config, groupBy: { prop, hideEmpty: event.target.checked } });
-            }}
-          />
-          {t("group.hideEmpty")}
-        </label>
+        <SwitchRow
+          title={t("group.hideEmpty")}
+          checked={hideEmpty}
+          onCheckedChange={(checked) => {
+            setHideEmpty(checked);
+            onChange({ ...config, groupBy: { prop, hideEmpty: checked } });
+          }}
+        />
       )}
-    </div>
+    </Group>
   );
 }
 
-function PropertiesPanel({ table, config, onChange }: PanelProps) {
+/** The table's properties, each opening its settings, and which of them the view shows. */
+function PropertiesPanel({
+  table,
+  config,
+  onChange,
+  columns,
+  onEdit,
+}: PanelProps & { columns: boolean; onEdit: (def: BasePropDef | "new") => void }) {
   const t = useMessages("files");
   return (
-    <ul className="bases__conditions" aria-label={t("panel.properties")}>
-      {table.defs.map((def) => (
-        <li key={def.id}>
-          <label className="bases__choice">
-            <input
-              type="checkbox"
+    <>
+      <Group label={t("property.list")}>
+        {table.defs.map((def) => (
+          <Row
+            key={def.id}
+            kind="property"
+            title={def.name}
+            value={t(`type.${def.type}`)}
+            trailing="chevron"
+            onClick={() => onEdit(def)}
+          />
+        ))}
+        <AddRow label={t("property.new")} onClick={() => onEdit("new")} />
+      </Group>
+      {columns && (
+        <Group label={t("property.shown")}>
+          {table.defs.map((def) => (
+            <SwitchRow
+              key={def.id}
+              title={def.name}
               checked={!isHidden(config, def.id)}
               disabled={def.id === table.titlePropId}
-              onChange={() => onChange(toggleColumn(table, config, def.id))}
+              onCheckedChange={() => onChange(toggleColumn(table, config, def.id))}
             />
-            {def.name}
-          </label>
-        </li>
-      ))}
-    </ul>
+          ))}
+        </Group>
+      )}
+    </>
   );
 }
 
@@ -457,21 +539,14 @@ function PropSelect({
   onChange: (id: string | null) => void;
 }) {
   return (
-    <label className="bases__inline">
-      {label}
-      <select
-        className="bases__select"
-        value={value?.id ?? ""}
-        onChange={(event) => onChange(event.target.value === "" ? null : event.target.value)}
-      >
-        {none !== undefined && <option value="">{none}</option>}
-        {defs.map((def) => (
-          <option key={def.id} value={def.id}>
-            {def.name}
-          </option>
-        ))}
-      </select>
-    </label>
+    <SelectRow label={label} value={value?.id ?? ""} onChange={(next) => onChange(next === "" ? null : next)}>
+      {none !== undefined && <option value="">{none}</option>}
+      {defs.map((def) => (
+        <option key={def.id} value={def.id}>
+          {def.name}
+        </option>
+      ))}
+    </SelectRow>
   );
 }
 
@@ -483,28 +558,24 @@ function ChartPanel({ table, config, onChange }: PanelProps) {
   const write = (next: Partial<NonNullable<BaseViewConfig["chart"]>>) =>
     onChange({ ...config, chart: { kind, agg, x: x?.id ?? null, y: y?.id ?? null, ...next } });
   return (
-    <div className="files__stack">
-      <label className="bases__inline">
-        {t("chart.kind")}
-        <select
-          className="bases__select"
+    <>
+      <Group>
+        <SelectRow
+          label={t("chart.kind")}
           value={kind}
-          onChange={(event) => write({ kind: event.target.value as Chart["kind"] })}
+          onChange={(next) => write({ kind: next as Chart["kind"] })}
         >
           {CHART_KINDS.map((each) => (
             <option key={each} value={each}>
               {t(`chart.kind.${each}`)}
             </option>
           ))}
-        </select>
-      </label>
-      <label className="bases__inline">
-        {t("chart.show")}
-        <select
-          className="bases__select"
+        </SelectRow>
+        <SelectRow
+          label={t("chart.show")}
           value={agg}
-          onChange={(event) => {
-            const next = event.target.value as Chart["agg"];
+          onChange={(value) => {
+            const next = value as Chart["agg"];
             write({ agg: next, y: next === "count" ? null : (y?.id ?? numbers[0]?.id ?? null) });
           }}
         >
@@ -513,28 +584,28 @@ function ChartPanel({ table, config, onChange }: PanelProps) {
               {t(`chart.agg.${each}`)}
             </option>
           ))}
-        </select>
-      </label>
-      {numbers.length === 0 && <p className="page__muted">{t("chart.noNumbers")}</p>}
-      {agg !== "count" && numbers.length > 0 && (
-        <PropSelect
-          label={t("chart.of")}
-          {...(y === undefined && { none: t("cell.choose") })}
-          defs={numbers}
-          value={y}
-          onChange={(id) => write({ y: id })}
-        />
-      )}
-      {kind !== "number" && (
-        <PropSelect
-          label={t("group.by")}
-          none={t("group.none")}
-          defs={table.defs.filter(chartable)}
-          value={x}
-          onChange={(id) => write({ x: id })}
-        />
-      )}
-    </div>
+        </SelectRow>
+        {agg !== "count" && numbers.length > 0 && (
+          <PropSelect
+            label={t("chart.of")}
+            {...(y === undefined && { none: t("cell.choose") })}
+            defs={numbers}
+            value={y}
+            onChange={(id) => write({ y: id })}
+          />
+        )}
+        {kind !== "number" && (
+          <PropSelect
+            label={t("group.by")}
+            none={t("group.none")}
+            defs={table.defs.filter(chartable)}
+            value={x}
+            onChange={(id) => write({ x: id })}
+          />
+        )}
+      </Group>
+      {numbers.length === 0 && <Note>{t("chart.noNumbers")}</Note>}
+    </>
   );
 }
 
@@ -542,9 +613,9 @@ function CalendarPanel({ table, config, onChange }: PanelProps) {
   const t = useMessages("files");
   const dates = calendarDates(table, config);
   const dated = table.defs.filter(isDated);
-  if (dated.length === 0) return <p className="page__muted">{t("calendar.noDates")}</p>;
+  if (dated.length === 0) return <Note>{t("calendar.noDates")}</Note>;
   return (
-    <div className="files__stack">
+    <Group>
       <PropSelect
         label={t("calendar.start")}
         {...(dates === null && { none: t("cell.choose") })}
@@ -559,7 +630,7 @@ function CalendarPanel({ table, config, onChange }: PanelProps) {
         value={dates?.end}
         onChange={(id) => onChange({ ...config, endProp: id })}
       />
-    </div>
+    </Group>
   );
 }
 
@@ -567,52 +638,35 @@ function FormPanel({ table, config, onChange }: PanelProps) {
   const t = useMessages("files");
   const asked = formDefs(table, config).map((def) => def.id);
   return (
-    <ul className="bases__conditions" aria-label={t("panel.form")}>
+    <Group aria-label={t("panel.form")}>
       {table.defs
         .filter((def) => !isComputed(def))
         .map((def) => (
-          <li key={def.id}>
-            <label className="bases__choice">
-              <input
-                type="checkbox"
-                checked={asked.includes(def.id)}
-                onChange={(event) =>
-                  onChange({
-                    ...config,
-                    formProps: event.target.checked
-                      ? [...asked, def.id]
-                      : asked.filter((id) => id !== def.id),
-                  })
-                }
-              />
-              {def.name}
-            </label>
-          </li>
+          <SwitchRow
+            key={def.id}
+            title={def.name}
+            checked={asked.includes(def.id)}
+            onCheckedChange={(checked) =>
+              onChange({
+                ...config,
+                formProps: checked ? [...asked, def.id] : asked.filter((id) => id !== def.id),
+              })
+            }
+          />
         ))}
-    </ul>
+    </Group>
   );
 }
 
 type QuickFilter = NonNullable<BaseViewConfig["quickFilters"]>[number];
 type QuickChoice = { key: string; label: string; filter: QuickFilter };
 
-/**
- * Quick filters: one-tap conditions on a choice, a person or a checkbox, joined with "and" to the
- * view's filter. Each shows as a chip that removes it.
- */
-export function QuickFilters({
-  table,
-  config,
-  onChange,
-}: {
-  table: BaseTable;
-  config: BaseViewConfig;
-  onChange: (config: BaseViewConfig) => void;
-}) {
+const quickKey = (filter: QuickFilter) => `${filter.prop}:${String(filter.value)}`;
+
+/** The one-tap conditions a table offers: on a choice, a person or a checkbox. */
+function useQuickChoices(table: BaseTable): QuickChoice[] {
   const t = useMessages("files");
-  const quick = config.quickFilters ?? [];
-  const write = (next: typeof quick) => onChange({ ...config, quickFilters: next });
-  const choices = table.defs.flatMap((def): QuickChoice[] => {
+  return table.defs.flatMap((def): QuickChoice[] => {
     if (def.type === "checkbox")
       return [
         {
@@ -637,40 +691,49 @@ export function QuickFilters({
       filter: { prop: def.id, op, value: option.id },
     }));
   });
-  const keyOf = (filter: (typeof quick)[number]) => `${filter.prop}:${String(filter.value)}`;
-  const label = (filter: (typeof quick)[number]) =>
-    choices.find((each) => each.key === keyOf(filter))?.label ?? filter.prop;
+}
+
+/**
+ * Quick filters: one-tap conditions on a choice, a person or a checkbox, joined with "and" to the
+ * view's filter. Each is a switch.
+ */
+function QuickFilters({ table, config, onChange }: PanelProps) {
+  const t = useMessages("files");
+  const quick = config.quickFilters ?? [];
+  const choices = useQuickChoices(table);
   if (choices.length === 0) return null;
   return (
-    <div className="bases__quick">
-      {quick.map((filter) => (
-        <Chip
-          key={keyOf(filter)}
-          onRemove={() => write(quick.filter((each) => keyOf(each) !== keyOf(filter)))}
-          removeLabel={t("quick.remove", { filter: label(filter) })}
-        >
-          {label(filter)}
-        </Chip>
-      ))}
-      <select
-        className="bases__select bases__select--field bases__quick-add"
-        aria-label={t("quick.add")}
-        value=""
-        onChange={(event) => {
-          const picked = choices.find((each) => each.key === event.target.value);
-          if (picked !== undefined && !quick.some((each) => keyOf(each) === picked.key))
-            write([...quick, picked.filter]);
-        }}
-      >
-        <option value="">{t("quick.add")}</option>
-        {choices
-          .filter((each) => !quick.some((filter) => keyOf(filter) === each.key))
-          .map((each) => (
-            <option key={each.key} value={each.key}>
-              {each.label}
-            </option>
-          ))}
-      </select>
-    </div>
+    <Group label={t("quick.title")}>
+      {choices.map((choice) => {
+        const on = quick.some((each) => quickKey(each) === choice.key);
+        return (
+          <SwitchRow
+            key={choice.key}
+            title={choice.label}
+            checked={on}
+            onCheckedChange={(checked) =>
+              onChange({
+                ...config,
+                quickFilters: checked
+                  ? [...quick, choice.filter]
+                  : quick.filter((each) => quickKey(each) !== choice.key),
+              })
+            }
+          />
+        );
+      })}
+    </Group>
   );
+}
+
+/** What the view's filter holds, in words: its quick filters by name, then how many conditions. */
+export function useFilterSummary(table: BaseTable, config: BaseViewConfig): string[] {
+  const t = useMessages("files");
+  const choices = useQuickChoices(table);
+  const quick = (config.quickFilters ?? []).map(
+    (filter) => choices.find((each) => each.key === quickKey(filter))?.label ?? filter.prop,
+  );
+  const { conditions, nested } = flatFilter(config.filter);
+  const count = nested ? 1 : conditions.length;
+  return count > 0 ? [...quick, t("filter.conditions", { count })] : quick;
 }
