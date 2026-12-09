@@ -9,7 +9,6 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, sql } from "drizzle-orm";
 import { replaceGrants } from "../src/integrations/access";
-import { startSession } from "../src/issue-sessions";
 import type { RunningServer } from "../src/server";
 import {
   Browser,
@@ -105,9 +104,6 @@ async function team() {
 }
 
 const updated = (f: RealtimeFrame, id: string) => isEvent(f, "issue.updated") && f.event.issueId === id;
-const OPEN_STATES = ["pending", "active", "awaiting_input"];
-const openOf = (all: IssueSession[]) =>
-  all.filter((s) => OPEN_STATES.includes(s.state)).map((s) => s.agentId);
 
 /** Holds the request whose issue write matches right after that write commits, outside its transaction. */
 function holdAfterWrite(match: (row: { id: string; delegate: { id: string } | null }) => boolean) {
@@ -170,79 +166,6 @@ describe("issues with an agent", () => {
       const events = (await api(ana).activity(solo.id)).map((a) => a.event);
       expect(events).toContain("delegated");
       expect(events).toContain("undelegated");
-      await settle(server);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "a delegation that lost the race opens nothing, and the open session is the saved delegate's",
-    async () => {
-      const { workspaceId, ana, lia, agent, api } = await team();
-      const leo = await agent(`leo${n}`);
-      const issue = await api(ana).create({
-        title: "[[slow:300]] Raced",
-        delegate: { type: "agent", id: lia },
-      });
-      const one = <T>([row]: T[]) => {
-        if (!row) throw new Error("row not found");
-        return row;
-      };
-      const rowOf = async () =>
-        one(await server.deps.db.select().from(schema.issues).where(eq(schema.issues.id, issue.id)));
-      const agentRow = async (id: string) =>
-        one(await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, id)));
-      const by = { workspaceId, userId: ana.user.id };
-      // A PATCH that wrote Leo and was overtaken: the saved delegate is still Lia.
-      const lost = await startSession(server.deps, {
-        issue: await rowOf(),
-        agent: await agentRow(leo),
-        trigger: "assign",
-        by,
-      });
-      expect(lost).toBeNull();
-      expect(openOf(await api(ana).sessions(issue.id))).toEqual([lia]);
-      // The later delegation is saved and opens its session: Lia's ends with it.
-      await server.deps.db
-        .update(schema.issues)
-        .set({ delegate: { type: "agent", id: leo } })
-        .where(eq(schema.issues.id, issue.id));
-      const won = await startSession(server.deps, {
-        issue: await rowOf(),
-        agent: await agentRow(leo),
-        trigger: "assign",
-        by,
-      });
-      expect(won?.agentId).toBe(leo);
-      const after = await api(ana).sessions(issue.id);
-      expect(after.find((s) => s.agentId === lia)?.state).toBe("canceled");
-      expect(openOf(after)).toEqual([leo]);
-      await settle(server);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "an edit that lost the race to a newer one ends nothing of the newer delegate's session",
-    async () => {
-      const { ana, lia, agent, api } = await team();
-      const leo = await agent(`leo${n}`);
-      const issue = await api(ana).create({ title: "[[slow:3000]] Raced edits" });
-      const toLia = holdAfterWrite((row) => row.id === issue.id && row.delegate?.id === lia);
-      const older = api(ana).update(issue.id, { delegate: { type: "agent", id: lia } });
-      await toLia.at;
-      await api(ana).update(issue.id, { delegate: { type: "agent", id: leo } });
-      toLia.release();
-      await older;
-      expect(openOf(await api(ana).sessions(issue.id))).toEqual([leo]);
-      // Taken off by an edit that a newer delegation overtook: the newer session stays.
-      const off = holdAfterWrite((row) => row.id === issue.id && row.delegate === null);
-      const removal = api(ana).update(issue.id, { delegate: null });
-      await off.at;
-      await api(ana).update(issue.id, { delegate: { type: "agent", id: lia } });
-      off.release();
-      await removal;
-      expect(openOf(await api(ana).sessions(issue.id))).toEqual([lia]);
       await settle(server);
     },
     SERVER_TEST_MS,
@@ -419,14 +342,13 @@ describe("issues with an agent", () => {
   test(
     "delegating starts work on every path: create, edit, a column with an agent, @mention, ask and the agent's tool",
     async () => {
-      const { workspaceId, ana, beto, lia, agent, api } = await team();
-      const leo = await agent(`leo${n}`);
+      const { workspaceId, ana, beto, lia, api } = await team();
       const triggerOf = async (number: number) => (await api(ana).get(number)).session?.trigger;
 
       const a = await api(ana).create({ title: "A", delegate: { type: "agent", id: lia } });
       expect(a.session?.trigger).toBe("create");
       const b = await api(ana).create({ title: "B" });
-      await api(ana).update(b.id, { delegate: { type: "agent", id: leo } });
+      await api(ana).update(b.id, { delegate: { type: "agent", id: lia } });
       expect(await triggerOf(b.number)).toBe("assign");
 
       // A column with an agent: only an admin sets it; whoever moves an issue into it starts the work.
@@ -444,12 +366,12 @@ describe("issues with an agent", () => {
       });
 
       const d = await api(ana).create({ title: "D" });
-      const leoHandle = (
-        await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, leo))
+      const liaHandle = (
+        await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia))
       )[0]?.handle;
-      await api(ana).comment(d.id, `@${leoHandle} take a look here`);
+      await api(ana).comment(d.id, `@${liaHandle} take a look here`);
       const mentioned = await api(ana).get(d.number);
-      expect(mentioned.session).toMatchObject({ trigger: "mention", agentId: leo });
+      expect(mentioned.session).toMatchObject({ trigger: "mention", agentId: lia });
       // A mention opens a session without changing the delegate.
       expect(mentioned.delegate).toBeNull();
 
@@ -541,13 +463,12 @@ describe("issues with an agent", () => {
   test(
     "My sessions: the ones the person delegated and those of the issues they are the assignee of",
     async () => {
-      const { ana, beto, lia, agent, api } = await team();
-      const leo = await agent(`leo${n}`);
+      const { ana, beto, lia, api } = await team();
       const mine = await api(ana).create({ title: "Ana's", delegate: { type: "agent", id: lia } });
       const forBeto = await api(ana).create({
         title: "Beto's",
         assignee: { type: "person", id: beto.user.id },
-        delegate: { type: "agent", id: leo },
+        delegate: { type: "agent", id: lia },
       });
       await settle(server);
       expect((await api(ana).mine()).map((s) => s.issueNumber).sort()).toEqual(

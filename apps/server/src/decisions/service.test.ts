@@ -244,6 +244,8 @@ async function approvalItem(
       title: "Send the refund email",
       effect: "K3",
       payloadHash: "hash-seen",
+      // The Principal Agent's approval is decided by whoever asked: its owner here.
+      requesterUserId: owner.userId,
       sectorId: more.sector ?? (withRun ? sectorId : null),
       channelId: more.channelId ?? null,
       expiresAt: new Date(Date.now() + 3_600_000),
@@ -808,7 +810,7 @@ describe("who sees and who resolves", () => {
 });
 
 describe("an approval's item", () => {
-  test("only the agent's owner decides, only the effect they saw, and the waiting run is woken", async () => {
+  test("only whoever asked decides, only the effect they saw, and the waiting run is woken", async () => {
     const { approval, item } = await approvalItem(people.bia, true);
     const { ports } = recordingPorts();
     const approve = (me: WorkspaceMember, payloadHash?: string) =>
@@ -854,32 +856,6 @@ describe("an approval's item", () => {
       ),
     ).toBe("409:decision.already_resolved");
     expect(await itemRow(item.id)).toMatchObject({ status: "resolved", resolution: { choice: "reject" } });
-  });
-
-  test("S3: the owner is checked again under the agent's lock, so an owner change before the commit refuses the old owner", async () => {
-    const { approval, item } = await approvalItem(people.bia);
-    const { ports } = recordingPorts();
-    // The owner changes after the check before the transaction, before the transaction itself.
-    const db = new Proxy(server.deps.db, {
-      get(target, prop) {
-        if (prop === "transaction")
-          return async (fn: Parameters<typeof target.transaction>[0]) => {
-            await target
-              .update(schema.agents)
-              .set({ ownerUserId: people.caio.userId })
-              .where(eq(schema.agents.id, approval.agentId));
-            return target.transaction(fn);
-          };
-        const value = Reflect.get(target, prop, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    const approve = { outcome: "resolved", choice: "approve", note: null, payloadHash: "hash-seen" } as const;
-    expect(await status(resolveDecision({ ...server.deps, db }, ports, people.bia, item.id, approve))).toBe(
-      "403:forbidden",
-    );
-    const [row] = await server.deps.db.select().from(approvals).where(eq(approvals.id, approval.id));
-    expect(row?.status).toBe("pending");
   });
 
   test("S7: the queue shows the approval as it is now, after an edit changed its effect and text", async () => {
