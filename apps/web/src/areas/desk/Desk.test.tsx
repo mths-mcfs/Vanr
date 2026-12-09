@@ -886,8 +886,12 @@ describe("Settings -> Bridges", () => {
     expect(screen.getByText(/^whsec_brg_wa_uazapi_v/)).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
+    // Saving the connection keeps the bridge open; connecting another starts from the list.
+    expect(await screen.findByRole("group", { name: "WhatsApp Comercial" })).toBeDefined();
+    await app.user.click(screen.getByRole("link", { name: "All bridges" }));
+
     // Create Z-API bridge with clientToken, clear it, and test destination switch requirement.
-    await app.user.click(screen.getByRole("button", { name: "Connect a bridge" }));
+    await app.user.click(await screen.findByRole("button", { name: "Connect a bridge" }));
     await app.user.click(
       within(await screen.findByRole("dialog", { name: "Connect a bridge" })).getByRole("button", {
         name: /^WhatsApp/,
