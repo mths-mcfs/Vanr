@@ -1,13 +1,14 @@
-// A channel or a direct message, in one column for reading: what stands above it (the channel's tools, or
-// who the agent is), its history with the agents at work below it, the person's private drafts, who is
-// typing, and the composer (or, for someone reading a public channel they have not joined, a way to
-// join). The open tab shows the name, so the heading is there for who can't see it. A channel this person
+// A channel or a direct message, in one column for reading: what stands above it (a channel's topic and
+// its "more" menu, or who the agent is), its history with the agents at work below it, the person's
+// private drafts, who is typing, and the composer (or, for someone reading a public channel they have not
+// joined, a way to join). The column beside it shows the name, so the heading is there for who can't see
+// it. A channel's people, pins and settings open in a drawer from the "more" menu. A channel this person
 // cannot read looks exactly like one that does not exist.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Channel, Message } from "@vanr/contract";
-import { Button, EmptyState, ErrorState, Icon, Spinner } from "@vanr/ui";
-import { Lock, MessagesSquare, Pin, Settings2, Users, WifiOff } from "lucide-react";
+import { Button, Icon, Menu, MenuContent, MenuItem, MenuTrigger, Screen, Spinner } from "@vanr/ui";
+import { Lock, MoreHorizontal, Pin, Settings2, Users, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
@@ -17,7 +18,7 @@ import { useClock } from "../../platform/clock.tsx";
 import { useChannelSubscription, useRealtimeStatus } from "../../realtime/react.tsx";
 import { useDirectory } from "../control/cards.ts";
 import { AgentDmHeader, useStarters } from "./AgentDmHeader.tsx";
-import { MembersDialog, PinsDialog, SettingsDialog, useMemberCount, usePinToggle } from "./ChannelPanels.tsx";
+import { ChannelDrawer, type ChannelPanel, usePinToggle } from "./ChannelPanels.tsx";
 import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
 import { Drafts } from "./Drafts.tsx";
@@ -282,11 +283,9 @@ function History({
             </div>
           )}
           {messages.length === 0 && live.length === 0 ? (
-            <EmptyState
-              icon={<Icon icon={MessagesSquare} size="lg" />}
-              title={target.kind === "channel" ? t("history.emptyChannel") : t("history.emptyDm")}
-              description={t("history.emptyHint")}
-            />
+            <p className="chat-empty">
+              {target.kind === "channel" ? t("history.emptyChannel") : t("history.emptyDm")}
+            </p>
           ) : (
             <MessageLog
               messages={messages}
@@ -407,40 +406,35 @@ function ConversationView({
   );
 }
 
-/** The channel's people, pins and settings, above the history. */
+/** The recap, and the "more" menu that opens the channel's people, pins or settings in a drawer. */
 function ChannelTools({ channel, onFocus }: { channel: Channel; onFocus: (messageId: string) => void }) {
   const t = useMessages("chat");
   const { member } = useConversation();
-  const count = useMemberCount();
-  const [open, setOpen] = useState<"members" | "pins" | "settings" | null>(null);
-  const close = () => setOpen(null);
+  const [open, setOpen] = useState<ChannelPanel | null>(null);
   return (
     <div className="chat__tools">
       <RecapButton onOpenMessage={onFocus} />
-      <Button
-        size="sm"
-        variant="ghost"
-        onClick={() => setOpen("members")}
-        icon={<Icon icon={Users} size="sm" />}
-      >
-        {count === undefined ? t("people.button") : t("people.buttonCount", { count })}
-      </Button>
-      <Button size="sm" variant="ghost" onClick={() => setOpen("pins")} icon={<Icon icon={Pin} size="sm" />}>
-        {t("pins.button")}
-      </Button>
-      {member && (
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => setOpen("settings")}
-          icon={<Icon icon={Settings2} size="sm" />}
-        >
-          {t("setup.button")}
-        </Button>
-      )}
-      {open === "members" && <MembersDialog channel={channel} onClose={close} />}
-      {open === "pins" && <PinsDialog onClose={close} />}
-      {open === "settings" && <SettingsDialog channel={channel} onClose={close} />}
+      <Menu>
+        <MenuTrigger asChild>
+          <button type="button" className="chat-icon-button" aria-label={t("more.label")}>
+            <Icon icon={MoreHorizontal} size="sm" />
+          </button>
+        </MenuTrigger>
+        <MenuContent align="end">
+          <MenuItem icon={<Icon icon={Users} size="sm" />} onSelect={() => setOpen("members")}>
+            {t("people.button")}
+          </MenuItem>
+          <MenuItem icon={<Icon icon={Pin} size="sm" />} onSelect={() => setOpen("pins")}>
+            {t("pins.button")}
+          </MenuItem>
+          {member && (
+            <MenuItem icon={<Icon icon={Settings2} size="sm" />} onSelect={() => setOpen("settings")}>
+              {t("setup.button")}
+            </MenuItem>
+          )}
+        </MenuContent>
+      </Menu>
+      {open !== null && <ChannelDrawer channel={channel} panel={open} onClose={() => setOpen(null)} />}
     </div>
   );
 }
@@ -468,29 +462,20 @@ function WorkingNotice({ runs, onJump }: { runs: readonly LiveRun[]; onJump: () 
   );
 }
 
+/** No conversation here: one sentence on the sheet, and what to do about it. */
 function NotFound() {
   const t = useMessages("chat");
   return (
-    <div className="page">
-      <h1 className="page__title">{t("missing.title")}</h1>
-      <p className="page__lead">{t("missing.text")}</p>
-    </div>
+    <Screen width="narrow" className="chat-missing">
+      <h1 className="chat-missing__title">{t("missing.title")}</h1>
+      <p className="chat-missing__text">{t("missing.text")}</p>
+    </Screen>
   );
 }
 
 /** A conversation that could not be opened: what failed, why, and a retry. */
 function Failed({ title, error, onRetry }: { title: string; error: unknown; onRetry: () => void }) {
-  const common = useMessages("common");
-  const describe = useErrorMessage("chat");
-  return (
-    <div className="page">
-      <h1 className="page__title">{title}</h1>
-      <ErrorState
-        title={describe(error)}
-        action={<Button onClick={onRetry}>{common("action.retry")}</Button>}
-      />
-    </div>
-  );
+  return <ScreenError title={title} error={error} onRetry={onRetry} namespace="chat" />;
 }
 
 export function ChannelScreen() {
@@ -565,9 +550,9 @@ function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" }> })
   // The unread count is read once, when the conversation opens: it waits for the list that carries it.
   if (opened.isPending || dms.isPending)
     return (
-      <div className="page" aria-busy="true">
+      <Screen width="narrow" aria-busy="true">
         <Spinner label={t("dm.starting")} />
-      </div>
+      </Screen>
     );
   if (opened.isError)
     return <Failed title={t("dm.failed")} error={opened.error} onRetry={() => void opened.refetch()} />;

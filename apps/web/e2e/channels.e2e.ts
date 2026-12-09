@@ -43,11 +43,12 @@ test.describe("channels", () => {
     await sidebar.getByRole("button", { name: t("chat", "make.open") }).click();
     const make = page.getByRole("dialog", { name: t("chat", "make.title") });
     await make.getByRole("textbox", { name: t("chat", "make.name") }).fill("payroll");
-    await make.getByRole("radio", { name: new RegExp(t("chat", "make.private")) }).click();
+    await make.getByRole("switch", { name: new RegExp(t("chat", "make.private")) }).click();
     await make.getByRole("button", { name: t("chat", "make.go") }).click();
     await expect(page.getByRole("heading", { name: /payroll/ })).toBeVisible();
 
-    await page.getByRole("button", { name: t("chat", "people.buttonCount", { count: 1 }) }).click();
+    await page.getByRole("button", { name: t("chat", "more.label") }).click();
+    await page.getByRole("menuitem", { name: t("chat", "people.button") }).click();
     const people = page.getByRole("dialog", { name: t("chat", "people.title", { channel: "payroll" }) });
     await people.getByRole("searchbox", { name: t("chat", "people.add") }).fill(member.name);
     await people.getByRole("button", { name: t("chat", "people.addNamed", { name: member.name }) }).click();
@@ -88,7 +89,8 @@ test.describe("channels", () => {
     const toggle = message.getByRole("button", { name: t("chat", "tools.pin") });
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
-    await page.getByRole("button", { name: t("chat", "pins.button"), exact: true }).click();
+    await page.getByRole("button", { name: t("chat", "more.label") }).click();
+    await page.getByRole("menuitem", { name: t("chat", "pins.button") }).click();
     const pins = page.getByRole("dialog", { name: t("chat", "pins.title") });
     await expect(pins.getByText("Kiln B runs hot on Fridays")).toBeVisible();
     await page.keyboard.press("Escape");
@@ -96,7 +98,8 @@ test.describe("channels", () => {
     await message.hover();
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
-    await page.getByRole("button", { name: t("chat", "pins.button"), exact: true }).click();
+    await page.getByRole("button", { name: t("chat", "more.label") }).click();
+    await page.getByRole("menuitem", { name: t("chat", "pins.button") }).click();
     await expect(pins.getByText(t("chat", "pins.empty"))).toBeVisible();
   });
 
@@ -114,11 +117,12 @@ test.describe("channels", () => {
     await sidebar.getByRole("button", { name: t("chat", "make.open") }).click();
     const make = page.getByRole("dialog", { name: t("chat", "make.title") });
     await make.getByRole("textbox", { name: t("chat", "make.name") }).fill("ledger-room");
-    await make.getByRole("radio", { name: new RegExp(t("chat", "make.private")) }).click();
+    await make.getByRole("switch", { name: new RegExp(t("chat", "make.private")) }).click();
     await make.getByRole("button", { name: t("chat", "make.go") }).click();
     await expect(page.getByRole("heading", { name: /ledger-room/ })).toBeVisible();
     const address = page.url();
-    await page.getByRole("button", { name: t("chat", "people.buttonCount", { count: 1 }) }).click();
+    await page.getByRole("button", { name: t("chat", "more.label") }).click();
+    await page.getByRole("menuitem", { name: t("chat", "people.button") }).click();
     const people = page.getByRole("dialog", { name: t("chat", "people.title", { channel: "ledger-room" }) });
     await people.getByRole("searchbox", { name: t("chat", "people.add") }).fill(member.name);
     await people.getByRole("button", { name: t("chat", "people.addNamed", { name: member.name }) }).click();
@@ -129,7 +133,8 @@ test.describe("channels", () => {
     await signIn(member);
     await page.goto(address);
     await expect(page.getByRole("heading", { name: /ledger-room/ })).toBeVisible();
-    await page.getByRole("button", { name: t("chat", "people.buttonCount", { count: 2 }) }).click();
+    await page.getByRole("button", { name: t("chat", "more.label") }).click();
+    await page.getByRole("menuitem", { name: t("chat", "people.button") }).click();
     const mine = page.getByRole("dialog", { name: t("chat", "people.title", { channel: "ledger-room" }) });
     await mine.getByRole("button", { name: t("chat", "people.leave") }).click();
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}$`));

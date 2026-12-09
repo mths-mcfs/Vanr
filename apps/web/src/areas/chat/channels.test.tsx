@@ -32,6 +32,12 @@ function message(id: string, body: string): Message {
   };
 }
 
+/** Opens one of the channel's panels from its "more" menu: they open in a drawer. */
+async function panel(app: Awaited<ReturnType<typeof open>>, item: "People" | "Pinned" | "Settings") {
+  await app.user.click(await screen.findByRole("button", { name: "More for this channel" }));
+  await app.user.click(await screen.findByRole("menuitem", { name: item }));
+}
+
 const listed = (app: Awaited<ReturnType<typeof open>>) =>
   app.runtime.queryClient
     .getQueryCache()
@@ -50,7 +56,7 @@ describe("making a channel", () => {
     expect(make.hasAttribute("disabled")).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Name" }), "Kiln Room");
     expect(within(dialog).getByText("It will be #kiln-room")).toBeDefined();
-    await app.user.click(within(dialog).getByRole("radio", { name: /Only the people added/ }));
+    await app.user.click(within(dialog).getByRole("switch", { name: "Private" }));
     await app.user.click(make);
     expect(await screen.findByRole("heading", { name: /kiln-room/ })).toBeDefined();
     const made = app.server.state.channels.find((channel) => channel.name === "kiln-room");
@@ -108,8 +114,7 @@ describe("a channel's people", () => {
     const print = server.state.channels.find((channel) => channel.id === "ch_print");
     if (print !== undefined) print.memberIds = ["usr_ana", "usr_iris"];
     const app = await open("/channel/ch_print", "usr_iris", server);
-    // Two people and the workspace's three agents.
-    await app.user.click(await screen.findByRole("button", { name: "5 in the channel" }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
     expect(within(dialog).queryByRole("button", { name: /^Remove / }) === null).toBe(true);
     await app.user.type(within(dialog).getByRole("searchbox", { name: "Add someone" }), "tom");
@@ -119,7 +124,7 @@ describe("a channel's people", () => {
     app.unmount();
 
     const owner_ = await open("/channel/ch_print", "usr_ana", server);
-    await owner_.user.click(await screen.findByRole("button", { name: "6 in the channel" }));
+    await panel(owner_, "People");
     const owner = await screen.findByRole("dialog", { name: "People in #print-queue" });
     expect(
       await within(owner).findByRole("button", { name: "Remove Tomás Eriksen from the channel" }),
@@ -128,7 +133,7 @@ describe("a channel's people", () => {
 
   test("leaving is offered everywhere but #general", async () => {
     const app = await open("/channel/ch_general");
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #general" });
     await within(dialog).findByRole("list", { name: "In this channel" });
     expect(within(dialog).queryByRole("button", { name: "Leave channel" }) === null).toBe(true);
@@ -146,7 +151,7 @@ describe("a channel's settings", () => {
   test("name and topic for a member; the budget only for whoever configures", async () => {
     const server = newServer();
     const app = await open("/channel/ch_print", "usr_iris", server);
-    await app.user.click(await screen.findByRole("button", { name: "Settings" }));
+    await panel(app, "Settings");
     const dialog = await screen.findByRole("dialog", { name: "Settings for #print-queue" });
     expect(within(dialog).queryByRole("textbox", { name: /Monthly budget/ }) === null).toBe(true);
     await app.user.clear(within(dialog).getByRole("textbox", { name: "What it's about" }));
@@ -159,7 +164,7 @@ describe("a channel's settings", () => {
     app.unmount();
 
     const admin = await open("/channel/ch_general", "usr_jonas", server);
-    await admin.user.click(await screen.findByRole("button", { name: "Settings" }));
+    await panel(admin, "Settings");
     const general = await screen.findByRole("dialog", { name: "Settings for #general" });
     expect(within(general).getByText("The workspace's general channel keeps its name.")).toBeDefined();
     expect(within(general).getByRole("textbox", { name: "Name" }).hasAttribute("readonly")).toBe(true);
@@ -168,7 +173,7 @@ describe("a channel's settings", () => {
 
   test("a budget that isn't an amount can't be saved", async () => {
     const app = await open("/channel/ch_print", "usr_jonas");
-    await app.user.click(await screen.findByRole("button", { name: "Settings" }));
+    await panel(app, "Settings");
     const dialog = await screen.findByRole("dialog", { name: "Settings for #print-queue" });
     await app.user.type(within(dialog).getByRole("textbox", { name: /Monthly budget/ }), "lots");
     expect(
@@ -184,7 +189,7 @@ describe("a channel's budget in English", () => {
   test("a thousands separator is refused, a point is the decimal mark", async () => {
     const server = newServer();
     const app = await open("/channel/ch_print", "usr_jonas", server);
-    await app.user.click(await screen.findByRole("button", { name: "Settings" }));
+    await panel(app, "Settings");
     const dialog = await screen.findByRole("dialog", { name: "Settings for #print-queue" });
     const budget = within(dialog).getByRole("textbox", { name: /Monthly budget/ });
     await app.user.type(budget, "10,000");
@@ -213,14 +218,14 @@ describe("pins", () => {
     const item = await screen.findByRole("article", { name: /Jonas Lind/ });
     await app.user.click(within(item).getByRole("button", { name: "Pin to the channel" }));
     await waitFor(() => expect(server.chat.pins.map((pin) => pin.messageId)).toEqual(["msg_pin"]));
-    await app.user.click(screen.getByRole("button", { name: "Pinned" }));
+    await panel(app, "Pinned");
     const dialog = await screen.findByRole("dialog", { name: "Pinned messages" });
     expect(await within(dialog).findByText("Kiln B runs hot")).toBeDefined();
   });
 
   test("no pins says how to add one", async () => {
     const app = await open("/channel/ch_general");
-    await app.user.click(await screen.findByRole("button", { name: "Pinned" }));
+    await panel(app, "Pinned");
     const dialog = await screen.findByRole("dialog", { name: "Pinned messages" });
     expect(
       await within(dialog).findByText("Nothing is pinned here yet. Pin a message from its actions."),
@@ -245,7 +250,7 @@ describe("leaving a private channel", () => {
     server.state.messages.push({ ...message("msg_secret", "Raise it 4%"), channelId: "ch_board" });
     const app = await open("/channel/ch_board", "usr_iris", server);
     expect(await screen.findByText("Raise it 4%")).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: "5 in the channel" }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
     // The channel list can't be read again: only the leave itself can clear what was cached.
     expect(listed(app)).toContain("ch_board");
@@ -272,7 +277,7 @@ describe("what CodeRabbit found on the channels round", () => {
   test("saving the settings sends only what the person changed, not a topic someone else changed meanwhile", async () => {
     const server = newServer();
     const app = await open("/channel/ch_print", "usr_iris", server);
-    await app.user.click(await screen.findByRole("button", { name: "Settings" }));
+    await panel(app, "Settings");
     const dialog = await screen.findByRole("dialog", { name: "Settings for #print-queue" });
     // Someone else changes the topic while the dialog is open, and the list comes in again.
     const print = server.state.channels.find((channel) => channel.id === "ch_print");
@@ -331,7 +336,7 @@ describe("what CodeRabbit found on the channels round", () => {
   test("a channel's people list its agents too, and removing one keeps the rest", async () => {
     const server = newServer();
     const app = await open("/channel/ch_print", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
     const list = await within(dialog).findByRole("list", { name: "In this channel" });
     expect(await within(list).findByText("Scout")).toBeDefined();
@@ -439,20 +444,32 @@ describe("a channel's people, round one of the access check", () => {
     server.state.messages.push({ ...message("msg_secret", "Raise it 4%"), channelId: "ch_board" });
   };
 
-  test("offers only the agents this person can talk to", async () => {
+  test("offers the Principal Agent, and no other agent, when this person can talk to it", async () => {
     const server = newServer();
     server.chat.agentMembers.set("ch_print", new Set());
-    const tally = server.agents.find((agent) => agent.id === "agt_tally");
-    if (tally !== undefined) tally.reachable = false;
     const app = await open("/channel/ch_print", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
     const search = within(dialog).getByRole("searchbox", { name: "Add someone" });
-    await app.user.type(search, "ledger");
-    expect(await within(dialog).findByRole("button", { name: "Add Ledger" })).toBeDefined();
+    await app.user.type(search, "scout");
+    expect(await within(dialog).findByRole("button", { name: "Add Scout" })).toBeDefined();
     await app.user.clear(search);
-    await app.user.type(search, "tally");
-    expect(await within(dialog).findByText("Nobody outside the channel matches “tally”.")).toBeDefined();
+    await app.user.type(search, "ledger");
+    expect(await within(dialog).findByText("Nobody outside the channel matches “ledger”.")).toBeDefined();
+  });
+
+  test("does not offer the Principal Agent to someone who can't talk to it", async () => {
+    const server = newServer();
+    server.chat.agentMembers.set("ch_print", new Set());
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.reachable = false;
+    const app = await open("/channel/ch_print", "usr_ana", server);
+    await panel(app, "People");
+    const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
+    // Everyone else is in #print-queue already, and no other agent is offered.
+    expect(
+      await within(dialog).findByText("Everyone who could join is in the channel already."),
+    ).toBeDefined();
   });
 
   test("leaving a private channel forgets it even when the dialog is closed before the answer", async () => {
@@ -460,7 +477,7 @@ describe("a channel's people, round one of the access check", () => {
     board(server);
     const app = await open("/channel/ch_board", "usr_iris", server);
     expect(await screen.findByText("Raise it 4%")).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
     expect(listed(app)).toContain("ch_board");
     server.force("listChannels", { kind: "offline" }, 20);
@@ -493,7 +510,7 @@ describe("a channel's people, round one of the access check", () => {
     board(server);
     const app = await open("/channel/ch_board", "usr_iris", server);
     expect(await screen.findByText("Raise it 4%")).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
     // The leave is done at once but answered late; the server stops sending the channel in between,
     // so the page finds it lost and the dialog goes with it.
@@ -515,7 +532,7 @@ describe("a channel's people, round one of the access check", () => {
     board(server);
     const app = await open("/channel/ch_board", "usr_iris", server);
     expect(await screen.findByText("Raise it 4%")).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
     const held = server.delay("deleteChannelMemberPerson");
     await app.user.click(await within(dialog).findByRole("button", { name: "Leave channel" }));
@@ -541,7 +558,7 @@ describe("a channel's people, round one of the access check", () => {
   test("a second click on Remove sends nothing more", async () => {
     const server = newServer();
     const app = await open("/channel/ch_print", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
     const remove = await within(dialog).findByRole("button", { name: "Remove Scout from the channel" });
     const held = server.hold("deleteChannelMemberAgent");
@@ -555,23 +572,25 @@ describe("a channel's people, round one of the access check", () => {
   test("adding one shows only that one as busy", async () => {
     const server = newServer();
     server.chat.agentMembers.set("ch_print", new Set());
+    const print = server.state.channels.find((channel) => channel.id === "ch_print");
+    if (print !== undefined) print.memberIds = ["usr_ana"];
     const app = await open("/channel/ch_print", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
-    await app.user.type(within(dialog).getByRole("searchbox", { name: "Add someone" }), "l");
-    const ledger = await within(dialog).findByRole("button", { name: "Add Ledger" });
+    await app.user.type(within(dialog).getByRole("searchbox", { name: "Add someone" }), "o");
+    const scout = await within(dialog).findByRole("button", { name: "Add Scout" });
     const held = server.hold("createChannelMember");
-    await app.user.click(ledger);
-    await waitFor(() => expect(ledger.getAttribute("aria-busy")).toBe("true"));
-    expect(within(dialog).getByRole("button", { name: "Add Tally" }).getAttribute("aria-busy") === null).toBe(
-      true,
-    );
+    await app.user.click(scout);
+    await waitFor(() => expect(scout.getAttribute("aria-busy")).toBe("true"));
+    expect(
+      within(dialog).getByRole("button", { name: "Add Jonas Lind" }).getAttribute("aria-busy") === null,
+    ).toBe(true);
     await act(async () => held.release());
   });
 
   test("with everyone in already, it says there's nobody left to add", async () => {
     const app = await open("/channel/ch_general", "usr_ana");
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #general" });
     expect(
       await within(dialog).findByText("Everyone who could join is in the channel already."),
@@ -647,7 +666,7 @@ describe("what CodeRabbit found on round two", () => {
     board(server);
     const app = await open("/channel/ch_board", "usr_iris", server);
     expect(await screen.findByText("Raise it 4%")).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
     // Every read of the channel list hangs from now on.
     const hung = server.hold("listChannels");
@@ -669,7 +688,7 @@ describe("what CodeRabbit found on round two", () => {
     };
     const known = () => JSON.stringify(queryClient.getQueriesData(runs).map(([, data]) => data));
     await waitFor(() => expect(known()).toContain("run_secret"));
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
     const leave = await within(dialog).findByRole("button", { name: "Leave channel" });
     // Answered by the server while the person is still in the channel, and late to arrive.
@@ -689,7 +708,7 @@ describe("what CodeRabbit found on round two", () => {
   test("without the channel's own list, nobody is offered to add", async () => {
     const server = newServer();
     const app = await open("/channel/ch_print", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     server.force("listChannelMembers", { kind: "offline" }, 100);
     await act(async () => {
       app.runtime.queryClient.removeQueries({
@@ -705,7 +724,7 @@ describe("what CodeRabbit found on round two", () => {
   test("each row stays busy until its own removal answers", async () => {
     const server = newServer();
     const app = await open("/channel/ch_print", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
     const scout = await within(dialog).findByRole("button", { name: "Remove Scout from the channel" });
     const ledger = within(dialog).getByRole("button", { name: "Remove Ledger from the channel" });
@@ -720,25 +739,27 @@ describe("what CodeRabbit found on round two", () => {
   test("an add that fails while another succeeds still says why", async () => {
     const server = newServer();
     server.chat.agentMembers.set("ch_print", new Set());
+    const print = server.state.channels.find((channel) => channel.id === "ch_print");
+    if (print !== undefined) print.memberIds = ["usr_ana"];
     const app = await open("/channel/ch_print", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: /in the channel/ }));
+    await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
-    await app.user.type(within(dialog).getByRole("searchbox", { name: "Add someone" }), "l");
-    const ledger = await within(dialog).findByRole("button", { name: "Add Ledger" });
-    const tally = within(dialog).getByRole("button", { name: "Add Tally" });
+    await app.user.type(within(dialog).getByRole("searchbox", { name: "Add someone" }), "o");
+    const scout = await within(dialog).findByRole("button", { name: "Add Scout" });
+    const jonas = within(dialog).getByRole("button", { name: "Add Jonas Lind" });
     server.force(
       "createChannelMember",
       { kind: "error", status: 404, code: "not_found", message: "Agent not found" },
       1,
-      (params) => params.agentId === "agt_ledger",
+      (params) => params.agentId === "agt_scout",
     );
     const held = server.hold("createChannelMember");
-    await app.user.click(ledger);
-    await app.user.click(tally);
+    await app.user.click(scout);
+    await app.user.click(jonas);
     await act(async () => held.release());
-    // Tally's add went through; Ledger's failure is still said.
-    await waitFor(() => expect(server.chat.agentMembers.get("ch_print")?.has("agt_tally")).toBe(true));
-    expect(server.chat.agentMembers.get("ch_print")?.has("agt_ledger")).toBe(false);
+    // Jonas's add went through; Scout's failure is still said.
+    await waitFor(() => expect(print?.memberIds.includes("usr_jonas")).toBe(true));
+    expect(server.chat.agentMembers.get("ch_print")?.has("agt_scout")).toBe(false);
     expect((await within(dialog).findByRole("alert")).textContent).toBe("That no longer exists.");
   });
 
@@ -747,7 +768,7 @@ describe("what CodeRabbit found on round two", () => {
     const print = server.state.channels.find((channel) => channel.id === "ch_print");
     if (print !== undefined) print.budgetPerMonthUsd = 1.005;
     const app = await open("/channel/ch_print", "usr_jonas", server);
-    await app.user.click(await screen.findByRole("button", { name: "Settings" }));
+    await panel(app, "Settings");
     const dialog = await screen.findByRole("dialog", { name: "Settings for #print-queue" });
     await app.user.type(within(dialog).getByRole("textbox", { name: "What it's about" }), " and plates");
     const save = within(dialog).getByRole("button", { name: "Save" });
