@@ -1,5 +1,5 @@
-// One issue, as one column of groups: its identity (the sector's tile, the title, its number and stage, the
-// column it is in), the description on the sheet, then its details as rows edited in place (who has it, the
+// One issue, as one column of groups: its identity (the sector's tile, the title, its number and who opened
+// it, the column it is in), the description on the sheet, then its details as rows edited in place (who has it, the
 // priority, the due date, the sector, the typed fields), the workspace's agent and its sessions, a triage that
 // waits, the acceptance criteria, what it is tied to, and the activity as a calm log with the comment box. The
 // same detail opens in the board's peek. A number that isn't one, or an issue the person can't see, reads as
@@ -165,6 +165,7 @@ export function IssueDetail({
       { onSuccess: () => outcome.done(t("issue.saved")) },
     );
   const columnName = useColumnName();
+  const ago = useRelativeTime();
   const busy = update.isPending;
 
   return (
@@ -193,7 +194,12 @@ export function IssueDetail({
           tile={<Tile tone={sector === null ? "ink" : sectorTone(sector.id)} icon={CircleDot} />}
           name={issue.title}
           nameAs={peek ? "h2" : "h1"}
-          description={t("issue.sentence", { number: issue.number, stage: t(`stage.${issue.status}`) })}
+          // The stage is the column control's; the sentence says what the page says nowhere else.
+          description={t("issue.sentence", {
+            number: issue.number,
+            name: actors.name(issue.createdBy),
+            when: ago(issue.createdAt),
+          })}
           trailing={
             <>
               {columns.data !== undefined && (

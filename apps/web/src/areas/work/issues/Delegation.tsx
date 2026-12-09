@@ -119,18 +119,6 @@ function LimitDialog({
   );
 }
 
-/** Where the delegate stands, in one sentence: working, stopped and why, or nothing to say. */
-function useStanding(issue: Issue, actors: Actors): string | undefined {
-  const t = useMessages("work");
-  const reason = useReason();
-  const work = issue.work;
-  if (work === null || work.state === "idle") return undefined;
-  const name = issue.delegate === null ? t("someone") : actors.name(issue.delegate);
-  return work.state === "working"
-    ? t("issue.work.working", { name })
-    : t("issue.work.blocked", { name, reason: reason(work.reason) });
-}
-
 /** The agent's part of the issue: who works on it, its limit and cap, and its sessions. */
 export function AgentPart({
   workspaceId,
@@ -148,7 +136,6 @@ export function AgentPart({
   const t = useMessages("work");
   const outcome = useOutcome();
   const principal = usePrincipal(workspaceId);
-  const standing = useStanding(issue, actors);
   const [limiting, setLimiting] = useState(false);
   const ask = useApiMutation("askIssueAgent", {
     invalidates: () => [
@@ -167,7 +154,6 @@ export function AgentPart({
         <Row
           kind="property"
           title={delegate === null ? t("issue.noAgent") : actors.name(delegate)}
-          detail={standing}
           trailing={
             delegate !== null ? (
               <Button variant="quiet" disabled={busy} onClick={() => onPatch({ delegate: null })}>

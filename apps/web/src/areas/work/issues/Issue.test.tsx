@@ -8,7 +8,9 @@ describe("an issue's page", () => {
   test("its description, criteria and details; checking a criterion is saved and shows in the activity", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
-    expect(screen.getByText("#1 · To do")).toBeDefined();
+    expect(screen.getByText(/^#1, opened by Ana Beatriz Souza /)).toBeDefined();
+    // The stage lives in the column control only, not again under the title.
+    expect(screen.queryAllByText(/· To do/)).toHaveLength(0);
     const details = screen.getByRole("region", { name: "Details" });
     expect(within(details).getByRole("combobox", { name: "With" }).textContent).toContain("Jonas");
     expect(within(details).getByText("Whole workspace")).toBeDefined();
@@ -46,7 +48,10 @@ describe("an issue's page", () => {
     expect(within(agent).queryByRole("combobox") === null).toBe(true);
     await app.user.click(within(agent).getByRole("button", { name: "Hand to Scout" }));
     expect(await screen.findByText("Scout is on it")).toBeDefined();
-    expect(await screen.findByText("Scout is working on this.")).toBeDefined();
+    const session = await screen.findByRole("region", { name: "Agent session" });
+    expect(await within(session).findByText("Working")).toBeDefined();
+    // The agent is named once: its row says who, the session says how it goes.
+    expect(within(agent).getAllByText("Scout")).toHaveLength(1);
     expect(app.server.work.issues[0]?.delegate).toEqual({ type: "agent", id: "agt_scout" });
     expect(within(agent).queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
     await app.user.click(within(agent).getByRole("button", { name: "Take back" }));
@@ -58,7 +63,9 @@ describe("an issue's page", () => {
     const session = server.work.extras.sessions.find((each) => each.issueNumber === 2);
     if (session !== undefined) Object.assign(session, { state: "error", reason: "E_SOCKET_HUP_42" });
     await renderApp({ path: issuePage("2"), signedInAs: "usr_ana", server });
-    expect(await screen.findByText("Scout stopped: something went wrong on the way.")).toBeDefined();
+    const session = await screen.findByRole("region", { name: "Agent session" });
+    expect(await within(session).findByText("Stopped")).toBeDefined();
+    expect(within(session).getByText("something went wrong on the way.")).toBeDefined();
     expect(screen.queryByText(/E_SOCKET_HUP_42/) === null).toBe(true);
   });
 
