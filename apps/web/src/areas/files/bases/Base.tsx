@@ -103,7 +103,14 @@ export function BaseScreen() {
   const address = useSearch(BaseAddress, EMPTY);
   const base = useApiQuery("getBase", { workspaceId, baseId });
   useDocumentTitle(base.data?.title ?? t("bases.title"));
-  if (base.isPending) return <ScreenLoading />;
+  if (base.isPending) {
+    return (
+      <>
+        <h1 className="vr-visually-hidden">{t("bases.title")}</h1>
+        <ScreenLoading />
+      </>
+    );
+  }
   if (base.isError) {
     return (
       <>
@@ -122,6 +129,7 @@ export function BaseScreen() {
   if (view === undefined || table === undefined) {
     return (
       <Screen>
+        <h1 className="vr-visually-hidden">{base.data.title}</h1>
         <p className="bases__note">{t("base.noTable")}</p>
       </Screen>
     );
@@ -440,25 +448,29 @@ function Loaded({
                 </button>
               </h1>
             ) : (
-              <Input
-                autoFocus
-                size="sm"
-                className="bases__name-field"
-                aria-label={t("base.name")}
-                value={renaming}
-                maxLength={TITLE_MAX}
-                onChange={(event) => setRenaming(event.target.value)}
-                onBlur={() => setRenaming(null)}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") setRenaming(null);
-                  if (event.key === "Enter" && renaming.trim() !== "") {
-                    if (renaming.trim() !== base.title) {
-                      rename.mutate({ workspaceId, baseId: base.id, body: { title: renaming.trim() } });
+              <>
+                {/* The page keeps its heading while its name is being edited. */}
+                <h1 className="vr-visually-hidden">{base.title}</h1>
+                <Input
+                  autoFocus
+                  size="sm"
+                  className="bases__name-field"
+                  aria-label={t("base.name")}
+                  value={renaming}
+                  maxLength={TITLE_MAX}
+                  onChange={(event) => setRenaming(event.target.value)}
+                  onBlur={() => setRenaming(null)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") setRenaming(null);
+                    if (event.key === "Enter" && renaming.trim() !== "") {
+                      if (renaming.trim() !== base.title) {
+                        rename.mutate({ workspaceId, baseId: base.id, body: { title: renaming.trim() } });
+                      }
+                      setRenaming(null);
                     }
-                    setRenaming(null);
-                  }
-                }}
-              />
+                  }}
+                />
+              </>
             )}
             <p className="bases__sentence">
               {count !== undefined && t("bases.rows", { count })}

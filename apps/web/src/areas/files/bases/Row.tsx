@@ -277,7 +277,14 @@ export function RowScreen() {
   const row = useApiQuery("getBaseRow", { workspaceId, baseId, rowId });
   const [confirming, setConfirming] = useState(false);
   useDocumentTitle(base.data?.title ?? t("bases.title"));
-  if (base.isPending) return <ScreenLoading />;
+  if (base.isPending) {
+    return (
+      <>
+        <h1 className="vr-visually-hidden">{t("row.panel")}</h1>
+        <ScreenLoading />
+      </>
+    );
+  }
   if (base.isError) {
     return (
       <>
