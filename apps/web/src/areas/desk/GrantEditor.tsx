@@ -228,7 +228,7 @@ export function GrantEditor({
       )}
       {calendarNote}
       {others.length > 0 && <Note>{t("deskRuntime.grants.calendarOtherHint")}</Note>}
-      <Note>{t("deskRuntime.grants.calendarsHint")}</Note>
+      {calendarRows.length > 0 && <Note>{t("deskRuntime.grants.calendarsHint")}</Note>}
       <Note>{t("deskRuntime.grants.reach")}</Note>
     </>
   );
