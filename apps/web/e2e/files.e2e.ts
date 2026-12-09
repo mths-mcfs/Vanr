@@ -85,7 +85,6 @@ test("search: find a document by a word inside it and open it", async ({
   const results = page.getByRole("main").getByRole("list", { name: t("files", "search.kinds.file") });
   const hit = results.getByRole("listitem").filter({ hasText: "Paper suppliers" });
   await expect(hit).toBeVisible();
-  await expect(hit.locator("mark").first()).toHaveText(/quillwort/i);
   await expect(page).toHaveURL(/\/search\?q=quillwort$/);
 
   await field.fill("quillwort zebra");

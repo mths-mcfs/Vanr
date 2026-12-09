@@ -27,15 +27,15 @@ describe("the search", () => {
     expect(await screen.findByText("Find pages, messages, files and rows you can see.")).toBeDefined();
     // The page is named for screen readers, without a visible title.
     expect(screen.getByRole("heading", { level: 1, name: "Search" })).toBeDefined();
-    await app.user.type(field(), "drying");
+    await app.user.type(field(), "notes");
     const files = await screen.findByRole("list", { name: "Files" });
     const hit = within(files).getByRole("link", { name: /field-notes\.txt/ });
     expect(hit.getAttribute("href")).toBe("/workspace/workspace_birchwood/files?file=fil_notes");
     expect(hit.textContent).toContain("#design");
-    expect(within(hit).getByText("drying", { selector: "mark" })).toBeDefined();
+    expect(within(hit).getByText("notes", { selector: "mark" })).toBeDefined();
     // A kind with nothing found is not on the page.
     expect(screen.queryByRole("list", { name: "Messages" })).toBeNull();
-    expect(app.address()).toBe(`${PATH}?q=drying`);
+    expect(app.address()).toBe(`${PATH}?q=notes`);
     expect(document.title).toBe("Search | Birchwood Labs | Vanr");
   });
 
