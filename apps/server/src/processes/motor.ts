@@ -1292,7 +1292,7 @@ async function failStepIn(
       status: "failed",
       error: errorText(err),
       // A staging the attempt left on a runner stays named, so the run's end still drops it (`releaseStagings`).
-      output: sql`jsonb_strip_nulls(jsonb_build_object('errorCode', ${code}::text, 'retryable', ${retryable}::boolean, 'staging', ${processRunSteps.output} -> 'staging'))`,
+      output: sql`jsonb_build_object('errorCode', ${code}::text, 'retryable', ${retryable}::boolean) || case when ${processRunSteps.output} -> 'staging' is null then '{}'::jsonb else jsonb_build_object('staging', ${processRunSteps.output} -> 'staging') end`,
       finishedAt: at,
     })
     .where(and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, from)))

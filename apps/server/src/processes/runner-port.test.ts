@@ -214,6 +214,8 @@ const runner = {
   applied: 0,
   /** The next promote's fate: run and answer, run but lose the answer, refuse before it reaches, or conflict. */
   promoteAs: "ok" as "ok" | "lost" | "refused" | "conflict",
+  /** Discards that fail (the runner offline) before one goes through. */
+  discardFailures: 0,
 };
 let seq = 0;
 
@@ -296,6 +298,10 @@ const port: RunnerPort = {
   },
   async discard(_where, pin) {
     runner.calls.push(`discard:${pin.stagingId}`);
+    if (runner.discardFailures > 0) {
+      runner.discardFailures -= 1;
+      throw new RunnerPortError("runner.offline", "The runner is offline", false);
+    }
     runner.stagings.delete(pin.stagingId);
   },
 };
@@ -339,6 +345,7 @@ beforeEach(async () => {
   runner.applied = 0;
   runner.disk.clear();
   runner.promoteAs = "ok";
+  runner.discardFailures = 0;
   motor = new ProcessMotor(() => deps, {
     budget,
     executors: { runner: port },
@@ -481,6 +488,23 @@ describe("staged writes in the motor", () => {
     expect(runner.disk.size).toBe(0);
   });
 
+  test("a staging whose discard failed stays named on the failed step, and the run's end drops it", async () => {
+    const id = await run([write]);
+    runner.discardFailures = 1;
+    await decide(id, "reject");
+    expect(await runOf(id)).toMatchObject({ status: "failed", errorCode: "process.effect_rejected" });
+    // The first discard failed; the ended run's sweep read the pin back (an added file: null hashes kept) and
+    // dropped it, then forgot it.
+    const discards = runner.calls.filter((c) => c.startsWith("discard:"));
+    expect(discards).toHaveLength(2);
+    expect(runner.stagings.has(String(discards[0]?.slice("discard:".length)))).toBe(false);
+    expect(pinOf((await stepOf(id, "edit"))?.output)).toBeNull();
+    expect((await stepOf(id, "edit"))?.output).toEqual({
+      errorCode: "process.effect_rejected",
+      retryable: false,
+    });
+  });
+
   test("a cancel discards the staging and promotes nothing", async () => {
     const id = await run([write]);
     await motor.cancel({ id, workspaceId: ws }, { type: "person", id: ana.id });
@@ -490,6 +514,18 @@ describe("staged writes in the motor", () => {
     expect(runner.calls.some((c) => c.startsWith("promote:"))).toBe(false);
     // The waiting step no longer names a staging: a later look at the ended run asks the runner nothing.
     expect(pinOf((await stepOf(id, "edit"))?.output)).toBeNull();
+  });
+
+  test("a staging changed after the person's card is not the one approved: no promote, and it goes", async () => {
+    const id = await run([write]);
+    const pin = pinOf((await stepOf(id, "edit"))?.output);
+    if (!pin) throw new Error("no pin");
+    runner.stagings.get(pin.stagingId)?.set("a.txt", "something else");
+    await decide(id, "approve");
+    expect(await runOf(id)).toMatchObject({ status: "failed", errorCode: "process.staging_changed" });
+    expect(runner.calls.some((c) => c.startsWith("promote:"))).toBe(false);
+    expect(runner.calls.at(-1)).toBe(`discard:${pin.stagingId}`);
+    expect(runner.applied).toBe(0);
   });
 
   test("a promote refused before it reached the runner releases the key and discards the staging", async () => {
