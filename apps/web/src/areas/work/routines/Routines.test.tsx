@@ -51,7 +51,7 @@ describe("the routines", () => {
     expect(digest.getByText("Every day at 09:00. In a direct conversation with the agent.")).toBeDefined();
     expect(digest.getByRole("switch", { name: "On" })).toBeDefined();
     const schedule = within(digest.getByRole("group", { name: "Schedule and trigger" }));
-    expect(schedule.getByText("On a schedule")).toBeDefined();
+    expect(schedule.getByText("Schedule")).toBeDefined();
     expect(schedule.getByText("Every day at 09:00")).toBeDefined();
     expect(schedule.getByText("Next run")).toBeDefined();
     const steps = within(digest.getByRole("group", { name: "Steps" }));

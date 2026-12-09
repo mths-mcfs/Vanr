@@ -419,7 +419,7 @@ describe("a routine that waits for a domain event", () => {
     const opened = await openRoutine(app, "Morning digest");
     expect(opened.getByText(/^When a row is added to a Base, filtered\./)).toBeDefined();
     const linked = within(opened.getByRole("group", { name: "Schedule and trigger" }));
-    expect(linked.getByText("When something changes in the workspace")).toBeDefined();
+    expect(linked.getByText("Workspace event")).toBeDefined();
     expect(linked.getByText("When a row is added to a Base")).toBeDefined();
     expect(linked.getByText("base.row_created · vip")).toBeDefined();
 

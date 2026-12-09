@@ -340,9 +340,9 @@ function Cost({ workspaceId, routineId }: { workspaceId: string; routineId: stri
 
 /** A trigger's kind, as its row is titled. */
 function kindKey(trigger: RoutineTrigger) {
-  if (trigger.kind === "once") return "recur.form.trigger.schedule" as const;
-  if (onDomainEvent(trigger)) return "recur.form.trigger.domain" as const;
-  return `recur.form.trigger.${trigger.kind}` as const;
+  if (trigger.kind === "once") return "recur.kind.schedule" as const;
+  if (onDomainEvent(trigger)) return "recur.kind.domain" as const;
+  return `recur.kind.${trigger.kind}` as const;
 }
 
 /** When it runs: one row per trigger (an event's filter beside it), the next run, and a webhook's address. */

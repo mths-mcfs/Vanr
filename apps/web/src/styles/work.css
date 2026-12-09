@@ -2911,6 +2911,13 @@
   font-family: var(--vr-font-ui);
 }
 
+/* A routine's graph sits on the sheet itself: no fill and no dot grid (unlayered, like the rule above). */
+.work-routine-graph .react-flow {
+  --xy-background-color: transparent;
+  --xy-background-pattern-color: transparent;
+  background-color: transparent;
+}
+
 .work-graph .react-flow__node:focus-visible {
   outline: var(--vr-ring) solid var(--vr-focus);
   outline-offset: 2px;
