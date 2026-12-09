@@ -957,10 +957,6 @@
 
   /* A day by the hour: one line an hour, its time a button that opens a new event there. */
 
-  .work-cal-dayview {
-    max-width: 56rem;
-  }
-
   .work-cal-dayview__head {
     display: flex;
     align-items: flex-start;
