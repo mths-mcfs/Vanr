@@ -102,17 +102,22 @@ test("the data sources section, in Portuguese", async () => {
   expect(within(row).getByText("Nenhum agente")).toBeDefined();
 });
 
-test("the access matrix, in Portuguese", async () => {
+test("the access section, in Portuguese", async () => {
   await renderApp({
     path: "/workspace/workspace_birchwood/settings/access",
     signedInAs: "usr_jonas",
     languages,
   });
-  const grid = await screen.findByRole("table", { name: "Agentes e conexões" });
-  expect(within(grid).getByRole("columnheader", { name: "Tudo" })).toBeDefined();
-  const level = await within(grid).findByRole("combobox", { name: "O que Scout pode fazer em Team Linear" });
+  const agent = await screen.findByRole("group", { name: "Scout" });
+  expect(
+    within(agent).getByText("Agente principal. Até onde ele vai em cada conexão do workspace."),
+  ).toBeDefined();
+  const level = await within(agent).findByRole("combobox", { name: "O que Scout pode fazer em Team Linear" });
   expect(level.textContent).toBe("Nada");
-  expect(within(grid).getByRole("switch", { name: "Tudo para Scout" })).toBeDefined();
+  expect(within(agent).getByRole("switch", { name: "Tudo" })).toBeDefined();
+  expect(
+    await screen.findByText("Nenhum setor ainda. Cada setor recebe o que pode usar na própria página."),
+  ).toBeDefined();
 });
 
 test("the usage section, in Portuguese", async () => {
@@ -127,19 +132,21 @@ test("the usage section, in Portuguese", async () => {
     server,
     languages,
   });
-  const part = await screen.findByRole("region", { name: "Este mês" });
-  expect(await within(part).findByText("de US$ 60,00")).toBeDefined();
-  expect(within(part).getByText("Não conta no orçamento.", { exact: false })).toBeDefined();
-  expect(within(part).getByText(/soma dos orçamentos mensais dos seus 3 agentes ativos/)).toBeDefined();
-  const form = screen.getByRole("form", { name: "Orçamento padrão de agente" });
-  const field = within(form).getByLabelText(/^Por agente, por mês/);
+  const month = await screen.findByRole("list", { name: "Este mês" });
+  expect(await within(month).findByText("de US$ 60,00")).toBeDefined();
+  expect(within(month).getByText(/^Orçamento de /)).toBeDefined();
+  const scout = within(await screen.findByRole("list", { name: "Gasto neste mês" })).getByRole("listitem");
+  expect(scout.textContent).toContain("de US$ 20,00, o padrão");
+  const kinds = await screen.findByRole("list", { name: "Para onde foi" });
+  expect(within(kinds).getByText("4 chamadas, não conta no orçamento")).toBeDefined();
+  expect(screen.getByRole("combobox", { name: "Período" }).textContent).toBe("Este mês");
+  const form = screen.getByRole("form", { name: "Orçamento padrão" });
+  const field = within(form).getByLabelText(/^Por mês/);
   await app.user.clear(field);
   await app.user.type(field, "12.50");
   expect(within(form).getByText("Um valor de 0 a US$ 100.000,00, como 12,50.")).toBeDefined();
   await app.user.clear(field);
   await app.user.type(field, "12,50");
   await app.user.click(within(form).getByRole("button", { name: "Salvar padrão" }));
-  expect(
-    await screen.findByText("Agentes sem orçamento próprio agora recebem US$ 12,50 por mês."),
-  ).toBeDefined();
+  expect(await screen.findByText("O orçamento padrão agora é US$ 12,50 por mês.")).toBeDefined();
 });
