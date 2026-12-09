@@ -51,22 +51,17 @@ test("the connectors section, in Portuguese", async () => {
     languages,
   });
   expect(await screen.findByText("O acesso foi recusado no serviço.")).toBeDefined();
-  const services = await screen.findByRole("list", { name: "Serviços" });
-  const stripe = within(services)
-    .getAllByRole("listitem")
-    .find((item) => item.textContent?.includes("Stripe"));
-  if (stripe === undefined) throw new Error("no Stripe row");
-  await app.user.click(within(stripe).getByRole("button", { name: "Conectar" }));
+  const offers = await screen.findByRole("list", { name: "Para conectar" });
+  await app.user.click(within(offers).getByRole("button", { name: "Conectar Stripe" }));
   const dialog = await screen.findByRole("dialog", { name: "Conectar Stripe" });
   await app.user.type(within(dialog).getByLabelText("Chave"), "sk_1");
   expect(within(dialog).getByText("Uma chave tem no mínimo 8 caracteres.")).toBeDefined();
   await app.user.type(within(dialog).getByLabelText("Chave"), "23456789");
   await app.user.click(within(dialog).getByRole("button", { name: "Conectar com esta chave" }));
   expect(await screen.findByText("Stripe está conectado.")).toBeDefined();
-  const mcp = screen.getByRole("region", { name: "Seus servidores MCP" });
-  expect(within(mcp).getByText("Nenhum servidor MCP ainda")).toBeDefined();
-  const github = screen.getByRole("region", { name: "GitHub" });
-  expect(await within(github).findByText("Nenhuma conta do GitHub vinculada")).toBeDefined();
+  expect(within(await screen.findByRole("group", { name: "Stripe" })).getByText("Conectado")).toBeDefined();
+  expect(within(offers).getByText("Seu próprio servidor MCP")).toBeDefined();
+  expect(within(offers).getByRole("button", { name: "Conectar GitHub App" })).toBeDefined();
 });
 
 test("the data sources section, in Portuguese", async () => {
@@ -76,10 +71,9 @@ test("the data sources section, in Portuguese", async () => {
     languages,
   });
   expect(await screen.findByText("O provedor não liberou o acesso à caixa.")).toBeDefined();
-  const boxes = await screen.findByRole("region", { name: "Caixas de e-mail" });
-  expect(await within(boxes).findByText("Nenhuma caixa de e-mail ainda")).toBeDefined();
-  const databases = screen.getByRole("region", { name: "Bancos de dados" });
-  await app.user.click(within(databases).getByRole("button", { name: "Conectar banco" }));
+  const offers = await screen.findByRole("list", { name: "Para conectar" });
+  expect(within(offers).getByRole("button", { name: "Conectar Caixa de e-mail" })).toBeDefined();
+  await app.user.click(within(offers).getByRole("button", { name: "Conectar Banco Postgres" }));
   const form = await screen.findByRole("form", { name: "Conectar banco de dados" });
   expect(within(form).getByRole("combobox", { name: "Criptografia" }).textContent).toBe("Criptografado");
   await app.user.click(within(form).getByRole("radio", { name: /Campos separados/ }));
@@ -95,11 +89,9 @@ test("the data sources section, in Portuguese", async () => {
   await app.user.type(within(form).getByLabelText(/^Senha/), "senha-1");
   await app.user.click(within(form).getByRole("button", { name: "Conectar" }));
   expect(await screen.findByText("loja @ db.birchwood.example está conectado.")).toBeDefined();
-  const row = within(await within(databases).findByRole("list", { name: "Bancos de dados" })).getByRole(
-    "listitem",
-  );
-  expect(within(row).getByText("Supabase: leitor em db.birchwood.example, banco loja")).toBeDefined();
-  expect(within(row).getByText("Nenhum agente")).toBeDefined();
+  const loja = await screen.findByRole("group", { name: "loja @ db.birchwood.example" });
+  expect(within(loja).getByText("Supabase: leitor em db.birchwood.example, banco loja")).toBeDefined();
+  expect(within(loja).getByText("Salva, nunca mostrada")).toBeDefined();
 });
 
 test("the access matrix, in Portuguese", async () => {

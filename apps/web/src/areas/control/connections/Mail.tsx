@@ -653,7 +653,6 @@ function EditMailbox({
                 <li key={action} className="wire-rules__row">
                   <span>{t(`box.action.${action}`)}</span>
                   <Select
-                    size="sm"
                     value={ruleNow(action)}
                     disabled={save.isPending}
                     aria-label={t("box.ruleFor", { action: t(`box.action.${action}`) })}
