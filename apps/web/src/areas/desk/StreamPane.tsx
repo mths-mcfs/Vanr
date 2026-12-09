@@ -10,6 +10,7 @@ import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMediaQuery } from "../../frame/hooks.ts";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { useSession } from "../../session/react.tsx";
 import { ConversationStatusChips } from "./ConversationStatusChips.tsx";
 import { PlatformIcon } from "./PlatformIcon.tsx";
 
@@ -112,9 +113,34 @@ export function StreamPane({
     query: { limit: PAGE_LIMIT },
   });
   const people = useApiQuery("getPeople", { workspaceId }).data ?? [];
-  const agents = (useApiQuery("listAgents", { workspaceId }).data ?? []).filter((a) => a.archivedAt === null);
 
   const conv = convQuery.data;
+  // A draft runs on the bridge's sector, its key and budget: only the sector's members and workspace admins ask for
+  // one (the server refuses anyone else), and a bridge bound to no sector has no one to write it.
+  const admin = can(role, "configure");
+  const meId = useSession().me?.user.id ?? "";
+  const draftSectorId =
+    conv?.runtime?.sectorId ?? bridges?.find((b) => b.id === conv?.bridgeId)?.sectorId ?? null;
+  const sectorMembers = useApiQuery(
+    "listSectorMembers",
+    { workspaceId, sectorId: draftSectorId ?? "" },
+    { enabled: draftSectorId !== null && !admin },
+  );
+  // A failed refetch keeps the last list beside its error: a 403 (taken out of the sector since) means outside at
+  // once, so the list is trusted only while no error stands. Any other failure is said apart, with a retry.
+  const inSector = !sectorMembers.isError && sectorMembers.data?.some((m) => m.userId === meId) === true;
+  const drafting: "ok" | "no_sector" | "outside" | "checking" | "unchecked" =
+    draftSectorId === null
+      ? "no_sector"
+      : admin || inSector
+        ? "ok"
+        : sectorMembers.isError
+          ? isApiError(sectorMembers.error) && sectorMembers.error.status === 403
+            ? "outside"
+            : "unchecked"
+          : sectorMembers.isPending
+            ? "checking"
+            : "outside";
   const contactTitle = conv?.contactName ?? conv?.contactHandle;
   useDocumentTitle(contactTitle ?? t("title"));
 
@@ -225,9 +251,9 @@ export function StreamPane({
   const draftMut = useApiMutation("createDeskDraft");
   const failToast = (err: unknown) => toast.push({ tone: "danger", title: describe(err) });
   const describeDraftError = (err: unknown) => {
-    if (isApiError(err) && err.code === "invalid_request" && err.params?.field === "agentId") {
-      return t("composer.draftNoAgent");
-    }
+    if (isApiError(err) && err.code === "invalid_request" && err.params?.field === "sectorId")
+      return t("composer.draftNoSector");
+    if (isApiError(err) && err.status === 403) return t("composer.draftOutside");
     return describe(err);
   };
 
@@ -441,49 +467,46 @@ export function StreamPane({
     );
   };
   const suggestDraft = () => {
-    if (draftMut.isPending) return;
+    if (draftMut.isPending || drafting !== "ok") return;
     const reqConvId = conversationId;
     const reqSeq = ++draftSeqRef.current;
     const startMode = mode;
     draftReqRef.current = { seq: reqSeq, conversationId: reqConvId, startMode };
-    const agentId = conv?.assignedAgentId ?? bridge?.agentId ?? undefined;
-    void draftMut
-      .mutateAsync({ workspaceId, conversationId: reqConvId, body: agentId ? { agentId } : {} })
-      .then(
-        (res) => {
-          const activeReq = draftReqRef.current;
-          if (
-            !activeReq ||
-            activeReq.seq !== reqSeq ||
-            activeReq.conversationId !== reqConvId ||
-            mountedConvRef.current !== reqConvId
-          ) {
-            return;
-          }
-          draftReqRef.current = null;
-          setDraftFor(reqConvId, "outbound", res.text);
-          toast.push({ tone: "info", title: t("composer.draftReady") });
-          if (modeRef.current === "outbound") {
-            requestAnimationFrame(() => textareaRef.current?.focus());
-          } else if (startMode === "internal_note") {
-            setMode("outbound");
-            requestAnimationFrame(() => textareaRef.current?.focus());
-          }
-        },
-        (err) => {
-          const activeReq = draftReqRef.current;
-          if (
-            !activeReq ||
-            activeReq.seq !== reqSeq ||
-            activeReq.conversationId !== reqConvId ||
-            mountedConvRef.current !== reqConvId
-          ) {
-            return;
-          }
-          draftReqRef.current = null;
-          toast.push({ tone: "danger", title: describeDraftError(err) });
-        },
-      );
+    void draftMut.mutateAsync({ workspaceId, conversationId: reqConvId, body: {} }).then(
+      (res) => {
+        const activeReq = draftReqRef.current;
+        if (
+          !activeReq ||
+          activeReq.seq !== reqSeq ||
+          activeReq.conversationId !== reqConvId ||
+          mountedConvRef.current !== reqConvId
+        ) {
+          return;
+        }
+        draftReqRef.current = null;
+        setDraftFor(reqConvId, "outbound", res.text);
+        toast.push({ tone: "info", title: t("composer.draftReady") });
+        if (modeRef.current === "outbound") {
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        } else if (startMode === "internal_note") {
+          setMode("outbound");
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }
+      },
+      (err) => {
+        const activeReq = draftReqRef.current;
+        if (
+          !activeReq ||
+          activeReq.seq !== reqSeq ||
+          activeReq.conversationId !== reqConvId ||
+          mountedConvRef.current !== reqConvId
+        ) {
+          return;
+        }
+        draftReqRef.current = null;
+        toast.push({ tone: "danger", title: describeDraftError(err) });
+      },
+    );
   };
 
   if (convQuery.isPending)
@@ -523,12 +546,6 @@ export function StreamPane({
       [[NONE, t("stream.personNone")], ...people.map((p): [string, string] => [p.userId, p.name])],
     ],
     [
-      t("context.agent"),
-      conv.assignedAgentId ?? NONE,
-      (v) => patch({ assignedAgentId: v === NONE ? null : v }),
-      [[NONE, t("stream.agentNone")], ...agents.map((a): [string, string] => [a.id, a.name])],
-    ],
-    [
       t("autoReply.label"),
       conv.autoReplyOverride,
       (v) => patch({ autoReplyOverride: v as T.DeskAutoReplyOverride }),
@@ -551,7 +568,6 @@ export function StreamPane({
       t("context.person"),
       people.find((p) => p.userId === conv.assignedUserId)?.name ?? t("stream.personNone"),
     ],
-    [t("context.agent"), agents.find((a) => a.id === conv.assignedAgentId)?.name ?? t("stream.agentNone")],
     [t("autoReply.label"), t(`autoReply.${conv.autoReplyOverride}`)],
     ...(bridge
       ? [
@@ -791,12 +807,30 @@ export function StreamPane({
                 }
               }}
             />
+            {(drafting === "no_sector" || drafting === "outside") && (
+              <p className="desk-sm desk-muted">
+                {t(drafting === "no_sector" ? "composer.draftNoSector" : "composer.draftOutside")}
+              </p>
+            )}
+            {drafting === "unchecked" && (
+              <p className="desk-sm desk-muted" role="alert">
+                {t("composer.draftUnchecked")}{" "}
+                <button
+                  type="button"
+                  className="app-link-button"
+                  onClick={() => void sectorMembers.refetch()}
+                >
+                  {common("action.retry")}
+                </button>
+              </p>
+            )}
             <div className="desk-row desk-wrap desk-between">
               <UI.Button
                 size="sm"
                 variant="secondary"
                 icon={<UI.Icon icon={Sparkles} size="sm" />}
                 loading={draftMut.isPending}
+                disabled={drafting !== "ok"}
                 onClick={suggestDraft}
               >
                 {t("composer.suggestDraft")}

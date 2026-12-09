@@ -34,8 +34,8 @@ export function destinationOf(notice: AppNotification, workspaceId: string): Des
   if (source.channelId !== undefined) {
     return { route: "channel", params: { workspaceId, channelId: source.channelId } };
   }
-  // Without a conversation, what an agent asked for is on its page.
-  if (actor?.type === "agent") return { route: "agent", params: { workspaceId, agentId: actor.id } };
+  // Without a conversation, what an agent asked for is taken up with the Principal Agent, in its own place.
+  if (actor?.type === "agent") return { route: "principal", params: { workspaceId } };
   return undefined;
 }
 

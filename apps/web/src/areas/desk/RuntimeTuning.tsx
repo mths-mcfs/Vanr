@@ -1,3 +1,4 @@
+import { useApiQuery } from "@vanr/client/react";
 import * as UI from "@vanr/ui";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -11,6 +12,8 @@ import {
 } from "./deskRuntime.ts";
 
 const DEFAULT = "default";
+/** The model choice that leaves replies to the sector's profile. */
+const SECTOR_MODEL = "__sector__";
 const CUSTOM = "custom";
 
 /** What a tool needs granted before the runtime offers it, as a message key. */
@@ -21,12 +24,16 @@ const NEEDS: Partial<Record<DeskTool, "bases" | "calendars" | "intake">> = {
 };
 
 export function RuntimeTuning({
+  model,
   debounceMs,
   tools,
   has,
+  onModelChange,
   onDebounceChange,
   onToolsChange,
 }: {
+  /** The bridge's own reply model; null: the sector's. */
+  model: string | null;
   debounceMs: number | null;
   tools: DeskTool[];
   /**
@@ -34,6 +41,7 @@ export function RuntimeTuning({
    * isn't active (or couldn't be checked) is `intakeInactive`.
    */
   has: { bases: boolean; calendars: boolean; intake: boolean; intakeInactive: boolean };
+  onModelChange: (model: string | null) => void;
   onDebounceChange: (ms: number | null) => void;
   onToolsChange: (next: DeskTool[]) => void;
 }) {
@@ -50,6 +58,7 @@ export function RuntimeTuning({
   return (
     <section className="desk-grid" aria-label={t("deskRuntime.tuning.section")}>
       <h3 className="desk-strong desk-section-title">{t("deskRuntime.tuning.section")}</h3>
+      <ReplyModel model={model} onChange={onModelChange} />
       <UI.Field label={t("deskRuntime.debounce.label")} hint={t("deskRuntime.debounce.hint")}>
         <UI.Select
           value={choice}
@@ -124,5 +133,29 @@ export function RuntimeTuning({
         })}
       </fieldset>
     </section>
+  );
+}
+
+/** The models the workspace can run, and the saved one even when it no longer offers it. */
+function ReplyModel({ model, onChange }: { model: string | null; onChange: (model: string | null) => void }) {
+  const t = useMessages("desk");
+  const models = useApiQuery("listModels", {}).data?.models ?? [];
+  const runnable = models.filter((each) => each.available);
+  return (
+    <UI.Field label={t("deskRuntime.model.label")} hint={t("deskRuntime.model.hint")}>
+      <UI.Select value={model ?? SECTOR_MODEL} onValueChange={(v) => onChange(v === SECTOR_MODEL ? null : v)}>
+        <UI.SelectItem value={SECTOR_MODEL}>{t("deskRuntime.model.sector")}</UI.SelectItem>
+        {model !== null && !runnable.some((each) => each.id === model) && (
+          <UI.SelectItem value={model}>
+            {models.find((each) => each.id === model)?.label ?? model}
+          </UI.SelectItem>
+        )}
+        {runnable.map((each) => (
+          <UI.SelectItem key={each.id} value={each.id}>
+            {each.label}
+          </UI.SelectItem>
+        ))}
+      </UI.Select>
+    </UI.Field>
   );
 }

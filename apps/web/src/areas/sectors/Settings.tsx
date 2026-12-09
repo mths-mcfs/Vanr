@@ -1,16 +1,29 @@
-// A sector's settings: its name and what it is for (its lead or an admin), its monthly cap (an admin),
+// A sector's settings: its name and what it is for (its lead or an admin), its monthly cap (an admin), how its
+// own model calls run (model, fast model and effort: its lead or an admin; the credential and runner: an admin),
 // and, for an admin, archiving or deleting it. Only a sector with no history can be deleted; the server
 // answers 409 `sector.has_history` for any other, and the person is offered to archive it instead. An
 // archived sector takes no change, so it shows none of this.
 import { isApiError } from "@vanr/client";
-import { useApiMutation } from "@vanr/client/react";
-import type { SectorPatch } from "@vanr/contract";
-import { Button, Callout, ConfirmDialog, Field, Input, Surface, Textarea, useToast } from "@vanr/ui";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import type { SectorExecutionProfile, SectorPatch } from "@vanr/contract";
+import {
+  Button,
+  Callout,
+  ConfirmDialog,
+  Field,
+  Input,
+  Select,
+  SelectItem,
+  Surface,
+  Textarea,
+  useToast,
+} from "@vanr/ui";
 import { type FormEvent, useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { type SectorTabProps, sectorChanged } from "./access.ts";
+import { useResources } from "./resources.ts";
 import { DESCRIPTION_MAX, isArchived, NAME_MAX, parseBudget } from "./shared.ts";
 
 export function SectorSettings(props: SectorTabProps) {
@@ -19,6 +32,7 @@ export function SectorSettings(props: SectorTabProps) {
   return (
     <>
       <SettingsForm {...props} />
+      <ExecutionProfileForm {...props} />
       {access.admin && <DangerZone {...props} />}
     </>
   );
@@ -95,6 +109,221 @@ function SettingsForm({ workspaceId, sector, access }: SectorTabProps) {
         <div className="sector-form__actions">
           <Button variant="primary" type="submit" disabled={!ready} loading={update.isPending}>
             {t("settings.save")}
+          </Button>
+        </div>
+      </form>
+    </Surface>
+  );
+}
+
+/** A select's value for "nothing picked": the workspace's default, or no credential or runner. */
+const UNSET = "__unset__";
+const EFFORTS = ["low", "medium", "high"] as const;
+type Effort = (typeof EFFORTS)[number];
+const isEffort = (value: string): value is Effort => EFFORTS.some((each) => each === value);
+
+/** What the person picked and not saved yet, as select values; a field left out shows the sector's. */
+type ProfileDraft = {
+  model?: string;
+  fastModel?: string;
+  effort?: string;
+  credentialId?: string;
+  runnerId?: string;
+};
+
+const shown = (value: string | null | undefined) => value || UNSET;
+const picked = (value: string) => (value === UNSET ? undefined : value);
+
+/**
+ * The execution profile a save sends. The server replaces model, fast model, effort and token cap as sent, so the
+ * ones not on this form go back as they are. The credential and the runner are an admin's: a lead never sends them
+ * (the server refuses the whole save), and an admin sends one only when it changed, null to clear it, so a grant
+ * revoked since never blocks saving the model.
+ */
+function profilePatch(
+  current: SectorExecutionProfile,
+  next: { model?: string; fastModel?: string; effort?: Effort; credentialId?: string; runnerId?: string },
+  admin: boolean,
+): SectorExecutionProfile {
+  const body: SectorExecutionProfile = {
+    ...(next.model !== undefined && { model: next.model }),
+    ...(next.fastModel !== undefined && { fastModel: next.fastModel }),
+    ...(next.effort !== undefined && { effort: next.effort }),
+    ...(current.maxTokens !== undefined && { maxTokens: current.maxTokens }),
+  };
+  if (!admin) return body;
+  if ((next.credentialId ?? null) !== (current.credentialId ?? null))
+    body.credentialId = next.credentialId ?? null;
+  if ((next.runnerId ?? null) !== (current.runnerId ?? null)) body.runnerId = next.runnerId ?? null;
+  return body;
+}
+
+/**
+ * How the sector's own model calls run. The models offered are the ones the workspace can run, plus a saved one it
+ * no longer offers. An admin picks the credential and the runner among the ones granted to the sector for use, the
+ * only ones the server takes; a lead sees which ones run without a control to change them.
+ */
+function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
+  const t = useMessages("sectors");
+  const describe = useErrorMessage("sectors");
+  const toast = useToast();
+  const profile = sector.executionProfile;
+  const [draft, setDraft] = useState<ProfileDraft>({});
+  const models = useApiQuery("listModels", {});
+  // Only an admin picks among the grants. A lead's summary names the saved runner (any member reads runners) but
+  // never asks for the credentials, which only an admin may list.
+  const grants = useApiQuery(
+    "listSectorGrants",
+    { workspaceId, sectorId: sector.id },
+    { enabled: access.admin },
+  );
+  const resources = useResources(
+    workspaceId,
+    new Set<"credential" | "runner">([
+      ...(access.admin ? ["credential" as const] : []),
+      ...(access.admin || profile.runnerId ? ["runner" as const] : []),
+    ]),
+  );
+  const update = useApiMutation("updateSector", {
+    invalidates: () => sectorChanged(workspaceId, sector.id),
+  });
+
+  const model = draft.model ?? shown(profile.model);
+  const fastModel = draft.fastModel ?? shown(profile.fastModel);
+  const effort = draft.effort ?? shown(profile.effort);
+  const credentialId = draft.credentialId ?? shown(profile.credentialId);
+  const runnerId = draft.runnerId ?? shown(profile.runnerId);
+  const edit = (field: keyof ProfileDraft) => (value: string) =>
+    setDraft((was) => ({ ...was, [field]: value }));
+
+  const runnable = (models.data?.models ?? []).filter((each) => each.available);
+  const modelItems = (saved: string | undefined) => [
+    <SelectItem key={UNSET} value={UNSET}>
+      {t("profile.default")}
+    </SelectItem>,
+    ...(saved !== undefined && !runnable.some((each) => each.id === saved)
+      ? [
+          <SelectItem key={saved} value={saved}>
+            {models.data?.models.find((each) => each.id === saved)?.label ?? saved}
+          </SelectItem>,
+        ]
+      : []),
+    ...runnable.map((each) => (
+      <SelectItem key={each.id} value={each.id}>
+        {each.label}
+      </SelectItem>
+    )),
+  ];
+  // What the server takes (`sectorUses`): a live grant of the kind, for use or to write, of a resource still live (a
+  // grant outlives a revoked key or a removed runner). Until the resources load, every such grant is offered and the
+  // server has the last word. The saved one always shows, so a dead one stays visible and can be cleared.
+  const granted = (kind: "credential" | "runner", saved: string | null | undefined) => {
+    const live = resources.options(kind);
+    const ids = (grants.data ?? [])
+      .filter((each) => each.resourceKind === kind && each.revokedAt === null && each.mode !== "read")
+      .map((each) => each.resourceId)
+      .filter((id) => live === null || live.some((each) => each.id === id));
+    return [...new Set(saved ? [saved, ...ids] : ids)];
+  };
+
+  const next = {
+    model: picked(model),
+    fastModel: picked(fastModel),
+    effort: isEffort(effort) ? effort : undefined,
+    credentialId: picked(credentialId),
+    runnerId: picked(runnerId),
+  };
+  const body = profilePatch(profile, next, access.admin);
+  const changed =
+    next.model !== profile.model ||
+    next.fastModel !== profile.fastModel ||
+    next.effort !== profile.effort ||
+    "credentialId" in body ||
+    "runnerId" in body;
+  const ready = changed && !update.isPending;
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!ready) return;
+    update.mutate(
+      { workspaceId, sectorId: sector.id, body: { executionProfile: body } },
+      {
+        onSuccess: () => {
+          setDraft({});
+          toast.push({ tone: "success", title: t("profile.saved") });
+        },
+      },
+    );
+  };
+  const runnerName = profile.runnerId ? resources.name("runner", profile.runnerId) : t("profile.runner.none");
+
+  return (
+    <Surface as="section" variant="panel" className="sector-block" aria-label={t("profile.title")}>
+      <h2 className="sector-block__title">{t("profile.title")}</h2>
+      <p className="sector-block__intro">{t("profile.intro")}</p>
+      <form className="sector-form" onSubmit={submit}>
+        <Field label={t("profile.model")} hint={t("profile.model.hint")}>
+          <Select value={model} disabled={update.isPending} onValueChange={edit("model")}>
+            {modelItems(profile.model)}
+          </Select>
+        </Field>
+        <Field label={t("profile.fastModel")} hint={t("profile.fastModel.hint")}>
+          <Select value={fastModel} disabled={update.isPending} onValueChange={edit("fastModel")}>
+            {modelItems(profile.fastModel)}
+          </Select>
+        </Field>
+        <Field label={t("profile.effort")}>
+          <Select value={effort} disabled={update.isPending} onValueChange={edit("effort")}>
+            <SelectItem value={UNSET}>{t("profile.default")}</SelectItem>
+            {EFFORTS.map((each) => (
+              <SelectItem key={each} value={each}>
+                {t(`profile.effort.${each}`)}
+              </SelectItem>
+            ))}
+          </Select>
+        </Field>
+        {access.admin ? (
+          <>
+            <Field label={t("profile.credential")} hint={t("profile.credential.hint")}>
+              <Select value={credentialId} disabled={update.isPending} onValueChange={edit("credentialId")}>
+                <SelectItem value={UNSET}>{t("profile.credential.none")}</SelectItem>
+                {granted("credential", profile.credentialId).map((id) => (
+                  <SelectItem key={id} value={id}>
+                    {resources.name("credential", id)}
+                  </SelectItem>
+                ))}
+              </Select>
+            </Field>
+            <Field label={t("profile.runner")} hint={t("profile.runner.hint")}>
+              <Select value={runnerId} disabled={update.isPending} onValueChange={edit("runnerId")}>
+                <SelectItem value={UNSET}>{t("profile.runner.none")}</SelectItem>
+                {granted("runner", profile.runnerId).map((id) => (
+                  <SelectItem key={id} value={id}>
+                    {resources.name("runner", id)}
+                  </SelectItem>
+                ))}
+              </Select>
+            </Field>
+          </>
+        ) : (
+          <>
+            <dl className="sector-card__facts" aria-label={t("profile.adminOnly.title")}>
+              <div>
+                <dt>{t("profile.credential")}</dt>
+                {/* Unnamed: a lead may not list the workspace's credentials. */}
+                <dd>{t(profile.credentialId ? "profile.credential.own" : "profile.credential.none")}</dd>
+              </div>
+              <div>
+                <dt>{t("profile.runner")}</dt>
+                <dd>{runnerName}</dd>
+              </div>
+            </dl>
+            <p className="sector-block__note">{t("profile.adminOnly")}</p>
+          </>
+        )}
+        {update.isError && <Callout tone="danger">{describe(update.error)}</Callout>}
+        <div className="sector-form__actions">
+          <Button variant="primary" type="submit" disabled={!ready} loading={update.isPending}>
+            {t("profile.save")}
           </Button>
         </div>
       </form>

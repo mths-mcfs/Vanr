@@ -237,6 +237,8 @@ export function DeskRuntimeDialog({
               onBaseStatus={onBaseStatus}
             />
             <RuntimeTuning
+              model={f.model}
+              onModelChange={(model) => set({ model })}
               debounceMs={f.debounceMs}
               tools={f.tools}
               has={{

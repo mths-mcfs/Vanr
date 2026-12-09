@@ -1,6 +1,7 @@
 // The start of a workspace: who works here, then a card each for the decisions waiting on the person, the
 // Principal Agent, the running agents and the month's budget, and the pulse of the sectors under them. A
-// workspace that is still just its creator also gets the first steps. Work is run from the decision queue
+// workspace that is still just its creator also gets the first steps: set up a sector, bring people in, talk
+// to the Principal Agent. Work runs in sectors, so no step adds an agent. Work is run from the decision queue
 // and the sectors; chat is where an exception is talked through, so it has no card here.
 import { useApiQuery } from "@vanr/client/react";
 import { type Agent, can, type Sector, type WorkingRun } from "@vanr/contract";
@@ -100,17 +101,25 @@ export function HomeScreen() {
             {t("home.start.title")}
           </h2>
           <ul className="home__steps">
-            <li>
-              <AppLink className="app-link" route="agentNew" params={{ workspaceId }}>
-                {t("home.start.agent")}
-              </AppLink>
-              <span>{t("home.start.agentWhy")}</span>
-            </li>
+            {canConfigure && (
+              <li>
+                <AppLink className="app-link" route="sectors" params={{ workspaceId }}>
+                  {t("home.start.sector")}
+                </AppLink>
+                <span>{t("home.start.sectorWhy")}</span>
+              </li>
+            )}
             <li>
               <AppLink className="app-link" route="settings" params={{ workspaceId, section: "members" }}>
                 {t("home.start.invite")}
               </AppLink>
               <span>{t("home.start.inviteWhy")}</span>
+            </li>
+            <li>
+              <AppLink className="app-link" route="principal" params={{ workspaceId }}>
+                {t("home.start.talk")}
+              </AppLink>
+              <span>{t("home.start.talkWhy")}</span>
             </li>
           </ul>
         </section>
@@ -152,9 +161,13 @@ function StatusCards({
         }
       >
         {principal === undefined ? (
-          <AppLink className="app-link" route="agents" params={{ workspaceId }}>
-            {t(canNamePrincipal ? "home.principal.agents" : "home.principal.browse")}
-          </AppLink>
+          canNamePrincipal ? (
+            <AppLink className="app-link" route="settings" params={{ workspaceId, section: "agent" }}>
+              {t("home.principal.setUp")}
+            </AppLink>
+          ) : (
+            <span>{t("home.principal.askAdmin")}</span>
+          )
         ) : (
           <>
             <AgentSigil
@@ -165,13 +178,15 @@ function StatusCards({
               aria-hidden="true"
             />
             {principal.reachable && (
-              <AppLink className="app-link" route="dmAgent" params={{ workspaceId, agentId: principal.id }}>
-                {t("home.principal.message", { name: principal.name })}
+              <AppLink className="app-link" route="principal" params={{ workspaceId }}>
+                {t("home.principal.talk", { name: principal.name })}
               </AppLink>
             )}
-            <AppLink className="app-link" route="agent" params={{ workspaceId, agentId: principal.id }}>
-              {t("home.principal.profile")}
-            </AppLink>
+            {canNamePrincipal && (
+              <AppLink className="app-link" route="settings" params={{ workspaceId, section: "agent" }}>
+                {t("home.principal.settings")}
+              </AppLink>
+            )}
           </>
         )}
       </StatusCard>

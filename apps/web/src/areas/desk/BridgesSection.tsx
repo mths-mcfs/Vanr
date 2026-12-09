@@ -12,7 +12,6 @@ import { DeskRuntimeDialog } from "./DeskRuntimeDialog.tsx";
 import { PlatformIcon, PROVIDERS_BY_PLATFORM } from "./PlatformIcon.tsx";
 import { UnboundBanner } from "./SectorBinding.tsx";
 
-const NONE = "__none__";
 const SECRET_OPT = { gcTime: 0 } as const;
 const MIN_SECRET_LEN = 16;
 const META_PROVIDERS: ReadonlySet<T.DeskProvider> = new Set([
@@ -117,7 +116,6 @@ export function BridgesSection() {
   const { workspaceId } = useRouteParams("settings");
 
   const bridgesQuery = useApiQuery("listDeskBridges", { workspaceId });
-  const agents = (useApiQuery("listAgents", { workspaceId }).data ?? []).filter((a) => a.archivedAt === null);
   const sectors = useApiQuery("listSectors", { workspaceId }).data ?? [];
   const [dialog, setDialog] = useState<{ open: boolean; bridge: T.DeskBridge | null }>({
     open: false,
@@ -240,7 +238,6 @@ export function BridgesSection() {
       ) : (
         <ul className="desk-list bridges__list" aria-label={t("bridges.listLabel")}>
           {bridgesQuery.data.map((b) => {
-            const agentName = agents.find((a) => a.id === b.agentId)?.name;
             const sectorName = b.sectorId ? (sectors.find((s) => s.id === b.sectorId)?.name ?? null) : null;
             const res = tests[b.id];
             const state = b.enabled ? "active" : "paused";
@@ -257,9 +254,6 @@ export function BridgesSection() {
                         {t(`bridges.state.${state}`)}
                       </span>
                       <span>· {t(`provider.${b.provider}`)}</span>
-                      <span>
-                        · {agentName ? t("bridges.agent", { name: agentName }) : t("bridges.agentNone")}
-                      </span>
                       <span>
                         · {t(b.autoReplyEnabled ? "bridges.autoReply.on" : "bridges.autoReply.off")}
                       </span>
@@ -334,7 +328,6 @@ export function BridgesSection() {
           key={dialog.bridge?.id ?? "new"}
           workspaceId={workspaceId}
           bridge={dialog.bridge}
-          agents={agents}
           onClose={() => setDialog({ open: false, bridge: null })}
           onSecrets={setSecrets}
         />
@@ -472,13 +465,11 @@ function RotateMetaDialog({
 function BridgeDialog({
   workspaceId,
   bridge,
-  agents,
   onClose,
   onSecrets,
 }: {
   workspaceId: string;
   bridge: T.DeskBridge | null;
-  agents: readonly { id: string; name: string }[];
   onClose: () => void;
   onSecrets: (b: SecretBanner) => void;
 }) {
@@ -498,7 +489,6 @@ function BridgeDialog({
     webhookSecret: "",
     verifyToken: "",
     mailConnectionId: bridge?.mailConnectionId ?? "",
-    agentId: bridge?.agentId ?? NONE,
     allowlist: (bridge?.allowlist ?? []).join("\n"),
     autoReplyEnabled: bridge?.autoReplyEnabled ?? false,
   });
@@ -563,7 +553,6 @@ function BridgeDialog({
     if (!canSubmit || busy) return;
     const shared: T.UpdateDeskBridgeInput = {
       label: f.label.trim(),
-      agentId: f.agentId === NONE ? null : f.agentId,
       allowlist: f.allowlist
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -835,16 +824,6 @@ function BridgeDialog({
               )}
             </>
           )}
-          <UI.Field label={t("bridges.dialog.defaultAgent")}>
-            <UI.Select value={f.agentId} onValueChange={(v) => set({ agentId: v })}>
-              <UI.SelectItem value={NONE}>{t("bridges.agentNone")}</UI.SelectItem>
-              {agents.map((a) => (
-                <UI.SelectItem key={a.id} value={a.id}>
-                  {a.name}
-                </UI.SelectItem>
-              ))}
-            </UI.Select>
-          </UI.Field>
           <UI.Field label={t("bridges.dialog.allowlist")} hint={t("bridges.dialog.allowlistHint")}>
             <UI.Textarea rows={3} value={f.allowlist} onChange={(e) => set({ allowlist: e.target.value })} />
           </UI.Field>

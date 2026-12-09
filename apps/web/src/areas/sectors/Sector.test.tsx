@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
-import { newServer, renderApp } from "../../../test/app.tsx";
+import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
 
 const LIST = `/workspace/${WORKSPACE}/sectors`;
@@ -516,5 +516,119 @@ describe("a sector's tabs", () => {
     const tab = await openTab(app, "Exception chat");
     expect(await tab.findByText("No channel for this sector")).toBeDefined();
     expect(tab.getByText("A channel shows up here once it belongs to this sector.")).toBeDefined();
+  });
+});
+
+describe("how a sector runs", () => {
+  const grant = (resourceKind: "credential" | "runner", resourceId: string, mode: "read" | "use") => ({
+    id: `grt_${resourceId}`,
+    sectorId: "sec_print",
+    resourceKind,
+    resourceId,
+    mode,
+    createdAt: "",
+    createdBy: "usr_ana",
+    revokedAt: null,
+  });
+
+  test("the lead sets the model and the effort, and sees the credential and runner without changing them", async () => {
+    const { server, sectors } = setup();
+    const print = sectors.sectors[0];
+    if (print === undefined) throw new Error("no Print");
+    print.executionProfile = { credentialId: "cred_print", runnerId: "rnr_studio", maxTokens: 4000 };
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_iris", server });
+    const profile = within(await screen.findByRole("region", { name: "How it runs" }));
+    // The lead never gets a control the server would refuse.
+    expect(profile.queryByRole("combobox", { name: /Credential/ }) === null).toBe(true);
+    expect(profile.queryByRole("combobox", { name: /Runner/ }) === null).toBe(true);
+    const summary = within(profile.getByLabelText("Credential and runner"));
+    expect(summary.getByText("Studio Mac")).toBeDefined();
+    // Only an admin may list the workspace's credentials: the lead is told one is set, never asks for the list.
+    expect(summary.getByText("One granted to the sector")).toBeDefined();
+    expect(server.calls.filter((call) => call.method === "listCredentials")).toEqual([]);
+    expect(profile.getByText("Only a workspace admin sets the credential and the runner.")).toBeDefined();
+
+    await chooseOption(app, profile.getByRole("combobox", { name: /^Model/ }), "Claude Opus 5.5");
+    await chooseOption(app, profile.getByRole("combobox", { name: /^Effort/ }), "High");
+    await app.user.click(profile.getByRole("button", { name: "Save how it runs" }));
+    await waitFor(() =>
+      expect(print.executionProfile).toEqual({
+        model: "claude-opus-5-5",
+        effort: "high",
+        maxTokens: 4000,
+        credentialId: "cred_print",
+        runnerId: "rnr_studio",
+      }),
+    );
+    const sent = server.calls.find((call) => call.method === "updateSector")?.params.executionProfile;
+    expect(sent).toEqual({ model: "claude-opus-5-5", effort: "high", maxTokens: 4000 });
+  });
+
+  test("an admin picks the credential and the runner among the ones granted to the sector to use", async () => {
+    const { server, sectors } = setup();
+    sectors.grants.push(
+      grant("runner", "rnr_studio", "use"),
+      grant("runner", "rnr_shed", "read"),
+      grant("credential", "cred_print", "use"),
+    );
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
+    const profile = within(await screen.findByRole("region", { name: "How it runs" }));
+    expect(profile.queryByText("Only a workspace admin sets the credential and the runner.") === null).toBe(
+      true,
+    );
+    const runner = profile.getByRole("combobox", { name: /^Runner/ });
+    await app.user.click(runner);
+    // Granted only to read: the server would refuse it.
+    expect(await screen.findByRole("option", { name: "None" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "Shed box" }) === null).toBe(true);
+    await app.user.click(await screen.findByRole("option", { name: "Studio Mac" }));
+    await chooseOption(app, profile.getByRole("combobox", { name: /^Credential/ }), "cred_print");
+    await app.user.click(profile.getByRole("button", { name: "Save how it runs" }));
+    await waitFor(() =>
+      expect(sectors.sectors[0]?.executionProfile).toEqual({
+        credentialId: "cred_print",
+        runnerId: "rnr_studio",
+      }),
+    );
+    expect(server.calls.find((call) => call.method === "updateSector")?.params.executionProfile).toEqual({
+      credentialId: "cred_print",
+      runnerId: "rnr_studio",
+    });
+  });
+
+  test("a runner revoked since its grant is never offered, and a saved one still shows so it can be cleared", async () => {
+    const { server, sectors } = setup();
+    const shed = server.runnerWork.runners.find((each) => each.id === "rnr_shed");
+    if (shed === undefined) throw new Error("no Shed box");
+    shed.revokedAt = "2026-11-01T00:00:00.000Z";
+    sectors.grants.push(grant("runner", "rnr_studio", "use"), grant("runner", "rnr_shed", "use"));
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
+    let profile = within(await screen.findByRole("region", { name: "How it runs" }));
+    await app.user.click(profile.getByRole("combobox", { name: /^Runner/ }));
+    expect(await screen.findByRole("option", { name: "Studio Mac" })).toBeDefined();
+    // The grant is live but the runner is not: the server would refuse it (`sector.not_granted`).
+    expect(screen.queryByRole("option", { name: "Shed box" }) === null).toBe(true);
+    app.unmount();
+
+    const print = sectors.sectors[0];
+    if (print === undefined) throw new Error("no Print");
+    print.executionProfile = { runnerId: "rnr_shed" };
+    const again = await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
+    profile = within(await screen.findByRole("region", { name: "How it runs" }));
+    await waitFor(() =>
+      expect(profile.getByRole("combobox", { name: /^Runner/ }).textContent).toContain("Shed box"),
+    );
+    await chooseOption(again, profile.getByRole("combobox", { name: /^Runner/ }), "None");
+    await again.user.click(profile.getByRole("button", { name: "Save how it runs" }));
+    await waitFor(() => expect(print.executionProfile).toEqual({}));
+  });
+
+  test("a member who is not the lead sees no profile to change", async () => {
+    const { server, sectors } = setup();
+    sectors.members.push({ sectorId: "sec_print", userId: "usr_tomas", role: "member", createdAt: "" });
+    await renderApp({ path: PRINT, signedInAs: "usr_tomas", server });
+    await screen.findByRole("heading", { level: 1, name: "Print" });
+    await screen.findByRole("switch", { name: "Print runs" });
+    expect(screen.queryByRole("region", { name: "How it runs" }) === null).toBe(true);
   });
 });

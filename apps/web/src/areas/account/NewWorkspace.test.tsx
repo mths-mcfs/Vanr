@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { screen } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import { type App, renderApp } from "../../../test/app.tsx";
 
 const create = (app: App) => app.user.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -63,7 +63,13 @@ describe("first workspace", () => {
     // Nobody is there to ask for anything yet, or to have run.
     expect(screen.queryByRole("region", { name: "Pending approvals" }) === null).toBe(true);
     expect(screen.queryByRole("region", { name: "Recent activity" }) === null).toBe(true);
-    expect(screen.getByRole("link", { name: "Add an agent" }).getAttribute("href")).toMatch(/\/agents\/new$/);
+    // Sector first: the creator sets up a sector, and nothing asks them to add an agent.
+    expect(screen.queryByRole("link", { name: "Add an agent" }) === null).toBe(true);
+    const steps = within(screen.getByRole("region", { name: "First steps" }));
+    expect(steps.getByRole("link", { name: "Set up a sector" }).getAttribute("href")).toMatch(/\/sectors$/);
+    expect(steps.getByRole("link", { name: "Talk to the Principal Agent" }).getAttribute("href")).toMatch(
+      /\/agent$/,
+    );
     expect(screen.getByRole("link", { name: "Bring people in" }).getAttribute("href")).toMatch(
       /\/settings\/members$/,
     );

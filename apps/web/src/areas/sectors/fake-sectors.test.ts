@@ -253,6 +253,40 @@ export class FakeSectors {
     return kind === "runner" || runner.access.folders.some((folder) => folder.path === id.slice(at + 1));
   }
 
+  /**
+   * The profile a write leaves, as `nextProfile` on the server: model, fast model, effort and tokens are replaced as
+   * sent; the credential and runner are an admin's (403 otherwise), kept when left out, cleared by null, and refused
+   * unless a live grant of the sector lets it use them (400 `sector.not_granted`).
+   */
+  private profile(
+    row: T.Sector,
+    asked: T.SectorExecutionProfile,
+    admin: boolean,
+  ): T.SectorExecutionProfile | FilesReply {
+    const { credentialId, runnerId, ...rest } = asked;
+    if ((credentialId !== undefined || runnerId !== undefined) && !admin)
+      return fail(403, "forbidden", "Only an admin sets a sector's credential and runner");
+    const uses = (kind: "credential" | "runner", id: string) =>
+      this.grants.some(
+        (each) =>
+          each.sectorId === row.id &&
+          each.resourceKind === kind &&
+          each.resourceId === id &&
+          each.revokedAt === null &&
+          each.mode !== "read",
+      );
+    for (const [kind, id] of [
+      ["credential", credentialId],
+      ["runner", runnerId],
+    ] as const) {
+      if (id && !uses(kind, id))
+        return fail(400, "sector.not_granted", `Grant the ${kind} to the sector for use first`);
+    }
+    const credential = credentialId === undefined ? row.executionProfile.credentialId : credentialId;
+    const runner = runnerId === undefined ? row.executionProfile.runnerId : runnerId;
+    return { ...rest, ...(credential && { credentialId: credential }), ...(runner && { runnerId: runner }) };
+  }
+
   private shown(scope: Scope, row: T.Sector): T.Sector {
     return can(scope.role, "view_usage") ? row : { ...row, budgetPerMonthUsd: null };
   }
@@ -321,9 +355,17 @@ export class FakeSectors {
       updateSector: onSector(
         "manage",
         (scope, row, params) => {
-          if (params.budgetPerMonthUsd !== undefined && !this.access(scope, row.id).admin)
+          const admin = this.access(scope, row.id).admin;
+          if (params.budgetPerMonthUsd !== undefined && !admin)
             return fail(403, "forbidden", "Only an admin sets a sector's budget and policy");
+          let executionProfile: T.SectorExecutionProfile | undefined;
+          if (params.executionProfile !== undefined) {
+            const next = this.profile(row, params.executionProfile as T.SectorExecutionProfile, admin);
+            if ("status" in next) return next;
+            executionProfile = next;
+          }
           return changed(scope, row, {
+            ...(executionProfile !== undefined && { executionProfile }),
             ...(text(params.name) !== undefined && { name: text(params.name) }),
             ...(text(params.description) !== undefined && { description: text(params.description) }),
             ...(params.budgetPerMonthUsd !== undefined && {

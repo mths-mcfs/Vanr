@@ -1,5 +1,9 @@
 // What each kind of step is set up with, as form fields. Every field writes straight into the step's config; an
-// optional field left empty is taken out of the config rather than kept empty.
+// optional field left empty is taken out of the config rather than kept empty. A step that asks a model (a task, a
+// policy check, a debate) may name its own model; left on the sector's, the sector's execution profile picks it.
+// A step runs on its sector, never on an agent: an `agentId` an older spec still carries is kept as it is and never
+// offered.
+import { useApiQuery } from "@vanr/client/react";
 import { useMessages } from "../../i18n/react.tsx";
 import { ChoiceField, IdListField, JsonField, NumberField, TextField } from "./fields.tsx";
 import { EFFECT_CLASSES, MUTATE_OPERATIONS, MUTATE_TARGETS, type ProcessStep } from "./spec.ts";
@@ -15,6 +19,41 @@ function withOptional<C extends object, K extends string, V>(config: C, key: K, 
       ? rest
       : { ...rest, [key]: value }
   ) as C;
+}
+
+/** The choice that leaves the model to the sector's execution profile. */
+const SECTOR_MODEL = "";
+
+/** The step with its model set, or without one; the rest of its model profile (effort, tokens) stays. */
+function withModel(step: ProcessStep, model: string): ProcessStep {
+  const { model: _drop, ...profile } = step.model ?? {};
+  const next = model === SECTOR_MODEL ? profile : { ...profile, model };
+  const { model: _old, ...rest } = step;
+  return (Object.keys(next).length === 0 ? rest : { ...rest, model: next }) as ProcessStep;
+}
+
+/** The step's own model: the ones the workspace can run, and the one it names even when no longer offered. */
+function ModelField({ step, onChange }: { step: ProcessStep; onChange: (step: ProcessStep) => void }) {
+  const t = useMessages("processes");
+  const models = useApiQuery("listModels", {}).data?.models ?? [];
+  const saved = step.model?.model ?? SECTOR_MODEL;
+  const runnable = models.filter((each) => each.available);
+  const options = [
+    { value: SECTOR_MODEL, label: t("field.model.sector") },
+    ...(saved !== SECTOR_MODEL && !runnable.some((each) => each.id === saved)
+      ? [{ value: saved, label: models.find((each) => each.id === saved)?.label ?? saved }]
+      : []),
+    ...runnable.map((each) => ({ value: each.id, label: each.label })),
+  ];
+  return (
+    <ChoiceField
+      label={t("field.model")}
+      hint={t("field.model.hint")}
+      value={saved}
+      options={options}
+      onChange={(model) => onChange(withModel(step, model))}
+    />
+  );
 }
 
 const toUnit = (ms: number, unit: number) => Math.round((ms / unit) * 100) / 100;
@@ -67,15 +106,7 @@ export function StepConfig({ step, onChange }: { step: ProcessStep; onChange: (s
             value={step.config.instructions}
             onChange={(instructions) => onChange({ ...step, config: { ...step.config, instructions } })}
           />
-          <TextField
-            label={t("field.agentId")}
-            hint={t("field.agentId.hint")}
-            mono
-            value={step.config.agentId ?? ""}
-            onChange={(agentId) =>
-              onChange({ ...step, config: withOptional(step.config, "agentId", agentId) })
-            }
-          />
+          <ModelField step={step} onChange={onChange} />
         </>
       );
     case "business_ci":
@@ -93,6 +124,7 @@ export function StepConfig({ step, onChange }: { step: ProcessStep; onChange: (s
             value={step.config.policyPageIds}
             onChange={(policyPageIds) => onChange({ ...step, config: { ...step.config, policyPageIds } })}
           />
+          <ModelField step={step} onChange={onChange} />
         </>
       );
     case "debate_check":
@@ -112,6 +144,7 @@ export function StepConfig({ step, onChange }: { step: ProcessStep; onChange: (s
               onChange({ ...step, config: withOptional(step.config, "sectorIds", sectorIds) })
             }
           />
+          <ModelField step={step} onChange={onChange} />
         </>
       );
     case "wait_duration":

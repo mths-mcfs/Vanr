@@ -38,10 +38,12 @@ describe("Atendimento (pt-BR)", () => {
 
     await app.user.click(screen.getByRole("link", { name: /Marina Costa/ }));
     await screen.findByText("Marina Costa", { selector: "h2" });
-    await app.user.click(screen.getByRole("button", { name: "Sugerir rascunho" }));
     expect(
-      await screen.findByText("Atribua um agente a esta conversa ou ponte para sugerir um rascunho."),
+      await screen.findByText(
+        "Vincule esta ponte a um setor para pedir rascunhos: é o setor que os escreve.",
+      ),
     ).toBeDefined();
+    expect(screen.getByRole("button", { name: "Sugerir rascunho" }).hasAttribute("disabled")).toBe(true);
   });
 
   test("renderiza Configurações -> Pontes em português com App Secret da Meta e sem menção ao Chatwoot", async () => {

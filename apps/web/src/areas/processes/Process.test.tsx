@@ -149,6 +149,52 @@ describe("the process editor's three views", () => {
   });
 });
 
+describe("a step's model", () => {
+  test("a task names its own model or leaves it to the sector, keeping the rest of its profile", async () => {
+    const { app } = await openEditor();
+    const check = step("Check the invoice");
+    // A step runs on its sector: there is no agent to pick.
+    expect(check.queryByRole("textbox", { name: /Agent/ }) === null).toBe(true);
+    const model = check.getByRole("combobox", { name: /^Model/ });
+    expect(model).toHaveProperty("value", "");
+    await app.user.selectOptions(model, "Claude Opus 5.5");
+    await app.user.click(mode("Code"));
+    expect(JSON.parse(code()).steps[0].model).toEqual({ effort: "medium", model: "claude-opus-5-5" });
+
+    await app.user.click(mode("Document"));
+    await app.user.selectOptions(
+      step("Check the invoice").getByRole("combobox", { name: /^Model/ }),
+      "The sector's model",
+    );
+    await app.user.click(mode("Code"));
+    expect(JSON.parse(code()).steps[0].model).toEqual({ effort: "medium" });
+  });
+
+  test("an older spec that names an agent opens, keeps it, and never offers it", async () => {
+    const { app } = await openEditor((fake) => {
+      const [first, ...rest] = invoiceSpec().steps;
+      if (first?.kind !== "agent_task") throw new Error("the invoice spec changed");
+      const invoices = fake.processes.find((each) => each.id === "prc_invoices");
+      if (invoices === undefined) throw new Error("no invoices process");
+      invoices.draftSpec = {
+        ...invoiceSpec(),
+        steps: [{ ...first, config: { ...first.config, agentId: "agt_scout" } }, ...rest],
+      };
+    });
+    const check = step("Check the invoice");
+    expect(check.getByRole("textbox", { name: "Instructions" })).toHaveProperty(
+      "value",
+      "Match the invoice to the order.",
+    );
+    expect(check.queryByText("agt_scout") === null).toBe(true);
+    await app.user.click(mode("Code"));
+    expect(JSON.parse(code()).steps[0].config).toEqual({
+      instructions: "Match the invoice to the order.",
+      agentId: "agt_scout",
+    });
+  });
+});
+
 describe("the canvas's Undo", () => {
   test("two steps from the palette, linked, the first removed and brought back: it is the first step again", async () => {
     const { app } = await openEditor(undefined, "usr_ana", ONBOARD, "Onboard a client");
