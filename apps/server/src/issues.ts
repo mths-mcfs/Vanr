@@ -809,7 +809,12 @@ async function placeIn(tx: Tx, columnId: string, issueId: string | null, spot?: 
  * another, without a repeat or a hole, and positions that don't repeat; a creation that fails takes no number.
  */
 export async function createIssue(deps: AppDeps, input: NewIssue): Promise<IssueRow> {
-  const { row, afterCommit } = await deps.db.transaction((tx) => createIssueTx(deps, tx, input));
+  let afterCommit: () => Promise<void> = async () => {};
+  const row = await deps.db.transaction(async (tx) => {
+    const created = await createIssueTx(deps, tx, input);
+    afterCommit = created.afterCommit;
+    return created.row;
+  });
   await afterCommit();
   return row;
 }
