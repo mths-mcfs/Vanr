@@ -91,7 +91,7 @@ const optionId = (def: PropDef, v: unknown) =>
     : v;
 
 /** The model's filter (names) → the stored filter (property and option ids). */
-function toFilter(table: TableRow, raw: unknown, depth = 0): Filter {
+export function toFilter(table: TableRow, raw: unknown, depth = 0): Filter {
   if (depth > 3 || !raw || typeof raw !== "object") throw new ToolInputError("Invalid filter");
   const o = raw as Record<string, unknown>;
   if (Array.isArray(o.and)) return { and: o.and.map((f) => toFilter(table, f, depth + 1)) };

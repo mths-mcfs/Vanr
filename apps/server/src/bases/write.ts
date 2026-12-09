@@ -74,7 +74,7 @@ import {
 } from "./links";
 import { groupable, validateFilter, validateSorts } from "./query";
 
-const { dbDatabases, dbTables, dbRows, dbViews, knowledgePages, files, members, agents } = schema;
+const { dbDatabases, dbTables, dbRows, dbViews, knowledgePages, files, members, agents, sectors } = schema;
 
 /** Up to how many rows the recalculation runs inside the request (beyond that it goes to the background). */
 const INLINE_RECALC = 2_000;
@@ -205,6 +205,8 @@ export interface CreateDatabaseInput {
   icon?: string | null;
   pageSlug?: string | null;
   linkedTableId?: string | null;
+  /** The sector that owns the database; the caller checks the actor may put it there. */
+  sectorId?: string | null;
   actor: ActorRef;
   /** Initial schema (an import); without it, only the title property. */
   defs?: PropDef[];
@@ -253,7 +255,24 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
   const w = input.rows?.length
     ? { actor: input.actor, names: await namesOf(db, input.workspaceId), at }
     : null;
+  const sectorId = input.sectorId ?? null;
   const { row, table, inserted } = await writeTx(db, async (tx) => {
+    // the owning sector first (the lock order of a sector's delete: the sector, then its databases), active and in
+    // the workspace, held until the commit (an archive waits for it); "" is no sector of this workspace either
+    if (sectorId !== null) {
+      const [sector] = await tx
+        .select({ id: sectors.id })
+        .from(sectors)
+        .where(
+          and(
+            eq(sectors.workspaceId, input.workspaceId),
+            eq(sectors.id, sectorId),
+            isNull(sectors.archivedAt),
+          ),
+        )
+        .for("share");
+      if (!sector) throw bad("base.sector", "Pick an active sector of this workspace");
+    }
     // a linked database: the source's database is locked, then the source read again (the lock order): a
     // delete of it meanwhile waits, then this answers 404 instead of a view pointing at nothing
     if (linked) {
@@ -274,6 +293,7 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
         icon: input.icon ?? null,
         kind: linked ? "linked" : "database",
         pageId,
+        sectorId,
         sourceFileId: input.sourceFileId ?? null,
         createdBy: input.actor,
         createdAt: at,
