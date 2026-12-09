@@ -40,6 +40,11 @@ export const CODE_MODE_FEATURE = "code.mode.1";
  * when it parses the frame, so the server sends it no sector request.
  */
 export const SECTOR_SCOPE_FEATURE = "sector.scope.1";
+/**
+ * Runner that takes a sector request with no agent (`agent: null` and `scope`): the sector itself acts, in a
+ * partition of its own, for the `SECTOR_PRINCIPAL_OPS` only. A runner without it refuses such a request.
+ */
+export const SECTOR_PRINCIPAL_FEATURE = "sector.principal.1";
 /** Runner with `validate.run`: a check against a read-only snapshot, in a sandbox of its own. */
 export const VALIDATE_RUN_FEATURE = "validate.run.1";
 /** Runner with staging (`staging.*`): changes go to a folder of their own and reach the work folder on promote. */
@@ -377,6 +382,19 @@ export const IDEMPOTENT_OPS = [
   "staging.discard",
 ] as const;
 
+/**
+ * The ops a sector runs as itself (`SECTOR_PRINCIPAL_FEATURE`), with no agent: a validation and its stagings. Its
+ * folders are the ones the server granted the sector among those the person opened to every agent of the runner.
+ */
+export const SECTOR_PRINCIPAL_OPS = [
+  "validate.run",
+  "staging.create",
+  "staging.write",
+  "staging.diff",
+  "staging.promote",
+  "staging.discard",
+] as const;
+
 export const serverFrame = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("welcome"),
@@ -400,6 +418,7 @@ export const serverFrame = z.discriminatedUnion("type", [
     type: z.literal("request"),
     id: z.string().max(64),
     op: z.string().max(40),
+    /** Null with `scope`: the sector itself acts (`SECTOR_PRINCIPAL_OPS`). */
     agent: agentRef.nullable(),
     stream: z.boolean(),
     args: z.record(z.string(), z.unknown()),

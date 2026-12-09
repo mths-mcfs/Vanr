@@ -152,3 +152,71 @@ describe("the draft against the sector (A14, G8)", () => {
     expect(out.spec.steps.some((s) => s.kind === "wait_duration")).toBe(false);
   });
 });
+
+describe("runner checks and staged writes in a model's draft", () => {
+  const spec = (folder: string) => ({
+    version: 1,
+    name: "Ship",
+    triggers: [{ kind: "manual" }],
+    entry: "ci",
+    steps: [
+      {
+        id: "ci",
+        title: "Lint",
+        kind: "business_ci",
+        config: {
+          action: "Ship",
+          policyPageIds: ["pg_ship"],
+          checks: [{ name: "lint", runnerId: "rnr_1", folder, argv: ["bun", "run", "lint"] }],
+        },
+      },
+      {
+        id: "edit",
+        title: "Edit",
+        kind: "connector_action",
+        config: {
+          service: "runner:rnr_1",
+          action: "write_files",
+          effect: "K2",
+          input: { folder, files: [{ path: "a.txt", content: "x" }] },
+        },
+      },
+    ],
+    edges: [{ from: "ci", to: "edit" }],
+  });
+  const context = {
+    policies: [{ id: "pg_ship", title: "Ship policy" }],
+    runners: [{ id: "rnr_1", name: "Box", folders: ["/srv/app"] }],
+  };
+
+  test("a check and a write on a folder the sector holds pass; any other folder is an issue", async () => {
+    const granted = await draftProcess({
+      description: "Lint, then edit",
+      context,
+      completer: async () => JSON.stringify(spec("/srv/app")),
+    });
+    expect(granted.source).toBe("model");
+    expect(granted.issues).toEqual([]);
+    const other = await draftProcess({
+      description: "Lint, then edit",
+      context,
+      completer: async () => JSON.stringify(spec("/srv/secret")),
+    });
+    expect(other.issues.map((i) => i.stepIds)).toEqual([["ci"], ["edit"]]);
+    expect(other.issues.map((i) => i.message).join(" ")).toContain("runner folder");
+  });
+
+  test("the model is told how to write checks and staged writes", async () => {
+    let told = "";
+    await draftProcess({
+      description: "x",
+      completer: async (input) => {
+        told = input.instructions;
+        return "no";
+      },
+    });
+    expect(told).toContain("checks");
+    expect(told).toContain('"runner:<runnerId>"');
+    expect(told).toContain("write_files");
+  });
+});

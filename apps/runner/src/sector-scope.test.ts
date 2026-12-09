@@ -23,7 +23,7 @@ import {
   VALIDATE_RUN_FEATURE,
 } from "@vanr/engine/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
-import { Access, agentDir, type Principal, RunnerError } from "./access";
+import { Access, agentDir, type Principal, RunnerError, sectorPrincipal } from "./access";
 import { CdpBrowser } from "./cdp";
 import { featuresOf, RunnerClient } from "./client";
 import { RUNNER_VERSION } from "./config";
@@ -685,7 +685,11 @@ test("the client runs a sector request only as the server authorized it", async 
   expect(seen.at(-1)).toEqual(inSector("sec_a", { secretAllowlist: ["API"] }));
   await request("r2", { scope: { ...scope("sec_a"), workspaceId: "workspace_2" } });
   expect(last()).toMatchObject({ ok: false, error: { code: "not_allowed" } });
+  // No agent: the sector itself, for a staging or a validation only.
   await request("r3", { scope: scope("sec_a"), agent: null });
+  expect(last()).toMatchObject({ ok: true });
+  expect(seen.at(-1)).toEqual(sectorPrincipal(scope("sec_a")));
+  await request("r3b", { scope: scope("sec_a"), agent: null, op: "exec", args: { command: "true" } });
   expect(last()).toMatchObject({ ok: false, error: { code: "bad_request" } });
   await request("r4", {
     scope: scope("sec_a"),
@@ -745,6 +749,33 @@ test.if(validatorOn)(
       1,
     ]);
     expect(existsSync(join(root, "x"))).toBe(false);
+  },
+);
+
+test.if(validatorOn)(
+  "validate.run runs for the sector itself, with no agent, on its granted folder only",
+  async () => {
+    const folder = fresh("project");
+    const other = fresh("other");
+    writeFileSync(join(folder, "ok.txt"), "fine");
+    const access = accessWith([
+      { path: folder, agents: [] },
+      { path: other, agents: [] },
+    ]);
+    const p = sectorPrincipal(scope("sec_a", { folders: [folder] }));
+    const ctx = opContext(p, sandboxOff(), { access });
+    const run = { home: fresh("home"), validator: async () => validator, masks: [] };
+    const ok = await validateRunOp(
+      ctx,
+      { argv: ["/bin/sh", "-c", "cat /work/ok.txt; touch /work/x 2>/dev/null; true"], path: folder },
+      run,
+    );
+    expect([ok.outcome, ok.started, ok.stdout]).toEqual(["passed", true, "fine"]);
+    expect(existsSync(join(folder, "x"))).toBe(false);
+    const failed = await validateRunOp(ctx, { argv: ["/bin/sh", "-c", "exit 3"], path: folder }, run);
+    expect([failed.outcome, failed.started, failed.exitCode]).toEqual(["failed", true, 3]);
+    // An open folder the server did not grant the sector is out of its reach.
+    expect(await codeOf(validateRunOp(ctx, { argv: ["/bin/true"], path: other }, run))).toBe("not_allowed");
   },
 );
 
