@@ -950,6 +950,11 @@
     color: var(--vr-fg);
   }
 
+  /* On a phone the cell shows a dot for a day with something in it, instead of its rows. */
+  .work-cal-cell__dot {
+    display: none;
+  }
+
   /* A day by the hour: one line an hour, its time a button that opens a new event there. */
 
   .work-cal-dayview {
@@ -1040,6 +1045,14 @@
 
   .work-cal-agenda > section:first-child > .vr-group-label {
     margin-top: 0;
+  }
+
+  /* Today's day in the agenda: its label reads as the text color, stronger and underlined. */
+  .work-cal-agenda > section[data-today] > .vr-group-label {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
 
   /* A row of a group that holds a sentence or a control instead of a key and its value. */
@@ -1766,38 +1779,42 @@
   }
 
   @media (max-width: 720px) {
-    .work-week {
+    .work-cal-week {
       grid-template-columns: minmax(0, 1fr);
     }
 
-    .work-day {
+    .work-cal-col {
       min-height: 0;
     }
 
-    .work-day__agents {
-      margin-block-start: 0;
+    .work-cal-col + .work-cal-col {
+      border-inline-start: 0;
     }
 
-    .work-month__cell {
+    /* No pointer to rest on a day: its "+" stays. */
+    .work-cal-add {
+      opacity: 1;
+    }
+
+    .work-cal-cell {
       min-height: 4rem;
     }
 
-    .work-month__cell .work-day__entries,
-    .work-month__more {
+    .work-cal-cell .work-cal-entries,
+    .work-cal-cell__more {
       display: none;
     }
 
-    .work-month__count {
+    .work-cal-cell__dot {
       display: block;
       align-self: center;
       width: var(--vr-space-2);
       height: var(--vr-space-2);
       border-radius: 50%;
-      background-color: var(--vr-accent);
+      background-color: var(--vr-fg-subtle);
     }
 
-    .work-connect__form,
-    .work-connect__creds {
+    .work-cal-form__pair {
       grid-template-columns: minmax(0, 1fr);
     }
 

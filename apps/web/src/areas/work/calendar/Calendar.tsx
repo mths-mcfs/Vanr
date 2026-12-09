@@ -594,6 +594,7 @@ function Month({
               onRun={onRun}
               compact
             />
+            {all.length > 0 && <span className="work-cal-cell__dot" aria-hidden="true" />}
             {all.length > CELL_LINES && (
               <button type="button" className="work-cal-cell__more" onClick={() => onDay(day)}>
                 {t("cal.more", { count: all.length - CELL_LINES })}
