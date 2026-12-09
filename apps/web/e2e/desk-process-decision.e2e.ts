@@ -277,9 +277,11 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       const page = await context.newPage();
       const runtimeDialog = async () => {
         await page.goto(`/workspace/${workspace.id}/settings/bridges`);
-        const group = page
+        await page
           .getByRole("region", { name: t("desk", "bridges.listLabel") })
-          .getByRole("group", { name: BRIDGE });
+          .getByRole("link", { name: BRIDGE })
+          .click();
+        const group = page.getByRole("group", { name: BRIDGE });
         const row = (key: "bridges.row.sector" | "bridges.row.connection") =>
           group.getByRole("link", { name: new RegExp(`^${t("desk", key)}`) });
         await expect(row("bridges.row.connection")).toContainText(t("desk", "provider.whatsapp_cloud"));

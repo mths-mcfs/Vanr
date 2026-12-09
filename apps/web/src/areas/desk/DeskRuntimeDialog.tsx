@@ -229,7 +229,7 @@ export function DeskRuntimeDialog({
                   intakeProcessId={f.intakeProcessId}
                   onChange={set}
                 />
-                <FaqPreview workspaceId={workspaceId} sectorId={f.sectorId} />
+                {f.sectorId !== null && <FaqPreview workspaceId={workspaceId} sectorId={f.sectorId} />}
               </>
             )}
             {part === "may" && (

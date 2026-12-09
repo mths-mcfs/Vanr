@@ -81,6 +81,8 @@ export default {
   "context.bridge": "Ponte",
   "context.manageBridges": "Gerenciar pontes em Configurações",
   "bridges.add": "Conectar uma ponte",
+  "bridges.onFor": "{label} ligada",
+  "bridges.back": "Todas as pontes",
   "bridges.on": "Ligada",
   "bridges.row.speaks": "Como fala",
   "bridges.row.sector": "Qual setor responde",
@@ -99,6 +101,8 @@ export default {
   "bridges.state.active": "Ativa",
   "bridges.state.paused": "Pausada",
   "bridges.state.off": "Desligada: as mensagens dos clientes não chegam",
+  "bridges.state.waitsForSector":
+    "Vai responder sozinha quando um setor for vinculado; até lá, o time responde",
   "bridges.state.unbound": "Recebe mensagens; nenhum setor responde ainda",
   "bridges.state.byHand": "Recebe mensagens; o time responde",
   "bridges.state.sectorPaused": "Sem responder: o setor está pausado",
@@ -182,7 +186,7 @@ export default {
   "bridges.error.verifyToken":
     "Informe um token de verificação válido (mínimo de 16 caracteres, diferente ao mudar o destino).",
   "bridges.sectorUnknown": "Setor desconhecido",
-  "deskRuntime.save": "Salvar configurações",
+  "deskRuntime.save": "Salvar",
   "choice.current": "Atual",
   "choice.back": "Voltar",
   "deskRuntime.saved": "Configurações de atendimento salvas.",
@@ -305,7 +309,7 @@ export default {
   "deskRuntime.debounce.outOfRange": "Informe um número inteiro de milissegundos entre 0 e 60000.",
   "deskRuntime.tools.label": "Ações",
   "deskRuntime.tools.lead":
-    "Só ações de atendimento ao cliente. As ferramentas do workspace nunca ficam disponíveis aqui.",
+    "Só ações de atendimento ao cliente. As ferramentas do espaço de trabalho nunca ficam disponíveis aqui.",
   "deskRuntime.tools.alwaysOn": "Sempre disponível.",
   "deskRuntime.tool.catalog_search": "Buscar no catálogo",
   "deskRuntime.tool.calendar_check": "Consultar disponibilidade",

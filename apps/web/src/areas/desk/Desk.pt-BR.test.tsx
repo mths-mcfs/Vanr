@@ -56,13 +56,18 @@ describe("Atendimento (pt-BR)", () => {
     const list = await screen.findByRole("region", { name: "Pontes de atendimento" });
     expect(within(list).getByText("WhatsApp Comercial")).toBeDefined();
     expect(screen.getByRole("button", { name: "Conectar uma ponte" })).toBeDefined();
-    expect(within(list).getAllByRole("button", { name: "Testar conexão" }).length).toBeGreaterThan(0);
-    expect(within(list).getAllByRole("link", { name: /^Como fala/ }).length).toBeGreaterThan(0);
-    const fb = within(list).getByRole("group", { name: "Facebook Birchwood Labs" });
-    expect(within(fb).getByText("Desligada: as mensagens dos clientes não chegam")).toBeDefined();
     expect(document.body.textContent?.toLowerCase()).not.toContain("chatwoot");
+    expect(
+      within(list).getByRole("link", {
+        name: /^Facebook Birchwood Labs\s*Desligada: as mensagens dos clientes não chegam/,
+      }),
+    ).toBeDefined();
 
-    const ig = within(list).getByRole("group", { name: "Instagram @birchwoodprint" });
+    await app.user.click(within(list).getByRole("link", { name: /^Instagram @birchwoodprint/ }));
+    const ig = await screen.findByRole("group", { name: "Instagram @birchwoodprint" });
+    expect(within(ig).getByRole("button", { name: "Testar conexão" })).toBeDefined();
+    expect(within(ig).getByRole("link", { name: /^Como fala/ })).toBeDefined();
+    expect(screen.getByRole("link", { name: "Todas as pontes" })).toBeDefined();
     await app.user.click(
       within(ig).getByRole("button", { name: "Mais opções de Instagram @birchwoodprint" }),
     );

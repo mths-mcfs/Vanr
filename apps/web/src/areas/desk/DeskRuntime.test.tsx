@@ -253,11 +253,18 @@ const PART = {
 const starts = (text: string) => new RegExp(`^${text.replace(/[()]/g, "\\$&")}`);
 
 /** The group of one bridge on the list. */
-const bridgeGroup = (label: string) => screen.findByRole("group", { name: label });
+/** The open bridge's group, opened from the list when the list shows. */
+async function bridgeGroup(app: App, label: string) {
+  const open = screen.queryByRole("group", { name: label });
+  if (open !== null) return open;
+  const list = await screen.findByRole("region", { name: "Desk bridges" });
+  await app.user.click(within(list).getByRole("link", { name: starts(label) }));
+  return screen.findByRole("group", { name: label });
+}
 
 /** Opens one part of a bridge from its row, and returns its dialog. */
 async function openPart(app: App, label: string, part: keyof typeof PART) {
-  const group = await bridgeGroup(label);
+  const group = await bridgeGroup(app, label);
   await app.user.click(within(group).getByRole("link", { name: starts(PART[part]) }));
   return screen.findByRole("dialog", { name: PART[part] });
 }
@@ -275,14 +282,17 @@ describe("Settings -> Bridges: desk runtime", () => {
     const { server, patches } = withDeskRuntime();
     bridge(server, "brg_wa_cloud").sectorId = "sec_sales";
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
-    const comercial = await bridgeGroup("WhatsApp Comercial");
-    expect(within(comercial).getByText("Receives messages; no sector answers them yet")).toBeDefined();
-    expect(within(comercial).getByRole("link", { name: /^Which sector answers\s*None yet/ })).toBeDefined();
-    const suporte = await bridgeGroup("WhatsApp Suporte Oficial");
+    const list = await screen.findByRole("region", { name: "Desk bridges" });
     expect(
-      await within(suporte).findByRole("link", { name: /^Which sector answers\s*Vendas/ }),
+      within(list).getByRole("link", {
+        name: /^WhatsApp Comercial\s*Receives messages; no sector answers them yet/,
+      }),
     ).toBeDefined();
-    expect(within(suporte).getByText("Answering customers")).toBeDefined();
+    expect(
+      await within(list).findByRole("link", { name: /^WhatsApp Suporte Oficial\s*Answering customers/ }),
+    ).toBeDefined();
+    const comercial = await bridgeGroup(app, "WhatsApp Comercial");
+    expect(within(comercial).getByRole("link", { name: /^Which sector answers\s*None yet/ })).toBeDefined();
 
     const dialog = await openPart(app, "WhatsApp Comercial", "sector");
     expect(
@@ -293,9 +303,7 @@ describe("Settings -> Bridges: desk runtime", () => {
         .getByRole("button", { name: starts("Intake process") })
         .hasAttribute("disabled"),
     ).toBe(true);
-    expect(
-      within(dialog).getByText("Bind a sector to see the FAQ this bridge would answer from."),
-    ).toBeDefined();
+    absent(within(dialog).queryByText("Official FAQ"));
 
     await app.user.click(within(dialog).getByRole("button", { name: starts("No sector") }));
     absent(within(dialog).queryByRole("button", { name: starts("Antigo") }));
@@ -322,7 +330,7 @@ describe("Settings -> Bridges: desk runtime", () => {
     absent(within(dialog).queryByRole("button", { name: starts("Pedido antigo") }));
     await app.user.click(within(dialog).getByRole("button", { name: starts("Orçamento") }));
 
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     expect(await screen.findByText("Customer service settings saved.")).toBeDefined();
     expect(patches).toEqual([
       { bridgeId: "brg_wa_uazapi", body: { sectorId: "sec_sales", intakeProcessId: "prc_intake" } },
@@ -351,7 +359,7 @@ describe("Settings -> Bridges: desk runtime", () => {
       "No intake process",
     );
 
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await screen.findByText("Customer service settings saved.");
     expect(patches[0]?.body).toEqual({ sectorId: "sec_ops", intakeProcessId: null });
   });
@@ -361,7 +369,7 @@ describe("Settings -> Bridges: desk runtime", () => {
     bridge(server, "brg_wa_uazapi").sectorId = "sec_sales";
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
     const dialog = await openPart(app, "WhatsApp Comercial", "speaks");
-    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    const save = within(dialog).getByRole("button", { name: "Save" });
 
     await app.user.type(within(dialog).getByLabelText("Signature (optional)"), "Equipe Birchwood");
     expect(within(dialog).getByText("Give the persona a name to use a signature or tone.")).toBeDefined();
@@ -374,7 +382,7 @@ describe("Settings -> Bridges: desk runtime", () => {
     expect(patches[0]?.body).toEqual({
       outboundPersona: { name: "Atendimento Birchwood", signature: "Equipe Birchwood", tone: null },
     });
-    const group = await bridgeGroup("WhatsApp Comercial");
+    const group = await bridgeGroup(app, "WhatsApp Comercial");
     await waitFor(() =>
       expect(
         within(group).getByRole("link", { name: /^How it speaks\s*Atendimento Birchwood/ }),
@@ -390,7 +398,7 @@ describe("Settings -> Bridges: desk runtime", () => {
     });
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
     const dialog = await openPart(app, "WhatsApp Comercial", "may");
-    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    const save = within(dialog).getByRole("button", { name: "Save" });
 
     await app.user.click(within(dialog).getByRole("button", { name: "Grant a Base" }));
     absent(screen.queryByRole("menuitem", { name: "Visão ligada" }));
@@ -440,12 +448,12 @@ describe("Settings -> Bridges: desk runtime", () => {
     );
     await app.user.click(within(tools).getByRole("switch", { name: "Search the catalog" }));
     expect(within(tools).getByText("Grant a Base for this tool to work.")).toBeDefined();
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await screen.findByText("Customer service settings saved.");
     expect(patches[0]?.body).toEqual({
       deskConfig: { bases: [], calendarAvailability: null, tools: ["catalog_search"] },
     });
-    const group = await bridgeGroup("WhatsApp Comercial");
+    const group = await bridgeGroup(app, "WhatsApp Comercial");
     await waitFor(() =>
       expect(
         within(group).getByRole("link", { name: /^What it may do without asking\s*2 actions/ }),
@@ -453,7 +461,7 @@ describe("Settings -> Bridges: desk runtime", () => {
     );
 
     dialog = await openPart(app, "WhatsApp Comercial", "limits");
-    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    const save = within(dialog).getByRole("button", { name: "Save" });
     expect(
       within(dialog).getByRole("button", { name: starts("Wait before replying") }).textContent,
     ).toContain("Default (1.5 s)");
@@ -486,17 +494,17 @@ describe("Settings -> Bridges: desk runtime", () => {
     );
     // Another setting changes: the model goes back with the rest of the config, never cleared.
     await pick(app, dialog, "Wait before replying", "3 s");
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await screen.findByText("Customer service settings saved.");
     expect(patches[0]?.body.deskConfig?.model).toBe("claude-haiku-5-5");
-    const group = await bridgeGroup("WhatsApp Comercial");
+    const group = await bridgeGroup(app, "WhatsApp Comercial");
     await waitFor(() =>
       expect(within(group).getByRole("link", { name: /^Limits\s*Waits 3 s/ })).toBeDefined(),
     );
 
     dialog = await openPart(app, "WhatsApp Comercial", "limits");
     await pick(app, dialog, "Reply model", "The sector's model");
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(patches).toHaveLength(2));
     expect(patches[1]?.body.deskConfig).toEqual({
       bases: [],
@@ -510,10 +518,19 @@ describe("Settings -> Bridges: desk runtime", () => {
     const { server } = withDeskRuntime();
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server, languages: ["pt-BR"] });
     const list = await screen.findByRole("region", { name: "Pontes de atendimento" });
-    expect(within(list).getAllByRole("link", { name: /^Qual setor responde\s*Nenhum ainda/ }).length).toBe(
-      server.desk.bridges.length,
-    );
-    const group = within(list).getByRole("group", { name: "WhatsApp Comercial" });
+    expect(
+      within(list).getByRole("link", {
+        name: /^WhatsApp Suporte Oficial\s*Vai responder sozinha quando um setor for vinculado/,
+      }),
+    ).toBeDefined();
+    expect(
+      within(list)
+        .getByRole("switch", { name: "Facebook Birchwood Labs ligada" })
+        .getAttribute("aria-checked"),
+    ).toBe("false");
+    await app.user.click(within(list).getByRole("link", { name: /^WhatsApp Comercial/ }));
+    const group = await screen.findByRole("group", { name: "WhatsApp Comercial" });
+    expect(within(group).getByRole("link", { name: /^Qual setor responde\s*Nenhum ainda/ })).toBeDefined();
     await app.user.click(within(group).getByRole("link", { name: /^Qual setor responde/ }));
     let dialog = await screen.findByRole("dialog", { name: "Qual setor responde" });
     expect(within(dialog).getByRole("button", { name: /^Nenhum setor/ })).toBeDefined();
@@ -521,6 +538,7 @@ describe("Settings -> Bridges: desk runtime", () => {
 
     await app.user.click(within(group).getByRole("link", { name: /^O que pode fazer sem perguntar/ }));
     dialog = await screen.findByRole("dialog", { name: "O que pode fazer sem perguntar" });
+    expect(within(dialog).getByRole("button", { name: "Salvar" })).toBeDefined();
     expect(within(dialog).getByRole("switch", { name: "Passar para uma pessoa" })).toBeDefined();
   });
 });
@@ -542,12 +560,12 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
       version: opened + 1,
     });
     await app.user.click(within(dialog).getByRole("switch", { name: "Save lead details" }));
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     expect((await screen.findAllByText("Someone else changed this bridge")).length).toBeGreaterThan(0);
     expect(patches).toEqual([]);
 
     const review = await within(dialog).findByRole("button", { name: "Review the latest settings" });
-    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    const save = within(dialog).getByRole("button", { name: "Save" });
     expect(save.hasAttribute("disabled")).toBe(true);
     await app.user.click(review);
     expect(
@@ -594,12 +612,12 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     });
     const columns = await within(dialog).findByRole("group", { name: "Catálogo: columns it reads" });
     await app.user.click(within(columns).getByRole("switch", { name: "Preço" }));
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     const review = await within(dialog).findByRole("button", { name: "Review the latest settings" });
     await app.user.click(review);
 
     expect(await within(dialog).findByText("Review concurrent Base grant changes")).toBeDefined();
-    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    const save = within(dialog).getByRole("button", { name: "Save" });
     expect(save.hasAttribute("disabled")).toBe(true);
     expect(patches).toEqual([]);
 
@@ -635,7 +653,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
       version: opened + 1,
     });
     await app.user.click(within(await columnsGroup()).getByRole("switch", { name: "Preço" }));
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await app.user.click(await within(dialog).findByRole("button", { name: "Review the latest settings" }));
     expect(await within(dialog).findByText("Review concurrent Base grant changes")).toBeDefined();
 
@@ -660,7 +678,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
 
     // The unresolved Base conflict must still block Save after the second review.
     expect(within(dialog).getByText("Review concurrent Base grant changes")).toBeDefined();
-    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    const save = within(dialog).getByRole("button", { name: "Save" });
     expect(save.hasAttribute("disabled")).toBe(true);
 
     // Explicitly editing the conflicted Base clears the conflict and re-enables Save.
@@ -686,7 +704,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
       version: opened + 1,
     });
     await app.user.click(await within(dialog).findByRole("switch", { name: "Agenda do time" }));
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await app.user.click(await within(dialog).findByRole("button", { name: "Review the latest settings" }));
 
     expect(
@@ -694,7 +712,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
         "A bridge can grant at most 10 calendars. Switch off extra calendars before saving.",
       ),
     ).toBeDefined();
-    expect(within(dialog).getByRole("button", { name: "Save settings" }).hasAttribute("disabled")).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true);
     expect(patches).toEqual([]);
   });
 
@@ -709,7 +727,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     gate.hold = new Promise<void>((r) => {
       release = r;
     });
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(name.closest("fieldset")?.disabled).toBe(true));
     await app.user.type(name, " Second");
     expect(name.value).toBe("First");
@@ -733,7 +751,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     expect(within(dialog).getByText(/A calendar outside this sector can't be read/)).toBeDefined();
     await app.user.click(other);
     absent(within(dialog).queryByRole("switch", { name: "Calendar outside this sector" }));
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await screen.findByText("Customer service settings saved.");
     expect(patches[0]?.body.deskConfig?.calendarAvailability).toEqual({ calendarIds: ["cal_team"] });
   });
@@ -767,7 +785,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
       ),
     ).toBeDefined();
 
-    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    const save = within(dialog).getByRole("button", { name: "Save" });
     const tools = within(dialog).getByRole("list", { name: "Actions" });
     await app.user.click(within(tools).getByRole("switch", { name: "Search the catalog" }));
     expect(save.hasAttribute("disabled")).toBe(true);
@@ -794,7 +812,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     });
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
     const dialog = await openPart(app, "WhatsApp Comercial", "may");
-    const save = within(dialog).getByRole("button", { name: "Save settings" });
+    const save = within(dialog).getByRole("button", { name: "Save" });
     const gone = await within(dialog).findByRole("group", { name: "base_gone" });
     expect(
       await within(gone).findByText(
@@ -851,14 +869,14 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     ).toBe("true");
     await app.user.click(within(dialog).getByRole("switch", { name: "Agenda da Iris" }));
     await app.user.click(within(dialog).getByRole("switch", { name: "Check availability" }));
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await screen.findByText("Customer service settings saved.");
     expect(patches[0]?.body.deskConfig?.calendarAvailability).toEqual({
       calendarIds: ["cal_team", "cal_iris"],
     });
 
     // Bound to Vendas, both are within reach, and his calendar is one of the sector's.
-    const group = await bridgeGroup("WhatsApp Comercial");
+    const group = await bridgeGroup(app, "WhatsApp Comercial");
     await waitFor(() =>
       expect(
         within(group).getByRole("link", { name: /^What it may do without asking\s*2 actions/ }),
@@ -866,7 +884,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     );
     dialog = await openPart(app, "WhatsApp Comercial", "sector");
     await pick(app, dialog, "Operações", "Vendas");
-    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(patches).toHaveLength(2));
     expect(patches[1]?.body).toEqual({ sectorId: "sec_sales", intakeProcessId: null });
     await waitFor(() =>

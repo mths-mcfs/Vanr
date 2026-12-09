@@ -82,6 +82,8 @@ export default {
   "context.bridge": "Bridge",
   "context.manageBridges": "Manage bridges in Settings",
   "bridges.add": "Connect a bridge",
+  "bridges.onFor": "{label} on",
+  "bridges.back": "All bridges",
   "bridges.on": "On",
   "bridges.row.speaks": "How it speaks",
   "bridges.row.sector": "Which sector answers",
@@ -100,6 +102,8 @@ export default {
   "bridges.state.active": "Active",
   "bridges.state.paused": "Paused",
   "bridges.state.off": "Turned off: customer messages don't arrive",
+  "bridges.state.waitsForSector":
+    "Will answer on its own once a sector is linked; until then your team replies",
   "bridges.state.unbound": "Receives messages; no sector answers them yet",
   "bridges.state.byHand": "Receives messages; your team answers them",
   "bridges.state.sectorPaused": "Not answering: its sector is paused",
@@ -182,7 +186,7 @@ export default {
   "bridges.error.verifyToken":
     "Enter a valid verify token (at least 16 characters, different on destination change).",
   "bridges.sectorUnknown": "Unknown sector",
-  "deskRuntime.save": "Save settings",
+  "deskRuntime.save": "Save",
   "choice.current": "Current",
   "choice.back": "Back",
   "deskRuntime.saved": "Customer service settings saved.",

@@ -643,7 +643,14 @@ describe("Desk 3-pane workspace", () => {
 
 describe("Settings -> Bridges", () => {
   const absent = (el: HTMLElement | null) => expect(el === null).toBe(true);
-  const group = (label: string) => screen.findByRole("group", { name: label });
+  /** The open bridge's group, opened from the list when the list shows. */
+  const group = async (app: Awaited<ReturnType<typeof renderApp>>, label: string) => {
+    const open = screen.queryByRole("group", { name: label });
+    if (open !== null) return open;
+    const list = await screen.findByRole("region", { name: "Desk bridges" });
+    await app.user.click(within(list).getByRole("link", { name: new RegExp(`^${label}`) }));
+    return screen.findByRole("group", { name: label });
+  };
 
   test("admin lists, connects, tests, rotates secret, turns off and on and revokes bridges with zero Chatwoot copy", async () => {
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas" });
@@ -670,7 +677,7 @@ describe("Settings -> Bridges", () => {
     absent(screen.queryByText(/Save the webhook credentials/));
 
     // Test, rotate, turn off and on, and revoke the new bridge.
-    const row = await group("WhatsApp Vendas Sul");
+    const row = await group(app, "WhatsApp Vendas Sul");
     await app.user.click(within(row).getByRole("button", { name: "Test connection" }));
     expect(await within(row).findByText(/Connected to WhatsApp Vendas Sul/)).toBeDefined();
 
@@ -779,7 +786,7 @@ describe("Settings -> Bridges", () => {
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
     // Rotate verify token only (leaving Meta App Secret blank) preserves saved signing secret.
-    const row = await group("WhatsApp Cloud Oficial");
+    const row = await group(app, "WhatsApp Cloud Oficial");
     const rotate = async () => {
       await app.user.click(within(row).getByRole("button", { name: "More for WhatsApp Cloud Oficial" }));
       await app.user.click(await screen.findByRole("menuitem", { name: "Rotate secret" }));
@@ -855,7 +862,7 @@ describe("Settings -> Bridges", () => {
     await screen.findByRole("region", { name: "Desk bridges" });
 
     // Edit UAZAPI bridge server URL -> requires new API token and shows returned rotated secret banner.
-    const uazRow = await group("WhatsApp Comercial");
+    const uazRow = await group(app, "WhatsApp Comercial");
     await app.user.click(within(uazRow).getByRole("link", { name: /^Connection/ }));
     const editUaz = await screen.findByRole("dialog", { name: "Connection" });
     expect(within(editUaz).getByText("https://vanr.test/api/v1/desk/webhooks/brg_wa_uazapi")).toBeDefined();
@@ -896,7 +903,7 @@ describe("Settings -> Bridges", () => {
     await app.user.click(within(createZ).getByRole("button", { name: "Create bridge" }));
     await app.user.click(await screen.findByRole("button", { name: "Done, hide secrets" }));
 
-    const zRow = await group("Z-API Norte");
+    const zRow = await group(app, "Z-API Norte");
     await app.user.click(within(zRow).getByRole("link", { name: /^Connection/ }));
     const editZ = await screen.findByRole("dialog", { name: "Connection" });
     const instInput = within(editZ).getByLabelText("Instance ID");
@@ -921,7 +928,7 @@ describe("Settings -> Bridges", () => {
     const origClipboard = navigator.clipboard;
     try {
       const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas" });
-      const row = await group("WhatsApp Comercial");
+      const row = await group(app, "WhatsApp Comercial");
       const copyWebhook = async () => {
         await app.user.click(within(row).getByRole("button", { name: "More for WhatsApp Comercial" }));
         await app.user.click(await screen.findByRole("menuitem", { name: "Copy webhook address" }));
@@ -963,7 +970,7 @@ describe("Settings -> Bridges", () => {
       disabledActions: [],
     });
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
-    const emailRow = await group("Atendimento por e-mail");
+    const emailRow = await group(app, "Atendimento por e-mail");
     await app.user.click(within(emailRow).getByRole("link", { name: /^Connection/ }));
     const dialog = await screen.findByRole("dialog", { name: "Connection" });
     expect(await within(dialog).findByText("No active IMAP mailbox is connected yet.")).toBeDefined();

@@ -3,7 +3,7 @@ import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import { DESK_PLATFORMS } from "@vanr/contract";
 import * as UI from "@vanr/ui";
-import { Copy, Ellipsis } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, Ellipsis } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
@@ -123,7 +123,10 @@ function CopyRow({ label, value, onCopy }: { label: string; value: string; onCop
 /** The bridge's state in plain words, for the sentence under its name. */
 function stateKey(b: T.DeskBridge, sector: T.Sector | undefined) {
   if (!b.enabled) return "bridges.state.off" as const;
-  if (!b.sectorId) return "bridges.state.unbound" as const;
+  if (!b.sectorId)
+    return b.autoReplyEnabled
+      ? ("bridges.state.waitsForSector" as const)
+      : ("bridges.state.unbound" as const);
   if (!b.autoReplyEnabled) return "bridges.state.byHand" as const;
   if (sector?.status === "paused") return "bridges.state.sectorPaused" as const;
   return "bridges.state.answering" as const;
@@ -151,6 +154,8 @@ export function BridgesSection() {
   const deleteBridge = useApiMutation("deleteDeskBridge", { invalidates: inv });
   const open = (next: Search) => void go("settings", { workspaceId, section: "bridges" }, { search: next });
   const close = () => open({});
+  /** Back from a part of a bridge to the bridge itself. */
+  const closePart = () => open(search.bridge !== undefined ? { bridge: search.bridge } : {});
   const failToast = (err: unknown) => {
     const key = bridgeFieldErrorKey(err);
     toast.push({ tone: "danger", title: key ? t(key) : describe(err) });
@@ -206,6 +211,7 @@ export function BridgesSection() {
     } else {
       void deleteBridge.mutateAsync({ workspaceId, bridgeId: confirm.bridge.id }).then(() => {
         setConfirm(null);
+        close();
         toast.push({ tone: "success", title: t("bridges.revoked") });
       }, doneErr);
     }
@@ -232,11 +238,75 @@ export function BridgesSection() {
       />
     );
   else if (bridges.length === 0)
-    body = <UI.EmptyState title={t("bridges.empty.title")} description={t("bridges.empty.body")} />;
+    body = (
+      <UI.EmptyState
+        title={t("bridges.empty.title")}
+        description={t("bridges.empty.body")}
+        action={
+          <UI.Button variant="primary" onClick={() => open({ connect: "new" })}>
+            {t("bridges.add")}
+          </UI.Button>
+        }
+      />
+    );
+  else if (opened === undefined)
+    body = (
+      <section aria-label={t("bridges.listLabel")}>
+        <UI.Group>
+          {bridges.map((b) => {
+            const sector = b.sectorId ? sectors.find((s) => s.id === b.sectorId) : undefined;
+            return (
+              <UI.Row
+                key={b.id}
+                className="bridges-item"
+                leading={
+                  <UI.Tile size="sm" className="bridges-tile">
+                    <PlatformIcon platform={b.platform} />
+                  </UI.Tile>
+                }
+                title={
+                  <AppLink
+                    className="bridges-open"
+                    route="settings"
+                    params={{ workspaceId, section: "bridges" }}
+                    search={{ bridge: b.id }}
+                  >
+                    <span className="bridges-open__name">{b.label}</span>
+                    <span className="bridges-open__state">{t(stateKey(b, sector))}</span>
+                  </AppLink>
+                }
+                trailing={
+                  <span className="bridges-item__end">
+                    <UI.Switch
+                      label={
+                        <span className="vr-visually-hidden">{t("bridges.onFor", { label: b.label })}</span>
+                      }
+                      checked={b.enabled}
+                      disabled={updateBridge.isPending && updateBridge.variables?.bridgeId === b.id}
+                      onCheckedChange={(on) => onToggle(b, on)}
+                    />
+                    <UI.Icon icon={ChevronRight} className="bridges-item__chevron" />
+                  </span>
+                }
+              />
+            );
+          })}
+          <UI.GroupActions>
+            <UI.Button variant="primary" size="sm" onClick={() => open({ connect: "new" })}>
+              {t("bridges.add")}
+            </UI.Button>
+          </UI.GroupActions>
+        </UI.Group>
+      </section>
+    );
   else
     body = (
-      <section className="bridges-list" aria-label={t("bridges.listLabel")}>
-        {bridges.map((b) => {
+      <>
+        <AppLink className="bridges-back" route="settings" params={{ workspaceId, section: "bridges" }}>
+          <UI.Icon icon={ChevronLeft} size="sm" />
+          {t("bridges.back")}
+        </AppLink>
+        {[opened].map((b) => {
           const sector = b.sectorId ? sectors.find((s) => s.id === b.sectorId) : undefined;
           const form = formOf(b);
           const tools = DESK_TOOLS.filter((tool) => tool === "handoff_human" || form.tools.includes(tool));
@@ -348,16 +418,11 @@ export function BridgesSection() {
             </UI.Group>
           );
         })}
-      </section>
+      </>
     );
 
   return (
-    <UI.Screen width="narrow" className="bridges">
-      <div className="bridges-bar">
-        <UI.Button variant="primary" onClick={() => open({ connect: "new" })}>
-          {t("bridges.add")}
-        </UI.Button>
-      </div>
+    <div className="bridges">
       {secrets && (
         <>
           <UI.Group label={t("bridges.secretBanner.title", { label: secrets.label })}>
@@ -409,7 +474,7 @@ export function BridgesSection() {
           bridge={opened}
           platform={opened.platform}
           onPlatform={() => undefined}
-          onClose={close}
+          onClose={closePart}
           onSecrets={setSecrets}
           onCopy={(v) => void copy(v)}
         />
@@ -420,7 +485,7 @@ export function BridgesSection() {
           workspaceId={workspaceId}
           bridge={opened}
           part={search.view as RuntimePart}
-          onClose={close}
+          onClose={closePart}
         />
       )}
       {metaRotateBridge && (
@@ -458,7 +523,7 @@ export function BridgesSection() {
         confirming={rotateSecret.isPending || deleteBridge.isPending}
         onConfirm={onConfirm}
       />
-    </UI.Screen>
+    </div>
   );
 }
 

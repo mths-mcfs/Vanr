@@ -158,7 +158,7 @@ export function GrantEditor({
   ));
 
   let calendarNote: ReactNode = null;
-  if (sectorId === null) calendarNote = <Note>{t("deskRuntime.grants.calendarsNeedSector")}</Note>;
+  if (sectorId === null) calendarNote = null;
   else if (resources.isPending) calendarNote = <UI.Skeleton />;
   else if (resources.isError)
     calendarNote = (
@@ -216,20 +216,27 @@ export function GrantEditor({
         </UI.Menu>
       </div>
 
-      {calendarRows.length + otherRows.length > 0 ? (
-        <UI.Group label={t("deskRuntime.grants.calendars")}>
-          {calendarRows}
-          {otherRows}
-        </UI.Group>
+      {sectorId === null && otherRows.length === 0 ? (
+        // No sector, no calendars to choose: one sentence says why.
+        <Note>{t("deskRuntime.grants.calendarsNeedSector")}</Note>
       ) : (
-        <UI.GroupLabel as="h3" className="bridges-label">
-          {t("deskRuntime.grants.calendars")}
-        </UI.GroupLabel>
+        <>
+          {calendarRows.length + otherRows.length > 0 ? (
+            <UI.Group label={t("deskRuntime.grants.calendars")}>
+              {calendarRows}
+              {otherRows}
+            </UI.Group>
+          ) : (
+            <UI.GroupLabel as="h3" className="bridges-label">
+              {t("deskRuntime.grants.calendars")}
+            </UI.GroupLabel>
+          )}
+          {calendarNote}
+          {others.length > 0 && <Note>{t("deskRuntime.grants.calendarOtherHint")}</Note>}
+          {calendarRows.length > 0 && <Note>{t("deskRuntime.grants.calendarsHint")}</Note>}
+          {sectorId !== null && <Note>{t("deskRuntime.grants.reach")}</Note>}
+        </>
       )}
-      {calendarNote}
-      {others.length > 0 && <Note>{t("deskRuntime.grants.calendarOtherHint")}</Note>}
-      {calendarRows.length > 0 && <Note>{t("deskRuntime.grants.calendarsHint")}</Note>}
-      <Note>{t("deskRuntime.grants.reach")}</Note>
     </>
   );
 }
