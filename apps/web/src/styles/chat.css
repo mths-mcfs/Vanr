@@ -1509,7 +1509,25 @@
 
   .chat-threads__which {
     flex: none;
-    gap: var(--vr-space-2);
+  }
+
+  .chat-threads__chevron {
+    margin-inline-start: var(--vr-space-2);
+  }
+
+  /* Nothing to list: one sentence on the sheet, and the way back to every thread when narrowed. */
+  .chat-threads__empty {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--vr-space-3);
+    margin-top: 2.125rem;
+    padding-inline: 4px;
+    color: var(--vr-fg-muted);
+  }
+
+  .chat-threads__empty > p {
+    margin: 0;
   }
 
   /* A thread an agent is working in: a lit dot where the chevron would be, as in the sidebar. */

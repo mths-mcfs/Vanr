@@ -164,7 +164,7 @@ function Controls({
         onClick={() =>
           toggle.mutate({ workspaceId, threadId: rootId }, { onError: (error) => outcome.failed(error) })
         }
-        icon={<Icon icon={following ? BellOff : Bell} size="sm" />}
+        icon={<Icon icon={following ? Bell : BellOff} size="sm" />}
       >
         {following ? t("thread.tracking") : t("thread.track")}
       </Button>

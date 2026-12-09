@@ -30,17 +30,17 @@ describe("threads em português", () => {
     server.chat.thread("msg_root", "usr_jonas", { title: "Papel dos cartões" });
     const options = { server, signedInAs: "usr_ana", languages: ["pt-BR"] } as const;
     const app = await renderApp({ path: `/workspace/${WS}/channel/ch_general?thread=msg_root`, ...options });
-    const panel = await screen.findByRole("region", { name: "Thread" });
+    const panel = await screen.findByRole("region", { name: "Conversa" });
     expect(await within(panel).findByText("Ainda sem respostas.")).toBeDefined();
     expect(within(panel).getByRole("button", { name: "Acompanhar" })).toBeDefined();
-    expect(within(panel).getByRole("textbox", { name: "Responda na thread" })).toBeDefined();
+    expect(within(panel).getByRole("textbox", { name: "Responda na conversa" })).toBeDefined();
     app.unmount();
 
     const app2 = await renderApp({ path: `/workspace/${WS}/threads`, ...options });
     const today = await screen.findByRole("list", { name: "Hoje" });
     expect(within(today).getByRole("link", { name: /^Papel dos cartões/ })).toBeDefined();
     expect(within(today).getByText("#general")).toBeDefined();
-    await app2.user.click(screen.getByRole("button", { name: "Quais threads: Todas as threads" }));
+    await app2.user.click(screen.getByRole("button", { name: "Quais conversas: Todas as conversas" }));
     expect(await screen.findByRole("menuitemradio", { name: "Com agente em ação" })).toBeDefined();
     expect(screen.getByRole("menuitemcheckbox", { name: "Esperando por mim" })).toBeDefined();
   });
@@ -64,7 +64,7 @@ describe("threads em português", () => {
       screen.getByRole("textbox", { name: "Comece uma thread nova" }),
       "Montar o suporte{Enter}",
     );
-    expect(await screen.findByRole("textbox", { name: "Responda na thread" })).toBeDefined();
+    expect(await screen.findByRole("textbox", { name: "Responda na conversa" })).toBeDefined();
     expect(
       await within(sidebar).findByRole("list", { name: "Threads com o Agente Principal" }),
     ).toBeDefined();

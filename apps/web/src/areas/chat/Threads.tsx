@@ -8,7 +8,6 @@ import { queryKey, shouldRetry, useVanrClient } from "@vanr/client/react";
 import type { ThreadInfo } from "@vanr/contract";
 import {
   Button,
-  EmptyState,
   Group,
   Icon,
   Input,
@@ -22,7 +21,7 @@ import {
   Row,
   Screen,
 } from "@vanr/ui";
-import { Check, ChevronDown, MessagesSquare } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
@@ -159,7 +158,7 @@ function Which({ search, onChange }: { search: ListSearch; onChange: (next: List
           aria-label={t("threads.which", { picked: picked.join(", ") })}
         >
           {picked.join(" · ")}
-          <Icon icon={ChevronDown} size="sm" />
+          <Icon icon={ChevronDown} size="sm" className="chat-threads__chevron" />
         </Button>
       </MenuTrigger>
       <MenuContent align="end">
@@ -270,24 +269,27 @@ export function ThreadsScreen() {
           namespace="chat"
         />
       ) : threads.length === 0 && !pages.hasNextPage ? (
-        <EmptyState
-          icon={<Icon icon={MessagesSquare} size="lg" />}
-          title={q !== "" ? t("threads.noMatch", { query: q }) : t("threads.empty")}
-          description={narrowed ? undefined : t("threads.emptyHint")}
-          action={
-            narrowed ? (
-              <Button
-                variant="quiet"
-                onClick={() => {
-                  setTyped("");
-                  choose({});
-                }}
-              >
-                {t("threads.showAll")}
-              </Button>
-            ) : undefined
-          }
-        />
+        // One sentence on the sheet; when something narrowed the list, the way back to all of it.
+        <div className="chat-threads__empty">
+          <p>
+            {q !== ""
+              ? t("threads.noMatch", { query: q })
+              : narrowed
+                ? t("threads.empty")
+                : t("threads.emptyHint")}
+          </p>
+          {narrowed && (
+            <Button
+              variant="quiet"
+              onClick={() => {
+                setTyped("");
+                choose({});
+              }}
+            >
+              {t("threads.showAll")}
+            </Button>
+          )}
+        </div>
       ) : (
         <>
           {/* A first page emptied by a lost channel still leads to the pages after it. */}
