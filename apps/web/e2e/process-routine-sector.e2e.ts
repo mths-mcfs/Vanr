@@ -100,15 +100,13 @@ test.describe("processes, routines and the sector kill switch", () => {
       .getByRole("button", { name: t("processes", "list.new") })
       .first()
       .click();
-    const making = page.getByRole("dialog", { name: t("processes", "new.title") });
-    await making
-      .getByRole("combobox", { name: t("processes", "new.sector") })
-      .selectOption({ label: SECTOR });
-    await making.getByRole("textbox", { name: t("processes", "new.name"), exact: true }).fill(PROCESS);
-    await making.getByRole("tab", { name: t("processes", "new.way.words") }).click();
-    await making.getByRole("textbox", { name: t("processes", "drafter.description") }).fill(DESCRIPTION);
-    await making.getByRole("button", { name: t("processes", "drafter.run") }).click();
-    const draft = making.getByRole("region", { name: t("processes", "drafter.result") });
+    // The form is the list's sub-view: the sector sits in the composer, the name in the blank group.
+    await page.getByRole("combobox", { name: t("processes", "new.sector") }).click();
+    await page.getByRole("option", { name: SECTOR, exact: true }).click();
+    await page.getByRole("textbox", { name: t("processes", "new.name"), exact: true }).fill(PROCESS);
+    await page.getByRole("textbox", { name: t("processes", "drafter.description") }).fill(DESCRIPTION);
+    await page.getByRole("button", { name: t("processes", "drafter.run") }).click();
+    const draft = page.getByRole("region", { name: t("processes", "drafter.result") });
     const drafted = draft.getByRole("list", { name: t("processes", "drafter.steps") }).getByRole("listitem");
     await expect(drafted).toHaveCount(DRAFTED.length);
     for (const [index, title] of DRAFTED.entries()) await expect(drafted.nth(index)).toContainText(title);

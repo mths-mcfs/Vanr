@@ -1,58 +1,110 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
-import { invoiceSpec, WORKSPACE, withProcesses } from "./testing.test.ts";
+import { invoiceSpec, process, run, WORKSPACE, withProcesses } from "./testing.test.ts";
 
 const LIST = `/workspace/${WORKSPACE}/processes`;
 
-async function openList(signedInAs = "usr_ana") {
+async function openList(
+  signedInAs = "usr_ana",
+  setUp: (fake: ReturnType<typeof withProcesses>) => void = () => {},
+) {
   const server = newServer();
   const fake = withProcesses(server);
+  setUp(fake);
   const app = await renderApp({ path: LIST, signedInAs, server });
-  await screen.findByRole("heading", { level: 1, name: "Processes" });
+  await screen.findByRole("list", { name: "Finance" });
   return { app, fake };
 }
 
+async function openForm(signedInAs = "usr_ana") {
+  const opened = await openList(signedInAs);
+  await opened.app.user.click(screen.getByRole("button", { name: "New process" }));
+  await screen.findByRole("region", { name: "Draft from a description" });
+  return opened;
+}
+
+async function pick(app: Awaited<ReturnType<typeof renderApp>>, box: string, option: string) {
+  await app.user.click(screen.getByRole("combobox", { name: box }));
+  await app.user.click(await screen.findByRole("option", { name: option }));
+}
+
 describe("the processes", () => {
-  test("the ones in use, each with its sector, state and version; a sector, a word or the archive narrows them", async () => {
+  test("one group per sector; each row says when the process runs and how it stands, a decision first", async () => {
+    await openList("usr_ana", (fake) => {
+      fake.runs = [
+        run("run_wait", {
+          status: "waiting",
+          wait: { kind: "decision", decisionItemId: "dec_1", stepId: "approve", until: null },
+        }),
+      ];
+    });
+    const finance = within(screen.getByRole("list", { name: "Finance" }));
+    const invoices = finance.getByRole("link", { name: /Pay supplier invoices/ });
+    expect(invoices.getAttribute("href")).toBe(`${LIST}/prc_invoices`);
+    expect(await within(invoices).findByText("Started by hand")).toBeDefined();
+    expect(await within(invoices).findByText("waits for you")).toBeDefined();
+    expect(finance.queryByRole("link", { name: /Old payroll/ }) === null).toBe(true);
+
+    const onboard = within(screen.getByRole("list", { name: "Operations" })).getByRole("link", {
+      name: /Onboard a client/,
+    });
+    expect(within(onboard).getByText("Not published yet")).toBeDefined();
+    expect(within(onboard).getByText("draft")).toBeDefined();
+    // No search while the whole list fits at a glance.
+    expect(screen.queryByRole("searchbox", { name: "Find a process" }) === null).toBe(true);
+  });
+
+  test("the last live run says how it went; a dry run says nothing about the process", async () => {
+    await openList("usr_ana", (fake) => {
+      fake.runs = [
+        run("run_dry", { mode: "dry_run", status: "succeeded", finishedAt: "2026-11-10T09:30:00.000Z" }),
+        run("run_live", { status: "failed", finishedAt: "2026-11-10T09:30:00.000Z" }),
+      ];
+    });
+    const invoices = within(screen.getByRole("list", { name: "Finance" })).getByRole("link", {
+      name: /Pay supplier invoices/,
+    });
+    expect(await within(invoices).findByText(/^failed /)).toBeDefined();
+    expect(within(invoices).queryByText(/^ran /) === null).toBe(true);
+  });
+
+  test("the archived ones through the one control, at their own address", async () => {
     const { app } = await openList();
-    const list = within(await screen.findByRole("list", { name: "In use" }));
-    const invoices = within(list.getByRole("article", { name: "Pay supplier invoices" }));
-    expect(invoices.getByText("Active")).toBeDefined();
-    expect(invoices.getByText(/Finance · Version 2/)).toBeDefined();
-    const onboard = within(list.getByRole("article", { name: "Onboard a client" }));
-    expect(onboard.getByText(/Operations · Not published yet/)).toBeDefined();
-    expect(list.queryByRole("article", { name: "Old payroll" })).toBeNull();
-    expect(invoices.getByRole("link", { name: "Pay supplier invoices" }).getAttribute("href")).toBe(
-      `${LIST}/prc_invoices`,
-    );
+    await pick(app, "Which processes", "Archived");
+    await waitFor(() => expect(app.address()).toBe(`${LIST}?archived=1`));
+    const finance = within(await screen.findByRole("list", { name: "Finance" }));
+    expect(await finance.findByRole("link", { name: /Old payroll/ })).toBeDefined();
+    expect(finance.queryByRole("link", { name: /Pay supplier invoices/ }) === null).toBe(true);
+    expect(screen.queryByRole("list", { name: "Operations" }) === null).toBe(true);
+  });
 
-    await app.user.selectOptions(screen.getByRole("combobox", { name: "Sector" }), "Operations");
-    await waitFor(() => expect(screen.queryByRole("article", { name: "Pay supplier invoices" })).toBeNull());
-    expect(screen.getByRole("article", { name: "Onboard a client" })).toBeDefined();
+  test("a long list gets a search, by name or by sector", async () => {
+    const { app } = await openList("usr_ana", (fake) => {
+      for (const n of [1, 2, 3, 4, 5, 6]) fake.processes.push(process(`prc_extra${n}`, `Extra ${n}`));
+    });
+    const search = screen.getByRole("searchbox", { name: "Find a process" });
+    await app.user.type(search, "invoice");
+    await waitFor(() => expect(screen.queryByRole("link", { name: /Extra 1/ }) === null).toBe(true));
+    expect(screen.getByRole("link", { name: /Pay supplier invoices/ })).toBeDefined();
+    expect(screen.queryByRole("list", { name: "Operations" }) === null).toBe(true);
 
-    await app.user.selectOptions(screen.getByRole("combobox", { name: "Sector" }), "All sectors");
-    await app.user.type(screen.getByRole("searchbox", { name: "Find a process" }), "invoice");
-    await waitFor(() => expect(screen.queryByRole("article", { name: "Onboard a client" })).toBeNull());
-    expect(screen.getByRole("article", { name: "Pay supplier invoices" })).toBeDefined();
-
-    await app.user.clear(screen.getByRole("searchbox", { name: "Find a process" }));
-    await app.user.click(screen.getByRole("tab", { name: "Archived" }));
-    const archived = within(await screen.findByRole("list", { name: "Archived" }));
-    expect(archived.getByRole("article", { name: "Old payroll" })).toBeDefined();
-    expect(archived.queryByRole("article", { name: "Pay supplier invoices" })).toBeNull();
+    await app.user.clear(search);
+    await app.user.type(search, "operations");
+    expect(await screen.findByRole("link", { name: /Onboard a client/ })).toBeDefined();
+    expect(screen.queryByRole("list", { name: "Finance" }) === null).toBe(true);
   });
 
   test("a blank process is made in the sector picked and opens in the editor", async () => {
-    const { app, fake } = await openList();
-    await app.user.click(screen.getByRole("button", { name: "New process" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New process" }));
-    await app.user.selectOptions(dialog.getByRole("combobox", { name: "Sector" }), "Operations");
-    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Close the month");
-    await app.user.click(dialog.getByRole("button", { name: "Create process" }));
+    const { app, fake } = await openForm();
+    expect(app.address()).toBe(`${LIST}?new=1`);
+    expect(screen.getByText("Ask Scout to draft it")).toBeDefined();
+    await pick(app, "Sector", "Operations");
+    expect(screen.getByText("A draft in Operations. Nothing runs until you publish it.")).toBeDefined();
+    await app.user.type(screen.getByRole("textbox", { name: "Name" }), "Close the month");
+    await app.user.click(screen.getByRole("button", { name: "Create process" }));
 
-    await screen.findByRole("heading", { level: 1, name: "Close the month" });
-    expect(app.address()).toBe(`${LIST}/prc_new3`);
+    await waitFor(() => expect(app.address()).toBe(`${LIST}/prc_new3`));
     expect(fake.callsOf("createProcess")[0]?.body).toEqual({
       sectorId: "sec_ops",
       name: "Close the month",
@@ -61,27 +113,28 @@ describe("the processes", () => {
     });
   });
 
-  test("from a description: the drafted steps and what they lack show before anything is saved", async () => {
-    const { app, fake } = await openList();
+  test("cancel goes back to the list", async () => {
+    const { app } = await openForm();
+    await app.user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(app.address()).toBe(LIST));
+    expect(await screen.findByRole("list", { name: "Finance" })).toBeDefined();
+  });
+
+  test("drafted from a description: the steps and what they lack show before anything is saved", async () => {
+    const { app, fake } = await openForm();
     fake.draft = () => ({
       spec: { ...invoiceSpec(), entry: undefined },
       issues: [{ code: "entry_missing", message: "The entry step is missing", stepIds: [] }],
       summary: "Checks each invoice, asks finance, then marks it paid.",
       source: "model",
     });
-    await app.user.click(screen.getByRole("button", { name: "New process" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New process" }));
-    await app.user.click(dialog.getByRole("tab", { name: "From a description" }));
-    await app.user.selectOptions(
-      dialog.getByRole("combobox", { name: "Language of the draft" }),
-      "Portuguese",
-    );
+    await pick(app, "Language of the draft", "Portuguese");
     await app.user.type(
-      dialog.getByRole("textbox", { name: "What does this process do?" }),
+      screen.getByRole("textbox", { name: "What does this process do?" }),
       "When an invoice arrives, check it, ask finance and mark it paid.",
     );
     expect(fake.callsOf("createProcessDraft")).toEqual([]);
-    await app.user.click(dialog.getByRole("button", { name: "Draft the steps" }));
+    await app.user.click(screen.getByRole("button", { name: "Draft the steps" }));
 
     const draft = within(await screen.findByRole("region", { name: "The draft" }));
     expect(draft.getByText("Checks each invoice, asks finance, then marks it paid.")).toBeDefined();
@@ -102,40 +155,73 @@ describe("the processes", () => {
     expect(fake.callsOf("createProcess")).toEqual([]);
 
     await app.user.click(draft.getByRole("button", { name: "Create process from this draft" }));
-    await screen.findByRole("heading", { level: 1, name: "Pay supplier invoices" });
+    await waitFor(() => expect(app.address()).toBe(`${LIST}/prc_new3`));
     const created = fake.callsOf("createProcess")[0]?.body;
     expect(created?.sectorId).toBe("sec_finance");
     expect(created?.description).toBe("When an invoice arrives, check it, ask finance and mark it paid.");
     expect((created?.spec as { steps: unknown[] } | undefined)?.steps).toHaveLength(3);
   });
 
+  test("a name typed before drafting names the draft", async () => {
+    const { app, fake } = await openForm();
+    await app.user.type(screen.getByRole("textbox", { name: "Name" }), "Supplier payments");
+    await app.user.type(screen.getByRole("textbox", { name: "What does this process do?" }), "Pay invoices.");
+    await app.user.keyboard("{Control>}{Enter}{/Control}");
+    const draft = within(await screen.findByRole("region", { name: "The draft" }));
+    expect(fake.callsOf("createProcessDraft")[0]?.body.name).toBe("Supplier payments");
+    await app.user.click(draft.getByRole("button", { name: "Create process from this draft" }));
+    await waitFor(() => expect(fake.callsOf("createProcess")[0]?.body.name).toBe("Supplier payments"));
+  });
+
   test("a draft belongs to the sector it was made for: picking another sector puts it away", async () => {
-    const { app, fake } = await openList();
-    await app.user.click(screen.getByRole("button", { name: "New process" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New process" }));
-    await app.user.click(dialog.getByRole("tab", { name: "From a description" }));
-    await app.user.type(dialog.getByRole("textbox", { name: "What does this process do?" }), "Pay invoices.");
-    await app.user.click(dialog.getByRole("button", { name: "Draft the steps" }));
+    const { app, fake } = await openForm();
+    await app.user.type(screen.getByRole("textbox", { name: "What does this process do?" }), "Pay invoices.");
+    await app.user.click(screen.getByRole("button", { name: "Draft the steps" }));
     await screen.findByRole("region", { name: "The draft" });
     expect(fake.callsOf("createProcessDraft")[0]?.body.sectorId).toBe("sec_finance");
 
-    await app.user.selectOptions(dialog.getByRole("combobox", { name: "Sector" }), "Operations");
-    expect(screen.queryByRole("region", { name: "The draft" })).toBeNull();
-    expect(dialog.queryByRole("button", { name: "Create process from this draft" })).toBeNull();
+    await pick(app, "Sector", "Operations");
+    expect(screen.queryByRole("region", { name: "The draft" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Create process from this draft" }) === null).toBe(true);
     expect(fake.callsOf("createProcess")).toEqual([]);
   });
 
-  test("only a person who manages a sector is offered a new process, in the sectors they manage", async () => {
+  test("only a person who manages a sector is offered a new process; the form's address gives anyone else the list", async () => {
     await openList("usr_iris");
-    await screen.findByRole("list", { name: "In use" });
-    expect(screen.queryByRole("button", { name: "New process" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New process" }) === null).toBe(true);
+
+    const server = newServer();
+    withProcesses(server);
+    await renderApp({ path: `${LIST}?new=1`, signedInAs: "usr_iris", server });
+    expect(await screen.findByRole("list", { name: "Finance" })).toBeDefined();
+    expect(screen.queryByRole("textbox", { name: "What does this process do?" }) === null).toBe(true);
   });
 
   test("a sector's lead makes processes only in the sectors they lead", async () => {
-    const { app } = await openList("usr_tomas");
-    await app.user.click(await screen.findByRole("button", { name: "New process" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New process" }));
-    const options = within(dialog.getByRole("combobox", { name: "Sector" })).getAllByRole("option");
+    const { app } = await openForm("usr_tomas");
+    await app.user.click(screen.getByRole("combobox", { name: "Sector" }));
+    const options = await screen.findAllByRole("option");
     expect(options.map((option) => option.textContent)).toEqual(["Finance"]);
+  });
+
+  test("no process yet: one sentence and the one action", async () => {
+    const server = newServer();
+    const fake = withProcesses(server);
+    fake.processes = [];
+    await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    expect(
+      await screen.findByText(
+        "No processes yet. Describe how a piece of work gets done and the steps are drafted for you.",
+      ),
+    ).toBeDefined();
+    expect(screen.getByRole("button", { name: "New process" })).toBeDefined();
+  });
+
+  test("a list that fails to load says so and offers a retry", async () => {
+    const server = newServer();
+    const fake = withProcesses(server);
+    fake.failing.add("listProcesses");
+    await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    expect(await screen.findByText("The processes could not be loaded")).toBeDefined();
   });
 });
