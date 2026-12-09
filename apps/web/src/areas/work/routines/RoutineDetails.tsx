@@ -56,7 +56,13 @@ export function RoutinePage({
   const go = useRoutineGo(workspaceId);
   const mayEdit = routine.createdBy === me || configures;
   const home = { routine: routine.id };
-  const back = <BackLink workspaceId={workspaceId} to={home} label={routine.name} />;
+  // A sub-view keeps the screen's level-1 heading, heard and not shown; the routine's own view names it in its identity.
+  const back = (
+    <>
+      <h1 className="vr-visually-hidden">{shell("route.routines")}</h1>
+      <BackLink workspaceId={workspaceId} to={home} label={routine.name} />
+    </>
+  );
   const done = () => go(home, { replace: true });
 
   if (address.run !== undefined)

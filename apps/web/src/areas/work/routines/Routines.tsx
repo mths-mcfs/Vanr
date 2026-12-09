@@ -54,11 +54,14 @@ function RoutinesView({ workspaceId }: { workspaceId: string }) {
   }
   const noAgent = actors.reachable.length === 0;
   const channelList = channels.data ?? [];
+  // The screen's title is heard, not shown: every view keeps one level-1 heading.
+  const title = <h1 className="vr-visually-hidden">{shell("route.routines")}</h1>;
   const back = <BackLink workspaceId={workspaceId} to={LIST} label={shell("route.routines")} />;
 
   if (address.view === "new" && !noAgent) {
     return (
       <Screen width="narrow">
+        {title}
         {back}
         <RoutineEditor
           workspaceId={workspaceId}
@@ -75,6 +78,7 @@ function RoutinesView({ workspaceId }: { workspaceId: string }) {
     if (routine === undefined)
       return (
         <Screen width="narrow">
+          {title}
           {back}
           <p className="work-routine-gone">{t("recur.gone")}</p>
         </Screen>
@@ -102,6 +106,7 @@ function RoutinesView({ workspaceId }: { workspaceId: string }) {
   );
   return (
     <Screen className="work-routines">
+      {title}
       <div className="work-routines__bar">{add}</div>
       {noAgent && <p className="work-note">{t("recur.noAgent")}</p>}
       {routines.data.length === 0 ? (
