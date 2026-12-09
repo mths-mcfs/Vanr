@@ -180,7 +180,18 @@ describe("where a notice leads", () => {
         { ...base, kind: "dm", actors: [{ type: "agent", id: "agt" }], source: { dmId: "x" } },
         ws,
       ),
-    ).toEqual({ route: "dmAgent", params: { workspaceId: ws, agentId: "agt" } });
+    ).toEqual({ route: "principal", params: { workspaceId: ws } });
+    expect(
+      destinationOf(
+        {
+          ...base,
+          kind: "dm",
+          actors: [{ type: "agent", id: "agt" }],
+          source: { dmId: "x", threadId: "msg_root" },
+        },
+        ws,
+      ),
+    ).toEqual({ route: "principalThread", params: { workspaceId: ws, threadId: "msg_root" } });
     // Without a conversation, an agent's request is taken up with the Principal Agent.
     expect(destinationOf({ ...base, actors: [{ type: "agent", id: "agt" }] }, ws)).toEqual({
       route: "principal",

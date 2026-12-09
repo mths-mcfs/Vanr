@@ -38,9 +38,13 @@ export const COVERAGE: readonly Journey[] = [
         file: "chat.e2e.ts",
         test: "message an agent, watch the reply stream in, and open the result of the tool it used",
       },
+      {
+        file: "principal-control-plane.e2e.ts",
+        test: "one Principal Agent sets up a sector and its process in threads, the sector runs it with no agent, and its desk queues a knowledge gap",
+      },
     ],
     missing:
-      "Stopping another run, the direct conversation and the usage after the chat. The workspace's one agent is set up in its settings, not created.",
+      "Stopping another run and the usage after the chat. The workspace's one agent is set up in its settings, not created.",
     rest: "#159",
   },
   { journey: 2, name: "The handle of an archived agent", status: "pending", rest: "#159" },

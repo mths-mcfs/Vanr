@@ -31,7 +31,7 @@ describe("safeRedirect", () => {
     expect(safeRedirect(value)).toBeUndefined();
   });
 
-  test.each(["/invite/%", "/workspace/%E0%A4%A/agents", "/%ZZ"])(
+  test.each(["/invite/%", "/workspace/%E0%A4%A/agent", "/%ZZ"])(
     "drops a path with a broken escape: %s",
     (value) => {
       expect(safeRedirect(value)).toBeUndefined();
@@ -72,12 +72,12 @@ describe("values read from the address never throw", () => {
   });
 
   test("an address is split for the router, or is not one", () => {
-    expect(addressParts("/workspace/w1/agents?tab=all#top")).toEqual({
-      path: "/workspace/w1/agents",
+    expect(addressParts("/workspace/w1/agent?tab=all#top")).toEqual({
+      path: "/workspace/w1/agent",
       search: { tab: "all" },
       hash: "top",
     });
-    for (const value of ["", "agents", "//evil.example", "https://evil.example/x", "/invite/%"]) {
+    for (const value of ["", "agent", "//evil.example", "https://evil.example/x", "/invite/%"]) {
       expect(addressParts(value), value).toBeUndefined();
     }
   });

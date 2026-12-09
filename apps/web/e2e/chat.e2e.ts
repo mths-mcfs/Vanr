@@ -39,7 +39,7 @@ test.describe("chat", () => {
     const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
 
     await signIn(owner);
-    // Its direct message is its own place: a start page whose first message opens a thread.
+    // Its old direct-message address leads to its own place: a start page whose first message opens a thread.
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent$`));
     await expect(page.getByRole("heading", { name: "Kiln" })).toBeVisible();

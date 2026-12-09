@@ -25,7 +25,7 @@ import {
 import { useSession } from "../session/react.tsx";
 import { rememberWorkspace } from "../session/session.ts";
 import { AtWork } from "./AtWork.tsx";
-import { agentsAtWork } from "./at-work.ts";
+import { principalAtWork } from "./at-work.ts";
 import { CommandPalette } from "./CommandPalette.tsx";
 import {
   DOCKED_SIDEBAR_QUERY,
@@ -288,7 +288,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
       ? "loading"
       : agents.isError || runs.isError
         ? "failed"
-        : agentsAtWork(agents.data, runs.data);
+        : principalAtWork(agents.data, runs.data);
   const sidebar = (
     <Sidebar
       me={me}
@@ -369,13 +369,13 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
               onClick={togglePalette}
             />
             <AtWork
-              agents={working}
+              atWork={working}
               open={runId !== undefined}
               panelId={RUN_PANEL}
               onToggle={() => {
-                const first = runs.data?.find(
-                  (each) => each.agentId === (Array.isArray(working) && working[0]?.id),
-                );
+                // The Principal Agent's run first, when it is in one.
+                const principalId = typeof working === "object" ? working.principal?.id : undefined;
+                const first = runs.data?.find((each) => each.agentId === principalId) ?? runs.data?.[0];
                 if (runId !== undefined) closeRunPanel();
                 else if (first !== undefined) openRunPanel(first.runId);
               }}

@@ -165,7 +165,7 @@ function useTabFace(tab: Tab, heard: string | undefined): { title: string; unrea
   const lookup = useLookup("shell");
   const { routeId, params, search } = tab;
   const workspaceId = params.workspaceId ?? "";
-  const chat = routeId === "channel" || routeId === "dmPerson" || routeId === "dmAgent";
+  const chat = routeId === "channel" || routeId === "dmPerson";
   const ofBase = routeId === "base" || routeId === "baseRow";
   const channels = useApiQuery("listChannels", { workspaceId }, { enabled: chat }).data;
   const dms = useApiQuery("getDms", { workspaceId }, { enabled: chat }).data;
@@ -185,8 +185,7 @@ function useTabFace(tab: Tab, heard: string | undefined): { title: string; unrea
   const dm = dms?.find(
     (each) =>
       (routeId === "channel" && each.channelId === params.channelId) ||
-      (routeId === "dmPerson" && each.with.type === "person" && each.with.id === params.userId) ||
-      (routeId === "dmAgent" && each.with.type === "agent" && each.with.id === params.agentId),
+      (routeId === "dmPerson" && each.with.type === "person" && each.with.id === params.userId),
   );
   const agent = agents?.find((each) => each.id === params.agentId)?.name;
   switch (routeId) {
@@ -195,8 +194,6 @@ function useTabFace(tab: Tab, heard: string | undefined): { title: string; unrea
         title: dm?.with.name ?? room?.name ?? fallback,
         unread: dm?.unread ?? (room?.isMember ? room.unreadCount : 0),
       };
-    case "dmAgent":
-      return { title: agent ?? dm?.with.name ?? fallback, unread: dm?.unread ?? 0 };
     case "dmPerson":
       return {
         title: dm?.with.name ?? people?.find((person) => person.userId === params.userId)?.name ?? fallback,

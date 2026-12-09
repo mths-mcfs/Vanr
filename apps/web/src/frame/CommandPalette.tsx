@@ -210,21 +210,18 @@ function Commands({
     const tabLabel = (tab: Tab): string => {
       const id = tabId(tab);
       const { routeId, params } = tab;
-      const isChat = routeId === "channel" || routeId === "dmPerson" || routeId === "dmAgent";
+      const isChat = routeId === "channel" || routeId === "dmPerson";
       const fallback = (isChat ? undefined : heard.get(id)) ?? lookup(`route.${routeId}`) ?? "";
       const room = channels?.find((channel) => channel.id === params.channelId);
       const dm = dms?.find(
         (each) =>
           (routeId === "channel" && each.channelId === params.channelId) ||
-          (routeId === "dmPerson" && each.with.type === "person" && each.with.id === params.userId) ||
-          (routeId === "dmAgent" && each.with.type === "agent" && each.with.id === params.agentId),
+          (routeId === "dmPerson" && each.with.type === "person" && each.with.id === params.userId),
       );
       const agentName = agents?.find((each) => each.id === params.agentId)?.name;
       switch (routeId) {
         case "channel":
           return dm?.with.name ?? room?.name ?? fallback;
-        case "dmAgent":
-          return agentName ?? dm?.with.name ?? fallback;
         case "dmPerson":
           return dm?.with.name ?? people?.find((person) => person.userId === params.userId)?.name ?? fallback;
         case "agent":
@@ -290,14 +287,11 @@ function Commands({
         ];
       });
 
-    // The Principal Agent is talked to in its own place; an older agent keeps its direct message.
+    // The workspace's one agent, talked to in its own place.
     const agentItems: Item[] = (agents ?? [])
-      .filter((agent) => agent.archivedAt === null)
+      .filter((agent) => agent.isPrimary === true && agent.archivedAt === null)
       .flatMap((agent) => {
-        const principal = agent.isPrimary === true;
-        const address = principal
-          ? href("principal", { workspaceId })
-          : href("dmAgent", { workspaceId, agentId: agent.id });
+        const address = href("principal", { workspaceId });
         if (tabAddresses.has(address)) return [];
         return [
           {
@@ -307,9 +301,7 @@ function Commands({
             icon: <AgentSigil agentId={agent.id} name="" size="sm" aria-hidden="true" />,
             focusAfter: "content" as const,
             address,
-            run: principal
-              ? () => void go("principal", { workspaceId })
-              : () => void go("dmAgent", { workspaceId, agentId: agent.id }),
+            run: () => void go("principal", { workspaceId }),
           },
         ];
       });

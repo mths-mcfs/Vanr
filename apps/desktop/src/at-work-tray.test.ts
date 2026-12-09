@@ -69,6 +69,8 @@ describe("AtWork system tray controller", () => {
       { agentId: "a2", runId: "r2", status: "running" },
       { agentId: "a1", runId: "r3", status: "running" },
       { agentId: "a1", runId: "r4", status: "running" },
+      // A sector's own run has no agent: it lights none.
+      { agentId: null, runId: "r5", status: "running" },
     ];
 
     expect(selectAgentsAtWork(agents, runs).map((a) => a.id)).toEqual(["a1", "a3"]);
@@ -98,19 +100,19 @@ describe("AtWork system tray controller", () => {
     ).toBeNull();
   });
 
-  test("buildTrayPresentation maps active agents, overflow, Pause/Resume runner controls, and Setup action", () => {
-    const activeAgents: AtWorkAgent[] = Array.from({ length: 10 }, (_, idx) => ({
-      id: `a_${idx + 1}`,
-      name: `Agent ${idx + 1}`,
-      handle: `agent${idx + 1}`,
-      archivedAt: null,
+  test("buildTrayPresentation shows the Principal Agent and its runs, Pause/Resume runner controls, and Setup action", () => {
+    const principal: AtWorkAgent = { id: "a1", name: "Ada", handle: "ada", archivedAt: null };
+    const runs: AtWorkRun[] = ["r1", "r2", "r3"].map((runId) => ({
+      agentId: "a1",
+      runId,
+      status: "running",
     }));
 
     const pres = buildTrayPresentation(
       {
         status: "ok",
-        activeAgents,
-        activeRuns: [],
+        activeAgents: [principal],
+        activeRuns: runs,
         lastUpdatedAt: "2026-01-01T00:00:00Z",
         lastError: null,
         consecutiveFailures: 0,
@@ -119,14 +121,17 @@ describe("AtWork system tray controller", () => {
       { notificationsEnabled: true },
     );
 
-    expect(pres.title).toBe("Vanr (10)");
-    expect(pres.tooltip).toContain("10 agents at work: Agent 1, Agent 2, Agent 3 +7 more");
+    expect(pres.title).toBe("Vanr (1)");
+    expect(pres.tooltip).toContain("Vanr: Ada at work (3 runs)");
+    expect(pres.tooltip).not.toContain("agents");
     expect(pres.tooltip).toContain("Runner: running");
-    const ids = pres.menu.map((item) => (item.type === "divider" ? "---" : item.id));
-    expect(ids).toContain("agent:a_1");
-    expect(ids).toContain("agent:a_8");
-    expect(ids).not.toContain("agent:a_9");
-    expect(ids).toContain("status.at_work_overflow");
+    const items = pres.menu.flatMap((item) => (item.type === "divider" ? [] : [item]));
+    expect(items.find((item) => item.id === "status.at_work")?.label).toBe("At Work: 3 runs");
+    expect(items.filter((item) => item.id.startsWith("agent:")).map((item) => item.label)).toEqual([
+      "● Ada (@ada)",
+    ]);
+    const ids = items.map((item) => item.id);
+    expect(ids).not.toContain("status.at_work_overflow");
     expect(ids).toContain("app.setup");
     expect(ids).toContain("runner.pause");
     expect(ids).not.toContain("runner.resume");
@@ -167,6 +172,44 @@ describe("AtWork system tray controller", () => {
     const unpairedIds = unpairedPres.menu.map((item) => (item.type === "divider" ? "---" : item.id));
     expect(unpairedIds).toContain("runner.pair");
     expect(unpairedIds).not.toContain("runner.start");
+  });
+
+  test("buildTrayPresentation counts a sector's own runs with no face, and is idle without runs", () => {
+    const snapshot = (activeRuns: AtWorkRun[]): AtWorkSnapshot => ({
+      status: "ok",
+      activeAgents: [],
+      activeRuns,
+      lastUpdatedAt: "2026-01-01T00:00:00Z",
+      lastError: null,
+      consecutiveFailures: 0,
+    });
+    const sectorRun = (runId: string): AtWorkRun => ({ agentId: null, runId, status: "running" });
+
+    const one = buildTrayPresentation(snapshot([sectorRun("r1")]), makeRunnerStatus("stopped"), {
+      notificationsEnabled: true,
+    });
+    expect(one.title).toBe("Vanr");
+    expect(one.tooltip).toContain("Vanr: 1 run in progress");
+    const oneItems = one.menu.flatMap((item) => (item.type === "divider" ? [] : [item]));
+    expect(oneItems.find((item) => item.id === "status.at_work")?.label).toBe("At Work: 1 run");
+    expect(oneItems.some((item) => item.id.startsWith("agent:"))).toBe(false);
+
+    const two = buildTrayPresentation(
+      snapshot([sectorRun("r1"), sectorRun("r2")]),
+      makeRunnerStatus("stopped"),
+      {
+        notificationsEnabled: true,
+      },
+    );
+    expect(two.tooltip).toContain("Vanr: 2 runs in progress");
+
+    const idle = buildTrayPresentation(snapshot([]), makeRunnerStatus("stopped"), {
+      notificationsEnabled: true,
+    });
+    expect(idle.tooltip).toContain("Vanr: Idle");
+    expect(idle.menu.find((item) => item.type !== "divider" && item.id === "status.at_work")).toMatchObject({
+      label: "At Work: Idle",
+    });
   });
 
   test("live Vanr WebSocket realtime (/api/v1/realtime): authenticates with Cookie + Origin, reacts to run events, and reconnects after drop", async () => {
@@ -1212,6 +1255,18 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
       client: new HttpAtWorkClient({ serverUrl: mock.url, workspaceId: "ws_ops", realtimeWebSocket: false }),
     };
   };
+
+  test("a sector's own run, with no agent, is read and lights no agent", async () => {
+    const { client: c } = client({
+      [`${WS}/active-runs`]: () =>
+        Response.json({
+          runs: [{ agentId: null, runId: "run_sector", status: "running", channelId: "ch_ops" }],
+        }),
+    });
+    const data = await c.fetchAtWork(new AbortController().signal);
+    expect(data.runs.map((run) => [run.runId, run.agentId])).toEqual([["run_sector", null]]);
+    expect(selectAgentsAtWork(data.agents, data.runs)).toEqual([]);
+  });
 
   test("refreshes on sector, process, decision and approval events, and still on run events", () => {
     for (const type of [

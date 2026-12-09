@@ -1,10 +1,11 @@
 // Live AtWork system tray controller.
-// Fetches workspace agents + active runs matching `apps/web/src/frame/at-work.ts` semantics
-// (non-archived agents with active runs), the decisions waiting on the signed-in person (matching
+// Fetches the workspace's agent + active runs matching `apps/web/src/frame/at-work.ts` semantics
+// (the non-archived agent with an active run: the one Principal Agent; a sector's own run has no agent
+// and only counts), the decisions waiting on the signed-in person (matching
 // `apps/web/src/frame/waiting.ts`), and the workspace's sectors with their running process runs, over a
 // strict-origin, size-bounded, abortable HTTP client with authenticated in-memory session cookies, real
 // Vanr WebSocket realtime (`/api/v1/realtime`) plus reconnect-on-EOF SSE support, exponential backoff, tray
-// Pause/Resume runner actions, and agent transition notifications.
+// Pause/Resume runner actions, and Principal Agent transition notifications.
 import { type Agent, can, type Role, type WorkingRun } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
@@ -15,7 +16,9 @@ import type { NotificationBridge } from "./notifications.ts";
 import { computeCrashBackoffMs, type RunnerStatus } from "./runner-supervisor.ts";
 
 export type AtWorkAgent = Pick<Agent, "id" | "name" | "handle" | "archivedAt">;
-export type AtWorkRun = Pick<WorkingRun, "agentId" | "runId" | "status"> & {
+export type AtWorkRun = Pick<WorkingRun, "runId" | "status"> & {
+  /** Null for a sector's own run, which has no agent. */
+  readonly agentId: string | null;
   readonly channelId?: string;
   readonly what?: string;
   readonly startedAt?: string;
@@ -170,7 +173,6 @@ const WS_CLOSE_SESSION_ENDED = 4401;
 const WS_CLOSE_REMOVED = 4003;
 const WS_READY_OPEN = 1;
 
-const MAX_TRAY_AGENT_ITEMS = 8;
 const MAX_TRAY_SECTOR_ITEMS = 6;
 const MAX_SSE_LINE_BYTES = 64 * 1024;
 /** Open-queue paging, as `apps/web/src/frame/waiting.ts`: 100 per page, at most 10 pages. */
@@ -234,7 +236,7 @@ const activeRunsPayloadSchema = z.object({
   runs: z.array(
     z
       .object({
-        agentId: z.string().min(1),
+        agentId: z.string().min(1).nullable(),
         runId: z.string().min(1),
         status: z.string(),
         channelId: z.string().optional(),
@@ -341,7 +343,8 @@ export function formatCookieHeader(
 
 /**
  * Computes active agents matching `apps/web/src/frame/at-work.ts`:
- * agents that have at least one active run, in agent list order, excluding archived agents.
+ * agents that have at least one active run, in agent list order, excluding archived agents. A run with no
+ * agent (a sector's own) lights none.
  */
 export function selectAgentsAtWork<T extends AtWorkAgent>(
   agents: readonly T[],
@@ -1489,6 +1492,10 @@ export function buildTrayPresentation(
 ): TrayPresentation {
   const activeCount = atWork.status === "auth_required" ? 0 : atWork.activeAgents.length;
   const live = atWork.status === "ok";
+  // The workspace has one agent, its Principal Agent: no other face is shown, and other runs only count.
+  const principal = live ? atWork.activeAgents[0] : undefined;
+  const runs = live ? atWork.activeRuns.length : 0;
+  const runsLabel = `${runs} run${runs === 1 ? "" : "s"}`;
   const operations = live ? (atWork.operations ?? null) : null;
   const badge = formatDecisionBadge(operations?.decisions);
   const titleBadge = badge !== null && badge !== "…" ? ` · ${badge} to decide` : "";
@@ -1499,12 +1506,13 @@ export function buildTrayPresentation(
     workSummary = "Sign in required";
   } else if (atWork.status === "degraded") {
     workSummary = "Offline (retrying)";
-  } else if (activeCount === 0) {
-    workSummary = "Idle";
+  } else if (principal !== undefined) {
+    const name = safeLabel(principal.name || principal.handle, 28);
+    workSummary = runs > 1 ? `${name} at work (${runsLabel})` : `${name} at work`;
+  } else if (runs > 0) {
+    workSummary = `${runsLabel} in progress`;
   } else {
-    const names = atWork.activeAgents.slice(0, 3).map((agent) => safeLabel(agent.name || agent.handle, 28));
-    const overflow = activeCount > 3 ? ` +${activeCount - 3} more` : "";
-    workSummary = `${activeCount} agent${activeCount === 1 ? "" : "s"} at work: ${names.join(", ")}${overflow}`;
+    workSummary = "Idle";
   }
 
   const runnerStateLabel = runner.state === "running" && runner.paused ? "running (paused)" : runner.state;
@@ -1529,31 +1537,18 @@ export function buildTrayPresentation(
     menu.push({ type: "normal", id: "status.at_work", label: "At Work: Sign in required", enabled: false });
   } else if (atWork.status === "degraded") {
     menu.push({ type: "normal", id: "status.at_work", label: "At Work: Offline (retrying)", enabled: false });
-  } else if (activeCount === 0) {
+  } else if (principal === undefined && runs === 0) {
     menu.push({ type: "normal", id: "status.at_work", label: "At Work: Idle", enabled: false });
   } else {
-    menu.push({
-      type: "normal",
-      id: "status.at_work",
-      label: `At Work: ${activeCount} active`,
-      enabled: false,
-    });
-    for (const agent of atWork.activeAgents.slice(0, MAX_TRAY_AGENT_ITEMS)) {
-      const displayName = safeLabel(agent.name || agent.handle, 40);
-      const handle = safeLabel(agent.handle, 24);
+    menu.push({ type: "normal", id: "status.at_work", label: `At Work: ${runsLabel}`, enabled: false });
+    if (principal !== undefined) {
+      const displayName = safeLabel(principal.name || principal.handle, 40);
+      const handle = safeLabel(principal.handle, 24);
       menu.push({
         type: "normal",
-        id: `agent:${agent.id}`,
+        id: `agent:${principal.id}`,
         label: handle ? `● ${displayName} (@${handle})` : `● ${displayName}`,
         enabled: true,
-      });
-    }
-    if (activeCount > MAX_TRAY_AGENT_ITEMS) {
-      menu.push({
-        type: "normal",
-        id: "status.at_work_overflow",
-        label: `+${activeCount - MAX_TRAY_AGENT_ITEMS} more agents working`,
-        enabled: false,
       });
     }
   }
@@ -2021,8 +2016,7 @@ export class AtWorkTrayController {
         this.notifications.notify({
           title: `${displayName} finished working`,
           subtitle: PRODUCT.name,
-          body:
-            activeAgents.length === 0 ? "All agents are now idle." : `${activeAgents.length} still at work.`,
+          body: "It is idle now.",
           dedupeKey: `at-work:finished:${agent.id}`,
         });
       }

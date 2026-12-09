@@ -1,12 +1,12 @@
-// The nine places of the rail and the areas under each one. Home, the Principal Agent, Desk and
-// Agents are areas themselves; the others gather a few, which the list column links to. The
-// Principal Agent comes right after Home: it is where the workspace is set up and asked about.
+// The eight places of the rail and the areas under each one. Home, the Principal Agent and Desk are
+// areas themselves; the others gather a few, which the list column links to. The Principal Agent comes
+// right after Home: it is where the workspace is set up and asked about, and its page, memory, skills
+// and runners are inside its place.
 // Decisions and Sectors follow: the queue of what waits on a person and the parts of the business
 // are where work is run from, and chat is where the exceptions are talked through.
 import {
   Blocks,
   BookOpen,
-  Bot,
   Headset,
   House,
   ListChecks,
@@ -35,19 +35,9 @@ type AreaRoute =
   | "wiki"
   | "files"
   | "bases"
-  | "debates"
-  | "agents";
+  | "debates";
 
-export type SectionId =
-  | "home"
-  | "agent"
-  | "decisions"
-  | "sectors"
-  | "chat"
-  | "desk"
-  | "agents"
-  | "work"
-  | "knowledge";
+export type SectionId = "home" | "agent" | "decisions" | "sectors" | "chat" | "desk" | "work" | "knowledge";
 
 type Section = {
   readonly id: SectionId;
@@ -73,7 +63,7 @@ export const SECTIONS: readonly Section[] = [
     icon: Sparkles,
     route: "principal",
     areas: [],
-    inside: ["principal", "principalThread"],
+    inside: ["principal", "principalThread", "agent", "agentMemory", "skills", "runner"],
   },
   {
     id: "decisions",
@@ -95,7 +85,7 @@ export const SECTIONS: readonly Section[] = [
     icon: MessageCircle,
     route: "threads",
     areas: ["threads"],
-    inside: ["channel", "dmPerson", "dmAgent", "thread"],
+    inside: ["channel", "dmPerson", "thread"],
   },
   {
     id: "desk",
@@ -103,13 +93,6 @@ export const SECTIONS: readonly Section[] = [
     route: "desk",
     areas: [],
     inside: ["desk", "deskConversation"],
-  },
-  {
-    id: "agents",
-    icon: Bot,
-    route: "agents",
-    areas: [],
-    inside: ["agents", "agentNew", "agent", "agentMemory", "skills", "runner"],
   },
   {
     id: "work",

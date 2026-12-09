@@ -373,10 +373,8 @@ function ConversationView({
   const showThread = useCallback(
     (rootId: string | undefined) => {
       const search = rootId === undefined ? {} : { thread: rootId };
-      if (target.kind === "channel") void go("channel", { workspaceId, channelId }, { search });
-      else if (target.kind === "person")
-        void go("dmPerson", { workspaceId, userId: target.userId }, { search });
-      else void go("dmAgent", { workspaceId, agentId: target.agentId }, { search });
+      if (target.kind === "person") void go("dmPerson", { workspaceId, userId: target.userId }, { search });
+      else void go("channel", { workspaceId, channelId }, { search });
     },
     [go, target, workspaceId, channelId],
   );
@@ -542,13 +540,16 @@ export function ChannelScreen() {
   );
 }
 
-/** A direct message, opened (or found) on the way in. */
-function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" | "agent" }> }) {
+/** A direct message with a person, opened (or found) on the way in. */
+function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" }> }) {
   const t = useMessages("chat");
   const { workspaceId } = useRouteParams("home");
   const directory = useDirectory(workspaceId);
-  const body = target.kind === "agent" ? { agentId: target.agentId } : { userId: target.userId };
-  const opened = useApiQuery("createDm", { workspaceId, body }, { staleTime: Number.POSITIVE_INFINITY });
+  const opened = useApiQuery(
+    "createDm",
+    { workspaceId, body: { userId: target.userId } },
+    { staleTime: Number.POSITIVE_INFINITY },
+  );
   const dms = useApiQuery("getDms", { workspaceId });
   // A direct message opened for the first time has no message yet: nothing else would list it.
   const queryClient = useQueryClient();
@@ -560,13 +561,7 @@ function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" | "ag
       queryKey: prefixKey(client, { method: "getDms", args: { workspaceId } }),
     });
   }, [openedId, queryClient, client, workspaceId]);
-  useDocumentTitle(
-    opened.isError
-      ? t("dm.failed")
-      : target.kind === "agent"
-        ? directory.agentName(target.agentId)
-        : directory.personName(target.userId),
-  );
+  useDocumentTitle(opened.isError ? t("dm.failed") : directory.personName(target.userId));
   // The unread count is read once, when the conversation opens: it waits for the list that carries it.
   if (opened.isPending || dms.isPending)
     return (
@@ -590,29 +585,4 @@ function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" | "ag
 export function DmPersonScreen() {
   const { userId } = useRouteParams("dmPerson");
   return <DirectScreen key={userId} target={{ kind: "person", userId }} />;
-}
-
-export function DmAgentScreen() {
-  const t = useMessages("chat");
-  const { workspaceId, agentId } = useRouteParams("dmAgent");
-  const { thread } = useSearch(ThreadAddress, NO_THREAD);
-  const go = useGo();
-  // The Principal Agent is talked to in threads of its own place; any other agent keeps its direct message.
-  const principal = useApiQuery("getPrincipalAgent", { workspaceId });
-  const isPrincipal = principal.data?.id === agentId;
-  // Once: on the way out the address changes under this screen, and the thread would be lost.
-  const redirected = useRef(false);
-  useEffect(() => {
-    if (!isPrincipal || redirected.current) return;
-    redirected.current = true;
-    if (thread === undefined) void go("principal", { workspaceId }, { replace: true });
-    else void go("principalThread", { workspaceId, threadId: thread }, { replace: true });
-  }, [isPrincipal, thread, go, workspaceId]);
-  if (principal.isPending || isPrincipal)
-    return (
-      <div className="page" aria-busy="true">
-        <Spinner label={t("dm.starting")} />
-      </div>
-    );
-  return <DirectScreen key={agentId} target={{ kind: "agent", agentId }} />;
 }

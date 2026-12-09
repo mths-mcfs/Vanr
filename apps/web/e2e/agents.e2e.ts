@@ -1,6 +1,6 @@
 // The workspace's Principal Agent end to end, against the real server and its runtime with the fake model: its
-// settings at `/settings/agent` (where the old team's address leads), new instructions tested in the lab, one of its
-// runs turned into a workspace skill, and a new look.
+// settings at `/settings/agent`, new instructions tested in the lab, one of its runs turned into a workspace skill,
+// and a new look.
 import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
@@ -25,9 +25,7 @@ test("an owner finds the Principal Agent in the workspace's settings, with no te
   const member = await seedUser({ joins: { by: owner } });
   const settings = `/workspace/${owner.workspace.id}/settings/agent`;
   await signIn(owner);
-  // The old team's address leads to the workspace's one agent.
-  await page.goto(`/workspace/${owner.workspace.id}/agents`);
-  await expect(page).toHaveURL(new RegExp(`${settings}$`));
+  await page.goto(settings);
   await expect(page.getByRole("main").getByText("@principal")).toBeVisible();
   const tabs = page.getByRole("tablist", { name: t("agents", "profile.tabs") }).getByRole("tab");
   await expect(tabs).toHaveText([

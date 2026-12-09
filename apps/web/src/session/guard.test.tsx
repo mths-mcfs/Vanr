@@ -27,6 +27,8 @@ describe("a protected address without a session", () => {
 
   test.each([
     ["/onboarding", "/login?redirect=%2Fonboarding"],
+    ["/workspace/workspace_birchwood/agent", "/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fagent"],
+    // An old address is kept as it was: it leads on to its new place once the person is in.
     ["/workspace/workspace_birchwood/agents", "/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fagents"],
     [
       "/workspace/workspace_birchwood/settings/members?tab=pending",
@@ -43,6 +45,14 @@ describe("a protected address without a session", () => {
     await signIn(app, "ana@birchwood.example");
     await screen.findByRole("heading", { level: 2, name: "Members" });
     expect(app.address()).toBe("/workspace/workspace_birchwood/settings/members?tab=pending");
+  });
+
+  test("an old address kept through sign-in leads on to its new place", async () => {
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/dm/agent/agt_scout?thread=msg_root",
+    });
+    await signIn(app, "ana@birchwood.example");
+    await waitFor(() => expect(app.address()).toBe("/workspace/workspace_birchwood/agent/msg_root"));
   });
 
   test.each(["https://evil.example/", "//evil.example/", "/\\evil.example", "javascript:alert(1)", "/login"])(
