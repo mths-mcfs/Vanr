@@ -477,22 +477,29 @@ function Loaded({
               icon={<Icon icon={VIEW_ICON[view.type] ?? Table2} size="sm" />}
               aria-label={t("view.switch", { name: named(view) })}
             >
-              {named(view)}
-              <Icon icon={ChevronDown} size="sm" />
+              <span className="bases__switch-label">
+                {named(view)}
+                <Icon icon={ChevronDown} size="sm" />
+              </span>
             </Button>
           </MenuTrigger>
           <MenuContent align="end" className="bases__menu">
             <MenuLabel>{t("view.list")}</MenuLabel>
-            <MenuRadioGroup
-              value={view.id}
-              onValueChange={(id) => {
-                if (checking !== null) check(null);
-                open({ view: id });
-              }}
-            >
+            <MenuRadioGroup value={view.id}>
               {base.views.map((each) => (
-                <MenuRadioItem key={each.id} value={each.id}>
-                  <Icon icon={VIEW_ICON[each.type] ?? Table2} size="sm" /> {named(each)}
+                <MenuRadioItem
+                  key={each.id}
+                  value={each.id}
+                  // Also the open view: choosing it ends a form's look at every row.
+                  onSelect={() => {
+                    if (checking !== null) check(null);
+                    open({ view: each.id });
+                  }}
+                >
+                  <span className="bases__menu-choice">
+                    <Icon icon={VIEW_ICON[each.type] ?? Table2} size="sm" />
+                    {named(each)}
+                  </span>
                 </MenuRadioItem>
               ))}
             </MenuRadioGroup>

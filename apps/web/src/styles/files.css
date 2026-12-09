@@ -660,8 +660,15 @@
     border-radius: var(--vr-radius-2);
   }
 
-  .bases__switch {
+  .bases__switch-label,
+  .bases__menu-choice {
+    display: inline-flex;
+    align-items: center;
     gap: var(--vr-space-1);
+  }
+
+  .bases__menu-choice {
+    gap: var(--vr-space-2);
   }
 
   .bases__search {
@@ -1433,9 +1440,11 @@
     color: var(--vr-fg-muted);
   }
 
+  /* Where a card goes, for the keyboard and the screen reader: a quiet fill, no edge. */
   .bases__card-move {
-    border-color: var(--vr-line-control);
-    font-size: var(--vr-text-sm);
+    background: var(--vr-bg-hover);
+    font-size: 0.8125rem;
+    color: var(--vr-fg-muted);
   }
 
   .bases__new {

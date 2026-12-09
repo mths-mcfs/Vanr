@@ -493,7 +493,8 @@ function PropertiesPanel({
   const t = useMessages("files");
   return (
     <>
-      <Group label={t("property.list")}>
+      {/* The drawer's title already names this group. */}
+      <Group aria-label={t("property.list")}>
         {table.defs.map((def) => (
           <Row
             key={def.id}

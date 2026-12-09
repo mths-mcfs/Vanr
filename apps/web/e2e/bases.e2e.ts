@@ -34,6 +34,24 @@ async function newProperty(
 
 const cell = (t: Text, prop: string, row: string) => t("files", "cell.label", { prop, row });
 
+/** The base's view switch, whatever view is open. */
+const viewSwitch = (page: Page, t: Text) => {
+  const [prefix = ""] = t("files", "view.switch", { name: "\u0000" }).split("\u0000");
+  return page.getByRole("button", { name: new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`) });
+};
+
+/** Makes a new view of a type from the view switch. */
+async function newView(page: Page, t: Text, type: string) {
+  await viewSwitch(page, t).click();
+  await page.getByRole("menuitem", { name: t("files", `view.type.${type}`), exact: true }).click();
+}
+
+/** Chooses an item of the base's "more" menu. */
+async function fromMore(page: Page, t: Text, item: string) {
+  await page.getByRole("button", { name: t("files", "bar.more") }).click();
+  await page.getByRole("menuitem", { name: item, exact: true }).click();
+}
+
 test("bases: a relation links projects to tasks and a rollup adds up their hours", async ({
   page,
   t,
@@ -176,16 +194,11 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
   await expect(
     page.getByRole("button", { name: t("files", "base.rename", { title: "Crates" }) }),
   ).toBeVisible();
-  const newView = async (type: "chart" | "form" | "calendar") => {
-    await page.getByRole("button", { name: t("files", "view.new") }).click();
-    await page.getByRole("button", { name: t("files", `view.type.${type}`), exact: true }).click();
-  };
-
   // 115 crates of pears weigh 230; 114 of figs and the last one, 232.
-  await newView("chart");
+  await newView(page, t, "chart");
   const values = page.getByRole("list", { name: t("files", "chart.values") }).getByRole("listitem");
   await expect(values).toHaveText(["Pears: 115", "Figs: 115"]);
-  await page.getByRole("button", { name: t("files", "panel.chart") }).click();
+  await fromMore(page, t, t("files", "panel.chart"));
   await page
     .getByRole("combobox", { name: t("files", "chart.show") })
     .selectOption({ label: t("files", "chart.agg.sum") });
@@ -194,19 +207,20 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
   await expect(page.locator(".recharts-bar-rectangle")).toHaveCount(2);
   await readsInBothThemes(page, [".bases__chart tspan"]);
 
-  await newView("form");
+  await newView(page, t, "form");
   const form = page.getByRole("form", { name: t("files", "view.type.form") });
   await form.getByRole("textbox", { name: "Name" }).fill("Late crate");
   await form.getByRole("combobox", { name: "Fruit" }).selectOption({ label: "Figs" });
   await form.getByRole("textbox", { name: "Weight" }).fill("1,5");
   await form.getByRole("button", { name: t("files", "form.send") }).click();
   await expect(form.getByRole("status")).toHaveText(t("files", "form.sent"));
-  await page.getByRole("tab", { name: t("files", "view.type.chart"), exact: true }).click();
+  await viewSwitch(page, t).click();
+  await page.getByRole("menuitemradio", { name: t("files", "view.type.chart"), exact: true }).click();
   await page.reload();
   await expect(values).toHaveText([/^Pears: 230$/, /^Figs: 233[.,]5$/]);
 
-  await newView("calendar");
-  await page.getByRole("button", { name: t("files", "panel.calendar"), exact: true }).click();
+  await newView(page, t, "calendar");
+  await fromMore(page, t, t("files", "panel.calendar"));
   await page.getByRole("combobox", { name: t("files", "calendar.end") }).selectOption({ label: "Sold" });
   await page.keyboard.press("Escape");
   const bar = page.getByRole("button", { name: "Last crate" });
@@ -268,7 +282,7 @@ test("bases: 200 rows mount only the ones near the screen, and a draft stays whi
   await expect(title(199)).toBeInViewport();
   expect(await widths()).toEqual(before);
   await expect(title(0)).toHaveCount(0);
-  await expect(page.getByRole("button", { name: t("files", "row.new") })).toBeInViewport();
+  await expect(grid.locator("tbody tr").last()).toBeInViewport();
   await page.keyboard.press("Enter");
   await title(199).fill("Last tree");
   await title(199).press("Enter");
@@ -304,8 +318,7 @@ test("bases: a card changes column and place, by the pointer and by the keyboard
   expect(imported.ok()).toBe(true);
   await signIn(user);
   await page.goto(`/workspace/${user.workspace.id}/bases/${(await imported.json()).id}`);
-  await page.getByRole("button", { name: t("files", "view.new") }).click();
-  await page.getByRole("button", { name: t("files", "view.type.board"), exact: true }).click();
+  await newView(page, t, "board");
   const column = (name: string) => page.getByRole("region", { name, exact: true });
   const cards = (name: string) => column(name).locator(".bases__card-title");
   await expect(cards("Waiting")).toHaveText(["Mix", "Knead", "Proof"]);

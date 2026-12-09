@@ -7,8 +7,16 @@ import { newServer, newTestRuntime, renderApp } from "../../../../test/app.tsx";
 import { AppProviders } from "../../../app/context.tsx";
 import BiQueryPanel from "./BiQueryPanel.tsx";
 import { BI_ROW_CAP } from "./bi-engine.ts";
+import { fromMore } from "./testing.ts";
 
 const W = "/workspace/workspace_birchwood";
+
+/** The menu item of an import is ready again once its file went through. */
+async function expectIdle(app: Awaited<ReturnType<typeof renderApp>>, item: string) {
+  await app.user.click(screen.getByRole("button", { name: "More actions" }));
+  expect((await screen.findByRole("menuitem", { name: item })).hasAttribute("data-disabled")).toBe(false);
+  await app.user.keyboard("{Escape}");
+}
 
 describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
   test("Base toolbar exposes Export XLSX / Import XLSX and uses binary HTTP endpoints (zero base64 JSON)", async () => {
@@ -19,10 +27,10 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
 
-    expect(screen.getByRole("button", { name: "Export CSV" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Export XLSX" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Import CSV" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Import XLSX" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "More actions" }));
+    for (const name of ["Export CSV", "Export XLSX", "Import CSV", "Import XLSX"])
+      expect(await screen.findByRole("menuitem", { name })).toBeDefined();
+    await app.user.keyboard("{Escape}");
 
     const downloadedNames: string[] = [];
     const downloadedBlobs: Blob[] = [];
@@ -36,7 +44,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
       return "blob:fake-xlsx";
     };
     try {
-      await app.user.click(screen.getByRole("button", { name: "Export XLSX" }));
+      await fromMore(app, "Export XLSX");
       await waitFor(() => {
         const exportCall = server.calls.find((c) => c.method === "exportBaseTableXlsx");
         expect(exportCall).toBeDefined();
@@ -110,8 +118,8 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     await waitFor(() => {
       expect(tasks.rows.length).toBe(rowsBefore + 3);
       expect(server.calls.filter((c) => c.method === "getBase").length).toBeGreaterThan(getBaseBeforeRelease);
-      expect(screen.getByRole("button", { name: "Import XLSX" }).hasAttribute("disabled")).toBe(false);
     });
+    await expectIdle(app, "Import XLSX");
     expect(screen.getByText("2 rows added, 0 skipped.")).toBeDefined();
     expect(screen.queryByText("1 rows added, 0 skipped.")).toBeNull();
   });
@@ -151,8 +159,8 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     csvHold.release();
     await waitFor(() => {
       expect(tasks.rows.length).toBe(rowsBefore + 4);
-      expect(screen.getByRole("button", { name: "Import CSV" }).hasAttribute("disabled")).toBe(false);
     });
+    await expectIdle(app, "Import CSV");
     await screen.findByText("3 rows added, 0 skipped.");
     expect(screen.queryByText("1 rows added, 0 skipped.")).toBeNull();
   });
@@ -160,7 +168,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
   test("Bases screen Import XLSX uploads raw binary File via importBaseXlsx (zero base64 JSON)", async () => {
     const server = newServer();
     const app = await renderApp({ path: `${W}/bases`, signedInAs: "usr_ana", server });
-    await screen.findByRole("button", { name: "Import XLSX" });
+    await screen.findByRole("list", { name: "Bases" });
 
     const input = screen.getByTestId("bases-import-xlsx") as HTMLInputElement;
     const file = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "Revenue Q1.xlsx", {
@@ -198,7 +206,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
 
-    await app.user.click(screen.getByRole("button", { name: "Analytics (BI)" }));
+    await fromMore(app, "Analytics (BI)");
     const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
 
     // Explicit partial-result banner and badge appear when server total exceeds BI_ROW_CAP
@@ -249,7 +257,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
 
-    await app.user.click(screen.getByRole("button", { name: "Analytics (BI)" }));
+    await fromMore(app, "Analytics (BI)");
     const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
     await within(dialog).findByRole("table");
 
@@ -371,7 +379,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
 
-    await app.user.click(screen.getByRole("button", { name: "Analytics (BI)" }));
+    await fromMore(app, "Analytics (BI)");
     const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
     await within(dialog).findByRole("table");
 
