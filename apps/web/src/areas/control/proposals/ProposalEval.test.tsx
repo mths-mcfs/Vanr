@@ -1,5 +1,5 @@
 // The test cases in the group of a pending change to Scout's instructions, against the fake server: nothing to
-// compare without cases, a run read again every 1.5 s until it ends, a run that can't start, and the cases that
+// no section without cases, a run read again every 1.5 s until it ends, a run that can't start, and the cases that
 // got worse listed first.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
@@ -22,12 +22,12 @@ const testCase = (id: string, input: string): AgentTestCase => ({
 const side = (pass: boolean, text: string) => ({ pass, text, failed: pass ? [] : ["include:9 to 18"] });
 
 describe("the test cases of an instructions proposal", () => {
-  test("an agent without test cases has nothing to compare", async () => {
-    await renderApp({ path: PATH, signedInAs: "usr_ana" });
+  test("an agent without test cases shows no test-case section", async () => {
+    const server = newServer();
+    await renderApp({ path: PATH, server, signedInAs: "usr_ana" });
     const tone = await card();
-    expect(
-      await within(tone).findByText("This agent has no test cases, so there is nothing to compare."),
-    ).toBeDefined();
+    await waitFor(() => expect(server.calls.some((call) => call.method === "listAgentTestCases")).toBe(true));
+    expect(within(tone).queryByRole("region", { name: "Test cases" }) === null).toBe(true);
     expect(within(tone).queryByRole("button", { name: /Run/ }) === null).toBe(true);
   });
 

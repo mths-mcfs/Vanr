@@ -206,7 +206,6 @@ export default {
   "toast.redone": "A mudança voltou.",
 
   "eval.title": "Casos de teste",
-  "eval.noCases": "Este agente não tem casos de teste, então não há o que comparar.",
   "eval.run": { one: "Rodar {count} caso de teste", other: "Rodar {count} casos de teste" },
   "eval.rerun": "Rodar de novo",
   "eval.running": "Rodando {done} de {total}",

@@ -312,7 +312,12 @@ export function ApprovalCard({
       {deciding && approval.rememberLabel !== null && (
         <SwitchRow
           title={t("remember.label")}
-          detail={ruleText(approval.tool, approval.rememberLabel, lookup)}
+          // The rule's scope, unless it is just what the title already names.
+          detail={
+            title.includes(approval.rememberLabel)
+              ? undefined
+              : ruleText(approval.tool, approval.rememberLabel, lookup)
+          }
           checked={remembering}
           disabled={busy}
           onCheckedChange={(next) => setRemember(next ? approval.rememberLabel : null)}

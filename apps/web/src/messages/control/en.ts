@@ -205,7 +205,6 @@ export default {
   "toast.redone": "The change is back.",
 
   "eval.title": "Test cases",
-  "eval.noCases": "This agent has no test cases, so there is nothing to compare.",
   "eval.run": { one: "Run {count} test case", other: "Run {count} test cases" },
   "eval.rerun": "Run again",
   "eval.running": "Running {done} of {total}",

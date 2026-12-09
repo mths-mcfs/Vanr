@@ -32,7 +32,8 @@ describe("the approvals page", () => {
     expect(within(post).getByRole("button", { name: "Approve sending" })).toBeDefined();
     expect(within(post).getByRole("button", { name: "Refuse" })).toBeDefined();
     expect(within(post).getByRole("switch", { name: "Always allow for 30 days" })).toBeDefined();
-    expect(within(post).getByText("Posts in #print-queue")).toBeDefined();
+    // The rule covers exactly the channel the title names, so it does not say it again.
+    expect(absent(within(post).queryByText("Posts in #print-queue"))).toBe(true);
 
     // Tally is Jonas's: Ana sees it, the misleading link and that Jonas decides.
     const mail = await card("Email the October invoices");
