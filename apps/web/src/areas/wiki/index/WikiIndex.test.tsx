@@ -302,9 +302,11 @@ describe("the wiki index", () => {
     await app.user.click(within(dialog).getByRole("switch", { name: "Connected" }));
     await waitFor(() => expect(app.server.wiki.gitConfigs.size).toBe(0));
     expect(await within(dialog).findByText("Not connected")).toBeDefined();
-    expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
     await app.user.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(app.address()).toBe(PATH));
+    // The open dialog hides the index from assistive tech; once it closes, the index's heading is back.
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Wiki Git sync" }) === null).toBe(true));
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
   });
 
   test("only an admin is offered the Git sync, even at its address", async () => {
