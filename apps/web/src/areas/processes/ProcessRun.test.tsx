@@ -122,13 +122,13 @@ describe("a process run", () => {
     await app.user.click(group.getByRole("button", { name: "Approve" }));
     expect(await screen.findByText("Answer sent: the run goes on")).toBeDefined();
     expect(decision.resolved).toEqual([{ choice: "approve" }]);
-    await waitFor(() => expect(group.queryByRole("button", { name: "Approve" })).toBeNull());
+    await waitFor(() => expect(group.queryByRole("button", { name: "Approve" }) === null).toBe(true));
     expect(group.getByText("Answered")).toBeDefined();
   });
 
   test("a run that has not ended is canceled from the more menu, after asking", async () => {
     const { app, fake } = await openRun(waitingRun);
-    expect(screen.queryByRole("button", { name: "Run again" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run again" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "More" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Cancel run" }));
     const confirm = within(await screen.findByRole("alertdialog", { name: "Cancel this run?" }));
@@ -192,7 +192,7 @@ describe("a process run", () => {
     const row = await screen.findByRole("button", { name: /Mark it paid/ });
     expect(within(row).getByText("The column Paid is read-only")).toBeDefined();
     // The step carries the run's error: it is not said twice.
-    expect(screen.queryByText("Why it failed")).toBeNull();
+    expect(screen.queryByText("Why it failed") === null).toBe(true);
     await app.user.click(row);
     const drawer = within(await screen.findByRole("dialog", { name: "What Mark it paid did" }));
     expect(drawer.getByText("The column Paid is read-only")).toBeDefined();
@@ -246,7 +246,7 @@ describe("a process run", () => {
     expect(would.getByText("Mark it paid")).toBeDefined();
     expect(would.getByText("base_row.update · K1")).toBeDefined();
     expect(would.getByText("Allowed")).toBeDefined();
-    expect(screen.queryByRole("list", { name: "What it produced" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "What it produced" }) === null).toBe(true);
   });
 
   test("a run started from the editor opens its page, and the history lists it", async () => {
@@ -287,11 +287,11 @@ describe("a process run", () => {
   test("a plain member of the sector follows a run but cannot act on it", async () => {
     const { app } = await openRun(waitingRun, "run_1", "usr_iris");
     await screen.findByRole("heading", { level: 3, name: "Pay US$ 4,280 to Acme Print" });
-    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Resume run" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Run again" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Resume run" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Run again" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "More" }));
     expect(await screen.findByRole("menuitem", { name: "Log" })).toBeDefined();
-    expect(screen.queryByRole("menuitem", { name: "Cancel run" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Cancel run" }) === null).toBe(true);
   });
 });

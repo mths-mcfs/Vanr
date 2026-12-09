@@ -85,6 +85,8 @@ function RunView({ workspaceId, processId, runId }: Ids) {
   if (run === undefined)
     return (
       <Screen width="narrow" className="process-run">
+        {/* The screen's subject could not be read: its heading names the run, for the outline. */}
+        <h1 className="vr-visually-hidden">{t("run.name", { id: runId })}</h1>
         <ScreenError
           title={t("run.failed")}
           error={query.error}
