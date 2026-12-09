@@ -80,16 +80,40 @@ export function useWhere(workspaceId: string): (channelId: string) => Where {
   }, [channels.data, sectors.data, t]);
 }
 
-/** An assignment's state as the value of its row: "waits for you" in the decision tone, else its status. */
-export function useStateValue(): (
-  assignment: Pick<Assignment, "status">,
-  waits: boolean,
-) => { value: string; valueTone: RowValueTone } {
+/** An assignment's own state, in words: not started, working, paused, done... */
+export function useStatus(): (assignment: Pick<Assignment, "status">) => string {
   const t = useMessages("work");
-  return (assignment, waits) =>
-    waits && !isClosedAssignment(assignment)
-      ? { value: t("asg.state.waits"), valueTone: "decision" }
-      : { value: t(`asg.status.${assignment.status}`), valueTone: "muted" };
+  return (assignment) => t(`asg.status.${assignment.status}`);
+}
+
+const WAIT_KINDS = ["decisions", "submissions", "reviews", "commands", "joinRequests"] as const;
+
+/**
+ * What waits on this person in an assignment the server lists as waiting on them: the kind with a count first
+ * ("1 decision and 2 more"), or why it stopped (a cost limit, a stuck step), which has no count. The counts follow
+ * pendingOf: the joining requests for who manages it, the rest for who may act.
+ */
+export function useWaitsOn(): (
+  assignment: Pick<Assignment, "pending" | "actionable" | "manageable" | "waitReason">,
+) => string {
+  const t = useMessages("work");
+  return (assignment) => {
+    const counted = WAIT_KINDS.map((kind) => ({
+      kind,
+      count: (kind === "joinRequests" ? assignment.manageable : assignment.actionable)
+        ? assignment.pending[kind]
+        : 0,
+    })).filter((each) => each.count > 0);
+    const [first, ...rest] = counted;
+    if (first === undefined) {
+      if (assignment.waitReason === "ceiling") return t("asg.waits.ceiling");
+      if (assignment.waitReason === "stuck") return t("asg.waits.stuck");
+      return t("asg.state.waits");
+    }
+    const lead = t(`asg.waits.${first.kind}`, { count: first.count });
+    const more = rest.reduce((sum, each) => sum + each.count, 0);
+    return more === 0 ? lead : t("asg.waits.more", { first: lead, count: more });
+  };
 }
 
 /** A step's state as the value of its row: the verifier's verdict once it gave one, else its status. */

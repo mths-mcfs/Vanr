@@ -168,7 +168,7 @@ describe("who sees an assignment and what waits on them", () => {
     // in their "Waiting for you" group.
     const waiting = within(await screen.findByRole("list", { name: "Waiting for you" }));
     const row = waiting.getByRole("link", { name: /Restock the paper room/ });
-    expect(within(row).getByText("waits for you")).toBeDefined();
+    expect(within(row).getByText("1 request to join")).toBeDefined();
     await app.user.click(row);
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
     await app.user.click(panel.getByRole("button", { name: "People" }));
@@ -195,7 +195,7 @@ describe("who sees an assignment and what waits on them", () => {
     await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     const running = within(await screen.findByRole("list", { name: "Running" }));
     expect(running.getByRole("link", { name: /Restock the paper room/ })).toBeDefined();
-    expect(screen.queryByText("waits for you") === null).toBe(true);
+    expect(screen.queryByRole("list", { name: "Waiting for you" }) === null).toBe(true);
   });
 
   test("the waiting list follows the server: not a provisional decision, requests for who decides and manages, a cost pause for the owner, a stuck step for whoever decides", async () => {
@@ -436,7 +436,7 @@ describe("the cards and the people of an assignment", () => {
     const drop = (await panel.findByRole("button", { name: "Stop allowing" })) as HTMLButtonElement;
     await app.user.click(drop);
     expect(drop.disabled).toBe(true);
-    const resume = panel.getByRole("switch", { name: "Resume interrupted jobs on their own" });
+    const resume = panel.getByRole("switch", { name: "Resume interrupted runs on their own" });
     await app.user.click(resume);
     expect(resume.hasAttribute("disabled")).toBe(true);
     for (const each of held) each.release();

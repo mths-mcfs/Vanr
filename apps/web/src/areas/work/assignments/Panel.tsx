@@ -36,7 +36,7 @@ import {
   CLOSE_NOTE_MAX,
   isClosedAssignment,
   pendingOf,
-  useStateValue,
+  useStatus,
   useWhere,
 } from "./shared.tsx";
 
@@ -208,7 +208,7 @@ function Identity({
   const ago = useRelativeTime();
   const outcome = useOutcome();
   const where = useWhere(workspaceId)(assignment.channelId);
-  const state = useStateValue();
+  const status = useStatus();
   const act = useApiMutation("runActionOnAssignment", {
     invalidates: () => assignmentKeys(workspaceId, assignment.id),
     onError: (error) => outcome.failed(error),
@@ -242,7 +242,8 @@ function Identity({
             when: ago(assignment.createdAt),
             where: where.label,
           })}
-          {...state(assignment, waiting > 0)}
+          // What waits on the person says so on its own group below: here, the assignment's own state.
+          value={status(assignment)}
         />
         {assignment.role !== null && (
           <Row kind="property" title={t("asg.role")} value={t(`asg.role.${assignment.role}`)} />

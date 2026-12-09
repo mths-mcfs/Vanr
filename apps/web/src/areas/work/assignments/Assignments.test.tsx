@@ -20,7 +20,8 @@ describe("the assignments", () => {
     const waiting = await group("Waiting for you");
     const paper = waiting.getByRole("link", { name: /Restock the paper room/ });
     expect(within(paper).getByText("#general")).toBeDefined();
-    expect(within(paper).getByText("waits for you")).toBeDefined();
+    // The group says it waits; the row says what waits.
+    expect(within(paper).getByText("1 decision and 2 more")).toBeDefined();
     // Nothing is running apart from it, and no agent is named on the row: the workspace has one.
     expect(screen.queryByRole("list", { name: "Running" }) === null).toBe(true);
     expect(within(paper).queryByText("Scout") === null).toBe(true);
@@ -118,7 +119,11 @@ describe("an assignment's page", () => {
     await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = await panelOf();
     expect(panel.getByRole("heading", { level: 1, name: "Restock the paper room" })).toBeDefined();
-    expect((await identityOf()).getByText("waits for you")).toBeDefined();
+    // The identity says the assignment's own state; what waits says so on its own groups below.
+    expect((await identityOf()).getByText("working")).toBeDefined();
+    expect(
+      within(await panel.findByRole("article", { name: "Decision" })).getByText("waits for you"),
+    ).toBeDefined();
     expect(panel.getByText("Every printer has a week of paper.")).toBeDefined();
     expect(
       within(panel.getByRole("region", { name: "What it produced" })).getByText(/Six printers/),
@@ -136,14 +141,14 @@ describe("an assignment's page", () => {
   test("pause, resume and close it as done, with a warning for the running job", async () => {
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana" });
     const panel = await panelOf();
-    expect(panel.getByText("1 job")).toBeDefined();
+    expect(panel.getByText("1 run")).toBeDefined();
     await app.user.click(panel.getByRole("button", { name: "Pause" }));
     await waitFor(() => expect(panel.getByRole("button", { name: "Resume" })).toBeDefined());
     await app.user.click(panel.getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(panel.getByRole("button", { name: "Pause" })).toBeDefined());
     await app.user.click(panel.getByRole("button", { name: "Close" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Close the assignment" }));
-    expect(dialog.getByText("1 job is still running: closing stops it.")).toBeDefined();
+    expect(dialog.getByText("1 run is still going: closing stops it.")).toBeDefined();
     await app.user.click(dialog.getByRole("button", { name: "Close assignment" }));
     expect(await screen.findByText("Assignment closed")).toBeDefined();
     await waitFor(() => expect(panel.getByText("done")).toBeDefined());
@@ -298,7 +303,7 @@ describe("an assignment's page", () => {
     await app.user.click(panel.getByRole("button", { name: "Save limits" }));
     await waitFor(() => expect(app.server.assignments.assignments[0]?.limits.steps).toBe(40));
     expect(app.server.assignments.assignments[0]?.limits.dollars).toBe(1.5);
-    await app.user.click(panel.getByRole("switch", { name: "Resume interrupted jobs on their own" }));
+    await app.user.click(panel.getByRole("switch", { name: "Resume interrupted runs on their own" }));
     await waitFor(() => expect(app.server.assignments.assignments[0]?.resumeJobs).toBe(true));
   });
 
@@ -350,7 +355,7 @@ describe("an assignment's states, as each person sees them", () => {
     // She decides but doesn't manage it: the server doesn't even count the requests for her.
     const running = await group("Running");
     expect(running.getByRole("link", { name: /Restock the paper room/ })).toBeDefined();
-    expect(screen.queryByText("waits for you") === null).toBe(true);
+    expect(screen.queryByRole("list", { name: "Waiting for you" }) === null).toBe(true);
   });
 
   test("a request to take part waits on an admin who decides: they may let people in", async () => {
@@ -368,7 +373,7 @@ describe("an assignment's states, as each person sees them", () => {
     await renderApp({ path: LIST, signedInAs: "usr_jonas", server });
     const waiting = await group("Waiting for you");
     expect(
-      within(waiting.getByRole("link", { name: /Restock the paper room/ })).getByText("waits for you"),
+      within(waiting.getByRole("link", { name: /Restock the paper room/ })).getByText("1 request to join"),
     ).toBeDefined();
   });
 
@@ -382,7 +387,7 @@ describe("an assignment's states, as each person sees them", () => {
     await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_iris", server });
     const panel = await panelOf();
     expect(panel.queryByText("Open items") === null).toBe(true);
-    expect((await identityOf()).queryByText("waits for you") === null).toBe(true);
+    expect((await identityOf()).getByText("working")).toBeDefined();
   });
 
   test("a public channel the person isn't in can hold a new assignment, and the form says it adds them", async () => {

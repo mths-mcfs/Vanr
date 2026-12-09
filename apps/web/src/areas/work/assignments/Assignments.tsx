@@ -12,7 +12,7 @@ import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/scree
 import { useMessages } from "../../../i18n/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { NewAssignmentDialog } from "./NewAssignment.tsx";
-import { useStateValue, useWhere, type Where } from "./shared.tsx";
+import { useStatus, useWaitsOn, useWhere, type Where } from "./shared.tsx";
 
 const SEARCH_PAUSE_MS = 250;
 
@@ -178,12 +178,16 @@ function AssignmentRow({
   where: Where;
   waits: boolean;
 }) {
-  const state = useStateValue();
+  const status = useStatus();
+  const waitsOn = useWaitsOn();
   return (
     <Row
       title={assignment.title}
       detail={where.label}
-      {...state(assignment, waits)}
+      // Under "Waiting for you" the value says what waits, not again that something does.
+      {...(waits
+        ? { value: waitsOn(assignment), valueTone: "decision" as const }
+        : { value: status(assignment) })}
       link={<AppLink route="assignment" params={{ workspaceId, assignmentId: assignment.id }} />}
     />
   );
