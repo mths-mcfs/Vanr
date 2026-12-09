@@ -296,7 +296,7 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
           input: { leadId: "L-1" },
           mode: "live",
           dedupeKey: `coordinator:${w.beto.user.id}:live:lead-L-1`,
-          startedBy: { type: "agent", id: w.lia.id },
+          startedBy: { type: "person", id: w.beto.user.id },
           trigger: "coordinator",
           authorize: { userId: w.beto.user.id },
         },
