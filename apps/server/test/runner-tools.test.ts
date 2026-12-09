@@ -15,7 +15,7 @@ import { environmentToolsFor } from "../src/runners/agent-tools";
 import type { ApprovalOutcome, ApprovalRequest, ToolContext } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { pairFake, requests } from "./fake-runner";
-import { body, SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { passThroughSandbox, seedAgent, toolRun } from "./tool-run";

@@ -11,12 +11,12 @@ import { RunnerClient } from "@vanr/runner/client";
 import { executorCommand } from "@vanr/runner/jobs";
 import { type DeviceStart, pair } from "@vanr/runner/pair";
 import { type CommandSandbox, sandboxOff } from "@vanr/runner/sandbox";
-import { asc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
 import { startJob } from "../src/runners/jobs";
 import type { ApprovalOutcome, ApprovalRequest } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
-import { body, SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
