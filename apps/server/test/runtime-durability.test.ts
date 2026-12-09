@@ -13,6 +13,7 @@ import { fakeProvider } from "@vanr/engine/models/fake";
 import { ModelError, type ModelProvider, type ModelRequest } from "@vanr/engine/models/types";
 import { and, eq, inArray } from "drizzle-orm";
 import { channelInWorkspace } from "../src/channels";
+import { archiveAgent } from "../src/control";
 import { replaceGrants } from "../src/integrations/access";
 import { postMessage } from "../src/messages";
 import { RunnerCallError } from "../src/runners/hub";
@@ -719,7 +720,14 @@ describe("one conversation, one admission", () => {
       const { ana, workspaceId, lia } = await dmTeam(server);
       const issue = (await call(ana, "POST", `${ws(workspaceId)}/issues`, { title: "archived meanwhile" }))
         .body;
-      const archive = () => call(ana, "DELETE", `${ws(workspaceId)}/agents/${lia.id}`).then(() => {});
+      // The Principal Agent isn't archived by route: archived in place, then closed as the archive closes it.
+      const archive = async () => {
+        await server.deps.db
+          .update(schema.agents)
+          .set({ archivedAt: new Date(), isPrimary: false })
+          .where(eq(schema.agents.id, lia.id));
+        await archiveAgent(server.deps, workspaceId, lia.id, ana.user.id);
+      };
       await delegateHeld(server, ana, `${ws(workspaceId)}/issues/${issue.id}`, lia.id, archive);
       await settle(server);
       expect(["error", "canceled"]).toContain((await sessionsOf(server, issue.id))[0]?.state ?? "");

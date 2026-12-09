@@ -131,12 +131,9 @@ describe("posting", () => {
     "@handles become mentions of the workspace's agents and members, never of the author or of an archived agent",
     async () => {
       const { workspaceId, general, ana, beto } = await team();
+      // Old was the workspace's agent before Lia took over: archived.
+      await seedAgent(workspaceId, ana, `old${n}`);
       const lia = await seedAgent(workspaceId, ana, `lia${n}`);
-      const old = await seedAgent(workspaceId, ana, `old${n}`);
-      await server.deps.db
-        .update(schema.agents)
-        .set({ archivedAt: new Date() })
-        .where(eq(schema.agents.id, old));
       const [handles] = await server.deps.db
         .select({ handle: schema.members.handle })
         .from(schema.members)
