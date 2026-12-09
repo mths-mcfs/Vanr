@@ -149,7 +149,7 @@ describe("the wiki index", () => {
     picker.addEventListener("click", () => {
       asked = true;
     });
-    await openMenu(app, "Import notes or a vault…");
+    await openMenu(app, "Import notes…");
     await waitFor(() => expect(asked).toBe(true));
   });
 

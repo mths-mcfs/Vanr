@@ -45,7 +45,8 @@
     justify-content: flex-start;
   }
 
-  .wiki-index > .vr-callout {
+  .wiki-index > .vr-callout,
+  .wiki-index__bar + .vr-group {
     margin-top: var(--vr-space-6);
   }
 
@@ -1705,6 +1706,11 @@
     flex-direction: column;
     gap: var(--vr-space-4);
     padding: 1.125rem;
+  }
+
+  /* The fields sit in the sheet's color, so they show on the raised group around them. */
+  .wiki-git__form .vr-control {
+    background-color: var(--vr-bg-canvas);
   }
 
   .wiki-git__pair {

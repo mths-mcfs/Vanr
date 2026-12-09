@@ -164,7 +164,7 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
         />
         {cfg.configured && draft === null && (
           <>
-            <Row kind="property" title={t("git.baseDir")} value={cfg.baseDir || t("git.repoRoot")} />
+            <Row kind="property" title={t("git.folder")} value={cfg.baseDir || t("git.repoRoot")} />
             <Row kind="property" title={t("git.username")} value={cfg.username ?? t("git.none")} />
             <Row
               kind="property"
