@@ -833,6 +833,7 @@ export class AgentRuntime implements RuntimePort {
       messageChanged: bind("messageChanged"),
       steerNow: bind("steerNow"),
       providerForWorkspace: bind("providerForWorkspace"),
+      providerForSector: bind("providerForSector"),
       isBusy: bind("isBusy"),
       busyAgents: bind("busyAgents"),
       awaitsApproval: bind("awaitsApproval"),
@@ -994,16 +995,11 @@ export class AgentRuntime implements RuntimePort {
     if (!sector || sector.archivedAt)
       return { ok: false, code: "failed", error: "This sector is gone or archived" };
     const profile = sector.executionProfile;
-    const credentialId = profile.credentialId ?? null;
-    if (credentialId !== null && !(await sectorUses(db, sector, "credential", credentialId)))
-      return {
-        ok: false,
-        code: "failed",
-        error: `${sector.name} is not granted the credential its execution profile names`,
-      };
-    const model = input.model ?? profile.model ?? DEFAULT_MODEL;
-    const provider = await this.opts.providerFor({ workspaceId: sector.workspaceId, credentialId, model });
+    // A named model goes out as is (the provider must run it); with none named, the provider's own fast model.
+    const requested = input.model ?? profile.model ?? null;
+    const provider = await this.sectorProvider(sector, requested);
     if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
+    const model = requested ?? utilityModel(provider.kind, DEFAULT_MODEL);
     const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
     const held = await this.reserveCall({
       agent: null,
@@ -1101,6 +1097,35 @@ export class AgentRuntime implements RuntimePort {
   /** The workspace's provider (its primary credential or the platform's), to ask before the agent exists. */
   providerForWorkspace(workspaceId: string): Promise<ModelProvider | ProviderUnavailable> {
     return this.opts.providerFor({ workspaceId, credentialId: null });
+  }
+
+  /**
+   * The provider a sector's own calls run on: its execution profile's credential, else the workspace's primary one or
+   * the platform's, checked against `model` when one is named. An archived sector, or a credential the sector no longer
+   * holds a live grant on, gives none (fail closed): it never falls back to another key.
+   */
+  async providerForSector(
+    workspaceId: string,
+    sectorId: string,
+    model: string | null,
+  ): Promise<ModelProvider | { error: string }> {
+    const sector = await sectorIn(this.deps.db, workspaceId, sectorId);
+    if (!sector || sector.archivedAt) return { error: "This sector is gone or archived" };
+    return this.sectorProvider(sector, model);
+  }
+
+  private async sectorProvider(
+    sector: NonNullable<Awaited<ReturnType<typeof sectorIn>>>,
+    model: string | null,
+  ): Promise<ModelProvider | { error: string }> {
+    const credentialId = sector.executionProfile.credentialId ?? null;
+    if (credentialId !== null && !(await sectorUses(this.deps.db, sector, "credential", credentialId)))
+      return { error: `${sector.name} is not granted the credential its execution profile names` };
+    return this.opts.providerFor({
+      workspaceId: sector.workspaceId,
+      credentialId,
+      ...(model === null ? {} : { model }),
+    });
   }
 
   isBusy(agentId: string): boolean {

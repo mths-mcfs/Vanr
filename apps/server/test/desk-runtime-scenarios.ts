@@ -47,7 +47,7 @@ interface WorldOptions {
   deskConfig?: Record<string, unknown>;
 }
 
-/** A workspace with a sector, an agent and an auto-replying UAZAPI bridge bound to the sector. */
+/** A workspace with a sector, an agent and an auto-replying UAZAPI bridge bound to the sector, with no agent on it. */
 export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts: WorldOptions = {}) {
   const n = ++seq;
   const tag = `w${n}x${Date.now().toString(36)}`;
@@ -73,7 +73,6 @@ export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts
     label: "Desk",
     baseUrl: "https://uaz.example",
     apiToken: `uaz-tok-${tag}`,
-    agentId: agent.id,
     autoReplyEnabled: true,
     allowlist: [PHONE],
     ...(opts.bound === false ? {} : { sectorId }),
@@ -126,6 +125,9 @@ export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts
         .from(schema.externalBridges)
         .where(eq(schema.externalBridges.id, bridgeId))
     )[0];
+  /** Seats a person in the bridge's sector (a plain member is outside it until then). */
+  const joinSector = (who: { user: { id: string } }) =>
+    server.deps.db.insert(schema.sectorMembers).values({ workspaceId, sectorId, userId: who.user.id });
   return {
     tag,
     admin,
@@ -142,6 +144,7 @@ export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts
     asked,
     patch,
     bridgeRow,
+    joinSector,
   };
 }
 type World = Awaited<ReturnType<typeof deskWorld>>;
@@ -183,13 +186,12 @@ export async function rawConversation(server: RunningServer, world: World, bodie
     epoch: b.destinationEpoch,
     sectorId: world.sectorId,
     conversationId: cid,
-    agentId: world.agent.id,
   };
   return {
     cid,
     rows,
     snap,
-    out: { agent: { id: world.agent.id, name: "Desk" }, target: PHONE, isGroup: false },
+    out: { sectorName: "Sales", target: PHONE, isGroup: false },
   };
 }
 
@@ -402,7 +404,7 @@ export function registerDeskScenarios(
 
   describe("binding rules", () => {
     test(
-      "an unbound bridge never auto-replies, while operator replies, retries, notes and drafts still work (P4)",
+      "an unbound bridge never auto-replies and drafts only once bound, while operator replies, retries and notes still work (P4)",
       async () => {
         const { server, model } = get();
         const world = await deskWorld(server, model, { bound: false });
@@ -431,11 +433,18 @@ export function registerDeskScenarios(
         expect(
           (await call(world.member, "POST", `${conv}/messages/${sent.body.message.id}/retry`)).status,
         ).toBe(200);
+        await world.joinSector(world.member);
+        // No sector, no one to draft for it: the operator is told to bind one first.
+        const unbound = await call(world.member, "POST", `${conv}/draft`, {
+          instruction: "[[reply:Draft text]]",
+        });
+        expect([unbound.status, unbound.body.error?.params?.field]).toEqual([400, "sectorId"]);
+        expect((await world.patch({ sectorId: world.sectorId })).status).toBe(200);
         const draft = await call(world.member, "POST", `${conv}/draft`, {
           instruction: "[[reply:Draft text]]",
         });
         expect(draft.status).toBe(200);
-        expect(draft.body.draft?.text).toBeTruthy();
+        expect(draft.body.draft).toMatchObject({ agentId: null, text: expect.any(String) });
       },
       SERVER_TEST_MS,
     );
@@ -685,7 +694,6 @@ export function registerDeskScenarios(
           epoch: b.destinationEpoch,
           sectorId: world.sectorId,
           conversationId: "ecv_none",
-          agentId: world.agent.id,
         };
         const search = () => deskCatalogSearch(server.deps, snap, { query: "Pizza", limit: 10 }, signal());
 
@@ -873,7 +881,6 @@ export function registerDeskScenarios(
           epoch: b.destinationEpoch,
           sectorId: world.sectorId,
           conversationId: "ecv_none",
-          agentId: world.agent.id,
         };
         const check = () =>
           deskCalendarCheck(server.deps, snap, { from: D, to: D, durationMinutes: 30 }, signal());
@@ -1082,7 +1089,6 @@ export function registerDeskScenarios(
           epoch: b.destinationEpoch,
           sectorId: world.sectorId,
           conversationId: "ecv_none",
-          agentId: world.agent.id,
         };
         const search = (query: string) =>
           deskCatalogSearch(server.deps, snap, { query, limit: 10 }, signal());

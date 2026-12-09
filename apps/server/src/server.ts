@@ -1,7 +1,6 @@
 import { join } from "node:path";
 import { diskBlobs, memoryBlobs } from "@vanr/engine/blobs";
 import { openDb, schema } from "@vanr/engine/db";
-import { DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
 import type { PiProviderKind } from "@vanr/engine/models/pi-provider";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider } from "@vanr/engine/models/types";
@@ -538,23 +537,9 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   for (const sub of serverSubscribers(deps, motor)) bus.subscribe(sub);
   undo.push(() => bus.stop());
   bus.start();
-  // The desk's customer turns: the sector's FAQ package, its budget and the workspace's model (the injected one in
-  //    tests). Its stop aborts the turns in flight before the bus and the motor stop.
-  bindDeskRuntime(deps, {
-    faq: faqCompiler(deps),
-    sectorBudget: budget,
-    model: {
-      async resolve({ workspaceId }) {
-        const provider = await providerFor({ workspaceId, credentialId: null });
-        if ("error" in provider) return { error: provider.error };
-        return {
-          provider,
-          model: utilityModel(provider.kind, DEFAULT_MODEL),
-          test: provider.kind === "fake",
-        };
-      },
-    },
-  });
+  // The desk's customer turns: the sector's FAQ package and its budget; the model comes from the sector through the
+  //    runtime (the injected provider in tests). Its stop aborts the turns in flight before the bus and the motor stop.
+  bindDeskRuntime(deps, { faq: faqCompiler(deps), sectorBudget: budget });
   undo.push(async () => {
     await stopDeskRuntime(deps);
     bindDeskRuntime(deps, null);

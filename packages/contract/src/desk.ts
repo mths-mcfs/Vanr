@@ -278,7 +278,8 @@ export interface CreateDeskDraftInput {
 
 export interface DeskDraftResult {
   text: string;
-  agentId: string;
+  /** Null: the bridge's sector drafted it, with no agent. */
+  agentId: string | null;
   runId: string;
   note?: DeskMessage;
 }

@@ -3,11 +3,13 @@
 //
 // - `desk.handoff_requested` queues a `desk_handoff` decision in the conversation's sector: one open item per bridge,
 //   conversation and sector (`fromDeskHandoff`'s key), and none twice for the same event.
+// - `desk.knowledge_gap` queues a `knowledge_gap` decision in the conversation's sector: the customer asked what the
+//   sector's FAQ does not answer, and a person writes the answer. One item per event, never twice for it.
 // - `desk.process_requested` starts the bridge's intake process with `trigger: "desk"`, once per event (the run's
 //   dedupe key), and only while the bridge is still on, bound to that sector and process, and allowed the tool.
-// Both events are untrusted (flag A: the customer's words reach them through the model), and both come only from the
-// runtime (`source` `desk:<bridgeId>`, no actor). Neither does what the customer wrote: the decision waits for a
-// person, and the run reads its provenance back from its trigger.
+// All are untrusted (flag A: the customer's words reach them through the model), and all come only from the runtime
+// (`source` `desk:<bridgeId>`, no actor). None does what the customer wrote: a decision waits for a person, and the
+// run reads its provenance back from its trigger.
 import {
   can,
   type DeskConversationRuntime,
@@ -17,7 +19,7 @@ import {
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, inArray, isNull, ne, or, type SQL, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { fromDeskHandoff } from "./decisions/projectors";
+import { type DecisionInput, fromDeskHandoff, fromKnowledgeGap } from "./decisions/projectors";
 import { enqueueDecision } from "./decisions/service";
 import type { BusEvent, Subscriber } from "./events/bus";
 import { notFound } from "./http";
@@ -43,20 +45,22 @@ const {
 
 export const DESK_HANDOFF_REQUESTED = "desk.handoff_requested";
 export const DESK_PROCESS_REQUESTED = "desk.process_requested";
+export const DESK_KNOWLEDGE_GAP = "desk.knowledge_gap";
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() !== "" ? v : null);
 const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 
-/** Acts on the runtime's handoffs and process requests. */
+/** Acts on the runtime's handoffs, knowledge gaps and process requests. */
 export function deskOutcomes(deps: AppDeps, launcher: ProcessLaunchPort): Subscriber {
   return {
     name: "desk.outcomes",
-    types: [DESK_HANDOFF_REQUESTED, DESK_PROCESS_REQUESTED],
+    types: [DESK_HANDOFF_REQUESTED, DESK_KNOWLEDGE_GAP, DESK_PROCESS_REQUESTED],
     untrusted: true,
     async handle(event) {
       const conv = await runtimeConversation(deps.db, event);
       if (!conv) return;
       if (event.type === DESK_HANDOFF_REQUESTED) await queueHandoff(deps, event, conv);
+      else if (event.type === DESK_KNOWLEDGE_GAP) await queueGap(deps, event, conv);
       else await startIntake(deps, launcher, event, conv);
     },
   };
@@ -94,40 +98,67 @@ async function runtimeConversation(db: Db, event: BusEvent): Promise<Conv | null
   return conv ?? null;
 }
 
-async function queueHandoff(deps: AppDeps, event: BusEvent, conv: Conv) {
+/**
+ * Queues the event's item once: a redelivery after the item was resolved finds it by the event's id in its payload, and
+ * one while it is open by its dedupe key.
+ */
+async function queueOnce(deps: AppDeps, event: BusEvent, conv: Conv, item: DecisionInput) {
   const { db } = deps;
   const sectorId = event.sectorId as string;
-  // A redelivery after the item was resolved must not queue it again.
   const [seen] = await db
     .select({ id: decisionItems.id })
     .from(decisionItems)
     .where(
       and(
         eq(decisionItems.workspaceId, event.workspaceId),
-        eq(decisionItems.kind, "desk_handoff"),
+        eq(decisionItems.kind, item.kind),
         eq(decisionItems.subjectId, conv.id),
         sql`${decisionItems.payload}->>'eventId' = ${event.id}`,
       ),
     )
     .limit(1);
   if (seen) return;
-  const reason = str(event.payload.reason) ?? "customer_request";
-  const item = fromDeskHandoff({
-    workspaceId: event.workspaceId,
-    sectorId,
-    bridgeId: conv.bridgeId,
-    conversationId: conv.id,
-    reason: str(event.payload.summary) ?? reason,
-    title: conv.contactName ?? conv.contactHandle,
-  });
   const { row, queued } = await enqueueDecision(db, {
     ...item,
-    payload: { ...item.payload, conversationId: conv.id, sectorId, reason, eventId: event.id },
+    payload: { ...item.payload, conversationId: conv.id, sectorId, eventId: event.id },
   });
   if (!queued) return;
   await decisionChanged(deps, event.workspaceId, { decisionId: row.id, sectorId }).catch((err) =>
     log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: row.id, err }),
   );
+}
+
+async function queueHandoff(deps: AppDeps, event: BusEvent, conv: Conv) {
+  const reason = str(event.payload.reason) ?? "customer_request";
+  const item = fromDeskHandoff({
+    workspaceId: event.workspaceId,
+    sectorId: event.sectorId,
+    bridgeId: conv.bridgeId,
+    conversationId: conv.id,
+    reason: str(event.payload.summary) ?? reason,
+    title: conv.contactName ?? conv.contactHandle,
+  });
+  await queueOnce(deps, event, conv, { ...item, payload: { ...item.payload, reason } });
+}
+
+/** The FAQ lacks a fact the customer asked for: the sector's people write it, and the desk answers from it next time. */
+async function queueGap(deps: AppDeps, event: BusEvent, conv: Conv) {
+  const summary = str(event.payload.summary);
+  const item = fromKnowledgeGap({
+    workspaceId: event.workspaceId,
+    sectorId: event.sectorId,
+    gap: "gap_evidence",
+    question: str(event.payload.question) ?? summary ?? "A customer asked what the FAQ does not answer",
+    detail: summary ?? "",
+    subjectKind: "desk_conversation",
+    subjectId: conv.id,
+  });
+  await queueOnce(deps, event, conv, {
+    ...item,
+    payload: { ...item.payload, bridgeId: conv.bridgeId },
+    // Each gap event asks its own question: two in one conversation are two items.
+    dedupeKey: `desk_gap:${event.id}`,
+  });
 }
 
 async function startIntake(deps: AppDeps, launcher: ProcessLaunchPort, event: BusEvent, conv: Conv) {

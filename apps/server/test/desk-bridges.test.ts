@@ -86,7 +86,12 @@ async function team() {
     call(member, "POST", `${w}/desk/conversations/${cid}/messages`, { direction, body });
   const retryMsg = (cid: string, mid: string) =>
     call(member, "POST", `${w}/desk/conversations/${cid}/messages/${mid}/retry`);
-  return { w, workspaceId, admin, member, agent, bound, mkBridge, sendMsg, retryMsg };
+  /** Seats the member in the bound sector, whose drafts only its members and admins ask for. */
+  const memberInSector = () =>
+    server.deps.db
+      .insert(schema.sectorMembers)
+      .values({ workspaceId, sectorId: bound.sectorId, userId: member.user.id });
+  return { w, workspaceId, admin, member, agent, bound, mkBridge, sendMsg, retryMsg, memberInSector };
 }
 
 beforeAll(async () => {
@@ -249,6 +254,8 @@ describe("WhatsApp Cloud webhooks, realtime events, internal notes & drafts", ()
         webhookSecret: whSec,
         verifyToken: verTok,
         agentId: t.agent.id,
+        // Drafts come from the bridge's sector (P4); auto-reply stays off.
+        sectorId: t.bound.sectorId,
       });
       const bridgeId: string = created.bridge.id;
       const hook = `${server.url}/api/v1/webhooks/bridges/${bridgeId}`;
@@ -331,6 +338,7 @@ describe("WhatsApp Cloud webhooks, realtime events, internal notes & drafts", ()
         expect([note.status, note.body.message.deliveryStatus]).toEqual([201, "internal"]);
         expect((await t.retryMsg(cid, note.body.message.id)).status).toBe(409);
 
+        await t.memberInSector();
         const drafted = await call(t.member, "POST", `${t.w}/desk/conversations/${cid}/draft`, {
           instruction: "[[reply:Checking your refund now.]]",
           saveAsNote: true,
@@ -906,12 +914,13 @@ describe("Round 8 regression coverage", () => {
         })
         .where(eq(schema.externalConversations.id, advCid));
 
+      await t.memberInSector();
       const prompts: string[] = [];
-      const origComplete = server.deps.runtime.complete.bind(server.deps.runtime);
-      server.deps.runtime.complete = (async (req) => {
+      const origComplete = server.deps.runtime.completeForSector.bind(server.deps.runtime);
+      server.deps.runtime.completeForSector = (async (req) => {
         prompts.push(req.prompt);
         return origComplete(req);
-      }) as typeof server.deps.runtime.complete;
+      }) as typeof server.deps.runtime.completeForSector;
       const asked = model.requests.length;
       try {
         const draftRes = await call(t.member, "POST", `${t.w}/desk/conversations/${advCid}/draft`, {
@@ -934,7 +943,7 @@ describe("Round 8 regression coverage", () => {
         );
         await settle(server);
       } finally {
-        server.deps.runtime.complete = origComplete;
+        server.deps.runtime.completeForSector = origComplete;
       }
 
       expect(prompts).toHaveLength(1);
