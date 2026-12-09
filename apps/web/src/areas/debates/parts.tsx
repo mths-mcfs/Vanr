@@ -2,6 +2,7 @@
 // table, one seat per participant in speaking order with the ones it waits on marked.
 import type { Debate } from "@vanr/contract";
 import { AgentSigil, Avatar, StatusBadge } from "@vanr/ui";
+import { Building2 } from "lucide-react";
 import { useMessages } from "../../i18n/react.tsx";
 import { type Directory, STATE_BADGE, seatsOf, stateOf } from "./shared.tsx";
 
@@ -66,7 +67,7 @@ export function Table({
       {seats.map((seat) => {
         const name = directory.name(seat);
         const waited = live && seat.type === "person" && debate.waitingUserIds.includes(seat.id);
-        const thinking = live && seat.type === "agent" && debate.engagedAgentIds.includes(seat.id);
+        const thinking = live && seat.type !== "person" && debate.engagedAgentIds.includes(seat.id);
         const label = waited ? t("row.waitsOn", { name }) : thinking ? t("row.thinking", { name }) : name;
         return (
           <li
@@ -77,6 +78,8 @@ export function Table({
           >
             {seat.type === "agent" ? (
               <AgentSigil agentId={seat.id} name={name} size={size} working={thinking} aria-hidden="true" />
+            ) : seat.type === "sector" ? (
+              <SectorMark size={size} working={thinking} />
             ) : (
               <Avatar name={name} size={size} aria-hidden="true" />
             )}
@@ -85,5 +88,20 @@ export function Table({
         );
       })}
     </ul>
+  );
+}
+
+/** A sector's mark at a table or on its post: a building where an agent has its sigil and a person a face. */
+export function SectorMark({
+  size = "md",
+  working = false,
+}: {
+  size?: "sm" | "md" | "lg";
+  working?: boolean;
+}) {
+  return (
+    <span className="debate-sector" data-size={size} data-working={working || undefined} aria-hidden="true">
+      <Building2 size={size === "sm" ? 12 : size === "lg" ? 20 : 16} />
+    </span>
   );
 }

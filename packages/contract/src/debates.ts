@@ -100,6 +100,7 @@ export interface Debate {
   /** The verdict's destinations (wiki page or issue), each one created only on approval. */
   destinations: DebateDestination[];
   endReason: DebateEndReason | null;
+  /** The agents and sectors thinking right now (their turn, or the lead's synthesis). */
   engagedAgentIds: string[];
   format: DebateFormat;
   goal: string;
@@ -156,8 +157,8 @@ export interface DebateClaim {
 
 export interface DebatePost {
   id: string;
-  /** null while the debate is open and the post is an agent's: only the `pseudonym` shows. */
-  author: ActorRef | null;
+  /** null while the debate is open and the post is an agent's or a sector's: only the `pseudonym` shows. */
+  author: DebateSpeaker | null;
   body: string;
   claimData: DebateClaim | null;
   createdAt: string;
@@ -284,9 +285,13 @@ export interface DebateEstimate {
   upToUsd: number | null;
 }
 
-/** Body of opening a debate. `rounds`: challenge rounds after round 0 (0 = a vote). */
+/**
+ * Body of opening a debate. `rounds`: challenge rounds after round 0 (0 = a vote). A cross-sector debate seats
+ * `sectorIds` (the Principal Agent writes its synthesis) and leaves `agentIds` empty.
+ */
 export interface CreateDebateBody {
   agentIds: string[];
+  sectorIds?: string[];
   channelId?: string;
   deadline?: string;
   format?: DebateFormat;
@@ -295,7 +300,7 @@ export interface CreateDebateBody {
   rounds?: number;
   sourceIssueId?: string;
   speakers?: DebateSpeaker[];
-  /** The debate's cap in % of the monthly budget of the cheapest agent at the table. */
+  /** The debate's cap in % of the monthly budget of the cheapest agent or sector at the table. */
   spendCapPercent?: number;
   /** Roles other than `debater`; a role goes only to a speaker at the table, and `checker` only to an agent. */
   roles?: { role: DebateRole; speaker: DebateSpeaker }[];

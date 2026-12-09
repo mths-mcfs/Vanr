@@ -1,7 +1,8 @@
 // Starting a debate: the question and its goal, what should come out of it, how many rounds of
 // challenge, how they argue, an optional deadline, the possible answers and a spending cap, then the
-// table and each seat's role. The agents speak first in the order they were picked, then the people.
-// Before starting, the most it can cost. It opens on the debate's own page.
+// table and each seat's role. The sectors speak first in the order they were picked, each from its own
+// official policies, then the people; the Principal Agent sums it up. Before starting, the most it can
+// cost. It opens on the debate's own page.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CreateDebateBody, DebateFormat, DebateRole, DebateStyle } from "@vanr/contract";
 import {
@@ -25,7 +26,6 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
 import {
-  AGENTS_MAX,
   CAP_MAX,
   CAP_MIN,
   charCount,
@@ -38,6 +38,7 @@ import {
   QUESTION_MAX,
   ROUND_CHOICES,
   SEATS_MAX,
+  SECTORS_MAX,
   useMe,
   useMoney,
   useOnce,
@@ -46,8 +47,8 @@ import {
 
 const FORMATS = ["decision", "plan"] as const satisfies readonly DebateFormat[];
 const STYLES = ["standard", "calibrated"] as const satisfies readonly DebateStyle[];
-const AGENT_ROLES = ["debater", "devil", "checker"] as const satisfies readonly DebateRole[];
-const PERSON_ROLES = ["debater", "devil"] as const satisfies readonly DebateRole[];
+/** A sector or a person debates or plays devil's advocate; the checker is an agent's role only. */
+const SEAT_ROLES = ["debater", "devil"] as const satisfies readonly DebateRole[];
 /** The workspace's own number of rounds: one round of challenge at most, so the estimate takes one. */
 const DEFAULT_ROUNDS = "default";
 const DEFAULT_ESTIMATE_ROUNDS = 1;
@@ -97,25 +98,25 @@ export function NewDebateDialog({
   const [deadline, setDeadline] = useState("");
   const [optionText, setOptionText] = useState("");
   const [cap, setCap] = useState("");
-  const [pickedAgents, setAgentIds] = useState<string[]>([]);
+  const [pickedSectors, setSectorIds] = useState<string[]>([]);
   const [pickedPeople, setUserIds] = useState<string[]>([]);
-  // A pick whose agent or person left the lists while the form was open (archived, removed) leaves the
+  // A pick whose sector or person left the lists while the form was open (archived, removed) leaves the
   // table: it counts nowhere, it is forgotten (it doesn't come back picked), and the form says so.
-  const agentIds = pickedAgents.filter((id) => directory.seatable.some((agent) => agent.id === id));
+  const sectorIds = pickedSectors.filter((id) => directory.sectors.some((sector) => sector.id === id));
   const userIds = pickedPeople.filter((id) => directory.people.some((person) => person.id === id));
   const [dropped, setDropped] = useState<string[]>([]);
   const names = useRef(new Map<string, string>());
-  for (const each of [...directory.seatable, ...directory.people]) names.current.set(each.id, each.name);
-  const agentsReady = directory.agentsState.status === "ready";
+  for (const each of [...directory.sectors, ...directory.people]) names.current.set(each.id, each.name);
+  const sectorsReady = directory.sectorsState.status === "ready";
   const peopleReady = directory.peopleState.status === "ready";
   useEffect(() => {
-    const goneAgents = agentsReady ? pickedAgents.filter((id) => !agentIds.includes(id)) : [];
+    const goneSectors = sectorsReady ? pickedSectors.filter((id) => !sectorIds.includes(id)) : [];
     const gonePeople = peopleReady ? pickedPeople.filter((id) => !userIds.includes(id)) : [];
-    if (goneAgents.length === 0 && gonePeople.length === 0) return;
-    if (goneAgents.length > 0) setAgentIds(agentIds);
+    if (goneSectors.length === 0 && gonePeople.length === 0) return;
+    if (goneSectors.length > 0) setSectorIds(sectorIds);
     if (gonePeople.length > 0) setUserIds(userIds);
-    setDropped([...goneAgents, ...gonePeople].map((id) => names.current.get(id) ?? t("someone")));
-  }, [agentIds, agentsReady, peopleReady, pickedAgents, pickedPeople, t, userIds]);
+    setDropped([...goneSectors, ...gonePeople].map((id) => names.current.get(id) ?? t("someone")));
+  }, [sectorIds, sectorsReady, peopleReady, pickedSectors, pickedPeople, t, userIds]);
 
   const options = optionsOf(optionText);
   const optionsBad = !optionsFit(options);
@@ -125,11 +126,11 @@ export function NewDebateDialog({
   const deadlineBad =
     deadlineAt !== null && (Number.isNaN(deadlineAt.getTime()) || deadlineAt.getTime() <= clock.now());
   const roundCount = rounds === DEFAULT_ROUNDS ? null : Number(rounds);
-  const seats = agentIds.length + userIds.length;
+  const seats = sectorIds.length + userIds.length;
   const roleOf = (key: string): DebateRole => roles[key] ?? "debater";
-  const noDebater = agentIds.length > 0 && agentIds.every((id) => roleOf(`agent:${id}`) !== "debater");
+  const noDebater = sectorIds.length > 0 && sectorIds.every((id) => roleOf(`sector:${id}`) !== "debater");
   const pickedRoles = [
-    ...agentIds.map((id) => ({ speaker: { type: "agent" as const, id }, role: roleOf(`agent:${id}`) })),
+    ...sectorIds.map((id) => ({ speaker: { type: "sector" as const, id }, role: roleOf(`sector:${id}`) })),
     ...userIds.map((id) => ({ speaker: { type: "person" as const, id }, role: roleOf(`person:${id}`) })),
   ].filter((each) => each.role !== "debater");
 
@@ -137,19 +138,19 @@ export function NewDebateDialog({
     "estimateDebate",
     {
       workspaceId,
-      query: { agentIds, rounds: roundCount ?? DEFAULT_ESTIMATE_ROUNDS, format },
+      query: { agentIds: [], sectorIds, rounds: roundCount ?? DEFAULT_ESTIMATE_ROUNDS, format },
     },
     // No placeholder: a figure for another table never shows as this one's while the new one loads.
-    { enabled: agentIds.length > 0 },
+    { enabled: sectorIds.length > 0 },
   );
   const create = useApiMutation("createDebate", {
     invalidates: () => [{ method: "listDebates", args: { workspaceId } }],
   });
   const ready =
     question.trim() !== "" &&
-    agentIds.length > 0 &&
+    sectorIds.length > 0 &&
     // A pick can come back to the lists after a replacement was chosen: the table may then be over.
-    agentIds.length <= AGENTS_MAX &&
+    sectorIds.length <= SECTORS_MAX &&
     seats <= SEATS_MAX &&
     !optionsBad &&
     !capBad &&
@@ -164,10 +165,11 @@ export function NewDebateDialog({
       title,
       goal: goal.trim() === "" ? title : goal.trim(),
       format,
-      agentIds,
-      // The order of picking is the order of speaking: the agents first, then the people.
+      agentIds: [],
+      sectorIds,
+      // The order of picking is the order of speaking: the sectors first, then the people.
       speakers: [
-        ...agentIds.map((id) => ({ type: "agent" as const, id })),
+        ...sectorIds.map((id) => ({ type: "sector" as const, id })),
         ...userIds.map((id) => ({ type: "person" as const, id })),
       ],
       ...(userIds.length > 0 && { userIds }),
@@ -210,7 +212,7 @@ export function NewDebateDialog({
         footer={
           <>
             <EstimateNote
-              picked={agentIds.length > 0}
+              picked={sectorIds.length > 0}
               state={
                 estimate.data !== undefined
                   ? "ready"
@@ -338,22 +340,22 @@ export function NewDebateDialog({
             </Field>
           </div>
           <SeatPicker
-            legend={t("start.agents")}
-            hint={t("start.agents.hint")}
-            state={directory.agentsState}
-            failed={t("start.agents.failed")}
+            legend={t("start.sectors")}
+            hint={t("start.sectors.hint")}
+            state={directory.sectorsState}
+            failed={t("start.sectors.failed")}
             onRetry={directory.retry}
-            empty={directory.seatable.length === 0 ? t("start.agents.none") : null}
+            empty={directory.sectors.length === 0 ? t("start.sectors.none") : null}
           >
-            {directory.seatable.map((agent) => {
-              const picked = agentIds.includes(agent.id);
+            {directory.sectors.map((sector) => {
+              const picked = sectorIds.includes(sector.id);
               return (
                 <Checkbox
-                  key={agent.id}
-                  label={seatName(agent.name, order(agentIds, agent.id, 0))}
+                  key={sector.id}
+                  label={seatName(sector.name, order(sectorIds, sector.id, 0))}
                   checked={picked}
-                  disabled={!picked && (agentIds.length >= AGENTS_MAX || seats >= SEATS_MAX)}
-                  onCheckedChange={(on) => setAgentIds(toggle(agentIds, agent.id, on === true))}
+                  disabled={!picked && (sectorIds.length >= SECTORS_MAX || seats >= SEATS_MAX)}
+                  onCheckedChange={(on) => setSectorIds(toggle(sectorIds, sector.id, on === true))}
                 />
               );
             })}
@@ -372,7 +374,7 @@ export function NewDebateDialog({
               return (
                 <Checkbox
                   key={person.id}
-                  label={seatName(name, order(userIds, person.id, agentIds.length))}
+                  label={seatName(name, order(userIds, person.id, sectorIds.length))}
                   checked={picked}
                   disabled={!picked && seats >= SEATS_MAX}
                   onCheckedChange={(on) => setUserIds(toggle(userIds, person.id, on === true))}
@@ -388,8 +390,8 @@ export function NewDebateDialog({
             ) : (
               <div className="debate-form__roles">
                 {[
-                  ...agentIds.map((id) => ({ key: `agent:${id}`, id, choices: AGENT_ROLES })),
-                  ...userIds.map((id) => ({ key: `person:${id}`, id, choices: PERSON_ROLES })),
+                  ...sectorIds.map((id) => ({ key: `sector:${id}`, id, choices: SEAT_ROLES })),
+                  ...userIds.map((id) => ({ key: `person:${id}`, id, choices: SEAT_ROLES })),
                 ].map(({ key, id, choices }) => {
                   const name = names.current.get(id) ?? t("someone");
                   return (

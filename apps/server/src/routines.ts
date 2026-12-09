@@ -223,11 +223,17 @@ const baseTargetSchemas = [
   z.object({ kind: z.literal("channel"), channelId: z.string().min(1) }),
   z.object({ kind: z.literal("dm") }),
   z.object({ kind: z.literal("file") }),
-  z.object({
-    kind: z.literal("debate"),
-    agentIds: z.array(z.string().min(1)).min(1).max(8),
-    roundLimit: z.number().int().min(1).max(10),
-  }),
+  // A debate seats sectors (`sectorIds`, the Principal Agent sums it up); `agentIds` only on a routine made before.
+  z
+    .object({
+      kind: z.literal("debate"),
+      agentIds: z.array(z.string().min(1)).max(8).default([]),
+      sectorIds: z.array(z.string().min(1)).min(1).max(8).optional(),
+      roundLimit: z.number().int().min(1).max(10),
+    })
+    .refine((t) => t.agentIds.length > 0 !== (t.sectorIds !== undefined), {
+      message: "A debate seats either sectors or (made before sectors) agents",
+    }),
   z.object({ kind: z.literal("conversation") }),
 ] as const;
 
@@ -2263,7 +2269,12 @@ async function sectorRole(
 }
 
 /** Whether a person reads a sector's work: an admin, or one of its members. */
-async function readsSector(db: Db, workspaceId: string, userId: string, sectorId: string): Promise<boolean> {
+export async function readsSector(
+  db: Db,
+  workspaceId: string,
+  userId: string,
+  sectorId: string,
+): Promise<boolean> {
   const role = await memberRole(db, workspaceId, userId);
   if (!role) return false;
   return can(role, "configure") || (await sectorRole(db, workspaceId, sectorId, userId)) !== null;
@@ -2617,12 +2628,29 @@ async function execute(
     if (!existingDebate && remainingTimeoutMs() <= 0) {
       return fail("routines.run.time_limit", "The routine reached its time limit", "time_limit");
     }
+    // The debate spends from each seated sector's month in its creator's name: only while each is active (a paused
+    // one skips its turns) and they still read it.
+    const sectorIds = target.sectorIds ?? [];
+    if (!existingDebate)
+      for (const sectorId of sectorIds)
+        if (
+          (await sectorStop(db, row.workspaceId, sectorId)) === "sector_archived" ||
+          !(await readsSector(db, row.workspaceId, row.createdBy, sectorId))
+        )
+          return fail(
+            "routines.run.debate_sector",
+            "Who created the routine no longer reads a sector seated at its debate",
+            "sector_context",
+          );
     const debate = await openDebate(deps, {
       id: debateId,
       workspaceId: row.workspaceId,
       title: row.name,
       goal: prompt,
       agentIds: target.agentIds,
+      sectorIds,
+      // A cross-sector debate is summed up by the routine's own agent (the Principal Agent by default).
+      ...(sectorIds.length > 0 ? { leadAgentId: agent.id } : {}),
       roundLimit: target.roundLimit,
       createdBy: { type: "agent", id: agent.id },
       requesterUserId: row.createdBy,
@@ -2679,7 +2707,9 @@ async function execute(
       "agent_not_in_channel",
     );
   const routineRef = { routineId: row.id, name: row.name };
-  const ownThread = test || target.kind === "conversation";
+  // A routine in the Principal Agent's DM opens a thread of its own, listed in `/agent` like a conversation there.
+  const principalDm = target.kind === "dm" && agent.isPrimary;
+  const ownThread = test || target.kind === "conversation" || principalDm;
   const { message } = await postMessage(deps, {
     workspaceId: row.workspaceId,
     channel: room,
@@ -2700,8 +2730,10 @@ async function execute(
   };
   const [trigger] = await db.select().from(messages).where(eq(messages.id, message.id));
   if (!trigger) return { ...fail("routines.run.error", "Message not saved", "error"), ...session };
-  // A test's thread exists from its opener on: the run history links to it even when the agent stays silent.
-  if (test) await ensureThread(db, { root: trigger, by: { type: "person", id: tester }, at: deps.now() });
+  // A test's or the Principal DM's thread exists from its opener on: the run history and `/agent` list it even when
+  // the agent stays silent.
+  if (test || principalDm)
+    await ensureThread(db, { root: trigger, by: { type: "person", id: tester }, at: deps.now() });
   // Crash recovery check:
   // - If the prior run ended in a terminal failure or user/archived cancellation (`errorCode !== "interrupted"`),
   //   preserve that terminal outcome (using the same mapping as the uninterrupted path) without calling `runFor` again.

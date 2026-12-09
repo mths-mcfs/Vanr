@@ -28,6 +28,7 @@ import type {
   DebatePostBody,
   DebateReviewPickBody,
   DebateRole,
+  DebateSpeaker,
   DebateSuggestion,
   DebateSuggestionOverrides,
   DebateTakeRoleBody,
@@ -48,7 +49,7 @@ import { approvalMatches } from "@vanr/engine/effects";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { requirePlacesAgent, seesSpend } from "../agents";
+import { principalOf, requirePlacesAgent, seesSpend } from "../agents";
 import { canReadChannel, isPublicChannel, readableChannel } from "../channels";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import {
@@ -64,6 +65,7 @@ import {
   isPrivateDebate,
   leaveRound,
   MAX_ROUNDS,
+  modelSeat,
   newDestination,
   openDebate,
   recastPseudonyms,
@@ -79,18 +81,22 @@ import {
   visibleDebateById,
   visibleDebates,
 } from "../debates";
-import { debateEstimate, speakerAgents } from "../estimates";
+import { debateEstimate, speakerAgents, speakerSectors } from "../estimates";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { createIssue, issueById, issueSeenBy, visibleIssuesSql } from "../issues";
 import { type MessageRow, messageInWorkspace } from "../messages";
 import { closeNotifications } from "../notifications";
+import { readsSector } from "../routines";
 import { requirePlanOwners } from "../runners/plans";
 import { createPage } from "../wiki";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { debates, debatePosts, agents, members, messages, runs, issues } = schema;
+const { debates, debatePosts, agents, members, messages, runs, issues, sectors } = schema;
 const person = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const ids = z.array(z.string().min(1).max(64)).max(20);
+/** Sectors at one debate's table. */
+export const DEBATE_SECTORS_MAX = 8;
+const seatSchema = z.object({ type: z.enum(["agent", "person", "sector"]), id: z.string().min(1) });
 
 /**
  * The debate's agents. Whoever seats one edits it or talks to it (`requirePlacesAgent`), and a personal-plan agent
@@ -112,6 +118,25 @@ async function checkAgents(
   if (rows.length !== new Set(agentIds).size) throw notFound("Agent not found");
   for (const row of rows) await requirePlacesAgent(deps.db, me, row);
   await requirePlanOwners(deps.db, rows, initiatedBy);
+}
+
+/**
+ * The sectors seated at a debate: each one of the workspace, live, and one the person reads (an admin, or one of its
+ * members). Any other answers 404, the same as one that doesn't exist, before any 400 of the body: the debate
+ * spends from each seated sector's month, and a refusal must not tell a foreign sector apart from a missing one.
+ */
+async function checkSectors(deps: AppDeps, me: WorkspaceMember, sectorIds: readonly string[]) {
+  const unique = [...new Set(sectorIds)];
+  if (unique.length === 0) return;
+  const rows = await deps.db
+    .select({ id: sectors.id, archivedAt: sectors.archivedAt })
+    .from(sectors)
+    .where(and(eq(sectors.workspaceId, me.workspaceId), inArray(sectors.id, unique)));
+  for (const id of unique) {
+    const row = rows.find((r) => r.id === id);
+    if (!row || row.archivedAt || !(await readsSector(deps.db, me.workspaceId, me.userId, id)))
+      throw notFound("Sector not found");
+  }
 }
 
 /** The people called to the table: the workspace's, and able to read the debate's channel when it has one. */
@@ -209,24 +234,22 @@ const createBody = z
   .object({
     title: z.string().trim().min(1).max(200),
     goal: z.string().trim().min(1).max(4000),
-    agentIds: ids.min(1).max(8),
+    agentIds: ids.max(8),
+    sectorIds: ids.max(DEBATE_SECTORS_MAX).optional(),
     userIds: ids.optional(),
     rounds: z.number().int().min(0).max(MAX_ROUNDS).optional(),
     format: z.enum(["decision", "plan"]).optional(),
     deadline: z.iso.datetime({ offset: true }).optional(),
     options: z.array(z.string().trim().min(1).max(200)).min(2).max(8).optional(),
     spendCapPercent: z.number().min(0.1).max(100).optional(),
-    speakers: z
-      .array(z.object({ type: z.enum(["agent", "person"]), id: z.string().min(1) }))
-      .max(20)
-      .optional(),
+    speakers: z.array(seatSchema).max(20).optional(),
     sourceIssueId: z.string().optional(),
     channelId: z.string().optional(),
     style: z.enum(["standard", "calibrated"]).optional(),
     roles: z
       .array(
         z.object({
-          speaker: z.object({ type: z.enum(["agent", "person"]), id: z.string().min(1) }),
+          speaker: seatSchema,
           role: z.enum(["debater", "devil", "checker"]),
         }),
       )
@@ -235,16 +258,27 @@ const createBody = z
   })
   .strict() satisfies z.ZodType<CreateDebateBody>;
 
-function requireDebater(speakers: readonly ActorRef[], roles: Readonly<Record<string, DebateRole>>) {
-  const agentSpeakers = speakers.filter((s) => s.type === "agent");
-  if (agentSpeakers.length && !agentSpeakers.some((s) => (roles[speakerKey(s)] ?? "debater") === "debater"))
-    throw new HttpError(400, "debate.no_debaters", "Keep at least one agent as a debater");
+/** Some agent or sector at the table votes: a table of devil's advocates and checkers has no majority. */
+function requireDebater(speakers: readonly DebateSpeaker[], roles: Readonly<Record<string, DebateRole>>) {
+  const seats = speakers.filter(modelSeat);
+  if (seats.length && !seats.some((s) => (roles[speakerKey(s)] ?? "debater") === "debater"))
+    throw new HttpError(400, "debate.no_debaters", "Keep at least one agent or sector as a debater");
 }
 
-function checkRoles(input: z.infer<typeof createBody>) {
-  const speakers = input.speakers?.length
+/** The table the body asks for, in speaking order: its `speakers`, or the agents then the sectors. */
+const tableOf = (input: z.infer<typeof createBody>): DebateSpeaker[] =>
+  input.speakers?.length
     ? input.speakers
-    : input.agentIds.map((id) => ({ type: "agent" as const, id }));
+    : [
+        ...input.agentIds.map((id) => ({ type: "agent" as const, id })),
+        ...(input.sectorIds ?? []).map((id) => ({ type: "sector" as const, id })),
+      ];
+
+function checkRoles(input: z.infer<typeof createBody>) {
+  const speakers = tableOf(input);
+  // An agent may only read the debate (`agentIds` without a speaker slot), as before sectors sat at debates.
+  if (!input.agentIds.length && !input.sectorIds?.length && !speakers.some(modelSeat))
+    throw new HttpError(400, "debate.no_seats", "Seat at least one agent or sector");
   const roles: Record<string, DebateRole> = {};
   for (const { speaker, role } of input.roles ?? []) {
     if (!speakers.some((s) => s.type === speaker.type && s.id === speaker.id))
@@ -471,13 +505,25 @@ export function registerDebates(app: Hono<AppEnv>) {
           .string()
           .max(20 * 65)
           .default(""),
+        sectorIds: z
+          .string()
+          .max(DEBATE_SECTORS_MAX * 65)
+          .default(""),
         rounds: z.coerce.number().int().min(0).max(MAX_ROUNDS).default(3),
         format: z.enum(["decision", "plan"]).optional(),
       }),
     );
     const agentIds = q.agentIds.split(",").filter(Boolean).slice(0, 20);
+    const sectorIds = q.sectorIds.split(",").filter(Boolean).slice(0, DEBATE_SECTORS_MAX);
+    // Only sectors the person could seat count: the estimate never tells a foreign sector's model.
+    await checkSectors(deps, me, sectorIds);
     const speakers = await speakerAgents(deps.db, me.workspaceId, agentIds);
-    const estimate = debateEstimate(speakers, { roundLimit: q.rounds, format: q.format }, deps.now());
+    const seated = await speakerSectors(deps.db, me.workspaceId, sectorIds);
+    const lead = seated.length && !speakers.length ? await principalOf(deps.db, me.workspaceId) : null;
+    const estimate = debateEstimate(speakers, { roundLimit: q.rounds, format: q.format }, deps.now(), {
+      sectors: seated,
+      lead,
+    });
     // The cap is an amount: it follows view_usage, as every other spend.
     return c.json<DebateEstimate>({
       calls: estimate.calls,
@@ -508,8 +554,24 @@ export function registerDebates(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const input = await readJson(c, createBody);
-    checkRoles(input);
     const speakers = input.speakers ?? [];
+    // Every sector named is checked (404) before any rule of the body (400).
+    const named = input.sectorIds ?? [];
+    const sectorIds = [
+      ...new Set([...named, ...speakers.filter((s) => s.type === "sector").map((s) => s.id)]),
+    ];
+    await checkSectors(deps, me, sectorIds);
+    if (new Set(named).size !== named.length)
+      throw new HttpError(400, "debate.sector_repeated", "Seat each sector once", { field: "sectorIds" });
+    // The cap holds however the sectors come in (`sectorIds`, speaker slots or both).
+    if (sectorIds.length > DEBATE_SECTORS_MAX)
+      throw new HttpError(400, "debate.too_many_sectors", `Seat at most ${DEBATE_SECTORS_MAX} sectors`, {
+        field: "speakers",
+      });
+    checkRoles(input);
+    // A cross-sector debate is summed up by the workspace's Principal Agent.
+    const principal = sectorIds.length ? await principalOf(deps.db, me.workspaceId) : null;
+    if (sectorIds.length && !principal) throw notFound("The workspace has no Principal Agent");
     await checkAgents(
       deps,
       me,
@@ -544,6 +606,8 @@ export function registerDebates(app: Hono<AppEnv>) {
       title: input.title,
       goal: input.goal,
       agentIds: input.agentIds,
+      sectorIds,
+      ...(principal && input.agentIds.length === 0 ? { leadAgentId: principal.id } : {}),
       userIds: input.userIds,
       speakers: input.speakers,
       roundLimit: input.rounds,
@@ -707,12 +771,14 @@ export function registerDebates(app: Hono<AppEnv>) {
     const removeAgents = new Set(input.agentsToRemove ?? []);
     const removeUsers = new Set(input.peopleToRemove ?? []);
     const unseat = new Set([...(input.removeSpeakerUserIds ?? []), ...removeUsers]);
-    const gone = (s: ActorRef) => (s.type === "agent" ? removeAgents.has(s.id) : unseat.has(s.id));
+    const gone = (s: DebateSpeaker) =>
+      s.type === "agent" ? removeAgents.has(s.id) : s.type === "person" && unseat.has(s.id);
     const saved = await changeLocked(deps, row, async (fresh, tx) => {
       const agentIds = [
         ...new Set([...fresh.agentIds.filter((id) => !removeAgents.has(id)), ...agentsToAdd]),
       ];
-      if (agentIds.length === 0) throw new HttpError(400, "debate.no_agents", "Keep at least one agent");
+      if (agentIds.length === 0 && fresh.sectorIds.length === 0)
+        throw new HttpError(400, "debate.no_agents", "Keep at least one agent");
       const userIds = [
         ...new Set([
           ...fresh.userIds.filter((id) => !removeUsers.has(id)),
@@ -721,7 +787,8 @@ export function registerDebates(app: Hono<AppEnv>) {
         ]),
       ];
       // Any agent leaving changes the role list against the old and new letters, which names a pseudonym (#173, E10).
-      const heldRole = fresh.speakers.some((s) => s.type === "agent" && fresh.roles[speakerKey(s)]);
+      // A sector's role counts as an agent's: its letter is recast with the agents'.
+      const heldRole = fresh.speakers.some((s) => modelSeat(s) && fresh.roles[speakerKey(s)]);
       if (removeAgents.size > 0 && heldRole && isAnonymous(fresh))
         throw conflict(
           "debate.role_held",
@@ -743,14 +810,15 @@ export function registerDebates(app: Hono<AppEnv>) {
         userIds,
         speakers,
         pendingSpeakers: fresh.pendingSpeakers.filter((s) => !gone(s)),
-        // Every agent at the table has a pseudonym, as when it opened: the readers and the speakers.
+        // Every agent and sector at the table has a pseudonym, as when it opened: the readers and the speakers.
         pseudonyms: recastPseudonyms(
           fresh.pseudonyms,
-          [...agentIds, ...speakers.filter((s) => s.type === "agent").map((s) => s.id)],
+          [...agentIds, ...speakers.filter((s) => s.type === "agent").map((s) => s.id), ...fresh.sectorIds],
           await freezePseudonyms(tx, fresh),
         ),
+        // A cross-sector debate keeps its lead (the Principal Agent), who doesn't sit at the table.
         leadAgentId:
-          fresh.leadAgentId && agentIds.includes(fresh.leadAgentId)
+          fresh.leadAgentId && (agentIds.includes(fresh.leadAgentId) || fresh.sectorIds.length > 0)
             ? fresh.leadAgentId
             : (agentIds[0] ?? null),
         // The step decides again whether someone is still missing (an agent thinks, a person answers, synthesis).
@@ -853,7 +921,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     const row = await debateOf(c, me);
     const { role } = await readJson(c, roleBody);
     const seat = person(me);
-    const mine = (s: ActorRef) => s.type === "person" && s.id === me.userId;
+    const mine = (s: DebateSpeaker) => s.type === "person" && s.id === me.userId;
     const saved = await changeLocked(deps, row, async (fresh, tx) => {
       if (fresh.status !== "open" || fresh.phase === "concluding")
         throw conflict("debate.closed", "The debate is not open");

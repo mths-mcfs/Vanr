@@ -1,17 +1,34 @@
-// Debates end to end, against the real server and its runtime with the fake model. In one, the owner puts
-// a question to two agents and a member from the debates page, in that speaking order, and finds it in the
-// list with the member waited on; the member's own list puts it under what needs them, as their turn. In
-// the other, the agents answer as their instructions script them, the member gives a position on their
-// turn, the lead agent writes the synthesis, and the owner reads the verdict, now with names, and accepts it.
-// In the third, a member at the table votes and vetoes a verdict that then creates nothing, and the owner
-// turns another verdict into a wiki page, which exists only once they approve it.
+// Debates end to end, against the real server and its runtime with the fake model. Sectors sit at the table
+// (no agent is made for it): each speaks through its own model call, with no agent, and the workspace's
+// Principal Agent writes the synthesis. In one, the owner puts a question to the Sales and Finance sectors
+// and a member from the debates page, in that speaking order, and finds it in the list with the member waited
+// on; the member's own list puts it under what needs them, as their turn. In the other, the sectors answer as
+// their descriptions script them, the member gives a position on their turn, the Principal Agent writes the
+// synthesis, and the owner reads the verdict, now with the sectors' names, and accepts it. In the third, a
+// member at the table votes and vetoes a verdict that then creates nothing, and the owner turns another
+// verdict into a wiki page, which exists only once they approve it.
+import type { APIRequestContext } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
+
+/**
+ * The Sales and Finance sectors of the workspace, made by its owner. The fake model gives each sector the
+ * position its description scripts (`[[debate:...]]`, read from the sector's turn prompt).
+ */
+async function seatSectors(api: APIRequestContext, base: string, script = "") {
+  const ids: string[] = [];
+  for (const name of ["Sales", "Finance"]) {
+    const made = await api.post(`${base}/sectors`, { data: { name, description: script } });
+    expect(made.ok()).toBe(true);
+    ids.push(((await made.json()) as { sector: { id: string } }).sector.id);
+  }
+  return ids;
+}
 
 test.describe("the debates", () => {
   // Opening hands round 0 to the runtime: more than the usual 30 s on a busy machine.
   test.setTimeout(90_000);
 
-  test("a debate with two agents and a person starts and waits on the person", async ({
+  test("a debate between two sectors and a person starts and waits on the person", async ({
     page,
     t,
     seedUser,
@@ -22,17 +39,7 @@ test.describe("the debates", () => {
     const member = await seedUser({ joins: { by: owner } });
     const api = await apiAs(owner);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
-    const { channels } = (await (await api.get(`${base}/channels`)).json()) as {
-      channels: { id: string; isGeneral: boolean }[];
-    };
-    const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const suffix = Date.now().toString(36);
-    for (const name of ["Quill", "Rivet"]) {
-      const made = await api.post(`${base}/agents`, {
-        data: { name, handle: `${name.toLowerCase()}${suffix}`, role: "assistant", channelIds: [general] },
-      });
-      expect(made.ok()).toBe(true);
-    }
+    const [sales, finance] = await seatSectors(api, base);
 
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/debates`);
@@ -45,8 +52,10 @@ test.describe("the debates", () => {
     await dialog
       .getByRole("textbox", { name: t("debates", "start.question") })
       .fill("Do we rent a second press?");
-    await dialog.getByRole("checkbox", { name: "Rivet" }).click();
-    await dialog.getByRole("checkbox", { name: "Quill" }).click();
+    // No agent is offered: the table is the sectors and the people.
+    await expect(dialog.getByRole("checkbox", { name: /Principal/ })).toHaveCount(0);
+    await dialog.getByRole("checkbox", { name: "Sales" }).click();
+    await dialog.getByRole("checkbox", { name: "Finance" }).click();
     await dialog.getByRole("checkbox", { name: member.name }).click();
     await expect(
       dialog.getByRole("checkbox", { name: t("debates", "start.seat", { order: 3, name: member.name }) }),
@@ -62,11 +71,24 @@ test.describe("the debates", () => {
     await expect(row.getByText(t("debates", "row.opening"))).toBeVisible();
 
     const { debates } = (await (await api.get(`${base}/debates`)).json()) as {
-      debates: { title: string; goal: string; speakers: { type: string }[]; waitingUserIds: string[] }[];
+      debates: {
+        title: string;
+        goal: string;
+        agentIds: string[];
+        sectorIds: string[];
+        speakers: { type: string; id: string }[];
+        waitingUserIds: string[];
+      }[];
     };
     const made = debates.find((debate) => debate.title === "Do we rent a second press?");
     expect(made?.goal).toBe("Do we rent a second press?");
-    expect(made?.speakers.map((speaker) => speaker.type)).toEqual(["agent", "agent", "person"]);
+    expect(made?.agentIds).toEqual([]);
+    expect(made?.sectorIds).toEqual([sales, finance]);
+    expect(made?.speakers.slice(0, 2)).toEqual([
+      { type: "sector", id: sales },
+      { type: "sector", id: finance },
+    ]);
+    expect(made?.speakers.map((speaker) => speaker.type)).toEqual(["sector", "sector", "person"]);
     expect(made?.waitingUserIds.length).toBe(1);
 
     await signIn(member);
@@ -77,6 +99,7 @@ test.describe("the debates", () => {
     await expect(mine.getByText(t("debates", "state.yourTurn"))).toBeVisible();
   });
 
+  // The title stays as `coverage.ts` names it (journey 22), though the table is now two sectors.
   test("two agents and a person argue a vote and the owner reads and accepts the verdict", async ({
     page,
     t,
@@ -88,24 +111,8 @@ test.describe("the debates", () => {
     const member = await seedUser({ joins: { by: owner } });
     const api = await apiAs(owner);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
-    const { channels } = (await (await api.get(`${base}/channels`)).json()) as {
-      channels: { id: string; isGeneral: boolean }[];
-    };
-    const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const suffix = Date.now().toString(36);
-    // The fake model gives each agent the position its instructions script.
-    for (const name of ["Quill", "Rivet"]) {
-      const made = await api.post(`${base}/agents`, {
-        data: {
-          name,
-          handle: `${name.toLowerCase()}${suffix}`,
-          role: "assistant",
-          channelIds: [general],
-          instructions: "[[debate:Yes|Yes]]",
-        },
-      });
-      expect(made.ok()).toBe(true);
-    }
+    // The fake model gives each sector the position its description scripts.
+    const [sales, finance] = await seatSectors(api, base, "[[debate:Yes|Yes]]");
 
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/debates`);
@@ -120,8 +127,8 @@ test.describe("the debates", () => {
     await dialog.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await dialog.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
     await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
-    await dialog.getByRole("checkbox", { name: "Quill" }).click();
-    await dialog.getByRole("checkbox", { name: "Rivet" }).click();
+    await dialog.getByRole("checkbox", { name: "Sales" }).click();
+    await dialog.getByRole("checkbox", { name: "Finance" }).click();
     await dialog.getByRole("checkbox", { name: member.name }).click();
     await dialog.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Do we open a second shop?" })).toBeVisible();
@@ -145,16 +152,16 @@ test.describe("the debates", () => {
     await turn.getByRole("button", { name: t("debates", "turn.send") }).click();
     await expect(page.getByText(t("debates", "turn.sent"), { exact: true })).toBeVisible();
 
-    // The round closes, the lead agent writes the synthesis, and the page follows without a reload.
+    // The round closes, the Principal Agent writes the synthesis, and the page follows without a reload.
     const synthesis = page.getByRole("region", { name: t("debates", "out.title") });
     await expect(synthesis).toBeVisible({ timeout: 45_000 });
     await signIn(owner);
     await page.goto(address);
     await expect(synthesis).toBeVisible();
     const grid = page.getByRole("table");
-    // Closed: the agents' names are revealed beside their letters, and the majority is theirs.
-    await expect(grid.getByRole("rowheader", { name: /Quill/ })).toBeVisible();
-    await expect(grid.getByRole("rowheader", { name: /Rivet/ })).toBeVisible();
+    // Closed: the sectors' names are revealed beside their letters, and the majority is theirs.
+    await expect(grid.getByRole("rowheader", { name: /Sales/ })).toBeVisible();
+    await expect(grid.getByRole("rowheader", { name: /Finance/ })).toBeVisible();
     // The member's own position, as they gave it: the answer and how sure they were.
     const memberRow = grid
       .getByRole("row")
@@ -191,11 +198,27 @@ test.describe("the debates", () => {
     expect(made?.status).toBe("done");
     expect(made?.verdictState?.state).toBe("accepted");
     const detail = (await (await api.get(`${base}/debates/${address.split("/").pop()}`)).json()) as {
+      leadAgentId: string | null;
       posts: {
-        author: { id: string } | null;
+        kind: string;
+        author: { type: string; id: string } | null;
         claimData: { answer: string; confidence: number | null } | null;
       }[];
     };
+    // Each sector spoke for itself, and the Principal Agent signed the synthesis.
+    const turns = detail.posts.filter((post) => post.kind === "turn").map((post) => post.author);
+    expect(turns).toEqual(
+      expect.arrayContaining([
+        { type: "sector", id: sales },
+        { type: "sector", id: finance },
+      ]),
+    );
+    const principal = (await (await api.get(`${base}/agents/principal`)).json()) as { id: string };
+    expect(detail.leadAgentId).toBe(principal.id);
+    expect(detail.posts.find((post) => post.kind === "synthesis")?.author).toEqual({
+      type: "agent",
+      id: principal.id,
+    });
     // The member's own post, found by who they are.
     const memberApi = await apiAs(member);
     const session = (await (await memberApi.get("/api/auth/get-session")).json()) as { user: { id: string } };
@@ -216,25 +239,7 @@ test.describe("the debates", () => {
     const member = await seedUser({ joins: { by: owner } });
     const api = await apiAs(owner);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
-    const { channels } = (await (await api.get(`${base}/channels`)).json()) as {
-      channels: { id: string; isGeneral: boolean }[];
-    };
-    const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const suffix = Date.now().toString(36);
-    const agentIds: string[] = [];
-    for (const name of ["Quill", "Rivet"]) {
-      const made = await api.post(`${base}/agents`, {
-        data: {
-          name,
-          handle: `${name.toLowerCase()}${suffix}`,
-          role: "assistant",
-          channelIds: [general],
-          instructions: "[[debate:Yes|Yes]]",
-        },
-      });
-      expect(made.ok()).toBe(true);
-      agentIds.push(((await made.json()) as { id: string }).id);
-    }
+    const sectorIds = await seatSectors(api, base, "[[debate:Yes|Yes]]");
     const pageTitles = async () => {
       const { pages } = (await (await api.get(`${base}/wiki/pages`)).json()) as {
         pages: { title: string }[];
@@ -255,10 +260,10 @@ test.describe("the debates", () => {
     await dialog.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await dialog.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
     await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
-    await dialog.getByRole("checkbox", { name: "Quill" }).click();
-    await dialog.getByRole("checkbox", { name: "Rivet" }).click();
+    await dialog.getByRole("checkbox", { name: "Sales" }).click();
+    await dialog.getByRole("checkbox", { name: "Finance" }).click();
     await dialog.getByRole("checkbox", { name: member.name }).click();
-    await dialog.getByRole("combobox", { name: "Rivet" }).click();
+    await dialog.getByRole("combobox", { name: "Finance" }).click();
     await page.getByRole("option", { name: t("debates", "role.devil") }).click();
     await dialog.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Do we close on Mondays?" })).toBeVisible();
@@ -312,7 +317,8 @@ test.describe("the debates", () => {
       data: {
         title: "Do we print a catalogue?",
         goal: "Yes or no.",
-        agentIds,
+        agentIds: [],
+        sectorIds,
         rounds: 0,
         options: ["Yes", "No"],
       },

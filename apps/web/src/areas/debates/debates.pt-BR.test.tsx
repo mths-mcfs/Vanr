@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
-import { renderApp } from "../../../test/app.tsx";
+import { newServer, renderApp } from "../../../test/app.tsx";
+import { FakeSectors } from "../sectors/fake-sectors.test.ts";
 
 const LIST = "/workspace/workspace_birchwood/debates";
 const PT = ["pt-BR"] as const;
@@ -27,12 +28,15 @@ describe("the debates, in Portuguese", () => {
   });
 
   test("starting one: the speaking order, the ceiling of calls and the cap", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", languages: PT });
+    const server = newServer();
+    new FakeSectors(server);
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", languages: PT, server });
     await app.user.click(await screen.findByRole("button", { name: "Começar um debate" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Começar um debate" }));
-    expect(dialog.getByText("Escolha um agente para ver quanto isso pode custar.")).toBeDefined();
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Scout" }));
-    expect(dialog.getByRole("checkbox", { name: "1. Scout" })).toBeDefined();
+    expect(dialog.getByText("Escolha um setor para ver quanto isso pode custar.")).toBeDefined();
+    expect(dialog.getByText("Setores à mesa")).toBeDefined();
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
+    expect(dialog.getByRole("checkbox", { name: "1. Print" })).toBeDefined();
     await app.user.click(dialog.getByRole("checkbox", { name: "Ana Beatriz Souza (você)" }));
     expect(dialog.getByRole("checkbox", { name: "2. Ana Beatriz Souza (você)" })).toBeDefined();
     expect(await dialog.findByText("No máximo 3 chamadas ao modelo, até US$ 0,1275")).toBeDefined();

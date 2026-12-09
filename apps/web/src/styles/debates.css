@@ -622,6 +622,33 @@
     outline-offset: 1px;
   }
 
+  /* A sector at the table: a building, not a face, at the size of the faces beside it. */
+  .debate-sector {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 1.75rem;
+    height: 1.75rem;
+    border-radius: 24%;
+    background-color: var(--vr-accent-wash);
+    color: var(--vr-accent);
+  }
+
+  .debate-sector[data-size="sm"] {
+    width: 1.25rem;
+    height: 1.25rem;
+  }
+
+  .debate-sector[data-size="lg"] {
+    width: 2.25rem;
+    height: 2.25rem;
+  }
+
+  .debate-sector[data-working] {
+    outline: var(--vr-ring) solid var(--vr-accent);
+    outline-offset: 1px;
+  }
+
   /* Who spoke under a letter has no face yet. */
   .debate-post__letter {
     display: grid;

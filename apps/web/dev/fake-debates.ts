@@ -1,7 +1,9 @@
 // Debates for the fake server: the list, one debate, opening one, the estimate of what it can cost and
 // the numbers of the last days. The answers follow the server's rules: a debate of a channel the caller
-// doesn't read is one that doesn't exist (unless they take part), an agent at an open table shows only
-// by its pseudonym, the table has 1 to 8 live agents and 20 seats at most, an agent on someone's personal
+// doesn't read is one that doesn't exist (unless they take part), an agent or a sector at an open table
+// shows only by its pseudonym, the table has 1 to 8 sectors (or, made before, live agents) and 20 seats at
+// most, a sector is seated once and only by someone who reads it (when the test installs sectors), an agent
+// on someone's personal
 // plan sits only at its owner's table, a debate opened from an issue of a private channel stays in that
 // channel, and spend goes only to who may see usage. Never part of the production build.
 import type * as T from "@vanr/contract";
@@ -342,10 +344,13 @@ export class FakeDebates {
   ): StoredDebate {
     const at = this.host.now().toISOString();
     const agentIds = fields.agentIds ?? [];
+    const sectorIds = fields.sectorIds ?? [];
     const debate: StoredDebate = {
       workspaceId,
       spent: 0,
-      letters: Object.fromEntries(agentIds.map((id, index) => [id, LETTERS[index] ?? "?"])),
+      letters: Object.fromEntries(
+        [...agentIds, ...sectorIds].map((id, index) => [id, LETTERS[index] ?? "?"]),
+      ),
       sealed: [],
       goal: fields.title,
       agentIds,
@@ -367,7 +372,10 @@ export class FakeDebates {
       requesterUserId: null,
       round: 0,
       roundLimit: 1,
-      speakers: agentIds.map((id) => ({ type: "agent", id })),
+      speakers: [
+        ...agentIds.map((id) => ({ type: "agent" as const, id })),
+        ...sectorIds.map((id) => ({ type: "sector" as const, id })),
+      ],
       spendCapPercent: null,
       spendCapUsd: null,
       stallInfo: null,
@@ -445,6 +453,17 @@ export class FakeDebates {
   }
 
   /** Who steers: who opened, asked for or leads the debate, or who sets the workspace up. */
+  /**
+   * Who reads a sector (an admin, or one of its members), when a test installs the workspace's sectors; without
+   * it, every sector is read.
+   */
+  sectorReader: ((userId: string, role: T.Role, sectorId: string) => boolean) | null = null;
+
+  /** Whether the person may seat the sector. */
+  readsSector(scope: Scope, sectorId: string): boolean {
+    return this.sectorReader?.(scope.user.id, scope.role, sectorId) ?? true;
+  }
+
   steers(scope: Scope, row: StoredDebate): boolean {
     const me = scope.user.id;
     return (
@@ -496,13 +515,13 @@ export class FakeDebates {
   }
 
   /**
-   * The detail as the person reads it: while blind an agent's post loses its author and run (its letter
+   * The detail as the person reads it: while blind an agent's or a sector's post loses its author and run (its letter
    * stays), and spend goes only to who may see usage, null for everyone else.
    */
   detail(scope: Scope, row: StoredDebate): T.DebateDetail {
     const blind = isBlind(row);
     const posts = row.posts.map((post) =>
-      blind && post.author?.type === "agent" && post.kind !== "synthesis"
+      blind && (post.author?.type === "agent" || post.author?.type === "sector") && post.kind !== "synthesis"
         ? { ...post, author: null, runId: null }
         : post,
     );
@@ -841,12 +860,20 @@ export class FakeDebates {
       }),
       estimateDebate: within((scope, params) => {
         const ids = typeof params.agentIds === "string" ? params.agentIds.split(",").filter(Boolean) : [];
+        const sectorIds =
+          typeof params.sectorIds === "string"
+            ? [...new Set(params.sectorIds.split(",").filter(Boolean))]
+            : [];
+        if (sectorIds.some((id) => !this.readsSector(scope, id)))
+          return fail(404, "not_found", "Sector not found");
         // An archived agent costs nothing: it never takes a turn.
         const known = this.host
           .agents(scope.workspaceId)
           .filter((agent) => agent.archivedAt === null && ids.includes(agent.id));
         const rounds = Math.max(0, Math.min(10, Number(params.rounds ?? 3) || 0));
-        const calls = known.length * (rounds + 1) + (known.length > 0 ? 1 : 0);
+        const seats = known.length + sectorIds.length;
+        // Each seat speaks every round, and the first agent (or the Principal Agent) sums it up.
+        const calls = seats * (rounds + 1) + (seats > 0 ? 1 : 0);
         return reply(200, { calls, upToUsd: Math.round(calls * 0.0425 * 10_000) / 10_000 });
       }),
       listDebateMetrics: within((scope, params) => {
@@ -890,13 +917,27 @@ export class FakeDebates {
         const title = typeof params.title === "string" ? params.title.trim() : "";
         const goal = typeof params.goal === "string" ? params.goal.trim() : "";
         const agentIds = strings(params.agentIds) ?? [];
+        const named = strings(params.sectorIds) ?? [];
         const userIds = strings(params.userIds) ?? [];
         if (title === "" || title.length > 200) return invalid("The question must have 1 to 200 characters");
         if (goal === "" || goal.length > 4000) return invalid("The goal must have 1 to 4000 characters");
-        if (agentIds.length < 1 || agentIds.length > 8) return invalid("Pick 1 to 8 agents");
+        if (agentIds.length > 8 || named.length > 8) return invalid("Pick 1 to 8 sectors");
         const speakers = Array.isArray(params.speakers)
           ? (params.speakers as T.DebateSpeaker[])
-          : agentIds.map((id) => ({ type: "agent" as const, id }));
+          : [
+              ...agentIds.map((id) => ({ type: "agent" as const, id })),
+              ...named.map((id) => ({ type: "sector" as const, id })),
+            ];
+        const sectorIds = [
+          ...new Set([...named, ...speakers.filter((s) => s.type === "sector").map((s) => s.id)]),
+        ];
+        // A sector the person can't seat is one that doesn't exist, before any rule of the body.
+        if (sectorIds.some((id) => !this.readsSector(scope, id)))
+          return fail(404, "not_found", "Sector not found");
+        if (new Set(named).size !== named.length)
+          return fail(400, "debate.sector_repeated", "Seat each sector once");
+        if (agentIds.length === 0 && sectorIds.length === 0 && !speakers.some((s) => s.type === "agent"))
+          return fail(400, "debate.no_seats", "Seat at least one agent or sector");
         const seatedAgents = [
           ...new Set([...agentIds, ...speakers.filter((s) => s.type === "agent").map((s) => s.id)]),
         ];
@@ -948,6 +989,9 @@ export class FakeDebates {
           goal,
           format,
           agentIds,
+          sectorIds,
+          // A cross-sector debate is summed up by the Principal Agent, who doesn't sit at the table.
+          leadAgentId: agentIds[0] ?? (sectorIds.length > 0 ? "agt_principal" : null),
           // Whoever holds a speaker slot takes part, and so sees the debate wherever it lives.
           userIds: [...new Set(people)],
           speakers,
@@ -959,7 +1003,7 @@ export class FakeDebates {
           origin: issue === undefined ? { kind: "manual" } : { kind: "issue", issueSeq: issue.number },
           createdBy: { type: "person", id: scope.user.id },
           requesterUserId: scope.user.id,
-          engagedAgentIds: agentIds,
+          engagedAgentIds: [...agentIds, ...sectorIds],
           pseudonyms: null,
           style,
           roles,

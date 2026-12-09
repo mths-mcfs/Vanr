@@ -3,7 +3,8 @@ import { describe, expect, test } from "bun:test";
 process.env.TZ = "UTC";
 
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { newServer, renderApp } from "../../../../test/app.tsx";
+import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
+import { FakeSectors } from "../../sectors/fake-sectors.test.ts";
 import { RUNNING_REFRESH_MS } from "./Routines.tsx";
 
 const ROUTINES = "/workspace/workspace_birchwood/routines";
@@ -457,5 +458,105 @@ describe("testing, replaying and restoring", () => {
     );
     const sent = app.server.calls.find((call) => call.method === "restoreRoutineVersion");
     expect([Number(sent?.params.version), digest?.version]).toEqual([2, 3]);
+  });
+});
+
+describe("who a routine answers through, and the sectors at its debate", () => {
+  async function newRoutine(app: Awaited<ReturnType<typeof renderApp>>, name: string) {
+    await app.user.click(await screen.findByRole("button", { name: "New routine" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New routine" }));
+    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), name);
+    await app.user.type(dialog.getByRole("textbox", { name: "Instruction" }), "Weigh the paper supplier.");
+    await app.user.type(dialog.getByRole("textbox", { name: "Schedule" }), "every day at 9am");
+    expect(await dialog.findByText(/^Every day at 09:00\. Next run /)).toBeDefined();
+    return dialog;
+  }
+
+  test("a new routine picks no agent: it answers through the Principal Agent", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const dialog = await newRoutine(app, "Paper check");
+    expect(dialog.queryByRole("combobox", { name: "Agent" }) === null).toBe(true);
+    await app.user.click(dialog.getByRole("button", { name: "Create routine" }));
+    expect(await screen.findByText("Paper check created")).toBeDefined();
+    expect(app.server.calls.find((call) => call.method === "createRoutine")?.params.agentId).toBeNull();
+    // The server gives it the workspace's Principal Agent.
+    expect(app.server.work.routines.find((routine) => routine.name === "Paper check")?.agentId).toBe(
+      "agt_scout",
+    );
+  });
+
+  test("a debate routine seats the person's own sectors, with no agent picked", async () => {
+    const server = newServer();
+    new FakeSectors(server);
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_iris", server });
+    const dialog = await newRoutine(app, "Supplier debate");
+    await chooseOption(
+      app,
+      dialog.getByRole("combobox", { name: "Where it answers" }),
+      "As a debate between sectors",
+    );
+    // Íris leads Print: the other sectors aren't hers to seat.
+    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
+    expect(dialog.queryByRole("checkbox", { name: "Shipping" }) === null).toBe(true);
+    await chooseOption(app, dialog.getByRole("combobox", { name: "Rounds of challenge" }), "2");
+    await app.user.click(dialog.getByRole("button", { name: "Create routine" }));
+    expect(await screen.findByText("Supplier debate created")).toBeDefined();
+    const sent = app.server.calls.find((call) => call.method === "createRoutine");
+    expect(sent?.params.agentId).toBeNull();
+    expect(sent?.params.target).toEqual({
+      kind: "debate",
+      agentIds: [],
+      sectorIds: ["sec_print"],
+      roundLimit: 2,
+    });
+    expect(sent?.params.policy).toMatchObject({ review: false });
+  });
+
+  test("a debate with no sector picked holds the routine back", async () => {
+    const server = newServer();
+    new FakeSectors(server);
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await newRoutine(app, "Empty debate");
+    await chooseOption(
+      app,
+      dialog.getByRole("combobox", { name: "Where it answers" }),
+      "As a debate between sectors",
+    );
+    await dialog.findByRole("checkbox", { name: "Print" });
+    expect(dialog.getByRole("button", { name: "Create routine" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  test("an older routine keeps the agent it was made with, and says so", async () => {
+    const server = newServer();
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    if (digest !== undefined) digest.agentId = "agt_tally";
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    expect(await dialog.findByText("Runs through Tally, the agent it was made with.")).toBeDefined();
+    expect(dialog.queryByRole("combobox", { name: "Agent" }) === null).toBe(true);
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
+    expect(app.server.calls.find((call) => call.method === "updateRoutine")?.params.agentId).toBe(
+      "agt_tally",
+    );
+  });
+
+  test("a sector debate routine opens on its sectors and rounds", async () => {
+    const server = newServer();
+    new FakeSectors(server);
+    const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
+    const target = { kind: "debate" as const, agentIds: [], sectorIds: ["sec_print"], roundLimit: 3 };
+    if (digest !== undefined) digest.target = target;
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const dialog = await openEditor(app, "Morning digest");
+    const print = await dialog.findByRole("checkbox", { name: "Print" });
+    expect(print.getAttribute("aria-checked")).toBe("true");
+    await app.user.click(dialog.getByRole("checkbox", { name: "Shipping" }));
+    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
+    expect(app.server.calls.find((call) => call.method === "updateRoutine")?.params.target).toEqual({
+      ...target,
+      sectorIds: ["sec_print", "sec_shipping"],
+    });
   });
 });
