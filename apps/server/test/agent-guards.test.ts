@@ -181,7 +181,7 @@ const OTHER_FAMILIES: Record<string, string> = {
   me: "the person's own profile",
   members: "people",
   notifications: "the person's inbox",
-  processes: "a sector's processes; an agent_task step picks only a granted, active agent",
+  processes: "a sector's processes; an agent_task step runs on the sector itself, with no agent",
   reminders: "a reminder for an archived agent answers 404",
   routines: "routines; a routine's run refuses an archived agent (agent_gone)",
   "runner-pairings": "pairs a runner",
@@ -263,7 +263,7 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "POST /runs/:runId/cancel": { ends: "stops a run" },
   "POST /processes/:processId/runs/:runId/cancel": { ends: "stops a process run" },
   "POST /processes/:processId/runs/:runId/resume": {
-    none: "a paused process run looks again; its agent_task steps pick only active agents",
+    none: "a paused process run looks again; its agent_task steps run on the sector, with no agent",
   },
   "POST /runs/:runId/terminal/takeover": {
     checked:

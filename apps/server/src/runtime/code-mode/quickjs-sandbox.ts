@@ -155,7 +155,7 @@ const MAX_CHILD_OUTPUT_BYTES = 16 * 1024 * 1024;
  */
 const MAX_DONE_ERROR_CHARS = MAX_WIRE_ERROR_NAME_CHARS + 2 * MAX_WIRE_ERROR_CHARS;
 /** Largest `start` message: the longest accepted script, JSON-escaped, plus tool summaries and limits. */
-const MAX_START_BYTES = 6 * MAX_CODE_CHARS + 128 * 1024;
+export const MAX_START_BYTES = 6 * MAX_CODE_CHARS + 128 * 1024;
 
 // Always use `fileURLToPath(import.meta.url)` — NEVER `URL.pathname`, which leaves percent-encoding on accented paths.
 const here = dirname(fileURLToPath(import.meta.url));
