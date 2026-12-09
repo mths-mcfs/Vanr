@@ -179,7 +179,8 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
         await api.get(`${W}/channels`),
         "channels",
       );
-      const agent = await principalAgent(
+      // The sectors run on their own grants, with no agent granted to them (0021); the Principal sits in general.
+      await principalAgent(
         api,
         { workspace },
         { channelIds: channels.filter((c) => c.isGeneral).map((c) => c.id) },
@@ -188,12 +189,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
         const { sector: row } = await json<{ sector: { id: string } }>(
           await api.post(`${W}/sectors`, { data: { name } }),
           `sector ${name}`,
-        );
-        await json(
-          await api.post(`${W}/sectors/${row.id}/grants`, {
-            data: { resourceKind: "agent", resourceId: agent.id, mode: "use" },
-          }),
-          `grant ${name}`,
         );
         return row.id;
       };
@@ -263,7 +258,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
             accountRef: PHONE_ID,
             apiToken: "wa-journey-token",
             webhookSecret: SECRET,
-            agentId: agent.id,
             autoReplyEnabled: true,
             allowlist: [PHONE],
             sectorId: commercial,

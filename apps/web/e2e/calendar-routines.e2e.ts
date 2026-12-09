@@ -379,8 +379,21 @@ test.describe("the routines", () => {
     await expect(failed.getByText(t("work", "recur.status.failed"), { exact: true })).toBeVisible({
       timeout: 60_000,
     });
-    await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agentId}`);
-    const alert = t("chat", "template.routine.failed", { name: "Paper count", summary: "" }).trim();
-    await expect(page.getByText(alert).first()).toBeVisible({ timeout: 30_000 });
+    // The alert is the agent's message in the owner's direct conversation with it. The Principal Agent's place
+    // shows its threads only (its DM address redirects there), so the alert is read where it is written.
+    const { dms } = (await (await api.get(`${base}/dms`)).json()) as {
+      dms: { channelId: string; with: { type: string; id: string } }[];
+    };
+    const dm = dms.find((d) => d.with.type === "agent" && d.with.id === agentId)?.channelId ?? "";
+    const alerts = async () => {
+      const { messages } = (await (await api.get(`${base}/channels/${dm}/messages`)).json()) as {
+        messages: { author: { type: string; id: string }; meta: { bodyTemplate?: string } }[];
+      };
+      return messages
+        .filter((m) => m.author.type === "agent" && m.author.id === agentId)
+        .map((m) => m.meta.bodyTemplate)
+        .filter((template) => template?.startsWith("routine."));
+    };
+    await expect.poll(alerts, { timeout: 30_000 }).toEqual(["routine.failed"]);
   });
 });
