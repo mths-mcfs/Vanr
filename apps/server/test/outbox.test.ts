@@ -23,6 +23,7 @@ import {
 import type { RunningServer } from "../src/server";
 import { type FakeMailServer, startFakeMail } from "./fake-mail";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, seedChannel, seedWorkspace } from "./seed";
 
 const WINDOW_MS = 30_000;
@@ -60,7 +61,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Outbox");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const agentId = newId("agt");
-  await server.deps.db.insert(agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "Lia",
@@ -784,7 +785,7 @@ describe("stopping the server", () => {
       const ana = await signedIn(own, "Ana", email("ana"));
       const { workspaceId, general } = await seedWorkspace(own, ana, "Stop");
       const agentId = newId("agt");
-      await own.deps.db.insert(agents).values({
+      await swapPrincipal(own.deps.db, {
         id: agentId,
         workspaceId,
         name: "Lia",

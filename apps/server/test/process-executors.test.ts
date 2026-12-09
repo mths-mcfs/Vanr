@@ -156,26 +156,18 @@ describe("wiki writes (S3, A3)", () => {
     });
   });
 
-  test("an agent the sector was granted creates a draft page in the sector", async () => {
+  test("a run the agent started, with nobody asking, puts no page in the sector (S7)", async () => {
     const agent = await seedAgent(server, workspaceId, ana);
-    await server.deps.db.insert(sectorGrants).values({
-      id: newId("sgr"),
-      workspaceId,
-      sectorId,
-      resourceKind: "agent",
-      resourceId: agent.id,
-      mode: "use",
-    });
     const { run } = await runStep(wikiStep("create", { title: "Lead notes", body: "Notes" }), {
       type: "agent",
       id: agent.id,
     });
-    expect(run?.status).toBe("succeeded");
-    const [page] = await server.deps.db
+    expect(run?.status).toBe("failed");
+    const pages = await server.deps.db
       .select()
       .from(knowledgePages)
       .where(and(eq(knowledgePages.workspaceId, workspaceId), eq(knowledgePages.title, "Lead notes")));
-    expect(page).toMatchObject({ sectorId, docStatus: "draft" });
+    expect(pages).toEqual([]);
   });
 });
 

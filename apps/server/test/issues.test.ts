@@ -28,6 +28,7 @@ import {
   TestSocket,
   waitFor,
 } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -72,7 +73,7 @@ const notices = async (who: Person, workspaceId: string) =>
 
 async function seedAgent(workspaceId: string, owner: Person, handle: string) {
   const id = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId,
     name: handle,
@@ -882,7 +883,7 @@ describe("asking an agent", () => {
         const ana = await signedIn(own, "Ana", email("ana"));
         const { workspaceId } = await seedWorkspace(own, ana, "Board");
         const lia = newId("agt");
-        await own.deps.db.insert(schema.agents).values({
+        await swapPrincipal(own.deps.db, {
           id: lia,
           workspaceId,
           name: "Lia",
@@ -926,7 +927,7 @@ describe("asking an agent", () => {
         const ana = await signedIn(own, "Ana", email("ana"));
         const { workspaceId } = await seedWorkspace(own, ana, "Board");
         const lia = newId("agt");
-        await own.deps.db.insert(schema.agents).values({
+        await swapPrincipal(own.deps.db, {
           id: lia,
           workspaceId,
           name: "Lia",
@@ -962,7 +963,7 @@ describe("asking an agent", () => {
         const ana = await signedIn(own, "Ana", email("ana"));
         const { workspaceId } = await seedWorkspace(own, ana, "Board");
         const lia = newId("agt");
-        await own.deps.db.insert(schema.agents).values({
+        await swapPrincipal(own.deps.db, {
           id: lia,
           workspaceId,
           name: "Lia",

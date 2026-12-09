@@ -6,6 +6,7 @@ import { newId } from "@vanr/engine/ids";
 import { contentSha256, MEMORY_ITEM_MAX_BYTES } from "@vanr/engine/memory";
 import { and, asc, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { swapPrincipal } from "../test/principal";
 import { seedWorkspace } from "../test/seed";
 import { createMemory, type MemoryRow, memoryPrompt } from "./agent-memory";
 import type { AgentRow } from "./agents";
@@ -41,20 +42,17 @@ beforeAll(async () => {
 afterAll(() => server.stop(), SERVER_TEST_MS);
 
 async function newAgent(handle: string): Promise<AgentRow> {
-  const [row] = await server.deps.db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: handle,
-      handle,
-      role: "support",
-      instructions: "",
-      model: "claude-haiku-5-5",
-      ownerUserId: me.userId,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
+  const row = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: handle,
+    handle,
+    role: "support",
+    instructions: "",
+    model: "claude-haiku-5-5",
+    ownerUserId: me.userId,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   if (!row) throw new Error("no agent");
   return row;
 }

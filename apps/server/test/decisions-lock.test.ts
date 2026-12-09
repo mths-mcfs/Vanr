@@ -34,6 +34,7 @@ import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 import { memberOf, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -171,7 +172,7 @@ const settled = (side: string, p: Promise<unknown>) =>
 async function approvalOf(server: RunningServer, me: WorkspaceMember) {
   const { db } = server.deps;
   const agentId = newId("agt");
-  await db.insert(schema.agents).values({
+  await swapPrincipal(db, {
     id: agentId,
     workspaceId: me.workspaceId,
     name: "Lia",

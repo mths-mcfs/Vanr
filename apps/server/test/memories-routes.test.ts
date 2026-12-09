@@ -23,6 +23,7 @@ import {
 } from "../src/routes/memories";
 import type { RunningServer } from "../src/server";
 import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let clock = new Date("2026-11-14T12:00:00Z");
@@ -43,7 +44,7 @@ async function team() {
   const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
   const agent = async (owner: Person, handle: string) => {
     const id = newId("agt");
-    await server.deps.db.insert(schema.agents).values({
+    await swapPrincipal(server.deps.db, {
       id,
       workspaceId,
       name: handle,

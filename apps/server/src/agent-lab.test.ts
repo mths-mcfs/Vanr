@@ -5,6 +5,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { swapPrincipal } from "../test/principal";
 import {
   checkReply,
   evalSystem,
@@ -30,20 +31,17 @@ beforeAll(async () => {
     context: "We sell bikes.",
     user: ana.user,
   });
-  const [row] = await server.deps.db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: "Lia",
-      handle: "lia",
-      role: "support",
-      instructions: "Be kind.",
-      model: "claude-haiku-5-5",
-      ownerUserId: ana.user.id,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
+  const row = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: "Lia",
+    handle: "lia",
+    role: "support",
+    instructions: "Be kind.",
+    model: "claude-haiku-5-5",
+    ownerUserId: ana.user.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   if (!row) throw new Error("no agent");
   agent = row;
 }, SERVER_TEST_MS);

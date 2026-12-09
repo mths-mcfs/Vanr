@@ -14,6 +14,7 @@ import { MAX_FILE, MAX_FILES } from "../src/github";
 import type { RunningServer } from "../src/server";
 import { draftSkillFromRun } from "../src/skill-drafts";
 import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 const RAW = "https://raw.githubusercontent.com";
@@ -132,7 +133,7 @@ async function seedRun(
   status: "running" | "done" = "done",
 ) {
   const agentId = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: `bot${++n}`,

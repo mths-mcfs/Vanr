@@ -16,6 +16,7 @@ import type { AgentRow } from "../src/agents";
 import type { WorkspaceMember } from "../src/context";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -32,20 +33,17 @@ const skills = [
 async function existingAgent(): Promise<{ me: WorkspaceMember; agent: AgentRow }> {
   const ana = await signedIn(server, "Ana", `ana${newId("x")}@builder.test`);
   const { workspaceId } = await seedWorkspace(server, ana, "Builder");
-  const [agent] = await server.deps.db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: "Lia",
-      handle: "lia",
-      role: "support",
-      model: "claude-opus-5-5",
-      instructions: "Be brief.",
-      ownerUserId: ana.user.id,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
+  const agent = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: "Lia",
+    handle: "lia",
+    role: "support",
+    model: "claude-opus-5-5",
+    instructions: "Be brief.",
+    ownerUserId: ana.user.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   if (!agent) throw new Error("no agent");
   return { me: { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" }, agent };
 }

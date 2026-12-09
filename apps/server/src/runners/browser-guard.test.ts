@@ -3,6 +3,7 @@
 // agent's own, nor the reverse.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
+import { swapPrincipal } from "../../test/principal";
 import type { AppDeps } from "../context";
 import { createWorkspace } from "../members";
 import { lastSite } from "./agent-tools";
@@ -21,7 +22,7 @@ beforeAll(async () => {
   workspaceId = (
     await createWorkspace(opened.db, { name: "W", context: "", user: { id: "u1", name: "Ana" } })
   ).workspaceId;
-  await opened.db.insert(schema.agents).values({
+  await swapPrincipal(opened.db, {
     id: agentId,
     workspaceId,
     name: "lia",

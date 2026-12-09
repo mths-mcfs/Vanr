@@ -13,6 +13,7 @@ import { createWorkspace, memberRows } from "../src/members";
 import { registerInvitations } from "../src/routes/invitations";
 import type { RunningServer } from "../src/server";
 import { Browser, body as read, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 
 // Many HTTP calls per test against a real server: a loaded host needs more than the default 5 s.
 setDefaultTimeout(30_000);
@@ -908,7 +909,7 @@ describe("workspace route rules", () => {
       const other = (await create(bento.browser, { name: "Elsewhere" })).workspace.id;
       const agent = async (workspaceId: string, name: string, budgetPerMonthUsd: number | null) => {
         const agentId = newId("agent");
-        await server.deps.db.insert(schema.agents).values({
+        await swapPrincipal(server.deps.db, {
           id: agentId,
           workspaceId,
           name,

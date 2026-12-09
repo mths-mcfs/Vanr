@@ -27,6 +27,7 @@ import { RunnerCallError } from "../src/runners/hub";
 import { installScript } from "../src/runners/install";
 import type { RunningServer } from "../src/server";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
+import { swapPrincipal } from "./principal";
 
 // Runners end to end: the real runner pairs by code, connects to the runners' WebSocket and serves the server's
 // requests. It includes the two problems of the original this step fixes: secrets written in the clear on disk
@@ -76,7 +77,7 @@ async function team() {
   const beto = await signedIn(server, "Beto", email("beto"));
   await joinWorkspace(server.deps.db, { workspaceId, userId: beto.user.id, name: "Beto", role: "member" });
   const lia = { id: newId("agt"), handle: "lia" };
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: lia.id,
     workspaceId,
     name: "Lia",

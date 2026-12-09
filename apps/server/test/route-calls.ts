@@ -1,11 +1,12 @@
-// Raw HTTP calls and the rows the route tests stand on. `seedAgent` is a minimal fixture: it writes the agent's
-// columns and its channel memberships only, not what the agents route also creates (`createdBy`, the first
+// Raw HTTP calls and the rows the route tests stand on. `seedAgent` is a minimal fixture: it makes the workspace's
+// one agent (its Principal Agent, `swapPrincipal`) with its columns and its channel memberships only, not what the agents route also creates (`createdBy`, the first
 // instructions version, the `*` grant), so a test that needs those sets them itself. Everything else goes through
 // the real routes.
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { AgentRow } from "../src/agents";
 import type { RunningServer } from "../src/server";
+import { swapPrincipal } from "./principal";
 import type { Person } from "./seed";
 
 export interface Called {
@@ -63,22 +64,17 @@ export async function seedAgent(
   handle: string,
   channelIds: string[] = [],
 ): Promise<AgentRow> {
-  const { db } = server.deps;
-  const [row] = await db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: handle[0]?.toUpperCase() + handle.slice(1),
-      handle,
-      role: "support",
-      instructions: "",
-      model: "claude-haiku-5-5",
-      ownerUserId: owner.user.id,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
-  if (!row) throw new Error("no agent");
+  const row = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: handle[0]?.toUpperCase() + handle.slice(1),
+    handle,
+    role: "support",
+    instructions: "",
+    model: "claude-haiku-5-5",
+    ownerUserId: owner.user.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   for (const channelId of channelIds) await addToChannel(server, channelId, { type: "agent", id: row.id });
   return row;
 }

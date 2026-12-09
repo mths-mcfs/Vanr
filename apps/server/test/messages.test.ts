@@ -10,6 +10,7 @@ import { hydrate, listMessages, postMessage } from "../src/messages";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -31,7 +32,7 @@ async function team() {
 
 async function seedAgent(workspaceId: string, owner: Person, handle: string) {
   const id = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId,
     name: handle,

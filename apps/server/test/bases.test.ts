@@ -33,6 +33,7 @@ import { backfillSearch } from "../src/search-index";
 import type { RunningServer } from "../src/server";
 import { apiError, type BasesApi, basesApi, baseWithTypes, fuzzAgainstOracle } from "./bases-api";
 import { Browser, body, SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 /** Rows straight into the domain (the import's path), without the CSV. */
@@ -2516,7 +2517,7 @@ describe("bases: undo and redo of an agent's write", () => {
   async function withAction() {
     const t = await team();
     const agentId = newId("agt");
-    await server.deps.db.insert(schema.agents).values({
+    await swapPrincipal(server.deps.db, {
       id: agentId,
       workspaceId: t.workspaceId,
       name: "Lia",

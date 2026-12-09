@@ -13,6 +13,7 @@ import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";
 import { createPage, savePage } from "../src/wiki";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let clock = new Date("2026-11-14T12:00:00Z");
@@ -46,7 +47,7 @@ async function team() {
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const carla = await memberOf(server, workspaceId, "Carla", email("carla"));
   const agentId = newId("agt");
-  await server.deps.db.insert(agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "Lia",

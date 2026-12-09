@@ -10,6 +10,7 @@ import { CONTRACT_PRICES } from "@vanr/engine/usage-contract";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { wrapQuery } from "../test/lock-double";
+import { swapPrincipal } from "../test/principal";
 import type { AppDeps, AppEnv } from "./context";
 import { errorBody, HttpError } from "./http";
 import { createWorkspace, joinWorkspace } from "./members";
@@ -97,7 +98,7 @@ async function sector(name: string, extra: Record<string, unknown> = {}) {
 
 async function agent(workspaceId: string, handle: string) {
   const id = newId("agt");
-  await opened.db.insert(schema.agents).values({
+  await swapPrincipal(opened.db, {
     id,
     workspaceId,
     name: handle,
@@ -515,7 +516,7 @@ describe("sectors: a write that read the sector before an archive committed", ()
     const stalePaused = await sectorAccess(opened.db, admin(), paused.sector.id);
     for (const a of [stale, stalePaused])
       await archiveSector(opened.db, await sectorAccess(opened.db, admin(), a.sector.id), at);
-    const lia = await agent(ws, "lia-racing");
+    const linear = await connection(ws, "Racing Linear");
     const attempts: (() => Promise<unknown>)[] = [
       () => updateSector(opened.db, stale, { name: "Renamed", budgetPerMonthUsd: 99 }, at),
       () => pauseSector(opened.db, stale, { by: ana.id, reason: "late", at }),
@@ -523,8 +524,8 @@ describe("sectors: a write that read the sector before an archive committed", ()
       () => setSectorMember(opened.db, stale, { userId: bia.id, role: "lead", at }),
       () =>
         grantToSector(opened.db, stale, {
-          resourceKind: "agent",
-          resourceId: lia,
+          resourceKind: "connection",
+          resourceId: linear,
           mode: "use",
           by: ana.id,
           at,

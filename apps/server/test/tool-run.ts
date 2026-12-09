@@ -15,6 +15,7 @@ import { postMessage } from "../src/messages";
 import { AGENT_TOOLS } from "../src/runtime/content-tools";
 import { type RanTool, runTool, type ToolContext, type ToolDef } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
+import { swapPrincipal } from "./principal";
 import type { Person } from "./seed";
 
 const { agents, channels, channelMemberships, reversibleActions, runners } = schema;
@@ -40,8 +41,8 @@ export const passThroughSandbox = (): CommandSandbox => ({
 let n = 0;
 
 /**
- * An agent of the workspace, in the given channels (an agent reads only the channels it is in), with every
- * built-in tool granted unless `scopes` says otherwise.
+ * The workspace's agent (its Principal Agent), in the given channels (an agent reads only the channels it is in),
+ * with every built-in tool granted unless `scopes` says otherwise.
  */
 export async function seedAgent(
   server: RunningServer,
@@ -51,7 +52,7 @@ export async function seedAgent(
 ): Promise<AgentRow> {
   const name = opts.name ?? "Lia";
   const id = newId("agent");
-  await server.deps.db.insert(agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId,
     name,

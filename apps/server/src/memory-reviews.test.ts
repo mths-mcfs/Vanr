@@ -8,6 +8,7 @@ import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { swapPrincipal } from "../test/principal";
 import {
   changeMemory,
   createMemory,
@@ -44,7 +45,7 @@ beforeAll(async () => {
   ana = { workspaceId, userId: a.user.id, role: "owner", handle: "ana" };
   beto = { workspaceId, userId: b.user.id, role: "member", handle: "beto" };
   agentId = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "Lia",
@@ -669,7 +670,7 @@ describe("memory reviews", () => {
 
   test("findConflictingMemory paginates past 250 rows and concurrent conflicting creates queue a contradiction review", async () => {
     const bulkAgentId = newId("agt");
-    await server.deps.db.insert(schema.agents).values({
+    await swapPrincipal(server.deps.db, {
       id: bulkAgentId,
       workspaceId,
       name: "Bulk",

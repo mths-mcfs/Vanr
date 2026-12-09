@@ -9,6 +9,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
+import { swapPrincipal } from "../../test/principal";
 import { memberOf, seedChannel, seedWorkspace } from "../../test/seed";
 import type { AppEnv, WorkspaceMember } from "../context";
 import { isUniqueViolation } from "../db-errors";
@@ -223,7 +224,7 @@ async function approvalItem(
 ) {
   const { db } = server.deps;
   const agentId = newId("agt");
-  await db.insert(schema.agents).values({
+  await swapPrincipal(db, {
     id: agentId,
     workspaceId: ws,
     name: "Lia",
@@ -1001,7 +1002,7 @@ describe("coverage", () => {
     });
     const kit = newId("agt");
     const appearance = { color: "blue", eyes: "dot", adornment: "none" } as const;
-    await db.insert(schema.agents).values({
+    await swapPrincipal(db, {
       id: kit,
       workspaceId: fresh,
       name: "Kit",

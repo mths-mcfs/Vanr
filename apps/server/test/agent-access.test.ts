@@ -1,4 +1,4 @@
-// The agent routes follow the channel and runner rules: a delegation from a private channel, a live run there, an
+// The agent routes follow the channel and runner rules: a live run in a private channel, an
 // agent's spend and a memory's channel don't show to whoever can't see them, the browser on a runner is driven only
 // by whoever may use the runner, and an archived agent takes no writes.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -145,64 +145,6 @@ async function archivedWhileSending(t: Team, method: string, path: string, paylo
   const res = await pending;
   return [res.status, ((await res.json()) as { error?: { code?: string } }).error?.code];
 }
-
-/** A delegation lia asked helper from #secret: lia's run in the channel and helper's run with no channel. */
-async function delegationFromSecret(t: Team) {
-  const askingRun = await insertRun(t, { agentId: t.lia.id, channelId: t.secret, what: "board prep" });
-  const delegateRun = await insertRun(t, {
-    agentId: t.helper.id,
-    channelId: null,
-    sourceChannelId: t.secret,
-    what: "@lia: merger terms",
-  });
-  await server.deps.db.insert(schema.delegations).values({
-    id: newId("cons"),
-    workspaceId: t.workspaceId,
-    requesterAgentId: t.lia.id,
-    delegateAgentId: t.helper.id,
-    runId: askingRun,
-    channelId: t.secret,
-    question: "merger terms",
-    status: "answered",
-  });
-  return delegateRun;
-}
-
-describe("a delegation asked from a private channel", () => {
-  test(
-    "GET /runs lists it only to whoever reads the channel, like the run's detail",
-    async () => {
-      const t = await team();
-      const runId = await delegationFromSecret(t);
-      const listed = async (who: Person) =>
-        (await call(who, "GET", `${t.w}/runs?agentId=${t.helper.id}`)).body.runs.map(
-          (r: { id: string; what: string }) => [r.id, r.what],
-        );
-      expect(await listed(t.ana)).toEqual([[runId, "@lia: merger terms"]]);
-      expect(await listed(t.beto)).toEqual([]);
-      expect(await listed(t.carla)).toEqual([]);
-      // The list and the detail say the same.
-      expect((await call(t.ana, "GET", `${t.w}/runs/${runId}`)).status).toBe(200);
-      expect((await call(t.carla, "GET", `${t.w}/runs/${runId}`)).status).toBe(404);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "GET /team shows it only to whoever reads the channel it was asked from",
-    async () => {
-      const t = await team();
-      await delegationFromSecret(t);
-      const delegations = async (who: Person) => (await call(who, "GET", `${t.w}/team`)).body.delegations;
-      expect(await delegations(t.ana)).toMatchObject([
-        { requesterAgentId: t.lia.id, delegateAgentId: t.helper.id, status: "answered" },
-      ]);
-      expect(await delegations(t.beto)).toEqual([]);
-      expect(await delegations(t.carla)).toEqual([]);
-    },
-    SERVER_TEST_MS,
-  );
-});
 
 describe("an agent working in a private channel", () => {
   test(

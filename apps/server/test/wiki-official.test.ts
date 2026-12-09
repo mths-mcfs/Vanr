@@ -1005,6 +1005,47 @@ describe("review round 2", () => {
     ).rejects.toMatchObject({ status: 404 });
   });
 
+  test("S7: the agent puts a page in a sector or makes it official only on the authority of the person who asked it", async () => {
+    const { workspaceId, ana, beto, caio } = await team();
+    const sales = await sector(workspaceId, "Sales", [
+      { who: beto, role: "lead" },
+      { who: caio, role: "member" },
+    ]);
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    const write = (title: string, requester: Person | null, more: { docStatus?: "official" } = {}) =>
+      db().transaction(async (tx) => {
+        const out = await wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          requesterUserId: requester?.user.id ?? null,
+          pageId: null,
+          title,
+          body: "Notes",
+          sectorId: sales,
+          ...more,
+        });
+        return out.value.pageId;
+      });
+    // Nobody asked (a routine, a run nobody started): no page goes into the sector.
+    await expect(write("For nobody", null)).rejects.toMatchObject({ status: 403, code: "wiki.requester" });
+    // Ana is an admin, outside the sector but over it; Caio is in it; Beto leads it.
+    expect(await write("For Caio", caio)).toStartWith("wiki_");
+    expect(await write("For Ana", ana)).toStartWith("wiki_");
+    const outsider = await memberOf(server, workspaceId, "Dora", email("dora"));
+    await expect(write("For Dora", outsider)).rejects.toMatchObject({ status: 403 });
+    // Official takes the sector's governor: its lead or an admin, never a member.
+    await expect(write("Rule for Caio", caio, { docStatus: "official" })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(await write("Rule for Beto", beto, { docStatus: "official" })).toStartWith("wiki_");
+    const pages = await db()
+      .select({ title: schema.knowledgePages.title, sectorId: schema.knowledgePages.sectorId })
+      .from(schema.knowledgePages)
+      .where(eq(schema.knowledgePages.workspaceId, workspaceId));
+    expect(pages.map((p) => p.title).sort()).toEqual(["For Ana", "For Caio", "Rule for Beto"]);
+    expect(pages.every((p) => p.sectorId === sales)).toBe(true);
+  });
+
   test("setting an active watcher active again keeps its break: no new event", async () => {
     const { workspaceId, ana } = await team();
     const base = await basesApi(ana.browser).create(workspaceId, { title: "Empty" });

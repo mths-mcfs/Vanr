@@ -10,6 +10,7 @@ import { and, eq } from "drizzle-orm";
 import { createMemory } from "../src/agent-memory";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -27,7 +28,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Memory");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const lia = { id: newId("agt") };
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: lia.id,
     workspaceId,
     name: "Lia",

@@ -29,6 +29,7 @@ import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 import { call, seedAgent, ws } from "./route-calls";
 import { memberOf, seedChannel, seedWorkspace } from "./seed";
 
@@ -58,20 +59,17 @@ async function withServer(
         type: "person",
         id: (await memberOf(server, workspaceId, `P${i}`, `p${i}@${host}.test`)).user.id,
       });
-    const [agent] = await server.deps.db
-      .insert(schema.agents)
-      .values({
-        id: newId("agt"),
-        workspaceId,
-        name: "Rita",
-        handle: "rita",
-        role: "support",
-        instructions: "",
-        model: "claude-haiku-5-5",
-        ownerUserId: ana.user.id,
-        appearance: { color: "blue", eyes: "dot", adornment: "none" },
-      })
-      .returning();
+    const agent = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId,
+      name: "Rita",
+      handle: "rita",
+      role: "support",
+      instructions: "",
+      model: "claude-haiku-5-5",
+      ownerUserId: ana.user.id,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
     if (!agent) throw new Error("no agent");
     await run(server, admin, { workspaceId, people, agentId: agent.id });
   } finally {

@@ -15,6 +15,7 @@ import { deliverDue, type OutboxRun, queueSend } from "../src/outbox";
 import type { RunningServer } from "../src/server";
 import { type FakeMailServer, startFakeMail } from "./fake-mail";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, seedChannel, seedWorkspace } from "./seed";
 
 const WINDOW_MS = 30_000;
@@ -33,7 +34,7 @@ afterAll(async () => {
   mail.stop();
 }, SERVER_TEST_MS);
 
-const { outbox, reversibleActions, integrationUsage, messages, agents } = schema;
+const { outbox, reversibleActions, integrationUsage, messages } = schema;
 let n = 0;
 const email = (who: string) => `${who}${++n}@undo.test`;
 /** The deadline passes and the runtime's sweep delivers what is due. */
@@ -50,7 +51,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const agentId = newId("agt");
-  await server.deps.db.insert(agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "Lia",

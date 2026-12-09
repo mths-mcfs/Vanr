@@ -64,7 +64,6 @@ describe("a bridge with no agent answers for its sector", () => {
     "it replies to the customer on the bridge's model, then the sector's fast model, then its model, and bills the sector with no agent",
     async () => {
       const world = await deskWorld(server, model);
-      expect((await world.bridgeRow())?.agentId).toBeNull();
       const turn = async (text: string) => {
         const before = model.requests.length;
         await world.post(`[[reply:${text}]]`);

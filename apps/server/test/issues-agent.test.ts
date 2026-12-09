@@ -23,6 +23,7 @@ import {
   TestSocket,
   waitFor,
 } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -62,7 +63,7 @@ async function team() {
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const agent = async (handle: string, extra: Partial<typeof schema.agents.$inferInsert> = {}) => {
     const id = newId("agt");
-    await server.deps.db.insert(schema.agents).values({
+    await swapPrincipal(server.deps.db, {
       id,
       workspaceId,
       name: handle,

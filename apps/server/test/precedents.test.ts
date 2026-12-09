@@ -1,7 +1,8 @@
 // Sector and process precedents (agent-memory.ts, routes/memories.ts): two processes of one sector each keep their
 // own file at the same path, the search answers by valid time with the process's precedents before the sector's
-// and never another store's, the writer commits only with its caller's transaction, and only a sector's lead, an
-// admin or an agent granted write on the sector writes, while its members read and everyone else sees nothing.
+// and never another store's, the writer commits only with its caller's transaction, and only a sector's lead or an
+// admin writes (the workspace's agent only for one of them, who asked it), while its members read and everyone else
+// sees nothing.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Memory, MemoryVersion, PrecedentWrite } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -28,6 +29,7 @@ import { HttpError } from "../src/http";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 let clock = new Date("2026-12-01T12:00:00Z");
@@ -89,7 +91,7 @@ async function team(s: RunningServer = server) {
   ]);
   const agent = async (handle: string, archived = false) => {
     const id = newId("agt");
-    await db.insert(schema.agents).values({
+    await swapPrincipal(db, {
       id,
       workspaceId,
       name: handle,
@@ -102,21 +104,7 @@ async function team(s: RunningServer = server) {
     return id;
   };
   const bot = await agent("bot");
-  const lurker = await agent("lurker");
   const ghost = await agent("ghost", true);
-  const grant = (agentId: string, mode: "read" | "use" | "write", revoked = false) =>
-    db.insert(schema.sectorGrants).values({
-      id: newId("sgr"),
-      workspaceId,
-      sectorId: sales,
-      resourceKind: "agent",
-      resourceId: agentId,
-      mode,
-      revokedAt: revoked ? clock : null,
-    });
-  await grant(bot, "write");
-  await grant(lurker, "use");
-  await grant(ghost, "write");
   return {
     server: s,
     workspaceId,
@@ -133,9 +121,7 @@ async function team(s: RunningServer = server) {
     retired,
     triage,
     bot,
-    lurker,
     ghost,
-    grant,
   };
 }
 type Team = Awaited<ReturnType<typeof team>>;
@@ -579,40 +565,49 @@ describe("who writes", () => {
     }
   });
 
-  test("agents: active, of the workspace, with a live write grant on the sector", async () => {
+  test("an agent writes only for the person who asked it, with that person's authority, and never for nobody", async () => {
     const t = await team();
     const other = await team();
-    expect(
-      await write(t, { actor: { type: "agent", id: t.bot }, processId: t.quote, text: "By bot" }),
-    ).toStartWith("mem_");
-    const row = await rowOf(
-      await write(t, { actor: { type: "agent", id: t.bot }, text: "Bot origin", kind: "lesson" }),
+    const asked = (requester: Person | null) => ({
+      actor: { type: "agent" as const, id: t.bot },
+      requesterUserId: requester?.user.id ?? null,
+    });
+    expect(await write(t, { ...asked(t.leo), processId: t.quote, text: "By bot for the lead" })).toStartWith(
+      "mem_",
     );
+    expect(await write(t, { ...asked(t.ana), text: "By bot for the admin" })).toStartWith("mem_");
+    const row = await rowOf(await write(t, { ...asked(t.leo), text: "Bot origin", kind: "lesson" }));
     expect(row).toMatchObject({ verified: false, source: "precedent", kind: "lesson" });
     expect(row.origin?.by).toEqual({ type: "agent", id: t.bot });
 
-    expect(
-      (await failure(write(t, { actor: { type: "agent", id: t.lurker }, text: "use only" }))).status,
-    ).toBe(403);
-    const archived = await failure(write(t, { actor: { type: "agent", id: t.ghost }, text: "archived" }));
+    // Nobody asked (a routine, a run with no person): refused, whatever the agent is.
+    const nobody = await failure(write(t, { ...asked(null), text: "for nobody" }));
+    expect(nobody.status).toBe(403);
+    expect(nobody.code).toBe("memory.precedent_writer");
+    expect((await failure(write(t, { actor: { type: "agent", id: t.bot }, text: "unset" }))).status).toBe(
+      403,
+    );
+    // A member who reads the sector, someone outside it, and the lead in a sector they don't lead write nothing.
+    for (const who of [t.mia, t.olga])
+      expect((await failure(write(t, { ...asked(who), text: "not theirs" }))).status).toBe(403);
+    expect((await failure(write(t, { ...asked(t.leo), sectorId: t.support, text: "x" }))).status).toBe(403);
+    // An archived agent, and another workspace's agent, write nothing either.
+    const archived = await failure(
+      write(t, { actor: { type: "agent", id: t.ghost }, requesterUserId: t.leo.user.id, text: "archived" }),
+    );
     expect(archived.status).toBe(409);
     expect(archived.code).toBe("agent.archived");
     expect(
-      (await failure(write(t, { actor: { type: "agent", id: other.bot }, text: "foreign" }))).status,
+      (
+        await failure(
+          write(t, {
+            actor: { type: "agent", id: other.bot },
+            requesterUserId: t.leo.user.id,
+            text: "foreign",
+          }),
+        )
+      ).status,
     ).toBe(403);
-    // The grant is on Sales, not Support.
-    expect(
-      (await failure(write(t, { actor: { type: "agent", id: t.bot }, sectorId: t.support, text: "x" })))
-        .status,
-    ).toBe(403);
-    // A revoked grant writes nothing.
-    await server.deps.db
-      .update(schema.sectorGrants)
-      .set({ revokedAt: clock })
-      .where(and(eq(schema.sectorGrants.resourceId, t.bot), eq(schema.sectorGrants.sectorId, t.sales)));
-    expect((await failure(write(t, { actor: { type: "agent", id: t.bot }, text: "revoked" }))).status).toBe(
-      403,
-    );
   });
 });
 
@@ -926,13 +921,13 @@ describe("a superseded or archived precedent keeps its window", () => {
 });
 
 describe("the writer is read again under the lock", () => {
-  test("a demoted lead, a removed lead, a demoted admin and a revoked agent change nothing", async () => {
+  test("a demoted lead, a removed lead, a demoted admin and an agent nobody asked change nothing", async () => {
     const t = await team();
     const { db } = server.deps;
     const p = await write(t, { path: "terms.md", text: "Net 30" });
     const created = (await versionsOf(p))[0];
     if (!created) throw new Error("no version");
-    await write(t, { actor: { type: "agent", id: t.bot }, text: "Bot rule" });
+    await write(t, { actor: { type: "agent", id: t.bot }, requesterUserId: t.leo.user.id, text: "Bot rule" });
     const leo = { type: "person", id: t.leo.user.id } as const;
     const edit = (author: Author) =>
       changeMemory(db, clock, p, { text: "Net 15" }, { op: "update", author, reason: "" });
@@ -960,10 +955,6 @@ describe("the writer is read again under the lock", () => {
       .where(and(eq(schema.members.workspaceId, t.workspaceId), eq(schema.members.userId, t.ada.user.id)));
     expect((await failure(edit(ada))).status).toBe(403);
 
-    await db
-      .update(schema.sectorGrants)
-      .set({ revokedAt: clock })
-      .where(and(eq(schema.sectorGrants.resourceId, t.bot), eq(schema.sectorGrants.sectorId, t.sales)));
     expect((await failure(edit({ type: "agent", id: t.bot, runId: null }))).status).toBe(403);
 
     expect((await rowOf(p)).text).toBe("Net 30");

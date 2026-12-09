@@ -10,7 +10,6 @@ import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/harness";
 import { memberOf, type Person, seedWorkspace } from "../../../test/seed";
 import { seedAgent, toolRun } from "../../../test/tool-run";
-import { type AgentRow, lockPrincipal, takePrincipal } from "../../agents";
 import { createDatabase } from "../../bases/write";
 import { openDm } from "../../channels";
 import type { WorkspaceMember } from "../../context";
@@ -27,7 +26,7 @@ import {
   listDeskBridgesTool,
 } from "./decisions-desk";
 
-const { agents, externalBridges, members, processes, sectors, sectorMembers } = schema;
+const { externalBridges, members, processes, sectors, sectorMembers } = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -44,16 +43,6 @@ const tools: ToolDef<unknown>[] = [
   listDeskBridgesTool(),
   configureDeskBridgeTool(),
 ];
-
-async function makePrimary(agent: AgentRow): Promise<AgentRow> {
-  return server.deps.db.transaction(async (tx) => {
-    await lockPrincipal(tx, agent.workspaceId);
-    await takePrincipal(tx, agent.workspaceId, agent.id);
-    const [row] = await tx.select().from(agents).where(eq(agents.id, agent.id));
-    if (!row) throw new Error("agent gone");
-    return row;
-  });
-}
 
 async function seedSector(workspaceId: string, name: string) {
   const id = newId("sec");
@@ -133,7 +122,7 @@ async function world() {
     support: await handoff(support, "conv-support"),
     none: await handoff(null, "conv-none"),
   };
-  const lia = await makePrimary(await seedAgent(server, workspaceId, ana, { channels: [general] }));
+  const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
   const session = async (asker: Person) => {
     const dm = await openDm(server.deps.db, {
       workspaceId,

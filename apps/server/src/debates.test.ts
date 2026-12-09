@@ -11,6 +11,7 @@ import { emptyUsage, ModelError, type ModelRequest } from "@vanr/engine/models/t
 import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "../test/harness";
 import { wrapQuery } from "../test/lock-double";
+import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import type { AgentRow } from "./agents";
 import type { AppDeps } from "./context";
@@ -100,20 +101,17 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 const person = (p: Person): ActorRef => ({ type: "person", id: p.user.id });
 
 async function newAgent(handle: string): Promise<AgentRow> {
-  const [row] = await server.deps.db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: handle,
-      handle,
-      role: "support",
-      instructions: "",
-      model: "claude-haiku-5-5",
-      ownerUserId: ana.user.id,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
+  const row = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: handle,
+    handle,
+    role: "support",
+    instructions: "",
+    model: "claude-haiku-5-5",
+    ownerUserId: ana.user.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   if (!row) throw new Error("no agent");
   return row;
 }
@@ -1358,7 +1356,7 @@ describe("the headless verification", () => {
   );
 
   test(
-    "a sector of another workspace, a paused sector or an agent without the sector's grant stops it before any call",
+    "a sector of another workspace, a paused sector or a seat with an agent in it stops it before any call",
     async () => {
       const other = await signedIn(server, "Olga", "olga@debates.test");
       const { workspaceId: otherWs } = await seedWorkspace(server, other, "Other");
@@ -1388,8 +1386,9 @@ describe("the headless verification", () => {
       ]);
       expect(stopped).toMatchObject({ outcome: "blocked", modelCalls: 0 });
       expect(stopped.strongestObjection).toContain("not in this workspace");
-      const ungranted = await run([{ sectorId: finance, agentId: speaker.id }]);
-      expect(ungranted.strongestObjection).toContain("may not speak");
+      // A sector speaks for itself: an agent in its seat (the workspace's own included) is refused.
+      const seated = await run([{ sectorId: finance, agentId: speaker.id }]);
+      expect(seated.strongestObjection).toContain("may not speak");
       const paused: SectorBudgetPort = {
         ...open,
         check: async (input) => ({ ok: false, reason: "paused", status: await open.status(input) }),
@@ -1398,15 +1397,7 @@ describe("the headless verification", () => {
         "paused",
       );
       expect(calls).toBe(0);
-      // Granted to Finance, the agent speaks for it.
-      await server.deps.db.insert(schema.sectorGrants).values({
-        id: newId("sgr"),
-        workspaceId,
-        sectorId: finance,
-        resourceKind: "agent",
-        resourceId: speaker.id,
-      });
-      expect(await run([{ sectorId: finance, agentId: speaker.id }])).toMatchObject({
+      expect(await run([{ sectorId: finance, agentId: null }])).toMatchObject({
         outcome: "approved",
         modelCalls: 1,
       });

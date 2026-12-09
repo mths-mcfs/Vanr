@@ -9,6 +9,7 @@ import { importLegacyPlan, planOf, writePlan } from "../src/assignments/plan";
 import { consumeSession, mintSession, newCredential } from "../src/runners/credentials";
 import type { RunningServer } from "../src/server";
 import { Browser, body as read, SERVER_TEST_MS, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 
 let server: RunningServer;
 let clock = new Date();
@@ -64,7 +65,7 @@ describe("base server", () => {
 
   test("legacy plan import preserves every status without changing new agent item policy", async () => {
     const db = server.deps.db;
-    await db.insert(schema.agents).values({
+    await swapPrincipal(db, {
       id: "plan-a",
       workspaceId: "module-w",
       name: "A",

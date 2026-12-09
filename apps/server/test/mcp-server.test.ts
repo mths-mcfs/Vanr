@@ -10,6 +10,7 @@ import { joinWorkspace, removeMember } from "../src/members";
 import { reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { type Called, call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
@@ -702,7 +703,7 @@ describe("the product's MCP server", () => {
       201,
     );
     const agentId = newId("ag");
-    await server.deps.db.insert(schema.agents).values({
+    await swapPrincipal(server.deps.db, {
       id: agentId,
       workspaceId: a.workspaceId,
       name: "Helper",

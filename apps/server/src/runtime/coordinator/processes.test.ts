@@ -12,13 +12,12 @@ import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/harness";
 import { memberOf, type Person, seedWorkspace } from "../../../test/seed";
 import { seedAgent, toolRun } from "../../../test/tool-run";
-import { type AgentRow, lockPrincipal, takePrincipal } from "../../agents";
 import { openDm } from "../../channels";
 import type { RunningServer } from "../../server";
 import { type ApprovalOutcome, type ApprovalRequest, planOf, type ToolContext, toolSpecs } from "../tools";
 import { processTools } from "./processes";
 
-const { agents, messages, processes, processRuns, processVersions, sectors, sectorMembers } = schema;
+const { messages, processes, processRuns, processVersions, sectors, sectorMembers } = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -66,16 +65,6 @@ async function seedSector(workspaceId: string, name: string) {
 const join = (workspaceId: string, sectorId: string, who: Person, role: "lead" | "member" = "member") =>
   server.deps.db.insert(sectorMembers).values({ workspaceId, sectorId, userId: who.user.id, role });
 
-async function makePrimary(agent: AgentRow): Promise<AgentRow> {
-  return server.deps.db.transaction(async (tx) => {
-    await lockPrincipal(tx, agent.workspaceId);
-    await takePrincipal(tx, agent.workspaceId, agent.id);
-    const [row] = await tx.select().from(agents).where(eq(agents.id, agent.id));
-    if (!row) throw new Error("agent gone");
-    return row;
-  });
-}
-
 /** Ana owns the workspace. Beto leads Sales; Carla is a plain member of Sales; Dani belongs to no sector. */
 async function world() {
   const ana = await signedIn(server, "Ana", email("ana"));
@@ -86,7 +75,7 @@ async function world() {
   const sales = await seedSector(workspaceId, "Sales");
   await join(workspaceId, sales, beto, "lead");
   await join(workspaceId, sales, carla);
-  const lia = await makePrimary(await seedAgent(server, workspaceId, ana, { channels: [general] }));
+  const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
   const tools = processTools();
   const session = async (asker: Person) => {
     const dm = await openDm(server.deps.db, {

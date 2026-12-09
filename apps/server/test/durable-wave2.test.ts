@@ -50,6 +50,7 @@ import { HarnessError } from "../src/runtime/remote-harness";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer, TestSocket, waitFor } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -763,20 +764,17 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       try {
         const ana = await signedIn(srv, "Ana", "ana@atomic-reply.test");
         const { workspaceId, general } = await seedWorkspace(srv, ana, "Atomic Reply");
-        const [agt] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "AtomBot",
-            handle: "atombot",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "AtomBot",
+          handle: "atombot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await srv.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -1117,20 +1115,17 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       try {
         const ana = await signedIn(srv, "Ana", "ana@deadline-at.test");
         const { workspaceId, general } = await seedWorkspace(srv, ana, "DeadlineAt");
-        const [agt] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "ClockBot",
-            handle: "clockbot",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "ClockBot",
+          handle: "clockbot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await srv.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -1270,20 +1265,17 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       try {
         const ana = await signedIn(srv, "Ana", "ana@lost-ack.test");
         const { workspaceId, general } = await seedWorkspace(srv, ana, "Lost Ack");
-        const [agt] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "AckBot",
-            handle: "ackbot",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "AckBot",
+          handle: "ackbot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await srv.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -1453,34 +1445,28 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       try {
         const ana = await signedIn(srv, "Ana", "ana@lost-ack-reads.test");
         const { workspaceId, general } = await seedWorkspace(srv, ana, "Lost Ack Reads");
-        const [pubBot] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "PubAck",
-            handle: "puback",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
-        const [draftBot] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "DraftAck",
-            handle: "draftack",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "green", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const pubBot = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "PubAck",
+          handle: "puback",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
+        const draftBot = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "DraftAck",
+          handle: "draftack",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "green", eyes: "dot", adornment: "none" },
+        });
         if (!pubBot || !draftBot) throw new Error("agent insert failed");
         await srv.deps.db.insert(channelMemberships).values([
           { channelId: general, memberType: "agent", memberId: pubBot.id, draftFirst: false },
@@ -1665,37 +1651,31 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       srv = await startTestServer({ modelProvider: fakeProvider() });
       ana = await signedIn(srv, "Ana", "ana@r3-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 3 Regressions"));
-      const [b] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R3Bot",
-          handle: "r3bot",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [cb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "CodexNoEnv",
-          handle: "codexnoenv",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          harnessKind: "codex",
-          harnessFallback: false,
-          environmentId: null,
-          ownerUserId: ana.user.id,
-          appearance: { color: "purple", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const b = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R3Bot",
+        handle: "r3bot",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      const cb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "CodexNoEnv",
+        handle: "codexnoenv",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        harnessKind: "codex",
+        harnessFallback: false,
+        environmentId: null,
+        ownerUserId: ana.user.id,
+        appearance: { color: "purple", eyes: "dot", adornment: "none" },
+      });
       if (!b || !cb) throw new Error("agent insert failed");
       bot = b;
       codexBot = cb;
@@ -2004,34 +1984,28 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       srv = await startTestServer({ modelProvider: fakeProvider() });
       ana = await signedIn(srv, "Ana", "ana@r4-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 4 Regressions"));
-      const [pb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R4Pub",
-          handle: "r4pub",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [dbot] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R4Draft",
-          handle: "r4draft",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "green", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const pb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R4Pub",
+        handle: "r4pub",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      const dbot = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R4Draft",
+        handle: "r4draft",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "green", eyes: "dot", adornment: "none" },
+      });
       if (!pb || !dbot) throw new Error("agent insert failed");
       pubBot = pb;
       draftBot = dbot;
@@ -2490,37 +2464,31 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       srv = await startTestServer({ modelProvider: fakeProvider() });
       ana = await signedIn(srv, "Ana", "ana@r5-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 5 Regressions"));
-      const [pb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R5Pub",
-          handle: "r5pub",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [cd] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R5CodexDraft",
-          handle: "r5codexdraft",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          harnessKind: "codex",
-          harnessFallback: false,
-          environmentId: null,
-          ownerUserId: ana.user.id,
-          appearance: { color: "purple", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const pb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R5Pub",
+        handle: "r5pub",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      const cd = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R5CodexDraft",
+        handle: "r5codexdraft",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        harnessKind: "codex",
+        harnessFallback: false,
+        environmentId: null,
+        ownerUserId: ana.user.id,
+        appearance: { color: "purple", eyes: "dot", adornment: "none" },
+      });
       if (!pb || !cd) throw new Error("agent insert failed");
       pubBot = pb;
       codexDraftBot = cd;
@@ -3176,51 +3144,42 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       });
       ana = await signedIn(srv, "Ana", "ana@r6-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 6 Regressions"));
-      const [pb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R6Pub",
-          handle: "r6pub",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [dbot] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R6Draft",
-          handle: "r6draft",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "green", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [cpb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R6CodexPub",
-          handle: "r6codexpub",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          harnessKind: "codex",
-          harnessFallback: false,
-          environmentId: null,
-          ownerUserId: ana.user.id,
-          appearance: { color: "purple", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const pb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R6Pub",
+        handle: "r6pub",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      const dbot = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R6Draft",
+        handle: "r6draft",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "green", eyes: "dot", adornment: "none" },
+      });
+      const cpb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R6CodexPub",
+        handle: "r6codexpub",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        harnessKind: "codex",
+        harnessFallback: false,
+        environmentId: null,
+        ownerUserId: ana.user.id,
+        appearance: { color: "purple", eyes: "dot", adornment: "none" },
+      });
       if (!pb || !dbot || !cpb) throw new Error("agent insert failed");
       pubBot = pb;
       draftBot = dbot;
@@ -4380,20 +4339,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         const ana = await signedIn(s1, "Ana", "ana@w2e-deb.test");
         const { workspaceId } = await seedWorkspace(s1, ana, "W2E Debate");
         const mkAgent = async (handle: string) => {
-          const [a] = await s1.deps.db
-            .insert(agents)
-            .values({
-              id: newId("agt"),
-              workspaceId,
-              name: handle,
-              handle,
-              role: "support",
-              instructions: "",
-              model: "claude-haiku-5-5",
-              ownerUserId: ana.user.id,
-              appearance: { color: "blue", eyes: "dot", adornment: "none" },
-            })
-            .returning();
+          const a = await swapPrincipal(s1.deps.db, {
+            id: newId("agt"),
+            workspaceId,
+            name: handle,
+            handle,
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          });
           if (!a) throw new Error("agent insert failed");
           return a;
         };
@@ -4585,20 +4541,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
 
         const ana = await signedIn(server1, "Ana", "ana@w2e-rtn.test");
         const { workspaceId, general } = await seedWorkspace(server1, ana, "W2E Routine");
-        const [agt] = await server1.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "Rita",
-            handle: "rita",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(server1.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "Rita",
+          handle: "rita",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await server1.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -4942,20 +4895,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           visibility: "private",
           members: [ana, bob],
         });
-        const [agt] = await s1.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "EdgeBot",
-            handle: "edgebot",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(s1.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "EdgeBot",
+          handle: "edgebot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await s1.deps.db.insert(channelMemberships).values({
           channelId: general,

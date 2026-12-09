@@ -19,6 +19,7 @@ import { writeConfig } from "../../../runner/src/config";
 import { ptyAvailable } from "../../../runner/src/ops";
 import { type CommandSandbox, sandboxOff } from "../../../runner/src/sandbox";
 import { type Browser, SERVER_TEST_MS, settle, signedIn, startTestServer } from "../../test/harness";
+import { swapPrincipal } from "../../test/principal";
 import { mintSession } from "../../test/protocol-runner";
 import type { AppEnv } from "../context";
 import { createWorkspace, joinWorkspace } from "../members";
@@ -254,7 +255,7 @@ async function setupFixture() {
   ]);
 
   const agentId = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "Builder",

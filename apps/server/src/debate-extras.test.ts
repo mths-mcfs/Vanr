@@ -7,6 +7,7 @@ import { PRICES } from "@vanr/engine/models/prices";
 import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import type { AgentRow } from "./agents";
 import { arithmeticItems, report, runAccuracyBenchmark, simulatedPanel } from "./debate-benchmark";
@@ -33,20 +34,17 @@ beforeAll(async () => {
   ana = await signedIn(server, "Ana", "ana@extras.test");
   ({ workspaceId } = await seedWorkspace(server, ana, "Extras"));
   bob = await memberOf(server, workspaceId, "Bob", "bob@extras.test");
-  const [row] = await server.deps.db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: "Ada",
-      handle: "ada",
-      role: "support",
-      instructions: "Think twice.",
-      model: "claude-haiku-5-5",
-      ownerUserId: ana.user.id,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
+  const row = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: "Ada",
+    handle: "ada",
+    role: "support",
+    instructions: "Think twice.",
+    model: "claude-haiku-5-5",
+    ownerUserId: ana.user.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   if (!row) throw new Error("no agent");
   agent = row;
 }, SERVER_TEST_MS);
@@ -186,20 +184,17 @@ describe("the accuracy benchmark", () => {
         const { workspaceId: bench } = await seedWorkspace(sim, owner, "Harness");
         const ids: string[] = [];
         for (const handle of ["h1", "h2", "h3"]) {
-          const [row] = await sim.deps.db
-            .insert(schema.agents)
-            .values({
-              id: newId("agt"),
-              workspaceId: bench,
-              name: handle.toUpperCase(),
-              handle,
-              role: "support",
-              instructions: "-",
-              model: "claude-haiku-5-5",
-              ownerUserId: owner.user.id,
-              appearance: { color: "blue", eyes: "dot", adornment: "none" },
-            })
-            .returning();
+          const row = await swapPrincipal(sim.deps.db, {
+            id: newId("agt"),
+            workspaceId: bench,
+            name: handle.toUpperCase(),
+            handle,
+            role: "support",
+            instructions: "-",
+            model: "claude-haiku-5-5",
+            ownerUserId: owner.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          });
           if (!row) throw new Error("no agent");
           ids.push(row.id);
         }

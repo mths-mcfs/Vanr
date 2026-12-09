@@ -34,6 +34,7 @@ import { ensureThread, postMessage } from "../src/messages";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -60,7 +61,7 @@ async function team(opts: { visibility?: "public" | "private" } = {}) {
   const { db } = server.deps;
   const agentId = newId("agt");
   const handle = `lia${n}`;
-  await db.insert(schema.agents).values({
+  await swapPrincipal(db, {
     id: agentId,
     workspaceId,
     name: "Lia",

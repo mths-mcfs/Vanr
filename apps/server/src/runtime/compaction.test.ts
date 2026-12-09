@@ -6,6 +6,7 @@ import { contextWindowOf, DEFAULT_CONTEXT_WINDOW, MODELS } from "@vanr/engine/mo
 import type { ModelMessage } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
+import { swapPrincipal } from "../../test/principal";
 import { createWorkspace, joinWorkspace } from "../members";
 import { deleteMessage, forgetMessageText, postMessage } from "../messages";
 import type { RunningServer } from "../server";
@@ -680,18 +681,15 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       context: "",
       user: ana.user,
     }));
-    const [ag] = await server.deps.db
-      .insert(schema.agents)
-      .values({
-        id: newId("agt"),
-        workspaceId: workspaceA,
-        name: "Archivist",
-        handle: "archivist",
-        model: "claude-haiku-5-5",
-        ownerUserId: anaId,
-        appearance: { color: "blue", eyes: "dot", adornment: "none" },
-      })
-      .returning();
+    const ag = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId: workspaceA,
+      name: "Archivist",
+      handle: "archivist",
+      model: "claude-haiku-5-5",
+      ownerUserId: anaId,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
     if (!ag) throw new Error("missing agent");
     agentA = ag;
     const [cA, cB, cSrc] = await server.deps.db
@@ -2562,18 +2560,15 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!chan) throw new Error("missing r2-f1-scopes channel");
 
-    const [agent] = await server.deps.db
-      .insert(schema.agents)
-      .values({
-        id: newId("agt"),
-        workspaceId: workspaceA,
-        name: "BriefAgent",
-        handle: "brief-agent",
-        model: "claude-haiku-5-5",
-        ownerUserId: anaId,
-        appearance: { color: "blue", eyes: "dot", adornment: "none" },
-      })
-      .returning();
+    const agent = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId: workspaceA,
+      name: "BriefAgent",
+      handle: "brief-agent",
+      model: "claude-haiku-5-5",
+      ownerUserId: anaId,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
     if (!agent) throw new Error("missing agent");
 
     const policy: schema.MailPolicyRow = {
@@ -3158,18 +3153,15 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!chan) throw new Error("missing r3-f1-tooluse-args channel");
 
-    const [agent] = await server.deps.db
-      .insert(schema.agents)
-      .values({
-        id: newId("agt"),
-        workspaceId: workspaceA,
-        name: "ArgsAgent",
-        handle: "args-agent",
-        model: "claude-haiku-5-5",
-        ownerUserId: anaId,
-        appearance: { color: "blue", eyes: "dot", adornment: "none" },
-      })
-      .returning();
+    const agent = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId: workspaceA,
+      name: "ArgsAgent",
+      handle: "args-agent",
+      model: "claude-haiku-5-5",
+      ownerUserId: anaId,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
     if (!agent) throw new Error("missing agent");
 
     const policy: schema.MailPolicyRow = {
