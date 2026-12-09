@@ -36,7 +36,7 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@memories.test`;
 
-/** Ana owns the workspace; Beto is a member who owns the agent Bia; Caio is a plain member; Lia is Ana's agent. */
+/** Ana owns the workspace; Beto and Caio are plain members; Lia is the workspace's agent, Ana's. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Memories");
@@ -56,9 +56,15 @@ async function team() {
     return id;
   };
   const lia = await agent(ana, "lia");
-  const bia = await agent(beto, "bia");
-  return { workspaceId, general, ana, beto, caio, lia, bia };
+  return { workspaceId, general, ana, beto, caio, lia };
 }
+
+/** Hands the agent to Beto: he owns it without the admin role. */
+const handToBeto = (t: Team) =>
+  server.deps.db
+    .update(schema.agents)
+    .set({ ownerUserId: t.beto.user.id })
+    .where(eq(schema.agents.id, t.lia));
 type Team = Awaited<ReturnType<typeof team>>;
 
 const call = async (
@@ -165,37 +171,38 @@ describe("who may call", () => {
     "an agent's store: any member reads it; an admin or the agent's owner edits it, a plain member doesn't",
     async () => {
       const t = await team();
-      const liaNote = await noteOf(t, t.lia);
-      const biaNote = await noteOf(t, t.bia, "Bia's note");
-      // Caio reads both stores.
+      const liaNote = await noteOf(t, t.lia, "Lia's note");
+      // Caio reads the store.
       const listed = await ok<{ memories: Memory[] }>(
-        call(t.caio, t.workspaceId, "GET", `/agents/${t.bia}/memories`),
+        call(t.caio, t.workspaceId, "GET", `/agents/${t.lia}/memories`),
       );
-      expect(listed.memories.map((m) => m.id)).toEqual([biaNote.id]);
+      expect(listed.memories.map((m) => m.id)).toEqual([liaNote.id]);
       expect((await call(t.caio, t.workspaceId, "GET", `/memories/${liaNote.id}/versions`)).status).toBe(200);
-      // Caio doesn't edit, revert or restore; Beto edits Bia's (he owns her) but not Lia's; Ana (owner) edits both.
+      // Caio doesn't edit, revert or restore, nor Beto while he doesn't own Lia; Ana (owner) edits.
       expect(
-        (await call(t.caio, t.workspaceId, "PATCH", `/memories/${biaNote.id}`, { pinned: true })).status,
+        (await call(t.caio, t.workspaceId, "PATCH", `/memories/${liaNote.id}`, { pinned: true })).status,
       ).toBe(403);
-      expect((await call(t.caio, t.workspaceId, "POST", `/memories/${biaNote.id}/revert`)).status).toBe(403);
+      expect((await call(t.caio, t.workspaceId, "POST", `/memories/${liaNote.id}/revert`)).status).toBe(403);
       expect(
         (await call(t.beto, t.workspaceId, "PATCH", `/memories/${liaNote.id}`, { pinned: true })).status,
       ).toBe(403);
-      const edited = await ok<Memory>(
-        call(t.beto, t.workspaceId, "PATCH", `/memories/${biaNote.id}`, { text: "Bia v2" }),
-      );
-      expect(edited).toMatchObject({ text: "Bia v2", editorUserId: t.beto.user.id, verified: true });
-      // Revert brings back the text before the person's edit, as a new version.
-      const reverted = await ok<Memory>(
-        call(t.beto, t.workspaceId, "POST", `/memories/${biaNote.id}/revert`),
-      );
-      expect(reverted.text).toBe("Bia's note");
       expect(
         (await call(t.ana, t.workspaceId, "POST", `/memories/${liaNote.id}/revert`)).json.error.code,
       ).toBe("memory.nothing_to_revert");
       expect(
         (await call(t.ana, t.workspaceId, "PATCH", `/memories/${liaNote.id}`, { pinned: true })).status,
       ).toBe(200);
+      // Once Beto owns Lia he edits, without the admin role.
+      await handToBeto(t);
+      const edited = await ok<Memory>(
+        call(t.beto, t.workspaceId, "PATCH", `/memories/${liaNote.id}`, { text: "Lia v2" }),
+      );
+      expect(edited).toMatchObject({ text: "Lia v2", editorUserId: t.beto.user.id, verified: true });
+      // Revert brings back the text before the person's edit, as a new version.
+      const reverted = await ok<Memory>(
+        call(t.beto, t.workspaceId, "POST", `/memories/${liaNote.id}/revert`),
+      );
+      expect(reverted.text).toBe("Lia's note");
     },
     SERVER_TEST_MS,
   );
@@ -343,10 +350,11 @@ describe("the review queue", () => {
       expect(
         (await call(t.ana, t.workspaceId, "POST", `/memory-reviews/${review.id}/approve`)).json.error.code,
       ).toBe("memory_review.decided");
-      // Beto owns Bia: he decides hers.
-      const bias = await reviewOf(t, t.bia);
+      // Once Beto owns Lia he decides hers.
+      await handToBeto(t);
+      const next = await reviewOf(t, t.lia);
       const approved = await ok<MemoryReview>(
-        call(t.beto, t.workspaceId, "POST", `/memory-reviews/${bias.id}/approve`),
+        call(t.beto, t.workspaceId, "POST", `/memory-reviews/${next.id}/approve`),
       );
       expect(approved).toMatchObject({ status: "approved", resultMemoryId: expect.any(String) });
     },
@@ -357,7 +365,8 @@ describe("the review queue", () => {
     "two people approving and rejecting the same review at once: one decision, applied at most once",
     async () => {
       const t = await team();
-      const review = await reviewOf(t, t.bia);
+      await handToBeto(t);
+      const review = await reviewOf(t, t.lia);
       const decide = (who: Person, action: "approve" | "reject") =>
         call(who, t.workspaceId, "POST", `/memory-reviews/${review.id}/${action}`);
       const results = await Promise.all([
@@ -374,7 +383,7 @@ describe("the review queue", () => {
         .from(schema.memoryReviews)
         .where(eq(schema.memoryReviews.id, review.id));
       const saved = (
-        await server.deps.db.select().from(schema.memories).where(eq(schema.memories.agentId, t.bia))
+        await server.deps.db.select().from(schema.memories).where(eq(schema.memories.agentId, t.lia))
       ).filter((m) => m.text === review.text);
       expect(saved).toHaveLength(row?.status === "approved" ? 1 : 0);
     },
