@@ -37,27 +37,29 @@ describe("adding an agent to a channel", () => {
     "follows the agent's own rule: its editor or whoever talks to it, never someone else's owner-only agent",
     async () => {
       const { workspaceId, w, ana, beto, dora } = await team();
-      const solo = await seedAgent(server, workspaceId, ana, `solo${n}`);
-      await audience(solo.id, "owner");
-      const few = await seedAgent(server, workspaceId, ana, `few${n}`);
-      await audience(few.id, "people", [beto.user.id]);
+      const lia = await seedAgent(server, workspaceId, ana, `lia${n}`);
+      await audience(lia.id, "owner");
       const room = (await call(beto, "POST", `${w}/channels`, { name: `room-${n}`, visibility: "private" }))
         .body.id;
       await call(beto, "POST", `${w}/channels/${room}/members`, { userId: dora.user.id });
       const add = (who: Person, agentId: string) =>
         call(who, "POST", `${w}/channels/${room}/members`, { agentId });
-      // Beto neither edits nor talks to Ana's owner-only agent: refused, as PUT /agents/:id/channels refuses him.
-      expect((await add(beto, solo.id)).status).toBe(403);
       const agents = async () =>
         (await call(beto, "GET", `${w}/channels/${room}/members`)).body.members
           .filter((m: { type: string }) => m.type === "agent")
           .map((m: { id: string }) => m.id);
+      // Beto neither edits nor talks to Ana's owner-only agent: refused, as PUT /agents/:id/channels refuses him.
+      expect((await add(beto, lia.id)).status).toBe(403);
       expect(await agents()).toEqual([]);
-      // He is in the other agent's audience: he talks to it, so he may bring it in.
-      expect((await add(beto, few.id)).status).toBe(204);
-      // Who manages agents edits every one: the admin brings the owner-only one.
-      expect((await add(dora, solo.id)).status).toBe(204);
-      expect((await agents()).sort()).toEqual([few.id, solo.id].sort());
+      // Who manages agents edits it: the admin brings the owner-only agent.
+      expect((await add(dora, lia.id)).status).toBe(204);
+      expect(await agents()).toEqual([lia.id]);
+      // In its audience Beto talks to it, so he may bring it in too.
+      expect((await call(dora, "DELETE", `${w}/channels/${room}/members/agents/${lia.id}`)).status).toBe(204);
+      expect(await agents()).toEqual([]);
+      await audience(lia.id, "people", [beto.user.id]);
+      expect((await add(beto, lia.id)).status).toBe(204);
+      expect(await agents()).toEqual([lia.id]);
     },
     SERVER_TEST_MS,
   );

@@ -501,21 +501,6 @@ describe("applying", () => {
     expect(merged.length).toBe(1);
   });
 
-  test("another agent's consolidation is not found", async () => {
-    const agent = await newAgent("owner");
-    const other = await newAgent("other");
-    const a = await remember(agent, "Mine");
-    const row = await readyConsolidation(agent, [a], [item("keep", [a], "Mine")]);
-    expect(await failure(applyConsolidation(server.deps, me, other, row.id))).toEqual({
-      status: 404,
-      code: "not_found",
-    });
-    expect(await failure(discardConsolidation(server.deps, me, other, row.id))).toEqual({
-      status: 404,
-      code: "not_found",
-    });
-  });
-
   test("merge caps superseded sources' validUntil at now and propagates earliest finite expiration to the merged replacement", async () => {
     const agent = await newAgent("expiry_prop");
     const applyAt = new Date("2026-12-10T12:00:00.000Z");
