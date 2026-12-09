@@ -28,7 +28,7 @@ describe("tokens for outside agents", () => {
     const server = newServer();
     const app = await renderApp({ path: PATH, signedInAs: "usr_iris", server });
     const part = await section();
-    expect(within(part).queryByRole("list", { name: "Your tokens" })).toBeNull();
+    expect(within(part).queryByRole("list", { name: "Your tokens" }) === null).toBe(true);
     expect(within(part).getByRole("button", { name: "Create token" }).hasAttribute("disabled")).toBe(true);
 
     // Default triad checked; opt-in domains unchecked.
@@ -67,7 +67,9 @@ describe("tokens for outside agents", () => {
 
     await app.user.click(within(list).getByRole("button", { name: "Revoke Laptop" }));
     await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
-    await waitFor(() => expect(within(part).queryByRole("list", { name: "Your tokens" })).toBeNull());
+    await waitFor(() =>
+      expect(within(part).queryByRole("list", { name: "Your tokens" }) === null).toBe(true),
+    );
   });
 
   test("a member selects custom opt-in scopes, sees them on the token, and selection resets to defaults", async () => {
@@ -133,8 +135,8 @@ describe("tokens for outside agents", () => {
     await renderApp({ path: PATH, signedInAs: "usr_iris", server });
     const part = await section();
     // Once the list has loaded, it shows nothing: Ana's token is hers.
-    await waitFor(() => expect(within(part).queryByText("Loading")).toBeNull());
-    expect(within(part).queryByRole("list", { name: "Your tokens" })).toBeNull();
+    await waitFor(() => expect(within(part).queryByText("Loading") === null).toBe(true));
+    expect(within(part).queryByRole("list", { name: "Your tokens" }) === null).toBe(true);
     expect(part.textContent).not.toContain("Ana's laptop");
   });
 
@@ -178,7 +180,7 @@ describe("tokens for outside agents", () => {
 
     await within(part).findByText(MISMATCH);
     const callout = screen.getByRole("group", { name: MISMATCH });
-    expect(callout).not.toBeNull();
+    expect(callout !== null).toBe(true);
     expect(callout.textContent).toContain("Chat, Wiki, Issues");
     expect(command()).toBe("");
     expect(part.textContent).not.toContain("claude mcp add");
@@ -187,7 +189,9 @@ describe("tokens for outside agents", () => {
     expect(mutationCacheText(app)).not.toContain("vanrmcp_");
 
     await app.user.click(within(callout).getByRole("button", { name: "Dismiss" }));
-    expect(within(part).queryByText("Token created with different access than requested")).toBeNull();
+    expect(within(part).queryByText("Token created with different access than requested") === null).toBe(
+      true,
+    );
     expect(mutationCacheText(app)).not.toContain("vanrmcp_");
 
     // Creating another mismatched token still keeps the bearer out of the cache and supports direct revoke.
@@ -203,7 +207,9 @@ describe("tokens for outside agents", () => {
     expect(mutationCacheText(app)).not.toContain("vanrmcp_");
     await app.user.click(within(secondCallout).getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(1));
-    expect(within(part).queryByText("Token created with different access than requested")).toBeNull();
+    expect(within(part).queryByText("Token created with different access than requested") === null).toBe(
+      true,
+    );
     expect(mutationCacheText(app)).not.toContain("vanrmcp_");
   });
 
@@ -231,9 +237,11 @@ describe("tokens for outside agents", () => {
 
     await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
     expect(app.server.calls.filter((call) => call.method === "revokeMcpToken")).toHaveLength(1);
-    expect(within(part).queryByText("Token created with different access than requested")).toBeNull();
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(document.querySelector('.vr-toast[data-tone="danger"]')).toBeNull();
+    expect(within(part).queryByText("Token created with different access than requested") === null).toBe(
+      true,
+    );
+    expect(screen.queryByRole("alert") === null).toBe(true);
+    expect(document.querySelector('.vr-toast[data-tone="danger"]') === null).toBe(true);
 
     // Same synchronous latch protects the token list's Revoke button.
     server.agentAccess.legacyMcpTokens = false;
@@ -251,8 +259,8 @@ describe("tokens for outside agents", () => {
 
     await waitFor(() => expect(server.agentAccess.mcpTokens).toHaveLength(0));
     expect(app.server.calls.filter((call) => call.method === "revokeMcpToken")).toHaveLength(2);
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(document.querySelector('.vr-toast[data-tone="danger"]')).toBeNull();
+    expect(screen.queryByRole("alert") === null).toBe(true);
+    expect(document.querySelector('.vr-toast[data-tone="danger"]') === null).toBe(true);
   });
 
   test("revoking token A while creating token B finishes never discards B's one-time copy command", async () => {
@@ -318,7 +326,7 @@ describe("tokens for outside agents", () => {
     await app.user.type(nameInput, "Token B");
     await app.user.click(within(part).getByRole("button", { name: "Create token" }));
 
-    await waitFor(() => expect(document.querySelector('.vr-toast[data-tone="danger"]')).not.toBeNull());
+    await waitFor(() => expect(document.querySelector('.vr-toast[data-tone="danger"]') !== null).toBe(true));
     expect(within(part).getByText("Copy this now: the token won't show again.")).toBeDefined();
     expect(command()).toBe(commandA);
     expect(nameInput.value).toBe("Token B");
@@ -345,7 +353,7 @@ describe("tokens for outside agents", () => {
 
     await act(() => app.runtime.router.navigate({ to: `/workspace/${WS}/settings/general` }));
     await screen.findByRole("heading", { level: 2, name: "General" });
-    expect(screen.queryByRole("form", { name: "Tokens for outside agents" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "Tokens for outside agents" }) === null).toBe(true);
 
     await act(async () => {
       heldCreate.release();
@@ -361,7 +369,7 @@ describe("tokens for outside agents", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(document.querySelector('.vr-toast[data-tone="danger"]')).toBeNull();
+    expect(document.querySelector('.vr-toast[data-tone="danger"]') === null).toBe(true);
     expect(document.body.textContent).not.toContain("At most 10 tokens");
   });
 
@@ -391,7 +399,7 @@ describe("tokens for outside agents", () => {
 
     await act(() => app.runtime.router.navigate({ to: `/workspace/${WS}/settings/general` }));
     await screen.findByRole("heading", { level: 2, name: "General" });
-    expect(screen.queryByRole("form", { name: "Tokens for outside agents" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "Tokens for outside agents" }) === null).toBe(true);
 
     await act(async () => {
       heldRevoke.release();
@@ -407,6 +415,6 @@ describe("tokens for outside agents", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(document.querySelector('.vr-toast[data-tone="danger"]')).toBeNull();
+    expect(document.querySelector('.vr-toast[data-tone="danger"]') === null).toBe(true);
   });
 });
