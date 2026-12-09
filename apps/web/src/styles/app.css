@@ -1660,285 +1660,122 @@
 
   /* ---------- The inbox ---------- */
 
+  /* The first day's label shares its line with the list's own controls. */
   .inbox__head {
     display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
+    align-items: center;
     justify-content: space-between;
     gap: var(--vr-space-3);
-    max-width: 48rem;
+    min-height: 2rem;
+    margin: 0 4px 0.625rem;
   }
 
-  .inbox__prefs {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-  }
-
-  .inbox .vr-tabs__list,
-  .inbox__panel {
-    max-width: 48rem;
-  }
-
-  .inbox__panel {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-    padding-top: var(--vr-space-4);
-  }
-
-  .inbox__count {
-    margin-inline-start: var(--vr-space-2);
-    padding: 0 var(--vr-space-2);
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-bg-active);
-    color: var(--vr-fg);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .inbox__filters {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
+  .inbox__head > .vr-group-label {
     margin: 0;
-    padding: 0;
-    border: 0;
   }
 
   .inbox__tools {
     display: flex;
-    justify-content: flex-end;
-  }
-
-  .inbox__groups {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-6);
-  }
-
-  .inbox__group {
-    display: flex;
-    flex-direction: column;
+    align-items: center;
     gap: var(--vr-space-2);
-  }
-
-  .inbox__group-title {
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .inbox__list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .inbox__retention {
+    margin-inline-start: auto;
     font-size: var(--vr-text-sm);
-  }
-
-  /* One notice: the whole row opens it; its actions sit above that. */
-  .notice {
-    position: relative;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) max-content;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    padding: var(--vr-space-3) var(--vr-space-3) var(--vr-space-3) var(--vr-space-6);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .notice:hover {
-    background-color: var(--vr-bg-hover);
-  }
-
-  /* Unread: a dot before the headline. */
-  .notice[data-unread]::before {
-    content: "";
-    position: absolute;
-    top: calc(var(--vr-space-3) + 0.5em);
-    left: var(--vr-space-3);
-    width: 0.375rem;
-    height: 0.375rem;
-    border-radius: var(--vr-radius-pill);
-    background-color: var(--vr-fg-muted);
-  }
-
-  /* Waiting for the person to decide: the amber rail on the left edge, and only here. */
-  .notice[data-waiting]::after {
-    content: "";
-    position: absolute;
-    inset-block: var(--vr-space-3);
-    left: 0;
-    width: 3px;
-    border-radius: 0 3px 3px 0;
-    background-color: var(--vr-decision);
-  }
-
-  .notice__open {
-    grid-column: 1;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: inherit;
-    font: inherit;
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .notice__open::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: var(--vr-radius-3);
-  }
-
-  .notice__open:focus-visible {
-    outline: none;
-  }
-
-  .notice__open:focus-visible::after {
-    outline: 2px solid var(--vr-focus);
-    outline-offset: -2px;
-  }
-
-  .notice__headline {
-    font-weight: var(--vr-weight-medium);
-    overflow-wrap: break-word;
-  }
-
-  .notice[data-unread] .notice__headline {
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .notice__snippet {
-    grid-column: 1;
-    display: -webkit-box;
-    overflow: hidden;
     color: var(--vr-fg-muted);
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow-wrap: break-word;
   }
 
-  .notice__why {
-    grid-column: 1;
+  /* One notice: the row opens it, its menu sits at the end of the same line. */
+  .inbox__item {
     display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1) var(--vr-space-3);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    align-items: center;
+    padding-inline-end: var(--vr-space-2);
+  }
+
+  .inbox__item > .vr-row {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-inline-end: var(--vr-space-2);
+  }
+
+  .inbox__item .vr-row__title {
+    font-weight: var(--vr-weight-regular);
+  }
+
+  .inbox__item[data-unread] .vr-row__title {
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .inbox__item-menu {
+    flex: none;
     color: var(--vr-fg-subtle);
   }
 
-  .notice__reason {
+  /* The unread mark keeps its place on read rows too, so the times line up. */
+  .inbox__mark {
+    display: inline-flex;
+    justify-content: center;
+    width: 0.5rem;
+  }
+
+  .inbox__dot {
+    width: 0.4375rem;
+    height: 0.4375rem;
+    border-radius: 50%;
+    background-color: var(--vr-accent);
+  }
+
+  .inbox__empty {
+    margin: 0 4px;
     color: var(--vr-fg-muted);
   }
 
-  .notice__state {
-    grid-column: 1;
-    justify-self: start;
-  }
-
-  .notice__actions {
-    position: relative;
-    z-index: 1;
-    grid-column: 2;
-    grid-row: 1 / span 4;
+  .inbox__older {
     display: flex;
-    align-items: flex-start;
-    gap: var(--vr-space-1);
-  }
-
-  .notice__actions [aria-pressed="true"] {
-    border-color: var(--vr-accent);
-    background-color: var(--vr-accent-wash);
-    color: var(--vr-accent);
+    justify-content: center;
+    margin-top: 1.125rem;
   }
 
   /* ---------- Notification preferences ---------- */
 
-  .prefs__row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: var(--vr-space-3);
-  }
-
-  .prefs__dnd {
-    align-items: center;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .prefs__label {
-    padding: 0;
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .prefs__table-wrap {
-    overflow-x: auto;
-  }
-
-  .prefs__table {
-    width: 100%;
-    border-collapse: collapse;
-  }
-
-  .prefs__table th,
-  .prefs__table td {
-    padding: var(--vr-space-2) var(--vr-space-3);
-    text-align: start;
-  }
-
-  .prefs__table thead th {
+  .prefs__note {
+    margin: 0.625rem 4px 0;
     font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-subtle);
+  }
+
+  .prefs__note--lead {
+    margin: 0 4px;
+  }
+
+  .prefs__quiet {
     color: var(--vr-fg-muted);
   }
 
-  .prefs__table tbody th {
-    font-weight: var(--vr-weight-regular);
+  .prefs__back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    margin: 0 0 0 4px;
+    font-size: var(--vr-text-sm);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
   }
 
-  .prefs__table tr > :first-child {
-    border-radius: var(--vr-radius-2) 0 0 var(--vr-radius-2);
+  .prefs__back:hover {
+    color: var(--vr-fg);
   }
 
-  .prefs__table tr > :last-child {
-    border-radius: 0 var(--vr-radius-2) var(--vr-radius-2) 0;
+  .prefs__time {
+    width: 7.5rem;
   }
 
-  .prefs__table tbody tr:hover > * {
-    background-color: var(--vr-bg-hover);
+  .prefs__alert {
+    margin-top: 0.625rem;
   }
 
-  .prefs__chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .prefs__rules {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
+  /* A rule's selects wrap inside the row instead of being cut like a title. */
+  .vr-row.prefs__rule-row .vr-row__title {
+    overflow: visible;
+    white-space: normal;
   }
 
   .prefs__rule {
@@ -1946,9 +1783,6 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-2);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-active);
   }
 
   .prefs__arrow {
@@ -1959,7 +1793,7 @@
     display: flex;
     justify-content: flex-end;
     gap: var(--vr-space-2);
-    max-width: 44rem;
+    margin-top: 1.5rem;
   }
 
   @media (max-width: 640px) {
@@ -1993,15 +1827,6 @@
 
     .invite-form > .vr-button {
       margin-top: 0;
-    }
-
-    .notice {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .notice__actions {
-      grid-column: 1;
-      grid-row: auto;
     }
 
     .frame__search span {

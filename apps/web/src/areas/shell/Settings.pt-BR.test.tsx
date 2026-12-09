@@ -38,13 +38,12 @@ describe("em português", () => {
       signedInAs: "usr_ana",
       languages,
     });
-    expect(await screen.findByRole("region", { name: "Aguardando sua resposta" })).toBeDefined();
-    const mention = screen.getByRole("button", {
-      name: /^Não lido:\s*Jonas Lind mencionou você em #print-queue$/,
-    });
-    await app.user.click(within(mention.closest("li") as HTMLElement).getByRole("button", { name: "Adiar" }));
+    expect(await screen.findByRole("list", { name: "Hoje" })).toBeDefined();
+    const mention = screen.getByRole("link", { name: /Não lido:\s*Jonas Lind mencionou você/ });
+    const row = mention.closest('[role="listitem"]') as HTMLElement;
+    await app.user.click(within(row).getByRole("button", { name: "Mais para este aviso" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Por uma hora" }));
     expect(await screen.findByText(/^Adiado até /)).toBeDefined();
-    await waitFor(() => expect(screen.queryByRole("button", { name: /mencionou você/ }) === null).toBe(true));
+    await waitFor(() => expect(screen.queryByRole("link", { name: /mencionou você/ }) === null).toBe(true));
   });
 });

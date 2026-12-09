@@ -5,7 +5,7 @@ import { QUERY_RETRIES } from "@vanr/client/react";
 import type { AppNotification } from "@vanr/contract";
 import { DEFAULT_NOTIFICATION_SETTINGS } from "../../../../dev/fake-server.ts";
 import { chooseOption, newServer, newTestRuntime, renderApp } from "../../../../test/app.tsx";
-import { destinationOf, joinPages, laterOptions, noticeDayOf } from "./notices.ts";
+import { byDay, destinationOf, joinPages, laterOptions, noticeDayOf } from "./notices.ts";
 
 const PATH = "/workspace/workspace_birchwood/notifications/settings";
 const saved = (server: ReturnType<typeof newServer>) =>
@@ -14,14 +14,15 @@ const saved = (server: ReturnType<typeof newServer>) =>
 describe("notification preferences", () => {
   test("muting a channel and adding a rule wait for Save, then stay", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    expect(await screen.findByText("No channel is muted.")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Save preferences" }).hasAttribute("disabled")).toBe(true);
+    await screen.findByRole("list", { name: "Muted channels" });
+    expect(screen.queryByRole("button", { name: "Save preferences" }) === null).toBe(true);
     await chooseOption(app, screen.getByRole("combobox", { name: "Mute a channel" }), "#print-queue");
     expect(
       within(screen.getByRole("list", { name: "Muted channels" })).getByText("#print-queue"),
     ).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Add a rule" }));
     await chooseOption(app, screen.getByRole("combobox", { name: "Rule 1: kind" }), "Reactions");
+    expect(screen.queryByRole("combobox", { name: /agent/i }) === null).toBe(true);
     expect(saved(app.server)).toBeUndefined();
     await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
     expect(await screen.findByText("Preferences saved.")).toBeDefined();
@@ -42,36 +43,74 @@ describe("notification preferences", () => {
     await waitFor(() => expect(saved(server)?.channels).toEqual({}));
   });
 
+  test("a rule that names an agent keeps it when another field changes", async () => {
+    const server = newServer();
+    server.notificationSettings.set("workspace_birchwood/usr_ana", {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      rules: [{ id: "r1", agentId: "agt_scout", tab: "fyi" }],
+    });
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await chooseOption(app, await screen.findByRole("combobox", { name: "Rule 1: kind" }), "Mentions");
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    await waitFor(() =>
+      expect(saved(server)?.rules).toEqual([{ id: "r1", agentId: "agt_scout", kind: "mention", tab: "fyi" }]),
+    );
+  });
+
   test("do not disturb saves at once, without saving the rest of the draft", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("switch", { name: /Quiet hours every day/ }));
-    await app.user.click(screen.getByRole("button", { name: "For an hour" }));
+    await app.user.click(await screen.findByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("button", { name: "Turn on" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
     expect(await screen.findByText(/^Do not disturb until /)).toBeDefined();
     expect(saved(app.server)?.dndUntil).not.toBeNull();
     expect(saved(app.server)?.quietHours.enabled).toBe(false);
     expect(screen.getByRole("button", { name: "Save preferences" }).hasAttribute("disabled")).toBe(false);
-    await app.user.click(screen.getByRole("button", { name: "Turn it off" }));
+    await app.user.click(screen.getByRole("button", { name: "Change" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Turn it off" }));
     await waitFor(() => expect(saved(app.server)?.dndUntil).toBeNull());
   });
 
-  test("turning email off turns its column off", async () => {
+  test("push and email by kind: one group per kind, in a sub-view with its own address", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    const approvals = await screen.findByRole("checkbox", { name: "Email for Approval requests" });
-    expect(approvals.getAttribute("aria-checked")).toBe("true");
-    expect(screen.getByRole("checkbox", { name: "Email for Reactions" }).getAttribute("aria-checked")).toBe(
-      "false",
+    await app.user.click(await screen.findByRole("link", { name: /Push and email for each kind of notice/ }));
+    await waitFor(() => expect(app.address()).toBe(`${PATH}?view=kinds`));
+    const approvals = within(screen.getByRole("list", { name: "When I am asked to approve something" }));
+    expect(approvals.getByRole("switch", { name: "Email" }).getAttribute("aria-checked")).toBe("true");
+    expect(approvals.getByRole("switch", { name: "Push notification" }).getAttribute("aria-checked")).toBe(
+      "true",
     );
-    await app.user.click(screen.getByRole("switch", { name: /Email when something waits on me/ }));
-    expect(approvals.hasAttribute("disabled")).toBe(true);
+    const reactions = within(screen.getByRole("list", { name: "When someone reacts to my messages" }));
+    expect(reactions.getByRole("switch", { name: "Email" }).getAttribute("aria-checked")).toBe("false");
+    await app.user.click(reactions.getByRole("switch", { name: "Email" }));
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    await waitFor(() => expect(saved(app.server)?.kinds.reaction).toEqual({ email: true }));
+    await app.user.click(screen.getByRole("link", { name: /All notification preferences/ }));
+    await waitFor(() => expect(app.address()).toBe(PATH));
+  });
+
+  test("turning email off turns its switches by kind off, and the draft carries across", async () => {
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await app.user.click(await screen.findByRole("switch", { name: "Email me when a request waits unseen" }));
+    await app.user.click(screen.getByRole("link", { name: /Push and email for each kind of notice/ }));
+    const approvals = within(
+      await screen.findByRole("list", { name: "When I am asked to approve something" }),
+    );
+    expect(approvals.getByRole("switch", { name: "Email" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByText(/Push or email is off for everything/)).toBeDefined();
+    expect(screen.getByRole("button", { name: "Save preferences" }).hasAttribute("disabled")).toBe(false);
   });
 
   test("do not disturb never writes back a field that Save just changed", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("switch", { name: /Push to my devices/ }));
+    await app.user.click(
+      await screen.findByRole("switch", { name: "Push to my devices when something needs me" }),
+    );
     await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
     await screen.findByText("Preferences saved.");
     // Straight after the save, before any refetch could land.
-    await app.user.click(screen.getByRole("button", { name: "For an hour" }));
+    await app.user.click(screen.getByRole("button", { name: "Turn on" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
     await waitFor(() => expect(saved(app.server)?.dndUntil).not.toBeNull());
     expect(saved(app.server)?.push).toBe(false);
   });
@@ -80,12 +119,14 @@ describe("notification preferences", () => {
     const server = newServer();
     const held = server.hold("setNotificationSettings");
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
-    await app.user.click(await screen.findByRole("switch", { name: /Push to my devices/ }));
+    await app.user.click(
+      await screen.findByRole("switch", { name: "Push to my devices when something needs me" }),
+    );
     await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
-    await app.user.click(screen.getByRole("switch", { name: /Quiet hours every day/ }));
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
     held.release();
     await screen.findByText("Preferences saved.");
-    expect(screen.getByRole("switch", { name: /Quiet hours every day/ }).getAttribute("aria-checked")).toBe(
+    expect(screen.getByRole("switch", { name: "Quiet hours every day" }).getAttribute("aria-checked")).toBe(
       "true",
     );
     expect(screen.getByRole("button", { name: "Save preferences" }).hasAttribute("disabled")).toBe(false);
@@ -127,7 +168,7 @@ describe("notification preferences", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Your notification preferences could not be loaded");
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("heading", { level: 2, name: "Delivery" })).toBeDefined();
+    expect(await screen.findByRole("heading", { level: 2, name: "How you are reached" })).toBeDefined();
   });
 });
 
@@ -211,21 +252,39 @@ describe("where a notice leads", () => {
     expect(joinPages([a], [c], [c, b]).map((n) => n.id)).toEqual(["a", "c", "b"]);
   });
 
-  test("day sections and the later options follow the local calendar", () => {
+  test("days and the later options follow the local calendar", () => {
     const now = new Date(2026, 10, 14, 12).getTime(); // a Saturday, noon local time
-    expect(noticeDayOf(new Date(2026, 10, 14, 0, 30).toISOString(), now)).toBe("today");
-    expect(noticeDayOf(new Date(2026, 10, 13, 23).toISOString(), now)).toBe("yesterday");
-    expect(noticeDayOf(new Date(2026, 10, 9).toISOString(), now)).toBe("last7");
-    // The 7 days count today: the 8th is the seventh day, the 7th is already earlier.
-    expect(noticeDayOf(new Date(2026, 10, 8, 0, 30).toISOString(), now)).toBe("last7");
-    expect(noticeDayOf(new Date(2026, 10, 7, 23).toISOString(), now)).toBe("earlier");
+    expect(noticeDayOf(new Date(2026, 10, 14, 0, 30).toISOString(), now)).toEqual({ day: "today" });
+    expect(noticeDayOf(new Date(2026, 10, 13, 23).toISOString(), now)).toEqual({ day: "yesterday" });
+    expect(noticeDayOf(new Date(2026, 10, 12, 23).toISOString(), now)).toEqual({
+      day: "date",
+      start: new Date(2026, 10, 12).getTime(),
+    });
+    const at = (date: Date, id: string) => ({ id, updatedAt: date.toISOString() });
+    const sections = byDay(
+      [
+        at(new Date(2026, 10, 14, 9), "a"),
+        at(new Date(2026, 10, 14, 1), "b"),
+        at(new Date(2026, 10, 13, 8), "c"),
+        at(new Date(2026, 10, 9, 18), "d"),
+        at(new Date(2026, 10, 9, 7), "e"),
+        at(new Date(2026, 10, 2, 7), "f"),
+      ],
+      now,
+    );
+    expect(sections.map((section) => section.notices.map((notice) => notice.id))).toEqual([
+      ["a", "b"],
+      ["c"],
+      ["d", "e"],
+      ["f"],
+    ]);
     const [hour, tomorrow, monday] = laterOptions(now);
     expect(hour?.at.getTime()).toBe(now + 3_600_000);
     expect(tomorrow?.at.getTime()).toBe(new Date(2026, 10, 15, 9).getTime());
     expect(monday?.at.getTime()).toBe(new Date(2026, 10, 16, 9).getTime());
     // A day with 25 hours (clocks going back) still has its whole yesterday.
     const afterShift = new Date(2026, 10, 2, 12).getTime();
-    expect(noticeDayOf(new Date(2026, 10, 1, 0, 30).toISOString(), afterShift)).toBe("yesterday");
+    expect(noticeDayOf(new Date(2026, 10, 1, 0, 30).toISOString(), afterShift)).toEqual({ day: "yesterday" });
     // On a Monday, "Monday" is the next one.
     expect(laterOptions(new Date(2026, 10, 16, 8).getTime())[2]?.at.getTime()).toBe(
       new Date(2026, 10, 23, 9).getTime(),

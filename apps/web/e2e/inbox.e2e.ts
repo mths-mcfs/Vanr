@@ -42,34 +42,34 @@ test("a mention arrives in the inbox; opening it reads it and snoozing it mutes 
   await signIn(owner);
   const inbox = `/workspace/${owner.workspace.id}/notifications`;
   await page.goto(inbox);
-  const headline = t("inbox", "kind.mentionWhere", { who: colleague.name, label: "#general" });
-  const unread = page.getByRole("button", { name: `${t("inbox", "unreadMark")} ${headline}` });
+  const headline = t("inbox", "kind.mention", { who: colleague.name });
+  const unread = page.getByRole("link", { name: `${t("inbox", "unreadMark")} ${headline}` });
   await expect(unread).toBeVisible();
-  await expect(page.getByText("the proofs are ready")).toBeVisible();
+  // Where it happened sits beside what happened.
+  await expect(page.getByRole("listitem").filter({ has: unread })).toContainText("#general");
 
   // Opening it goes to the channel and marks it read.
   await unread.click();
   await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/channel/${general}$`));
   await page.goto(inbox);
-  const read = page.getByRole("button", { name: headline, exact: true });
+  const read = page.getByRole("link", { name: headline });
   await expect(read).toBeVisible();
-  await expect(page.getByText(t("inbox", "allRead"))).toBeVisible();
+  await expect(page.getByRole("link", { name: `${t("inbox", "unreadMark")} ${headline}` })).toHaveCount(0);
 
-  // Snoozing hides it until then.
+  // Snoozing, from the notice's own menu, hides it until then.
   const row = page.getByRole("listitem").filter({ has: read });
-  await row.getByRole("button", { name: t("inbox", "snooze") }).click();
+  await row.getByRole("button", { name: t("inbox", "noticeMenu") }).click();
   await page.getByRole("menuitem", { name: t("inbox", "snoozeFor.hour") }).click();
   await expect(read).toHaveCount(0);
-  await expect(page.getByText(t("inbox", "empty.action_needed.title"))).toBeVisible();
   await page.reload();
-  await expect(page.getByText(t("inbox", "empty.action_needed.title"))).toBeVisible();
+  await expect(page.getByRole("switch", { name: t("inbox", "onlyUnread") })).toBeVisible();
+  await expect(read).toHaveCount(0);
 });
 
 test("a channel muted in the preferences stays muted", async ({ page, t, seedUser, signIn }) => {
   const owner = await seedUser({ workspace: "Mute Journey" });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/notifications/settings`);
-  await expect(page.getByText(t("inbox", "prefs.mutedNone"))).toBeVisible();
   await page.getByRole("combobox", { name: t("inbox", "prefs.mute") }).click();
   await page.getByRole("option", { name: "#general" }).click();
   await page.getByRole("button", { name: t("inbox", "prefs.save") }).click();

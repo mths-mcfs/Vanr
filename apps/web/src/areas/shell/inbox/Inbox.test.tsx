@@ -6,117 +6,161 @@ import { QUERY_RETRIES } from "@vanr/client/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const PATH = "/workspace/workspace_birchwood/notifications";
-const group = (name: string) => screen.getByRole("region", { name });
-const headlines = (name: string) =>
-  within(group(name))
-    .getAllByRole("button", { name: /mentioned|asked|question|wrote|reacted|finished|report/ })
-    .map((button) => button.textContent);
-const rowOf = (headline: RegExp) => {
-  const row = screen.getByRole("button", { name: headline }).closest("li");
-  if (row === null) throw new Error("no row");
+const day = (name: string) => screen.getByRole("list", { name });
+const rowOf = (sentence: RegExp) => {
+  const row = screen.getByRole("link", { name: sentence }).closest('[role="listitem"]');
+  if (!(row instanceof HTMLElement)) throw new Error("no row");
   return row;
 };
 const notice = (server: ReturnType<typeof newServer>, id: string) =>
   server.notifications.find((candidate) => candidate.id === id);
+/** Opens a notice's own menu, by a sentence of its row. */
+const menuOf = async (
+  app: Awaited<ReturnType<typeof renderApp>>,
+  sentence: RegExp,
+  name = "More for this notice",
+) => app.user.click(within(rowOf(sentence)).getByRole("button", { name }));
+/** The list's own menu: mark all as read, the preferences. */
+const openMore = async (app: Awaited<ReturnType<typeof renderApp>>) =>
+  app.user.click(screen.getByRole("button", { name: "More" }));
+/** A server whose inbox is only reports: 60 by default, read unless `unread` says otherwise. */
+const reports = (count = 60, unread: (n: number) => boolean = () => false) => {
+  const server = newServer();
+  const sample = server.notifications.find((candidate) => candidate.id === "ntf_routine");
+  if (sample === undefined) throw new Error("no sample");
+  server.notifications = [];
+  for (let n = 0; n < count; n += 1) {
+    const updatedAt = new Date(Date.parse(sample.updatedAt) - n * 60_000).toISOString();
+    server.notifications.push({
+      ...sample,
+      id: `ntf_report_${n}`,
+      updatedAt,
+      readAt: unread(n) ? null : updatedAt,
+      latest: { title: `Report ${n}` },
+    });
+  }
+  return { server, sample };
+};
 
 describe("the inbox", () => {
-  test("Action needed: open requests first, then the rest by day, with the counts on the tabs", async () => {
+  test("one group per day, newest first; open requests are left to the decision queue", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await screen.findByRole("region", { name: "Awaiting your answer" });
-    expect(headlines("Awaiting your answer")).toEqual([
-      "Unread: Ledger asked for your approval",
-      "Unread: Scout has a question for you",
-    ]);
-    expect(headlines("Today")).toEqual([
-      "Unread: Jonas Lind mentioned you in #print-queue",
-      "Unread: Íris Valença wrote to you",
-    ]);
-    expect(screen.getByRole("tab", { name: /Action needed/ }).textContent).toContain("4");
-    expect(screen.getByRole("tab", { name: /FYI/ }).getAttribute("aria-selected")).toBe("false");
-    expect(rowOf(/mentioned you in #print-queue/).textContent).toContain(
-      "@ana can you look at the stuck job in the queue?",
-    );
-    expect(rowOf(/mentioned you in #print-queue/).textContent).toContain("mentioned you");
+    await screen.findByRole("list", { name: "Today" });
+    const main = within(screen.getByRole("main"));
+    expect(main.getAllByRole("list").length).toBe(5);
+    expect(
+      within(day("Today"))
+        .getAllByRole("link")
+        .map((link) => link.querySelector(".vr-row__title")?.textContent),
+    ).toEqual(["Unread: Jonas Lind mentioned you", "Unread: Íris Valença wrote to you"]);
+    expect(within(day("Yesterday")).getByRole("link", { name: /Tomás Eriksen reacted 🎉/ })).toBeDefined();
+    expect(day("Wednesday, November 11")).toBeDefined();
+    expect(day("Tuesday, November 10")).toBeDefined();
+    expect(day("Wednesday, November 4")).toBeDefined();
+    // Where it happened, and when.
+    expect(rowOf(/Jonas Lind mentioned you/).textContent).toContain("#print-queue");
+    expect(rowOf(/wrote to you/).textContent).toContain("Lunch on Friday?");
+    expect(
+      rowOf(/wrote to you/)
+        .querySelector("time")
+        ?.getAttribute("datetime"),
+    ).toBe(notice(newServer(), "ntf_dm")?.updatedAt);
+    expect(screen.queryByText(/asked for your approval/) === null).toBe(true);
+    expect(screen.queryByText(/has a question for you/) === null).toBe(true);
+    expect(screen.queryByRole("tab") === null).toBe(true);
     expect(document.title).toBe("Inbox | Birchwood Labs | Vanr");
-  });
-
-  test("an open request has no Done: it leaves the inbox once it is answered", async () => {
-    await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    const approval = await screen.findByRole("button", { name: /asked for your approval/ });
-    const row = approval.closest("li") as HTMLElement;
-    expect(within(row).queryByRole("button", { name: "Done" })).toBeNull();
-    expect(within(rowOf(/wrote to you/)).getByRole("button", { name: "Done" })).toBeDefined();
   });
 
   test("opening a notice marks it read and goes where it came from", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("button", { name: /Jonas Lind mentioned you/ }));
+    await app.user.click(await screen.findByRole("link", { name: /Jonas Lind mentioned you/ }));
     await waitFor(() => expect(app.address()).toBe("/workspace/workspace_birchwood/channel/ch_print"));
     await waitFor(() => expect(notice(app.server, "ntf_mention")?.readAt).not.toBeNull());
   });
 
   test("snoozing (muting) a notice takes it out until then", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await screen.findByRole("button", { name: /wrote to you/ });
-    await app.user.click(within(rowOf(/wrote to you/)).getByRole("button", { name: "Snooze" }));
+    await screen.findByRole("link", { name: /wrote to you/ });
+    await menuOf(app, /wrote to you/);
     await app.user.click(await screen.findByRole("menuitem", { name: "Until tomorrow, 9:00" }));
     expect(await screen.findByText(/^Snoozed until /)).toBeDefined();
-    await waitFor(() => expect(screen.queryByRole("button", { name: /wrote to you/ }) === null).toBe(true));
+    await waitFor(() => expect(screen.queryByRole("link", { name: /wrote to you/ }) === null).toBe(true));
     expect(notice(app.server, "ntf_dm")?.mutedUntil).not.toBeNull();
   });
 
-  test("Done takes a notice out of the inbox; Pin keeps it past the retention", async () => {
-    const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana" });
-    const reaction = await screen.findByRole("button", { name: /Tomás Eriksen reacted 🎉/ });
-    await app.user.click(within(reaction.closest("li") as HTMLElement).getByRole("button", { name: "Pin" }));
-    expect(await screen.findByText("Pinned: it stays past the three months.")).toBeDefined();
+  test("a reminder is set from the menu, which then says when", async () => {
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await screen.findByRole("link", { name: /wrote to you/ });
+    await menuOf(app, /wrote to you/);
+    await app.user.click(await screen.findByRole("menuitem", { name: "Monday, 9:00" }));
+    await waitFor(() => expect(notice(app.server, "ntf_dm")?.remindAt).not.toBeNull());
+    await menuOf(app, /wrote to you/);
+    expect(await screen.findByText(/^Reminder /)).toBeDefined();
+    await app.user.click(screen.getByRole("menuitem", { name: "Cancel the reminder" }));
+    await waitFor(() => expect(notice(app.server, "ntf_dm")?.remindAt).toBeNull());
+  });
+
+  test("Done takes a notice out of the inbox; Keep keeps it past the retention", async () => {
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await screen.findByRole("link", { name: /Tomás Eriksen reacted 🎉/ });
+    await menuOf(app, /Tomás Eriksen reacted/);
+    await app.user.click(await screen.findByRole("menuitem", { name: "Keep past three months" }));
+    expect(await screen.findByText("Kept: it stays past the three months.")).toBeDefined();
     expect(notice(app.server, "ntf_reaction")?.savedAt).not.toBeNull();
-    await app.user.click(within(rowOf(/Tomás Eriksen reacted/)).getByRole("button", { name: "Done" }));
+    await menuOf(app, /Tomás Eriksen reacted/);
+    expect(await screen.findByRole("menuitem", { name: "Stop keeping it" })).toBeDefined();
+    await app.user.click(screen.getByRole("menuitem", { name: "Done" }));
     await waitFor(() =>
-      expect(screen.queryByRole("button", { name: /Tomás Eriksen reacted/ }) === null).toBe(true),
+      expect(screen.queryByRole("link", { name: /Tomás Eriksen reacted/ }) === null).toBe(true),
     );
     expect(notice(app.server, "ntf_reaction")?.doneAt).not.toBeNull();
   });
 
-  test("FYI groups by day; All has filters", async () => {
-    const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana" });
-    await screen.findByRole("region", { name: "Yesterday" });
-    expect(screen.getByRole("region", { name: "Last 7 days" })).toBeDefined();
-    expect(screen.getByRole("region", { name: "Earlier" })).toBeDefined();
-    await app.user.click(screen.getByRole("tab", { name: "All" }));
-    await waitFor(() => expect(app.address()).toBe(`${PATH}?filter=all`));
-    const chips = within(await screen.findByRole("group", { name: "Show" })).getAllByRole("button");
-    expect(chips.map((chip) => chip.textContent?.replace(/ \(\d+\)$/, ""))).toEqual([
-      "Everything",
-      "Unread",
-      "Awaiting your answer",
-      "Mentions",
-      "Reactions",
-    ]);
-    await app.user.click(await screen.findByRole("button", { name: "Mentions (1)" }));
-    await waitFor(() => expect(app.address()).toBe(`${PATH}?filter=mentions`));
-    await waitFor(() =>
-      expect(screen.getAllByRole("button", { name: /^Unread:/ }).map((b) => b.textContent)).toEqual([
-        "Unread: Jonas Lind mentioned you in #print-queue",
-      ]),
-    );
+  test("one switch narrows the list to what is unread, and has an address", async () => {
+    const server = newServer();
+    const reaction = notice(server, "ntf_reaction");
+    if (reaction === undefined) throw new Error("no notice");
+    reaction.readAt = reaction.updatedAt;
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    expect(await screen.findByRole("link", { name: /Tomás Eriksen reacted/ })).toBeDefined();
+    await app.user.click(screen.getByRole("switch", { name: "Only unread" }));
+    await waitFor(() => expect(app.address()).toBe(`${PATH}?filter=unread`));
+    await screen.findByRole("link", { name: /wrote to you/ });
+    expect(screen.queryByRole("link", { name: /Tomás Eriksen reacted/ }) === null).toBe(true);
+    await app.user.click(screen.getByRole("switch", { name: "Only unread" }));
+    await waitFor(() => expect(app.address()).toBe(PATH));
   });
 
-  test("Mark all read reads what the tab shows", async () => {
+  test("an older address with a filter by kind shows the whole list", async () => {
+    await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana" });
+    expect(await screen.findByRole("link", { name: /Jonas Lind mentioned you/ })).toBeDefined();
+    expect(screen.getByRole("switch", { name: "Only unread" }).getAttribute("aria-checked")).toBe("false");
+  });
+
+  test("Mark all as read and the preferences are in the list's own menu", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("button", { name: "Mark these read" }));
+    await screen.findByRole("list", { name: "Today" });
+    await openMore(app);
+    await app.user.click(await screen.findByRole("menuitem", { name: "Mark all as read" }));
     expect(await screen.findByText("Marked as read.")).toBeDefined();
     expect(notice(app.server, "ntf_dm")?.readAt).not.toBeNull();
-    expect(notice(app.server, "ntf_reaction")?.readAt).toBeNull();
-    await waitFor(() => expect(screen.queryAllByRole("button", { name: /^Unread:/ })).toHaveLength(0));
+    expect(notice(app.server, "ntf_reaction")?.readAt).not.toBeNull();
+    await waitFor(() => expect(screen.queryAllByText(/^Unread:/).length).toBe(0));
+    await openMore(app);
+    expect(
+      (await screen.findByRole("menuitem", { name: "Mark all as read" })).getAttribute("aria-disabled"),
+    ).toBe("true");
+    await app.user.click(screen.getByRole("menuitem", { name: "Notification preferences" }));
+    await waitFor(() => expect(app.address()).toBe(`${PATH}/settings`));
   });
 
-  test("empty: what lands in the tab", async () => {
+  test("empty: one sentence", async () => {
     const server = newServer();
     server.notifications = [];
     await renderApp({ path: PATH, signedInAs: "usr_ana", server });
-    expect(await screen.findByText("Nothing needs you right now")).toBeDefined();
-    expect(screen.getByText("Requests, direct messages and mentions land here.")).toBeDefined();
+    expect(
+      await screen.findByText("Notices from people and the agent in this workspace land here."),
+    ).toBeDefined();
   });
 
   test("failed: what could not be loaded and a retry that works", async () => {
@@ -132,23 +176,17 @@ describe("the inbox", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The inbox could not be loaded");
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    await screen.findByRole("region", { name: "Awaiting your answer" });
+    await screen.findByRole("list", { name: "Today" });
   });
 
   test("older pages are added below, each notice once", async () => {
-    const server = newServer();
-    const sample = server.notifications.find((candidate) => candidate.id === "ntf_routine");
-    if (sample === undefined) throw new Error("no sample");
-    for (let n = 0; n < 60; n += 1) {
-      server.notifications.push({ ...sample, id: `ntf_old_${n}`, latest: { title: `Report ${n}` } });
-    }
-    const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
-    await screen.findByRole("region", { name: "Earlier" });
+    const { server } = reports(64);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await screen.findByText("Report 0");
     const notices = () => within(screen.getByRole("main")).getAllByRole("listitem");
-    const before = notices().length;
-    expect(before).toBe(50);
+    expect(notices().length).toBe(50);
     await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
-    await waitFor(() => expect(notices()).toHaveLength(64));
+    await waitFor(() => expect(notices().length).toBe(64));
     expect(screen.queryByRole("button", { name: "Show older notices" }) === null).toBe(true);
   });
 
@@ -160,8 +198,8 @@ describe("the inbox", () => {
 
   test("a notice that arrives in real time shows up", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await screen.findByRole("region", { name: "Today" });
-    const sample = notice(app.server, "ntf_mention");
+    await screen.findByRole("list", { name: "Today" });
+    const sample = notice(app.server, "ntf_dm");
     if (sample === undefined) throw new Error("no sample");
     const fresh = { ...sample, id: "ntf_fresh", latest: { text: "One more thing" } };
     app.server.notifications.push(fresh);
@@ -170,39 +208,21 @@ describe("the inbox", () => {
     expect(await screen.findByText("One more thing")).toBeDefined();
   });
 
-  /** An FYI inbox of 60 read reports and, on the second page, one unread one. */
-  const twoPages = () => {
-    const server = newServer();
-    const sample = server.notifications.find((candidate) => candidate.id === "ntf_routine");
-    if (sample === undefined) throw new Error("no sample");
-    server.notifications = server.notifications.filter((candidate) => candidate.tab !== "fyi");
-    for (let n = 0; n < 60; n += 1) {
-      const updatedAt = new Date(Date.parse(sample.updatedAt) - n * 60_000).toISOString();
-      server.notifications.push({
-        ...sample,
-        id: `ntf_report_${n}`,
-        updatedAt,
-        readAt: n === 55 ? null : updatedAt,
-        latest: { title: `Report ${n}` },
-      });
-    }
-    return server;
-  };
-
-  test("Mark these read works when the only unread notice is on a page not loaded yet", async () => {
-    const server = twoPages();
-    const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+  test("Mark all as read works when the only unread notice is on a page not loaded yet", async () => {
+    const { server } = reports(60, (n) => n === 55);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
     await screen.findByText("Report 0");
-    expect(screen.queryByRole("button", { name: /^Unread:/ }) === null).toBe(true);
-    const mark = screen.getByRole("button", { name: "Mark these read" });
-    expect(mark.hasAttribute("disabled")).toBe(false);
+    expect(screen.queryByText(/^Unread:/) === null).toBe(true);
+    await openMore(app);
+    const mark = await screen.findByRole("menuitem", { name: "Mark all as read" });
+    expect(mark.getAttribute("aria-disabled")).toBeNull();
     await app.user.click(mark);
     await waitFor(() => expect(notice(server, "ntf_report_55")?.readAt).not.toBeNull());
   });
 
   test("a notice hidden in real time leaves an older page too", async () => {
-    const server = twoPages();
-    const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+    const { server } = reports(60, (n) => n === 55);
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
     await screen.findByText("Report 0");
     await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
     expect(await screen.findByText("Report 57")).toBeDefined();
@@ -221,8 +241,9 @@ describe("the inbox", () => {
       message: "Answer the request first; it leaves the inbox by itself",
     });
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server, languages: ["pt-BR"] });
-    const dm = await screen.findByRole("button", { name: /escreveu para você/ });
-    await app.user.click(within(dm.closest("li") as HTMLElement).getByRole("button", { name: "Feito" }));
+    await screen.findByRole("link", { name: /escreveu para você/ });
+    await menuOf(app, /escreveu para você/, "Mais para este aviso");
+    await app.user.click(await screen.findByRole("menuitem", { name: "Feito" }));
     expect(await screen.findByText("Responda o pedido primeiro: ele sai da caixa sozinho.")).toBeDefined();
   });
 
@@ -234,64 +255,56 @@ describe("the inbox", () => {
     server.notifications = server.notifications.filter((candidate) => candidate.id !== "ntf_dm");
     server.emit("workspace_birchwood", { type: "notification.hidden", id: "ntf_dm" });
     late.release();
-    await screen.findByRole("region", { name: "Today" });
+    await screen.findByRole("list", { name: "Today" });
     expect(screen.queryByText("Lunch on Friday?") === null).toBe(true);
   });
 
   test("an older notice changed in real time out of the filter leaves it", async () => {
-    const server = newServer();
-    const sample = server.notifications.find((candidate) => candidate.id === "ntf_routine");
-    if (sample === undefined) throw new Error("no sample");
-    for (let n = 0; n < 60; n += 1) {
-      const updatedAt = new Date(Date.parse(sample.updatedAt) - n * 60_000).toISOString();
-      server.notifications.push({
-        ...sample,
-        id: `ntf_unread_${n}`,
-        updatedAt,
-        latest: { title: `Unread ${n}` },
-      });
-    }
+    const { server } = reports(60, () => true);
     const app = await renderApp({ path: `${PATH}?filter=unread`, signedInAs: "usr_ana", server });
-    await screen.findByText("Unread 0");
+    await screen.findByText("Report 0");
     await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
-    expect(await screen.findByText("Unread 57")).toBeDefined();
-    const changed = notice(server, "ntf_unread_57");
+    expect(await screen.findByText("Report 57")).toBeDefined();
+    const changed = notice(server, "ntf_report_57");
     if (changed === undefined) throw new Error("no notice");
     changed.readAt = changed.updatedAt;
     const { workspaceId: _w, userId: _u, ...shown } = changed;
     server.emit("workspace_birchwood", { type: "notification.shown", notification: shown });
-    await waitFor(() => expect(screen.queryByText("Unread 57") === null).toBe(true));
-    expect(screen.getByText("Unread 58")).toBeDefined();
+    await waitFor(() => expect(screen.queryByText("Report 57") === null).toBe(true));
+    expect(screen.getByText("Report 58")).toBeDefined();
   });
 
   describe("older pages stay whole while the first page changes", () => {
-    const reports = () => {
-      const server = newServer();
-      const sample = server.notifications.find((candidate) => candidate.id === "ntf_routine");
-      if (sample === undefined) throw new Error("no sample");
-      server.notifications = server.notifications.filter((candidate) => candidate.tab !== "fyi");
-      for (let n = 0; n < 60; n += 1) {
-        const updatedAt = new Date(Date.parse(sample.updatedAt) - n * 60_000).toISOString();
-        server.notifications.push({
-          ...sample,
-          id: `ntf_report_${n}`,
-          updatedAt,
-          readAt: updatedAt,
-          latest: { title: `Report ${n}` },
-        });
-      }
-      return { server, sample };
-    };
     const strip = (notice: ReturnType<typeof newServer>["notifications"][number]) => {
       const { workspaceId: _w, userId: _u, ...rest } = notice;
       return rest;
     };
     const count = (pattern: RegExp) => screen.queryAllByText(pattern).length;
     const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 100)));
+    /** More reports after the first 60, from `from` to `to` (excluded). */
+    const more = (
+      server: ReturnType<typeof newServer>,
+      sample: { updatedAt: string },
+      from: number,
+      to: number,
+    ) => {
+      const base = server.notifications[0];
+      if (base === undefined) throw new Error("no notice");
+      for (let n = from; n < to; n += 1) {
+        const updatedAt = new Date(Date.parse(sample.updatedAt) - n * 60_000).toISOString();
+        server.notifications.push({
+          ...base,
+          id: `ntf_report_${n}`,
+          updatedAt,
+          readAt: updatedAt,
+          latest: { title: `Report ${n}` },
+        });
+      }
+    };
 
     test("a new notice on top pushes the last of the first page down, and it stays", async () => {
       const { server, sample } = reports();
-      const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
       await screen.findByText("Report 0");
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
       expect(await screen.findByText("Report 59")).toBeDefined();
@@ -313,7 +326,7 @@ describe("the inbox", () => {
 
     test("changes while the first page is on its way all land", async () => {
       const { server } = reports();
-      const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
       await screen.findByText("Report 0");
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
       expect(await screen.findByText("Report 57")).toBeDefined();
@@ -340,7 +353,7 @@ describe("the inbox", () => {
 
     test("changes while older notices are on their way all land", async () => {
       const { server } = reports();
-      const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
       await screen.findByText("Report 0");
       const late = server.delay("listNotifications");
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
@@ -364,17 +377,8 @@ describe("the inbox", () => {
 
     test("Show older asks only for the next page", async () => {
       const { server, sample } = reports();
-      for (let n = 60; n < 130; n += 1) {
-        const updatedAt = new Date(Date.parse(sample.updatedAt) - n * 60_000).toISOString();
-        server.notifications.push({
-          ...sample,
-          id: `ntf_report_${n}`,
-          updatedAt,
-          readAt: updatedAt,
-          latest: { title: `Report ${n}` },
-        });
-      }
-      const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+      more(server, sample, 60, 130);
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
       await screen.findByText("Report 0");
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
       await screen.findByText("Report 99");
@@ -388,17 +392,8 @@ describe("the inbox", () => {
 
     test("a click on Show older that fails keeps what is loaded, and the same click works again", async () => {
       const { server, sample } = reports();
-      for (let n = 60; n < 130; n += 1) {
-        const updatedAt = new Date(Date.parse(sample.updatedAt) - n * 60_000).toISOString();
-        server.notifications.push({
-          ...sample,
-          id: `ntf_report_${n}`,
-          updatedAt,
-          readAt: updatedAt,
-          latest: { title: `Report ${n}` },
-        });
-      }
-      const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+      more(server, sample, 60, 130);
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
       await screen.findByText("Report 0");
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
       await screen.findByText("Report 99");
@@ -421,7 +416,7 @@ describe("the inbox", () => {
 
     test("an older range that fails to load again is dropped, and Show older can try again", async () => {
       const { server, sample } = reports();
-      const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
       await screen.findByText("Report 0");
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
       await screen.findByText("Report 59");
@@ -451,17 +446,8 @@ describe("the inbox", () => {
 
     test("Show older clicked while the older range is being loaded again leaves no gap", async () => {
       const { server, sample } = reports();
-      for (let n = 60; n < 200; n += 1) {
-        const updatedAt = new Date(Date.parse(sample.updatedAt) - n * 60_000).toISOString();
-        server.notifications.push({
-          ...sample,
-          id: `ntf_report_${n}`,
-          updatedAt,
-          readAt: updatedAt,
-          latest: { title: `Report ${n}` },
-        });
-      }
-      const app = await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+      more(server, sample, 60, 200);
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
       await screen.findByText("Report 0");
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
       await screen.findByText("Report 99");
@@ -506,7 +492,7 @@ describe("the inbox", () => {
 
     test("hidden then shown again while the first page is on its way ends shown, once", async () => {
       const { server } = reports();
-      await renderApp({ path: `${PATH}?filter=fyi`, signedInAs: "usr_ana", server });
+      await renderApp({ path: PATH, signedInAs: "usr_ana", server });
       await screen.findByText("Report 2");
       const late = server.delay("listNotifications");
       const two = notice(server, "ntf_report_2");
@@ -524,19 +510,9 @@ describe("the inbox", () => {
     });
   });
 
-  test("Mark these read stays off in a filter with nothing unread, even when other notices are", async () => {
-    const server = newServer();
-    const mention = notice(server, "ntf_mention");
-    if (mention === undefined) throw new Error("no notice");
-    mention.readAt = mention.updatedAt;
-    await renderApp({ path: `${PATH}?filter=mentions`, signedInAs: "usr_ana", server });
-    await screen.findByRole("button", { name: /Jonas Lind mentioned you/ });
-    expect(screen.getByRole("button", { name: "Mark these read" }).hasAttribute("disabled")).toBe(true);
-  });
-
   test("the fake refuses a snooze or a reminder at a time that is not a date", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await screen.findByRole("region", { name: "Today" });
+    await screen.findByRole("list", { name: "Today" });
     const api = app.runtime.api.client.api;
     const ids = { workspaceId: "workspace_birchwood", notificationId: "ntf_dm" };
     await expect(api.snoozeNotification({ ...ids, body: { until: "not-a-date" } })).rejects.toMatchObject({

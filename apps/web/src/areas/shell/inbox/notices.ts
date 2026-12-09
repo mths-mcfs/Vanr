@@ -1,6 +1,6 @@
 // The inbox's rules that need no screen: where a notice leads, how the list is grouped by day, and
 // the times "snooze" and "remind me" offer. Kept apart so they are tested without rendering.
-import type { AppNotification, NotificationFilter } from "@vanr/contract";
+import type { AppNotification } from "@vanr/contract";
 import type { ParamsOf, RouteId } from "../../../routes.ts";
 
 /** The address a notice opens, or undefined when it has none (it then stays in the inbox). */
@@ -43,18 +43,8 @@ export function destinationOf(notice: AppNotification, workspaceId: string): Des
   return undefined;
 }
 
-/**
- * The list's day sections, newest first. `daysBack` is how many calendar days before today a section starts,
- * at local midnight: "last7" starts six days back, so together with today and yesterday it spans seven days.
- * "earlier" takes everything older.
- */
-export const NOTICE_DAYS = [
-  { day: "today", daysBack: 0 },
-  { day: "yesterday", daysBack: 1 },
-  { day: "last7", daysBack: 6 },
-  { day: "earlier", daysBack: null },
-] as const;
-export type NoticeDay = (typeof NOTICE_DAYS)[number]["day"];
+/** The calendar day a notice falls in: today, yesterday, or an earlier day by its local midnight. */
+export type NoticeDay = { day: "today" } | { day: "yesterday" } | { day: "date"; start: number };
 
 /** Local midnight of the day `at` falls on. */
 function startOfDay(at: number): Date {
@@ -70,11 +60,28 @@ function dayStart(at: number, days: number): number {
   return day.getTime();
 }
 
-/** The day section a notice falls in, by when it last changed, in the browser's time zone. */
+/** The day a notice falls in, by when it last changed, in the browser's time zone. */
 export function noticeDayOf(iso: string, now: number): NoticeDay {
   const at = Date.parse(iso);
-  const section = NOTICE_DAYS.find(({ daysBack }) => daysBack === null || at >= dayStart(now, -daysBack));
-  return section?.day ?? "earlier";
+  if (at >= dayStart(now, 0)) return { day: "today" };
+  if (at >= dayStart(now, -1)) return { day: "yesterday" };
+  return { day: "date", start: startOfDay(at).getTime() };
+}
+
+/** Notices split by day, in the order given (newest first), one section per calendar day. */
+export function byDay<T extends { updatedAt: string }>(
+  notices: readonly T[],
+  now: number,
+): { key: string; day: NoticeDay; notices: T[] }[] {
+  const sections: { key: string; day: NoticeDay; notices: T[] }[] = [];
+  for (const notice of notices) {
+    const day = noticeDayOf(notice.updatedAt, now);
+    const key = day.day === "date" ? String(day.start) : day.day;
+    const last = sections.at(-1);
+    if (last?.key === key) last.notices.push(notice);
+    else sections.push({ key, day, notices: [notice] });
+  }
+  return sections;
 }
 
 export type LaterOption = "hour" | "tomorrow" | "monday";
@@ -94,22 +101,6 @@ export function laterOptions(now: number): readonly { key: LaterOption; at: Date
     { key: "monday", at: monday },
   ];
 }
-
-/** The tabs. */
-export const TABS = ["action_needed", "fyi", "all"] as const;
-export type Tab = (typeof TABS)[number];
-
-/** What the "All" tab can narrow to, in the order its chips show. */
-export const ALL_TAB_FILTERS = [
-  "all",
-  "unread",
-  "waiting",
-  "mentions",
-  "reactions",
-] as const satisfies readonly NotificationFilter[];
-
-export const tabOf = (filter: NotificationFilter): Tab =>
-  filter === "action_needed" || filter === "fyi" ? filter : "all";
 
 /** Pages joined in order; a notice that moved between pages, or came twice, appears once. */
 export function joinPages(...pages: readonly (readonly AppNotification[])[]): AppNotification[] {
