@@ -17,7 +17,7 @@ import { openDm } from "../../channels";
 import { HttpError } from "../../http";
 import { summarizeSectorActivity } from "../../sectors-summary";
 import type { RunningServer } from "../../server";
-import { type ApprovalOutcome, type ApprovalRequest, planOf, type ToolContext } from "../tools";
+import { type ApprovalOutcome, type ApprovalRequest, planOf, type ToolContext, toolSpecs } from "../tools";
 import type { CoordinatorPorts } from "./index";
 import { sectorCoordinatorTools } from "./sectors";
 
@@ -658,6 +658,68 @@ describe("coordinator sector tools", () => {
       expect(sales).toBeDefined();
       expect("spendUsd" in (sales ?? {})).toBe(false);
       expect("capUsd" in (sales ?? {})).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("every tool's input schema is a top-level object, as the model providers require", () => {
+    const specs = toolSpecs(sectorCoordinatorTools(ports));
+    expect(specs.map((s) => s.name).sort()).toEqual([
+      "create_sector",
+      "list_sector_grants",
+      "manage_sector_grant",
+      "pause_sector",
+      "resume_sector",
+      "summarize_sector_activity",
+      "update_sector",
+    ]);
+    for (const spec of specs) {
+      expect(spec.inputSchema.type, spec.name).toBe("object");
+      expect(spec.inputSchema.oneOf, spec.name).toBeUndefined();
+      expect(spec.inputSchema.anyOf, spec.name).toBeUndefined();
+    }
+  });
+
+  test(
+    "manage_sector_grant: each action takes only its own fields, and text Postgres can't store is refused",
+    async () => {
+      const tool = sectorCoordinatorTools(ports).find((t) => t.name === "manage_sector_grant");
+      if (!tool) throw new Error("manage_sector_grant");
+      const ok = (input: unknown) => tool.input.safeParse(input).success;
+      const grant = { action: "grant", sector: "sales", resourceKind: "credential", resourceId: "cred_1" };
+      expect(ok(grant)).toBe(true);
+      expect(ok({ ...grant, mode: "write", policy: { maxCallsPerDay: 10 } })).toBe(true);
+      expect(ok({ action: "revoke", sector: "sales", grantId: "sgr_1" })).toBe(true);
+
+      expect(ok({ action: "grant", sector: "sales", resourceKind: "credential" })).toBe(false);
+      expect(ok({ action: "grant", sector: "sales", resourceId: "cred_1" })).toBe(false);
+      expect(ok({ ...grant, grantId: "sgr_1" })).toBe(false);
+      expect(ok({ action: "revoke", sector: "sales" })).toBe(false);
+      for (const extra of [
+        { resourceKind: "credential" },
+        { resourceId: "x" },
+        { mode: "use" },
+        { policy: {} },
+      ])
+        expect(ok({ action: "revoke", sector: "sales", grantId: "sgr_1", ...extra })).toBe(false);
+      expect(ok({ ...grant, unknown: 1 })).toBe(false);
+      expect(ok({ ...grant, policy: { note: "a\u0000b" } })).toBe(false);
+      expect(ok({ ...grant, policy: { "a\u0000b": 1 } })).toBe(false);
+
+      // Through the runtime: refused as invalid input, before any card or write.
+      const w = await world();
+      const out = await asking(w, w.ana, "manage_sector_grant", {
+        ...grant,
+        sector: "support",
+        resourceId: w.credential,
+        policy: { note: "a\u0000b" },
+      });
+      expect(out.cards).toEqual([]);
+      expect(out.result.isError).toBe(true);
+      expect(out.result.content).toStartWith("Invalid input");
+      expect(
+        await server.deps.db.select().from(sectorGrants).where(eq(sectorGrants.sectorId, w.sector.support)),
+      ).toEqual([]);
     },
     SERVER_TEST_MS,
   );

@@ -6,7 +6,13 @@
 // Every change to how a sector runs in production (creating it, its budget, policy, credential or runner, pausing,
 // resuming, its grants) asks the person first, every time: the plan says `policy: "ask"` and names no rule, so the card
 // offers no "always allow" and no remembered rule or reviewer settles it.
-import { can, type SectorExecutionProfile, type SectorGrantKind, type SectorPatch } from "@vanr/contract";
+import {
+  can,
+  type SectorExecutionProfile,
+  type SectorGrantKind,
+  type SectorGrantMode,
+  type SectorPatch,
+} from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import type { Preview } from "@vanr/engine/effects";
 import { isStorable } from "@vanr/engine/props";
@@ -344,25 +350,63 @@ const GRANT_KINDS = [
   "runner_folder",
 ] as const satisfies readonly SectorGrantKind[];
 
-const grantInput = z.discriminatedUnion("action", [
-  z
-    .object({
-      action: z.literal("grant"),
-      sector: sectorRef,
-      resourceKind: z.enum(GRANT_KINDS),
-      resourceId: z.string().min(1).max(1024),
-      mode: z.enum(["read", "use", "write"]).default("use"),
-      policy: sectorGrantPolicyInput.optional(),
-    })
-    .strict(),
-  z.object({ action: z.literal("revoke"), sector: sectorRef, grantId: z.string().min(1).max(64) }).strict(),
-]);
+const GRANT_ONLY = ["resourceKind", "resourceId", "mode", "policy"] as const;
+
+/**
+ * One flat object, not a union: the providers take a tool's input schema only with a top-level `"type": "object"`,
+ * which a discriminated union's `oneOf` lacks. The action's fields are checked here instead.
+ */
+const grantInput = z
+  .object({
+    action: z.enum(["grant", "revoke"]),
+    sector: sectorRef,
+    resourceKind: z.enum(GRANT_KINDS).optional().describe('For "grant": the kind of resource.'),
+    resourceId: z.string().min(1).max(1024).optional().describe('For "grant": the resource\'s id.'),
+    mode: z.enum(["read", "use", "write"]).optional().describe('For "grant": read, use (default) or write.'),
+    policy: sectorGrantPolicyInput.optional().describe('For "grant": limits on how the sector uses it.'),
+    grantId: z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe('For "revoke": the grant\'s id from list_sector_grants.'),
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const need = (field: string) =>
+      ctx.addIssue({ code: "custom", path: [field], message: `"${v.action}" needs ${field}` });
+    const refuse = (field: string) =>
+      ctx.addIssue({ code: "custom", path: [field], message: `"${v.action}" takes no ${field}` });
+    if (v.action === "grant") {
+      if (v.resourceKind === undefined) need("resourceKind");
+      if (v.resourceId === undefined) need("resourceId");
+      if (v.grantId !== undefined) refuse("grantId");
+    } else {
+      if (v.grantId === undefined) need("grantId");
+      for (const field of GRANT_ONLY) if (v[field] !== undefined) refuse(field);
+    }
+  })
+  .refine(isStorable, { message: "Text with a NUL or a broken character" });
 
 type GrantInput = z.infer<typeof grantInput>;
 type PlannedGrant = { sectorId: string } & (
-  | Omit<Extract<GrantInput, { action: "grant" }>, "sector">
-  | Omit<Extract<GrantInput, { action: "revoke" }>, "sector">
+  | {
+      action: "grant";
+      resourceKind: SectorGrantKind;
+      resourceId: string;
+      mode: SectorGrantMode;
+      policy?: Record<string, unknown>;
+    }
+  | { action: "revoke"; grantId: string }
 );
+
+/** The action the input names, with its fields (the schema checked which ones it has). */
+function grantAction(input: GrantInput, sectorId: string): PlannedGrant {
+  if (input.action === "revoke") return { sectorId, action: "revoke", grantId: input.grantId ?? "" };
+  const { resourceKind, resourceId, mode, policy } = input;
+  if (!resourceKind || !resourceId) throw new ToolInputError('"grant" needs resourceKind and resourceId');
+  return { sectorId, action: "grant", resourceKind, resourceId, mode: mode ?? "use", policy };
+}
 
 const NOT_GRANTER = notAdmin("grant and revoke a sector's resources");
 
@@ -378,11 +422,10 @@ export const manageSectorGrant = () =>
         const { access } = await accessTo(ctx, input.sector);
         const { sector } = access;
         if (!access.admin) return { refused: NOT_GRANTER };
-        const { sector: _ref, ...rest } = input;
-        const payload: PlannedGrant = { sectorId: sector.id, ...rest };
-        if (rest.action === "grant") {
-          const title = `Grant ${rest.resourceKind} ${rest.resourceId} (${rest.mode}) to ${sector.name}`;
-          return { payload, preview: { title, body: rest.policy ? json(rest.policy) : "" }, ask: true };
+        const payload = grantAction(input, sector.id);
+        if (payload.action === "grant") {
+          const title = `Grant ${payload.resourceKind} ${payload.resourceId} (${payload.mode}) to ${sector.name}`;
+          return { payload, preview: { title, body: payload.policy ? json(payload.policy) : "" }, ask: true };
         }
         const [grant] = await ctx.deps.db
           .select()
@@ -391,11 +434,11 @@ export const manageSectorGrant = () =>
             and(
               eq(sectorGrants.workspaceId, ctx.workspaceId),
               eq(sectorGrants.sectorId, sector.id),
-              eq(sectorGrants.id, rest.grantId),
+              eq(sectorGrants.id, payload.grantId),
             ),
           );
         if (!grant)
-          return { refused: `Grant ${rest.grantId} not found in ${sector.name}. Use list_sector_grants.` };
+          return { refused: `Grant ${payload.grantId} not found in ${sector.name}. Use list_sector_grants.` };
         if (grant.revokedAt) return { refused: `Grant ${grant.id} is already revoked.` };
         const title = `Revoke ${grant.resourceKind} ${grant.resourceId} (${grant.mode}) from ${sector.name}`;
         return { payload, preview: { title }, ask: true };
