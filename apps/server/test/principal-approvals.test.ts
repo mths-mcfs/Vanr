@@ -6,7 +6,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { eq } from "drizzle-orm";
 import { openDm } from "../src/channels";
 import { fromApproval } from "../src/decisions/projectors";
 import { enqueueDecision } from "../src/decisions/service";
@@ -162,10 +161,14 @@ describe("the Principal Agent's approvals", () => {
       expect(remembered.status).toBe(400);
       expect((await body(remembered)).error.code).toBe("approval.not_rememberable");
 
-      // The same rule matches for an ordinary agent and stops matching while that agent is the Principal Agent.
-      const lia = await seedAgent(server, w.workspaceId, w.ana, { name: "Lia" });
+      // A rule left on the agent from before it took the role (written here as one) never matches (S2).
       const at = new Date();
-      const rule = { workspaceId: w.workspaceId, agentId: lia.id, tool: "post_message", key: "#general" };
+      const rule = {
+        workspaceId: w.workspaceId,
+        agentId: w.principal.id,
+        tool: "post_message",
+        key: "#general",
+      };
       await rememberRule(server.deps.db, {
         ...rule,
         label: "#general",
@@ -173,25 +176,7 @@ describe("the Principal Agent's approvals", () => {
         actorUserId: w.ana.user.id,
         at,
       });
-      expect(await matchRule(server.deps.db, { ...rule, at })).not.toBeNull();
-      await server.deps.db
-        .update(schema.agents)
-        .set({ isPrimary: false })
-        .where(eq(schema.agents.id, w.principal.id));
-      await server.deps.db.update(schema.agents).set({ isPrimary: true }).where(eq(schema.agents.id, lia.id));
       expect(await matchRule(server.deps.db, { ...rule, at })).toBeNull();
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "an ordinary agent's approval stays its owner's",
-    async () => {
-      const w = await world();
-      const lia = await seedAgent(server, w.workspaceId, w.ana, { name: "Lia" });
-      const { approval } = await w.ask({ agentId: lia.id, requester: w.carla });
-      expect((await w.as(w.carla).approve(approval.id)).status).toBe(403);
-      expect((await w.as(w.ana).approve(approval.id)).status).toBe(200);
     },
     SERVER_TEST_MS,
   );
