@@ -86,7 +86,12 @@ async function team() {
     call(member, "POST", `${w}/desk/conversations/${cid}/messages`, { direction, body });
   const retryMsg = (cid: string, mid: string) =>
     call(member, "POST", `${w}/desk/conversations/${cid}/messages/${mid}/retry`);
-  return { w, workspaceId, admin, member, agent, bound, mkBridge, sendMsg, retryMsg };
+  /** Seats the member in the bound sector, whose drafts only its members and admins ask for. */
+  const memberInSector = () =>
+    server.deps.db
+      .insert(schema.sectorMembers)
+      .values({ workspaceId, sectorId: bound.sectorId, userId: member.user.id });
+  return { w, workspaceId, admin, member, agent, bound, mkBridge, sendMsg, retryMsg, memberInSector };
 }
 
 beforeAll(async () => {
@@ -333,6 +338,7 @@ describe("WhatsApp Cloud webhooks, realtime events, internal notes & drafts", ()
         expect([note.status, note.body.message.deliveryStatus]).toEqual([201, "internal"]);
         expect((await t.retryMsg(cid, note.body.message.id)).status).toBe(409);
 
+        await t.memberInSector();
         const drafted = await call(t.member, "POST", `${t.w}/desk/conversations/${cid}/draft`, {
           instruction: "[[reply:Checking your refund now.]]",
           saveAsNote: true,
@@ -908,6 +914,7 @@ describe("Round 8 regression coverage", () => {
         })
         .where(eq(schema.externalConversations.id, advCid));
 
+      await t.memberInSector();
       const prompts: string[] = [];
       const origComplete = server.deps.runtime.completeForSector.bind(server.deps.runtime);
       server.deps.runtime.completeForSector = (async (req) => {

@@ -122,6 +122,7 @@ async function world(profile: Record<string, string> = {}, opts: { pinned?: bool
   };
   /** An operator's draft on a conversation the customer opened, and the calls only the draft made. */
   const draft = async () => {
+    await w.joinSector(w.member);
     const res = await w.post("Hello");
     await settle(server);
     sent.length = 0;

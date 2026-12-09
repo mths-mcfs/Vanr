@@ -125,6 +125,9 @@ export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts
         .from(schema.externalBridges)
         .where(eq(schema.externalBridges.id, bridgeId))
     )[0];
+  /** Seats a person in the bridge's sector (a plain member is outside it until then). */
+  const joinSector = (who: { user: { id: string } }) =>
+    server.deps.db.insert(schema.sectorMembers).values({ workspaceId, sectorId, userId: who.user.id });
   return {
     tag,
     admin,
@@ -141,6 +144,7 @@ export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts
     asked,
     patch,
     bridgeRow,
+    joinSector,
   };
 }
 type World = Awaited<ReturnType<typeof deskWorld>>;
@@ -429,6 +433,7 @@ export function registerDeskScenarios(
         expect(
           (await call(world.member, "POST", `${conv}/messages/${sent.body.message.id}/retry`)).status,
         ).toBe(200);
+        await world.joinSector(world.member);
         // No sector, no one to draft for it: the operator is told to bind one first.
         const unbound = await call(world.member, "POST", `${conv}/draft`, {
           instruction: "[[reply:Draft text]]",

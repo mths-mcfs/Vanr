@@ -11,7 +11,8 @@ import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { agentInWorkspace, requireActiveAgent } from "../agents";
 import type { AppDeps, WorkspaceMember } from "../context";
-import { badRequest, conflict, HttpError, notFound } from "../http";
+import { seesSector } from "../decisions/service";
+import { badRequest, conflict, forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { personalPlanError, requireCanTalk, withPlanOwner } from "../runners/plans";
 import { sectorStopped } from "../sectors";
@@ -2244,6 +2245,9 @@ export async function createDeskDraft(
     : [];
   if (!sector)
     throw badRequest("Bind this bridge to a sector before asking for a draft", { field: "sectorId" });
+  // The draft runs on the sector's key and budget: only its members and workspace admins ask for one (Card 5).
+  if (!(await seesSector(deps.db, me, sector.id)))
+    throw forbidden("Only the sector's members and workspace admins ask for its drafts");
   if (sectorStopped(sector))
     throw new HttpError(409, "desk.sector_paused", "This bridge's sector is paused or archived");
   const done = await runDeskDraft(deps, bridge, sector, conv, {

@@ -104,9 +104,43 @@ describe("a bridge with no agent answers for its sector", () => {
   );
 
   test(
+    "only the sector's members and workspace admins draft: an outsider gets 403 before any model call or reservation",
+    async () => {
+      const world = await deskWorld(server, model);
+      const res = await world.post("[[reply:Hello]]");
+      await settle(server);
+      const conv = `${world.w}/desk/conversations/${res.body.conversationId as string}`;
+      const ledger = server.deps.ledger;
+      const reserve = ledger.reserve.bind(ledger);
+      const reserved: (string | null | undefined)[] = [];
+      ledger.reserve = (input) => {
+        reserved.push(input.sectorId);
+        return reserve(input);
+      };
+      try {
+        const asked = model.requests.length;
+        const outsider = await call(world.member, "POST", `${conv}/draft`, { instruction: "Be brief" });
+        expect([outsider.status, outsider.body.error?.code]).toEqual([403, "forbidden"]);
+        expect([model.requests.length - asked, reserved]).toEqual([0, []]);
+
+        const admin = await call(world.admin, "POST", `${conv}/draft`, { instruction: "Be brief" });
+        expect(admin.status).toBe(200);
+        await world.joinSector(world.member);
+        const member = await call(world.member, "POST", `${conv}/draft`, { instruction: "Be brief" });
+        expect(member.status).toBe(200);
+        expect(reserved).toEqual([world.sectorId, world.sectorId]);
+      } finally {
+        ledger.reserve = reserve;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an operator's draft runs on the bridge's sector with no agent, and a paused sector drafts nothing",
     async () => {
       const world = await deskWorld(server, model);
+      await world.joinSector(world.member);
       const res = await world.post("[[reply:Hello]]");
       await settle(server);
       const conv = `${world.w}/desk/conversations/${res.body.conversationId as string}`;
