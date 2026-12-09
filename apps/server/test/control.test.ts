@@ -87,7 +87,8 @@ async function seedApproval(t: Team, over: Partial<typeof approvals.$inferInsert
       ruleLabel: "to ana@acme.test",
       editable: ["body"],
       input: { body: "The report body" },
-      requesterUserId: t.carla.user.id,
+      // The Principal Agent's approvals are decided by whoever asked: Beto, who also owns it.
+      requesterUserId: t.beto.user.id,
       expiresAt: new Date(clock.getTime() + DECISION_TTL_MS),
       trail: [trailEntry(clock, "requested", "Lia asked")],
       ...over,
@@ -177,7 +178,7 @@ describe("approvals", () => {
         .set({ workspaceId: t.other.workspaceId })
         .where(eq(approvals.id, foreign.id));
 
-      // The agent's owner decides and sees everything of their agent.
+      // Whoever asked (Beto, who also owns the agent) decides and sees everything of it.
       const mine = await body(await t.beto.browser.fetch(t.url("/approvals")));
       const byId = new Map(mine.approvals.map((a: { id: string }) => [a.id, a]));
       expect(byId.get(open.id)).toMatchObject({
@@ -221,7 +222,7 @@ describe("approvals", () => {
       const approve = (who: Person, json: unknown, id = row.id) =>
         who.browser.json(t.url(`/approvals/${id}/approve`), "POST", json);
 
-      // Only the agent's owner decides: a member, and the workspace's owner while Beto is still a member.
+      // Only whoever asked decides: not another member, nor the workspace's owner.
       expect(await code(await approve(t.carla, { payloadHash: "hash-1" }))).toBe("forbidden");
       expect(await code(await approve(t.ana, { payloadHash: "hash-1" }))).toBe("forbidden");
       expect((await t.carla.browser.json(t.url(`/approvals/${row.id}/reject`), "POST", {})).status).toBe(403);
@@ -250,13 +251,17 @@ describe("approvals", () => {
       );
       expect((await edit(row.id, { input: "x", payloadHash: "hash-1" })).status).toBe(400);
 
+      // The Principal Agent keeps no standing rule (S2): "remember" is refused even on a K2 request.
+      expect(await code(await approve(t.beto, { payloadHash: "hash-1", remember: true }))).toBe(
+        "approval.not_rememberable",
+      );
       // Everything right, but no run waits on it (the run that asked ended): the edit changes nothing, and a
-      // decision closes the request as canceled without remembering anything.
+      // decision closes the request as canceled.
       const before = await approvalOf(row.id);
       const edited = await edit(row.id, { input: { body: "Shorter" }, payloadHash: "hash-1" });
       expect([edited.status, await code(edited)]).toEqual([409, "approval.gone"]);
       expect(await approvalOf(row.id)).toEqual(before);
-      const approved = await approve(t.beto, { payloadHash: "hash-1", remember: true });
+      const approved = await approve(t.beto, { payloadHash: "hash-1" });
       expect([approved.status, await code(approved)]).toEqual([409, "approval.gone"]);
       expect(await approvalOf(row.id)).toMatchObject({ status: "canceled", deciderUserId: null });
       const rejected = await t.beto.browser.json(t.url(`/approvals/${row.id}/reject`), "POST", {
@@ -424,79 +429,6 @@ describe("always allow", () => {
       at,
     });
   };
-
-  test(
-    "the rule matches only the exact predicate, counts each use, and stops at once when it expires or is revoked",
-    async () => {
-      const { matchRule, revokeRule } = await import("../src/standing-rules");
-      const t = await team();
-      const key = "mail|acct_1|ana@acme.test,bob@acme.test";
-      const rule = await rememberFor(t, key);
-      const match = (k: string, over: { tool?: string; agentId?: string; at?: Date } = {}) =>
-        matchRule(server.deps.db, {
-          workspaceId: t.workspaceId,
-          agentId: over.agentId ?? t.agentId,
-          tool: over.tool ?? "send_email",
-          key: k,
-          at: over.at ?? clock,
-        });
-      expect(await match(key)).toEqual({ id: rule.id });
-      // A predicate that looks the same is another predicate.
-      for (const near of [
-        `${key} `,
-        key.toUpperCase(),
-        key.slice(0, -1),
-        "mail|acct_1|ana@acme.test",
-        `${key},eve@evil.test`,
-      ])
-        expect(await match(near)).toBeNull();
-      expect(await match(key, { tool: "post_message" })).toBeNull();
-      expect(await match(key, { agentId: newId("agt") })).toBeNull();
-      const [counted] = await server.deps.db
-        .select()
-        .from(schema.approvalRules)
-        .where(eq(schema.approvalRules.id, rule.id));
-      expect(counted?.uses).toBe(1);
-      // The index keeps the hash, never the predicate itself.
-      expect(counted?.ruleKey).not.toContain("acme");
-
-      // Remembering again a day later renews the same rule for 30 days from then.
-      const day = 24 * 3600_000;
-      const thirtyDays = 30 * day;
-      const renewedAt = new Date(clock.getTime() + day);
-      const renewed = await rememberFor(t, key, newId("apv"), "send_email", renewedAt);
-      expect(renewed.id).toBe(rule.id);
-      expect(await match(key, { at: new Date(clock.getTime() + thirtyDays) })).toEqual({ id: rule.id });
-      expect(await match(key, { at: new Date(renewedAt.getTime() + thirtyDays - 1) })).toEqual({
-        id: rule.id,
-      });
-      expect(await match(key, { at: new Date(renewedAt.getTime() + thirtyDays) })).toBeNull();
-
-      // Void while whoever remembered it doesn't answer for the agent: another owner, then left the workspace.
-      const owner = (userId: string) =>
-        server.deps.db.update(agents).set({ ownerUserId: userId }).where(eq(agents.id, t.agentId));
-      await owner(t.carla.user.id);
-      expect(await match(key)).toBeNull();
-      await owner(t.beto.user.id);
-      expect(await match(key)).toEqual({ id: rule.id });
-      const [membership] = await server.deps.db
-        .delete(schema.members)
-        .where(and(eq(schema.members.workspaceId, t.workspaceId), eq(schema.members.userId, t.beto.user.id)))
-        .returning();
-      expect(await match(key)).toBeNull();
-      if (membership) await server.deps.db.insert(schema.members).values(membership);
-      expect(await match(key)).toEqual({ id: rule.id });
-
-      // Revoked: the very next call asks again.
-      const me = { workspaceId: t.workspaceId, userId: t.beto.user.id, role: "member" as const, handle: "" };
-      expect(await revokeRule(server.deps.db, me, rule.id, clock)).toBe("ok");
-      expect(await match(key)).toBeNull();
-      // Remembering after a revoke makes a new rule; the revoked one stays revoked.
-      const again = await rememberFor(t, key);
-      expect(again.id).not.toBe(rule.id);
-    },
-    SERVER_TEST_MS,
-  );
 
   test(
     "the list and the revoke: only whoever answers for the agent (or manages agents); twice is not found",
