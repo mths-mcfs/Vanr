@@ -292,6 +292,42 @@ describe("desk tools: admin-only, asked every time, never a secret", () => {
   );
 
   test(
+    "the channel's model: set to a known one, cleared back to the sector's, and an unknown one refused at plan",
+    async () => {
+      const w = await world();
+      const owner = await w.session(w.ana);
+      const approve = {
+        async requestApproval() {
+          return { id: "apr_ok", decision: "approved" as const, reason: null, byName: "Ana" };
+        },
+      };
+      const set = await owner.call(
+        "configure_desk_bridge",
+        { bridge: w.bridgeId, model: "claude-haiku-5-5" },
+        approve,
+      );
+      expect(set.isError).toBe(false);
+      expect(set.content).toContain("model claude-haiku-5-5");
+      expect((await w.bridgeRow()).deskConfig).toMatchObject({ model: "claude-haiku-5-5" });
+
+      const cleared = await owner.call("configure_desk_bridge", { bridge: w.bridgeId, model: null }, approve);
+      expect(cleared.isError).toBe(false);
+      expect(cleared.content).toContain("the sector's model");
+      expect((await w.bridgeRow()).deskConfig?.model).toBeUndefined();
+
+      const before = await w.bridgeRow();
+      const unknown = await owner.call(
+        "configure_desk_bridge",
+        { bridge: w.bridgeId, model: "not-a-model" },
+        approve,
+      );
+      expect(unknown.isError).toBe(true);
+      expect((await w.bridgeRow()).version).toBe(before.version);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an approved change persists the binding, persona and debounce and leaves every secret as it was",
     async () => {
       const w = await world();

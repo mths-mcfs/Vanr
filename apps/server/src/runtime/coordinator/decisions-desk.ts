@@ -219,7 +219,7 @@ async function processNames(ctx: ToolContext, ids: (string | null)[]) {
 function grantsOf(cfg: DeskConfig): string[] {
   const out: string[] = [];
   out.push(cfg.debounceMs === undefined ? "default debounce" : `debounce ${cfg.debounceMs} ms`);
-  if (cfg.model) out.push(`model ${cfg.model}`);
+  out.push(cfg.model ? `model ${cfg.model}` : "the sector's model");
   if (cfg.bases?.length)
     out.push(
       `Bases ${cfg.bases.map((b) => `${b.databaseId} (views ${b.viewIds.join(", ")}; columns ${b.columns.join(", ")})`).join("; ")}`,
