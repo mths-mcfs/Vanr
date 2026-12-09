@@ -297,12 +297,15 @@ export const autoReplyOn = (b: Pick<BridgeRow, "autoReplyEnabled">, c: Pick<Conv
 export const deskAutoReplies = (b: Pick<BridgeRow, "sectorId" | "enabled">) =>
   b.enabled && b.sectorId !== null;
 
-/** The model a bridge answers on: its own, then its sector's fast model, then the sector's model, then the default. */
+/**
+ * The model a bridge answers on when one is named: its own, then its sector's fast model, then the sector's model.
+ * Null: none is, and the provider's own fast model answers.
+ */
 export const deskModelOf = (
   b: Pick<BridgeRow, "deskConfig">,
   sector: Pick<SectorRow, "executionProfile">,
-): string =>
-  b.deskConfig.model ?? sector.executionProfile.fastModel ?? sector.executionProfile.model ?? DEFAULT_MODEL;
+): string | null =>
+  b.deskConfig.model ?? sector.executionProfile.fastModel ?? sector.executionProfile.model ?? null;
 
 // ---- Ports ----
 
@@ -314,11 +317,11 @@ export interface DeskModel {
 }
 
 export interface DeskModelPort {
-  /** `model`: the bridge's model (`deskModelOf`), which the port maps onto its provider. */
+  /** `model`: the bridge's model (`deskModelOf`), or null when none is named. */
   resolve(input: {
     workspaceId: string;
     sectorId: string;
-    model: string;
+    model: string | null;
   }): Promise<DeskModel | { error: string }>;
 }
 
@@ -334,8 +337,8 @@ const bound = new WeakMap<object, Partial<DeskRuntimePorts>>();
 
 /**
  * Binds the desk runtime's ports for these deps. The binding follows `deps.config`, which every copy of the deps
- * keeps. Unbound ports use the workspace's own: the wiki's FAQ compiler, the sectors' budget and the workspace's
- * provider on its fast model (a product call). Rebinding the clock takes effect after `resetDeskRuntimeForTest`.
+ * keeps. Unbound ports use the workspace's own: the wiki's FAQ compiler, the sectors' budget and the sector's
+ * provider on the bridge's model (`sectorModel`). Rebinding the clock takes effect after `resetDeskRuntimeForTest`.
  */
 export function bindDeskRuntime(
   deps: Pick<AppDeps, "config">,
@@ -345,11 +348,19 @@ export function bindDeskRuntime(
   else bound.delete(deps.config);
 }
 
-const workspaceModel = (deps: AppDeps): DeskModelPort => ({
-  async resolve({ workspaceId, model }) {
-    const provider = await deps.runtime.providerForWorkspace(workspaceId);
+/**
+ * The sector's provider (its granted credential, else the workspace's; none once the grant is revoked) on the named
+ * model as is, which the provider must run, or on its own fast model when none is named.
+ */
+const sectorModel = (deps: AppDeps): DeskModelPort => ({
+  async resolve({ workspaceId, sectorId, model }) {
+    const provider = await deps.runtime.providerForSector(workspaceId, sectorId, model);
     if ("error" in provider) return { error: provider.error };
-    return { provider, model: utilityModel(provider.kind, model), test: provider.kind === "fake" };
+    return {
+      provider,
+      model: model ?? utilityModel(provider.kind, DEFAULT_MODEL),
+      test: provider.kind === "fake",
+    };
   },
 });
 
@@ -358,7 +369,7 @@ function portsOf(deps: AppDeps): DeskRuntimePorts {
   return {
     faq: b.faq ?? faqCompiler(deps),
     sectorBudget: b.sectorBudget ?? sectorBudget(deps.db),
-    model: b.model ?? workspaceModel(deps),
+    model: b.model ?? sectorModel(deps),
     clock: b.clock,
   };
 }

@@ -228,6 +228,15 @@ export interface RuntimePort {
   steerNow(messageId: string): Promise<boolean>;
   /** The workspace's provider (its default credential or the platform's), before the agent exists. Caller: agent-builder. */
   providerForWorkspace(workspaceId: string): Promise<ModelProvider | { error: string }>;
+  /**
+   * The provider a sector's own calls run on (its profile's granted credential, else the workspace's), checked against
+   * `model` when one is named; none for an archived sector or a credential no longer granted. Caller: the desk runtime.
+   */
+  providerForSector(
+    workspaceId: string,
+    sectorId: string,
+    model: string | null,
+  ): Promise<ModelProvider | { error: string }>;
   /** Whether the agent is in a run now. Caller: routes/agents. */
   isBusy(agentId: string): boolean;
   /** The agents in a run now. Caller: routes/agents. */

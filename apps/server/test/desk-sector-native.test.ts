@@ -1,15 +1,12 @@
-// The desk answers for its bridge's sector alone (#287 PR-5), through the real routes and bus on PGlite: a bridge with
-// no agent replies to a customer on the sector's desk model and bills the sector with no agent, a draft runs on the
-// sector, and the bridge keeps answering only on the authority of the admin who set it up (S6).
+// The desk answers for its bridge's sector alone (#287 PR-5), through the real server's routes, bus and desk binding on
+// PGlite (only the model provider is scripted): a bridge with no agent replies to a customer on the sector's desk model
+// and bills the sector with no agent, a draft runs on the sector, and the bridge keeps answering only on the authority
+// of the admin who set it up (S6).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import { recoverPendingDeskDeliveries } from "../src/integrations/desk-bridges";
-import {
-  bindDeskRuntime,
-  type DeskModelPort,
-  resetDeskRuntimeForTest,
-} from "../src/integrations/desk-compiler";
+import { resetDeskRuntimeForTest } from "../src/integrations/desk-compiler";
 import type { RunningServer } from "../src/server";
 import { type ScriptedDesk, scriptedDesk } from "./desk-kit";
 import { deskWorld, messageRow, pendingReply } from "./desk-runtime-scenarios";
@@ -19,21 +16,11 @@ import { call } from "./route-calls";
 const { members, runs, sectors, usageLines } = schema;
 
 let server: RunningServer;
-let model: ScriptedDesk;
-/** The model each desk turn asked its port for. */
-const asked: string[] = [];
+const model: ScriptedDesk = scriptedDesk();
 const sent: string[] = [];
 
 beforeAll(async () => {
   server = await startServer();
-  model = scriptedDesk();
-  const port: DeskModelPort = {
-    resolve: (input) => {
-      asked.push(input.model);
-      return model.port.resolve(input);
-    },
-  };
-  bindDeskRuntime(server.deps, { model: port });
 }, SERVER_TEST_MS);
 afterAll(async () => {
   resetDeskRuntimeForTest(server.deps);
@@ -50,6 +37,7 @@ function startServer() {
   );
   return startTestServer({
     fetchExternal,
+    modelProvider: model.provider,
     env: { ALLOW_PRIVATE_NETWORKS: "true", ALLOW_PLAINTEXT_INTEGRATIONS: "true" },
   });
 }
@@ -78,10 +66,10 @@ describe("a bridge with no agent answers for its sector", () => {
       const world = await deskWorld(server, model);
       expect((await world.bridgeRow())?.agentId).toBeNull();
       const turn = async (text: string) => {
-        const before = asked.length;
+        const before = model.requests.length;
         await world.post(`[[reply:${text}]]`);
         await settle(server);
-        return asked.slice(before);
+        return model.requests.slice(before).map((r) => r.model);
       };
 
       expect(await turn("Default")).toEqual(["claude-haiku-5-5"]);
@@ -107,7 +95,9 @@ describe("a bridge with no agent answers for its sector", () => {
         .select()
         .from(usageLines)
         .where(eq(usageLines.sectorId, world.sectorId));
-      expect(lines.length).toBeGreaterThanOrEqual(4);
+      expect(lines.map((l) => l.model).sort()).toEqual(
+        ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-5"].sort(),
+      );
       expect(lines.every((l) => l.agentId === null)).toBe(true);
     },
     SERVER_TEST_MS,
@@ -139,17 +129,30 @@ describe("a bridge with no agent answers for its sector", () => {
 describe("a stopped sector admits no turn", () => {
   for (const stop of ["paused", "archived"] as const) {
     test(
-      `a bridge on a ${stop} sector starts no turn: the desk model is not even chosen`,
+      `a bridge on a ${stop} sector starts no turn: the sector's provider is not even looked up`,
       async () => {
         const world = await deskWorld(server, model);
         await server.deps.db
           .update(sectors)
           .set(stop === "paused" ? { status: "paused", pausedAt: new Date() } : { archivedAt: new Date() })
           .where(eq(sectors.id, world.sectorId));
-        const before = asked.length;
-        await world.post("[[reply:Stopped]]");
-        await settle(server);
-        expect(asked.length - before).toBe(0);
+        // The turn never even looks up the sector's provider; the later fences (the reservation, the save) would
+        // also stop it, but only after the work.
+        const lookups: string[] = [];
+        const runtime = server.deps.runtime;
+        const lookup = runtime.providerForSector.bind(runtime);
+        runtime.providerForSector = (workspaceId, sectorId, m) => {
+          lookups.push(sectorId);
+          return lookup(workspaceId, sectorId, m);
+        };
+        try {
+          await world.post("[[reply:Stopped]]");
+          await settle(server);
+        } finally {
+          runtime.providerForSector = lookup;
+        }
+        expect(lookups).toEqual([]);
+        expect(world.asked()).toHaveLength(0);
         expect(await world.outbound()).toHaveLength(0);
       },
       SERVER_TEST_MS,

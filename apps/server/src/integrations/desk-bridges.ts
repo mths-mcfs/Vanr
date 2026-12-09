@@ -1688,7 +1688,10 @@ async function saveMsg(
   return row;
 }
 
-/** A suggested reply, written by the bridge's sector on its desk model and paid from the sector's month. */
+/**
+ * A suggested reply, written by the bridge's sector on its desk model (else the sector's own default) and paid from the
+ * sector's month.
+ */
 async function runDeskDraft(
   deps: AppDeps,
   bridge: BridgeRow,
