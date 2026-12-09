@@ -115,9 +115,6 @@ export async function toolRun(
       personStore: () => asker?.user.id ?? null,
       signal: new AbortController().signal,
       risk: new RiskTracker(),
-      async delegate() {
-        throw new Error("no delegation in these tests");
-      },
       async requestApproval() {
         throw new Error("should not ask");
       },

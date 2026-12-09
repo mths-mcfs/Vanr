@@ -102,7 +102,7 @@ describe("a sector's people", () => {
     expect(people.queryByRole("button")).toBeNull();
     expect(tab.queryByRole("form")).toBeNull();
     const grants = within(await tab.findByRole("list", { name: "Connectors and resources" }));
-    expect(await grants.findByRole("article", { name: "Scout" })).toBeDefined();
+    expect(await grants.findByRole("article", { name: "dbc_ledger" })).toBeDefined();
     expect(grants.queryByRole("button")).toBeNull();
   });
 });
@@ -128,9 +128,9 @@ describe("a sector's connectors and resources", () => {
       });
     });
     const grants = within(await tab.findByRole("list", { name: "Connectors and resources" }));
-    // An agent granted before sectors ran on themselves still shows by its name.
-    const scout = within(await grants.findByRole("article", { name: "Scout" }));
-    expect(scout.getByText(/Agent, Use, granted/)).toBeDefined();
+    // A grant whose resource isn't listed shows by its id.
+    const ledger = within(await grants.findByRole("article", { name: "dbc_ledger" }));
+    expect(ledger.getByText(/Data source, Use, granted/)).toBeDefined();
 
     const form = within(tab.getByRole("form", { name: "Grant" }));
     await app.user.click(form.getByRole("combobox", { name: "Kind" }));
@@ -227,8 +227,8 @@ describe("a sector's connectors and resources", () => {
   test("the lead sees the grants but only an admin grants or revokes", async () => {
     const { tab } = await openAccess("usr_iris");
     const grants = within(await tab.findByRole("list", { name: "Connectors and resources" }));
-    expect(await grants.findByRole("article", { name: "Scout" })).toBeDefined();
-    expect(grants.queryByRole("button", { name: "Revoke Scout" })).toBeNull();
+    expect(await grants.findByRole("article", { name: "dbc_ledger" })).toBeDefined();
+    expect(grants.queryByRole("button", { name: "Revoke dbc_ledger" })).toBeNull();
     expect(tab.queryByRole("form", { name: "Grant" })).toBeNull();
   });
 });
@@ -258,8 +258,8 @@ describe("an archived sector's access", () => {
         sectors.grants.push({
           id: "grt_old",
           sectorId: "sec_wholesale",
-          resourceKind: "agent",
-          resourceId: "agt_scout",
+          resourceKind: "data_source",
+          resourceId: "dbc_ledger",
           mode: "read",
           createdAt: "2026-11-01T00:00:00.000Z",
           createdBy: "usr_ana",
@@ -274,14 +274,14 @@ describe("an archived sector's access", () => {
     expect(jonas.getByText("Member")).toBeDefined();
     expect(tab.queryByRole("form", { name: "Add person" })).toBeNull();
     const grants = within(await tab.findByRole("list", { name: "Connectors and resources" }));
-    await grants.findByRole("article", { name: "Scout" });
+    await grants.findByRole("article", { name: "dbc_ledger" });
     expect(tab.queryByRole("form", { name: "Grant" })).toBeNull();
 
-    await app.user.click(grants.getByRole("button", { name: "Revoke Scout" }));
-    const revoke = within(await screen.findByRole("alertdialog", { name: "Revoke Scout?" }));
+    await app.user.click(grants.getByRole("button", { name: "Revoke dbc_ledger" }));
+    const revoke = within(await screen.findByRole("alertdialog", { name: "Revoke dbc_ledger?" }));
     await app.user.click(revoke.getByRole("button", { name: "Revoke" }));
     // The list goes with its last row: wait on the tab, which stays.
-    await waitFor(() => expect(tab.queryByRole("article", { name: "Scout" })).toBeNull());
+    await waitFor(() => expect(tab.queryByRole("article", { name: "dbc_ledger" })).toBeNull());
     await app.user.click(jonas.getByRole("button", { name: "Remove Jonas Lind" }));
     const remove = within(
       await screen.findByRole("alertdialog", { name: "Remove Jonas Lind from the sector?" }),
@@ -303,9 +303,9 @@ describe("an archived sector's access", () => {
 
     // Escape returns focus to the Revoke trigger.
     const grants = within(await tab.findByRole("list", { name: "Connectors and resources" }));
-    const revokeBtn = grants.getByRole("button", { name: "Revoke Scout" });
+    const revokeBtn = grants.getByRole("button", { name: "Revoke dbc_ledger" });
     await app.user.click(revokeBtn);
-    await screen.findByRole("alertdialog", { name: "Revoke Scout?" });
+    await screen.findByRole("alertdialog", { name: "Revoke dbc_ledger?" });
     await app.user.keyboard("{Escape}");
     await waitFor(() => expect(document.activeElement).toBe(revokeBtn));
 

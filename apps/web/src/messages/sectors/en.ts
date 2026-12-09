@@ -251,7 +251,6 @@ export default {
   "grants.mode.read": "Read",
   "grants.mode.use": "Use",
   "grants.mode.write": "Write",
-  "grants.kind.agent": "Agent",
   "grants.kind.connection": "Connector",
   "grants.kind.credential": "Credential",
   "grants.kind.data_source": "Data source",

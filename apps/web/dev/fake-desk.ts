@@ -79,7 +79,6 @@ export class FakeDesk {
         mailConnectionId: null,
         baseUrl: null,
         accountRef: null,
-        agentId: null,
         allowlist: [],
         autoReplyEnabled: false,
         enabled: true,
@@ -103,16 +102,13 @@ export class FakeDesk {
     };
     addB("brg_wa_uazapi", "whatsapp", "uazapi", "WhatsApp Comercial", {
       baseUrl: "https://birchwood.uazapi.example",
-      agentId: "agt_scout",
     });
     addB("brg_wa_cloud", "whatsapp", "whatsapp_cloud", "WhatsApp Suporte Oficial", {
       accountRef: "104920384712",
-      agentId: "agt_ledger",
       autoReplyEnabled: true,
     });
     addB("brg_ig_meta", "instagram", "instagram_meta", "Instagram @birchwoodprint", {
       accountRef: "17841400991234",
-      agentId: "agt_scout",
     });
     addB("brg_fb_meta", "facebook", "messenger_meta", "Facebook Birchwood Labs", {
       accountRef: "9928374651",
@@ -120,7 +116,6 @@ export class FakeDesk {
     });
     addB("brg_email_imap", "email", "email_imap", "Atendimento por e-mail", {
       mailConnectionId: "mail_support",
-      agentId: "agt_tally",
     });
 
     const addC = (
@@ -145,7 +140,6 @@ export class FakeDesk {
         subject: null,
         status: "open",
         assignedUserId: null,
-        assignedAgentId: null,
         autoReplyOverride: "inherit",
         unreadCount: 0,
         lastMessageAt: ago(mins),
@@ -157,13 +151,11 @@ export class FakeDesk {
     };
     addC("conv_wa_1", "brg_wa_uazapi", "whatsapp", "Camila Ferreira", "+55 11 98412-3310", 8, {
       assignedUserId: "usr_ana",
-      assignedAgentId: "agt_scout",
       unreadCount: 2,
       lastMessagePreview: "Perfeito, muito obrigada! Podem mandar o boleto atualizado também?",
     });
     addC("conv_ig_1", "brg_ig_meta", "instagram", "Studio Maré", "@studiomare.design", 22, {
       assignedUserId: "usr_jonas",
-      assignedAgentId: "agt_scout",
       autoReplyOverride: "off",
       unreadCount: 1,
       lastMessagePreview: "Vocês fazem verniz localizado em tiragem curta?",
@@ -175,13 +167,11 @@ export class FakeDesk {
       subject: "Orçamento papel couché 170g - tiragem mensal",
       status: "pending",
       assignedUserId: "usr_ana",
-      assignedAgentId: "agt_tally",
       lastMessagePreview: "Precisamos de proposta para 2.000 exemplares.",
     });
     addC("conv_wa_2", "brg_wa_cloud", "whatsapp", "Lucas Andrade", "+55 21 97704-1988", 420, {
       status: "resolved",
       assignedUserId: "usr_iris",
-      assignedAgentId: "agt_ledger",
       autoReplyOverride: "on",
       lastMessagePreview: "Nota fiscal recebida, tudo certo por aqui!",
     });
@@ -286,7 +276,6 @@ export class FakeDesk {
       this.conversations.find((c) => c.workspaceId === s.workspaceId && c.id === str(id));
     const patchB = (b: StoredBridge, p: Record<string, unknown>) => {
       if (typeof p.label === "string" && p.label.trim()) b.label = p.label.trim();
-      if (p.agentId !== undefined) b.agentId = optStr(p.agentId) ?? null;
       if (p.baseUrl !== undefined) b.baseUrl = optStr(p.baseUrl) ?? null;
       if (p.accountRef !== undefined) b.accountRef = optStr(p.accountRef) ?? null;
       if (p.mailConnectionId !== undefined) b.mailConnectionId = optStr(p.mailConnectionId) ?? null;
@@ -355,7 +344,6 @@ export class FakeDesk {
           mailConnectionId: null,
           baseUrl: null,
           accountRef: null,
-          agentId: null,
           allowlist: [],
           autoReplyEnabled: false,
           enabled: true,
@@ -563,7 +551,6 @@ export class FakeDesk {
         const st = str(p.status) as T.DeskConversationStatus | undefined;
         if (st && DESK_CONVERSATION_STATUSES.includes(st)) c.status = st;
         if (p.assignedUserId !== undefined) c.assignedUserId = optStr(p.assignedUserId) ?? null;
-        if (p.assignedAgentId !== undefined) c.assignedAgentId = optStr(p.assignedAgentId) ?? null;
         const ov = str(p.autoReplyOverride) as T.DeskAutoReplyOverride | undefined;
         if (ov && DESK_AUTO_REPLY_OVERRIDES.includes(ov)) c.autoReplyOverride = ov;
         if (p.markRead === true) c.unreadCount = 0;
@@ -675,7 +662,6 @@ export class FakeDesk {
         return ok(200, {
           draft: {
             text: `Olá ${c.contactName ?? c.contactHandle}, já conferi seu pedido e sigo à disposição com o boleto atualizado.`,
-            agentId: null,
             runId: this.host.id("run"),
           },
         });

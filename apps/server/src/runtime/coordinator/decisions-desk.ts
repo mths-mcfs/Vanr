@@ -289,6 +289,8 @@ const configureInput = z
     intakeProcess: z.string().trim().min(1).max(200).nullable().optional(),
     persona: deskPersonaBody.nullable().optional(),
     debounceMs: deskConfigBody.shape.debounceMs,
+    /** The model the channel's replies run on; null goes back to the sector's. */
+    model: deskConfigBody.shape.model.nullable(),
     bases: deskConfigBody.shape.bases,
     calendarAvailability: deskConfigBody.shape.calendarAvailability,
     /** The Desk tools the channel's replies may call; the whole list, replacing the one before. Never implied. */
@@ -297,9 +299,16 @@ const configureInput = z
   .strict()
   .refine(
     (v) =>
-      [v.sector, v.intakeProcess, v.persona, v.debounceMs, v.bases, v.calendarAvailability, v.tools].some(
-        (x) => x !== undefined,
-      ),
+      [
+        v.sector,
+        v.intakeProcess,
+        v.persona,
+        v.debounceMs,
+        v.model,
+        v.bases,
+        v.calendarAvailability,
+        v.tools,
+      ].some((x) => x !== undefined),
     { message: "Name at least one thing to change" },
   )
   .refine(isStorable, { message: "Text with a NUL or a broken character" });
@@ -375,12 +384,15 @@ async function planChange(
     }
     if (
       input.debounceMs !== undefined ||
+      input.model !== undefined ||
       input.bases !== undefined ||
       input.calendarAvailability !== undefined ||
       input.tools !== undefined
     ) {
       const next: DeskConfig = { ...bridge.deskConfig };
       if (input.debounceMs !== undefined) next.debounceMs = input.debounceMs;
+      if (input.model === null) delete next.model;
+      else if (input.model !== undefined) next.model = input.model;
       if (input.bases !== undefined) next.bases = input.bases;
       if (input.calendarAvailability !== undefined) next.calendarAvailability = input.calendarAvailability;
       if (input.tools !== undefined) next.tools = input.tools;
@@ -404,7 +416,7 @@ export const configureDeskBridgeTool = () =>
   scoped<ConfigureInput>({
     name: "configure_desk_bridge",
     description:
-      "Change a Desk channel (by id or exact label): the sector it answers for (null unbinds it), the intake process a new conversation may start, its outbound persona, its debounce, the Desk tools its replies may call (the whole list; none is turned on unless named) and the Bases and calendars it may read. Only for workspace admins; the person approves every change first. It never touches the channel's tokens, secrets or destination.",
+      "Change a Desk channel (by id or exact label): the sector it answers for (null unbinds it), the intake process a new conversation may start, its outbound persona, its debounce, the model its replies run on (null: the sector's), the Desk tools its replies may call (the whole list; none is turned on unless named) and the Bases and calendars it may read. Only for workspace admins; the person approves every change first. It never touches the channel's tokens, secrets or destination.",
     effect: "K1",
     input: configureInput,
     async plan(ctx, input) {

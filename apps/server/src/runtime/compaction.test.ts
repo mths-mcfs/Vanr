@@ -737,7 +737,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     sourceChannelId: opts.sourceChannelId ?? null,
     signal: new AbortController().signal,
     risk: new RiskTracker(),
-    delegate: async () => "",
     requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
     settleApproval: async () => {},
     recordDecision: async () => {},
