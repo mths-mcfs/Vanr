@@ -1062,8 +1062,7 @@
     list-style: none;
   }
 
-  .bases__choice,
-  .bases__inline {
+  .bases__choice {
     display: flex;
     align-items: center;
     gap: var(--vr-space-2);
