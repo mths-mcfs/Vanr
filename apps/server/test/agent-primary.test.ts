@@ -11,6 +11,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import { archiveAgent } from "../src/control";
 import { isUniqueViolation, pgConstraint } from "../src/db-errors";
 import { ensurePrincipal, PRINCIPAL_NAME } from "../src/members";
+import { runHarnessFor } from "../src/runners/plans";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
@@ -272,6 +273,26 @@ describe("the Principal Agent", () => {
 });
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+
+describe("the Principal Agent's harness", () => {
+  test("is always the model, even with a personal-plan harness left on its row", async () => {
+    const server = await startTestServer();
+    try {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId } = await seedWorkspace(server, ana, "Harness");
+      const principal = await principalIn(server, workspaceId);
+      const onPlan = { ...principal, harnessKind: "claude_code" as const, harnessModel: "opus" };
+      expect(await runHarnessFor(server.deps, onPlan, ana.user.id)).toEqual({ kind: "model" });
+      expect(await runHarnessFor(server.deps, onPlan, null)).toEqual({ kind: "model" });
+      // The same row without the flag would look for a runner it doesn't have.
+      expect((await runHarnessFor(server.deps, { ...onPlan, isPrimary: false }, ana.user.id)).kind).toBe(
+        "unavailable",
+      );
+    } finally {
+      await server.stop();
+    }
+  });
+});
 
 describe("a second active agent's violation", () => {
   test("names the singleton index, which POST /agents maps to agent.singleton", async () => {

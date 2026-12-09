@@ -2,8 +2,9 @@
 -- active ones with or without a flag, or a stale flag left on an archived row.
 -- 1. An archived agent keeps no Principal flag.
 UPDATE "agents" SET "is_primary" = false WHERE "archived_at" IS NOT NULL AND "is_primary";--> statement-breakpoint
--- 2. A workspace with active agents but no active Principal promotes its oldest active agent.
-UPDATE "agents" AS a SET "is_primary" = true
+-- 2. A workspace with active agents but no active Principal promotes its oldest active agent. The Principal thinks
+-- on the model, never on someone's personal plan: a harness it had goes back to the model.
+UPDATE "agents" AS a SET "is_primary" = true, "harness_kind" = 'model', "harness_model" = NULL
 WHERE a."archived_at" IS NULL
   AND NOT EXISTS (
     SELECT 1 FROM "agents" p WHERE p."workspace_id" = a."workspace_id" AND p."archived_at" IS NULL AND p."is_primary"

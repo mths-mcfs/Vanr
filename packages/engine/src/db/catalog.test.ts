@@ -1102,7 +1102,9 @@ describe("the migrations", () => {
           ('eb1', 'w1', 'whatsapp', 'uazapi', 'B', 's', 'h', 'ag_late');
         insert into sectors (id, workspace_id, name, slug) values ('sec_a', 'w1', 'Sales', 'sales');
         insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id) values
-          ('sg_agent', 'w1', 'sec_a', 'agent', 'ag_first'), ('sg_conn', 'w1', 'sec_a', 'connection', 'conn1');`);
+          ('sg_agent', 'w1', 'sec_a', 'agent', 'ag_first'), ('sg_conn', 'w1', 'sec_a', 'connection', 'conn1');
+        -- The agent that becomes w1's Principal thought on someone's plan.
+        update agents set harness_kind = 'claude_code', harness_model = 'opus' where id = 'ag_first';`);
       await run(target);
 
       const active = await pg.query<{ workspace_id: string; id: string; is_primary: boolean }>(
@@ -1114,6 +1116,10 @@ describe("the migrations", () => {
         { workspace_id: "w2", id: made?.id ?? "", is_primary: true },
         { workspace_id: "w3", id: "ag_lead", is_primary: true },
       ]);
+      // The promoted Principal thinks on the model, not on the plan it had.
+      expect(
+        (await pg.query("select harness_kind, harness_model from agents where id = 'ag_first'")).rows,
+      ).toEqual([{ harness_kind: "model", harness_model: null }]);
       // The archived ones keep no flag; the second active agents were archived by the migration.
       expect(
         (await pg.query("select id, is_primary from agents where archived_at is not null order by id")).rows,
