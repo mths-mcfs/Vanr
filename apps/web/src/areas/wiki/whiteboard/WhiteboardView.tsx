@@ -6,7 +6,7 @@ import "@excalidraw/excalidraw/index.css";
 import "../../../styles/wiki.css";
 import { Excalidraw } from "@excalidraw/excalidraw";
 import type { ExcalidrawImperativeAPI, ExcalidrawInitialDataState } from "@excalidraw/excalidraw/types";
-import { Button, Callout, Chip, Icon } from "@vanr/ui";
+import { Button, Callout, Icon } from "@vanr/ui";
 import { RefreshCw, Save, Users } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppearance } from "../../../app/theme.tsx";
@@ -500,15 +500,16 @@ export default function WhiteboardView({
   return (
     <section className="wiki-whiteboard" data-theme={theme} aria-label={label}>
       <div className="wiki-whiteboard__bar">
-        <Chip>
+        <span className="wiki-whiteboard__state">
           {editable ? (dirty ? t("whiteboard.unsaved") : t("whiteboard.saved")) : t("whiteboard.readOnly")}
-        </Chip>
+        </span>
         {collab.connected && (
-          <Chip icon={<Icon icon={Users} size="sm" />}>
+          <span className="wiki-whiteboard__state">
+            <Icon icon={Users} size="sm" />
             {collab.peers.length > 0
               ? t("whiteboard.peers", { count: collab.peers.length })
               : t("whiteboard.live")}
-          </Chip>
+          </span>
         )}
         {editable && onSave !== undefined && (
           <Button
@@ -541,7 +542,7 @@ export default function WhiteboardView({
               {onReloadLatest !== undefined && (
                 <Button
                   size="sm"
-                  variant="ghost"
+                  variant="quiet"
                   icon={<Icon icon={RefreshCw} />}
                   onClick={() => void handleReload()}
                 >

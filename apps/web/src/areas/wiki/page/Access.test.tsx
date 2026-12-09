@@ -39,9 +39,14 @@ describe("losing a page", () => {
         status: "open",
       },
     ];
-    await renderApp({ path: `${WIKI}/press-checklist`, signedInAs: "usr_iris", server, wikiSocket: live });
+    await renderApp({
+      path: `${WIKI}/press-checklist?about=notes`,
+      signedInAs: "usr_iris",
+      server,
+      wikiSocket: live,
+    });
     await waitFor(() => expect(status()).toBe("Version 2 published"));
-    const side = await screen.findByRole("complementary", { name: "About this page" });
+    const side = await screen.findByRole("dialog", { name: "Comments and proposals" });
     expect(await within(side).findByText("A note on the restricted page")).toBeDefined();
     const notesRead = () => server.calls.filter((call) => call.method === "getWikiPageAnnotations").length;
     const before = notesRead();
@@ -89,7 +94,7 @@ describe("losing a page", () => {
     });
     expect(await screen.findByText("No page here")).toBeDefined();
     expect({
-      title: screen.queryByRole("textbox", { name: "Page title" }) !== null,
+      title: screen.queryByRole("heading", { name: "Ink suppliers" }) !== null,
       text: document.body.textContent?.includes("Two suppliers in Porto.") === true,
     }).toEqual({ title: false, text: false });
   });
@@ -194,7 +199,7 @@ describe("losing a page", () => {
       server,
       languages: ["pt-BR"],
     });
-    await screen.findByRole("textbox", { name: "Título da página" });
+    await screen.findByRole("heading", { level: 1, name: "Ink suppliers" });
     await app.user.click(screen.getByRole("button", { name: "Ações da página" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Quem lê…" }));
     const dialog = await screen.findByRole("dialog", { name: "Quem lê Ink suppliers" });
@@ -214,7 +219,7 @@ describe("losing a page", () => {
     ]);
     const held = server.hold("getDms");
     const app = await renderApp({ path: `${WIKI}/ink-suppliers`, signedInAs: "usr_ana", server });
-    await screen.findByRole("textbox", { name: "Page title" });
+    await screen.findByRole("heading", { level: 1, name: "Ink suppliers" });
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Who reads it…" }));
     const dialog = await screen.findByRole("dialog", { name: "Who reads Ink suppliers" });
@@ -241,7 +246,7 @@ describe("losing a page", () => {
     const server = newServer();
     server.force("setWikiPageAccess", { kind: "error", status: 500, code: "internal" }, 1);
     const app = await renderApp({ path: `${WIKI}/ink-suppliers`, signedInAs: "usr_ana", server });
-    await screen.findByRole("textbox", { name: "Page title" });
+    await screen.findByRole("heading", { level: 1, name: "Ink suppliers" });
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Who reads it…" }));
     const dialog = await screen.findByRole("dialog", { name: "Who reads Ink suppliers" });
@@ -300,7 +305,7 @@ describe("losing a page", () => {
     await waitFor(() => expect(app.runtime.queryClient.isFetching()).toBe(0));
     expect({
       missing: screen.queryByText("No page here") !== null,
-      title: screen.queryByRole("textbox", { name: "Page title" }) !== null,
+      title: screen.queryByRole("heading", { name: "Press checklist" }) !== null,
       text: document.body.textContent?.includes("Clean the rollers") === true,
       sockets: FakeCollabSocket.instances.length,
     }).toEqual({ missing: true, title: false, text: false, sockets });
@@ -312,13 +317,13 @@ describe("losing a page", () => {
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries();
     });
-    expect(await screen.findByRole("textbox", { name: "Page title" })).toBeDefined();
+    expect(await screen.findByRole("heading", { level: 1, name: "Press checklist" })).toBeDefined();
   });
 
   test("no channel is offered while the direct messages can't be read again", async () => {
     const server = newServer();
     const app = await renderApp({ path: `${WIKI}/ink-suppliers`, signedInAs: "usr_ana", server });
-    await screen.findByRole("textbox", { name: "Page title" });
+    await screen.findByRole("heading", { level: 1, name: "Ink suppliers" });
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Who reads it…" }));
     const dialog = await screen.findByRole("dialog", { name: "Who reads Ink suppliers" });

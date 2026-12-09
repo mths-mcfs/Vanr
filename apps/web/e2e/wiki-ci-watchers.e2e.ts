@@ -123,7 +123,8 @@ test("promote a policy that contradicts an official one: the draft saves freely,
     page.getByRole("dialog", { name: t("wiki", "promotion.title", { title }) });
 
   // The first policy has nothing official to meet: the check clears it and it becomes official.
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${official.slug}`);
+  // Where a page stands is in its drawer.
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${official.slug}?about=page`);
   await expect(status("draft")).toBeVisible();
   await governance.getByRole("button", { name: t("wiki", "governance.promote") }).click();
   const first = drawerOf(OFFICIAL_TITLE);
@@ -133,7 +134,7 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   await expect(status("official")).toBeVisible();
 
   // The draft takes a change that contradicts the official page and publishes it: nothing checks a draft.
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}?mode=edit&about=page`);
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title: DRAFT_TITLE }) });
   await editor.click();
   await page.keyboard.press("Control+End");
@@ -197,7 +198,7 @@ test("a Base row that breaks a watched premise challenges the official page and 
 
   // The owner watches the policy's premise on the page: the largest discount in Promotions stays at 10 or under.
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${policy.slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${policy.slug}?about=watchers`);
   const watched = page.getByRole("region", { name: t("wiki", "watchers.title") });
   await expect(watched.getByText(t("wiki", "watchers.none"))).toBeVisible();
   await watched.getByRole("button", { name: t("wiki", "watchers.add") }).click();

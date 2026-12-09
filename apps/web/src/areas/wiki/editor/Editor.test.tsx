@@ -560,7 +560,7 @@ describe("proposed changes in the live text", () => {
       asks(...odd.map((text): [string, string] => ["The end.", text]), ["The end.", ""]),
     );
     expect(editor.shown()).toHaveLength(odd.length + 1);
-    expect(editor.text.querySelector("img")).toBe(null);
+    expect(editor.text.querySelector("img") === null).toBe(true);
   });
 });
 

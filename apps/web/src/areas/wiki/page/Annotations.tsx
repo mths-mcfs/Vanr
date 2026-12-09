@@ -72,7 +72,7 @@ function Composer({
       />
       <div className="wiki-notes__actions">
         {onCancel !== undefined && (
-          <Button size="sm" variant="ghost" onClick={onCancel}>
+          <Button size="sm" variant="quiet" onClick={onCancel}>
             {t("comments.cancel")}
           </Button>
         )}
@@ -171,7 +171,7 @@ function HunkActions({ review, proposal, hunk }: { review: Review; proposal: Wik
       <Button
         size="sm"
         // One change is the whole proposal: accepting it is what the card is for.
-        variant={proposal.hunks.length === 1 ? "primary" : "secondary"}
+        variant={proposal.hunks.length === 1 ? "primary" : "quiet"}
         icon={<Icon icon={Check} />}
         loading={review.deciding}
         onClick={() => review.decide(proposal, [hunk], true)}
@@ -333,15 +333,15 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
   return (
     <>
       {shown.length > 0 && (
-        <section className="wiki-side__section" aria-labelledby="wiki-proposals">
-          <h2 id="wiki-proposals" className="wiki-side__heading">
+        <section className="wiki-notes__section" aria-labelledby="wiki-proposals">
+          <h2 id="wiki-proposals" className="vr-group-label">
             {pending.length > 0 ? t("proposals.title", { count: pending.length }) : t("proposals.noneLeft")}
           </h2>
           <ul className="wiki-notes">{shown.map(proposalView)}</ul>
         </section>
       )}
-      <section className="wiki-side__section" aria-labelledby="wiki-comments">
-        <h2 id="wiki-comments" className="wiki-side__heading">
+      <section className="wiki-notes__section" aria-labelledby="wiki-comments">
+        <h2 id="wiki-comments" className="vr-group-label">
           {t("comments.title", { count: threads.filter((each) => each.status === "open").length })}
         </h2>
         {failure !== null && (
@@ -379,14 +379,14 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
               role="alert"
               title={t("comments.failed")}
               actions={
-                <Button size="sm" onClick={() => void notes.refetch()}>
+                <Button size="sm" variant="quiet" onClick={() => void notes.refetch()}>
                   {common("action.retry")}
                 </Button>
               }
             />
           ) : null
         ) : threads.length === 0 && draft === null ? (
-          <p className="wiki-side__empty">{t("comments.empty")}</p>
+          <p className="wiki-about__empty">{t("comments.empty")}</p>
         ) : (
           <ul className="wiki-notes" aria-label={t("comments.list")}>
             {threads.map((thread) => (

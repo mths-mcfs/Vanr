@@ -10,7 +10,9 @@ import { anchorFor, inPublished } from "./Annotations.tsx";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 const PAGE = `${WIKI}/press-checklist`;
-const side = () => screen.findByRole("complementary", { name: "About this page" });
+/** The page with its drawer open on its comments and proposals. */
+const NOTES = `${PAGE}?about=notes`;
+const side = () => screen.findByRole("dialog", { name: "Comments and proposals" });
 
 /** A server whose checklist has open comment threads, by Jonas then Íris. */
 function withThreads(count: number) {
@@ -37,7 +39,7 @@ function withThreads(count: number) {
 describe("access, comments and proposals", () => {
   test("who created a page restricts it to some people; it shows as restricted, and only they keep it", async () => {
     const app = await renderApp({ path: `${WIKI}/ink-suppliers`, signedInAs: "usr_ana" });
-    await screen.findByRole("textbox", { name: "Page title" });
+    await screen.findByRole("heading", { level: 1, name: "Ink suppliers" });
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Who reads it…" }));
     const dialog = await screen.findByRole("dialog", { name: "Who reads Ink suppliers" });
@@ -46,7 +48,7 @@ describe("access, comments and proposals", () => {
     expect(you.getAttribute("aria-checked")).toBe("true");
     await app.user.click(within(dialog).getByRole("checkbox", { name: "Jonas Lind" }));
     await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
-    expect(await screen.findByText("Only Jonas Lind, Ana Beatriz Souza")).toBeDefined();
+    expect((await screen.findAllByText("Only Jonas Lind, Ana Beatriz Souza")).length > 0).toBe(true);
     app.unmount();
 
     await renderApp({ path: WIKI, signedInAs: "usr_iris", server: app.server });
@@ -94,12 +96,11 @@ describe("access, comments and proposals", () => {
     FakeCollabSocket.autoOpen = true;
     FakeCollabSocket.failHandshake = false;
     const app = await renderApp({
-      path: `${WIKI}/ink-suppliers`,
+      path: `${WIKI}/ink-suppliers?mode=edit`,
       signedInAs: "usr_ana",
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Version 1 published"));
-    // Taken before the dialog opens: it hides the rest of the page from the accessibility tree.
     let text: HTMLElement | undefined;
     await waitFor(() => {
       text = screen.getByRole("textbox", { name: "Text of Ink suppliers" });
@@ -135,13 +136,13 @@ describe("access, comments and proposals", () => {
     FakeCollabSocket.autoOpen = true;
     FakeCollabSocket.failHandshake = false;
     const app = await renderApp({
-      path: `${WIKI}/ink-suppliers`,
+      path: `${WIKI}/ink-suppliers?about=properties`,
       signedInAs: "usr_ana",
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Version 1 published"));
     const held = app.server.hold("updateWikiPageMeta");
-    const field = screen.getByRole("textbox", { name: "Add to Tags" });
+    const field = await screen.findByRole("textbox", { name: "Add to Tags" });
     await app.user.type(field, "a{Enter}");
     await app.user.type(field, "b{Enter}");
     const calls = () => app.server.calls.map((call) => call.method);
@@ -181,14 +182,14 @@ describe("access, comments and proposals", () => {
 
   test("someone who did not create a page is not offered who reads it", async () => {
     const app = await renderApp({ path: PAGE, signedInAs: "usr_iris" });
-    await screen.findByRole("textbox", { name: "Page title" });
+    await screen.findByRole("heading", { level: 1, name: "Press checklist" });
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     const menu = await screen.findByRole("menu");
     expect(within(menu).queryByRole("menuitem", { name: "Who reads it…" }) === null).toBe(true);
   });
 
   test("an agent's proposed change is accepted on its own and lands as a new version", async () => {
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana" });
     const panel = await side();
     const proposals = await within(panel).findByRole("region", { name: "1 proposal to review" });
     expect(within(proposals).getByText("Proposed by Scout")).toBeDefined();
@@ -207,7 +208,7 @@ describe("access, comments and proposals", () => {
     const last = checklist?.versions.at(-1);
     // Someone published a new text of that sentence before the review.
     if (last !== undefined) last.body = last.body.replace("Cover the press.", "Cover the stove.");
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
     const panel = await side();
     const proposals = await within(panel).findByRole("region", { name: "1 proposal to review" });
     await app.user.click(within(proposals).getByRole("button", { name: "Accept" }));
@@ -222,7 +223,7 @@ describe("access, comments and proposals", () => {
   });
 
   test("a rejected change says so, without a version it did not make", async () => {
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana" });
     const panel = await side();
     const proposals = await within(panel).findByRole("region", { name: "1 proposal to review" });
     await app.user.click(within(proposals).getByRole("button", { name: "Reject" }));
@@ -236,7 +237,7 @@ describe("access, comments and proposals", () => {
     FakeCollabSocket.autoOpen = true;
     FakeCollabSocket.failHandshake = false;
     await renderApp({
-      path: PAGE,
+      path: NOTES,
       signedInAs: "usr_iris",
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
@@ -291,7 +292,7 @@ describe("access, comments and proposals", () => {
     });
 
     test("a decision that fails is said by its change, which stays to be decided", async () => {
-      const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+      const app = await renderApp({ path: NOTES, signedInAs: "usr_ana" });
       const change = await inText();
       const said = change.textContent;
       app.server.force("decideWikiAnnotation", { kind: "error", status: 500, code: "internal" });
@@ -365,7 +366,7 @@ describe("access, comments and proposals", () => {
         status: "open",
       },
     ];
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
     const panel = await side();
     const list = await within(panel).findByRole("list", { name: "Comments" });
     expect(within(list).getByText("Clean the rollers")).toBeDefined();
@@ -386,7 +387,7 @@ describe("access, comments and proposals", () => {
   test("a reply that fails to send keeps its text for another try", async () => {
     const server = withThreads(1);
     server.force("createWikiPageComment", { kind: "error", status: 500, code: "internal" }, 50);
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
     const list = await within(await side()).findByRole("list", { name: "Comments" });
     await app.user.click(within(list).getByRole("button", { name: "Reply" }));
     const box = within(list).getByRole("textbox", { name: "Reply to Jonas Lind" }) as HTMLTextAreaElement;
@@ -398,7 +399,7 @@ describe("access, comments and proposals", () => {
 
   test("a reply on its way can't be changed until it is sent, so nothing typed then is lost", async () => {
     const server = withThreads(1);
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
     const list = await within(await side()).findByRole("list", { name: "Comments" });
     await app.user.click(within(list).getByRole("button", { name: "Reply" }));
     const box = within(list).getByRole("textbox", { name: "Reply to Jonas Lind" }) as HTMLTextAreaElement;
@@ -416,7 +417,7 @@ describe("access, comments and proposals", () => {
 
   test("a reply sent on one thread does not close the reply being written on another", async () => {
     const server = withThreads(2);
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
     const list = await within(await side()).findByRole("list", { name: "Comments" });
     const [first, second] = within(list).getAllByRole("button", { name: "Reply" });
     await app.user.click(first as HTMLElement);
@@ -438,7 +439,7 @@ describe("access, comments and proposals", () => {
   test("a failed write's alert goes once a later one succeeds", async () => {
     const server = withThreads(2);
     server.force("createWikiPageComment", { kind: "error", status: 500, code: "internal" }, 1);
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
     const panel = await side();
     const list = await within(panel).findByRole("list", { name: "Comments" });
     const [first] = within(list).getAllByRole("button", { name: "Reply" });
@@ -457,7 +458,7 @@ describe("access, comments and proposals", () => {
   test("comments and proposals that fail to load say so, and try again", async () => {
     const server = newServer();
     server.force("getWikiPageAnnotations", { kind: "error", status: 500, code: "internal" }, 50);
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
     const panel = await side();
     const alert = await within(panel).findByRole("alert");
     expect(within(alert).getByText("The comments and proposals could not be loaded.")).toBeDefined();

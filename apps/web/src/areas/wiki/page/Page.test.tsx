@@ -1,40 +1,70 @@
 // A wiki page as a person uses it, without the live document (the fake server has none, so the page
-// shows its published text): the header and side panel, renaming in place, properties, the version
-// history and a restore, pin, lock and the trash by who may, and the missing and failed states.
+// shows its published text): reading and editing, the bar and the page's drawer, renaming in place,
+// properties, the version history and a restore, pin, lock and the trash by who may, and the missing
+// and failed states.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 const PAGE = `${WIKI}/press-checklist`;
+/** The page being edited, and the drawer's views by their address. */
+const EDIT = `${PAGE}?mode=edit`;
+const PROPS = `${PAGE}?about=properties`;
+const LINKS = `${PAGE}?about=links`;
 const title = () => screen.findByRole("textbox", { name: "Page title" });
+const heading = (name = "Press checklist") => screen.findByRole("heading", { level: 1, name });
+const tagsField = () => screen.findByRole("textbox", { name: "Add to Tags" });
 const actions = async (app: Awaited<ReturnType<typeof renderApp>>) => {
   await app.user.click(await screen.findByRole("button", { name: "Page actions" }));
   return screen.findByRole("menu");
 };
 
 describe("a wiki page", () => {
-  test("shows where it is, who changed it, its text read only while the live draft connects, and its links", async () => {
-    await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    expect(((await title()) as HTMLInputElement).value).toBe("Press checklist");
+  test("reads first: where it is, its text read only, Edit as the one action, and its facts in the drawer", async () => {
+    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    expect(await heading()).toBeDefined();
+    expect(screen.queryByRole("textbox", { name: "Page title" }) === null).toBe(true);
     const crumbs = screen.getByRole("navigation", { name: "Where the page is" });
     expect(within(crumbs).getByRole("link", { name: "Wiki" })).toBeDefined();
     expect(crumbs.textContent).toContain("Print");
-    expect(screen.getByText(/Changed by Scout yesterday, version 2/)).toBeDefined();
     expect(screen.getByRole("status").textContent).toBe("Connecting…");
     const text = await screen.findByRole("textbox", { name: "Text of Press checklist" });
     await waitFor(() => expect(text.textContent).toContain("Clean the rollers and check the"));
     expect(text.getAttribute("contenteditable")).toBe("false");
-    const side = screen.getByRole("complementary", { name: "About this page" });
-    const outline = await within(side).findByRole("navigation", { name: "On this page" });
-    expect(within(outline).getByRole("button", { name: "After" })).toBeDefined();
-    expect(within(side).getByRole("link", { name: "Ink suppliers" })).toBeDefined();
-    expect(within(side).getByText("Read 12 times")).toBeDefined();
     expect(document.title).toBe("Press checklist | Birchwood Labs | Vanr");
+
+    await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "About this page" }));
+    await waitFor(() => expect(app.address()).toBe(`${PAGE}?about=page`));
+    const about = await screen.findByRole("dialog", { name: "About this page" });
+    expect(within(about).getByText("Scout, yesterday")).toBeDefined();
+    expect(within(about).getByText("Version 2")).toBeDefined();
+    expect(within(about).getByText("Read 12 times")).toBeDefined();
+    await app.user.click(within(about).getByRole("button", { name: /^Links/ }));
+    await waitFor(() => expect(app.address()).toBe(LINKS));
+    const links = await screen.findByRole("dialog", { name: "Links" });
+    const outline = await within(links).findByRole("navigation", { name: "On this page" });
+    expect(within(outline).getByRole("button", { name: "After" })).toBeDefined();
+    expect(within(links).getByRole("link", { name: "Ink suppliers" })).toBeDefined();
+    await app.user.click(within(links).getByRole("button", { name: "Back to About this page" }));
+    expect(await screen.findByRole("dialog", { name: "About this page" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(app.address()).toBe(PAGE));
+  });
+
+  test("Edit makes the title a field and Done goes back to reading", async () => {
+    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    await heading();
+    await app.user.click(screen.getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(app.address()).toBe(EDIT));
+    expect(((await title()) as HTMLInputElement).value).toBe("Press checklist");
+    await app.user.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(app.address()).toBe(PAGE));
+    expect(await heading()).toBeDefined();
   });
 
   test("renames in place: Enter saves and Escape goes back", async () => {
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: EDIT, signedInAs: "usr_ana" });
     const field = await title();
     await app.user.clear(field);
     await app.user.type(field, "Press list{Escape}");
@@ -49,14 +79,14 @@ describe("a wiki page", () => {
         ),
       ).toBe(true),
     );
-    await waitFor(() => expect(screen.getByText(/version 3/)).toBeDefined());
+    await waitFor(() => expect(app.server.wiki.pages[0]?.versions.at(-1)?.version).toBe(3));
     // The editor's name follows the new title.
     expect(await screen.findByRole("textbox", { name: "Text of Morning press checklist" })).toBeDefined();
   });
 
   test("a tag added on the page is saved, once more on the fresh version when someone saved in between", async () => {
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    const app = await renderApp({ path: PROPS, signedInAs: "usr_ana" });
+    await tagsField();
     // Jonas saved a tag of his own meanwhile: the retry adds "ink" to his list, never drops his tag.
     const page = app.server.wiki.pages[0];
     if (page !== undefined) {
@@ -71,8 +101,8 @@ describe("a wiki page", () => {
   });
 
   test("two tags added one after the other both stay, the second waiting for the first to save", async () => {
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    const app = await renderApp({ path: PROPS, signedInAs: "usr_ana" });
+    await tagsField();
     const held = app.server.hold("updateWikiPageMeta");
     const field = screen.getByRole("textbox", { name: "Add to Tags" });
     await app.user.type(field, "ink{Enter}");
@@ -83,7 +113,7 @@ describe("a wiki page", () => {
 
   test("the history compares versions and restores an older one as a new version", async () => {
     const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    await heading();
     await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Version history" }));
     const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
     const versions = within(dialog).getByRole("list", { name: "Versions" });
@@ -99,7 +129,7 @@ describe("a wiki page", () => {
 
   test("pin and lock from the menu; only an admin is offered the lock", async () => {
     const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    await heading();
     await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Unpin" }));
     await waitFor(() => expect(app.server.wiki.pages[0]?.pinned).toBe(false));
     await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Lock" }));
@@ -107,7 +137,7 @@ describe("a wiki page", () => {
     app.unmount();
 
     const member = await renderApp({ path: `${WIKI}/ink-suppliers`, signedInAs: "usr_iris" });
-    await screen.findByRole("textbox", { name: "Page title" });
+    await heading("Ink suppliers");
     const menu = await actions(member);
     expect(within(menu).getByRole("menuitem", { name: "Pin" })).toBeDefined();
     expect(within(menu).queryByRole("menuitem", { name: "Lock" }) === null).toBe(true);
@@ -126,8 +156,8 @@ describe("a wiki page", () => {
   });
 
   test("a new option of a select property is saved on its definition, then picked", async () => {
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    const app = await renderApp({ path: PROPS, signedInAs: "usr_ana" });
+    await tagsField();
     await app.user.click(screen.getByRole("button", { name: "Add a property" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Stage" }));
     await app.user.type(
@@ -146,8 +176,8 @@ describe("a wiki page", () => {
   });
 
   test("a select property made on the page starts empty and takes its first option there", async () => {
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    const app = await renderApp({ path: PROPS, signedInAs: "usr_ana" });
+    await tagsField();
     await app.user.click(screen.getByRole("button", { name: "Add a property" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "New property…" }));
     await app.user.type(screen.getByRole("textbox", { name: "Property name" }), "Topic");
@@ -169,13 +199,13 @@ describe("a wiki page", () => {
     );
   });
 
-  test("the side panel says when its links failed, and tries again", async () => {
+  test("the links view says when its links failed, and tries again", async () => {
     const server = newServer();
     server.force("getWikiPagePanel", { kind: "error", status: 500, code: "internal" }, 50);
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: LINKS, signedInAs: "usr_ana", server });
     expect(await screen.findByText("The links could not be loaded")).toBeDefined();
     server.unforce("getWikiPagePanel");
-    const side = screen.getByRole("complementary", { name: "About this page" });
+    const side = screen.getByRole("dialog", { name: "Links" });
     await app.user.click(within(side).getByRole("button", { name: "Retry" }));
     expect(await within(side).findByRole("link", { name: "Ink suppliers" })).toBeDefined();
   });
@@ -188,7 +218,7 @@ describe("a wiki page", () => {
 
   test("moving to the trash asks first, then goes back to the index without the page", async () => {
     const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    await heading();
     await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Move to trash" }));
     const confirm = await screen.findByRole("alertdialog", { name: "Move Press checklist to the trash?" });
     await app.user.click(within(confirm).getByRole("button", { name: "Move to trash" }));
@@ -236,7 +266,7 @@ describe("a wiki page", () => {
   });
 
   test("Escape throws away a tag being typed: leaving the field after it saves nothing", async () => {
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: PROPS, signedInAs: "usr_ana" });
     const tags = (await screen.findByRole("textbox", { name: "Add to Tags" })) as HTMLInputElement;
     await app.user.type(tags, "do-not-save{Escape}{Tab}");
     expect(tags.value).toBe("");
@@ -247,15 +277,15 @@ describe("a wiki page", () => {
     const server = newServer();
     const last = server.wiki.pages[0]?.versions.at(-1);
     if (last !== undefined) last.body = "[[Ink suppliers]] and again [[Ink suppliers]]";
-    await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
-    const side = await screen.findByRole("complementary", { name: "About this page" });
+    await renderApp({ path: LINKS, signedInAs: "usr_ana", server });
+    const side = await screen.findByRole("dialog", { name: "Links" });
     const out = await within(side).findByRole("region", { name: "1 link out" });
     expect(within(out).getAllByRole("link", { name: "Ink suppliers" })).toHaveLength(1);
   });
 
   test("the history shows the first version's whole text, not an empty comparison", async () => {
     const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    await heading();
     await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Version history" }));
     const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
     await app.user.click(within(dialog).getByRole("button", { name: /Version 1/ }));
@@ -268,7 +298,7 @@ describe("a wiki page", () => {
     const server = newServer();
     server.force("getWikiPageVersion", { kind: "error", status: 500, code: "internal" }, 50);
     const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
-    await title();
+    await heading();
     await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Version history" }));
     const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
     await app.user.click(within(dialog).getByRole("button", { name: /Version 1/ }));
@@ -287,7 +317,7 @@ describe("a wiki page", () => {
     if (first !== undefined)
       first.author = { type: "agent", id: "agt_scout", actingFor: "usr_iris" } as typeof first.author;
     const app = await renderApp({ path: `${WIKI}/ink-suppliers`, signedInAs: "usr_iris", server });
-    await title();
+    await heading("Ink suppliers");
     expect(within(await actions(app)).queryByRole("menuitem", { name: "Move to trash" }) === null).toBe(true);
   });
 
@@ -323,7 +353,7 @@ describe("a wiki page", () => {
       scrolled.push(this.textContent ?? "");
     };
     try {
-      const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+      const app = await renderApp({ path: LINKS, signedInAs: "usr_ana" });
       await screen.findByRole("textbox", { name: "Text of Press checklist" });
       const outline = await screen.findByRole("navigation", { name: "On this page" });
       await app.user.click(within(outline).getByRole("button", { name: "After" }));
@@ -344,7 +374,7 @@ describe("a wiki page", () => {
       hit.push([...document.querySelectorAll(".wiki-prose h2")].indexOf(this));
     };
     try {
-      const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+      const app = await renderApp({ path: LINKS, server, signedInAs: "usr_ana" });
       await screen.findByRole("textbox", { name: "Text of Press checklist" });
       const outline = await screen.findByRole("navigation", { name: "On this page" });
       await waitFor(() =>
@@ -360,8 +390,8 @@ describe("a wiki page", () => {
   test("the Enter that ends an input method's composition saves no tag and no property", async () => {
     const metaCalls = (app: Awaited<ReturnType<typeof renderApp>>) =>
       app.server.calls.filter((call) => call.method === "updateWikiPageMeta").length;
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    const app = await renderApp({ path: PROPS, signedInAs: "usr_ana" });
+    await tagsField();
     const tags = screen.getByRole("textbox", { name: "Add to Tags" });
     await app.user.type(tags, "インク");
     fireEvent.keyDown(tags, { key: "Enter", isComposing: true });
@@ -370,8 +400,8 @@ describe("a wiki page", () => {
     expect((tags as HTMLInputElement).value).toBe("インク");
     app.unmount();
 
-    const again = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
-    await title();
+    const again = await renderApp({ path: PROPS, signedInAs: "usr_ana" });
+    await tagsField();
     const owner = screen.getByRole("textbox", { name: "Owner" });
     await again.user.type(owner, "!");
     fireEvent.keyDown(owner, { key: "Enter", isComposing: true });
@@ -385,8 +415,8 @@ describe("a wiki page", () => {
     defs?.defs.push({ id: "prop_due", name: "Due", type: "date" });
     const checklist = server.wiki.pages[0];
     if (checklist !== undefined) checklist.props.prop_due = { start: "2026-11-20", end: "2026-11-25" };
-    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
-    await title();
+    const app = await renderApp({ path: PROPS, signedInAs: "usr_ana", server });
+    await tagsField();
     const due = (await screen.findByLabelText("Due")) as HTMLInputElement;
     fireEvent.change(due, { target: { value: "2026-11-21" } });
     fireEvent.keyDown(due, { key: "Enter" });
@@ -410,6 +440,6 @@ describe("a wiki page", () => {
     expect(await screen.findByText("The page could not be loaded")).toBeDefined();
     server.unforce("getWikiPage");
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await title()).toBeDefined();
+    expect(await heading()).toBeDefined();
   });
 });

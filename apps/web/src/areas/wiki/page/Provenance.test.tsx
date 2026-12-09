@@ -7,7 +7,8 @@ import { renderApp } from "../../../../test/app.tsx";
 import { alignProvenanceBlocks } from "../editor/provenance.ts";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
-const PAGE = `${WIKI}/press-checklist`;
+/** The page with its drawer open, where authorship is switched on and off. */
+const PAGE = `${WIKI}/press-checklist?about=page`;
 
 describe("wiki page provenance toggle (EN & PT-BR)", () => {
   test("toggles discrete Human vs Agent gutter decorations and summary counts on a mixed-author page", async () => {
@@ -15,12 +16,12 @@ describe("wiki page provenance toggle (EN & PT-BR)", () => {
     const editor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
     await waitFor(() => expect(editor.textContent).toContain("Clean the rollers"));
 
-    const toggle = screen.getByRole("button", { name: "Authorship" });
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    expect(screen.queryByRole("region", { name: "Block authorship" })).toBeNull();
+    const toggle = screen.getByRole("switch", { name: "Authorship" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByRole("region", { name: "Block authorship" }) === null).toBe(true);
 
     await app.user.click(toggle);
-    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
 
     const bar = await screen.findByRole("region", { name: "Block authorship" });
     await waitFor(() => {
@@ -38,8 +39,8 @@ describe("wiki page provenance toggle (EN & PT-BR)", () => {
 
     // Toggling off removes summary and block decorations cleanly.
     await app.user.click(toggle);
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    expect(screen.queryByRole("region", { name: "Block authorship" })).toBeNull();
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByRole("region", { name: "Block authorship" }) === null).toBe(true);
     await waitFor(() => {
       expect(editor.querySelectorAll("[data-author-kind]").length).toBe(0);
     });
@@ -50,7 +51,7 @@ describe("wiki page provenance toggle (EN & PT-BR)", () => {
     const editor = await screen.findByRole("textbox", { name: "Texto de Press checklist" });
     await waitFor(() => expect(editor.textContent).toContain("Clean the rollers"));
 
-    const toggle = screen.getByRole("button", { name: "Autoria" });
+    const toggle = screen.getByRole("switch", { name: "Autoria" });
     await app.user.click(toggle);
 
     const bar = await screen.findByRole("region", { name: "Autoria dos blocos" });
@@ -117,6 +118,6 @@ describe("wiki index Git sync menu is strictly admin-only", () => {
     await member.user.click(await screen.findByRole("button", { name: "More wiki actions" }));
     const memberMenu = await screen.findByRole("menu");
     expect(within(memberMenu).getByRole("menuitem", { name: "Whiteboards" })).toBeDefined();
-    expect(within(memberMenu).queryByRole("menuitem", { name: "Git sync…" })).toBeNull();
+    expect(within(memberMenu).queryByRole("menuitem", { name: "Git sync…" }) === null).toBe(true);
   });
 });

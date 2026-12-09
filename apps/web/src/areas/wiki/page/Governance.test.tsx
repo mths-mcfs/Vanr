@@ -208,16 +208,25 @@ function governed(server: FakeServer, options: Options = {}) {
   return { calls, meta, watchers };
 }
 
-async function open(options: Options = {}, signedInAs = "usr_ana") {
+/**
+ * Where the page stands, in its drawer, read again at each query: the drawer shows it again after a tool such
+ * as the promotion takes its place.
+ */
+const bar = new Proxy({} as ReturnType<typeof within>, {
+  get: (_, key) => Reflect.get(within(screen.getByRole("region", { name: "Where this page stands" })), key),
+});
+
+/** The page with its drawer open: on where it stands, or on its watched premises. */
+async function open(options: Options = {}, signedInAs = "usr_ana", view: "page" | "watchers" = "page") {
   const server = newServer();
   const state = governed(server, options);
   const app = await renderApp({
-    path: PAGE,
+    path: `${PAGE}?about=${view}`,
     signedInAs,
     server,
     ...(options.live && { wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket }),
   });
-  const bar = within(await screen.findByRole("region", { name: "Where this page stands" }));
+  if (view === "page") await screen.findByRole("region", { name: "Where this page stands" });
   if (options.live) await screen.findByText("Version 2 published");
   return { app, bar, ...state };
 }
@@ -363,7 +372,7 @@ describe("where a wiki page stands", () => {
     expect(official.bar.queryByRole("combobox", { name: "Kind" }) === null).toBe(true);
     expect(official.bar.queryByRole("button", { name: "Back to draft" }) === null).toBe(true);
     expect(official.bar.getByText("Policy")).toBeDefined();
-    expect(official.bar.getByLabelText("Belongs to Operations")).toBeDefined();
+    expect(official.bar.getByText("Operations")).toBeDefined();
   });
 });
 
@@ -451,10 +460,11 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     await remoteEdit("Jonas: rollers are cleaned twice a day.");
     expect(await drawer.findByText("The page has unpublished changes")).toBeDefined();
     expect(drawer.queryByRole("button", { name: "Make official" }) === null).toBe(true);
-    // Behind the drawer, the page's own controls wait too.
-    const hidden = { hidden: true };
-    expect(bar.getByRole("button", { name: "Make official", ...hidden }).hasAttribute("disabled")).toBe(true);
-    expect(bar.getByRole("button", { name: "Archive", ...hidden }).hasAttribute("disabled")).toBe(true);
+    // Back in the drawer, the page's own controls wait too.
+    await app.user.click(screen.getByRole("button", { name: "Back to About this page" }));
+    await screen.findByRole("region", { name: "Where this page stands" });
+    expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true);
+    expect(bar.getByRole("button", { name: "Archive" }).hasAttribute("disabled")).toBe(true);
     expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(false);
   });
 
@@ -465,12 +475,12 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     const server = newServer();
     const state = governed(server, { meta: { docKind: "policy" }, live: true });
     await renderApp({
-      path: PAGE,
+      path: `${PAGE}?about=page`,
       signedInAs: "usr_ana",
       server,
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
-    const bar = within(await screen.findByRole("region", { name: "Where this page stands" }));
+    await screen.findByRole("region", { name: "Where this page stands" });
     await waitFor(() =>
       expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true),
     );
@@ -526,12 +536,12 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     const server = newServer();
     governed(server, options);
     const app = await renderApp({
-      path: PAGE,
+      path: `${PAGE}?about=page`,
       signedInAs: "usr_ana",
       server,
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
-    const bar = within(await screen.findByRole("region", { name: "Where this page stands" }));
+    await screen.findByRole("region", { name: "Where this page stands" });
     await waitFor(() =>
       expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true),
     );
@@ -830,8 +840,8 @@ describe("the promotion's check on what the page is now", () => {
 
 describe("premises watched against a Base", () => {
   test("a watcher is made on the page, checked now, changed, paused and deleted", async () => {
-    const { app, calls, watchers } = await open({ watcherValue: 12 });
-    const side = within(screen.getByRole("complementary", { name: "About this page" }));
+    const { app, calls, watchers } = await open({ watcherValue: 12 }, "usr_ana", "watchers");
+    const side = within(await screen.findByRole("dialog", { name: "Premises watched" }));
     expect(await side.findByText(/Nothing watched yet/)).toBeDefined();
     await app.user.click(side.getByRole("button", { name: "Watch a premise" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Watch a premise" }));
@@ -909,7 +919,7 @@ describe("premises watched against a Base", () => {
       updatedAt: "2026-11-14T12:00:00.000Z",
       createdBy: { type: "person", id: "usr_ana" },
     };
-    const { app } = await open({ watchers: [watcher], watcherValue: 3 }, "usr_iris");
+    const { app } = await open({ watchers: [watcher], watcherValue: 3 }, "usr_iris", "watchers");
     const item = within(await screen.findByRole("listitem", { name: "Few refunds" }));
     expect(item.getByText("Rows in a Base you can't open stays under 5")).toBeDefined();
     expect(item.getByText(/challenged 2 times/)).toBeDefined();
@@ -952,7 +962,7 @@ describe("editing a watched premise", () => {
     const server = newServer();
     const made = watcher(tasksOf(server));
     const state = governed(server, { ...options, watchers: [made] });
-    const app = await renderApp({ path: PAGE, signedInAs: as, server });
+    const app = await renderApp({ path: `${PAGE}?about=watchers`, signedInAs: as, server });
     const item = within(await screen.findByRole("listitem", { name: made.name }));
     return { app, item, ...state };
   }
