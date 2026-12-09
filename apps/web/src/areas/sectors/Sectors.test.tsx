@@ -44,7 +44,8 @@ describe("the sectors list", () => {
     expect(within(screen.getByRole("list", { name: "Sectors" })).queryByText("Wholesale") === null).toBe(
       true,
     );
-    expect(screen.queryByRole("tab") === null).toBe(true);
+    // The shell's own tab bar is outside the screen: the screen itself has no tab strip.
+    expect(within(screen.getByRole("main")).queryByRole("tab") === null).toBe(true);
   });
 
   test("a member sees the list and cannot create a sector, not even at the form's address", async () => {
