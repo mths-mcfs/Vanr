@@ -60,12 +60,12 @@ import type {
   RiskReason,
   SectorBudgetPort,
 } from "@vanr/contract";
-import type { BusinessCIOutcome } from "@vanr/engine/business-ci";
+import { type BusinessCIOutcome, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { type GateCall, gate, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
+import { type GateCall, gate, type Preview, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { type ProcessSpec, type ProcessStep, validateProcessSpec } from "@vanr/engine/process-spec";
-import { and, eq, inArray, isNull, notInArray, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { isPublicChannel } from "../channels";
 import type { AppDeps } from "../context";
 import { pgCode } from "../db-errors";
@@ -88,6 +88,18 @@ import { conflict } from "../http";
 import { log } from "../logger";
 import { sectorStopped } from "../sectors";
 import { canReadPage, type WikiViewer } from "../wiki-access";
+import {
+  type CheckRun,
+  checkFindings,
+  pinOf,
+  type RunnerPort,
+  RunnerPortError,
+  type StagedChange,
+  type StagedWrite,
+  type StagingPin,
+  samePin,
+  stagedWriteOf,
+} from "./runner-port";
 import { type ProcessRunRow, type ProcessRunStepRow, stillManages, type Tx, versionOf } from "./service";
 import {
   appliesToTool,
@@ -129,6 +141,7 @@ const {
   mailConnections,
   issues,
   debates,
+  runners: runnerRows,
 } = schema;
 
 /** Evidence lookups a `business_ci` step's port gets per attempt before a missing fact goes to a person. */
@@ -307,6 +320,8 @@ export interface ProcessExecutors {
   debate?: DebateCheckPort;
   connector?: ConnectorActionPort;
   mutate?: WorkspaceMutationPort;
+  /** The sector's runner: `business_ci` checks and staged writes (`runner:<runnerId>` connector steps). */
+  runner?: RunnerPort;
 }
 
 /** What the server decides about an effect besides the spec. Each answer can only make the gate stricter. */
@@ -619,7 +634,11 @@ export async function stepNext(deps: AppDeps, cfg: MotorConfig, runId: string): 
   for (let guard = 0; guard < 1_000; guard++) {
     const run = await runById(db, runId);
     if (!run) return { type: "end", status: "canceled" };
-    if (isTerminal(run.status)) return { type: "end", status: run.status };
+    if (isTerminal(run.status)) {
+      // Canceled, failed or done: nothing it staged on a runner will be promoted any more.
+      await releaseStagings(deps, cfg, run);
+      return { type: "end", status: run.status };
+    }
     const spec = await pinnedSpec(db, run);
     if (!spec) {
       await finishRun(deps, run, "failed", {
@@ -844,10 +863,11 @@ export async function toolPoliciesFor(
  * The connector services the sector holds a live grant to write with (`use` or `write`): the destinations
  * allowed for writes when simulating or when no effect policy is wired. A `read` grant allows read-only
  * calls through `sectorCredentials` and `processEffectPolicy`, never writes. A mailbox granted to the sector the
- * same way counts as `mail:<connectionId>`; the effect policy then narrows it to the send's recipients.
+ * same way counts as `mail:<connectionId>`; the effect policy then narrows it to the send's recipients. A runner still
+ * in the workspace counts as `runner:<runnerId>`; the effect policy then narrows it to the step's granted folder.
  */
 export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]> {
-  const live = (kind: "connection" | "mail_connection") =>
+  const live = (kind: "connection" | "mail_connection" | "runner") =>
     and(
       eq(sectorGrants.workspaceId, scope.workspaceId),
       eq(sectorGrants.sectorId, scope.sectorId),
@@ -874,7 +894,21 @@ export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]
       ),
     )
     .where(live("mail_connection"));
-  return [...new Set([...rows.map((r) => r.connector), ...mailboxes.map((m) => `mail:${m.id}`)])];
+  const machines = await db
+    .select({ id: runnerRows.id })
+    .from(sectorGrants)
+    .innerJoin(
+      runnerRows,
+      and(eq(runnerRows.id, sectorGrants.resourceId), eq(runnerRows.workspaceId, sectorGrants.workspaceId)),
+    )
+    .where(and(live("runner"), isNull(runnerRows.revokedAt), isNull(runnerRows.removedAt)));
+  return [
+    ...new Set([
+      ...rows.map((r) => r.connector),
+      ...mailboxes.map((m) => `mail:${m.id}`),
+      ...machines.map((m) => `runner:${m.id}`),
+    ]),
+  ];
 }
 
 /**
@@ -1065,6 +1099,9 @@ async function settleWait(
       row,
       new StepError("process.effect_rejected", "A person did not approve the action"),
     );
+    // The staged write the person turned down never reaches the folder: its staging goes now.
+    const pin = pinOf(row.output);
+    if (pin) await discardStaging(deps, cfg, run, row.id, pin);
     return null;
   }
 
@@ -1254,7 +1291,8 @@ async function failStepIn(
     .set({
       status: "failed",
       error: errorText(err),
-      output: { errorCode: code, retryable },
+      // A staging the attempt left on a runner stays named, so the run's end still drops it (`releaseStagings`).
+      output: sql`jsonb_build_object('errorCode', ${code}::text, 'retryable', ${retryable}::boolean) || case when ${processRunSteps.output} -> 'staging' is null then '{}'::jsonb else jsonb_build_object('staging', ${processRunSteps.output} -> 'staging') end`,
       finishedAt: at,
     })
     .where(and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, from)))
@@ -1545,10 +1583,39 @@ function findingText(findings: readonly unknown[], fallback: string): string {
 }
 
 /**
- * A `business_ci` step. An outcome the spec routes goes that way. A block it doesn't route fails the step: no person
- * releases one (S4). A rule's missing fact gets up to `MAX_EVIDENCE_RETRIES` lookups through the port first. A gap
- * still open asks a person (`knowledge_gap`, one per attempt) and the step waits; on their yes it runs again with the
- * policy the yes brought (`approvedGap`), and a gap still open then fails it instead of asking again.
+ * The step's `checks`, one `validate.run` after the other on the sector's runner, as the sector itself. Without a
+ * runner port no check can run: each one is `unavailable`, never skipped.
+ */
+async function runChecks(cfg: MotorConfig, step: CiStep, ctx: StepContext): Promise<CheckRun[]> {
+  const port = cfg.executors.runner;
+  const runs: CheckRun[] = [];
+  for (const check of step.config.checks ?? [])
+    runs.push(
+      port
+        ? await port.check(ctx, check)
+        : { name: check.name, outcome: "unavailable", reason: "this server runs no runner checks" },
+    );
+  return runs;
+}
+
+/** The policies' verdict with the checks': a failed check blocks, one that could not run is a `gap_evidence`. */
+function withChecks(verdict: CiVerdict, runs: readonly CheckRun[]): CiVerdict {
+  const findings = checkFindings(runs);
+  if (findings.length === 0) return verdict;
+  return {
+    ...verdict,
+    outcome: worstOutcome([verdict.outcome, ...findings.map((f) => f.outcome)]),
+    findings: [...verdict.findings, ...findings],
+  };
+}
+
+/**
+ * A `business_ci` step. Its checks run once per execution, before the policies. An outcome the spec routes goes that
+ * way. A block it doesn't route fails the step: no person releases one (S4), and a failed check's block names the
+ * check and what it said. A rule's missing fact gets up to `MAX_EVIDENCE_RETRIES` lookups through the port first. A
+ * gap still open (a check that could not run is one) asks a person (`knowledge_gap`, one per attempt) and the step
+ * waits; on their yes it runs again, checks included, with the policy the yes brought (`approvedGap`), and a gap
+ * still open then fails it instead of asking again.
  */
 async function businessCiStep(
   deps: AppDeps,
@@ -1567,7 +1634,8 @@ async function businessCiStep(
         config: { ...step.config, policyPageIds: [...new Set([...step.config.policyPageIds, ...brought])] },
       }
     : step;
-  let verdict = await ciVerdict(deps, cfg, run, spec, checked, ctx, risk, null);
+  const checks = await runChecks(cfg, step, ctx);
+  let verdict = withChecks(await ciVerdict(deps, cfg, run, spec, checked, ctx, risk, null), checks);
   let costUsd = verdict.costUsd;
   let lookups = 0;
   while (
@@ -1579,22 +1647,31 @@ async function businessCiStep(
     const missing = missingEvidence(verdict.findings);
     if (missing.length === 0) break;
     lookups++;
-    verdict = await ciVerdict(deps, cfg, run, spec, checked, ctx, risk, {
-      missing,
-      sources: { bases: step.context?.bases ?? [], wikiPages: step.context?.wikiPages ?? [] },
-      lookup: lookups,
-      maxLookups: MAX_EVIDENCE_RETRIES,
-    });
+    verdict = withChecks(
+      await ciVerdict(deps, cfg, run, spec, checked, ctx, risk, {
+        missing,
+        sources: { bases: step.context?.bases ?? [], wikiPages: step.context?.wikiPages ?? [] },
+        lookup: lookups,
+        maxLookups: MAX_EVIDENCE_RETRIES,
+      }),
+      checks,
+    );
     if (typeof verdict.costUsd === "number") costUsd = (costUsd ?? 0) + verdict.costUsd;
   }
   const output = {
     outcome: verdict.outcome,
     findings: verdict.findings,
+    ...(checks.length > 0 ? { checks } : {}),
     ...(lookups > 0 ? { evidenceLookups: lookups } : {}),
   };
   if (checkRouted(spec, step, verdict.outcome))
     return { output, ...(typeof costUsd === "number" ? { costUsd } : {}) };
-  if (!isGap(verdict.outcome)) throw checkFailed(step, verdict.outcome, "business_ci");
+  if (!isGap(verdict.outcome)) {
+    const failed = checkFailed(step, verdict.outcome, "business_ci");
+    const said = checkFindings(checks).filter((f) => f.outcome === verdict.outcome);
+    if (said.length === 0) throw failed;
+    throw new StepError(failed.code, `${failed.message}: ${findingText(said, "")}`.slice(0, 2_000));
+  }
   if (brought)
     throw new StepError(
       "business_ci.gap_unresolved",
@@ -1776,6 +1853,17 @@ async function effectContextFor(
 }
 
 /**
+ * What the gate sees of a staged write instead of the step's input: the staging it pins (`input`, which the payload
+ * hash covers), the runner's diff for the person (`preview`), and what the waiting step keeps (`output`). It always
+ * asks a person.
+ */
+interface StagedGate {
+  input: Record<string, unknown>;
+  preview: Preview;
+  output: Record<string, unknown>;
+}
+
+/**
  * The gate on an effect: the official policies scoped to its tool first (a block fails the step, a gap asks a
  * person), then the effect gate on the run's risk: allow goes on; deny fails; ask turns the step into a
  * `process_ask` approval and the run waits. Returns the call as the gate saw it when the effect may run now, null
@@ -1789,8 +1877,10 @@ async function gateEffect(
   row: StepRow,
   ctx: StepContext,
   risk: RiskTracker,
+  staged?: StagedGate,
 ): Promise<GateCall | null> {
   let call = effectCall(step, await effectContextFor(deps, cfg, run, step));
+  if (staged) call = { ...call, input: staged.input, preview: staged.preview, policy: "ask" };
   const policies = await toolPoliciesFor(
     deps.db,
     { workspaceId: run.workspaceId, sectorId: run.sectorId },
@@ -1827,31 +1917,38 @@ async function gateEffect(
     throw new StepError("process.effect_rejected", "A person did not approve the action");
   }
   const destination = call.destination.kind === "external" ? call.destination.target : call.destination.kind;
-  await suspendStep(deps, run, row, ctx, {
-    ...fromProcessAsk({
-      workspaceId: run.workspaceId,
-      sectorId: run.sectorId,
-      processRunId: run.id,
-      stepId: step.id,
-      attempt: row.attempt,
-      question: `Approve: ${step.title}`,
-      options: ["approve", "reject"],
-    }),
-    summary: `${call.tool} → ${destination}`,
-    effect: decision.effect,
-    payload: {
-      stepId: step.id,
-      attempt: row.attempt,
-      options: ["approve", "reject"],
-      allowFreeText: false,
-      payloadHash: decision.payloadHash,
-      reason: decision.reason,
-      flags: decision.flags,
-      tool: call.tool,
-      destination,
-      preview: decision.preview,
+  await suspendStep(
+    deps,
+    run,
+    row,
+    ctx,
+    {
+      ...fromProcessAsk({
+        workspaceId: run.workspaceId,
+        sectorId: run.sectorId,
+        processRunId: run.id,
+        stepId: step.id,
+        attempt: row.attempt,
+        question: `Approve: ${step.title}`,
+        options: ["approve", "reject"],
+      }),
+      summary: `${call.tool} → ${destination}`,
+      effect: decision.effect,
+      payload: {
+        stepId: step.id,
+        attempt: row.attempt,
+        options: ["approve", "reject"],
+        allowFreeText: false,
+        payloadHash: decision.payloadHash,
+        reason: decision.reason,
+        flags: decision.flags,
+        tool: call.tool,
+        destination,
+        preview: decision.preview,
+      },
     },
-  });
+    staged?.output,
+  );
   return null;
 }
 
@@ -1892,6 +1989,9 @@ async function connectorEffect(
   risk: RiskTracker,
   effect: EffectProgress,
 ): Promise<KindResult> {
+  const staged = stagedWriteOf(step);
+  if (staged && !staged.ok) throw new StepError("process.runner_input_invalid", staged.error);
+  if (staged) return stagedEffect(deps, cfg, run, step, row, ctx, risk, effect, staged.write);
   const port = cfg.executors.connector;
   if (!port) throw missing("connector runner");
   const call = await gateEffect(deps, cfg, run, step, row, ctx, risk);
@@ -1951,6 +2051,252 @@ async function connectorEffect(
   });
   // It went out once; its answer was too big to keep, and running it again would send it again.
   if (big) tooLarge(result.output);
+  return "recorded";
+}
+
+// ---- staged writes on a runner folder ----
+
+/** One staging per attempt: a replay of the attempt (a crash, a restart) gets the same staging back from the runner. */
+const stageKeyOf = (run: RunRow, step: ProcessStep, attempt: number) =>
+  `process:${run.id}:${step.id}:${attempt}:stage`;
+
+/** The most diff the approval card carries; the pinned hash still covers the whole diff. */
+const PREVIEW_DIFF_CHARS = 20_000;
+
+/** The gated call of a staged write: the staging it pins, the runner's diff for the person, the kept pin. */
+function stagedGate(
+  step: Extract<ProcessStep, { kind: "connector_action" }>,
+  pin: StagingPin,
+  change: StagedChange | null,
+): StagedGate {
+  const files = pin.manifest.map((f) => `${f.change} ${f.path}`);
+  const cut = change ? change.truncated || change.diff.length > PREVIEW_DIFF_CHARS : false;
+  return {
+    input: {
+      runnerId: pin.runnerId,
+      folder: pin.folder,
+      stagingId: pin.stagingId,
+      diffSha256: pin.diffSha256,
+      files: pin.manifest,
+    },
+    preview: {
+      title: step.title,
+      body: `Tool: ${step.config.service}.${step.config.action}\nFolder: ${pin.folder}\nStaging: ${pin.stagingId}\nFiles:\n${files.join("\n")}`,
+      ...(change
+        ? {
+            diff: `${change.diff.slice(0, PREVIEW_DIFF_CHARS)}${cut ? "\n[… diff cut; the approval pins all of it …]" : ""}`,
+          }
+        : {}),
+    },
+    output: { staging: pin },
+  };
+}
+
+/** A runner failure as the step's error: only an offline or silent runner is worth another attempt. */
+function runnerStepError(err: unknown): unknown {
+  if (!(err instanceof RunnerPortError)) return err;
+  const retryable = err.code === "runner.offline" || err.code === "runner.timeout";
+  return new StepError(err.code, err.message.slice(0, 1_000), retryable);
+}
+
+/** Drops a staging, best effort: a failure is logged and never changes how the step ended. */
+async function discardStaging(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  rowId: string | null,
+  pin: Pick<StagingPin, "runnerId" | "stagingId">,
+): Promise<void> {
+  const port = cfg.executors.runner;
+  if (!port) return;
+  try {
+    await port.discard({ workspaceId: run.workspaceId, sectorId: run.sectorId }, pin);
+    if (rowId)
+      await deps.db
+        .update(processRunSteps)
+        .set({ output: sql`${processRunSteps.output} - 'staging'` })
+        .where(and(eq(processRunSteps.id, rowId), ne(processRunSteps.status, "succeeded")));
+  } catch (err) {
+    log.warn("process.staging_discard_failed", { runId: run.id, stagingId: pin.stagingId, err });
+  }
+}
+
+/**
+ * The errors of a step whose promote may have gone out (a lost answer, a replay that could not ask again, a partial
+ * rollback): its staging stays on the runner, since it may hold what could not be put back.
+ */
+const PROMOTE_UNCERTAIN: ReadonlySet<string> = new Set([
+  "process.effect_unknown",
+  "process.runner_unanswered",
+]);
+
+/** The stagings an ended run's steps still name (none succeeded with them): each goes, best effort. */
+async function releaseStagings(deps: AppDeps, cfg: MotorConfig, run: RunRow): Promise<void> {
+  if (!cfg.executors.runner) return;
+  const rows = await deps.db
+    .select({ id: processRunSteps.id, output: processRunSteps.output })
+    .from(processRunSteps)
+    .where(and(eq(processRunSteps.runId, run.id), ne(processRunSteps.status, "succeeded")));
+  for (const row of rows) {
+    const pin = pinOf(row.output);
+    const code = (row.output as { errorCode?: unknown } | null)?.errorCode;
+    if (pin && !(typeof code === "string" && PROMOTE_UNCERTAIN.has(code)))
+      await discardStaging(deps, cfg, run, row.id, pin);
+  }
+}
+
+/**
+ * A reversible write of files on a runner folder granted to the sector, at most once per step. The files go to a
+ * staging first, then the gate always asks a person, showing the runner's diff and pinning the staging id, each
+ * file's staged hash and the diff's hash in the payload hash. On their yes, the staging is read again under the
+ * sector's live grants and must be exactly the one approved; then the key is claimed (holding the pin) and the
+ * staging promoted under it. A no, a cancel, a failure or a revoked grant before the promote discards the staging,
+ * and the folder never sees it. A key already claimed means a promote may have run: it asks the runner again under
+ * the same key, which answers with the first result instead of promoting twice.
+ */
+async function stagedEffect(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  step: Extract<ProcessStep, { kind: "connector_action" }>,
+  row: StepRow,
+  ctx: StepContext,
+  risk: RiskTracker,
+  effect: EffectProgress,
+  write: StagedWrite,
+): Promise<KindResult> {
+  const port = cfg.executors.runner;
+  if (!port) throw missing("runner");
+  const { db } = deps;
+  const key = effectKeyOf(run, step);
+  const claimedBefore = async (): Promise<KindResult> => {
+    const [prior] = await db.select().from(effectKeys).where(eq(effectKeys.key, key));
+    if (prior?.status === "done") return { output: fromKey(prior.output) };
+    const pin = prior?.status === "pending" ? pinOf(fromKey(prior.output)) : null;
+    if (!pin) throw effectUnknown();
+    effect.claimed = true;
+    return promoteStaged(deps, cfg, port, run, row, ctx, pin, key, true);
+  };
+  const [prior] = await db.select({ key: effectKeys.key }).from(effectKeys).where(eq(effectKeys.key, key));
+  if (prior) return claimedBefore();
+  // The pin this attempt's waiting step kept is what the person decided on.
+  let pin: StagingPin | null = row.decisionItemId ? pinOf(row.output) : null;
+  try {
+    let change: StagedChange | null = null;
+    if (!pin) {
+      change = await port.stage(ctx, write, stageKeyOf(run, step, row.attempt));
+      pin = change.pin;
+    }
+    const call = await gateEffect(deps, cfg, run, step, row, ctx, risk, stagedGate(step, pin, change));
+    if (!call) return "waiting";
+    const now = await port.diff(ctx, pin);
+    if (!samePin(now.pin, pin))
+      throw new StepError("process.staging_changed", "The staged files are no longer the ones approved");
+    if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
+  } catch (err) {
+    if (pin) await discardStaging(deps, cfg, run, row.id, pin);
+    throw runnerStepError(err);
+  }
+  const claimed = await db.transaction(async (tx) => {
+    const [mine] = await tx
+      .insert(effectKeys)
+      .values({
+        key,
+        workspaceId: run.workspaceId,
+        tool: `${step.config.service}.${step.config.action}`,
+        runId: run.id,
+        status: "pending",
+        output: keyOutput({ staging: pin }),
+      })
+      .onConflictDoNothing()
+      .returning({ key: effectKeys.key });
+    if (mine) await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
+    return !!mine;
+  });
+  if (!claimed) return claimedBefore();
+  effect.claimed = true;
+  return promoteStaged(deps, cfg, port, run, row, ctx, pin, key, false);
+}
+
+/**
+ * Promotes the approved staging under the step's key and records the step; see `stagedEffect`. `replaying` is a key
+ * claimed before this attempt: an earlier promote under it may have written the files even though this one never
+ * reached the runner, so the key and the staging stay and the outcome is unknown, never "not written".
+ */
+async function promoteStaged(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  port: RunnerPort,
+  run: RunRow,
+  row: StepRow,
+  ctx: StepContext,
+  pin: StagingPin,
+  key: string,
+  replaying: boolean,
+): Promise<KindResult> {
+  const { db } = deps;
+  let result: Awaited<ReturnType<RunnerPort["promote"]>>;
+  try {
+    result = await port.promote(ctx, pin, key);
+  } catch (err) {
+    if (err instanceof RunnerPortError && !err.reached && !replaying) {
+      // This attempt's own claim, refused before the runner saw it (a revoked grant, a paused sector, an offline
+      // runner): nothing was ever sent under the key, so nothing changed.
+      await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
+      await discardStaging(deps, cfg, run, row.id, pin);
+      throw new StepError(err.code, `The staged files were not written: ${err.message}`.slice(0, 1_000));
+    }
+    if (
+      err instanceof RunnerPortError &&
+      !err.reached &&
+      err.code !== "runner.offline" &&
+      err.code !== "runner.timeout"
+    )
+      // A replay refused for good (a revoked grant, a gone runner): the earlier promote may have written the files.
+      throw new StepError(
+        "process.effect_unknown",
+        `The runner could not be asked again whether the staged files were written: ${err.message}`.slice(
+          0,
+          1_000,
+        ),
+      );
+    // It may have reached the runner: the key keeps the pin, and the next attempt asks again under the same key.
+    throw new StepError(
+      "process.runner_unanswered",
+      `The runner did not confirm the write: ${errorText(err)}`.slice(0, 1_000),
+      true,
+    );
+  }
+  if (result.status !== "promoted") {
+    const partial = result.status === "rolled_back_partial";
+    await db
+      .update(effectKeys)
+      .set({
+        status: "failed",
+        output: { content: JSON.stringify({ staging: pin, promote: result }), isError: true },
+      })
+      .where(eq(effectKeys.key, key));
+    // A partial rollback keeps its staging: it holds what could not be put back.
+    if (!partial) await discardStaging(deps, cfg, run, row.id, pin);
+    const why = result.conflicts.map((c) => `${c.path}: ${c.message}`).join("; ");
+    throw new StepError(
+      partial ? "process.effect_unknown" : "process.staging_conflicted",
+      `The staged files were ${partial ? "only partly put back" : "not written"} (${result.status}): ${why}`.slice(
+        0,
+        2_000,
+      ),
+    );
+  }
+  const output = { staging: pin, promoted: result.promoted };
+  await db.transaction(async (tx) => {
+    await tx
+      .update(effectKeys)
+      .set({ status: "done", output: keyOutput(output) })
+      .where(eq(effectKeys.key, key));
+    await writeSuccess(tx, deps, run, row, { output });
+  });
+  // Written: what is left of the staging on the runner goes.
+  await discardStaging(deps, cfg, run, null, pin);
   return "recorded";
 }
 

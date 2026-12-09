@@ -193,6 +193,80 @@ const modelProfile = z.strictObject({
   maxTokens: z.number().int().positive().max(200_000).optional(),
 });
 
+/** `validate.run`'s most seconds (runner-protocol's `VALIDATE_RUN_MAX_SECONDS`; this module imports only zod). */
+const CHECK_MAX_SECONDS = 600;
+export const MAX_BUSINESS_CI_CHECKS = 10;
+/** `validate.run`'s variable names (the runner's `ENV_NAME`), and how many one check sets. */
+const CHECK_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
+export const MAX_CHECK_ENV = 32;
+
+/**
+ * A `business_ci` check: one `validate.run` on a runner folder granted to the run's sector (`runner_folder`
+ * grant `<runnerId>:<folder>`), run by the sector itself with no agent. Its fields and bounds are `validate.run`'s:
+ * `folder` is its `path`. A failed check blocks; one that can't run (no grant, runner offline, sandbox missing,
+ * past its time) is a `gap_evidence`.
+ */
+export const businessCiCheckSchema = z.strictObject({
+  name: z.string().trim().min(1).max(100),
+  runnerId: refId,
+  folder: z.string().min(1).max(1024),
+  argv: z.array(z.string().min(1).max(4000)).min(1).max(100),
+  env: z
+    .record(z.string().regex(CHECK_ENV_NAME, "A variable name: letters, digits and _"), z.string().max(4000))
+    .refine((env) => Object.keys(env).length <= MAX_CHECK_ENV, `At most ${MAX_CHECK_ENV} variables`)
+    .optional(),
+  assertions: z
+    .array(
+      z.discriminatedUnion("kind", [
+        z.strictObject({ kind: z.literal("exit_code"), equals: z.number().int() }),
+        z.strictObject({ kind: z.literal("stdout_includes"), text: z.string().min(1).max(2000) }),
+        z.strictObject({ kind: z.literal("stderr_includes"), text: z.string().min(1).max(2000) }),
+      ]),
+    )
+    .max(20)
+    .optional(),
+  timeoutSeconds: z.number().int().min(1).max(CHECK_MAX_SECONDS).optional(),
+});
+export type BusinessCiCheck = z.infer<typeof businessCiCheckSchema>;
+
+/** The one action of a `runner:<runnerId>` service: a reversible write of files in one folder granted to the sector. */
+export const RUNNER_WRITE_ACTION = "write_files";
+const RUNNER_SERVICE = /^runner:([A-Za-z0-9_-]{1,57})$/;
+export const MAX_RUNNER_WRITE_FILES = 50;
+
+/** The runner a `connector_action` service names (`runner:<runnerId>`); null for any other service. */
+export function runnerOfService(service: string): string | null {
+  return RUNNER_SERVICE.exec(service)?.[1] ?? null;
+}
+
+/**
+ * The input of a `runner:<runnerId>` `write_files` step: the folder (a `runner_folder` grant of the sector on that
+ * runner, as the person allowed it) and each file's new text, by its path inside the folder (`content: null`
+ * deletes it). The motor stages it, shows a person the runner's diff, and promotes it only on their yes.
+ */
+/**
+ * A path inside the folder written the one way the runner keeps it (its `cleanRel` leaves it as is): relative, no
+ * empty, `.` or `..` part. So two names never mean one file, and the staged manifest names each path as written.
+ */
+const plainPath = z
+  .string()
+  .min(1)
+  .max(1024)
+  .refine(
+    (p) => !p.includes("\0") && p.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+    "A plain path inside the folder: no leading /, and no empty, . or .. part",
+  );
+
+export const runnerWriteInputSchema = z.strictObject({
+  folder: z.string().min(1).max(1024),
+  files: z
+    .array(z.strictObject({ path: plainPath, content: z.string().max(200_000).nullable() }))
+    .min(1)
+    .max(MAX_RUNNER_WRITE_FILES)
+    .refine((files) => new Set(files.map((f) => f.path)).size === files.length, "A file is named twice"),
+});
+export type RunnerWriteInput = z.infer<typeof runnerWriteInputSchema>;
+
 const stepBase = {
   id: stepId,
   title: z.string().trim().min(1).max(200),
@@ -228,6 +302,7 @@ export const processStepSchema = z.discriminatedUnion("kind", [
     config: z.strictObject({
       action: z.string().min(1).max(2000),
       policyPageIds: z.array(refId).min(1).max(50),
+      checks: z.array(businessCiCheckSchema).max(MAX_BUSINESS_CI_CHECKS).optional(),
     }),
   }),
   z.strictObject({
@@ -253,16 +328,29 @@ export const processStepSchema = z.discriminatedUnion("kind", [
     kind: z.literal("wait_decision"),
     config: z.strictObject({ question: z.string().min(1).max(2000), timeoutMs }),
   }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("connector_action"),
-    config: z.strictObject({
-      service: refId,
-      action: z.string().min(1).max(100),
-      effect: z.enum(["K0", "K1", "K2", "K3"]),
-      input: payload.optional(),
+  z
+    .strictObject({
+      ...stepBase,
+      kind: z.literal("connector_action"),
+      config: z.strictObject({
+        service: refId,
+        action: z.string().min(1).max(100),
+        effect: z.enum(["K0", "K1", "K2", "K3"]),
+        input: payload.optional(),
+      }),
+    })
+    .superRefine((step, ctx) => {
+      if (runnerOfService(step.config.service) === null) return;
+      if (step.config.action !== RUNNER_WRITE_ACTION)
+        ctx.addIssue({
+          code: "custom",
+          message: `A runner step only takes the action "${RUNNER_WRITE_ACTION}"`,
+          path: ["config", "action"],
+        });
+      const input = runnerWriteInputSchema.safeParse(step.config.input ?? {});
+      for (const i of input.error?.issues ?? [])
+        ctx.addIssue({ code: "custom", message: i.message, path: ["config", "input", ...i.path] });
     }),
-  }),
   z.strictObject({
     ...stepBase,
     kind: z.literal("mutate_workspace"),

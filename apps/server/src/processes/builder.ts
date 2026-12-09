@@ -13,6 +13,7 @@ import {
   type ProcessStep,
   type ProcessTrigger,
   processSpecSchema,
+  runnerOfService,
   validateProcessSpec,
 } from "@vanr/engine/process-spec";
 import { classifyConnectorAction, stricter } from "./simulate";
@@ -24,6 +25,8 @@ export interface BuilderContext {
   agents?: { id: string; name: string }[];
   /** Service keys (`gmail`, `slack`, `github`). */
   connectors?: string[];
+  /** The runners the sector holds a live grant of, with the folders it holds on each (`runner_folder`). */
+  runners?: { id: string; name: string; folders: string[] }[];
 }
 
 /** Who asks for the draft: a completer bills and limits per workspace and sector with it. */
@@ -59,7 +62,7 @@ export function detectLanguage(text: string): BuilderLanguage {
   return PT_HINTS.test(text) ? "pt" : "en";
 }
 
-const INSTRUCTIONS = `Write a Vanr process spec as one JSON object: {"version":1,"name","description","triggers":[{"kind":"manual"}],"entry","steps":[...],"edges":[{"from","to","when"?}]}. Step kinds: deterministic_code {source}, query_base {baseId}, agent_task {instructions}, business_ci {action, policyPageIds}, debate_check {question}, wait_duration {durationMs}, wait_event {event, timeoutMs}, wait_decision {question, timeoutMs}, connector_action {service, action, effect: K0|K1|K2|K3}, mutate_workspace {target, operation}. Step ids are lowercase. Only use the Bases, policies and connectors listed in the context. Answer with the JSON only.`;
+const INSTRUCTIONS = `Write a Vanr process spec as one JSON object: {"version":1,"name","description","triggers":[{"kind":"manual"}],"entry","steps":[...],"edges":[{"from","to","when"?}]}. Step kinds: deterministic_code {source}, query_base {baseId}, agent_task {instructions}, business_ci {action, policyPageIds}, debate_check {question}, wait_duration {durationMs}, wait_event {event, timeoutMs}, wait_decision {question, timeoutMs}, connector_action {service, action, effect: K0|K1|K2|K3}, mutate_workspace {target, operation}. A business_ci step may add checks: [{name, runnerId, folder, argv: ["cmd", "arg"], timeoutSeconds?}], each a command run read-only on a runner folder (a failure blocks). To edit files on a runner folder, use connector_action {service: "runner:<runnerId>", action: "write_files", effect: "K2", input: {folder, files: [{path, content}]}}: a person approves the exact diff first. Step ids are lowercase. Only use the Bases, policies, connectors, runners and runner folders listed in the context. Answer with the JSON only.`;
 
 /** Drafts a spec. A completer that fails or answers off format falls back to the deterministic reader. */
 export async function draftProcess(input: {
@@ -148,7 +151,7 @@ function referenceIssues(spec: ProcessSpec, context: BuilderContext, language: B
         `Step "${s.id}" names an agent the sector doesn't have`,
         `O passo "${s.id}" usa um agente que o setor não tem`,
       );
-    if (s.kind === "business_ci")
+    if (s.kind === "business_ci") {
       for (const id of s.config.policyPageIds)
         if (!offered(context.policies, id))
           flag(
@@ -156,15 +159,38 @@ function referenceIssues(spec: ProcessSpec, context: BuilderContext, language: B
             `Step "${s.id}" names a policy page the sector doesn't offer`,
             `O passo "${s.id}" cita uma política que o setor não oferece`,
           );
-    if (s.kind === "connector_action" && !context.connectors?.includes(s.config.service))
-      flag(
-        s.id,
-        `Step "${s.id}" uses a service the sector isn't connected to`,
-        `O passo "${s.id}" usa um serviço que o setor não tem conectado`,
-      );
+      for (const c of s.config.checks ?? [])
+        if (!grantedFolder(context, c.runnerId, c.folder))
+          flag(
+            s.id,
+            `Step "${s.id}" checks a runner folder the sector isn't granted`,
+            `O passo "${s.id}" verifica uma pasta de runner que o setor não tem`,
+          );
+    }
+    if (s.kind === "connector_action") {
+      const runnerId = runnerOfService(s.config.service);
+      const folder = (s.config.input as { folder?: unknown } | undefined)?.folder;
+      if (
+        runnerId ? !grantedFolder(context, runnerId, folder) : !context.connectors?.includes(s.config.service)
+      )
+        flag(
+          s.id,
+          runnerId
+            ? `Step "${s.id}" writes on a runner folder the sector isn't granted`
+            : `Step "${s.id}" uses a service the sector isn't connected to`,
+          runnerId
+            ? `O passo "${s.id}" escreve numa pasta de runner que o setor não tem`
+            : `O passo "${s.id}" usa um serviço que o setor não tem conectado`,
+        );
+    }
   }
   return issues;
 }
+
+/** The sector holds `folder` on the runner, as the context lists its grants. */
+const grantedFolder = (context: BuilderContext, runnerId: string, folder: unknown) =>
+  typeof folder === "string" &&
+  !!context.runners?.some((r) => r.id === runnerId && r.folders.includes(folder));
 
 function readModelSpec(text: string): ProcessSpec | null {
   const trimmed = text.trim();
