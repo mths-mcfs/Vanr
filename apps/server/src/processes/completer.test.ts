@@ -5,10 +5,26 @@ import type { AppDeps, CompleteResult, SectorCompleteInput } from "../context";
 import { draftProcess } from "./builder";
 import { BUILDER_MAX_TOKENS, builderCompleter } from "./completer";
 
-function depsAnswering(answer: CompleteResult) {
+/**
+ * The sector the draft is for (with `profileModel` on its profile), answered by a workspace on `providerKind`. The
+ * database only answers the sector's lookup.
+ */
+function depsAnswering(answer: CompleteResult, opts: { providerKind?: string; profileModel?: string } = {}) {
   const calls: SectorCompleteInput[] = [];
+  const sector = {
+    id: "sec_sales",
+    workspaceId: "ws_1",
+    name: "Sales",
+    status: "active",
+    archivedAt: null,
+    executionProfile: opts.profileModel ? { model: opts.profileModel } : {},
+  };
   const deps = {
+    db: { select: () => ({ from: () => ({ where: async () => [sector] }) }) },
     runtime: {
+      async providerForWorkspace() {
+        return { kind: opts.providerKind ?? "anthropic" };
+      },
       async completeForSector(input: SectorCompleteInput) {
         calls.push(input);
         return answer;
@@ -39,6 +55,24 @@ const spec = {
 };
 
 describe("builderCompleter", () => {
+  test("the sector's own model as written; with none, the fast model of the provider that answers it", async () => {
+    const ask = async (opts: { providerKind?: string; profileModel?: string }) => {
+      const { deps, calls } = depsAnswering({ ok: true, text: "{}", runId: "run_1" }, opts);
+      await builderCompleter(() => deps)({
+        description: "x",
+        language: "en",
+        context: {},
+        instructions: "i",
+        caller,
+      });
+      return calls[0]?.model;
+    };
+    expect(await ask({ providerKind: "openai" })).toBe("gpt-6-luna");
+    expect(await ask({ providerKind: "google" })).toBe("gemini-3.8-flash");
+    expect(await ask({ providerKind: "openai", profileModel: "gpt-6.2-sol" })).toBe("gpt-6.2-sol");
+    expect(await ask({})).toBe("claude-haiku-5-5");
+  });
+
   test("the caller's sector writes the draft, on its own budget, for the person who asked", async () => {
     const { deps, calls } = depsAnswering({ ok: true, text: JSON.stringify(spec), runId: "run_1" });
     const result = await draftProcess({
@@ -56,6 +90,7 @@ describe("builderCompleter", () => {
       initiatedBy: "u_ana",
       source: "other",
       maxTokens: BUILDER_MAX_TOKENS,
+      model: "claude-haiku-5-5",
     });
     expect(call?.system).toContain("Vanr process spec");
     // The description is data: its `</data>` can't close the block.

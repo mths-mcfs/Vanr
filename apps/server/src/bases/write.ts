@@ -614,6 +614,8 @@ interface WriteCtx {
   actor: ActorRef;
   names: Names;
   at: Date;
+  /** A process step's write: its event names the run. */
+  processRunId?: string;
 }
 
 /**
@@ -655,6 +657,8 @@ async function rowEvents(
   type: RowEventType,
   rows: readonly { row: Pick<RowRow, "id" | "version">; props?: string[] }[],
   actor: ActorRef,
+  /** The process run that wrote the rows: a routine started by it hears nothing from them (`routineMade`). */
+  processRunId?: string,
 ) {
   if (!rows.length) return;
   const sectorId = await sectorOf(tx, table);
@@ -671,6 +675,7 @@ async function rowEvents(
         tableId: table.id,
         version: row.version,
         ...(props ? { props } : {}),
+        ...(processRunId ? { processRunId } : {}),
       },
       dedupeKey: type === "base.row_deleted" ? `${type}:${row.id}` : `${type}:${row.id}@${row.version}`,
     });
@@ -711,7 +716,7 @@ async function addRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): 
     })
     .returning();
   await noteChanged(tx, table, [id]);
-  await rowEvents(tx, table, "base.row_created", [{ row: created as RowRow }], w.actor);
+  await rowEvents(tx, table, "base.row_created", [{ row: created as RowRow }], w.actor, w.processRunId);
   return created as RowRow;
 }
 
@@ -740,11 +745,16 @@ export async function createRowTx(
   deps: AppDeps,
   tx: Tx,
   tableId: string,
-  input: RowWrite & { actor: ActorRef },
+  input: RowWrite & { actor: ActorRef; processRunId?: string },
 ): Promise<{ row: RowRow; table: TableRow; afterCommit: () => Promise<void> }> {
   checkBody(input.body);
   const table = await lockTable(tx, tableId);
-  const w = { actor: input.actor, names: await namesOf(tx, table.workspaceId), at: deps.now() };
+  const w: WriteCtx = {
+    actor: input.actor,
+    names: await namesOf(tx, table.workspaceId),
+    at: deps.now(),
+    ...(input.processRunId ? { processRunId: input.processRunId } : {}),
+  };
   const row = await addRowTx(tx, table, input, w);
   const afterCommit = async () => {
     publishRows(deps, table.workspaceId, table, { rowIds: [row.id], by: input.actor });

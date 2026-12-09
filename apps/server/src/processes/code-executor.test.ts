@@ -1,6 +1,7 @@
 // The `deterministic_code` executor on the real QuickJS sandbox: a JSON source stays a template, JavaScript reads the
 // run's data and returns the step's output, and nothing gets out of the sandbox (no tool, no host, no environment).
 import { describe, expect, test } from "bun:test";
+import { QuickJsSandbox } from "../runtime/code-mode/quickjs-sandbox";
 import { CODE_DATA_MAX_BYTES, quickJsCodeExecutor } from "./code-executor";
 import type { StepContext } from "./motor";
 import { MAX_STEP_OUTPUT_BYTES } from "./simulate";
@@ -155,5 +156,15 @@ describe("quickJsCodeExecutor", () => {
     expect((await failure(exec.run(ctx("return {};", { input: big })))).code).toBe(
       "process.code_data_too_large",
     );
+  });
+
+  test("data under the cap that escapes past the sandbox's start message fails cleanly, with no child started", async () => {
+    let spawned = 0;
+    const counted = quickJsCodeExecutor({ sandbox: new QuickJsSandbox({ onSpawn: () => spawned++ }) });
+    const input = { q: '"'.repeat(131_050) };
+    expect(Buffer.byteLength(JSON.stringify({ input, steps: {} }))).toBeLessThanOrEqual(CODE_DATA_MAX_BYTES);
+    const err = await failure(counted.run(ctx("return { n: input.q.length };", { input, steps: {} })));
+    expect(err.code).toBe("process.code_data_too_large");
+    expect(spawned).toBe(0);
   });
 });

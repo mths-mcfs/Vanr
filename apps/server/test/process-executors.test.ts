@@ -74,6 +74,7 @@ const by = () => ({ type: "person" as const, id: ana.user.id });
 async function runStep(
   step: Record<string, unknown>,
   startedBy: { type: "person" | "agent"; id: string } = by(),
+  launch: { routineId?: string } = {},
 ) {
   const { db } = server.deps;
   const processId = newId("proc");
@@ -97,7 +98,14 @@ async function runStep(
     specHash: "0",
     author: by(),
   });
-  const launched = await motor.launch({ workspaceId, processId, input: {}, startedBy, trigger: "manual" });
+  const launched = await motor.launch({
+    workspaceId,
+    processId,
+    input: {},
+    startedBy,
+    trigger: launch.routineId ? "routine" : "manual",
+    ...launch,
+  });
   if (!launched.ok) throw new Error(`launch: ${launched.reason}`);
   await motor.idle();
   const [run] = await db.select().from(processRuns).where(eq(processRuns.id, launched.run.id));
@@ -326,6 +334,40 @@ describe("cross-sector debate_check billing (C0-D4)", () => {
     expect(paused.run?.status).toBe("failed");
     expect(paused.run?.errorCode).toBe("debate.blocked");
     expect(prompts.length).toBe(beforeCount);
+  });
+});
+
+describe("debate_check consulting a sector past its cap (R3)", () => {
+  test("fails closed before any seat speaks: no model call, no decision nobody could approve", async () => {
+    const { db } = server.deps;
+    const broke = newId("sec");
+    await db.insert(sectors).values({
+      id: broke,
+      workspaceId,
+      name: "Finance",
+      slug: `finance-${++n}`,
+      budgetPerMonthUsd: 0.01,
+    });
+    // $0.05 spent this month on a $0.01 cap.
+    await db.insert(usageLines).values({
+      id: newId("ul"),
+      workspaceId,
+      sectorId: broke,
+      source: "other",
+      model: "claude-haiku-5-5",
+      costMicros: 50_000,
+      at: server.deps.now(),
+    });
+    const before = prompts.length;
+    const { run } = await runStep({
+      kind: "debate_check",
+      config: { question: "May Sales grant a 15% discount?", sectorIds: [sectorId, broke] },
+    });
+    expect(run).toMatchObject({ status: "failed", errorCode: "debate.blocked" });
+    expect(prompts.length).toBe(before);
+    const runId = run?.id ?? "";
+    expect(await db.select().from(runs).where(eq(runs.processRunId, runId))).toEqual([]);
+    expect(await db.select().from(decisionItems).where(eq(decisionItems.processRunId, runId))).toEqual([]);
   });
 });
 
@@ -715,12 +757,16 @@ describe("mutate_workspace issue and base_row", () => {
     expect(event?.payload).toMatchObject({ processRunId: run?.id });
   });
 
-  test("a routine on issue.created fires for a person's issue, never for one a process wrote (no loop)", async () => {
+  /**
+   * An active routine of the sector on `event` that starts a one-step process, and how many times it fired so far
+   * (an agentless process routine is PR-6's, so each execution may end early: its row is what counts here).
+   */
+  async function routineOn(event: string) {
     const { db } = server.deps;
     const target = newId("proc");
     await db
       .insert(processes)
-      .values({ id: target, workspaceId, sectorId, name: "On issue", status: "active", version: 1 });
+      .values({ id: target, workspaceId, sectorId, name: `On ${event}`, status: "active", version: 1 });
     await db.insert(processVersions).values({
       id: newId("pver"),
       workspaceId,
@@ -728,7 +774,7 @@ describe("mutate_workspace issue and base_row", () => {
       n: 1,
       spec: {
         version: 1,
-        name: "On issue",
+        name: `On ${event}`,
         triggers: [{ kind: "routine" }],
         entry: "noop",
         steps: [{ id: "noop", title: "noop", kind: "deterministic_code", config: { source: '{"ok":true}' } }],
@@ -740,11 +786,11 @@ describe("mutate_workspace issue and base_row", () => {
     const routine = await insertRoutine(server.deps, {
       workspaceId,
       content: {
-        name: "Every issue",
+        name: `Every ${event}`,
         prompt: "Handle it",
         agentId: null,
         target: { kind: "process", processId: target, inputMapping: {} },
-        triggers: [{ kind: "event", event: "issue.created" }],
+        triggers: [{ kind: "event", event }],
         policy: DEFAULT_POLICY,
       },
       active: true,
@@ -752,8 +798,6 @@ describe("mutate_workspace issue and base_row", () => {
       author: by(),
       sectorId,
     });
-    // What the routine heard: one execution per issue.created it fired on (an agentless process routine is PR-6's,
-    // so the execution itself may end early; its row is what counts here).
     const fired = async () =>
       (
         await db
@@ -761,20 +805,62 @@ describe("mutate_workspace issue and base_row", () => {
           .from(schema.routineExecutions)
           .where(eq(schema.routineExecutions.routineId, routine.id))
       ).length;
-    try {
-      const made = await runStep(issueStep({ title: "From a process" }));
-      expect(made.run?.status).toBe("succeeded");
+    const settledAt = async (want: number) => {
       await server.deps.runtime.settle();
-      expect(await fired()).toBe(0);
-      // The same routine does fire for an issue a person opens.
+      for (let i = 0; i < 300 && (await fired()) < want; i++) await Bun.sleep(10);
+      return fired();
+    };
+    const off = () =>
+      db.update(schema.routines).set({ active: false }).where(eq(schema.routines.id, routine.id));
+    return { routine, fired, settledAt, off };
+  }
+
+  test("issue.created: a routine's own process run opens issues that fire no routine (no loop)", async () => {
+    const { routine, settledAt, off } = await routineOn("issue.created");
+    try {
+      const looped = await runStep(issueStep({ title: "From a routine's run" }), by(), {
+        routineId: routine.id,
+      });
+      expect(looped.run?.status).toBe("succeeded");
+      expect(await settledAt(0)).toBe(0);
+      // A run a person started fires like the person; so does an issue a person opens.
+      const manual = await runStep(issueStep({ title: "From a person's run" }));
+      expect(manual.run?.status).toBe("succeeded");
+      expect(await settledAt(1)).toBe(1);
       const opened = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
         title: "From a person",
       });
       expect(opened.status).toBe(201);
-      for (let i = 0; i < 300 && (await fired()) === 0; i++) await Bun.sleep(10);
-      expect(await fired()).toBe(1);
+      expect(await settledAt(2)).toBe(2);
     } finally {
-      await db.update(schema.routines).set({ active: false }).where(eq(schema.routines.id, routine.id));
+      await off();
+    }
+  });
+
+  test("base.row_created: a routine's own process run writes rows that name it and fire no routine (no loop)", async () => {
+    const { db } = server.deps;
+    const base = await baseOf(sectorId);
+    const { routine, settledAt, off } = await routineOn("base.row_created");
+    try {
+      const looped = await runStep(rowStep({ baseId: base.id, props: { Name: "Loop" } }), by(), {
+        routineId: routine.id,
+      });
+      expect(looped.run?.status).toBe("succeeded");
+      const rowId = String((looped.step?.output as { id?: string } | undefined)?.id);
+      const [event] = await db
+        .select()
+        .from(schema.domainEvents)
+        .where(
+          and(eq(schema.domainEvents.subjectId, rowId), eq(schema.domainEvents.type, "base.row_created")),
+        );
+      expect(event?.payload).toMatchObject({ processRunId: looped.run?.id });
+      expect(await settledAt(0)).toBe(0);
+      // A run a person started fires like the person.
+      const manual = await runStep(rowStep({ baseId: base.id, props: { Name: "Manual" } }));
+      expect(manual.run?.status).toBe("succeeded");
+      expect(await settledAt(1)).toBe(1);
+    } finally {
+      await off();
     }
   });
 

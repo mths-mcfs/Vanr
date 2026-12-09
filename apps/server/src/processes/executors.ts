@@ -22,7 +22,8 @@ import { effectiveFilter } from "@vanr/engine/bases/view";
 import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, schema } from "@vanr/engine/db";
 import type { GateCall } from "@vanr/engine/effects";
-import { utilityModel } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
+import type { ModelProvider } from "@vanr/engine/models/types";
 import type { PropDef } from "@vanr/engine/props";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
@@ -68,7 +69,17 @@ import {
 import type { Tx } from "./service";
 import { factsOf } from "./simulate";
 
-const { agents, connections, dbDatabases, dbTables, dbViews, knowledgePages, members, sectorGrants } = schema;
+const {
+  agents,
+  connections,
+  credentials,
+  dbDatabases,
+  dbTables,
+  dbViews,
+  knowledgePages,
+  members,
+  sectorGrants,
+} = schema;
 
 /** The most rows a `query_base` step hands on; a bigger step output fails the step (MAX_STEP_OUTPUT_BYTES). */
 const QUERY_ROWS_MAX = 200;
@@ -240,9 +251,39 @@ async function liveSector(deps: AppDeps, workspaceId: string, sectorId: string):
   return sector && !sectorStopped(sector) ? sector : null;
 }
 
-/** The step's model, then the sector's profile's, then the reviewer's: what a check (Business CI, a debate) runs on. */
-const reviewModelOf = (step: { model?: { model?: string } | null }, sector: SectorRow) =>
-  step.model?.model ?? sector.executionProfile.model ?? REVIEWER_MODEL;
+/**
+ * The provider that answers the sector: the credential its profile names (null once revoked or gone), else the
+ * workspace's (its primary credential, the platform key or the test model). Null: nothing answers.
+ */
+async function providerKindOf(deps: AppDeps, sector: SectorRow): Promise<ModelProvider["kind"] | null> {
+  const credentialId = sector.executionProfile.credentialId ?? null;
+  if (credentialId) {
+    const [cred] = await deps.db
+      .select({ provider: credentials.provider, revokedAt: credentials.revokedAt })
+      .from(credentials)
+      .where(and(eq(credentials.workspaceId, sector.workspaceId), eq(credentials.id, credentialId)));
+    return cred && !cred.revokedAt ? cred.provider : null;
+  }
+  const provider = await deps.runtime.providerForWorkspace(sector.workspaceId);
+  return "error" in provider ? null : provider.kind;
+}
+
+/**
+ * The model a sector's call runs on: the step's, else the sector profile's, each as written. With neither, the
+ * product's `fallback` (a Claude model) on the provider that answers the sector: its own fast model when that
+ * provider isn't Anthropic, so an OpenAI or Google workspace never gets a Claude name it can't run.
+ */
+export async function sectorModel(
+  deps: AppDeps,
+  sector: SectorRow,
+  stepModel: string | null | undefined,
+  fallback: string,
+): Promise<{ model: string; providerKind: ModelProvider["kind"] | null }> {
+  const providerKind = await providerKindOf(deps, sector);
+  const chosen = stepModel ?? sector.executionProfile.model;
+  if (chosen) return { model: chosen, providerKind };
+  return { model: providerKind ? utilityModel(providerKind, fallback) : fallback, providerKind };
+}
 
 /** One model call of a step, paid by its sector, on the sector's credential: no agent, `runs.agent_id` stays null. */
 async function askSector(
@@ -281,13 +322,17 @@ function taskPrompt(ctx: StepContext & { instructions: string }) {
 function agentTaskPort(getDeps: () => AppDeps): AgentTaskPort {
   return {
     async run(ctx) {
-      const res = await askSector(getDeps(), ctx, {
+      const deps = getDeps();
+      const sector = await liveSector(deps, ctx.workspaceId, ctx.sectorId);
+      if (!sector) throw new StepError("process.agent_paused", "The sector is paused or archived");
+      const { model } = await sectorModel(deps, sector, ctx.model?.model, DEFAULT_MODEL);
+      const res = await askSector(deps, ctx, {
         system:
           "You do one step of a process for a sector of the workspace. Answer with the step's result only.",
         prompt: taskPrompt(ctx),
         what: `Process step ${ctx.stepId}`,
         source: "other",
-        model: ctx.model?.model ?? null,
+        model,
         ...(ctx.model?.maxTokens ? { maxTokens: ctx.model.maxTokens } : {}),
       });
       if (!res.ok) throw new StepError(`process.agent_${res.code}`, res.error, res.code === "failed");
@@ -312,17 +357,15 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
     async check(ctx) {
       const deps = getDeps();
       const sectorIds = ctx.sectorIds.length ? ctx.sectorIds : [ctx.sectorId];
-      // Every consulted sector must be active (not paused or archived), while the calling process's own sector pays.
+      // The calling process's own sector pays for every seat. A consulted sector must still be active and within its
+      // month's cap (the check a person's approval runs again, `consultedStopped`): one past it stops the debate
+      // before any seat speaks, instead of queueing an objection nobody could approve.
       const callerBudget: SectorBudgetPort = {
         status: (q) => budget.status(q),
         async check(q) {
           if (q.sectorId !== ctx.sectorId) {
-            const target = await budget.status({
-              workspaceId: q.workspaceId,
-              sectorId: q.sectorId,
-              at: q.at,
-            });
-            if (target.paused) return { ok: false, reason: "paused", status: target };
+            const consulted = await budget.check({ ...q, estimateUsd: 0 });
+            if (!consulted.ok) return consulted;
           }
           return budget.check({ ...q, sectorId: ctx.sectorId });
         },
@@ -349,7 +392,7 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
             prompt: call.prompt,
             what: call.what,
             source: "debate",
-            model: reviewModelOf(ctx, payer),
+            model: (await sectorModel(deps, payer, ctx.model?.model, REVIEWER_MODEL)).model,
           });
           return res.ok ? { ok: true, text: res.text } : { ok: false, error: res.error };
         },
@@ -410,15 +453,11 @@ function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): Busin
       // but its ids, rules and the model's words about it stay out of them, whoever started the run.
       const shielded = named.map((p) => (p.restricted ? { ...p, readable: false } : p));
       const sector = await sectorIn(deps.db, ctx.workspaceId, ctx.sectorId);
-      const model = sector ? reviewModelOf(ctx, sector) : REVIEWER_MODEL;
-      // A cached verdict names the model and where it runs: the sector's credential, or the workspace's provider.
-      const credentialId = sector?.executionProfile.credentialId ?? null;
-      const provider = credentialId ? null : await deps.runtime.providerForWorkspace(ctx.workspaceId);
-      const modelId = credentialId
-        ? `credential:${credentialId}:${model}`
-        : provider && !("error" in provider)
-          ? `${provider.kind}:${utilityModel(provider.kind, model)}`
-          : null;
+      const { model, providerKind } = sector
+        ? await sectorModel(deps, sector, ctx.model?.model, REVIEWER_MODEL)
+        : { model: REVIEWER_MODEL, providerKind: null };
+      // A cached verdict names the exact model and the provider that ran it: two models never share one.
+      const modelId = providerKind ? `${providerKind}:${model}` : null;
       const ports: BusinessCIPorts = {
         ...businessCIPorts(
           deps.db,
@@ -674,12 +713,15 @@ function mutationPort(getDeps: () => AppDeps): WorkspaceMutationPort {
               ),
             )
             .orderBy(asc(dbTables.createdAt))
-            .limit(1);
+            .limit(1)
+            // Locked before its columns are read: a schema saved meanwhile waits for this write.
+            .for("update");
           if (!table) throw new StepError("process.base_not_found", "The Base has no such table");
           const created = await createRowTx(deps, tx, table.id, {
             props: rowProps(table.defs, input.props),
             ...(input.body !== undefined ? { body: input.body } : {}),
             actor,
+            processRunId: ctx.runId,
           });
           return {
             output: { id: created.row.id, baseId: input.baseId, tableId: table.id },

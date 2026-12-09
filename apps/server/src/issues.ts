@@ -35,6 +35,7 @@ const {
   members,
   agents,
   files,
+  processRuns,
 } = schema;
 export type IssueRow = typeof issues.$inferSelect;
 type ColumnRow = typeof boardColumns.$inferSelect;
@@ -822,8 +823,8 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
 /**
  * `createIssue` inside the caller's transaction (a process step's, which commits with its effect key). `afterCommit`
  * notifies, publishes, indexes and tells the routines: run it once the transaction committed, never after a rollback.
- * `processRunId` marks an issue a process wrote: its `issue.created` fires no routine, so a routine that starts the
- * process again can't feed itself.
+ * `processRunId` marks an issue a process wrote: when a routine started that run, its `issue.created` fires no
+ * routine, so a routine that starts the process again can't feed itself.
  */
 export async function createIssueTx(
   deps: AppDeps,
@@ -926,11 +927,21 @@ const createdPayload = z.object({
 
 /**
  * Tells the routines subscribed to `issue.created`, from the event the creation committed. Only an issue a
- * person opened fires: one an agent or a process step opened doesn't (an agent or a process that opens issues from
- * a routine would feed itself forever). The issue's id is the routine event's id, so a routine runs once per issue however many times the
+ * person opened fires: one an agent opened doesn't, nor one a process run a routine started (an agent or a process
+ * that opens issues from a routine would feed itself forever), as `routineMade` rules for every other event. A
+ * process run a person started fires like the person. The issue's id is the routine event's id, so a routine runs once per issue however many times the
  * event is delivered. The issue's channel keeps a private one's text among the people who read it
  * (`fireRoutineEvent`). The facts are what a trigger's filter looks at: who opened it, its labels and its text.
  */
+/** Whether a routine started the process run (its issues fire no routine). */
+async function routineStarted(db: Db, workspaceId: string, processRunId: string): Promise<boolean> {
+  const [run] = await db
+    .select({ routineId: processRuns.routineId })
+    .from(processRuns)
+    .where(and(eq(processRuns.workspaceId, workspaceId), eq(processRuns.id, processRunId)));
+  return !!run?.routineId;
+}
+
 export function issueRoutines(deps: AppDeps): Subscriber {
   return {
     name: "routines.issue_created",
@@ -939,7 +950,8 @@ export function issueRoutines(deps: AppDeps): Subscriber {
       const by = event.actor;
       if (by?.type !== "person" || !event.subjectId) return;
       const issue = createdPayload.parse(event.payload);
-      if (issue.processRunId) return;
+      if (issue.processRunId && (await routineStarted(deps.db, event.workspaceId, issue.processRunId)))
+        return;
       await fireRoutineEvent(deps, {
         workspaceId: event.workspaceId,
         event: "issue.created",

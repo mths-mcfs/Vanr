@@ -2,7 +2,7 @@
 // source is JavaScript, run in a fresh QuickJS sandbox (runtime/code-mode) with no tools: `call` fails, so the code
 // reaches nothing outside its own data. It reads `input` and `steps` (the run's input and the outputs of the steps
 // its context names) and returns the step's output, one JSON object. Time, memory and the output's size are capped.
-import { CodeRunAdmission, QuickJsSandbox } from "../runtime/code-mode/quickjs-sandbox";
+import { CodeRunAdmission, MAX_START_BYTES, QuickJsSandbox } from "../runtime/code-mode/quickjs-sandbox";
 import type { CodeExecutor, StepContext, StepResult } from "./motor";
 import { StepError } from "./motor";
 import { evaluateTemplate, MAX_STEP_OUTPUT_BYTES, TemplateError } from "./simulate";
@@ -13,6 +13,9 @@ export const CODE_TIMEOUT_MS = 10_000;
 export const CODE_MEMORY_BYTES = 32 * 1024 * 1024;
 /** The most the data the code reads (`input` and `steps`) may weigh as JSON. */
 export const CODE_DATA_MAX_BYTES = 256 * 1024;
+
+/** What the sandbox's start message carries besides the script (its type, limits, time and the engine's path). */
+const START_FRAME_OVERHEAD_BYTES = 8 * 1024;
 
 /** A JSON object: the template the motor ran before this executor existed. */
 function templateOf(source: string): boolean {
@@ -64,6 +67,13 @@ export function quickJsCodeExecutor(
       // The data is a literal of the script; the step's code runs in a block of its own, so it may name its own
       // `input` or `steps` too.
       const script = `const { input, steps } = ${data};\n{\n${ctx.source}\n}`;
+      // The sandbox sends the script as JSON again: quotes and backslashes in the data double once more there. Past
+      // its start message's cap the child would be killed, so the step fails here, before any process starts.
+      if (Buffer.byteLength(JSON.stringify(script)) + START_FRAME_OVERHEAD_BYTES > MAX_START_BYTES)
+        throw new StepError(
+          "process.code_data_too_large",
+          "The code's input and steps are too large for the sandbox once escaped",
+        );
       const outcome = await sandbox.run(script, {
         runId: `${ctx.runId}:${ctx.stepId}`,
         timeoutMs,
