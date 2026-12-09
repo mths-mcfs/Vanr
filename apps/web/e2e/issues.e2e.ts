@@ -2,8 +2,9 @@
 // criteria, drags its card from "To do" to "In progress" with the mouse, carries it on to "In review"
 // from the keyboard, and opens it to meet a criterion and comment. Each move is still there after a
 // reload, and a second member opening the board sees the card where the owner left it. Then the agent's
-// side: the owner peeks at a card from the keyboard, saves a view whose filter is an OR, and delegates an
-// issue to an agent, whose session moves from working to done on the issue's page.
+// side: the owner peeks at a card from the keyboard, saves a view whose filter is an OR from the one menu
+// that narrows the issues, and delegates an issue to an agent, whose session moves from working to done on
+// the issue's page. The board is the list's other view, opened by its address.
 import { expect, test } from "./fixtures.ts";
 import { card, lane, principalAgent } from "./helpers.ts";
 
@@ -22,7 +23,7 @@ test.describe("the issues board", () => {
     const member = await seedUser({ joins: { by: owner } });
     const title = "Recalibrate the folding machine";
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}/issues`);
+    await page.goto(`/workspace/${owner.workspace.id}/issues?view=board`);
 
     // An empty board says what belongs there; the new issue's list lines become its criteria.
     await expect(page.getByText(t("work", "tracker.empty.title"))).toBeVisible();
@@ -123,7 +124,7 @@ test.describe("the issues board", () => {
     });
     try {
       const theirs = await other.newPage();
-      await theirs.goto(`/workspace/${owner.workspace.id}/issues`);
+      await theirs.goto(`/workspace/${owner.workspace.id}/issues?view=board`);
       const column = lane(theirs, t, "reviewing");
       await expect(card(column, title)).toBeVisible();
       await expect(
@@ -155,7 +156,7 @@ test.describe("the issues board", () => {
       expect((await api.post(`${base}/issues`, { data })).ok()).toBe(true);
 
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}/issues`);
+    await page.goto(`/workspace/${owner.workspace.id}/issues?view=board`);
     const todo = lane(page, t, "todo");
     await expect(card(todo, "Clean the rollers")).toBeVisible();
 
@@ -174,9 +175,11 @@ test.describe("the issues board", () => {
     await page.keyboard.press("Escape");
 
     // A view whose filter is an OR: high priority, or a title with "toner".
-    await page.getByRole("button", { name: t("work", "filter.title"), exact: true }).click();
+    await page.getByRole("button", { name: t("work", "views.all"), exact: true }).click();
+    await page.getByRole("menuitem", { name: t("work", "filter.edit") }).click();
     const builder = page.getByRole("dialog", { name: t("work", "filter.title") });
-    await builder.getByRole("button", { name: t("work", "filter.match.any") }).click();
+    await builder.getByRole("combobox", { name: t("work", "filter.match") }).click();
+    await page.getByRole("option", { name: t("work", "filter.match.any"), exact: true }).click();
     await builder.getByRole("button", { name: t("work", "filter.addRule") }).click();
     await builder.getByRole("combobox", { name: t("work", "filter.key") }).click();
     await page.getByRole("option", { name: t("work", "filter.keys.priority"), exact: true }).click();

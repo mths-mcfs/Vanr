@@ -281,7 +281,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
 
     // An issue on the board, and an event on the calendar, both where the member looks for them.
     const issue = "Replace the kiln shelf";
-    await page.goto(`${home}/issues`);
+    await page.goto(`${home}/issues?view=board`);
     await page
       .getByRole("button", { name: t("work", "tracker.new") })
       .first()
@@ -291,8 +291,11 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await write.getByRole("textbox", { name: t("work", "new.description") }).fill("The shelf cracked.");
     await write.getByRole("button", { name: t("work", "new.submit") }).click();
     await expect(card(lane(page, t, "todo"), issue)).toBeVisible();
+    // The member arrives on the list, where the issue is a row of the "To do" group.
     await openArea(theirs, t, "issues");
-    await expect(card(lane(theirs, t, "todo"), issue)).toBeVisible();
+    await expect(
+      theirs.getByRole("list", { name: t("work", "stage.todo") }).getByRole("link", { name: issue }),
+    ).toBeVisible();
 
     const event = "Clay delivery";
     // The form dates the event from the moment it opens, so the day is read then.

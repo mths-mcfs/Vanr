@@ -1,31 +1,22 @@
 // The board: one column per board column, its cards in board order. A card moves by dragging it, or
 // from the keyboard with its move button: Space picks it up, the arrows carry it across columns and
 // up or down, Space drops it and Escape puts it back. Each step is announced. The card is drawn where
-// it is going while it is carried, so what is seen is what will be saved. A card shows who owns it, the
-// agent it is delegated to and that agent's session; a column can have an agent that takes every issue
-// moved into it (an admin sets it).
+// it is going while it is carried, so what is seen is what will be saved. A card shows who owns it, whether
+// the Principal Agent works on it and that session's state, in quiet words; a column can hand every issue
+// moved into it to the agent (an admin turns it on).
 import { useApiMutation } from "@vanr/client/react";
 import type { Issue, IssueColumn } from "@vanr/contract";
-import {
-  Chip,
-  Menu,
-  MenuContent,
-  MenuLabel,
-  MenuRadioGroup,
-  MenuRadioItem,
-  MenuTrigger,
-  StatusBadge,
-} from "@vanr/ui";
+import { GroupLabel, Menu, MenuContent, MenuItem, MenuLabel, MenuTrigger } from "@vanr/ui";
 import { Bot, GripVertical, Lock, PanelRight } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { isBlocked } from "./filter.ts";
-import { SESSION_STATUS, sessionOpen } from "./rules.ts";
+import type { Principal } from "./NewIssue.tsx";
+import { sessionOpen } from "./rules.ts";
 import {
   type Actors,
   CriteriaMark,
-  NOBODY,
   PriorityMark,
   positionBetween,
   StageDot,
@@ -34,15 +25,17 @@ import {
   useOutcome,
 } from "./shared.tsx";
 
-/** The column's agent: shown to everyone, set by an admin among the agents they may talk to. */
+/** Whether the column hands the issues moved into it to the agent: shown to everyone, turned on by an admin. */
 function ColumnAgent({
   workspaceId,
   column,
   actors,
+  principal,
 }: {
   workspaceId: string;
   column: IssueColumn;
   actors: Actors;
+  principal: Principal | null;
 }) {
   const t = useMessages("work");
   const outcome = useOutcome();
@@ -53,12 +46,14 @@ function ColumnAgent({
     onError: (error) => outcome.failed(error),
   });
   const name = column.agentId === null ? null : actors.name({ type: "agent", id: column.agentId });
-  if (!admin)
+  // Nothing to turn on: the person can't set the agent to work, and no agent takes this column's issues.
+  if (!admin || (name === null && principal === null))
     return name === null ? null : (
       <span className="work-lane__agent" title={t("board.columnAgent")}>
         <Bot size={14} aria-hidden="true" /> {name}
       </span>
     );
+  const agentId = column.agentId ?? principal?.id ?? null;
   return (
     <Menu>
       <MenuTrigger asChild>
@@ -72,23 +67,19 @@ function ColumnAgent({
       </MenuTrigger>
       <MenuContent>
         <MenuLabel>{t("board.columnAgent")}</MenuLabel>
-        <MenuRadioGroup
-          value={column.agentId ?? NOBODY}
-          onValueChange={(value) =>
+        <MenuItem
+          onSelect={() =>
             set.mutate({
               workspaceId,
               issueColumnId: column.id,
-              body: { agentId: value === NOBODY ? null : value },
+              body: { agentId: column.agentId === null ? agentId : null },
             })
           }
         >
-          <MenuRadioItem value={NOBODY}>{t("issue.noAgent")}</MenuRadioItem>
-          {actors.reachable.map((agent) => (
-            <MenuRadioItem key={agent.id} value={agent.id}>
-              {agent.name}
-            </MenuRadioItem>
-          ))}
-        </MenuRadioGroup>
+          {name === null
+            ? t("board.columnAgentOn", { agent: principal?.name ?? "" })
+            : t("board.columnAgentOff", { agent: name })}
+        </MenuItem>
       </MenuContent>
     </Menu>
   );
@@ -119,6 +110,7 @@ export function Board({
   columns,
   issues,
   actors,
+  principal,
   selected,
   onSelect,
   onPeek,
@@ -128,6 +120,8 @@ export function Board({
   columns: IssueColumn[];
   issues: Issue[];
   actors: Actors;
+  /** The one agent an issue is handed to, when the person may set it to work. */
+  principal: Principal | null;
   /** The card the keyboard selected (j/k). */
   selected: string | null;
   onSelect: (issueId: string) => void;
@@ -269,11 +263,11 @@ export function Board({
           >
             <header className="work-lane__head">
               <StageDot stage={column.stage} />
-              <h2 className="work-lane__name">{name}</h2>
-              <ColumnAgent workspaceId={workspaceId} column={column} actors={actors} />
-              <span className="work-lane__count" aria-hidden="true">
+              <GroupLabel className="work-lane__name">{name}</GroupLabel>
+              <GroupLabel as="p" className="work-lane__count" aria-hidden="true">
                 {cards.length}
-              </span>
+              </GroupLabel>
+              <ColumnAgent workspaceId={workspaceId} column={column} actors={actors} principal={principal} />
             </header>
             {cards.length === 0 ? (
               <p className="work-lane__empty">{t("board.emptyColumn")}</p>
@@ -353,25 +347,28 @@ export function Board({
                           </span>
                         )}
                         {isBlocked(issue) && (
-                          <Chip icon={<Lock size={12} aria-hidden="true" />}>{t("board.blocked")}</Chip>
+                          <span className="work-card__note">
+                            <Lock size={12} aria-hidden="true" /> {t("board.blocked")}
+                          </span>
                         )}
-                        {issue.triage?.state === "pending" && <Chip>{t("triage.chip")}</Chip>}
+                        {issue.triage?.state === "pending" && (
+                          <span className="work-card__note">{t("triage.chip")}</span>
+                        )}
                         {issue.assignee !== null && (
                           <span className="work-card__who">{actors.name(issue.assignee)}</span>
                         )}
                         {issue.delegate !== null && (
                           <span className="work-card__agent">
                             <Bot size={12} aria-hidden="true" /> {actors.name(issue.delegate)}
+                            {issue.session !== null && sessionOpen(issue.session.state) && (
+                              <span className="work-card__state">
+                                {t(`session.state.${issue.session.state}`)}
+                              </span>
+                            )}
+                            {issue.session === null && issue.work?.state === "blocked" && (
+                              <span className="work-card__state">{t("tracker.agentBlocked")}</span>
+                            )}
                           </span>
-                        )}
-                        {issue.session !== null && sessionOpen(issue.session.state) && (
-                          <StatusBadge
-                            status={SESSION_STATUS[issue.session.state]}
-                            label={t(`session.state.${issue.session.state}`)}
-                          />
-                        )}
-                        {issue.session === null && issue.work?.state === "blocked" && (
-                          <StatusBadge status="paused" label={t("tracker.agentBlocked")} />
                         )}
                       </div>
                     </li>

@@ -1,55 +1,64 @@
-// The workspace's issues, as a board by column (the first view), as a list, or as "My sessions" (the
-// agents' sessions of the issues the person delegated or owns). The search runs on the server; who the issue
-// is with, the canceled ones and the AND/OR filter of a saved view are applied here. A card moved on the board
-// shows in its new place at once and stays there if the server agrees; if not, it goes back and a toast says
-// so. Keyboard: c new, / search, j/k select, Enter open, Space peek, . commands, Esc close, ? the shortcuts.
+// The workspace's issues, as a list grouped by stage (the first view) or as a board by column: two views
+// of the same issues, switched by one compact control and kept in the address (`?view=board`). "My sessions"
+// (the agent's sessions of the issues the person delegated or owns) is a sub-view of its own
+// (`?show=sessions`), opened from the "more" menu. The search runs on the server; who the issue is with,
+// the canceled ones and the AND/OR filter of a saved view are applied here, from one menu. A card moved on
+// the board shows in its new place at once and stays there if the server agrees; if not, it goes back and a
+// toast says so. Keyboard: c new, / search, j/k select, Enter open, Space peek, . commands, Esc close, ? the
+// shortcuts.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Issue, IssueColumn, IssueFilter, IssuePatch } from "@vanr/contract";
+import type { Issue, IssueFilter, IssuePatch, IssueStage } from "@vanr/contract";
 import {
   Button,
-  Chip,
   Dialog,
   DialogContent,
   EmptyState,
-  Field,
+  Group,
   Input,
   Kbd,
-  StatusBadge,
-  Switch,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
+  Row,
+  Screen,
 } from "@vanr/ui";
-import { Keyboard, Plus, TerminalSquare } from "lucide-react";
+import { ArrowLeft, Columns3, Ellipsis, History, Keyboard, List, Plus, TerminalSquare } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AppLink, useGo, useRouteParams } from "../../../app/navigation.tsx";
+import { z } from "zod";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
-import { useMessages } from "../../../i18n/react.tsx";
+import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { Board, type Move } from "./Board.tsx";
 import { IssueCommands } from "./Commands.tsx";
 import { completeFilter, EMPTY_FILTER, matches } from "./filter.ts";
 import { IssueDetail } from "./Issue.tsx";
-import { NewIssueDialog } from "./NewIssue.tsx";
-import { SESSION_STATUS, sessionOpen, step } from "./rules.ts";
-import {
-  type Actors,
-  CriteriaMark,
-  ISSUES_REFRESH_MS,
-  PriorityMark,
-  SEARCH_MAX,
-  StageDot,
-  useActors,
-  useColumnName,
-  useMyId,
-  useOutcome,
-} from "./shared.tsx";
-import { ALL_ISSUES, ViewBar } from "./Views.tsx";
+import { NewIssueDialog, usePrincipal } from "./NewIssue.tsx";
+import { sessionOpen, step } from "./rules.ts";
+import { type Actors, ISSUES_REFRESH_MS, SEARCH_MAX, useActors, useMyId, useOutcome } from "./shared.tsx";
+import { ALL_ISSUES, type Owner, ViewMenu } from "./Views.tsx";
 
-const OWNERS = ["all", "agents", "people", "mine", "unassigned"] as const;
-type Owner = (typeof OWNERS)[number];
+/** The address's part of the screen: the view, and the sub-view open over it. */
+const IssuesSearch = z.object({
+  view: z.enum(["list", "board"]).catch("list"),
+  show: z.enum(["sessions"]).optional().catch(undefined),
+});
+type IssuesSearchValue = z.infer<typeof IssuesSearch>;
+const DEFAULT_SEARCH: IssuesSearchValue = { view: "list" };
+
+/** The list's groups, in reading order: what is moving first, what is finished last and folded. */
+const LIST_STAGES = [
+  "in_progress",
+  "reviewing",
+  "todo",
+  "done",
+  "canceled",
+] as const satisfies readonly IssueStage[];
+const FOLDED: ReadonlySet<IssueStage> = new Set(["done", "canceled"]);
+const newestFirst = (a: Issue, b: Issue) => b.number - a.number;
+
 /** The search waits for the typing to pause before it asks the server. */
 const SEARCH_PAUSE_MS = 250;
 
@@ -108,10 +117,15 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
   const outcome = useOutcome();
   const [text, setText] = useState("");
   const q = useSettled(text.trim(), SEARCH_PAUSE_MS);
-  const [view, setView] = useState<"board" | "list" | "sessions">("board");
+  const address = useSearch(IssuesSearch, DEFAULT_SEARCH);
+  const view = address.view;
+  const showsSessions = address.show === "sessions";
   const [filter, setFilter] = useState<IssueFilter>(EMPTY_FILTER);
-  // The saved view lives with its filter, here: the bar goes away on "My sessions" and comes back.
+  // The saved view lives with its filter, here: the menu goes away on "My sessions" and comes back.
   const [viewId, setViewId] = useState(ALL_ISSUES);
+  // The folded groups of the list (done, canceled) the person opened.
+  const [unfolded, setUnfolded] = useState<ReadonlySet<IssueStage>>(new Set());
+  const principal = usePrincipal(workspaceId);
   const [selected, setSelected] = useState<string | null>(null);
   const [peek, setPeek] = useState(false);
   const [help, setHelp] = useState(false);
@@ -187,7 +201,10 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
   useEffect(() => {
     if (selected === null) return;
     if (document.activeElement?.closest(`[data-issue="${selected}"]`)) return;
-    const link = document.querySelector<HTMLElement>(`[data-issue="${selected}"] a`);
+    // A board card holds its link; a list row is the link.
+    const link = document.querySelector<HTMLElement>(
+      `[data-issue="${selected}"] a, a[data-issue="${selected}"]`,
+    );
     link?.focus({ preventScroll: true });
     link?.scrollIntoView({ block: "nearest" });
   }, [selected]);
@@ -249,30 +266,34 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
   }
   const allColumns = columns.data ?? [];
   const stageOf = new Map(allColumns.map((column) => [column.id, column.stage]));
+  const stage = (issue: Issue): IssueStage => stageOf.get(issue.columnId) ?? issue.status;
   const shownColumns = allColumns.filter((column) => showCanceled || column.stage !== "canceled");
   const active = completeFilter(filter);
   const shown = placed.filter(
     (issue) =>
-      (showCanceled || stageOf.get(issue.columnId) !== "canceled") &&
-      keeps(owner, issue, me) &&
-      matches(issue, active),
+      (showCanceled || stage(issue) !== "canceled") && keeps(owner, issue, me) && matches(issue, active),
   );
-  // The keyboard's order is the reading one: column by column on the board, top to bottom.
-  const order =
-    view === "board"
+  // The list's groups, each newest first; a folded one shows none of its issues until it is opened.
+  const groups = LIST_STAGES.map((each) => ({
+    stage: each,
+    issues: shown.filter((issue) => stage(issue) === each).sort(newestFirst),
+    folded: FOLDED.has(each) && !unfolded.has(each),
+  })).filter((group) => group.issues.length > 0);
+  // The keyboard's order is the reading one: column by column on the board, group by group in the list.
+  const order = showsSessions
+    ? []
+    : view === "board"
       ? shownColumns.flatMap((column) =>
           shown
             .filter((issue) => issue.columnId === column.id)
             .sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number),
         )
-      : view === "list"
-        ? [...shown].sort((a, b) => b.number - a.number)
-        : [];
+      : groups.flatMap((group) => (group.folded ? [] : group.issues));
   const current = placed.find((issue) => issue.id === selected) ?? null;
   keys.current = {
     ids: order.map((issue) => issue.id),
     selected,
-    current,
+    current: showsSessions ? null : current,
     peek,
     busy: creating || help || commanding,
   };
@@ -283,138 +304,173 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
     setMoves((current) => new Map(current).set(issue.id, to));
     update.mutate({ workspaceId, issueId: issue.id, body: to });
   };
+  const patch = (issue: Issue, body: IssuePatch) => patchOne.mutate({ workspaceId, issueId: issue.id, body });
+  const show = (next: { view?: "list" | "board"; show?: "sessions" }) =>
+    void go(
+      "issues",
+      { workspaceId },
+      { search: { view: (next.view ?? view) === "board" ? "board" : undefined, show: next.show } },
+    );
+  const fold = (each: IssueStage, open: boolean) =>
+    setUnfolded((current) => {
+      const next = new Set(current);
+      if (open) next.add(each);
+      else next.delete(each);
+      return next;
+    });
 
   const add = (
     <Button variant="primary" icon={<Plus size={16} />} onClick={() => setCreating(true)}>
       {t("tracker.new")}
     </Button>
   );
-
-  const patch = (issue: Issue, body: IssuePatch) => patchOne.mutate({ workspaceId, issueId: issue.id, body });
+  const peeking = peek && current !== null && !showsSessions;
 
   return (
-    <div className="page page--wide work">
-      <header className="work__head">
-        <div>
-          <h1 className="page__title">{shell("route.issues")}</h1>
-          {!nothingYet && <p className="page__muted">{t("tracker.count", { count: placed.length })}</p>}
-        </div>
-        <div className="work-actions">
-          <Button
-            variant="ghost"
-            icon={<Keyboard size={16} />}
-            aria-label={t("shortcuts.title")}
-            onClick={() => setHelp(true)}
-          />
-          {add}
-        </div>
-      </header>
-      {nothingYet ? (
-        <EmptyState
-          className="page__narrow"
-          title={t("tracker.empty.title")}
-          description={t("tracker.empty.body")}
-          action={add}
-        />
+    <Screen
+      width={view === "board" && !showsSessions ? "full" : peeking ? "wide" : "default"}
+      className="work"
+    >
+      {/* The screen's name, for assistive tech: the place is already named by the shell, so it shows no title. */}
+      <h1 className="vr-visually-hidden">{shell("route.issues")}</h1>
+      {showsSessions ? (
+        <MySessions workspaceId={workspaceId} actors={actors} onBack={() => show({})} />
       ) : (
-        <Tabs
-          value={view}
-          onValueChange={(value) => setView(value === "list" || value === "sessions" ? value : "board")}
-        >
-          <div className="work__tools">
-            <Field label={t("tracker.search")} className="work__search">
+        <>
+          <div className="work-bar">
+            {!nothingYet && (
               <Input
                 ref={search}
                 type="search"
+                className="work-bar__search"
+                aria-label={t("tracker.search")}
                 value={text}
                 maxLength={SEARCH_MAX}
                 placeholder={t("tracker.searchHint")}
                 onChange={(event) => setText(event.target.value)}
               />
-            </Field>
-            <TabsList aria-label={t("tracker.views")}>
-              <TabsTrigger value="board">{t("tracker.view.board")}</TabsTrigger>
-              <TabsTrigger value="list">{t("tracker.view.list")}</TabsTrigger>
-              <TabsTrigger value="sessions">{t("tracker.view.sessions")}</TabsTrigger>
-            </TabsList>
-          </div>
-          {view !== "sessions" && (
-            <div className="work__filters">
-              <fieldset className="work__chips">
-                <legend className="vr-visually-hidden">{t("tracker.owner")}</legend>
-                {OWNERS.map((each) => (
-                  <Chip key={each} selected={owner === each} onSelectedChange={() => setOwner(each)}>
-                    {t(`tracker.owner.${each}`)}
-                  </Chip>
-                ))}
-              </fieldset>
-              <ViewBar
-                workspaceId={workspaceId}
-                viewId={viewId}
-                onView={setViewId}
-                filter={filter}
-                onFilter={setFilter}
-                ctx={{ fields: fields.data ?? [], columns: allColumns, actors }}
-              />
-              {/* Always in the bar (disabled with nothing selected), so selecting a card doesn't push the
-                  board down under the pointer. */}
-              <Button
-                variant="secondary"
-                icon={<TerminalSquare size={16} />}
-                disabled={current === null}
-                onClick={() => setCommanding(true)}
-              >
-                {t("commands.button")}
-              </Button>
-              <Switch
-                label={t("tracker.showCanceled")}
-                checked={showCanceled}
-                onCheckedChange={setShowCanceled}
-              />
-            </div>
-          )}
-          <div className={peek && current !== null ? "work-split is-peeking" : "work-split"}>
-            <div className="work-split__main">
-              <TabsContent value="board">
-                <Board
-                  workspaceId={workspaceId}
-                  columns={shownColumns}
-                  issues={shown}
-                  actors={actors}
-                  selected={selected}
-                  onSelect={setSelected}
-                  onPeek={(issue) => {
-                    setSelected(issue.id);
-                    setPeek(true);
-                  }}
-                  onMove={move}
-                />
-              </TabsContent>
-              <TabsContent value="list">
-                {shown.length === 0 ? (
-                  <EmptyState title={t("tracker.none.title")} description={t("tracker.none.body")} />
-                ) : (
-                  <IssueTable
+            )}
+            <div className="work-bar__end">
+              {!nothingYet && (
+                <>
+                  <ViewMenu
                     workspaceId={workspaceId}
+                    viewId={viewId}
+                    onView={setViewId}
+                    filter={filter}
+                    onFilter={setFilter}
+                    owner={owner}
+                    onOwner={setOwner}
+                    showCanceled={showCanceled}
+                    onShowCanceled={setShowCanceled}
+                    ctx={{ fields: fields.data ?? [], columns: allColumns, actors }}
+                  />
+                  <fieldset className="work-switch">
+                    <legend className="vr-visually-hidden">{t("tracker.views")}</legend>
+                    {(["list", "board"] as const).map((each) => (
+                      <Button
+                        key={each}
+                        variant="ghost"
+                        size="sm"
+                        icon={each === "list" ? <List size={16} /> : <Columns3 size={16} />}
+                        aria-label={t(`tracker.view.${each}`)}
+                        aria-pressed={view === each}
+                        onClick={() => show({ view: each })}
+                      />
+                    ))}
+                  </fieldset>
+                </>
+              )}
+              <Menu>
+                <MenuTrigger asChild>
+                  <Button variant="ghost" icon={<Ellipsis size={16} />} aria-label={t("tracker.more")} />
+                </MenuTrigger>
+                <MenuContent align="end">
+                  <MenuItem icon={<History size={16} />} onSelect={() => show({ show: "sessions" })}>
+                    {t("tracker.view.sessions")}
+                  </MenuItem>
+                  <MenuItem
+                    icon={<TerminalSquare size={16} />}
+                    shortcut="."
+                    disabled={current === null}
+                    onSelect={() => setCommanding(true)}
+                  >
+                    {current === null
+                      ? t("commands.button")
+                      : t("commands.title", { number: current.number })}
+                  </MenuItem>
+                  <MenuItem icon={<Keyboard size={16} />} shortcut="?" onSelect={() => setHelp(true)}>
+                    {t("shortcuts.title")}
+                  </MenuItem>
+                </MenuContent>
+              </Menu>
+              {add}
+            </div>
+          </div>
+          {nothingYet ? (
+            <EmptyState title={t("tracker.empty.title")} description={t("tracker.empty.body")} />
+          ) : (
+            <div className={peeking ? "work-split is-peeking" : "work-split"}>
+              <div className="work-split__main">
+                {view === "board" ? (
+                  <Board
+                    workspaceId={workspaceId}
+                    columns={shownColumns}
                     issues={shown}
-                    columns={allColumns}
                     actors={actors}
+                    principal={principal}
                     selected={selected}
                     onSelect={setSelected}
+                    onPeek={(issue) => {
+                      setSelected(issue.id);
+                      setPeek(true);
+                    }}
+                    onMove={move}
                   />
+                ) : shown.length === 0 ? (
+                  <EmptyState title={t("tracker.none.title")} description={t("tracker.none.body")} />
+                ) : (
+                  groups.map((group) => (
+                    <Group key={group.stage} label={t(`stage.${group.stage}`)} list>
+                      {group.folded ? (
+                        <Row
+                          kind="property"
+                          title={t("list.unfold", { count: group.issues.length })}
+                          onClick={() => fold(group.stage, true)}
+                        />
+                      ) : (
+                        <>
+                          {group.issues.map((issue) => (
+                            <IssueRow
+                              key={issue.id}
+                              workspaceId={workspaceId}
+                              issue={issue}
+                              actors={actors}
+                              selected={selected === issue.id}
+                              onSelect={() => setSelected(issue.id)}
+                            />
+                          ))}
+                          {FOLDED.has(group.stage) && (
+                            <Row
+                              kind="property"
+                              title={t("list.fold")}
+                              onClick={() => fold(group.stage, false)}
+                            />
+                          )}
+                        </>
+                      )}
+                    </Group>
+                  ))
                 )}
-              </TabsContent>
-              <TabsContent value="sessions">
-                <MySessions workspaceId={workspaceId} actors={actors} />
-              </TabsContent>
+              </div>
+              {peeking && (
+                <aside className="work-peek" aria-label={t("peek.label")}>
+                  <Peek workspaceId={workspaceId} number={current.number} onClose={() => setPeek(false)} />
+                </aside>
+              )}
             </div>
-            {peek && current !== null && view !== "sessions" && (
-              <aside className="work-peek" aria-label={t("peek.label")}>
-                <Peek workspaceId={workspaceId} number={current.number} onClose={() => setPeek(false)} />
-              </aside>
-            )}
-          </div>
-        </Tabs>
+          )}
+        </>
       )}
       {creating && (
         <NewIssueDialog
@@ -430,6 +486,7 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
           link={`${location.origin}/workspace/${workspaceId}/issues/${current.number}`}
           columns={allColumns}
           actors={actors}
+          principal={principal}
           onPatch={(body) => patch(current, body)}
           onOpen={() => void go("issue", { workspaceId, issueSeq: String(current.number) })}
           onPeek={() => setPeek(true)}
@@ -452,11 +509,68 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
           </DialogContent>
         </Dialog>
       )}
-    </div>
+    </Screen>
   );
 }
 
-/** The issue in the board's peek, read fresh by its number. */
+/** One issue of the list: its number and title, who it is with, and a quiet due date or priority. */
+function IssueRow({
+  workspaceId,
+  issue,
+  actors,
+  selected,
+  onSelect,
+}: {
+  workspaceId: string;
+  issue: Issue;
+  actors: Actors;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const t = useMessages("work");
+  const { locale } = useLocale();
+  const agent = issue.delegate === null ? null : actors.name(issue.delegate);
+  const working = issue.session !== null ? sessionOpen(issue.session.state) : issue.work?.state === "working";
+  const withWhom = [
+    issue.assignee === null ? null : actors.name(issue.assignee),
+    agent === null ? null : working ? t("list.agentWorking", { agent }) : agent,
+  ].filter((each) => each !== null);
+  // A due date is a calendar day: read in the person's own day, never shifted by their time zone.
+  const due =
+    issue.dueDate === null
+      ? null
+      : new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" }).format(
+          new Date(`${issue.dueDate.slice(0, 10)}T12:00:00`),
+        );
+  return (
+    <Row
+      title={
+        <>
+          <span className="work-row__number">#{issue.number}</span> {issue.title}
+        </>
+      }
+      detail={withWhom.length === 0 ? t("nobody") : withWhom.join(" · ")}
+      value={
+        due !== null
+          ? t("list.due", { date: due })
+          : issue.priority === "none"
+            ? undefined
+            : t(`priority.${issue.priority}`)
+      }
+      className={selected ? "work-row is-selected" : "work-row"}
+      link={
+        <AppLink
+          route="issue"
+          params={{ workspaceId, issueSeq: String(issue.number) }}
+          data-issue={issue.id}
+          onFocus={onSelect}
+        />
+      }
+    />
+  );
+}
+
+/** The issue in the peek, read fresh by its number. */
 function Peek({
   workspaceId,
   number,
@@ -477,8 +591,16 @@ function Peek({
   );
 }
 
-/** "My sessions": the open ones on top, the ended ones after. */
-function MySessions({ workspaceId, actors }: { workspaceId: string; actors: Actors }) {
+/** "My sessions": the open ones on top, the ended ones after, each a row that opens its issue. */
+function MySessions({
+  workspaceId,
+  actors,
+  onBack,
+}: {
+  workspaceId: string;
+  actors: Actors;
+  onBack: () => void;
+}) {
   const t = useMessages("work");
   const ago = useRelativeTime();
   const sessions = useApiQuery(
@@ -486,130 +608,60 @@ function MySessions({ workspaceId, actors }: { workspaceId: string; actors: Acto
     { workspaceId },
     { refetchInterval: ISSUES_REFRESH_MS },
   );
+  const back = (
+    <Button variant="ghost" size="sm" icon={<ArrowLeft size={16} />} className="work-back" onClick={onBack}>
+      {t("views.all")}
+    </Button>
+  );
   if (sessions.isPending) return <PartLoading />;
   if (sessions.isError && sessions.data === undefined)
     return (
-      <PartError
-        title={t("sessions.failed")}
-        error={sessions.error}
-        onRetry={() => void sessions.refetch()}
-      />
+      <>
+        {back}
+        <PartError
+          title={t("sessions.failed")}
+          error={sessions.error}
+          onRetry={() => void sessions.refetch()}
+        />
+      </>
     );
   if (sessions.data.length === 0)
-    return <EmptyState title={t("sessions.empty.title")} description={t("sessions.empty.body")} />;
+    return (
+      <>
+        {back}
+        <EmptyState title={t("sessions.empty.title")} description={t("sessions.empty.body")} />
+      </>
+    );
   const groups = [
     ["open", sessions.data.filter((session) => sessionOpen(session.state))],
     ["ended", sessions.data.filter((session) => !sessionOpen(session.state))],
   ] as const;
   return (
-    <div className="work-sessions">
+    <>
+      {back}
       {groups.map(([key, list]) =>
         list.length === 0 ? null : (
-          <section key={key} aria-label={t(`sessions.${key}`)}>
-            <h2 className="page__heading">{t(`sessions.${key}`)}</h2>
-            <ul className="work-sessions__list">
-              {list.map((session) => (
-                <li key={session.id}>
-                  <AppLink
-                    className="work-table__title"
-                    route="issue"
-                    params={{ workspaceId, issueSeq: String(session.issueNumber) }}
-                  >
-                    <span className="work-issue__number">#{session.issueNumber}</span> {session.issueTitle}
-                  </AppLink>
-                  <StatusBadge
-                    status={SESSION_STATUS[session.state]}
-                    label={t(`session.state.${session.state}`)}
-                  />
-                  <span className="page__muted">{actors.name({ type: "agent", id: session.agentId })}</span>
-                  <span className="page__muted">{ago(session.lastActivityAt)}</span>
-                </li>
-              ))}
-            </ul>
-          </section>
+          <Group key={key} label={t(`sessions.${key}`)}>
+            {list.map((session) => (
+              <Row
+                key={session.id}
+                title={
+                  <>
+                    <span className="work-row__number">#{session.issueNumber}</span> {session.issueTitle}
+                  </>
+                }
+                detail={`${actors.name({ type: "agent", id: session.agentId })} · ${t(
+                  `session.state.${session.state}`,
+                )}`}
+                value={ago(session.lastActivityAt)}
+                link={
+                  <AppLink route="issue" params={{ workspaceId, issueSeq: String(session.issueNumber) }} />
+                }
+              />
+            ))}
+          </Group>
         ),
       )}
-    </div>
-  );
-}
-
-function IssueTable({
-  workspaceId,
-  issues,
-  columns,
-  actors,
-  selected,
-  onSelect,
-}: {
-  workspaceId: string;
-  issues: Issue[];
-  columns: IssueColumn[];
-  actors: Actors;
-  selected: string | null;
-  onSelect: (issueId: string) => void;
-}) {
-  const t = useMessages("work");
-  const columnName = useColumnName();
-  const byId = new Map(columns.map((column) => [column.id, column]));
-  const sorted = [...issues].sort((a, b) => b.number - a.number);
-  return (
-    <div className="work-table">
-      <table aria-label={t("tracker.list.label")}>
-        <thead>
-          <tr>
-            <th scope="col">{t("tracker.list.number")}</th>
-            <th scope="col">{t("tracker.list.title")}</th>
-            <th scope="col">{t("tracker.list.stage")}</th>
-            <th scope="col">{t("tracker.list.assignee")}</th>
-            <th scope="col">{t("tracker.list.delegate")}</th>
-            <th scope="col">{t("tracker.list.priority")}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {sorted.map((issue) => {
-            const column = byId.get(issue.columnId);
-            return (
-              <tr
-                key={issue.id}
-                data-issue={issue.id}
-                aria-selected={selected === issue.id}
-                onFocus={() => onSelect(issue.id)}
-              >
-                <td className="work-table__number">#{issue.number}</td>
-                <td>
-                  <AppLink
-                    className="work-table__title"
-                    route="issue"
-                    params={{ workspaceId, issueSeq: String(issue.number) }}
-                  >
-                    {issue.title}
-                  </AppLink>
-                  <span className="work-table__marks">
-                    <CriteriaMark criteria={issue.criteria} />
-                    {issue.work?.state === "working" && (
-                      <StatusBadge status="running" label={t("tracker.agentWorking")} />
-                    )}
-                  </span>
-                </td>
-                <td>
-                  <span className="work-table__stage">
-                    <StageDot stage={issue.status} />
-                    {column === undefined ? t(`stage.${issue.status}`) : columnName(column)}
-                  </span>
-                </td>
-                <td>{issue.assignee === null ? t("nobody") : actors.name(issue.assignee)}</td>
-                <td>{issue.delegate === null ? t("issue.noAgent") : actors.name(issue.delegate)}</td>
-                <td>
-                  <span className="work-table__priority">
-                    <PriorityMark priority={issue.priority} />
-                    {t(`priority.${issue.priority}`)}
-                  </span>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
+    </>
   );
 }
