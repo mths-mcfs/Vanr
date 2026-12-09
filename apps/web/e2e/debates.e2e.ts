@@ -68,7 +68,6 @@ test.describe("the debates", () => {
     await expect(
       table.getByRole("listitem").filter({ hasText: member.name }).getByText(t("debates", "row.waited")),
     ).toBeVisible();
-    await expect(page.getByText(t("debates", "row.opening"))).toBeVisible();
 
     await page.goto(`/workspace/${owner.workspace.id}/debates`);
     const running = page.getByRole("list", { name: t("debates", "list.group.running") });

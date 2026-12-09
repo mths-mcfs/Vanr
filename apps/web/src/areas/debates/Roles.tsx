@@ -137,7 +137,7 @@ export function PeopleVote({ workspaceId, debate }: { workspaceId: string; debat
       },
     );
   const content = (
-    <Group label={t("vote.title")}>
+    <Group list={false} label={t("vote.title")}>
       {seated && <TextRow tone="muted">{t("vote.body")}</TextRow>}
       {debate.peopleMajority !== null && (
         <Row kind="property" title={t("vote.people")} value={majorityText(debate.peopleMajority)} />

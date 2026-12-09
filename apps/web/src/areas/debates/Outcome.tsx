@@ -81,7 +81,7 @@ function OutcomeGroups({ workspaceId, debate, directory, steers }: Props) {
   );
   return (
     <>
-      <Group label={t("out.title")}>
+      <Group list={false} label={t("out.title")}>
         {synthesis !== null && s !== undefined && (
           <>
             {synthesis.fallback === "budget" && <TextRow tone="muted">{t("out.fallback")}</TextRow>}

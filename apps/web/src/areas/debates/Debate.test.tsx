@@ -223,7 +223,8 @@ describe("an action starts once, however fast the clicks", () => {
       fireEvent.click(button);
     });
     late.release();
-    await waitFor(() => expect(steps.queryByRole("button", { name: /into issues?/ }) === null).toBe(true));
+    // Every step is made: the steps' group, and its button, leave the page.
+    await waitFor(() => expect(button.isConnected).toBe(false));
     expect(callsOf(app, "createDebateIssue")).toBe(1);
     expect(app.server.debates.debates.find((row) => row.id === "deb_logo")?.issues.length).toBe(2);
   });
@@ -250,9 +251,7 @@ describe("an action starts once, however fast the clicks", () => {
       fireEvent.click(button);
     });
     late.release();
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: /into (issues|an issue)/ }) === null).toBe(true),
-    );
+    await waitFor(() => expect(button.isConnected).toBe(false));
     expect(callsOf(app, "createDebateIssue")).toBe(1);
     expect(logo.issues.length).toBe(2);
   });
@@ -261,7 +260,7 @@ describe("an action starts once, however fast the clicks", () => {
     const server = newServer();
     const logo = server.debates.debates.find((row) => row.id === "deb_logo");
     if (logo?.synthesis == null) throw new Error("the seed has no logo synthesis");
-    logo.steps.structured.items = Array.from({ length: 31 }, (_, n) => ({ title: `Step ${n + 1}` }));
+    logo.synthesis.structured.items = Array.from({ length: 31 }, (_, n) => ({ title: `Step ${n + 1}` }));
     // The second batch (the 31st step alone) fails once.
     server.force(
       "createDebateIssue",

@@ -68,7 +68,7 @@ describe("the debates", () => {
     // A participant's name finds the debates they sit at.
     await app.user.type(screen.getByRole("searchbox", { name: "Find a debate" }), "tally");
     await waitFor(() => expect(link("Which paper supplier do we keep?") === null).toBe(true));
-    expect(link("Should we switch to refillable ink?")).not.toBe(null);
+    expect(link("Should we switch to refillable ink?") !== null).toBe(true);
     expect(screen.queryByRole("list", { name: "Concluded" }) === null).toBe(true);
     await app.user.type(screen.getByRole("searchbox", { name: "Find a debate" }), "zzz");
     expect(await screen.findByText("Nothing matches. Clear the search or show all debates.")).toBeDefined();
@@ -78,8 +78,8 @@ describe("the debates", () => {
     await app.user.click(await screen.findByRole("menuitemradio", { name: "Only the ones I take part in" }));
     await waitFor(() => expect(app.address()).toContain("mine=1"));
     await waitFor(() => expect(link("Do we open on Saturdays?") === null).toBe(true));
-    expect(link("Which logo goes on the new sign?")).not.toBe(null);
-    expect(link("Which paper supplier do we keep?")).not.toBe(null);
+    expect(link("Which logo goes on the new sign?") !== null).toBe(true);
+    expect(link("Which paper supplier do we keep?") !== null).toBe(true);
   });
 
   test("a debate in a channel the person doesn't read is not there, nor counted", async () => {
