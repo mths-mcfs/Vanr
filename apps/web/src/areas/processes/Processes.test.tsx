@@ -49,10 +49,32 @@ describe("the processes", () => {
     const onboard = within(screen.getByRole("list", { name: "Operations" })).getByRole("link", {
       name: /Onboard a client/,
     });
-    expect(within(onboard).getByText("Not published yet")).toBeDefined();
+    // A draft says so once, on the right; the middle says when its draft would run.
     expect(within(onboard).getByText("draft")).toBeDefined();
+    expect(within(onboard).getByText("Started by hand")).toBeDefined();
+    expect(within(onboard).queryByText("Not published yet") === null).toBe(true);
     // No search while the whole list fits at a glance.
     expect(screen.queryByRole("searchbox", { name: "Find a process" }) === null).toBe(true);
+  });
+
+  test("a paused process says so once: the middle gives the reason when there is one, else when it runs", async () => {
+    await openList("usr_ana", (fake) => {
+      fake.processes.push(
+        process("prc_held", "Held with a reason", {
+          status: "paused",
+          pausedReason: "The bank changed its portal",
+        }),
+        process("prc_hand", "Held by hand", { status: "paused", pausedReason: null }),
+      );
+    });
+    const finance = within(screen.getByRole("list", { name: "Finance" }));
+    const held = finance.getByRole("link", { name: /Held with a reason/ });
+    expect(within(held).getByText("The bank changed its portal")).toBeDefined();
+    expect(within(held).getByText("paused")).toBeDefined();
+    expect(within(held).queryByText(/Paused:/) === null).toBe(true);
+    const hand = finance.getByRole("link", { name: /Held by hand/ });
+    expect(within(hand).getByText("paused")).toBeDefined();
+    expect(within(hand).queryByText(/Paused/) === null).toBe(true);
   });
 
   test("the last live run says how it went; a dry run says nothing about the process", async () => {

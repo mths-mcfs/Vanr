@@ -213,15 +213,19 @@ function ProcessRow({ workspaceId, process }: { workspaceId: string; process: Pr
   );
 }
 
-/** When the process runs: what starts its published version, or why it does not run. */
-function useWhenItRuns(process: Process, spec: unknown): string {
+/**
+ * The middle of a row: what the value beside it does not already say. Why a paused process was held, when someone
+ * gave a reason (a pause from the screens gives none); otherwise when it runs, from its published version, or from
+ * its draft before the first publish.
+ */
+function useWhenItRuns(process: Process, published: unknown): string {
   const t = useMessages("processes");
-  if (process.status === "paused" && process.pausedReason !== null)
-    return t("row.paused", { reason: process.pausedReason });
-  if (process.version === null) return t("row.unpublished");
+  if (process.status === "paused" && process.pausedReason !== null && process.pausedReason.trim() !== "")
+    return process.pausedReason;
   const trigger = (each: ProcessTrigger) =>
     each.kind === "event" ? t("row.when.event", { event: each.event }) : t(`row.when.${each.kind}`);
-  return (readSpec(spec)?.triggers ?? []).map(trigger).join(" · ");
+  const spec = readSpec(process.version === null ? process.draftSpec : published);
+  return (spec?.triggers ?? []).map(trigger).join(" · ");
 }
 
 /** How the process stands: a run waiting on a decision first, then held or unpublished, then its last run. */
