@@ -59,7 +59,7 @@ import {
 import { readableChannel } from "../channels";
 import { type AppDeps, type AppEnv, requireUser, type WorkspaceMember } from "../context";
 import { archiveAgent, waitingForMe } from "../control";
-import { isUniqueViolation } from "../db-errors";
+import { isUniqueViolation, pgConstraint } from "../db-errors";
 import { importInstructions, parseGithubUrl } from "../github";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { BUILTIN_SCOPES } from "../integrations/catalog";
@@ -508,9 +508,12 @@ export function registerAgents(app: Hono<AppEnv>) {
         return created;
       });
     } catch (err) {
-      // Two creations with the same @ at once: the unique index decides.
-      if (isUniqueViolation(err))
+      if (isUniqueViolation(err)) {
+        // A Principal created past the lock (a write that doesn't take it): the singleton index still decides.
+        if (pgConstraint(err) === "agents_workspace_singleton_uq") throw singleton();
+        // Two creations with the same @ at once: the unique index decides.
         throw conflict("agent.handle_taken", "That @ is already in use", { handle: input.handle });
+      }
       throw err;
     }
     if (!row) throw new Error("agent insert returned nothing");

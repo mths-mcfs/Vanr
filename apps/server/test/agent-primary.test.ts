@@ -9,6 +9,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, isNull } from "drizzle-orm";
 import { archiveAgent } from "../src/control";
+import { isUniqueViolation, pgConstraint } from "../src/db-errors";
 import { ensurePrincipal, PRINCIPAL_NAME } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -271,6 +272,40 @@ describe("the Principal Agent", () => {
 });
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+
+describe("a second active agent's violation", () => {
+  test("names the singleton index, which POST /agents maps to agent.singleton", async () => {
+    const server = await startTestServer();
+    try {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId } = await seedWorkspace(server, ana, "Singleton");
+      const err = await server.deps.db
+        .insert(agents)
+        .values({
+          id: newId("agt"),
+          workspaceId,
+          name: "Second",
+          handle: `second${n}`,
+          role: "assistant",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          isPrimary: true,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        })
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      expect([isUniqueViolation(err), pgConstraint(err)]).toEqual([true, "agents_workspace_singleton_uq"]);
+      // postgres.js names it `constraint_name`, under Drizzle's wrapper.
+      const wrapped = { cause: { code: "23505", constraint_name: "agents_workspace_singleton_uq" } };
+      expect(pgConstraint(wrapped)).toBe("agents_workspace_singleton_uq");
+    } finally {
+      await server.stop();
+    }
+  });
+});
 
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the Principal Agent on Postgres"), () => {
   let server: RunningServer;
