@@ -149,7 +149,8 @@ export function BasesScreen() {
                   : t("bases.changed", { when: when(base.updatedAt) })
             }
             value={base.kind === "linked" ? undefined : t("bases.rows", { count: base.rowCount })}
-            link={<AppLink route="base" params={{ workspaceId, baseId: base.id }} />}
+            // The link goes by the base's name; the detail and the count are read with the row.
+            link={<AppLink route="base" params={{ workspaceId, baseId: base.id }} aria-label={base.title} />}
           />
         ))}
       </Group>
