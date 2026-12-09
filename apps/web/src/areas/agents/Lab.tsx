@@ -4,7 +4,7 @@
 // candidate text (the server's rule). A run in progress is followed until it ends.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, AgentEval, AgentEvalSide } from "@vanr/contract";
-import { Button, Callout, Chip, EmptyState, Field, Textarea } from "@vanr/ui";
+import { Button, Callout, EmptyState, Field, Textarea } from "@vanr/ui";
 import { Play, Plus, Trash2 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -79,10 +79,14 @@ function Cases({ agent, workspaceId, rights }: Props) {
             <p className="lab-case__input">{item.input}</p>
             <p className="lab-case__checks">
               {item.mustInclude.map((snippet) => (
-                <Chip key={`+${snippet}`}>{t("lab.includes", { snippet })}</Chip>
+                <span key={`+${snippet}`} className="agent-meta">
+                  {t("lab.includes", { snippet })}
+                </span>
               ))}
               {item.mustNotInclude.map((snippet) => (
-                <Chip key={`-${snippet}`}>{t("lab.excludes", { snippet })}</Chip>
+                <span key={`-${snippet}`} className="agent-meta">
+                  {t("lab.excludes", { snippet })}
+                </span>
               ))}
             </p>
             {editable && (
@@ -162,6 +166,7 @@ function Cases({ agent, workspaceId, rights }: Props) {
           </div>
           <div>
             <Button
+              variant="quiet"
               type="submit"
               icon={<Plus size={16} />}
               disabled={input.trim() === "" || tooMany || snippetsWrong}
@@ -323,7 +328,7 @@ function Side({
   return (
     <section className="lab-side" aria-label={label} data-change={change}>
       <p>
-        <strong>{label}</strong> <Chip>{t(side.pass ? "lab.pass" : "lab.fail")}</Chip>
+        <strong>{label}</strong> <span className="agent-meta">{t(side.pass ? "lab.pass" : "lab.fail")}</span>
         {change !== undefined && <span className="lab-side__change"> {t(`lab.${change}`)}</span>}
       </p>
       <p className="lab-side__text">{side.text}</p>

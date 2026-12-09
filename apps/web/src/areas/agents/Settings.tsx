@@ -1,4 +1,4 @@
-// The agent's name, role, owner, appearance and audience. Whoever manages agents changes all of it; the owner
+// The agent's name, role and face, then its owner and who may talk to it. Whoever manages agents changes all of it; the owner
 // changes only the appearance and the audience (the server's rule, so the save sends nothing else for them).
 // The workspace has one Principal Agent for good: no one names another or archives it here. Its budget and
 // operational connectors are not here either: the sectors own them. An archived agent is read-only.
@@ -57,26 +57,26 @@ function Form({ agent, workspaceId, rights, save }: Props & { save: Save }) {
     !sameLook(appearance, agent.appearance);
 
   return (
-    <Section title={t("settings.title")} help={rights.editAll ? undefined : t("settings.ownerOnly")}>
-      <form
-        className="section-form"
-        aria-label={t("settings.title")}
-        onSubmit={(event) => {
-          event.preventDefault();
-          // A read-only form (another person's agent, an archived one) sends nothing, Enter included.
-          if (!valid || !rights.editLook) return;
-          save.mutate({
-            workspaceId,
-            agentId: agent.id,
-            body: rights.editAll
-              ? { name: name.trim(), role, ownerUserId: owner, appearance, audience }
-              : rights.editScope
-                ? { appearance, audience }
-                : { appearance },
-          });
-        }}
-      >
-        <Field label={t("field.name")}>
+    <form
+      className="agent-form"
+      aria-label={t("settings.title")}
+      onSubmit={(event) => {
+        event.preventDefault();
+        // A read-only form (another person's agent, an archived one) sends nothing, Enter included.
+        if (!valid || !rights.editLook) return;
+        save.mutate({
+          workspaceId,
+          agentId: agent.id,
+          body: rights.editAll
+            ? { name: name.trim(), role, ownerUserId: owner, appearance, audience }
+            : rights.editScope
+              ? { appearance, audience }
+              : { appearance },
+        });
+      }}
+    >
+      <Section title={t("settings.title")} help={rights.editAll ? undefined : t("settings.ownerOnly")}>
+        <Field label={t("field.name")} hint={t("settings.handle", { handle: agent.handle })}>
           <Input
             value={name}
             maxLength={NAME_MAX}
@@ -97,6 +97,13 @@ function Form({ agent, workspaceId, rights, save }: Props & { save: Save }) {
             ))}
           </Select>
         </Field>
+        <AppearanceFields
+          value={appearance}
+          onChange={setAppearance}
+          disabled={!rights.editLook || save.isPending}
+        />
+      </Section>
+      <Section title={t("audience.title")}>
         {members.isError ? (
           <PartError
             title={t("new.membersFailed")}
@@ -126,20 +133,15 @@ function Form({ agent, workspaceId, rights, save }: Props & { save: Save }) {
             />
           </>
         )}
-        <AppearanceFields
-          value={appearance}
-          onChange={setAppearance}
-          disabled={!rights.editLook || save.isPending}
-        />
-        {rights.editLook && (
-          <div className="section-form__actions">
-            {dirty && <span className="page__muted">{t("settings.unsaved")}</span>}
-            <Button type="submit" variant="primary" disabled={!valid} loading={save.isPending}>
-              {t("settings.save")}
-            </Button>
-          </div>
-        )}
-      </form>
-    </Section>
+      </Section>
+      {rights.editLook && (
+        <div className="section-form__actions">
+          {dirty && <span className="page__muted">{t("settings.unsaved")}</span>}
+          <Button type="submit" variant="primary" disabled={!valid} loading={save.isPending}>
+            {t("settings.save")}
+          </Button>
+        </div>
+      )}
+    </form>
   );
 }

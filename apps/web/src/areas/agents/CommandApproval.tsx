@@ -1,20 +1,19 @@
-// When the agent's commands and file writes wait for a person, apart from the sandbox: the mode (Manual or
-// Auto) and the prefix rules. Whoever edits the agent changes them; changes wait until saved. And, for an agent on
+// When the agent's commands and file writes wait for a person, apart from the sandbox: the prefix rules (the
+// switch on the agent's place turns waiting off as a whole). Whoever edits the agent changes them; changes
+// wait until saved. And, for an agent on
 // the cloud environment, the minutes it used and its own month's budget.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail } from "@vanr/contract";
 import {
   type AgentCommandPolicy,
-  COMMAND_APPROVAL_MODES,
   COMMAND_RULE_ACTIONS,
   COMMAND_RULE_KINDS,
   COMMAND_RULES_MAX,
-  type CommandApprovalMode,
   type CommandRule,
   type CommandRuleAction,
   type CommandRuleKind,
 } from "@vanr/contract";
-import { Button, Callout, Chip, Field, Input, Radio, RadioGroup, Select, SelectItem } from "@vanr/ui";
+import { Button, Callout, Field, Input, Select, SelectItem } from "@vanr/ui";
 import { Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -60,36 +59,19 @@ function ApprovalForm({
   const save = useApiMutation("setAgentCommandPolicy", {
     invalidates: () => [{ method: "getAgentCommandPolicy" as const, args }],
   });
-  const [mode, setMode] = useState<CommandApprovalMode>(saved.mode);
   const [rules, setRules] = useState<CommandRule[]>(saved.rules);
   const [kind, setKind] = useState<CommandRuleKind>("command");
   const [action, setAction] = useState<CommandRuleAction>("ask");
   const [typed, setTyped] = useState("");
   const editable = rights.editLook && !save.isPending;
   const prefix = typed.trim();
-  const dirty = mode !== saved.mode || JSON.stringify(rules) !== JSON.stringify(saved.rules);
+  const dirty = JSON.stringify(rules) !== JSON.stringify(saved.rules);
   const tooMany = rules.length > COMMAND_RULES_MAX;
-  const name = agent.name;
 
   return (
     <div className="section-form">
       {saved.workspaceRequires && <Callout tone="info">{t("approval.workspaceRequires")}</Callout>}
-      <RadioGroup
-        value={mode}
-        disabled={!editable}
-        aria-label={t("approval.mode")}
-        onValueChange={(next) => setMode(pick(COMMAND_APPROVAL_MODES, next, mode))}
-      >
-        {COMMAND_APPROVAL_MODES.map((each) => (
-          <Radio
-            key={each}
-            value={each}
-            label={t(`approval.mode.${each}`)}
-            hint={t(`approval.modeHint.${each}`, { name })}
-          />
-        ))}
-      </RadioGroup>
-      {mode === "auto" && (saved.sandbox === "off" || saved.sandbox === "unavailable") && (
+      {saved.mode === "auto" && (saved.sandbox === "off" || saved.sandbox === "unavailable") && (
         <Callout tone="warning">
           {t(saved.sandbox === "off" ? "approval.noSandbox" : "approval.sandboxUnavailable")}
         </Callout>
@@ -102,8 +84,8 @@ function ApprovalForm({
           {rules.map((rule) => (
             <li key={`${rule.kind}:${rule.prefix}`} className="access-rule">
               <code>{rule.prefix}</code>
-              <Chip>{t(`approval.kind.${rule.kind}`)}</Chip>
-              <Chip>{t(`approval.action.${rule.action}`)}</Chip>
+              <span className="agent-meta">{t(`approval.kind.${rule.kind}`)}</span>
+              <span className="agent-meta">{t(`approval.action.${rule.action}`)}</span>
               {editable && (
                 <Button
                   variant="ghost"
@@ -149,6 +131,7 @@ function ApprovalForm({
             </Select>
           </Field>
           <Button
+            variant="quiet"
             disabled={prefix === ""}
             onClick={() => {
               // The same start of a command (or folder) takes the new action.
@@ -165,13 +148,7 @@ function ApprovalForm({
       )}
       {rights.editLook && dirty && (
         <div className="section-form__actions">
-          <Button
-            variant="ghost"
-            onClick={() => {
-              setMode(saved.mode);
-              setRules(saved.rules);
-            }}
-          >
+          <Button variant="quiet" onClick={() => setRules(saved.rules)}>
             {t("instructions.discard")}
           </Button>
           <Button
@@ -180,7 +157,7 @@ function ApprovalForm({
             loading={save.isPending}
             onClick={() =>
               save.mutate(
-                { ...args, body: { mode, rules } },
+                { ...args, body: { mode: saved.mode, rules } },
                 { onSuccess: () => outcome.done(t("approval.saved")), onError: outcome.failed },
               )
             }
@@ -244,6 +221,7 @@ function BudgetForm({
         <Input inputMode="numeric" value={typed} onChange={(event) => setTyped(event.target.value)} />
       </Field>
       <Button
+        variant="quiet"
         disabled={wrong || value === saved}
         loading={save.isPending}
         onClick={() =>

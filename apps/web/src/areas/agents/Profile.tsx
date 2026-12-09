@@ -1,262 +1,444 @@
-// The workspace's Principal Agent in its settings section (`/settings/agent`), and an agent's own page
-// (`/agents/$agentId`) until that route retires. Both show who it is, then one tab at a time (the open tab is
-// in the address, `?tab=`). Everyone in the workspace reads the page; the controls of each tab follow what
-// the server lets the person change (see useAgentRights).
+// The workspace's Principal Agent. Its settings section (`/settings/agent`), its page (`/agents/$agentId`)
+// and its memory page (`/agents/$agentId/memory`) are one place: who it is, its model and instructions, what
+// it may do without asking, its limits, its skills, and rows into what is too long for the page (memory,
+// activity, where it works, its browser, the lab). Such a row opens a sub-view of the same address
+// (`?view=`), so it has an address of its own and the browser's back closes it. Everyone in the workspace
+// reads the place; the controls follow what the server lets the person change (see useAgentRights).
+import { ApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { AgentDetail } from "@vanr/contract";
+import type { AgentCommandPolicy, AgentDetail } from "@vanr/contract";
 import {
   AgentSigil,
   Button,
   Callout,
-  Chip,
   EmptyState,
-  StatusBadge,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
+  Group,
+  IdentityRow,
+  Meter,
+  Row,
+  Screen,
+  SwitchRow,
+  Tile,
 } from "@vanr/ui";
-import { Crown, Send } from "lucide-react";
-import type { ReactNode } from "react";
+import { ArrowLeft } from "lucide-react";
+import { cloneElement, type ReactElement, type ReactNode } from "react";
 import { z } from "zod";
-import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
+import { AppLink, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
-import { useOutcome } from "../control/shared.tsx";
+import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { Activity } from "./Activity.tsx";
 import { AgentSkills } from "./AgentSkills.tsx";
-import { Environment } from "./Environment.tsx";
+import { BrowserView, Environment } from "./Environment.tsx";
 import { Instructions } from "./Instructions.tsx";
 import { Lab } from "./Lab.tsx";
-import { MemoryPanel } from "./Memory.tsx";
+import { MemoryFiles, MemoryPanel } from "./Memory.tsx";
 import { Model } from "./Model.tsx";
 import { Settings } from "./Settings.tsx";
-import { type AgentRights, PartError, PartLoading, RUN_BADGE, Section, useAgentRights } from "./shared.tsx";
+import { type AgentRights, PartError, PartLoading, useAgentRights, useOutcome } from "./shared.tsx";
 
-/** The Principal Agent's tabs in its settings. It never works on a runner, so it has no Environment (S1). */
-const PRINCIPAL_TABS = [
-  "overview",
-  "instructions",
-  "lab",
-  "memory",
+/** What opens over the place, each from a row of it. */
+const VIEWS = [
+  "profile",
   "model",
-  "skills",
+  "instructions",
+  "memory",
   "activity",
-  "settings",
+  "environment",
+  "browser",
+  "lab",
 ] as const;
-/** An agent's own page, until its route retires, keeps the runner it works on. */
-const TABS = [...PRINCIPAL_TABS.slice(0, 4), "environment", ...PRINCIPAL_TABS.slice(4)] as const;
-type Tab = (typeof TABS)[number];
-const TabSearch = z.object({ tab: z.enum(TABS).optional() });
-const NO_TAB: z.infer<typeof TabSearch> = {};
+type View = (typeof VIEWS)[number];
+/** The tabs of the place before it had sub-views: an old address opens what took the tab's place. */
+const FROM_TAB: Record<string, View | undefined> = {
+  settings: "profile",
+  model: "model",
+  instructions: "instructions",
+  memory: "memory",
+  activity: "activity",
+  environment: "environment",
+  lab: "lab",
+};
+const PlaceSearch = z.object({ view: z.enum(VIEWS).optional(), tab: z.string().optional() });
+const NO_VIEW: z.infer<typeof PlaceSearch> = {};
+/** The views that hold something wider than a form: the live browser. */
+const WIDE: ReadonlySet<View> = new Set(["browser"]);
 
-/** `/settings/agent`: the workspace's Principal Agent, found among its agents. */
+/** A link to the place, on a view of it or on the place itself. Each address has its own. */
+type LinkTo = (view?: View) => ReactElement;
+
+type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
+
+/** `/settings/agent`: the workspace's Principal Agent. */
 export function PrincipalSection() {
   const t = useMessages("agents");
   const { workspaceId } = useRouteParams("settings");
-  const agents = useApiQuery("listAgents", { workspaceId });
-  if (agents.isPending) return <PartLoading />;
-  if (agents.isError)
+  const principal = useApiQuery("getPrincipalAgent", { workspaceId });
+  if (principal.isPending) return <PartLoading />;
+  if (principal.isError) {
+    // A workspace that has not set its agent up yet answers that there is none.
+    if (isNotFound(principal.error)) return <EmptyState title={t("principal.none")} />;
     return (
-      <PartError title={t("profile.failed")} error={agents.error} onRetry={() => void agents.refetch()} />
+      <PartError
+        title={t("profile.failed")}
+        error={principal.error}
+        onRetry={() => void principal.refetch()}
+      />
     );
-  const principal = agents.data.find((agent) => agent.isPrimary === true && agent.archivedAt === null);
-  if (principal === undefined) return <EmptyState title={t("principal.none")} />;
+  }
+  const linkTo: LinkTo = (view) => (
+    <AppLink
+      route="settings"
+      params={{ workspaceId, section: "agent" }}
+      search={view === undefined ? {} : { view }}
+    />
+  );
   return (
-    <PrincipalSettings
-      key={`${workspaceId}/${principal.id}`}
+    <AgentPlace
+      key={`${workspaceId}/${principal.data.id}`}
       workspaceId={workspaceId}
-      agentId={principal.id}
+      agentId={principal.data.id}
+      linkTo={linkTo}
+      nameAs="h3"
     />
   );
 }
 
-function PrincipalSettings({ workspaceId, agentId }: { workspaceId: string; agentId: string }) {
-  const t = useMessages("agents");
-  const go = useGo();
-  const agent = useApiQuery("getAgent", { workspaceId, agentId });
-  const rights = useAgentRights(workspaceId, agent.data);
-  if (agent.isPending) return <PartLoading />;
-  if (agent.isError)
-    return <PartError title={t("profile.failed")} error={agent.error} onRetry={() => void agent.refetch()} />;
-  const a = agent.data;
+/** `/agents/$agentId`: the same place at the agent's own address. */
+export function ProfileScreen() {
+  const { workspaceId, agentId } = useRouteParams("agent");
+  return <AgentScreen key={`${workspaceId}/${agentId}`} workspaceId={workspaceId} agentId={agentId} />;
+}
+
+/** `/agents/$agentId/memory`: the place with its memory open. */
+export function MemoryScreen() {
+  const { workspaceId, agentId } = useRouteParams("agentMemory");
   return (
-    <>
-      <Cover agent={a} />
-      {rights.editor && <PrivateDrafts workspaceId={workspaceId} agentId={a.id} />}
-      <AgentTabs
-        agent={a}
-        workspaceId={workspaceId}
-        rights={rights}
-        tabs={PRINCIPAL_TABS}
-        onTab={(tab) =>
-          void go("settings", { workspaceId, section: "agent" }, { search: { tab }, replace: true })
-        }
-      />
-    </>
+    <AgentScreen
+      key={`${workspaceId}/${agentId}`}
+      workspaceId={workspaceId}
+      agentId={agentId}
+      view="memory"
+    />
   );
 }
 
-/** `/agents/$agentId`: one agent's own page, with a way to talk to it. */
-export function ProfileScreen() {
-  const { workspaceId, agentId } = useRouteParams("agent");
-  // Another agent is another screen: nothing typed or picked for one carries over to the next.
-  return <Profile key={`${workspaceId}/${agentId}`} workspaceId={workspaceId} agentId={agentId} />;
+function AgentScreen({ workspaceId, agentId, view }: { workspaceId: string; agentId: string; view?: View }) {
+  const linkTo: LinkTo = (next) => (
+    <AppLink
+      route="agent"
+      params={{ workspaceId, agentId }}
+      search={next === undefined ? {} : { view: next }}
+    />
+  );
+  return (
+    <AgentPlace
+      workspaceId={workspaceId}
+      agentId={agentId}
+      linkTo={linkTo}
+      nameAs="h1"
+      fullScreen
+      {...(view !== undefined && { view })}
+    />
+  );
 }
 
-function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: string }) {
+function isNotFound(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
+/** Names the browser tab after the agent, on its own address; the settings name their own. */
+function AgentTitle({ name }: { name: string }) {
+  useDocumentTitle(name);
+  return null;
+}
+
+function AgentPlace({
+  workspaceId,
+  agentId,
+  linkTo,
+  nameAs,
+  fullScreen = false,
+  view: forced,
+}: {
+  workspaceId: string;
+  agentId: string;
+  linkTo: LinkTo;
+  nameAs: "h1" | "h3";
+  /** A screen of its own, not a section of the settings: it names the tab and loads like a screen. */
+  fullScreen?: boolean;
+  view?: View;
+}) {
   const t = useMessages("agents");
-  const go = useGo();
   // The client retries only what is worth retrying: an agent that does not exist is not.
   const agent = useApiQuery("getAgent", { workspaceId, agentId });
   const rights = useAgentRights(workspaceId, agent.data);
-  useDocumentTitle(agent.data?.name ?? t("profile.title"));
+  const search = useSearch(PlaceSearch, NO_VIEW);
+  const view = forced ?? search.view ?? (search.tab === undefined ? undefined : FROM_TAB[search.tab]);
+  const title = fullScreen && <AgentTitle name={agent.data?.name ?? t("profile.title")} />;
 
-  if (agent.isPending) return <ScreenLoading />;
-  if (agent.isError) {
+  if (agent.isPending) return fullScreen ? <ScreenLoading /> : <PartLoading />;
+  if (agent.isError)
     return (
-      <div className="page">
-        <h1 className="page__title">{t("profile.title")}</h1>
+      <Screen width="narrow">
+        {title}
         <PartError title={t("profile.failed")} error={agent.error} onRetry={() => void agent.refetch()} />
-      </div>
+      </Screen>
     );
+  const props = { agent: agent.data, workspaceId, rights };
+  if (view === undefined)
+    return (
+      <>
+        {title}
+        <Overview {...props} linkTo={linkTo} nameAs={nameAs} />
+      </>
+    );
+  const back = (
+    <>
+      <ArrowLeft size={16} aria-hidden="true" /> {t("place.back", { name: agent.data.name })}
+    </>
+  );
+  return (
+    <Screen width={WIDE.has(view) ? "default" : "narrow"} className="agent-place">
+      {title}
+      {cloneElement(linkTo() as ReactElement<{ className?: string; children?: ReactNode }>, {
+        className: "agent-back",
+        children: back,
+      })}
+      <ViewBody view={view} {...props} />
+    </Screen>
+  );
+}
+
+function ViewBody({ view, ...props }: Props & { view: View }) {
+  switch (view) {
+    case "profile":
+      return <Settings {...props} />;
+    case "model":
+      return <Model {...props} />;
+    case "instructions":
+      return <Instructions {...props} />;
+    case "memory":
+      return (
+        <>
+          <MemoryPanel {...props} />
+          <MemoryFiles agent={props.agent} workspaceId={props.workspaceId} />
+        </>
+      );
+    case "activity":
+      return <Activity {...props} />;
+    case "environment":
+      return <Environment {...props} />;
+    case "browser":
+      return <BrowserView {...props} />;
+    case "lab":
+      return <Lab {...props} />;
   }
-  const a = agent.data;
-  const archived = a.archivedAt !== null;
-  return (
-    <div className="page page--wide agent-page">
-      <Cover agent={a} heading>
-        {a.reachable && !archived && (
-          <Button
-            variant="primary"
-            icon={<Send size={16} />}
-            onClick={() => void go("principal", { workspaceId })}
-          >
-            {t("card.message", { name: a.name })}
-          </Button>
-        )}
-      </Cover>
-      {archived && <Callout tone="warning">{t("profile.archived")}</Callout>}
-      {rights.editor && !archived && <PrivateDrafts workspaceId={workspaceId} agentId={a.id} />}
-      <AgentTabs
-        agent={a}
-        workspaceId={workspaceId}
-        rights={rights}
-        tabs={TABS}
-        onTab={(tab) => void go("agent", { workspaceId, agentId }, { search: { tab }, replace: true })}
-      />
-    </div>
-  );
 }
 
-/** Who the agent is: its face, name, handle, role, what answers for it and whether it is at work. */
-function Cover({
-  agent,
-  heading = false,
-  children,
-}: {
-  agent: AgentDetail;
-  heading?: boolean;
-  children?: ReactNode;
-}) {
-  const t = useMessages("agents");
-  const Name = heading ? "h1" : "h3";
-  return (
-    <header className="agent-cover">
-      <AgentSigil
-        agentId={agent.id}
-        appearance={agent.appearance}
-        name=""
-        aria-hidden="true"
-        size="lg"
-        working={agent.busy}
-      />
-      <div className="agent-cover__text">
-        <Name className="page__title">{agent.name}</Name>
-        <p className="agent-cover__meta">
-          <span className="agent-cover__handle">@{agent.handle}</span>
-          <span>{t(`role.${agent.role}`)}</span>
-          <HarnessLabel agent={agent} />
-          {agent.isPrimary === true && (
-            <Chip icon={<Crown size={14} aria-hidden="true" />}>{t("principal.badge")}</Chip>
-          )}
-          {agent.busy && <Chip>{t("team.working")}</Chip>}
-          {agent.testModel && <Chip>{t("profile.testModel")}</Chip>}
-        </p>
-      </div>
-      {children}
-    </header>
-  );
-}
-
-function AgentTabs({
+/** The place itself: one column of groups. */
+function Overview({
   agent,
   workspaceId,
   rights,
-  tabs,
-  onTab,
-}: {
-  agent: AgentDetail;
-  workspaceId: string;
-  rights: AgentRights;
-  tabs: readonly Tab[];
-  onTab: (tab: Tab) => void;
-}) {
+  linkTo,
+  nameAs,
+}: Props & { linkTo: LinkTo; nameAs: "h1" | "h3" }) {
   const t = useMessages("agents");
-  const asked = useSearch(TabSearch, NO_TAB).tab ?? "overview";
-  // A tab this place does not have (Environment in the settings) opens the overview.
-  const tab = tabs.includes(asked) ? asked : "overview";
+  const archived = agent.archivedAt !== null;
   const props = { agent, workspaceId, rights };
   return (
-    <div className="agent-page">
-      <Tabs
-        value={tab}
-        onValueChange={(next) => {
-          const found = tabs.find((each) => each === next);
-          if (found !== undefined) onTab(found);
-        }}
-      >
-        <TabsList aria-label={t("profile.tabs")}>
-          {tabs.map((name) => (
-            <TabsTrigger key={name} value={name}>
-              {t(`tab.${name}`)}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-        <TabsContent value="overview">
-          <Overview {...props} />
-        </TabsContent>
-        <TabsContent value="instructions">
-          <Instructions {...props} />
-        </TabsContent>
-        <TabsContent value="lab">
-          <Lab {...props} />
-        </TabsContent>
-        <TabsContent value="memory">
-          <MemoryPanel {...props} />
-          <AppLink className="app-link" route="agentMemory" params={{ workspaceId, agentId: agent.id }}>
-            {t("memory.open")}
-          </AppLink>
-        </TabsContent>
-        {tabs.includes("environment") && (
-          <TabsContent value="environment">
-            <Environment {...props} />
-          </TabsContent>
-        )}
-        <TabsContent value="model">
-          <Model {...props} />
-        </TabsContent>
-        <TabsContent value="skills">
-          <AgentSkills {...props} />
-        </TabsContent>
-        <TabsContent value="activity">
-          <Activity {...props} />
-        </TabsContent>
-        <TabsContent value="settings">
-          <Settings {...props} />
-        </TabsContent>
-      </Tabs>
-    </div>
+    <Screen width="narrow" className="agent-place">
+      {archived && <Callout tone="warning">{t("profile.archived")}</Callout>}
+      {rights.editor && !archived && <PrivateDrafts workspaceId={workspaceId} agentId={agent.id} />}
+      <Group>
+        <IdentityRow
+          tile={
+            <Tile>
+              <AgentSigil
+                agentId={agent.id}
+                appearance={agent.appearance}
+                name=""
+                aria-hidden="true"
+                working={agent.busy}
+              />
+            </Tile>
+          }
+          name={agent.name}
+          nameAs={nameAs}
+          description={agent.isPrimary === true ? t("principal.sentence") : t(`role.${agent.role}`)}
+          {...(agent.busy && { value: t("team.working") })}
+          link={linkTo("profile")}
+        />
+        <Row
+          kind="property"
+          title={t("model.title")}
+          value={agent.testModel ? t("model.testValue") : <ModelLabel agent={agent} />}
+          link={linkTo("model")}
+        />
+        <Row
+          kind="property"
+          title={t("instructions.title")}
+          value={<InstructionsEdited {...props} />}
+          link={linkTo("instructions")}
+        />
+      </Group>
+      <WithoutAsking {...props} />
+      <Limits {...props} linkTo={linkTo} />
+      <Group label={t("place.more")}>
+        <Row kind="property" title={t("memory.title")} link={linkTo("memory")} />
+        <Row
+          kind="property"
+          title={t("activity.title")}
+          {...(agent.monthRuns !== null && { value: t("place.monthRuns", { count: agent.monthRuns }) })}
+          link={linkTo("activity")}
+        />
+        <Row kind="property" title={t("browser.title")} link={linkTo("browser")} />
+        {rights.editor && !archived && <Row kind="property" title={t("lab.title")} link={linkTo("lab")} />}
+      </Group>
+      <AgentSkills {...props} />
+    </Screen>
+  );
+}
+
+/** "Claude Haiku 5.5", "Claude Code · Opus": what answers for the agent. */
+function ModelLabel({ agent }: { agent: AgentDetail }) {
+  const t = useMessages("agents");
+  const { kind, modelLabel } = agent.harness;
+  if (kind === "model") return modelLabel ?? agent.model;
+  return modelLabel === null ? t(`harness.kind.${kind}`) : `${t(`harness.kind.${kind}`)} · ${modelLabel}`;
+}
+
+/** "Edited 3 days ago": when the current instructions were written. */
+function InstructionsEdited({ agent, workspaceId }: Props) {
+  const t = useMessages("agents");
+  const ago = useRelativeTime();
+  const versions = useApiQuery("listAgentInstructionVersions", { workspaceId, agentId: agent.id });
+  if (!versions.isSuccess) return null;
+  const latest = versions.data.reduce<(typeof versions.data)[number] | undefined>(
+    (found, each) => (found === undefined || each.seq > found.seq ? each : found),
+    undefined,
+  );
+  return latest === undefined
+    ? t("instructions.blank")
+    : t("instructions.edited", { when: ago(latest.createdAt) });
+}
+
+/** What the agent does without waiting for a person: its commands and file writes, where it works on a machine. */
+function WithoutAsking({ agent, workspaceId, rights }: Props) {
+  const t = useMessages("agents");
+  const common = useMessages("common");
+  const args = { workspaceId, agentId: agent.id };
+  const environment = useApiQuery("getAgentEnvironment", args);
+  const policy = useApiQuery("getAgentCommandPolicy", args);
+  // Off any machine the agent runs no command: nothing waits for a person, so there is nothing to allow.
+  if (environment.data?.target == null) return null;
+  return (
+    <Group label={t("may.label", { name: agent.name })}>
+      {policy.isError ? (
+        <Row
+          kind="property"
+          title={t("approval.failed")}
+          trailing={
+            <Button variant="quiet" size="sm" onClick={() => void policy.refetch()}>
+              {common("action.retry")}
+            </Button>
+          }
+        />
+      ) : (
+        <CommandsSwitch
+          key={policy.data?.updatedAt ?? "default"}
+          saved={policy.data}
+          args={args}
+          rights={rights}
+        />
+      )}
+    </Group>
+  );
+}
+
+function CommandsSwitch({
+  saved,
+  args,
+  rights,
+}: {
+  saved: AgentCommandPolicy | undefined;
+  args: { workspaceId: string; agentId: string };
+  rights: AgentRights;
+}) {
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  const save = useApiMutation("setAgentCommandPolicy", {
+    invalidates: () => [{ method: "getAgentCommandPolicy" as const, args }],
+    onSuccess: () => outcome.done(t("approval.saved")),
+    onError: outcome.failed,
+  });
+  const workspaceRequires = saved?.workspaceRequires === true;
+  let detail: string | undefined;
+  if (workspaceRequires) detail = t("approval.workspaceRequires");
+  else if (saved?.mode === "auto" && saved.sandbox === "off") detail = t("approval.noSandbox");
+  else if (saved?.mode === "auto" && saved.sandbox === "unavailable")
+    detail = t("approval.sandboxUnavailable");
+  return (
+    <SwitchRow
+      title={t("may.commands")}
+      {...(detail !== undefined && { detail })}
+      checked={saved?.mode === "auto" && !workspaceRequires}
+      disabled={saved === undefined || workspaceRequires || !rights.editLook || save.isPending}
+      onCheckedChange={(on) => {
+        if (saved === undefined) return;
+        save.mutate({ ...args, body: { mode: on ? "auto" : "manual", rules: saved.rules } });
+      }}
+    />
+  );
+}
+
+/** The month's budget and where the work runs. The spend comes only to whoever may view usage. */
+function Limits({ agent, workspaceId, linkTo }: Props & { linkTo: LinkTo }) {
+  const t = useMessages("agents");
+  const { locale } = useLocale();
+  const environment = useApiQuery("getAgentEnvironment", { workspaceId, agentId: agent.id });
+  const money = new Intl.NumberFormat(locale, {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
+  });
+  const month = new Intl.DateTimeFormat(locale, { month: "long" }).format(new Date());
+  const spent = agent.costThisMonthUsd;
+  const budget = agent.budgetPerMonthUsd;
+  const target = environment.data?.target;
+  let where: ReactNode = null;
+  if (environment.isSuccess)
+    where =
+      target == null
+        ? t("limits.where.none")
+        : target.kind === "cloud"
+          ? t("limits.where.cloud")
+          : (target.name ?? t("limits.where.runner"));
+  return (
+    <Group label={t("limits.label")}>
+      {spent !== null && budget !== null && (
+        <Row
+          kind="property"
+          title={t("limits.budget", { month })}
+          valueTone="strong"
+          value={
+            <>
+              <Meter
+                value={spent}
+                max={budget}
+                label={t("limits.budget", { month })}
+                valueText={t("limits.spoken", { spent: money.format(spent), budget: money.format(budget) })}
+              />
+              {money.format(spent)} <small>{t("limits.of", { budget: money.format(budget) })}</small>
+            </>
+          }
+          // The budget is the sectors': they set it and spend it.
+          link={<AppLink route="sectors" params={{ workspaceId }} />}
+        />
+      )}
+      <Row kind="property" title={t("limits.where")} value={where} link={linkTo("environment")} />
+    </Group>
   );
 }
 
@@ -294,93 +476,5 @@ function PrivateDrafts({ workspaceId, agentId }: { workspaceId: string; agentId:
     >
       {t("profile.privateDrafts", { count: drafts.data })}
     </Callout>
-  );
-}
-
-/** "Model · Claude Haiku 5.5", "Claude Code · on Studio Mac": what answers for the agent. */
-function HarnessLabel({ agent }: { agent: AgentDetail }) {
-  const t = useMessages("agents");
-  const label = agent.harness.modelLabel;
-  return (
-    <span>
-      {t(`harness.kind.${agent.harness.kind}`)}
-      {label !== null && ` · ${label}`}
-    </span>
-  );
-}
-
-type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
-
-/** What the agent did this month, and what waits for the person or was done lately. */
-function Overview({ agent, workspaceId }: Props) {
-  const t = useMessages("agents");
-  const { locale } = useLocale();
-  const money = new Intl.NumberFormat(locale, { style: "currency", currency: "USD" });
-  const inbox = useApiQuery("getAgentInbox", { workspaceId, agentId: agent.id, query: { limit: 10 } });
-  return (
-    <div className="agent-grid">
-      {/* The month's spend comes only to whoever may view usage: for the others the server sends nulls. */}
-      {(agent.monthRuns !== null || agent.costThisMonthUsd !== null || agent.budgetPerMonthUsd !== null) && (
-        <Section title={t("overview.month")}>
-          <dl className="agent-facts">
-            {agent.monthRuns !== null && (
-              <>
-                <dt>{t("overview.runs")}</dt>
-                <dd>{agent.monthRuns}</dd>
-              </>
-            )}
-            {agent.costThisMonthUsd !== null && (
-              <>
-                <dt>{t("overview.spent")}</dt>
-                <dd>{money.format(agent.costThisMonthUsd)}</dd>
-              </>
-            )}
-            {agent.budgetPerMonthUsd !== null && (
-              <>
-                <dt>{t("overview.budget")}</dt>
-                <dd>{money.format(agent.budgetPerMonthUsd)}</dd>
-              </>
-            )}
-          </dl>
-          <p className="page__muted">
-            {t("overview.budgetBySectors")}{" "}
-            <AppLink className="app-link" route="sectors" params={{ workspaceId }}>
-              {t("sectors.open")}
-            </AppLink>
-          </p>
-        </Section>
-      )}
-      <Section title={t("overview.forYou")}>
-        {agent.queuedApprovals > 0 && (
-          <AppLink className="app-link" route="decisions" params={{ workspaceId }}>
-            {t("overview.approvals", { count: agent.queuedApprovals })}
-          </AppLink>
-        )}
-        {inbox.isPending ? (
-          <PartLoading />
-        ) : inbox.isError ? (
-          <PartError
-            title={t("overview.forYouFailed")}
-            error={inbox.error}
-            onRetry={() => void inbox.refetch()}
-          />
-        ) : inbox.data.waiting.length === 0 && inbox.data.recent.length === 0 ? (
-          <p className="page__muted">{t("overview.forYouEmpty")}</p>
-        ) : (
-          <ul className="agent-plain" aria-label={t("overview.forYou")}>
-            {inbox.data.waiting.map((item) => (
-              <li key={item.id}>
-                <Chip>{t(`waiting.${item.kind}`)}</Chip> {item.title}
-              </li>
-            ))}
-            {inbox.data.recent.map((item) => (
-              <li key={item.runId}>
-                <StatusBadge status={RUN_BADGE[item.status]} label={t(`run.${item.status}`)} /> {item.what}
-              </li>
-            ))}
-          </ul>
-        )}
-      </Section>
-    </div>
   );
 }

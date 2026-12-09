@@ -65,12 +65,11 @@ test("from sign-up to a paired runner: an owner and a member work across the are
 
   // The workspace's Principal Agent, set up in its settings. It becomes Kiln Bot, and the fake model reads its
   // debate position in its instructions.
-  await page.goto(`${home}/settings/agent`);
-  await page.getByRole("tab", { name: t("agents", "tab.settings") }).click();
+  await page.goto(`${home}/settings/agent?view=profile`);
   await page.getByLabel(t("agents", "field.name"), { exact: true }).fill("Kiln Bot");
   await page.getByRole("button", { name: t("agents", "settings.save") }).click();
   await expect(page.getByText(t("agents", "settings.saved"), { exact: true })).toBeVisible();
-  await page.getByRole("tab", { name: t("agents", "tab.instructions") }).click();
+  await page.goto(`${home}/settings/agent?view=instructions`);
   await page
     .getByRole("textbox", { name: t("agents", "field.instructions") })
     .fill("Keep the studio's notes. [[debate:Yes|Yes]]");

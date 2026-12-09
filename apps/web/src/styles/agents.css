@@ -1,9 +1,9 @@
 /*
- * The agents area: the team, creating an agent, its profile, the lab and the skills catalog. Loaded with
+ * The agents area: the Principal Agent's place, the lab, the skills catalog and the runners. Loaded with
  * the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file too).
  *
- * Depth does the work of lines. On the sheet a section, an agent or a skill is a raised card; inside a card
- * a row is a well, sunk into it. The faces of the agents are the only color.
+ * The agent's place is built from the shared blocks (groups of rows); the rules here only lay out what
+ * sits inside a group: a form, a list of notes, a history. The face of the agent is the only color.
  */
 @layer vanr.app {
   .agents-head {
@@ -12,278 +12,6 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: var(--vr-space-4);
-  }
-
-  /* ---------- The team ---------- */
-
-  .team {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--vr-space-8);
-    align-items: start;
-  }
-
-  .team--open {
-    grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem);
-  }
-
-  .team__groups {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-8);
-    min-width: 0;
-  }
-
-  .team__groups .page__section {
-    gap: var(--vr-space-3);
-  }
-
-  /* Three cards to a line, fewer as the sheet narrows or the open card takes its share. */
-  .team__gallery {
-    display: grid;
-    grid-template-columns: repeat(
-        auto-fill,
-        minmax(min(100%, max(13.5rem, (100% - 2 * var(--vr-space-3)) / 3)), 1fr)
-      );
-    gap: var(--vr-space-3);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  /* The Principal Agent stands above the gallery: wider, raised, edged in the accent. */
-  .team-principal {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: start;
-    gap: var(--vr-space-4);
-    padding: var(--vr-space-5);
-    border: var(--vr-border) solid var(--vr-accent);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .team-principal__text {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--vr-space-2);
-    min-width: 0;
-  }
-
-  .team-principal__text .page__heading,
-  .team-principal__text .page__muted {
-    margin: 0;
-  }
-
-  .team-principal__actions {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: var(--vr-space-2);
-  }
-
-  @media (max-width: 40rem) {
-    .team-principal {
-      grid-template-columns: auto minmax(0, 1fr);
-    }
-
-    .team-principal__actions {
-      grid-column: 1 / -1;
-      flex-direction: row;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-  }
-
-  .team__intro {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-  }
-
-  .team__intro .page__muted,
-  .team__no-principal {
-    margin: 0;
-  }
-
-  /* The sectors an agent's budget and connectors belong to: a line, then their links. */
-  .agent-sectors {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .agent-sectors .page__muted {
-    margin: 0;
-  }
-
-  .agent-sectors__list {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .agent-sectors__link {
-    color: inherit;
-    text-decoration: none;
-  }
-
-  .team-agent {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-    min-width: 0;
-    padding: var(--vr-space-4);
-    border: var(--vr-border) solid transparent;
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .team-agent:hover {
-    background-color: var(--vr-bg-overlay);
-    box-shadow: var(--vr-shadow-float);
-  }
-
-  .team-agent[data-open] {
-    border-color: var(--vr-accent);
-  }
-
-  .team-agent__head {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-3);
-    min-width: 0;
-  }
-
-  .team-agent__head .vr-sigil {
-    --_size: 2.625rem;
-  }
-
-  .team-agent__who {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .team-agent__name {
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--vr-fg);
-    font: inherit;
-    font-weight: var(--vr-weight-strong);
-    text-align: start;
-    overflow-wrap: anywhere;
-    cursor: pointer;
-  }
-
-  /* The whole card is the name's target. */
-  .team-agent__name::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-  }
-
-  .team-agent__name:focus-visible {
-    outline: none;
-  }
-
-  .team-agent:has(.team-agent__name:focus-visible) {
-    outline: var(--vr-ring) solid var(--vr-focus);
-    outline-offset: 2px;
-  }
-
-  .team-agent__now {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--vr-space-2);
-    margin-block-start: auto;
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  /* A long label takes a second line instead of leaving the card. */
-  .team-agent__now .vr-status {
-    max-width: 100%;
-    border-radius: var(--vr-radius-3);
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-
-  .team-agent__now .vr-status__icon {
-    flex-shrink: 0;
-  }
-
-  .team-agent__idle {
-    min-height: 1.25rem;
-  }
-
-  .team-agent__what {
-    display: -webkit-box;
-    overflow: hidden;
-    overflow-wrap: anywhere;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-  }
-
-  .team__card {
-    position: sticky;
-    top: var(--vr-space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-    padding: var(--vr-space-5);
-    border-color: transparent;
-    box-shadow: var(--vr-shadow-float);
-  }
-
-  .team__card-head {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-3);
-  }
-
-  .team__card-name {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .team__delegations {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin: 0;
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-    list-style: none;
-  }
-
-  .team__delegations li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-1) var(--vr-space-2);
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-  }
-
-  .team__delegations .team__delegation--new {
-    background-color: var(--vr-accent-wash);
   }
 
   /* ---------- Facts, lists and sections shared by the screens ---------- */
@@ -304,65 +32,16 @@
     overflow-wrap: anywhere;
   }
 
-  .agent-grid .agent-plain > li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-1) var(--vr-space-2);
-  }
-
-  /* An empty part of a card needs no frame of its own. */
+  /* An empty part of a group needs no frame of its own. */
   .agent-section .vr-empty {
-    padding: var(--vr-space-4);
+    padding: 0;
     border: 0;
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
+    background-color: transparent;
   }
 
   .agent-section .vr-empty__title {
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
-  }
-
-  .agent-inbox__address {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .agent-inbox__row > summary {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    cursor: pointer;
-  }
-
-  .agent-inbox__who {
-    color: var(--vr-fg-muted);
-    overflow-wrap: anywhere;
-  }
-
-  .agent-inbox__subject {
-    flex: 1 1 12rem;
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .agent-inbox__text {
-    max-height: 20rem;
-    margin: var(--vr-space-2) 0 0;
-    padding: var(--vr-space-3);
-    overflow: auto;
-    border-radius: var(--vr-radius-1);
-    background: var(--vr-bg-raised);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
 
   .agent-plain,
@@ -375,43 +54,21 @@
     list-style: none;
   }
 
+  /* A titled part of the agent's place: a quiet label over a group that holds a form or a list. */
   .agent-section {
+    min-width: 0;
+  }
+
+  .agent-section__box {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-4);
-    min-width: 0;
-    padding: var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
+    padding: 1.125rem;
   }
 
-  .agent-page .vr-tabs__content > * + * {
-    margin-block-start: var(--vr-space-4);
-  }
-
-  /* Rows inside a card: one well each, close together. */
-  .agent-inbox__list,
-  .agent-history,
-  .agent-runs,
-  .reach__list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .agent-inbox__row,
-  .agent-history__item,
-  .agent-runs__row,
-  .reach__row,
-  .access-rule,
-  .access-account {
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
+  /* The box holds blocks, not rows: no hairline between them. */
+  .agent-section__box > * + *::before {
+    content: none;
   }
 
   .agent-section__head {
@@ -420,6 +77,46 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: var(--vr-space-3);
+  }
+
+  .agent-section__help {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .agent-section__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+    min-width: 0;
+  }
+
+  /* A lone button in a group keeps its own width. */
+  .agent-section__body > .vr-button {
+    align-self: flex-start;
+  }
+
+  .agent-section + .agent-section,
+  .vr-group + .agent-section,
+  .agent-section + .vr-group-label {
+    margin-top: 0;
+  }
+
+  /* Lists inside a group: one line each, split by the same faint hairline as rows. */
+  .agent-history {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .access-rule {
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
   }
 
   .agent-fieldset {
@@ -526,108 +223,6 @@
     font-size: var(--vr-text-sm);
   }
 
-  /* ---------- Creating an agent ---------- */
-
-  .wizard-steps {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    counter-reset: step;
-  }
-
-  .wizard-steps li {
-    padding: var(--vr-space-1) var(--vr-space-3);
-    border-radius: var(--vr-radius-pill);
-    background-color: var(--vr-bg-sunken);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-    counter-increment: step;
-  }
-
-  .wizard-steps li::before {
-    content: counter(step) ". ";
-  }
-
-  .wizard-steps .wizard-steps__on {
-    background-color: var(--vr-accent);
-    color: var(--vr-on-accent);
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .wizard-steps .wizard-steps__done {
-    color: var(--vr-fg);
-  }
-
-  .wizard-card {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-5);
-    max-width: 44rem;
-    padding: var(--vr-space-6);
-  }
-
-  .wizard-card--done {
-    align-items: flex-start;
-  }
-
-  .agent-describe {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-4);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .role-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
-    gap: var(--vr-space-2);
-  }
-
-  .role-grid__item {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-3);
-    border: var(--vr-border) solid transparent;
-    border-radius: var(--vr-radius-2);
-    background: var(--vr-bg-sunken);
-    color: var(--vr-fg);
-    font: inherit;
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .role-grid__item span {
-    font-size: var(--vr-text-sm);
-    color: var(--vr-fg-muted);
-  }
-
-  .role-grid__item:hover {
-    background: var(--vr-bg-hover);
-  }
-
-  .role-grid__item[aria-pressed="true"] {
-    border-color: var(--vr-accent);
-    background: var(--vr-accent-wash);
-  }
-
-  .role-grid__item:focus-visible {
-    outline: var(--vr-ring) solid var(--vr-focus);
-    outline-offset: 2px;
-  }
-
-  .agent-review {
-    display: flex;
-    gap: var(--vr-space-5);
-    align-items: flex-start;
-  }
-
   /* ---------- The profile ---------- */
 
   .agent-page {
@@ -667,17 +262,15 @@
     color: var(--vr-fg-subtle);
   }
 
-  .agent-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
-    gap: var(--vr-space-4);
-    align-items: start;
-  }
-
   .agent-history__item {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
+    padding-block: var(--vr-space-3);
+  }
+
+  .agent-history__item + .agent-history__item {
+    border-top: 1px solid var(--vr-line);
   }
 
   .agent-history__line {
@@ -715,25 +308,12 @@
     color: var(--vr-fg-subtle);
   }
 
-  .agent-runs__row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-  }
-
-  .agent-runs__what {
-    flex: 1;
-    min-width: 12rem;
-    overflow-wrap: anywhere;
-  }
-
   /* ---------- The lab ---------- */
 
   .lab-cases {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
+    gap: 0;
     margin: 0;
     padding: 0;
     list-style: none;
@@ -744,9 +324,11 @@
     grid-template-columns: minmax(0, 1fr) max-content;
     gap: var(--vr-space-2);
     align-items: start;
-    padding: var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
+    padding-block: var(--vr-space-3);
+  }
+
+  .lab-case + .lab-case {
+    border-top: 1px solid var(--vr-line);
   }
 
   .lab-case--result {
@@ -762,7 +344,7 @@
     display: flex;
     flex-wrap: wrap;
     grid-column: 1;
-    gap: var(--vr-space-1);
+    gap: var(--vr-space-1) var(--vr-space-3);
   }
 
   .lab-row {
@@ -879,6 +461,76 @@
     align-self: flex-start;
   }
 
+  /* The agent's place: one column of groups; a sub-view opens under a quiet way back. */
+  .agent-place > .agent-back {
+    margin-inline-start: 4px;
+    font-size: var(--vr-text-md);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .agent-place > .agent-back:hover {
+    color: var(--vr-fg);
+  }
+
+  .agent-place > .vr-callout {
+    margin-block-end: 1.125rem;
+  }
+
+  /* A loading or failed part stands between groups with the same air as a group. */
+  .agent-place > .page__loading,
+  .agent-place > .vr-error {
+    margin-block-start: 1.125rem;
+  }
+
+  /* Lists inside a group of the place: lines split by a hairline, not wells. */
+  .agent-place .agent-plain {
+    gap: 0;
+  }
+
+  .agent-place .vr-row__trailing .vr-button {
+    white-space: nowrap;
+  }
+
+  /* A run's time stays whole; its title takes what is left. */
+  .agent-runs .vr-row__detail {
+    flex: 0 0 auto;
+  }
+
+  /* A label or a state beside an item: quiet text, in amber only when it waits for a person. */
+  .agent-meta {
+    font-size: var(--vr-text-md);
+    color: var(--vr-fg-muted);
+  }
+
+  .agent-meta[data-tone="decision"] {
+    color: var(--vr-decision);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  /* An empty list is one sentence on the sheet. */
+  .agent-empty {
+    margin: 0 4px;
+    color: var(--vr-fg-muted);
+  }
+
+  .agent-form {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .agent-form > .section-form__actions {
+    margin-block-start: 1.125rem;
+  }
+
+  .agent-fieldset__legend {
+    margin-block-end: var(--vr-space-2);
+    font-size: var(--vr-text-md);
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-muted);
+  }
+
   .access-rule,
   .access-account {
     display: flex;
@@ -887,16 +539,22 @@
     gap: var(--vr-space-2) var(--vr-space-3);
   }
 
+  .agent-place .access-rule {
+    padding: var(--vr-space-2) 0;
+    border-radius: 0;
+    background-color: transparent;
+  }
+
+  .agent-place .access-rule + .access-rule {
+    border-top: 1px solid var(--vr-line);
+  }
+
   .access-add {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
     gap: var(--vr-space-3);
     align-items: end;
     max-width: 52rem;
-  }
-
-  .access-connect {
-    max-width: 32rem;
   }
 
   .memory-list {
@@ -912,9 +570,16 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
+    padding-block: var(--vr-space-3);
+  }
+
+  .memory-note + .memory-note {
+    border-top: 1px solid var(--vr-line);
+  }
+
+  /* The groups of notes inside the memory's box: a quiet label each, close to its notes. */
+  .memory-group > .vr-group-label {
+    margin: var(--vr-space-2) 0 0;
   }
 
   .memory-note__text {
@@ -927,7 +592,8 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-1) var(--vr-space-3);
-    font-size: var(--vr-text-sm);
+    font-size: var(--vr-text-md);
+    color: var(--vr-fg-muted);
   }
 
   .memory-note__actions {
@@ -1021,14 +687,6 @@
   /* ---------- Narrow screens ---------- */
 
   @media (max-width: 48rem) {
-    .team--open {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .team__card {
-      position: static;
-    }
-
     .agent-look {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -1061,103 +719,6 @@
     .memory-review__compare {
       grid-template-columns: minmax(0, 1fr);
     }
-  }
-
-  /* An agent's own reach, on its Access tab. */
-  .reach {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-  }
-
-  .reach__group {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .reach__group:disabled {
-    opacity: 0.6;
-  }
-
-  .reach__row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-4);
-  }
-
-  .reach__name {
-    flex: 1 1 12rem;
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .reach__level {
-    color: var(--vr-fg-muted);
-  }
-
-  /* The agent's mailboxes, databases and repositories, one form each. */
-  .source-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .source {
-    padding: var(--vr-space-4);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .source__head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-3);
-  }
-
-  .source__who {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .source__grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
-    gap: var(--vr-space-3) var(--vr-space-4);
-  }
-
-  .source__checks {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .source__fieldset {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .source__tables,
-  .source__tags {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
-    gap: var(--vr-space-1) var(--vr-space-4);
-    margin: 0;
-    padding: 0;
-    list-style: none;
   }
 
   /*
@@ -1352,17 +913,20 @@
   }
 
   .browser-history__mark {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
     grid-column: 2 / -1;
     justify-self: start;
+    font-size: var(--vr-text-md);
+    font-weight: var(--vr-weight-medium);
   }
 
   .browser-history__mark[data-tone="danger"] {
-    background-color: var(--vr-danger-wash);
     color: var(--vr-danger-fg);
   }
 
   .browser-history__mark[data-tone="warning"] {
-    background-color: var(--vr-warning-wash);
     color: var(--vr-warning-fg);
   }
 
@@ -1416,13 +980,5 @@
     display: flex;
     justify-content: center;
     padding: var(--vr-space-2);
-  }
-
-  .agent-channel-mode {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-3);
-    margin-block-start: var(--vr-space-1);
   }
 }

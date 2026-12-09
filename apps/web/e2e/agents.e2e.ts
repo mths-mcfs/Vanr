@@ -1,9 +1,12 @@
 // The workspace's Principal Agent end to end, against the real server and its runtime with the fake model: its
-// settings at `/settings/agent`, new instructions tested in the lab, one of its runs turned into a workspace skill,
+// place at `/settings/agent` and the sub-views its rows open, new instructions tested in the lab, one of its runs turned into a workspace skill,
 // and a new look.
 import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
+
+/** A text as a pattern that matches it literally. */
+const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** The workspace's #general. */
 async function generalOf(api: APIRequestContext, workspaceId: string) {
@@ -26,37 +29,29 @@ test("an owner finds the Principal Agent in the workspace's settings, with no te
   const settings = `/workspace/${owner.workspace.id}/settings/agent`;
   await signIn(owner);
   await page.goto(settings);
-  await expect(page.getByRole("main").getByText("@principal")).toBeVisible();
-  const tabs = page.getByRole("tablist", { name: t("agents", "profile.tabs") }).getByRole("tab");
-  await expect(tabs).toHaveText([
-    t("agents", "tab.overview"),
-    t("agents", "tab.instructions"),
-    t("agents", "tab.lab"),
-    t("agents", "tab.memory"),
-    t("agents", "tab.model"),
-    t("agents", "tab.skills"),
-    t("agents", "tab.activity"),
-    t("agents", "tab.settings"),
-  ]);
+  // One place, no tabs: the agent opens with what it is, then rows into its model and its instructions.
+  await expect(page.getByText(t("agents", "principal.sentence"))).toBeVisible();
+  await expect(page.getByRole("tablist")).toHaveCount(0);
 
   // The model is picked among the key's models: no harness on a runner to switch to.
-  await page.getByRole("tab", { name: t("agents", "tab.model") }).click();
-  await expect(page).toHaveURL(new RegExp(`${settings}\\?tab=model$`));
+  await page.getByRole("link", { name: new RegExp(`^${t("agents", "model.title")}`) }).click();
+  await expect(page).toHaveURL(new RegExp(`${settings}\\?view=model$`));
   await expect(page.getByRole("combobox", { name: t("agents", "model.field") })).toBeVisible();
-  await expect(page.getByRole("tabpanel").getByRole("radio")).toHaveCount(0);
+  await expect(page.getByRole("main").getByRole("radio")).toHaveCount(0);
 
-  // Its settings are its own: nothing names another Principal Agent or archives this one.
-  await page.getByRole("tab", { name: t("agents", "tab.settings") }).click();
-  const panel = page.getByRole("tabpanel");
-  await expect(panel.getByRole("region")).toHaveCount(1);
-  await expect(panel.getByRole("region", { name: t("agents", "settings.title") })).toBeVisible();
-  await expect(panel.getByRole("button", { name: t("agents", "settings.save") })).toBeVisible();
+  // Its name and face are its own: nothing names another Principal Agent or archives this one.
+  await page.goBack();
+  await page.getByRole("link", { name: new RegExp(escaped(t("agents", "principal.sentence"))) }).click();
+  await expect(page).toHaveURL(new RegExp(`${settings}\\?view=profile$`));
+  await expect(page.getByRole("region", { name: t("agents", "settings.title") })).toBeVisible();
+  await expect(page.getByText(t("agents", "settings.handle", { handle: "principal" }))).toBeVisible();
+  await expect(page.getByRole("button", { name: t("agents", "settings.save") })).toBeVisible();
 
   // A member may not manage agents: the section says so instead of its content.
   await signIn(member);
   await page.goto(settings);
   await expect(page.getByText(t("shell", "settings.locked.title"))).toBeVisible();
-  await expect(page.getByRole("tablist", { name: t("agents", "profile.tabs") })).toHaveCount(0);
+  await expect(page.getByText(t("agents", "principal.sentence"))).toHaveCount(0);
 });
 
 test("an owner tests new instructions in the lab with the fake model", async ({
@@ -67,7 +62,7 @@ test("an owner tests new instructions in the lab with the fake model", async ({
 }) => {
   const owner = await seedUser({ workspace: "Lab Journey" });
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/settings/agent?tab=lab`);
+  await page.goto(`/workspace/${owner.workspace.id}/settings/agent?view=lab`);
   await expect(page.getByText(t("agents", "lab.casesEmpty"))).toBeVisible();
   await page.getByLabel(t("agents", "lab.input")).fill("Say hello to the harbor");
   await page.getByLabel(t("agents", "lab.mustInclude")).fill("hello");
@@ -118,7 +113,7 @@ test("an owner turns the Principal Agent's run into a skill and turns it on for 
     .toBe("done");
 
   await signIn(owner);
-  await page.goto(`/workspace/${workspaceId}/settings/agent?tab=activity`);
+  await page.goto(`/workspace/${workspaceId}/settings/agent?view=activity`);
   const runs = page.getByRole("list", { name: t("agents", "activity.title") });
   await expect(runs.getByRole("listitem").first()).toContainText(t("agents", "run.done"));
   await runs
@@ -139,7 +134,8 @@ test("an owner turns the Principal Agent's run into a skill and turns it on for 
     .click();
   await expect(dialog).toHaveCount(0);
 
-  await page.getByRole("tab", { name: t("agents", "tab.skills") }).click();
+  // The skills are a group of the agent's place.
+  await page.goto(`/workspace/${workspaceId}/settings/agent`);
   await expect(
     page
       .getByRole("list", { name: t("agents", "agentSkills.title") })
@@ -166,7 +162,7 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
   });
   expect(old.ok()).toBe(true);
   await signIn(owner);
-  const settings = `/workspace/${workspaceId}/settings/agent?tab=settings`;
+  const settings = `/workspace/${workspaceId}/settings/agent?view=profile`;
   const option = (part: string, name: string) =>
     page.getByRole("group", { name: part, exact: true }).getByRole("button", { name, exact: true });
   const picked = async (looks: [part: string, name: string][]) => {
@@ -236,8 +232,9 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
   const look: [string, string, string, string] = ["lavanda", "ghost", "bean", "light"];
   await draws(preview, look);
   await expect(unsaved).toBeHidden();
-  // The cover above the tabs draws the same face.
-  await draws(page.locator(".agent-cover .vr-sigil"), look);
+  // The identity row of the agent's place draws the same face.
+  await page.goto(`/workspace/${workspaceId}/settings/agent`);
+  await draws(page.locator(".vr-identity .vr-sigil"), look);
   await ownDefs();
 
   // The same face at the top of the Principal Agent's own place.

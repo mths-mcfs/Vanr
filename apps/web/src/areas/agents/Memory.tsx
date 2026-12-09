@@ -1,34 +1,26 @@
-// What the agent remembers. The short notes sit in three tabs (facts and decisions, lessons and
-// preferences, archived), pinned first and then the most recently changed; the search matches the subject
-// or the text, ignoring case. Whoever edits the agent rewrites a note, pins it, archives or restores it, and
+// What the agent remembers. The short notes sit in three groups (facts and decisions, lessons and
+// preferences, and the archived ones, folded until asked for), pinned first and then the most recently
+// changed; the search matches the subject or the text, ignoring case. Whoever edits the agent rewrites a note, pins it, archives or restores it, and
 // takes back a person's edit. Notes come back when the agent records one and again every minute, since
-// memories written in channels the person does not follow send them no event. The memory page adds the
-// agent's memory files under the same notes.
+// memories written in channels the person does not follow send them no event. The agent's memory files
+// follow the notes.
 import { ApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, Memory, MemoryReview } from "@vanr/contract";
 import {
-  AgentSigil,
   Button,
   Callout,
-  Chip,
   Dialog,
   DialogContent,
   EmptyState,
   Field,
+  GroupLabel,
   Input,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
   Textarea,
 } from "@vanr/ui";
-import { ArrowLeft } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import { AppLink, useRouteParams } from "../../app/navigation.tsx";
-import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
-import { type AgentRights, PartError, PartLoading, Section, useAgentRights, useOutcome } from "./shared.tsx";
+import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
 export const MEMORY_REFRESH_MS = 60_000;
 export const MEMORY_TEXT_MAX = 4000;
@@ -59,49 +51,6 @@ export function notesIn(memories: readonly Memory[], group: Group, query: string
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
-export function MemoryScreen() {
-  const { workspaceId, agentId } = useRouteParams("agentMemory");
-  // Another agent starts over: its search and open tab are its own.
-  return <MemoryPage key={`${workspaceId}/${agentId}`} workspaceId={workspaceId} agentId={agentId} />;
-}
-
-function MemoryPage({ workspaceId, agentId }: { workspaceId: string; agentId: string }) {
-  const t = useMessages("agents");
-  const agent = useApiQuery("getAgent", { workspaceId, agentId });
-  const rights = useAgentRights(workspaceId, agent.data);
-  useDocumentTitle(
-    agent.data === undefined ? t("memory.title") : t("memory.pageTitle", { name: agent.data.name }),
-  );
-  if (agent.isPending) return <ScreenLoading />;
-  if (agent.isError) {
-    return (
-      <div className="page">
-        <h1 className="page__title">{t("memory.title")}</h1>
-        <PartError title={t("profile.failed")} error={agent.error} onRetry={() => void agent.refetch()} />
-      </div>
-    );
-  }
-  return (
-    <div className="page page--wide agent-page">
-      <AppLink className="app-link agent-back" route="agent" params={{ workspaceId, agentId }}>
-        <ArrowLeft size={16} aria-hidden="true" /> {t("memory.back", { name: agent.data.name })}
-      </AppLink>
-      <header className="agent-cover">
-        <AgentSigil
-          agentId={agentId}
-          appearance={agent.data.appearance}
-          name=""
-          aria-hidden="true"
-          size="lg"
-        />
-        <h1 className="page__title">{t("memory.pageTitle", { name: agent.data.name })}</h1>
-      </header>
-      <MemoryPanel agent={agent.data} workspaceId={workspaceId} rights={rights} />
-      <MemoryFiles agent={agent.data} workspaceId={workspaceId} />
-    </div>
-  );
-}
-
 export function MemoryPanel({
   agent,
   workspaceId,
@@ -113,7 +62,7 @@ export function MemoryPanel({
 }) {
   const t = useMessages("agents");
   const [query, setQuery] = useState("");
-  const [tab, setTab] = useState<Group>("known");
+  const [showArchived, setShowArchived] = useState(false);
   const memories = useApiQuery(
     "listAgentMemories",
     { workspaceId, agentId: agent.id, query: {} },
@@ -132,6 +81,11 @@ export function MemoryPanel({
       .filter(isScheduled)
       .filter((memory) => q === "" || `${memory.about ?? ""} ${memory.text}`.toLowerCase().includes(q))
       .sort((a, b) => Date.parse(a.validFrom ?? "") - Date.parse(b.validFrom ?? ""));
+    const searching = q !== "";
+    const nothingMatches =
+      scheduled.length === 0 &&
+      GROUPS.every((group) => notesIn(notes, group, query).length === 0) &&
+      notes.length > 0;
     body = (
       <>
         <Field label={t("memory.search")}>
@@ -157,42 +111,47 @@ export function MemoryPanel({
             </ul>
           </div>
         )}
-        <Tabs value={tab} onValueChange={(next) => setTab(GROUPS.find((group) => group === next) ?? "known")}>
-          <TabsList aria-label={t("memory.title")}>
-            {GROUPS.map((group) => (
-              <TabsTrigger key={group} value={group}>
-                {t(`memory.tab.${group}`, { count: notesIn(notes, group, "").length })}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-          {GROUPS.map((group) => {
-            const shown = notesIn(notes, group, query);
-            const total = notesIn(notes, group, "").length;
+        {searching && nothingMatches && (
+          <p className="page__muted" role="status">
+            {t("memory.noMatch", { query: query.trim() })}
+          </p>
+        )}
+        {GROUPS.map((group) => {
+          const total = notesIn(notes, group, "").length;
+          // What was set aside stays folded until asked for: it no longer guides the agent.
+          if (group === "archived" && !showArchived)
             return (
-              <TabsContent key={group} value={group}>
-                {total === 0 ? (
-                  <p className="page__muted">{t(`memory.empty.${group}`)}</p>
-                ) : shown.length === 0 ? (
-                  <p className="page__muted" role="status">
-                    {t("memory.noMatch", { query: query.trim() })}
-                  </p>
-                ) : (
-                  <ul className="memory-list" aria-label={t(`memory.tab.${group}`, { count: total })}>
-                    {shown.map((memory) => (
-                      <Note
-                        key={memory.id}
-                        memory={memory}
-                        agentId={agent.id}
-                        workspaceId={workspaceId}
-                        editable={rights.editLook}
-                      />
-                    ))}
-                  </ul>
-                )}
-              </TabsContent>
+              total > 0 && (
+                <Button key={group} variant="quiet" onClick={() => setShowArchived(true)}>
+                  {t("memory.showArchived", { count: total })}
+                </Button>
+              )
             );
-          })}
-        </Tabs>
+          const shown = notesIn(notes, group, query);
+          // While searching, a group with no hit steps aside; one line says when nothing matched.
+          if (searching && shown.length === 0) return null;
+          const label = t(`memory.tab.${group}`, { count: total });
+          return (
+            <div key={group} className="memory-group">
+              <GroupLabel as="h3">{label}</GroupLabel>
+              {total === 0 ? (
+                <p className="page__muted">{t(`memory.empty.${group}`)}</p>
+              ) : (
+                <ul className="memory-list" aria-label={label}>
+                  {shown.map((memory) => (
+                    <Note
+                      key={memory.id}
+                      memory={memory}
+                      agentId={agent.id}
+                      workspaceId={workspaceId}
+                      editable={rights.editLook}
+                    />
+                  ))}
+                </ul>
+              )}
+            </div>
+          );
+        })}
       </>
     );
   }
@@ -337,7 +296,7 @@ function ReviewCard({
         {t("memory.review.supersede")}
       </Button>
       <Button
-        variant="secondary"
+        variant="ghost"
         size="sm"
         disabled={busy || samePathConflict}
         title={samePathConflict ? t("memory.review.samePathNoKeepBoth") : undefined}
@@ -396,11 +355,11 @@ function ReviewCard({
     <li>
       <Callout tone="decision" className="memory-review__card" title={title} actions={actions}>
         <div className="memory-review__meta">
-          <Chip>{t(contradiction ? "memory.review.contradiction" : "memory.review.untrusted")}</Chip>
+          <span>{t(contradiction ? "memory.review.contradiction" : "memory.review.untrusted")}</span>
           {isNonTextMutation && (
-            <Chip>{t(review.op === "archive" ? "memory.review.op.archive" : "memory.review.op.rename")}</Chip>
+            <span>{t(review.op === "archive" ? "memory.review.op.archive" : "memory.review.op.rename")}</span>
           )}
-          <Chip>{t(`memory.kind.${review.kind}`)}</Chip>
+          <span>{t(`memory.kind.${review.kind}`)}</span>
           {review.about !== null && <span>{t("memory.about", { about: review.about })}</span>}
           {review.path !== null && <code>{review.path}</code>}
           {review.op === "rename" && review.newPath !== null && (
@@ -497,7 +456,7 @@ function Note({
             />
           </Field>
           <div className="section-form__actions">
-            <Button variant="ghost" onClick={() => setEditing(false)}>
+            <Button variant="quiet" onClick={() => setEditing(false)}>
               {t("instructions.discard")}
             </Button>
             <Button type="submit" variant="primary" disabled={text.trim() === ""} loading={rewrite.isPending}>
@@ -509,12 +468,12 @@ function Note({
         <p className="memory-note__text">{memory.text}</p>
       )}
       <p className="memory-note__meta">
-        <Chip>{t(`memory.kind.${memory.kind}`)}</Chip>
-        {memory.pinned && <Chip>{t("memory.pinned")}</Chip>}
-        {memory.verified && <Chip>{t("memory.verified")}</Chip>}
-        {memory.untrustedSource && <Chip>{t("memory.untrusted")}</Chip>}
-        {memory.supersededBy != null && <Chip>{t("memory.superseded")}</Chip>}
-        {scheduled && <Chip>{t("memory.scheduled")}</Chip>}
+        <span>{t(`memory.kind.${memory.kind}`)}</span>
+        {memory.pinned && <span>{t("memory.pinned")}</span>}
+        {memory.verified && <span>{t("memory.verified")}</span>}
+        {memory.untrustedSource && <span>{t("memory.untrusted")}</span>}
+        {memory.supersededBy != null && <span>{t("memory.superseded")}</span>}
+        {scheduled && <span>{t("memory.scheduled")}</span>}
         {memory.about !== null && <span>{t("memory.about", { about: memory.about })}</span>}
         {/* The server names the channel with its # already, and only for someone who may read it. */}
         {memory.origin?.channel != null && memory.origin.channel !== "" && (
@@ -666,7 +625,7 @@ function History({
 }
 
 /** The agent's memory files (`clients/acme.md`), read-only here. */
-function MemoryFiles({ agent, workspaceId }: { agent: AgentDetail; workspaceId: string }) {
+export function MemoryFiles({ agent, workspaceId }: { agent: AgentDetail; workspaceId: string }) {
   const t = useMessages("agents");
   const memories = useApiQuery(
     "listAgentMemories",
