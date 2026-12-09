@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
-import { FIRST, SEARCH_KINDS } from "./Search.tsx";
+import { excerpt, FIRST, SEARCH_KINDS } from "./Search.tsx";
 
 const PATH = "/workspace/workspace_birchwood/search";
 const field = () => screen.getByRole("searchbox", { name: "Search the workspace" });
@@ -27,9 +27,12 @@ describe("the search", () => {
     expect(await screen.findByText("Find pages, messages, files and rows you can see.")).toBeDefined();
     // The page is named for screen readers, without a visible title.
     expect(screen.getByRole("heading", { level: 1, name: "Search" })).toBeDefined();
+    // Nothing typed, nothing to ask yet.
+    expect(screen.queryByRole("button", { name: "Ask Scout" })).toBeNull();
     await app.user.type(field(), "notes");
     const files = await screen.findByRole("list", { name: "Files" });
-    const hit = within(files).getByRole("link", { name: /field-notes\.txt/ });
+    // The link is named by the title alone, whatever the marks inside it.
+    const hit = within(files).getByRole("link", { name: "field-notes.txt" });
     expect(hit.getAttribute("href")).toBe("/workspace/workspace_birchwood/files?file=fil_notes");
     expect(hit.textContent).toContain("#design");
     expect(within(hit).getByText("notes", { selector: "mark" })).toBeDefined();
@@ -37,6 +40,23 @@ describe("the search", () => {
     expect(screen.queryByRole("list", { name: "Messages" })).toBeNull();
     expect(app.address()).toBe(`${PATH}?q=notes`);
     expect(document.title).toBe("Search | Birchwood Labs | Vanr");
+  });
+
+  test("a result whose title does not match shows the text that did, in place of where it lives", async () => {
+    await renderApp({ path: `${PATH}?q=drying`, signedInAs: "usr_ana" });
+    const files = await screen.findByRole("list", { name: "Files" });
+    const hit = within(files).getByRole("link", { name: "field-notes.txt" });
+    expect(hit.textContent).toContain("Ink drying times by paper weight.");
+    expect(hit.textContent).not.toContain("#design");
+    expect(within(hit).getByText("drying", { selector: "mark" })).toBeDefined();
+  });
+
+  test("an excerpt starts a word or so before the match, so it shows in a narrow column", () => {
+    expect(excerpt("Ink drying times", "drying")).toBe("Ink drying times");
+    expect(excerpt("The press calendar moved twice, and the release now ships in March", "march")).toBe(
+      "…now ships in March",
+    );
+    expect(excerpt("Nothing here", "zebra")).toBeUndefined();
   });
 
   test("opens with the query in the address, and says when nothing matches", async () => {

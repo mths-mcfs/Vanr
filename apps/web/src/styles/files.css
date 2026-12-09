@@ -550,6 +550,13 @@
     font-weight: var(--vr-weight-strong);
   }
 
+  /* The text that matched, when the title did not: the matched words in the strong ink. */
+  .files-search__why .files-mark {
+    background: none;
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
   .files-search__more .vr-row__title {
     color: var(--vr-fg-muted);
     font-weight: var(--vr-weight-regular);

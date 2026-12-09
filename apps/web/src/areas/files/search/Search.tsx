@@ -20,13 +20,13 @@ import {
   Search,
   SlidersHorizontal,
 } from "lucide-react";
-import { type ReactElement, useDeferredValue, useEffect, useRef, useState } from "react";
+import { cloneElement, type ReactElement, useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import { z } from "zod";
 import { useRuntime } from "../../../app/context.tsx";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { Marked, TITLE_MAX, useRelativeTime } from "../shared.tsx";
+import { highlightParts, Marked, TITLE_MAX, useRelativeTime } from "../shared.tsx";
 
 /** The server returns at most this many hits of each kind. */
 export const PER_KIND = 30;
@@ -200,13 +200,13 @@ async function openDm(client: VanrClient, queries: QueryClient, workspaceId: str
   return dm.channelId;
 }
 
-/** One sentence and the page's one action: ask the agent the same thing. */
+/** One sentence and, once something is typed, the page's one action: ask the agent the same thing. */
 function Prompt({ sentence, q, agent }: { sentence: string; q: string; agent: AskAgent }) {
   const t = useMessages("files");
   return (
     <div className="files-search__prompt">
       <p>{sentence}</p>
-      {agent.name !== undefined && (
+      {agent.name !== undefined && q !== "" && (
         <Button variant="primary" loading={agent.opening} onClick={() => agent.ask(q)}>
           {t("search.askAgent", { name: agent.name })}
         </Button>
@@ -266,14 +266,14 @@ function Results({
         return (
           <Group key={kind} label={t(`search.kinds.${kind}`)}>
             {shown.map((hit) => (
-              <Row
+              <HitRow
                 key={`${hit.kind}:${hit.sourceId}:${hit.page ?? 0}`}
-                className="files-search__hit"
-                leading={<Icon icon={KIND_ICON[kind]} className="files-search__kind" />}
-                title={<Marked text={hit.title ?? hit.snippet.slice(0, 80)} query={q} />}
-                detail={where(hit)}
-                value={<time dateTime={hit.createdAt}>{when(hit.createdAt)}</time>}
-                link={hitLink(workspaceId, hit)}
+                workspaceId={workspaceId}
+                kind={kind}
+                hit={hit}
+                q={q}
+                where={where(hit)}
+                when={when(hit.createdAt)}
               />
             ))}
             {only === null && ofKind.length > FIRST && (
@@ -293,6 +293,84 @@ function Results({
         <p className="files-search__note">{t("search.capped", { count: PER_KIND })}</p>
       )}
     </>
+  );
+}
+
+/** Words of the query this text holds, as the marks find them. */
+const holds = (text: string, q: string) => highlightParts(text, q).some((part) => part.hit);
+
+/** Characters of context kept before the first match of an excerpt. */
+const LEAD = 16;
+
+/**
+ * One line of the matching text, starting a word or so before the first match, so the match shows
+ * in a narrow column; undefined when the text holds none of the query's words.
+ */
+export function excerpt(text: string, q: string): string | undefined {
+  const line = text.replace(/\s+/g, " ").trim();
+  let at = 0;
+  for (const part of highlightParts(line, q)) {
+    if (part.hit) {
+      if (at <= LEAD) return line;
+      const start = line.indexOf(" ", at - LEAD) + 1;
+      return `…${line.slice(start > 0 && start <= at ? start : at)}`;
+    }
+    at += part.text.length;
+  }
+  return undefined;
+}
+
+/**
+ * One result. The link is named by the title alone and described by the rest, so the marks inside
+ * never change its name. When the title holds none of the query's words, the middle column shows the
+ * text that matched instead of the place, so the person sees why it is here.
+ */
+function HitRow({
+  workspaceId,
+  kind,
+  hit,
+  q,
+  where,
+  when,
+}: {
+  workspaceId: string;
+  kind: Kind;
+  hit: SearchHit;
+  q: string;
+  where: string | undefined;
+  when: string;
+}) {
+  const id = useId();
+  const title = hit.title ?? hit.snippet.slice(0, 80);
+  const why = holds(title, q) ? undefined : excerpt(hit.snippet, q);
+  const detail = why ?? where;
+  const link = hitLink(workspaceId, hit);
+  return (
+    <Row
+      className="files-search__hit"
+      leading={<Icon icon={KIND_ICON[kind]} className="files-search__kind" />}
+      title={<Marked text={title} query={q} />}
+      detail={
+        detail === undefined ? undefined : (
+          <span id={`${id}-detail`} className={why === undefined ? undefined : "files-search__why"}>
+            {why === undefined ? detail : <Marked text={why} query={q} />}
+          </span>
+        )
+      }
+      value={
+        <time id={`${id}-when`} dateTime={hit.createdAt}>
+          {when}
+        </time>
+      }
+      link={
+        link === undefined
+          ? undefined
+          : cloneElement(link as ReactElement<Record<string, unknown>>, {
+              "aria-label": title,
+              "aria-describedby": detail === undefined ? `${id}-when` : `${id}-detail ${id}-when`,
+            })
+      }
+    />
   );
 }
 
