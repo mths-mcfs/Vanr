@@ -1119,7 +1119,8 @@
 
   .chat-starter {
     min-height: var(--vr-control-md);
-    padding: 0 var(--vr-space-3);
+    /* Narrow enough for three suggestions on one line under the composer. */
+    padding: 0 0.5625rem;
     border: 0;
     border-radius: 10px;
     background-color: var(--vr-bg-sunken);
@@ -1229,7 +1230,6 @@
     background-color: var(--vr-bg-inverse);
     color: var(--vr-fg-inverse);
     box-shadow: none;
-    opacity: 0.45;
     cursor: default;
   }
 
@@ -2375,6 +2375,16 @@
 
   .chat-start .chat-composer {
     padding-block: 0;
+  }
+
+  /* On the start the field has room for a few lines before the tools. */
+  .chat-start .chat-composer__field {
+    min-height: 4.25rem;
+  }
+
+  /* With the agent, the tools are attach and mention: formatting and emoji stay in what is typed. */
+  .chat--principal .chat-composer__extra {
+    display: none;
   }
 
   .chat-start__starting {

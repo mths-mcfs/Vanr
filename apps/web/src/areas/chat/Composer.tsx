@@ -907,7 +907,7 @@ export function Composer({
           </button>
           <button
             type="button"
-            className="chat-icon-button"
+            className="chat-icon-button chat-composer__extra"
             aria-label={t("composer.marks")}
             aria-expanded={formatting}
             aria-controls={marks}
@@ -918,7 +918,11 @@ export function Composer({
           </button>
           <Menu>
             <MenuTrigger asChild>
-              <button type="button" className="chat-icon-button" aria-label={t("mark.emoji")}>
+              <button
+                type="button"
+                className="chat-icon-button chat-composer__extra"
+                aria-label={t("mark.emoji")}
+              >
                 <Icon icon={Smile} size="sm" />
               </button>
             </MenuTrigger>
