@@ -149,13 +149,15 @@ test.describe("the Principal Agent's control plane", () => {
 
     // 3. Creating the sector asks the person who asked, on a card in the thread; approved, the sector exists.
     const main = page.getByRole("main");
+    // The thread's messages: a run's streamed words can show the same text until its answer takes its place.
+    const messages = main.getByRole("log", { name: t("chat", "thread.log"), exact: true });
     await main.getByRole("button", { name: t("control", "allow.anything"), exact: true }).click();
     await expect(
       main.getByText(
         t("control", "card.decidedBy", { status: t("control", "status.approved"), name: owner.name }),
       ),
     ).toBeVisible({ timeout: 30_000 });
-    await expect(main.getByText(/Used create_sector/)).toBeVisible({ timeout: 30_000 });
+    await expect(messages.getByText(/Used create_sector/)).toBeVisible({ timeout: 30_000 });
     const sectorBySlug = async () => {
       const { sectors } = await json<{ sectors: { id: string; slug: string }[] }>(
         await api.get(`${base}/sectors`),
@@ -214,7 +216,7 @@ test.describe("the Principal Agent's control plane", () => {
     const say = async (text: string, done: RegExp) => {
       await reply.fill(text);
       await reply.press("Enter");
-      await expect(main.getByText(done)).toBeVisible({ timeout: 30_000 });
+      await expect(messages.getByText(done)).toBeVisible({ timeout: 30_000 });
     };
     await say(`Draft the welcome process ${draftCall}`, /Used create_process_draft/);
     const card: Locator = main.getByRole("region", { name: PROCESS, exact: true });
