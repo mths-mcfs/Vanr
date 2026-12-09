@@ -15,12 +15,14 @@ import {
   Menu,
   MenuContent,
   MenuItem,
+  MenuRadioGroup,
+  MenuRadioItem,
   MenuTrigger,
   Row,
   Screen,
   useToast,
 } from "@vanr/ui";
-import { CalendarPlus, ChevronLeft, ChevronRight, Ellipsis, Plus, Repeat } from "lucide-react";
+import { CalendarPlus, ChevronDown, ChevronLeft, ChevronRight, Ellipsis, Plus, Repeat } from "lucide-react";
 import { type DragEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
@@ -46,7 +48,7 @@ import {
   type View,
 } from "./layout.ts";
 import { EventFormDialog } from "./NewEvent.tsx";
-import { ProposalCard } from "./Proposal.tsx";
+import { ProposalRow } from "./Proposal.tsx";
 import { RunDialog } from "./RunDialog.tsx";
 
 /** How often the calendar is read again, for the proposals and routine times that have no event of their own. */
@@ -131,7 +133,7 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
         </p>
       </div>
       <div className="work-cal__actions">
-        <ViewSwitch label={t("cal.view")} value={view} onChange={setView} name={(v) => t(`cal.view.${v}`)} />
+        <ViewMenu value={view} onChange={setView} />
         <Menu>
           <MenuTrigger asChild>
             <Button variant="ghost" icon={<Ellipsis size={16} />} aria-label={t("cal.moreActions")} />
@@ -230,32 +232,30 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
   );
 }
 
-/** The one switch between the views of the calendar: each always visible, the open one pressed. */
-function ViewSwitch({
-  label,
-  value,
-  onChange,
-  name,
-}: {
-  label: string;
-  value: View;
-  onChange: (next: View) => void;
-  name: (option: View) => string;
-}) {
+/** The views of the calendar, in one menu button that shows the open one. */
+function ViewMenu({ value, onChange }: { value: View; onChange: (next: View) => void }) {
+  const t = useMessages("work");
   return (
-    <fieldset className="work-cal-switch" aria-label={label}>
-      {VIEWS.map((option) => (
-        <button
-          key={option}
-          type="button"
-          className="work-cal-switch__option"
-          aria-pressed={option === value}
-          onClick={() => onChange(option)}
+    <Menu>
+      <MenuTrigger asChild>
+        <Button variant="quiet" aria-label={t("cal.viewIs", { view: t(`cal.view.${value}`) })}>
+          {t(`cal.view.${value}`)}
+          <ChevronDown size={14} aria-hidden="true" className="work-cal__caret" />
+        </Button>
+      </MenuTrigger>
+      <MenuContent align="end" aria-label={t("cal.view")}>
+        <MenuRadioGroup
+          value={value}
+          onValueChange={(next) => onChange(VIEWS.find((each) => each === next) ?? value)}
         >
-          {name(option)}
-        </button>
-      ))}
-    </fieldset>
+          {VIEWS.map((option) => (
+            <MenuRadioItem key={option} value={option}>
+              {t(`cal.view.${option}`)}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+      </MenuContent>
+    </Menu>
   );
 }
 
@@ -770,10 +770,9 @@ function Proposals({
   const pending = range.proposals.filter((proposal) => proposal.status === "pending");
   if (pending.length === 0) return null;
   return (
-    <section className="work-cal-proposals" aria-labelledby="work-cal-proposals">
-      <GroupLabel id="work-cal-proposals">{t("week.proposals")}</GroupLabel>
+    <Group label={t("week.proposals")} list={false} className="work-cal-proposals">
       {pending.map((proposal) => (
-        <ProposalCard
+        <ProposalRow
           key={proposal.id}
           workspaceId={workspaceId}
           proposal={proposal}
@@ -781,6 +780,6 @@ function Proposals({
           onStale={onStale}
         />
       ))}
-    </section>
+    </Group>
   );
 }

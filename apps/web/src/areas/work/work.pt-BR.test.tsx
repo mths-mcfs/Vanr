@@ -39,7 +39,7 @@ test("the calendar and the routines, in Portuguese", async () => {
   });
   await screen.findByRole("heading", { level: 1, name: "Agenda" });
   expect(screen.getByText("9 de nov. – 15 de nov. de 2026")).toBeDefined();
-  expect(screen.getByRole("region", { name: "Horários sugeridos" })).toBeDefined();
+  expect(screen.getByRole("group", { name: "Horários sugeridos" })).toBeDefined();
   expect(screen.getByText("Scout sugere um horário")).toBeDefined();
   const wednesday = screen.getByRole("region", { name: /^quarta-feira/ });
   expect(

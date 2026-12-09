@@ -608,6 +608,11 @@
     gap: var(--vr-space-2);
   }
 
+  .work-cal__caret {
+    margin-inline-start: 2px;
+    color: var(--vr-fg-subtle);
+  }
+
   .work-cal__range {
     margin: 0 0 0 var(--vr-space-2);
     font-size: var(--vr-text-lg);
@@ -615,43 +620,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  .work-cal-switch {
-    display: inline-flex;
-    gap: 2px;
-    min-inline-size: 0;
-    margin: 0;
-    padding: 3px;
-    border: 0;
-    border-radius: 10px;
-    background-color: var(--vr-bg-sunken);
-    box-shadow: var(--vr-shadow-well);
-  }
-
-  .work-cal-switch__option {
-    min-height: 1.625rem;
-    padding: 0 var(--vr-space-3);
-    border: 0;
-    border-radius: 7px;
-    background-color: transparent;
-    color: var(--vr-fg-muted);
-    font: inherit;
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    cursor: pointer;
-  }
-
-  .work-cal-switch__option:hover {
-    color: var(--vr-fg);
-  }
-
-  .work-cal-switch__option[aria-pressed="true"] {
-    background-color: var(--vr-bg-raised);
-    color: var(--vr-fg);
-    font-weight: var(--vr-weight-medium);
-    box-shadow: var(--vr-shadow-control);
-  }
-
-  .work-cal-switch__option:focus-visible,
   .work-cal-entry:focus-visible,
   .work-cal-date:focus-visible,
   .work-cal-hour__time:focus-visible,
@@ -665,13 +633,33 @@
     color: var(--vr-fg-muted);
   }
 
+  /* The agent's proposals: one group as wide as the grid, a row each, opened in place. */
+  .work-cal__bar + .vr-group-label {
+    margin-top: 0;
+  }
+
   .work-cal-proposals {
-    max-width: 47.5rem;
     margin-block-end: var(--vr-space-10);
   }
 
-  .work-cal-proposals > .vr-group-label {
-    margin-top: 0;
+  .work-cal-proposal > * {
+    position: relative;
+  }
+
+  .work-cal-proposal > * + *::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 1.125rem;
+    right: 0;
+    height: 1px;
+    background-color: var(--vr-line);
+  }
+
+  .work-cal-proposal__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
   }
 
   /* The agent's reason can be long: it wraps instead of running out of the group. */
@@ -749,9 +737,16 @@
     color: var(--vr-fg);
   }
 
+  /* A day's "+" shows while the pointer or the focus is on the day. */
   .work-cal-add {
     margin-inline-start: auto;
     color: var(--vr-fg-subtle);
+    opacity: 0;
+  }
+
+  .work-cal-col:hover .work-cal-add,
+  .work-cal-col:focus-within .work-cal-add {
+    opacity: 1;
   }
 
   /* What a day holds: small raised rows. Busy time from another calendar has nothing to open, so it lies flat. */
