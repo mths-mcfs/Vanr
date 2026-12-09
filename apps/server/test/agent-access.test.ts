@@ -63,11 +63,17 @@ async function team() {
     members: [ana],
   });
   const lia = await seedAgent(server, workspaceId, beto, "lia", [general]);
-  const helper = await seedAgent(server, workspaceId, ana, "helper");
-  return { w: ws(workspaceId), workspaceId, general, secret, ana, carla, beto, lia, helper };
+  return { w: ws(workspaceId), workspaceId, general, secret, ana, carla, beto, lia };
 }
 
 type Team = Awaited<ReturnType<typeof team>>;
+
+/** Lia archived in place, as migration 0021 left the other agents: the Principal Agent can't be archived by route. */
+const archived = (t: Team) =>
+  server.deps.db
+    .update(schema.agents)
+    .set({ archivedAt: new Date(), isPrimary: false })
+    .where(eq(schema.agents.id, t.lia.id));
 
 async function insertRun(t: Team, values: Partial<typeof schema.runs.$inferInsert> & { agentId: string }) {
   const id = newId("run");
@@ -199,7 +205,7 @@ describe("an archived agent", () => {
       });
       expect(skill.status).toBe(201);
       const ops = await seedChannel(server, t.workspaceId, { name: "ops", members: [t.ana] });
-      expect((await call(t.ana, "DELETE", base)).status).toBe(204);
+      await archived(t);
 
       const writes = [
         call(t.ana, "PUT", `${base}/runtime`, { harness: "model", model: "claude-opus-5-5" }),
@@ -242,7 +248,7 @@ describe("an archived agent", () => {
         authorId: t.lia.id,
         body: "Another draft.",
       });
-      expect((await call(t.ana, "DELETE", base)).status).toBe(204);
+      await archived(t);
       const writes = [
         call(t.ana, "PUT", `${base}/browser`, { permittedDomains: ["example.com"] }),
         call(t.ana, "PUT", `${base}/browser/policy`, { level: "free", sites: [] }),

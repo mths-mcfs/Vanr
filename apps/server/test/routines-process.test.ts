@@ -1,7 +1,7 @@
 // Routines that start a process (`ProcessRoutineTarget`) through a `ProcessLaunchPort` double, the input mapped from
 // each kind of fire, a routine's sector (who may set it, and its pause stopping every run) and the domain event
 // subscriber (`handleDomainEventForRoutines`): filters, at-least-once delivery, recursion and provenance.
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import type {
   DomainEvent,
@@ -44,6 +44,7 @@ import { signWebhook } from "../src/webhook-signature";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { reinstatePrincipal } from "./principal";
 import { call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 import { seedAgent as seedToolAgent, toolRun } from "./tool-run";
@@ -125,6 +126,8 @@ beforeAll(async () => {
   foreignProcess = await seedProcess(otherWorkspace, foreignSector, "Quote");
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
+// A test that seats its own agent makes it the workspace's Principal; Rita is it again for the next one.
+beforeEach(() => reinstatePrincipal(deps.db, agent.id));
 afterEach(async () => {
   bindRoutineProcessLaunch(deps, null);
   await deps.runtime.settle();
@@ -1743,6 +1746,9 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("process routines on Postgres wit
     pgSales = await seedSector(pgWorkspace, "sales", pg);
     pgQuote = await seedProcess(pgWorkspace, pgSales, "Quote", pg, pgAna);
   }, 2 * SERVER_TEST_MS);
+  beforeEach(async () => {
+    if (pgAgent) await reinstatePrincipal(pg.deps.db, pgAgent.id);
+  });
   afterAll(async () => {
     await pg?.stop();
     await admin?.end({ timeout: 5 });
