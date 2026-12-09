@@ -642,9 +642,9 @@ export const SECTOR_DB_ACTIONS = [
 export type SectorDataSource = { row: DatabaseRow; policy: schema.DatabasePolicyRow };
 
 /**
- * The data source the sector holds a live grant of (any mode: a data source only reads), the sector not archived,
- * the source of the same workspace and active, with limits that parse whole. Anything else is a refusal with its
- * reason: a grant with no limits or broken ones reads nothing.
+ * The data source the sector holds a live grant of (any mode: a data source only reads), the sector active (not
+ * paused or archived), the source of the same workspace and active, with limits that parse whole. Anything else is
+ * a refusal with its reason: a grant with no limits or broken ones reads nothing.
  */
 export async function sectorDataSource(
   db: Db,
@@ -669,6 +669,7 @@ export async function sectorDataSource(
         eq(sectorGrants.resourceKind, "data_source"),
         eq(sectorGrants.resourceId, sourceId),
         isNull(sectorGrants.revokedAt),
+        eq(sectors.status, "active"),
         isNull(sectors.archivedAt),
       ),
     )

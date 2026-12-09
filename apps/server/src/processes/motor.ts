@@ -126,6 +126,7 @@ const {
   routineExecutions,
   sectorGrants,
   connections,
+  mailConnections,
   issues,
   debates,
 } = schema;
@@ -842,9 +843,18 @@ export async function toolPoliciesFor(
 /**
  * The connector services the sector holds a live grant to write with (`use` or `write`): the destinations
  * allowed for writes when simulating or when no effect policy is wired. A `read` grant allows read-only
- * calls through `sectorCredentials` and `processEffectPolicy`, never writes.
+ * calls through `sectorCredentials` and `processEffectPolicy`, never writes. A mailbox granted to the sector the
+ * same way counts as `mail:<connectionId>`; the effect policy then narrows it to the send's recipients.
  */
 export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]> {
+  const live = (kind: "connection" | "mail_connection") =>
+    and(
+      eq(sectorGrants.workspaceId, scope.workspaceId),
+      eq(sectorGrants.sectorId, scope.sectorId),
+      eq(sectorGrants.resourceKind, kind),
+      inArray(sectorGrants.mode, ["use", "write"]),
+      isNull(sectorGrants.revokedAt),
+    );
   const rows = await db
     .select({ connector: connections.connector })
     .from(sectorGrants)
@@ -852,17 +862,19 @@ export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]
       connections,
       and(eq(connections.id, sectorGrants.resourceId), eq(connections.workspaceId, sectorGrants.workspaceId)),
     )
-    .where(
+    .where(and(live("connection"), isNull(connections.revokedAt)));
+  const mailboxes = await db
+    .select({ id: mailConnections.id })
+    .from(sectorGrants)
+    .innerJoin(
+      mailConnections,
       and(
-        eq(sectorGrants.workspaceId, scope.workspaceId),
-        eq(sectorGrants.sectorId, scope.sectorId),
-        eq(sectorGrants.resourceKind, "connection"),
-        inArray(sectorGrants.mode, ["use", "write"]),
-        isNull(sectorGrants.revokedAt),
-        isNull(connections.revokedAt),
+        eq(mailConnections.id, sectorGrants.resourceId),
+        eq(mailConnections.workspaceId, sectorGrants.workspaceId),
       ),
-    );
-  return [...new Set(rows.map((r) => r.connector))];
+    )
+    .where(live("mail_connection"));
+  return [...new Set([...rows.map((r) => r.connector), ...mailboxes.map((m) => `mail:${m.id}`)])];
 }
 
 /**

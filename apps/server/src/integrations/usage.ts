@@ -41,7 +41,7 @@ export async function reserveUsage(
   deps: AppDeps,
   input: UsageInput & { cap: number },
 ): Promise<string | null> {
-  if (input.cap <= 0) return null;
+  if (!(input.cap > 0)) return null;
   const at = deps.now();
   const since = new Date(at.getTime() - WINDOW_MS);
   const scope = scopeOf(input);

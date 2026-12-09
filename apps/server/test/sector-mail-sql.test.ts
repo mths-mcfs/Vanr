@@ -8,8 +8,8 @@ import { newId } from "@vanr/engine/ids";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import { and, eq, isNull } from "drizzle-orm";
 import { sectorDataSource } from "../src/integrations/databases";
-import { sectorMailbox } from "../src/integrations/mail-tools";
 import { buildMail } from "../src/integrations/mime";
+import { sectorMailbox } from "../src/integrations/sector-mail";
 import { pgliteGuardedConnector } from "../src/integrations/sql-identity";
 import { recordUsage, releaseUsage, reserveUsage } from "../src/integrations/usage";
 import { processEffectPolicy } from "../src/processes/executors";
@@ -21,7 +21,7 @@ import { call, ws } from "./route-calls";
 import { type Person, seedWorkspace } from "./seed";
 
 const { decisionItems, integrationUsage, processes, processRuns, processRunSteps, processVersions } = schema;
-const { sectorGrants, sectors } = schema;
+const { dataSources, mailConnections, sectorGrants, sectors } = schema;
 
 /** The recipient the fake SMTP refuses at RCPT: the send fails before anything went out. */
 const REFUSED = "ghost@partner.test";
@@ -338,20 +338,20 @@ describe("data_source:<id> in a process (G9)", () => {
   });
 });
 
-describe("mail:<id> in a process (G9)", () => {
-  const deliver = (subject: string) =>
-    mail.deliver(
-      "INBOX",
-      buildMail({
-        from: "buyer@partner.test",
-        to: [mail.user],
-        subject,
-        text: `About ${subject}`,
-        date: new Date(),
-        messageId: `<m${++n}@partner.test>`,
-      }),
-    );
+const deliver = (subject: string) =>
+  mail.deliver(
+    "INBOX",
+    buildMail({
+      from: "buyer@partner.test",
+      to: [mail.user],
+      subject,
+      text: `About ${subject}`,
+      date: new Date(),
+      messageId: `<m${++n}@partner.test>`,
+    }),
+  );
 
+describe("mail:<id> in a process (G9)", () => {
   test(
     "a read grant searches and reads with no person asked, and can't send even after approval",
     async () => {
@@ -458,7 +458,7 @@ describe("mail:<id> in a process (G9)", () => {
 });
 
 describe("the effect policy of a sector resource", () => {
-  test("reads are K0, sends K2 and always asked, any other name K3", async () => {
+  test("reads are K0, a send K2 and always asked, any other name (a reply too) K3", async () => {
     const policy = processEffectPolicy(() => server.deps);
     const sectorId = await newSector("Policy");
     const classify = (service: string, action: string) =>
@@ -468,7 +468,7 @@ describe("the effect policy of a sector resource", () => {
     expect(await classify(`data_source:${sourceId}`, "insert")).toBe("K3");
     expect(await classify(`mail:${mailboxId}`, "search")).toBe("K0");
     expect(await classify(`mail:${mailboxId}`, "read")).toBe("K0");
-    expect(await classify(`mail:${mailboxId}`, "reply")).toBe("K2");
+    expect(await classify(`mail:${mailboxId}`, "reply")).toBe("K3");
     expect(await classify(`mail:${mailboxId}`, "send")).toBe("K2");
     expect(await classify(`mail:${mailboxId}`, "delete")).toBe("K3");
     const approval = (tool: string) => policy.approval?.({ workspaceId, sectorId, tool });
@@ -476,5 +476,251 @@ describe("the effect policy of a sector resource", () => {
     expect(await approval(`mail:${mailboxId}.reply`)).toBe("ask");
     expect(await approval(`mail:${mailboxId}.read`)).toBeNull();
     expect(await approval(`data_source:${sourceId}.query`)).toBeNull();
+  });
+});
+
+/** The open decision of a waiting run, as the approver reads it. */
+async function decisionOf(runId: string) {
+  const [decision] = await server.deps.db
+    .select()
+    .from(decisionItems)
+    .where(eq(decisionItems.processRunId, runId));
+  return decision;
+}
+
+/** Sets account switches for the length of `fn`, then puts them back. */
+async function withSwitches<T>(
+  table: typeof mailConnections | typeof dataSources,
+  id: string,
+  set: { disabledActions?: string[]; confirmActions?: string[] },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const { db } = server.deps;
+  const reset =
+    table === mailConnections ? { disabledActions: [], confirmActions: [] } : { disabledActions: [] };
+  await db.update(table).set(set).where(eq(table.id, id));
+  try {
+    return await fn();
+  } finally {
+    await db.update(table).set(reset).where(eq(table.id, id));
+  }
+}
+
+/** Turns a fake-server failure on for the length of `fn`. */
+async function withFault<T>(fault: keyof FakeMailServer["faults"], fn: () => Promise<T>): Promise<T> {
+  mail.faults[fault] = true;
+  try {
+    return await fn();
+  } finally {
+    mail.faults[fault] = false;
+  }
+}
+
+describe("data_source:<id>: tables, hidden columns, switches and a paused sector", () => {
+  test("tables takes no input and lists the grant's tables", async () => {
+    const sector = await newSector("Tables");
+    await grant(sector, "data_source", sourceId, dbPolicy());
+    const tables = (input: Record<string, unknown>) =>
+      runSteps(sector, [
+        {
+          kind: "connector_action",
+          config: { service: `data_source:${sourceId}`, action: "tables", effect: "K0", input },
+        },
+      ]);
+    const listed = await tables({});
+    expect(listed.run?.status).toBe("succeeded");
+    expect(listed.steps[0]?.output).toEqual({ source: "Stock", tables: [expect.stringContaining("items")] });
+    const extra = await tables({ schema: "public" });
+    expect(extra.run?.status).toBe("failed");
+    expect(extra.steps[0]?.error).toContain("schema");
+  });
+
+  test("a hidden column stays hidden; the others read", async () => {
+    const sector = await newSector("Masked");
+    await grant(
+      sector,
+      "data_source",
+      sourceId,
+      dbPolicy({ maskedColumns: ["items.name"], queriesPerDay: 5 }),
+    );
+    const hidden = await runSteps(sector, [query("select name from items")]);
+    expect(hidden.steps[0]?.error).toContain("is hidden");
+    const ids = await runSteps(sector, [query("select id from items order by id")]);
+    expect(ids.steps[0]?.output).toMatchObject({ rows: [{ id: 1 }, { id: 2 }] });
+  });
+
+  test("a query the workspace turned off is refused and counts nothing", async () => {
+    const sector = await newSector("Off");
+    await grant(sector, "data_source", sourceId, dbPolicy());
+    const off = await withSwitches(dataSources, sourceId, { disabledActions: ["query"] }, () =>
+      runSteps(sector, [query("select name from items")]),
+    );
+    expect(off.steps[0]?.error).toContain('"query" is off for this workspace');
+    expect(await usageOf(sector, "db_query")).toHaveLength(0);
+  });
+
+  test("a paused sector's grants resolve to nothing", async () => {
+    const { db } = server.deps;
+    const paused = await newSector("Paused");
+    await grant(paused, "data_source", sourceId, dbPolicy());
+    await grant(paused, "mail_connection", mailboxId, mailPolicy());
+    const where = { workspaceId, sectorId: paused };
+    expect(await sectorDataSource(db, where, sourceId)).toHaveProperty("row");
+    expect(await sectorMailbox(db, where, mailboxId)).toHaveProperty("account");
+    await db.update(sectors).set({ status: "paused" }).where(eq(sectors.id, paused));
+    expect(await sectorDataSource(db, where, sourceId)).toEqual({
+      refused: "The sector holds no grant of this data source",
+    });
+    expect(await sectorMailbox(db, where, mailboxId)).toEqual({
+      refused: "The sector holds no grant of this mailbox",
+    });
+  });
+});
+
+describe("mail:<id>: reply, recipients, quota and the server's failures", () => {
+  const send = (input: Record<string, unknown>) =>
+    mailStep("send", { to: ["buyer@partner.test"], subject: "Quote", text: "Here it is", ...input }, "K2");
+
+  test("a reply is refused, even approved, and nothing goes out", async () => {
+    const sector = await newSector("Reply");
+    await grant(sector, "mail_connection", mailboxId, mailPolicy({ sendsPerDay: 5 }));
+    const uid = deliver("Please reply");
+    const sentBefore = mail.sent.length;
+    const asked = await runSteps(sector, [mailStep("reply", { uid, text: "Sure" }, "K2")]);
+    expect(asked.run?.status).toBe("waiting");
+    const after = await approve(asked.runId);
+    expect(after.run?.status).toBe("failed");
+    expect(after.steps[0]?.error).toContain('can\'t "reply" yet');
+    expect(mail.sent.length).toBe(sentBefore);
+    expect(await usageOf(sector, "mail_send")).toHaveLength(0);
+  });
+
+  test("the approval shows every recipient; a cc outside the grant's list is refused", async () => {
+    const sector = await newSector("Cc");
+    await grant(sector, "mail_connection", mailboxId, mailPolicy({ sendsPerDay: 5 }));
+    const sentBefore = mail.sent.length;
+    const asked = await runSteps(sector, [send({ cc: ["boss@elsewhere.test"] })]);
+    const card = JSON.stringify((await decisionOf(asked.runId))?.payload);
+    expect(card).toContain("buyer@partner.test");
+    expect(card).toContain("boss@elsewhere.test");
+    expect(card).toContain("Quote");
+    const after = await approve(asked.runId);
+    expect(after.steps[0]?.error).toContain("may not send to boss@elsewhere.test");
+    expect(mail.sent.length).toBe(sentBefore);
+    expect(await usageOf(sector, "mail_send")).toHaveLength(0);
+  });
+
+  test("a grant of zero sends a day sends nothing", async () => {
+    const sector = await newSector("Zero");
+    await grant(sector, "mail_connection", mailboxId, mailPolicy({ sendsPerDay: 0 }));
+    const sentBefore = mail.sent.length;
+    const after = await approve((await runSteps(sector, [send({})])).runId);
+    expect(after.steps[0]?.error).toContain("Daily limit of 0 emails reached");
+    expect(mail.sent.length).toBe(sentBefore);
+  });
+
+  test("the unit stays spent when the server took the mail, whether the copy in Sent failed or the answer never came", async () => {
+    const sentOut = await newSector("SentOut");
+    await grant(sentOut, "mail_connection", mailboxId, mailPolicy({ sendsPerDay: 5 }));
+    const copyFailed = await withFault("listFails", async () =>
+      approve((await runSteps(sentOut, [send({})])).runId),
+    );
+    expect(copyFailed.run?.status).toBe("succeeded");
+    expect(copyFailed.steps[0]?.output).toMatchObject({ sent: true });
+    expect(await usageOf(sentOut, "mail_send")).toHaveLength(1);
+
+    const ambiguous = await newSector("Ambiguous");
+    await grant(ambiguous, "mail_connection", mailboxId, mailPolicy({ sendsPerDay: 5 }));
+    const unknown = await withFault("dropAfterData", async () =>
+      approve((await runSteps(ambiguous, [send({})])).runId),
+    );
+    expect(unknown.run?.status).toBe("failed");
+    expect(unknown.steps[0]?.error).toContain("may have gone out");
+    expect(await usageOf(ambiguous, "mail_send")).toHaveLength(1);
+  });
+
+  test("folders lists the mailbox's folders on a read grant", async () => {
+    const sector = await newSector("Folders");
+    await grant(sector, "mail_connection", mailboxId, mailPolicy(), "read");
+    const run = await runSteps(sector, [mailStep("folders", {})]);
+    expect(run.run?.status).toBe("succeeded");
+    expect(run.steps[0]?.output).toMatchObject({
+      folders: expect.arrayContaining([{ name: "INBOX", special: "inbox" }]),
+    });
+  });
+
+  test("an action the workspace turned off is refused; one it asks for waits for a person, a read too", async () => {
+    const sector = await newSector("Switches");
+    await grant(sector, "mail_connection", mailboxId, mailPolicy(), "read");
+    const off = await withSwitches(mailConnections, mailboxId, { disabledActions: ["search"] }, () =>
+      runSteps(sector, [mailStep("search", {})]),
+    );
+    expect(off.steps[0]?.error).toContain('"search" is off for this workspace');
+    const uid = deliver("Confirm me");
+    const asked = await withSwitches(mailConnections, mailboxId, { confirmActions: ["read"] }, () =>
+      runSteps(sector, [mailStep("read", { uid })]),
+    );
+    expect(asked.run?.status).toBe("waiting");
+    expect(await decisionOf(asked.runId)).toBeDefined();
+  });
+});
+
+describe("mail:<id>.send after outside content (flag A)", () => {
+  /** A run that reads the data source first (K0, flag A), then sends. */
+  async function readThenSend(policy: Record<string, unknown>, mail: { to: string[]; cc?: string[] }) {
+    const sector = await newSector("Tainted");
+    await grant(sector, "data_source", sourceId, dbPolicy({ queriesPerDay: 5 }));
+    await grant(sector, "mail_connection", mailboxId, mailPolicy({ sendsPerDay: 5, ...policy }));
+    const run = await runSteps(sector, [
+      query("select name from items"),
+      mailStep("send", { subject: "Stock", text: "Two items", cc: [], ...mail }, "K2"),
+    ]);
+    return { sector, run };
+  }
+
+  test("to the grant's own list, a person is asked and the send goes out once approved", async () => {
+    const sentBefore = mail.sent.length;
+    const { run } = await readThenSend(
+      { recipientAllowlist: ["@partner.test"] },
+      { to: ["buyer@partner.test"] },
+    );
+    expect(run.run?.status).toBe("waiting");
+    expect(await decisionOf(run.runId)).toBeDefined();
+    expect(mail.sent.length).toBe(sentBefore);
+    const after = await approve(run.runId);
+    expect(after.run?.status).toBe("succeeded");
+    expect(mail.sent.length).toBe(sentBefore + 1);
+  });
+
+  test("to a workspace domain, with an empty list, a person is asked and the send goes out once approved", async () => {
+    const sentBefore = mail.sent.length;
+    const { run } = await readThenSend(
+      { recipientAllowlist: [] },
+      { to: ["colleague@sector-mail-sql.test"] },
+    );
+    expect(run.run?.status).toBe("waiting");
+    const after = await approve(run.runId);
+    expect(after.run?.status).toBe("succeeded");
+    expect(mail.sent.at(-1)?.to).toEqual(["colleague@sector-mail-sql.test"]);
+    expect(mail.sent.length).toBe(sentBefore + 1);
+  });
+
+  test("to an outside address the list doesn't name, the gate denies with no one asked: an empty list or a cc", async () => {
+    const sentBefore = mail.sent.length;
+    const cases = [
+      { policy: { recipientAllowlist: [] }, mail: { to: ["buyer@partner.test"] } },
+      {
+        policy: { recipientAllowlist: ["@partner.test"] },
+        mail: { to: ["buyer@partner.test"], cc: ["x@elsewhere.test"] },
+      },
+    ];
+    for (const c of cases) {
+      const { sector, run } = await readThenSend(c.policy, c.mail);
+      expect(run.run?.status).toBe("failed");
+      expect(run.steps[1]?.error).toContain("untrusted_to_external");
+      expect(await decisionOf(run.runId)).toBeUndefined();
+      expect(await usageOf(sector, "mail_send")).toHaveLength(0);
+    }
+    expect(mail.sent.length).toBe(sentBefore);
   });
 });
