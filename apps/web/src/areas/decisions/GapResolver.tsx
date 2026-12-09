@@ -1,19 +1,20 @@
 // What a decision writes down with it, so the next case decides itself. Nothing ticked decides this case
 // once. "Save a precedent" keeps the rule in the sector's memory (or the process's); "Write it in the
-// wiki" creates a page or edits one, with the edit shown as a diff before sending. Whatever is ticked
-// goes in the same transaction as the decision: all of it is written, or none.
+// wiki" creates a page or edits one, with the edit shown as a diff before sending. Whatever is switched
+// on goes in the same transaction as the decision: all of it is written, or none. One group: a switch row
+// for each, with its fields under it while it is on.
 import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem, WikiDocKind } from "@vanr/contract";
 import {
   Button,
-  Callout,
-  Checkbox,
   Field,
+  Group,
   Input,
   Radio,
   RadioGroup,
   Select,
   SelectItem,
+  SwitchRow,
   Textarea,
 } from "@vanr/ui";
 import { useEffect } from "react";
@@ -156,20 +157,19 @@ export function GapResolver({
           : "once";
 
   return (
-    <fieldset className="decision-capture">
-      <legend className="decision-capture__title">{t("capture.title")}</legend>
-      <p className="decision-capture__mode" aria-live="polite">
+    <Group label={t("capture.title")} list={false}>
+      <p className="decision-note" aria-live="polite">
         {t(`capture.mode.${mode}`)}
       </p>
-      <Checkbox
-        label={t("capture.precedent")}
-        hint={precedentAllowed ? t("capture.precedent.hint") : t("capture.precedent.noSector")}
+      <SwitchRow
+        title={t("capture.precedent")}
+        detail={precedentAllowed ? t("capture.precedent.hint") : t("capture.precedent.noSector")}
         checked={capture.precedentOn}
         disabled={!precedentAllowed}
-        onCheckedChange={(on) => set({ precedentOn: on === true })}
+        onCheckedChange={(on) => set({ precedentOn: on })}
       />
       {capture.precedentOn && (
-        <div className="decision-capture__group">
+        <div className="decision-form">
           <Field label={t("precedent.text")} hint={t("precedent.text.hint")}>
             <Textarea
               value={capture.precedent.text}
@@ -178,7 +178,7 @@ export function GapResolver({
               onChange={(event) => setPrecedent({ text: event.target.value })}
             />
           </Field>
-          <div className="decision-capture__row">
+          <div className="decision-form__row">
             <Field label={t("precedent.kind")}>
               <Select
                 value={capture.precedent.kind}
@@ -215,14 +215,14 @@ export function GapResolver({
           )}
         </div>
       )}
-      <Checkbox
-        label={t("capture.wiki")}
-        hint={t("capture.wiki.hint")}
+      <SwitchRow
+        title={t("capture.wiki")}
+        detail={t("capture.wiki.hint")}
         checked={capture.wikiOn}
-        onCheckedChange={(on) => set({ wikiOn: on === true })}
+        onCheckedChange={(on) => set({ wikiOn: on })}
       />
       {capture.wikiOn && (
-        <div className="decision-capture__group">
+        <div className="decision-form">
           <Field label={t("wiki.target")}>
             <RadioGroup
               value={capture.target}
@@ -253,13 +253,13 @@ export function GapResolver({
             />
           )}
           {capture.target === "existing" && page !== null && capture.refreshed && (
-            <p className="decision-capture__mode" role="status">
+            <p className="decision-form__note" role="status">
               {t("wiki.page.refreshed")}
             </p>
           )}
           {(capture.target === "new" || page !== null) && (
             <>
-              <div className="decision-capture__row">
+              <div className="decision-form__row">
                 <Field
                   label={t("wiki.title")}
                   hint={
@@ -316,7 +316,7 @@ export function GapResolver({
           )}
         </div>
       )}
-    </fieldset>
+    </Group>
   );
 }
 
@@ -415,19 +415,14 @@ function PagePicker({
         </Select>
       </Field>
       {(nextSync === "failed" || nextSync === "replaced") && (
-        <Callout
-          tone="danger"
-          role="alert"
-          actions={
-            nextSync === "failed" ? (
-              <Button size="sm" onClick={() => void read.refetch()}>
-                {t("action.retry")}
-              </Button>
-            ) : undefined
-          }
-        >
-          {t(nextSync === "replaced" ? "wiki.page.replaced" : "wiki.page.unavailable")}
-        </Callout>
+        <div className="decision-form__note decision-note--action" data-tone="danger" role="alert">
+          <span>{t(nextSync === "replaced" ? "wiki.page.replaced" : "wiki.page.unavailable")}</span>
+          {nextSync === "failed" && (
+            <Button variant="quiet" size="sm" onClick={() => void read.refetch()}>
+              {t("action.retry")}
+            </Button>
+          )}
+        </div>
       )}
     </>
   );

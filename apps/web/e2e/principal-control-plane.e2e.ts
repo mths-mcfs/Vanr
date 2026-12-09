@@ -347,9 +347,7 @@ test.describe("the Principal Agent's control plane", () => {
       await page.goto(`${home}/decisions`);
       await page.getByRole("link", { name: QUESTION, exact: true }).click();
       await expect(page.getByRole("heading", { level: 1, name: QUESTION, exact: true })).toBeVisible();
-      await expect(
-        page.getByText(t("decisions", "kind.knowledge_gap"), { exact: true }).first(),
-      ).toBeVisible();
+      await expect(page.getByText(t("decisions", "kind.knowledge_gap")).first()).toBeVisible();
     } finally {
       await graph.close();
     }

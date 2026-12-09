@@ -1,100 +1,157 @@
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
-import { chooseOption, renderApp } from "../../../test/app.tsx";
+import { renderApp } from "../../../test/app.tsx";
 import { item } from "./fixtures.ts";
 import { decisionsServer, WORKSPACE } from "./testing.test.ts";
 
 const QUEUE = `/workspace/${WORKSPACE}/decisions`;
 
-const open = async (setup?: (fake: ReturnType<typeof decisionsServer>) => void) => {
+const open = async (setup?: (fake: ReturnType<typeof decisionsServer>) => void, path: string = QUEUE) => {
   const fake = decisionsServer();
   setup?.(fake);
-  const app = await renderApp({ path: QUEUE, signedInAs: "usr_ana", server: fake.server });
-  await screen.findByRole("heading", { level: 1, name: "Decisions" });
+  const app = await renderApp({ path, signedInAs: "usr_ana", server: fake.server });
   return { app, ...fake };
 };
 
+/** The queue's own reads: pages of 50. The rail's badge reads the queue too, in its own way. */
 const listCalls = (server: ReturnType<typeof decisionsServer>["server"]) =>
-  server.calls.filter((call) => call.method === "listDecisions").map((call) => call.params);
+  server.calls
+    .filter((call) => call.method === "listDecisions" && call.params.limit === "50")
+    .map((call) => call.params);
 
-describe("the decision queue", () => {
-  test("lists every open item with its kind, sector, effect and urgency, each linking to its page", async () => {
+const group = async (name: string) => within(await screen.findByRole("article", { name }));
+
+describe("what waits for the person", () => {
+  test("each waiting item is a group: what is asked, where it came from, why it stopped, and its answers", async () => {
     await open();
-    const list = within(await screen.findByRole("list", { name: "Open decisions" }));
-    await list.findByRole("article", { name: "Post in #print-queue" });
-    for (const kind of [
-      "Approval",
-      "Knowledge gap",
-      "Process question",
-      "Debate between sectors",
-      "Page contradicted",
-      "Promotion conflict",
-      "Desk handoff",
+    const list = within(await screen.findByRole("list", { name: "Waiting for you" }));
+    for (const title of [
+      "Post in #print-queue",
+      "Do we refund a misprinted rush order?",
+      "Which paper for the Hartley job?",
+      "Do we take weekend rush jobs?",
+      "Ink suppliers",
+      "Press checklist",
+      "Customer wants to talk about an invoice",
     ])
-      expect(list.getAllByText(kind).length).toBeGreaterThan(0);
-    const approval = within(list.getByRole("article", { name: "Post in #print-queue" }));
-    expect(approval.getByRole("meter", { name: "Effect" }).getAttribute("aria-valuetext")).toBe(
-      "K2 · Acts outside the workspace",
+      expect(await list.findByRole("heading", { level: 2, name: title })).toBeDefined();
+
+    const gap = await group("Do we refund a misprinted rush order?");
+    expect(await gap.findByText("Print room · Knowledge gap")).toBeDefined();
+    expect(
+      gap.getByRole("link", { name: "Do we refund a misprinted rush order?" }).getAttribute("href"),
+    ).toBe(`/workspace/${WORKSPACE}/decisions/dec_gap`);
+    // The reason it stopped opens the page with the full evidence.
+    expect(gap.getByRole("link", { name: /^Why it stopped/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/decisions/dec_gap`,
     );
-    expect(await approval.findByText("Print room")).toBeDefined();
-    expect(approval.getByRole("link", { name: "Post in #print-queue" }).getAttribute("href")).toBe(
-      `/workspace/${WORKSPACE}/decisions/dec_approval`,
+    expect(gap.getByText("No rule covers this case")).toBeDefined();
+    expect(gap.getByRole("link", { name: "Conversation" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/channel/ch_general`,
     );
-    // Due within the day: said in words.
-    const ask = within(list.getByRole("article", { name: "Which paper for the Hartley job?" }));
-    expect(ask.getByText(/^Due /)).toBeDefined();
-    // No sector, no badge.
-    const promote = within(list.getByRole("article", { name: "Press checklist" }));
-    expect(promote.queryByText("Print room") === null).toBe(true);
+
+    // Due today: said in the decision tone. No count and no statistics anywhere.
+    const ask = await group("Which paper for the Hartley job?");
+    expect(ask.getByText("due today")).toBeDefined();
+    const main = within(screen.getByRole("main"));
+    expect(main.queryByRole("figure") === null).toBe(true);
+    expect(main.queryByRole("tab") === null).toBe(true);
+    expect(main.queryByRole("heading", { level: 1 }) === null).toBe(true);
   });
 
-  test("the closed tab lists what ended, and says so when nothing did", async () => {
+  test("an approval is approved or refused in place, sending the hash of the effect shown", async () => {
     const { app, state } = await open();
-    await app.user.click(screen.getByRole("tab", { name: "Closed" }));
-    expect(await screen.findByText("Nothing closed yet")).toBeDefined();
-    expect(listCalls(app.server).at(-1)?.status).toBe("closed");
-
-    const done = item("dec_done", "knowledge_gap", { title: "Old refund question", status: "dismissed" });
-    state.items.push(done);
-    app.unmount();
-    const again = await renderApp({ path: QUEUE, signedInAs: "usr_ana", server: app.server });
-    await again.user.click(await screen.findByRole("tab", { name: "Closed" }));
-    const card = within(await screen.findByRole("article", { name: "Old refund question" }));
-    expect(card.getByText("Dismissed")).toBeDefined();
-  });
-
-  test("a kind chip filters the queue, and pressing it again shows every kind", async () => {
-    const { app } = await open();
-    await screen.findByRole("article", { name: "Post in #print-queue" });
-    await app.user.click(screen.getByRole("button", { name: "Process question" }));
+    const approval = await group("Post in #print-queue");
+    expect(await approval.findByText("Acts outside the workspace")).toBeDefined();
+    expect(
+      await approval.findByText("The workspace asks a person before this kind of action."),
+    ).toBeDefined();
+    expect(approval.getByRole("button", { name: "Refuse" })).toBeDefined();
+    await app.user.click(await approval.findByRole("button", { name: "Approve post" }));
+    await waitFor(() =>
+      expect(state.resolved.at(-1)).toEqual({
+        decisionId: "dec_approval",
+        body: { choice: "approve", payloadHash: "hash_post_1" },
+      }),
+    );
     await waitFor(() =>
       expect(screen.queryByRole("article", { name: "Post in #print-queue" }) === null).toBe(true),
     );
-    expect(screen.getByRole("article", { name: "Which paper for the Hartley job?" })).toBeDefined();
-    expect(listCalls(app.server).at(-1)?.kind).toBe("process_ask");
-    expect(screen.getByRole("button", { name: "Process question" }).getAttribute("aria-pressed")).toBe(
-      "true",
+  });
+
+  test("an item with fixed answers is decided with one press; one that takes words, with a short answer", async () => {
+    const { app, state } = await open();
+    const debate = await group("Do we take weekend rush jobs?");
+    await app.user.click(await debate.findByRole("button", { name: "Uphold the objection" }));
+    await waitFor(() =>
+      expect(state.resolved.at(-1)).toEqual({
+        decisionId: "dec_debate",
+        body: { choice: "uphold_objection" },
+      }),
     );
 
-    await app.user.click(screen.getByRole("button", { name: "Process question" }));
-    expect(await screen.findByRole("article", { name: "Post in #print-queue" })).toBeDefined();
-    expect(listCalls(app.server).at(-1)?.kind).toBeUndefined();
+    const ask = await group("Which paper for the Hartley job?");
+    await app.user.click(await ask.findByRole("button", { name: "Gloss" }));
+    await waitFor(() =>
+      expect(state.resolved.at(-1)).toEqual({ decisionId: "dec_ask", body: { choice: "Gloss" } }),
+    );
+
+    const gap = await group("Do we refund a misprinted rush order?");
+    const decide = await gap.findByRole("button", { name: "Decide" });
+    expect(decide.hasAttribute("disabled")).toBe(true);
+    await app.user.type(gap.getByRole("textbox", { name: "Decision" }), "Refund half");
+    await app.user.click(decide);
+    await waitFor(() =>
+      expect(state.resolved.at(-1)).toEqual({ decisionId: "dec_gap", body: { choice: "Refund half" } }),
+    );
   });
 
-  test("the sector filters the queue and the coverage together", async () => {
-    const { app } = await open();
-    await screen.findByRole("article", { name: "Press checklist" });
-    await chooseOption(app, screen.getByRole("combobox", { name: "Sector" }), "Sales");
-    await waitFor(() => expect(listCalls(app.server).at(-1)?.sectorId).toBe("sec_sales"));
-    expect(await screen.findByText("Nothing waits on you")).toBeDefined();
-    const coverage = app.server.calls.filter((call) => call.method === "getDecisionCoverage");
-    expect(coverage.at(-1)?.params.sectorId).toBe("sec_sales");
-    expect(screen.getByRole("region", { name: "Knowledge coverage of this sector" })).toBeDefined();
-
-    await chooseOption(app, screen.getByRole("combobox", { name: "Sector" }), "Every sector");
-    expect(await screen.findByRole("article", { name: "Press checklist" })).toBeDefined();
+  test("whoever may not decide an item reads it without the answers", async () => {
+    const fake = decisionsServer();
+    await renderApp({ path: QUEUE, signedInAs: "usr_iris", server: fake.server });
+    const gap = await group("Do we refund a misprinted rush order?");
+    expect(await gap.findByText("Only the sector's leads and workspace admins decide this.")).toBeDefined();
+    expect(gap.queryByRole("button") === null).toBe(true);
+    const approval = await group("Post in #print-queue");
+    expect(await approval.findByText("Only the agent's owner decides this request.")).toBeDefined();
   });
 
+  test("an item someone else decided first says so in its group, with a reload", async () => {
+    const { app, state } = await open();
+    const debate = await group("Do we take weekend rush jobs?");
+    const row = state.items.find((each) => each.id === "dec_debate");
+    if (row) row.status = "resolved";
+    await app.user.click(await debate.findByRole("button", { name: "Accept the synthesis" }));
+    const alert = within(await debate.findByRole("alert"));
+    expect(alert.getByText("Someone already decided this. Reload to see the outcome.")).toBeDefined();
+    expect(alert.getByRole("button", { name: "Reload" })).toBeDefined();
+  });
+
+  test("nothing waiting is one sentence, and the way to what was decided", async () => {
+    const { app } = await open(({ state }) => {
+      state.items = [
+        item("dec_done", "knowledge_gap", { title: "Old refund question", status: "dismissed" }),
+      ];
+    });
+    expect(await screen.findByText("Nothing waits for you.")).toBeDefined();
+    await app.user.click(screen.getByRole("link", { name: "See what was decided" }));
+    const decided = within(await screen.findByRole("list", { name: "Already decided" }));
+    const row = await decided.findByRole("link", { name: /Old refund question/ });
+    expect(row.textContent).toContain("Dismissed");
+    expect(row.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/decisions/dec_done`);
+    expect(listCalls(app.server).at(-1)?.status).toBe("closed");
+  });
+
+  test("the address narrows the queue to a sector or a kind", async () => {
+    const { app } = await open(undefined, `${QUEUE}?sector=sec_sales&kind=process_ask`);
+    await waitFor(() =>
+      expect(listCalls(app.server).at(-1)).toMatchObject({ sectorId: "sec_sales", kind: "process_ask" }),
+    );
+    expect(await screen.findByText("Nothing waits for you.")).toBeDefined();
+  });
+});
+
+describe("paging", () => {
   test("Load more adds the next page after the last one", async () => {
     const { app } = await open(({ state }) => {
       state.items = Array.from({ length: 60 }, (_, n) =>
@@ -128,42 +185,5 @@ describe("the decision queue", () => {
     await screen.findByRole("article", { name: "Question 59" });
     expect(screen.getAllByRole("article", { name: "Question 50" })).toHaveLength(1);
     expect(screen.getAllByRole("article")).toHaveLength(59);
-  });
-});
-
-describe("the knowledge coverage", () => {
-  test("shows what decided itself, what a rule stopped and the gaps, for the chosen period", async () => {
-    const { app } = await open();
-    const panel = within(await screen.findByRole("region", { name: "Knowledge coverage" }));
-    const bar = await panel.findByRole("figure", { name: "Knowledge coverage, Last 7 days" });
-    expect(within(bar).getByText("Decided automatically").nextElementSibling?.textContent).toBe("60%");
-    expect(within(bar).getByText("Knowledge gap").nextElementSibling?.textContent).toBe("30%");
-    expect(within(bar).getByText("Stopped by a rule").nextElementSibling?.textContent).toBe("10%");
-    expect(panel.getByText("12 of 20 decided automatically, 6 gaps, 2 stopped by a rule.")).toBeDefined();
-
-    await app.user.click(panel.getByRole("tab", { name: "Last 30 days" }));
-    expect(await panel.findByRole("figure", { name: "Knowledge coverage, Last 30 days" })).toBeDefined();
-    const windows = app.server.calls.filter((call) => call.method === "getDecisionCoverage");
-    expect(windows.at(-1)?.params.window).toBe("30d");
-  });
-
-  test("whoever may not see the numbers gets a quiet line, not an error", async () => {
-    const { app } = await open(({ server }) =>
-      server.force("getDecisionCoverage", { kind: "error", status: 403, code: "forbidden" }),
-    );
-    const panel = within(await screen.findByRole("region", { name: "Knowledge coverage" }));
-    expect(await panel.findByText(/Coverage is shown to the sector's members/)).toBeDefined();
-    expect(panel.queryByRole("alert") === null).toBe(true);
-    expect(app.server.calls.filter((call) => call.method === "getDecisionCoverage").length).toBe(1);
-  });
-
-  test("a window with nothing decided says so", async () => {
-    await open(({ state }) => {
-      state.coverage = () => ({
-        status: 200,
-        body: { automatic: 0, blocked: 0, gaps: 0, sectorId: null, total: 0, window: "7d" },
-      });
-    });
-    expect(await screen.findByText("Nothing was decided in this period.")).toBeDefined();
   });
 });
