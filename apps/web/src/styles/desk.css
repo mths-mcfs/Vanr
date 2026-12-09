@@ -1,45 +1,410 @@
-/* Desk (Atendimento) 3-pane workspace and Settings -> Bridges. Tokens only; no motion. */
+/* Desk (Atendimento): the queue, one conversation, and Settings -> Bridges. Tokens only; no motion. */
 @layer vanr.app {
+  /* The Desk: the queue as groups of rows, and one conversation in a calm column beside the queue. */
   .desk {
-    display: grid;
-    grid-template-columns: minmax(18rem, 21.5rem) minmax(0, 1fr) auto;
     height: 100%;
     min-height: 0;
+    overflow-y: auto;
+  }
+
+  .desk[data-conversation] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
     overflow: hidden;
   }
 
-  .desk-queue,
-  .desk-stream {
+  .desk-queue__tools {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin-bottom: var(--vr-space-6);
+  }
+
+  .desk-queue__tools + .vr-group-label {
+    margin-top: 0;
+  }
+
+  .desk-queue__search {
+    flex: 1;
+  }
+
+  .desk-queue__back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding-inline-end: var(--vr-space-2);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .desk-queue__back:hover {
+    color: var(--vr-fg);
+  }
+
+  .desk-queue__loading {
+    display: grid;
+  }
+
+  .desk-queue .vr-empty {
+    padding: 0 4px;
+    border: 0;
+  }
+
+  .desk-queue .vr-empty__title {
+    font-family: var(--vr-font-ui);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-muted);
+  }
+
+  .desk-queue .vr-empty + .desk-queue__more {
+    margin-top: var(--vr-space-8);
+  }
+
+  .desk-channel {
+    display: inline-flex;
+    flex: none;
+    color: var(--vr-fg-subtle);
+  }
+
+  .desk-conversation__who[data-unread] {
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .desk-unread {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: var(--vr-fg);
+  }
+
+  /* Beside an open conversation the queue is a quiet column of names, shown where there is room for it. */
+  .desk-side {
+    display: none;
+    min-height: 0;
+    padding: var(--vr-space-2) 10px var(--vr-space-3) var(--vr-space-3);
+    overflow-y: auto;
+  }
+
+  .desk-side__label {
+    margin: 18px var(--vr-space-2) 6px;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-subtle);
+  }
+
+  .desk-side__list {
+    display: grid;
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .desk-side__row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 2.25rem;
+    padding: 0 var(--vr-space-2);
+    border-radius: 9px;
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .desk-side__row:hover {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .desk-side__row[aria-current="page"] {
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .desk-side__row[data-unread] {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .desk-side__name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .desk-side__when {
+    flex: none;
+    font-size: var(--vr-text-sm);
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-subtle);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .desk-side__when[data-tone="decision"] {
+    color: var(--vr-decision);
+  }
+
+  @media (min-width: 1180px) {
+    .desk[data-conversation] {
+      grid-template-columns: 16.5rem minmax(0, 1fr);
+    }
+
+    .desk-side {
+      display: block;
+    }
+  }
+
+  /* One conversation: the outside person's messages and the replies, no boxes, the composer at the foot. */
+  .desk-convo {
     display: flex;
     flex-direction: column;
     min-width: 0;
     min-height: 0;
   }
 
-  .desk-queue {
-    border-inline-end: var(--vr-border) solid var(--vr-line);
+  .desk-convo__bar {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-height: 3rem;
+    padding: var(--vr-space-2) var(--vr-space-4);
   }
 
-  .desk-queue__head {
-    padding: var(--vr-space-3) var(--vr-space-4) var(--vr-space-2);
-  }
-
-  .desk-title {
+  .desk-convo__name {
+    flex: 1;
+    min-width: 0;
     margin: 0;
-    font-family: var(--vr-font-title);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  @media (min-width: 1180px) {
+    .desk-convo__bar {
+      justify-content: flex-end;
+    }
+
+    .desk-convo__back {
+      display: none;
+    }
+
+    /* The queue beside it names the conversation; the heading stays for assistive tech. */
+    .desk-convo__name {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+  }
+
+  .desk-convo__scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .desk-convo__column {
+    box-sizing: content-box;
+    max-width: 42.5rem;
+    margin-inline: auto;
+    padding-inline: var(--vr-space-6);
+  }
+
+  .desk-convo__loading {
+    display: grid;
+    gap: var(--vr-space-3);
+    padding-top: var(--vr-space-10);
+  }
+
+  .desk-timeline {
+    display: flex;
+    flex-direction: column;
+    padding-top: var(--vr-space-4);
+    padding-bottom: var(--vr-space-6);
+  }
+
+  .desk-earlier {
+    display: flex;
+    justify-content: center;
+  }
+
+  .desk-msg {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    max-width: 38rem;
+    margin-top: var(--vr-space-6);
+  }
+
+  .desk-msg[data-follows] {
+    margin-top: var(--vr-space-3);
+  }
+
+  .desk-msg[data-direction="outbound"] {
+    align-self: flex-end;
+    align-items: flex-end;
+    max-width: 29.5rem;
+  }
+
+  .desk-msg__body {
+    margin: 0;
+    padding-inline: 4px;
     font-size: var(--vr-text-lg);
     line-height: var(--vr-text-lg-lh);
-    font-weight: var(--vr-weight-strong);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .desk-msg[data-direction="outbound"] .desk-msg__body {
+    padding: 10px 15px;
+    border-radius: 18px 18px 6px 18px;
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .desk-msg[data-direction="internal_note"] .desk-msg__body {
+    margin-inline-start: 4px;
+    padding-inline-start: var(--vr-space-3);
+    box-shadow: inset 2px 0 0 var(--vr-line);
+    color: var(--vr-fg-muted);
+  }
+
+  .desk-msg__note,
+  .desk-msg__meta,
+  .desk-convo__notice,
+  .desk-composer__hint {
+    margin: 0;
+    padding-inline: 4px;
+    color: var(--vr-fg-subtle);
+  }
+
+  .desk-msg__note {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .desk-msg__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 6px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .desk-msg__meta > :is(span, time) + :is(span, time)::before {
+    content: "·";
+    margin-inline-end: 6px;
+  }
+
+  .desk-msg__meta [data-tone="danger"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .desk-msg__files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1) var(--vr-space-3);
+    margin: 0;
+    padding: 0 4px;
+    list-style: none;
+    color: var(--vr-fg-muted);
+  }
+
+  .desk-convo__foot {
+    display: grid;
+    gap: var(--vr-space-3);
+    width: auto;
+    padding-bottom: 1.375rem;
+  }
+
+  .desk-convo__notice {
+    color: var(--vr-fg-muted);
+  }
+
+  /* The composer: a raised fill, the text field inside it borderless. */
+  .desk-composer {
+    display: grid;
+    gap: var(--vr-space-2);
+    padding: 14px 12px 12px var(--vr-space-5);
+    border-radius: 20px;
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .desk-composer:focus-within {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .desk-composer__input.vr-textarea {
+    min-height: 2.75rem;
+    padding: 0;
+    border: 0;
+    background-color: transparent;
+    box-shadow: none;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    resize: none;
+  }
+
+  .desk-composer__input.vr-textarea:focus-visible {
+    outline: none;
+  }
+
+  .desk-composer .desk-msg__note,
+  .desk-composer__hint {
+    padding-inline: 0;
+  }
+
+  .desk-composer__tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-3);
+  }
+
+  .desk-composer__send {
+    margin-inline-start: auto;
+    border-radius: 50%;
+  }
+
+  /* The details drawer: groups of rows on the drawer's own surface. */
+  .desk-details {
+    padding: var(--vr-space-3) var(--vr-space-5) var(--vr-space-8);
+    overflow-y: auto;
+  }
+
+  .desk-details__bar {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: var(--vr-space-2);
+  }
+
+  .desk-details__channel {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .desk-details__select {
+    width: 11rem;
   }
 
   .desk-grid {
     display: grid;
     gap: var(--vr-space-2);
-  }
-
-  .desk-queue__filters {
-    padding: 0 var(--vr-space-3) var(--vr-space-3);
-    border-bottom: var(--vr-border) solid var(--vr-line);
   }
 
   .desk-seg {
@@ -87,36 +452,10 @@
     outline-offset: 1px;
   }
 
-  .desk-scroll {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-  }
-
   .desk-list {
     margin: 0;
     padding: 0;
     list-style: none;
-  }
-
-  .desk-queue__row {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-    border-inline-start: 3px solid transparent;
-    color: var(--vr-fg);
-    text-decoration: none;
-  }
-
-  .desk-queue__row:hover {
-    background-color: var(--vr-bg-hover);
-  }
-
-  .desk-queue__row[data-active="true"] {
-    border-inline-start-color: var(--vr-accent);
-    background-color: var(--vr-bg-active);
   }
 
   .desk-icon-box {
@@ -131,15 +470,6 @@
     color: var(--vr-fg-muted);
   }
 
-  .desk-ellipsis {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .desk-queue__row[data-unread="true"] .desk-queue__name,
-  .desk-queue__row[data-active="true"] .desk-queue__name,
   .desk-strong {
     font-weight: var(--vr-weight-strong);
   }
@@ -151,43 +481,6 @@
 
   .desk-muted {
     color: var(--vr-fg-muted);
-  }
-
-  .desk-time {
-    flex-shrink: 0;
-    font-variant-numeric: tabular-nums;
-    color: var(--vr-fg-subtle);
-  }
-
-  .desk-unread {
-    display: inline-flex;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: center;
-    min-width: 1.25rem;
-    height: 1.25rem;
-    padding-inline: var(--vr-space-1);
-    border-radius: var(--vr-radius-1);
-    background-color: var(--vr-bg-inverse);
-    color: var(--vr-fg-inverse);
-    font-weight: var(--vr-weight-strong);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .desk-pad {
-    padding: var(--vr-space-4);
-  }
-
-  .desk-center {
-    display: grid;
-    flex: 1;
-    place-items: center;
-    padding: var(--vr-space-6);
-  }
-
-  .desk-stream__head {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-bottom: var(--vr-border) solid var(--vr-line);
   }
 
   .desk-row {
@@ -205,84 +498,11 @@
     justify-content: space-between;
   }
 
-  .desk-earlier {
-    justify-content: center;
-  }
-
   .desk-grow {
     flex: 1;
     min-width: 0;
   }
 
-  .desk-stream__back {
-    display: none;
-  }
-
-  .desk-stream__controls {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--vr-space-2);
-  }
-
-  .desk-stream__controls > * {
-    width: 100%;
-    min-width: 0;
-  }
-
-  .desk-timeline {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-4);
-  }
-
-  .desk-msg {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    max-width: min(38rem, 88%);
-  }
-
-  .desk-msg[data-direction="inbound"] {
-    align-self: flex-start;
-  }
-
-  .desk-msg[data-direction="outbound"] {
-    align-self: flex-end;
-    align-items: flex-end;
-  }
-
-  .desk-msg[data-direction="internal_note"] {
-    align-self: stretch;
-    max-width: min(44rem, 100%);
-  }
-
-  .desk-msg__bubble {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
-  }
-
-  .desk-msg[data-direction="inbound"] .desk-msg__bubble {
-    background-color: var(--vr-bg-raised);
-  }
-
-  .desk-msg[data-direction="outbound"] .desk-msg__bubble {
-    background-color: var(--vr-accent-wash);
-  }
-
-  .desk-msg[data-direction="internal_note"] .desk-msg__bubble {
-    border-inline-start: 3px solid var(--vr-decision);
-    background-color: var(--vr-warning-wash);
-  }
-
-  .desk-msg__body {
-    margin: 0;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-
-  .desk-warn,
   .desk-tone[data-tone="warn"] {
     color: var(--vr-warning-fg);
   }
@@ -293,71 +513,6 @@
 
   .desk-tone[data-tone="ok"] {
     color: var(--vr-success-fg);
-  }
-
-  .desk-composer-wrap {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-top: var(--vr-border) solid var(--vr-line);
-  }
-
-  .desk-composer {
-    padding: var(--vr-space-3);
-    border: var(--vr-border) solid var(--vr-line-control);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-  }
-
-  .desk-composer[data-mode="internal_note"] {
-    border-color: var(--vr-decision);
-    border-inline-start: 3px solid var(--vr-decision);
-    background-color: var(--vr-warning-wash);
-  }
-
-  .desk-composer__modes {
-    width: fit-content;
-    max-width: 100%;
-  }
-
-  .desk-composer__modes .desk-seg__item {
-    flex: 0 0 auto;
-    padding-inline: var(--vr-space-3);
-  }
-
-  .desk-composer[data-mode="internal_note"] .desk-seg__item[aria-selected="true"] {
-    border-color: var(--vr-decision);
-  }
-
-  .desk-context {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-    width: 17.5rem;
-    padding: var(--vr-space-4);
-    border-inline-start: var(--vr-border) solid var(--vr-line);
-    overflow-y: auto;
-  }
-
-  .desk-context--drawer {
-    width: 100%;
-    padding: var(--vr-space-4);
-    border: 0;
-  }
-
-  .desk-context__title {
-    margin: 0;
-  }
-
-  .desk-context__item {
-    padding-bottom: var(--vr-space-3);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-  }
-
-  .desk-context__item dd {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    margin: 0;
-    overflow-wrap: anywhere;
   }
 
   .bridges {
@@ -398,43 +553,35 @@
     overflow-wrap: anywhere;
   }
 
-  /* The status chips of a conversation, and the customer-service settings of a bridge. */
-  .desk-chips {
+  /* What the sector did in a conversation: one quiet line each, amber only when it waits for a person. */
+  .desk-did {
+    display: grid;
     gap: var(--vr-space-1);
+    margin: 0;
+    padding: 0 4px;
+    list-style: none;
+    color: var(--vr-fg-subtle);
   }
 
-  .desk-chip-link {
+  .desk-did a,
+  .desk-did span {
     display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
     color: inherit;
     text-decoration: none;
-    border-radius: var(--vr-radius-2);
   }
 
-  .desk-chip-link:focus-visible {
-    outline: var(--vr-border) solid var(--vr-focus);
-    outline-offset: 2px;
+  .desk-did a:hover {
+    color: var(--vr-fg);
   }
 
-  .desk-chips .vr-chip[data-tone="warn"] {
-    color: var(--vr-warning-fg);
-    background-color: var(--vr-warning-wash);
+  .desk-did [data-tone="decision"] {
+    color: var(--vr-decision);
+    font-weight: var(--vr-weight-medium);
   }
 
-  .desk-chips .vr-chip[data-tone="info"] {
-    color: var(--vr-info-fg);
-    background-color: var(--vr-info-wash);
-  }
-
-  .desk-chips .vr-chip[data-tone="ok"] {
-    color: var(--vr-success-fg);
-    background-color: var(--vr-success-wash);
-  }
-
-  .desk-chips .vr-chip[data-tone="bad"] {
-    color: var(--vr-danger-fg);
-    background-color: var(--vr-danger-wash);
-  }
-
+  /* The customer-service settings of a bridge. */
   .desk-runtime {
     gap: var(--vr-space-5);
   }
@@ -456,36 +603,40 @@
     line-height: var(--vr-text-md-lh);
   }
 
-  .desk-faq,
+  .desk-faq {
+    display: grid;
+    gap: var(--vr-space-3);
+  }
+
+  .desk-faq__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .desk-faq__title {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-subtle);
+  }
+
+  .desk-faq__note {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .desk-faq__empty {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
   .desk-grant {
     padding: var(--vr-space-3);
     border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-sunken);
-  }
-
-  .desk-faq__item + .desk-faq__item {
-    padding-top: var(--vr-space-2);
-    border-top: var(--vr-border) solid var(--vr-line);
-  }
-
-  @media (max-width: 860px) {
-    .desk {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .desk-queue {
-      border-inline-end: 0;
-    }
-
-    .desk[data-has-conversation="true"] .desk-queue,
-    .desk:not([data-has-conversation="true"]) .desk-stream,
-    .desk > .desk-context--aside {
-      display: none;
-    }
-
-    .desk-stream__back {
-      display: inline-flex;
-    }
   }
 }

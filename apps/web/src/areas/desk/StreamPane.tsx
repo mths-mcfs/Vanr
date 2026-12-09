@@ -3,15 +3,14 @@ import { useApiMutation, useApiQuery, useRealtimeEvent, useVanrClient } from "@v
 import type * as T from "@vanr/contract";
 import { can, DESK_AUTO_REPLY_OVERRIDES, DESK_CONVERSATION_STATUSES } from "@vanr/contract";
 import * as UI from "@vanr/ui";
-import { ArrowLeft, Lock, PanelRight, RotateCcw, Send, Sparkles, X } from "lucide-react";
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ArrowUp, Lock, PanelRight, RotateCcw, Sparkles, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AppLink, useGo } from "../../app/navigation.tsx";
 import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
-import { useMediaQuery } from "../../frame/hooks.ts";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useSession } from "../../session/react.tsx";
-import { ConversationStatusChips } from "./ConversationStatusChips.tsx";
+import { ConversationStatus, SectorIdentity } from "./ConversationStatusChips.tsx";
 import { PlatformIcon } from "./PlatformIcon.tsx";
 
 const PAGE_LIMIT = 30;
@@ -29,11 +28,6 @@ const DELIVERY_KEY: Partial<
   failed: "stream.delivery.failed",
   ambiguous: "stream.delivery.ambiguous",
   revoked: "stream.delivery.revoked",
-};
-const DELIVERY_TONE: Partial<Record<T.DeskDeliveryStatus, "ok" | "bad" | "warn">> = {
-  sent: "ok",
-  failed: "bad",
-  ambiguous: "warn",
 };
 
 const NEAR_BOTTOM_PX = 64;
@@ -76,8 +70,7 @@ export function StreamPane({
   const go = useGo();
   const ago = useRelativeTime();
   const client = useVanrClient();
-  const wide = useMediaQuery("(min-width: 1120px)");
-  const [contextOpen, setContextOpen] = useState(wide);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [mode, setMode] = useState<Mode>("outbound");
   const [draftsByConv, setDraftsByConv] = useState<Record<string, Record<Mode, string>>>({});
   const [history, setHistory] = useState<HistoryState>(() => emptyHistory(conversationId));
@@ -143,10 +136,6 @@ export function StreamPane({
             : "outside";
   const contactTitle = conv?.contactName ?? conv?.contactHandle;
   useDocumentTitle(contactTitle ?? t("title"));
-
-  useEffect(() => {
-    if (!wide) setContextOpen(false);
-  }, [wide]);
 
   useEffect(() => {
     mountedConvRef.current = conversationId;
@@ -511,8 +500,8 @@ export function StreamPane({
 
   if (convQuery.isPending)
     return (
-      <section className="desk-stream" aria-busy="true">
-        <div className="desk-pad">
+      <section className="desk-convo" aria-busy="true">
+        <div className="desk-convo__column desk-convo__loading">
           <UI.Skeleton shape="block" />
           <UI.Skeleton />
         </div>
@@ -520,8 +509,8 @@ export function StreamPane({
     );
   if (convQuery.isError || !conv) {
     return (
-      <section className="desk-stream">
-        <div className="desk-pad">
+      <section className="desk-convo">
+        <div className="desk-convo__column desk-convo__loading">
           <UI.ErrorState
             title={t("stream.failed")}
             description={describe(convQuery.error)}
@@ -531,6 +520,29 @@ export function StreamPane({
       </section>
     );
   }
+
+  // Taking over quiets the sector in this conversation and makes it the person's; handing back lets the sector answer
+  // again as the bridge says, and a conversation that waited for a person goes back to open.
+  const sectorId = conv.runtime?.sectorId ?? null;
+  const takenOver = conv.autoReplyOverride === "off";
+  const handover =
+    sectorId === null
+      ? null
+      : takenOver
+        ? {
+            label: t("stream.handBack"),
+            body: {
+              autoReplyOverride: "inherit",
+              ...(conv.status === "pending" && { status: "open" }),
+            } satisfies T.UpdateDeskConversationInput,
+          }
+        : {
+            label: t("stream.takeOver"),
+            body: {
+              autoReplyOverride: "off",
+              ...(meId !== "" && { assignedUserId: meId }),
+            } satisfies T.UpdateDeskConversationInput,
+          };
 
   const selects: [string, string, (v: string) => void, [string, string][]][] = [
     [
@@ -552,112 +564,43 @@ export function StreamPane({
       DESK_AUTO_REPLY_OVERRIDES.map((ov) => [ov, t(`autoReply.${ov}`)]),
     ],
   ];
-  const contextRows: [string, ReactNode][] = [
-    [t("context.contact"), conv.contactName ?? conv.contactHandle],
-    [t("context.handle"), conv.contactHandle],
-    [
-      t("context.platform"),
-      <>
-        <PlatformIcon platform={conv.platform} />
-        <span>{t(`platform.${conv.platform}`)}</span>
-      </>,
-    ],
-    ...(conv.subject ? [[t("context.subject"), conv.subject] as [string, ReactNode]] : []),
-    [t("context.status"), t(`status.${conv.status}`)],
-    [
-      t("context.person"),
-      people.find((p) => p.userId === conv.assignedUserId)?.name ?? t("stream.personNone"),
-    ],
-    [t("autoReply.label"), t(`autoReply.${conv.autoReplyOverride}`)],
-    ...(bridge
-      ? [
-          [
-            t("context.bridge"),
-            `${bridge.label} · ${t(bridge.enabled ? "bridges.state.active" : "bridges.state.paused")}`,
-          ] as [string, ReactNode],
-        ]
-      : []),
-  ];
-  const contextBody = (
-    <div className={!wide ? "desk-context desk-context--drawer" : undefined}>
-      <div className="desk-row desk-between">
-        <h3 className="desk-strong desk-context__title">{t("context.title")}</h3>
-        {!wide && (
-          <UI.DrawerClose asChild>
-            <UI.Button
-              variant="ghost"
-              size="sm"
-              icon={<UI.Icon icon={X} size="sm" />}
-              aria-label={common("action.close")}
-            />
-          </UI.DrawerClose>
-        )}
-      </div>
-      <dl className="desk-grid">
-        {contextRows.map(([l, v]) => (
-          <div key={l} className="desk-context__item desk-grid">
-            <dt className="desk-sm desk-muted">{l}</dt>
-            <dd>{v}</dd>
-          </div>
-        ))}
-      </dl>
-      {can(role, "configure") && (
-        <AppLink className="app-link" route="settings" params={{ workspaceId, section: "bridges" }}>
-          {t("context.manageBridges")}
-        </AppLink>
-      )}
-    </div>
-  );
 
   return (
     <>
-      <section className="desk-stream" aria-label={contactTitle ?? t("title")}>
-        <header className="desk-stream__head desk-grid">
-          <div className="desk-row">
+      <section className="desk-convo" aria-label={contactTitle ?? t("title")}>
+        <header className="desk-convo__bar">
+          <UI.Button
+            className="desk-convo__back"
+            variant="ghost"
+            size="sm"
+            icon={<UI.Icon icon={ArrowLeft} size="sm" />}
+            aria-label={t("stream.back")}
+            onClick={() => void go("desk", { workspaceId })}
+          />
+          <h2 className="desk-convo__name">{contactTitle}</h2>
+          {handover && (
             <UI.Button
-              className="desk-stream__back"
-              variant="ghost"
+              variant="primary"
               size="sm"
-              icon={<UI.Icon icon={ArrowLeft} size="sm" />}
-              aria-label={t("stream.back")}
-              onClick={() => void go("desk", { workspaceId })}
-            />
-            <div className="desk-grow">
-              <div className="desk-row">
-                <PlatformIcon platform={conv.platform} />
-                <h2 className="desk-title desk-ellipsis">{contactTitle}</h2>
-              </div>
-              <span className="desk-sm desk-muted desk-ellipsis">
-                {[conv.contactName ? conv.contactHandle : null, conv.subject].filter(Boolean).join(" · ") ||
-                  t(`platform.${conv.platform}`)}
-              </span>
-            </div>
-            <UI.Button
-              variant="ghost"
-              size="sm"
-              icon={<UI.Icon icon={PanelRight} size="sm" />}
-              aria-label={t("stream.contextToggle")}
-              aria-expanded={contextOpen}
-              onClick={() => setContextOpen((o) => !o)}
-            />
-          </div>
-          <ConversationStatusChips workspaceId={workspaceId} conversation={conv} />
-          <div className="desk-stream__controls">
-            {selects.map(([lbl, val, onChange, opts]) => (
-              <UI.Select key={lbl} size="sm" aria-label={lbl} value={val} onValueChange={onChange}>
-                {opts.map(([v, text]) => (
-                  <UI.SelectItem key={v} value={v}>
-                    {text}
-                  </UI.SelectItem>
-                ))}
-              </UI.Select>
-            ))}
-          </div>
+              loading={updateConv.isPending && updateConv.variables?.body.autoReplyOverride !== undefined}
+              onClick={() => patch(handover.body)}
+            >
+              {handover.label}
+            </UI.Button>
+          )}
+          <UI.Button
+            variant="ghost"
+            size="sm"
+            icon={<UI.Icon icon={PanelRight} size="sm" />}
+            aria-label={t("stream.details")}
+            aria-expanded={detailsOpen}
+            onClick={() => setDetailsOpen(true)}
+          />
         </header>
 
         <div
           ref={timelineRef}
-          className="desk-timeline desk-scroll"
+          className="desk-convo__scroll"
           role="log"
           aria-label={t("stream.messages")}
           onScroll={(e) => {
@@ -665,50 +608,51 @@ export function StreamPane({
             nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
           }}
         >
-          {nextBefore !== null && (
-            <div className="desk-row desk-earlier">
-              <UI.Button
-                size="sm"
-                variant="secondary"
-                loading={loadingOlder}
-                onClick={() => void loadEarlier()}
-              >
-                {t("stream.loadEarlier")}
-              </UI.Button>
-            </div>
-          )}
-          {msgQuery.isPending && messages.length === 0 ? (
-            <UI.Skeleton shape="block" />
-          ) : msgQuery.isError && messages.length === 0 ? (
-            <UI.ErrorState
-              title={t("stream.messagesFailed")}
-              description={describe(msgQuery.error)}
-              action={<UI.Button onClick={() => void msgQuery.refetch()}>{common("action.retry")}</UI.Button>}
-            />
-          ) : (
-            messages.map((m) => {
-              const dKey = DELIVERY_KEY[m.deliveryStatus];
-              return (
-                <article key={m.id} className="desk-msg" data-direction={m.direction}>
-                  <div className="desk-msg__bubble desk-grid">
+          <div className="desk-convo__column desk-timeline">
+            {nextBefore !== null && (
+              <div className="desk-earlier">
+                <UI.Button
+                  size="sm"
+                  variant="quiet"
+                  loading={loadingOlder}
+                  onClick={() => void loadEarlier()}
+                >
+                  {t("stream.loadEarlier")}
+                </UI.Button>
+              </div>
+            )}
+            {msgQuery.isPending && messages.length === 0 ? (
+              <UI.Skeleton shape="block" />
+            ) : msgQuery.isError && messages.length === 0 ? (
+              <UI.ErrorState
+                title={t("stream.messagesFailed")}
+                description={describe(msgQuery.error)}
+                action={
+                  <UI.Button onClick={() => void msgQuery.refetch()}>{common("action.retry")}</UI.Button>
+                }
+              />
+            ) : (
+              messages.map((m, i) => {
+                const dKey = m.direction === "outbound" ? DELIVERY_KEY[m.deliveryStatus] : undefined;
+                const prev = messages[i - 1];
+                const sameAuthor =
+                  prev !== undefined && prev.direction === m.direction && prev.senderName === m.senderName;
+                return (
+                  <article
+                    key={m.id}
+                    className="desk-msg"
+                    data-direction={m.direction}
+                    data-follows={sameAuthor || undefined}
+                  >
                     {m.direction === "internal_note" && (
-                      <div className="desk-row desk-sm desk-strong desk-warn">
+                      <p className="desk-msg__note">
                         <UI.Icon icon={Lock} size="sm" />
                         <span>{t("stream.internalLabel")}</span>
-                      </div>
+                      </p>
                     )}
-                    <div className="desk-row desk-wrap desk-between desk-sm desk-muted">
-                      <span className="desk-row desk-strong">
-                        <span>{m.senderName ?? contactTitle}</span>
-                        {m.senderType === "agent" && <span>· {t("context.agent")}</span>}
-                      </span>
-                      <time className="desk-time" dateTime={m.createdAt}>
-                        {ago(m.createdAt)}
-                      </time>
-                    </div>
                     <p className="desk-msg__body">{m.body}</p>
                     {m.attachments.length > 0 && (
-                      <ul className="desk-list desk-row desk-wrap desk-sm desk-muted">
+                      <ul className="desk-msg__files">
                         {m.attachments.map((a) => (
                           <li key={`${a.url ?? ""}:${a.name ?? ""}:${a.kind}:${a.size ?? 0}`}>
                             {a.name ?? a.kind}
@@ -716,21 +660,25 @@ export function StreamPane({
                         ))}
                       </ul>
                     )}
-                  </div>
-                  {m.direction === "outbound" && dKey && (
-                    <div
-                      className="desk-tone desk-row desk-wrap desk-sm desk-muted"
-                      data-tone={DELIVERY_TONE[m.deliveryStatus]}
-                    >
-                      <span>{t(dKey)}</span>
-                      {m.deliveryStatus === "failed" && m.deliveryError && <span>· {m.deliveryError}</span>}
-                      {m.deliveryStatus === "ambiguous" && (
-                        <span>· {t("stream.delivery.ambiguousHint")}</span>
+                    <p className="desk-msg__meta">
+                      <span>{m.senderName ?? contactTitle}</span>
+                      {m.senderType === "agent" && <span>{t("stream.automatic")}</span>}
+                      <time dateTime={m.createdAt}>{ago(m.createdAt)}</time>
+                      {dKey && (
+                        <span data-tone={m.deliveryStatus === "failed" ? "danger" : undefined}>
+                          {t(dKey)}
+                        </span>
                       )}
-                      {m.deliveryStatus === "failed" && (
+                      {m.direction === "outbound" && m.deliveryStatus === "failed" && m.deliveryError && (
+                        <span data-tone="danger">{m.deliveryError}</span>
+                      )}
+                      {m.direction === "outbound" && m.deliveryStatus === "ambiguous" && (
+                        <span>{t("stream.delivery.ambiguousHint")}</span>
+                      )}
+                      {m.direction === "outbound" && m.deliveryStatus === "failed" && (
                         <UI.Button
                           size="sm"
-                          variant="ghost"
+                          variant="quiet"
                           icon={<UI.Icon icon={RotateCcw} size="sm" />}
                           loading={retryMsg.isPending && retryMsg.variables?.messageId === m.id}
                           onClick={() => onRetry(m.id)}
@@ -738,64 +686,39 @@ export function StreamPane({
                           {t("stream.retry")}
                         </UI.Button>
                       )}
-                    </div>
-                  )}
-                </article>
-              );
-            })
-          )}
+                    </p>
+                  </article>
+                );
+              })
+            )}
+          </div>
         </div>
 
-        <div className="desk-composer-wrap desk-grid">
+        <div className="desk-convo__column desk-convo__foot">
+          <ConversationStatus workspaceId={workspaceId} conversation={conv} />
           {outboundBlocked && (
-            <UI.Callout tone="warning">
+            <p className="desk-convo__notice">
               {t(bridgePaused ? "composer.pausedNotice" : "composer.epochNotice")}
-            </UI.Callout>
+            </p>
           )}
           <form
-            className="desk-composer desk-grid"
+            className="desk-composer"
             data-mode={mode}
             onSubmit={(e) => {
               e.preventDefault();
               send();
             }}
           >
-            <div className="desk-row desk-wrap desk-between">
-              <div
-                className="desk-seg desk-composer__modes"
-                role="tablist"
-                aria-label={t("composer.modeLabel")}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  className="desk-seg__item"
-                  aria-selected={mode === "outbound"}
-                  onClick={() => setMode("outbound")}
-                >
-                  {t("composer.mode.outbound")}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="desk-seg__item"
-                  aria-selected={mode === "internal_note"}
-                  onClick={() => setMode("internal_note")}
-                >
-                  <UI.Icon icon={Lock} size="sm" />
-                  <span>{t("composer.mode.internal_note")}</span>
-                </button>
-              </div>
-              {mode === "internal_note" && (
-                <span className="desk-row desk-sm desk-strong desk-warn">
-                  <UI.Icon icon={Lock} size="sm" />
-                  <span>{t("stream.internalLabel")}</span>
-                </span>
-              )}
-            </div>
+            {mode === "internal_note" && (
+              <p className="desk-msg__note">
+                <UI.Icon icon={Lock} size="sm" />
+                <span>{t("stream.internalLabel")}</span>
+              </p>
+            )}
             <UI.Textarea
               ref={textareaRef}
-              rows={3}
+              className="desk-composer__input"
+              rows={2}
               aria-label={t(`composer.mode.${mode}`)}
               placeholder={t(`composer.placeholder.${mode}`)}
               value={activeDraft}
@@ -808,12 +731,12 @@ export function StreamPane({
               }}
             />
             {(drafting === "no_sector" || drafting === "outside") && (
-              <p className="desk-sm desk-muted">
+              <p className="desk-composer__hint">
                 {t(drafting === "no_sector" ? "composer.draftNoSector" : "composer.draftOutside")}
               </p>
             )}
             {drafting === "unchecked" && (
-              <p className="desk-sm desk-muted" role="alert">
+              <p className="desk-composer__hint" role="alert">
                 {t("composer.draftUnchecked")}{" "}
                 <button
                   type="button"
@@ -824,10 +747,15 @@ export function StreamPane({
                 </button>
               </p>
             )}
-            <div className="desk-row desk-wrap desk-between">
+            <div className="desk-composer__tools">
+              <UI.Switch
+                label={t("composer.mode.internal_note")}
+                checked={mode === "internal_note"}
+                onCheckedChange={(on) => setMode(on ? "internal_note" : "outbound")}
+              />
               <UI.Button
                 size="sm"
-                variant="secondary"
+                variant="quiet"
                 icon={<UI.Icon icon={Sparkles} size="sm" />}
                 loading={draftMut.isPending}
                 disabled={drafting !== "ok"}
@@ -837,31 +765,92 @@ export function StreamPane({
               </UI.Button>
               <UI.Button
                 type="submit"
-                size="sm"
+                className="desk-composer__send"
                 variant="primary"
-                icon={<UI.Icon icon={mode === "internal_note" ? Lock : Send} size="sm" />}
+                icon={<UI.Icon icon={mode === "internal_note" ? Lock : ArrowUp} size="sm" />}
+                aria-label={t(`composer.submit.${mode}`)}
+                title={t(`composer.submit.${mode}`)}
                 loading={sendMsg.isPending}
                 disabled={!activeDraft.trim() || (mode === "outbound" && outboundBlocked)}
-              >
-                {t(`composer.submit.${mode}`)}
-              </UI.Button>
+              />
             </div>
           </form>
         </div>
       </section>
-      {wide ? (
-        contextOpen && (
-          <aside className="desk-context desk-context--aside" aria-label={t("context.title")}>
-            {contextBody}
-          </aside>
-        )
-      ) : (
-        <UI.Drawer open={contextOpen} onOpenChange={setContextOpen}>
-          <UI.DrawerContent side="right" title={t("context.title")}>
-            {contextBody}
-          </UI.DrawerContent>
-        </UI.Drawer>
-      )}
+      <UI.Drawer open={detailsOpen} onOpenChange={setDetailsOpen}>
+        <UI.DrawerContent side="right" title={t("details.title")} className="desk-details">
+          <div className="desk-details__bar">
+            <UI.DrawerClose asChild>
+              <UI.Button
+                variant="ghost"
+                size="sm"
+                icon={<UI.Icon icon={X} size="sm" />}
+                aria-label={common("action.close")}
+              />
+            </UI.DrawerClose>
+          </div>
+          <UI.Group>
+            <SectorIdentity workspaceId={workspaceId} conversation={conv} />
+          </UI.Group>
+          <UI.Group label={t("details.contact")}>
+            <UI.Row kind="property" title={t("context.contact")} value={contactTitle} />
+            {conv.contactName && (
+              <UI.Row kind="property" title={t("context.handle")} value={conv.contactHandle} />
+            )}
+            <UI.Row
+              kind="property"
+              title={t("context.platform")}
+              value={
+                <span className="desk-details__channel">
+                  <PlatformIcon platform={conv.platform} />
+                  {t(`platform.${conv.platform}`)}
+                </span>
+              }
+            />
+            {conv.subject && <UI.Row kind="property" title={t("context.subject")} value={conv.subject} />}
+            {bridge && (
+              <UI.Row
+                kind="property"
+                title={t("context.bridge")}
+                value={`${bridge.label} · ${t(bridge.enabled ? "bridges.state.active" : "bridges.state.paused")}`}
+              />
+            )}
+          </UI.Group>
+          <UI.Group label={t("details.handling")}>
+            {selects.map(([lbl, val, onChange, opts]) => (
+              <UI.Row
+                key={lbl}
+                kind="property"
+                title={lbl}
+                value={
+                  <UI.Select
+                    className="desk-details__select"
+                    size="sm"
+                    aria-label={lbl}
+                    value={val}
+                    onValueChange={onChange}
+                  >
+                    {opts.map(([v, text]) => (
+                      <UI.SelectItem key={v} value={v}>
+                        {text}
+                      </UI.SelectItem>
+                    ))}
+                  </UI.Select>
+                }
+              />
+            ))}
+          </UI.Group>
+          {can(role, "configure") && (
+            <UI.Group>
+              <UI.Row
+                kind="property"
+                title={t("context.manageBridges")}
+                link={<AppLink route="settings" params={{ workspaceId, section: "bridges" }} />}
+              />
+            </UI.Group>
+          )}
+        </UI.DrawerContent>
+      </UI.Drawer>
     </>
   );
 }
