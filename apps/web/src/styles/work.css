@@ -1538,20 +1538,6 @@
     overflow-wrap: anywhere;
   }
 
-  .work-limits summary {
-    cursor: pointer;
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .work-limits[open] summary {
-    margin-block-end: var(--vr-space-3);
-  }
-
-  .work-limits > .vr-field,
-  .work-limits > .vr-choice {
-    margin-block-start: var(--vr-space-4);
-  }
-
   /* A routine's graph sits on the sheet itself: no frame, no fill. */
   .work-routine-graph .work-graph__frame {
     border: 0;

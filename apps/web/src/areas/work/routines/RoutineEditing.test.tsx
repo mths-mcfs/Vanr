@@ -142,9 +142,14 @@ describe("editing a routine", () => {
       event: "issue.created",
       filter: { authors: ["person:usr_jonas"], labels: ["bug", "urgent"], match: "paper" },
     });
-    expect(
-      await routine("Morning digest").findByText(/^Every day at 09:00; When an issue is opened, filtered\./),
-    ).toBeDefined();
+    // Two triggers don't fit the sentence under the name: each is a row of its own, the filter beside it.
+    const schedule = within(
+      await routine("Morning digest").findByRole("group", { name: "Schedule and trigger" }),
+    );
+    expect(await schedule.findByText("When an issue is opened")).toBeDefined();
+    expect(schedule.getByText("Every day at 09:00")).toBeDefined();
+    expect(schedule.getByText("Jonas Lind · bug · urgent · /paper/")).toBeDefined();
+    expect(routine("Morning digest").getByText("In a direct conversation with the agent.")).toBeDefined();
   });
 
   test("an edit keeps what the form doesn't change: several authors, a debate target", async () => {
@@ -247,7 +252,8 @@ describe("testing, replaying and restoring", () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
     const digest = app.server.work.routines.find((each) => each.id === "rtn_digest");
     const lastRun = digest?.lastRun;
-    await app.user.click((await openRoutine(app, "Morning digest")).getByRole("button", { name: "Test" }));
+    await app.user.click((await openRoutine(app, "Morning digest")).getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Test" }));
     const form = within(await screen.findByRole("form", { name: "Test Morning digest" }));
     // Without a draft there's only what's published to test.
     expect(form.queryByRole("radiogroup") === null).toBe(true);
@@ -285,7 +291,8 @@ describe("testing, replaying and restoring", () => {
         revision: "rdr_1",
       };
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    await app.user.click((await openRoutine(app, "Morning digest")).getByRole("button", { name: "Test" }));
+    await app.user.click((await openRoutine(app, "Morning digest")).getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Test" }));
     const form = within(await screen.findByRole("form", { name: "Test Morning digest" }));
     await app.user.click(form.getByRole("radio", { name: "The published version" }));
     await app.user.click(form.getByRole("button", { name: "Start the test" }));

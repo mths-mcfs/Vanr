@@ -3,15 +3,16 @@
 // addressed in the query string (see `shared.tsx`), as do its editor, its test, its graph, its versions and its
 // runs; creating one is the screen's one primary action. No event tells this screen about a run, so it reads the
 // list every 3 seconds while one is running and every minute otherwise.
-import { useApiQuery } from "@vanr/client/react";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Routine } from "@vanr/contract";
 import { Button, EmptyState, Group, Row, Screen } from "@vanr/ui";
 import { Plus } from "lucide-react";
+import { useState } from "react";
 import { AppLink, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { useActors, useConfigures, useMyId } from "../issues/shared.tsx";
-import { RoutinePage } from "./RoutineDetails.tsx";
+import { useActors, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
+import { RoutinePage, SecretDialog, type WebhookSecret } from "./RoutineDetails.tsx";
 import { RoutineEditor } from "./RoutineEditor.tsx";
 import { BackLink, LIST, RoutineAddress, RoutineSwitch, useLastResult, useRoutineGo } from "./shared.tsx";
 import { useTriggersText } from "./words.ts";
@@ -24,7 +25,37 @@ export function RoutinesScreen() {
   return <RoutinesView key={workspaceId} workspaceId={workspaceId} />;
 }
 
+/**
+ * The screen at whichever view its address names. A webhook's secret is shown only once, so it is made and held here,
+ * above every view: going to the graph, a run or the list while it is being made doesn't lose it.
+ */
 function RoutinesView({ workspaceId }: { workspaceId: string }) {
+  const outcome = useOutcome();
+  const [secret, setSecret] = useState<string | null>(null);
+  const makeSecret = useApiMutation("createRoutineWebhookSecret", {
+    invalidates: () => [{ method: "listRoutines", args: { workspaceId } }],
+    onSuccess: (made) => setSecret(made.secret),
+    onError: (error) => outcome.failed(error),
+  });
+  const webhook = (routineId: string): WebhookSecret => ({
+    making: makeSecret.isPending && makeSecret.variables?.routineId === routineId,
+    make: () => makeSecret.mutate({ workspaceId, routineId }),
+  });
+  return (
+    <>
+      <RoutinesBody workspaceId={workspaceId} webhook={webhook} />
+      {secret !== null && <SecretDialog secret={secret} onClose={() => setSecret(null)} />}
+    </>
+  );
+}
+
+function RoutinesBody({
+  workspaceId,
+  webhook,
+}: {
+  workspaceId: string;
+  webhook: (routineId: string) => WebhookSecret;
+}) {
   const t = useMessages("work");
   const shell = useMessages("shell");
   const actors = useActors(workspaceId);
@@ -85,8 +116,10 @@ function RoutinesView({ workspaceId }: { workspaceId: string }) {
       );
     return (
       <RoutinePage
+        key={routine.id}
         workspaceId={workspaceId}
         routine={routine}
+        webhook={webhook(routine.id)}
         address={address}
         actors={actors}
         channels={channelList}

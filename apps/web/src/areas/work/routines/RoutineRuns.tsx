@@ -129,11 +129,7 @@ export function RunView({
           <Row kind="property" title={t("recur.run.via")} value={t(`recur.via.${run.trigger}`)} />
         )}
         {run.version !== null && (
-          <Row
-            kind="property"
-            title={t("recur.version")}
-            value={t("recur.run.version", { n: run.version })}
-          />
+          <Row kind="property" title={t("recur.version")} value={String(run.version)} />
         )}
         {run.attempt > 1 && (
           <Row

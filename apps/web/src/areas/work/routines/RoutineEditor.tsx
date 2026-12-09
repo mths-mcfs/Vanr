@@ -28,11 +28,13 @@ import {
   Group,
   GroupActions,
   Input,
+  Row,
   Select,
   SelectItem,
+  SwitchRow,
   Textarea,
 } from "@vanr/ui";
-import { Plus, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
@@ -323,6 +325,8 @@ export function RoutineEditor({
   ) as Record<NumberKey, number | undefined>;
   const limitsValid = NUMBERS.every((each) => limits[each.key] !== undefined);
   const [active, setActive] = useState(false);
+  // The limits are a row that opens: most routines keep the defaults.
+  const [limitsOpen, setLimitsOpen] = useState(false);
   // The inbox is read as the agent the routine answers through.
   const mailAgent = agentId ?? principalId ?? "";
   const timezone = browserTimezone();
@@ -868,9 +872,14 @@ export function RoutineEditor({
         )}
       </Group>
       <Group>
-        <div className="work-routine-field">
-          <details className="work-limits">
-            <summary>{t("recur.form.limits")}</summary>
+        <Row
+          kind="property"
+          title={t("recur.form.limits")}
+          trailing={limitsOpen ? <ChevronUp size={15} aria-hidden /> : <ChevronDown size={15} aria-hidden />}
+          onClick={() => setLimitsOpen(!limitsOpen)}
+        />
+        {limitsOpen && (
+          <div className="work-routine-field">
             <div className="work-form__row">
               {NUMBERS.map((each) => (
                 <Field
@@ -938,17 +947,15 @@ export function RoutineEditor({
               disabled={noTool}
               onCheckedChange={(checked) => setPolicy({ ...policy, review: checked === true })}
             />
-          </details>
-        </div>
-        {routine === undefined && (
-          <div className="work-routine-field">
-            <Checkbox
-              label={t("recur.form.startActive")}
-              hint={t("recur.form.startActiveHint")}
-              checked={active}
-              onCheckedChange={(checked) => setActive(checked === true)}
-            />
           </div>
+        )}
+        {routine === undefined && (
+          <SwitchRow
+            title={t("recur.form.startActive")}
+            detail={t("recur.form.startActiveHint")}
+            checked={active}
+            onCheckedChange={setActive}
+          />
         )}
         <GroupActions>
           <Button variant="quiet" onClick={onClose}>

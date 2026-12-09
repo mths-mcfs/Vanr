@@ -21,7 +21,7 @@ import {
   Tile,
 } from "@vanr/ui";
 import { Ellipsis, Repeat } from "lucide-react";
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, type ReactNode, Suspense, useRef, useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { toneOf } from "../../sectors/shared.ts";
 import { type Actors, useConfigures, useMyId, useOutcome, useSeesUsage } from "../issues/shared.tsx";
@@ -43,12 +43,15 @@ export function RoutinePage({
   address,
   actors,
   channels,
+  webhook,
 }: {
   workspaceId: string;
   routine: Routine;
   address: RoutineAddress;
   actors: Actors;
   channels: Channel[];
+  /** The webhook's secret is made and held by the screen, above its views (see `Routines.tsx`). */
+  webhook: WebhookSecret;
 }) {
   const shell = useMessages("shell");
   const me = useMyId();
@@ -64,7 +67,46 @@ export function RoutinePage({
     </>
   );
   const done = () => go(home, { replace: true });
+  return (
+    <RoutineView
+      workspaceId={workspaceId}
+      routine={routine}
+      address={address}
+      actors={actors}
+      channels={channels}
+      mayEdit={mayEdit}
+      back={back}
+      done={done}
+      webhook={webhook}
+    />
+  );
+}
 
+/** Making a webhook's secret: whether it is on its way, and how to ask for one. */
+export type WebhookSecret = { making: boolean; make: () => void };
+
+function RoutineView({
+  workspaceId,
+  routine,
+  address,
+  actors,
+  channels,
+  mayEdit,
+  back,
+  done,
+  webhook,
+}: {
+  workspaceId: string;
+  routine: Routine;
+  address: RoutineAddress;
+  actors: Actors;
+  channels: Channel[];
+  mayEdit: boolean;
+  back: ReactNode;
+  done: () => void;
+  webhook: WebhookSecret;
+}) {
+  const shell = useMessages("shell");
   if (address.run !== undefined)
     return (
       <Screen width="narrow">
@@ -118,8 +160,8 @@ export function RoutinePage({
         actors={actors}
         channels={channels}
       />
-      <Schedule workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
-      <Steps workspaceId={workspaceId} routine={routine} channels={channels} />
+      <Schedule routine={routine} mayEdit={mayEdit} actors={actors} webhook={webhook} />
+      <Steps workspaceId={workspaceId} routine={routine} />
       <RecentRuns workspaceId={workspaceId} routine={routine} />
     </Screen>
   );
@@ -145,11 +187,16 @@ function Identity({
   const go = useRoutineGo(workspaceId);
   const triggersText = useTriggersText();
   const targetText = useTargetText();
+  const filterOf = useFilterText(actors);
   const processes = useRoutineProcesses(workspaceId, startsProcess(routine.target));
+  const where = targetText(
+    routine.target,
+    (id) => channels.find((channel) => channel.id === id)?.name,
+    (id) => processes.process(id)?.name,
+  );
   // What a routine costs is usage: shown only to whoever may see the workspace's usage.
   const seesUsage = useSeesUsage(workspaceId);
   const [deleting, setDeleting] = useState(false);
-  const channelName = (id: string) => channels.find((channel) => channel.id === id)?.name;
   // A copy runs as the person who makes it: with an agent they may set to work, answering where they can write.
   const writable = (id: string) => {
     const channel = channels.find((each) => each.id === id);
@@ -179,10 +226,11 @@ function Identity({
         tile={<Tile tone={routine.sectorId == null ? "ink" : toneOf(routine.sectorId)} icon={Repeat} />}
         name={routine.name}
         nameAs="h1"
-        description={t("recur.sentence", {
-          when: triggersText(routine.triggers),
-          where: targetText(routine.target, channelName, (id) => processes.process(id)?.name),
-        })}
+        description={
+          whenInLine(routine, filterOf)
+            ? t("recur.sentence", { when: triggersText(routine.triggers), where })
+            : t("recur.sentenceWhere", { where })
+        }
         {...(status !== undefined && { value: status })}
         trailing={
           mayEdit ? (
@@ -204,7 +252,7 @@ function Identity({
       <Row
         kind="property"
         title={t("recur.versions")}
-        value={t("recur.versionN", { n: routine.version })}
+        value={String(routine.version)}
         link={routineLink(workspaceId, { routine: routine.id, view: "versions" })}
       />
       {(mayEdit || mayDuplicate) && (
@@ -214,6 +262,11 @@ function Identity({
               <Button variant="quiet" icon={<Ellipsis size={16} />} aria-label={t("recur.more")} />
             </MenuTrigger>
             <MenuContent align="end">
+              {mayEdit && (
+                <MenuItem onSelect={() => go({ routine: routine.id, view: "test" })}>
+                  {t("recur.test")}
+                </MenuItem>
+              )}
               {mayDuplicate && (
                 <MenuItem
                   disabled={duplicate.isPending}
@@ -238,9 +291,6 @@ function Identity({
             <>
               <Button variant="quiet" onClick={() => go({ routine: routine.id, view: "edit" })}>
                 {t("recur.edit")}
-              </Button>
-              <Button variant="quiet" onClick={() => go({ routine: routine.id, view: "test" })}>
-                {t("recur.test")}
               </Button>
               <Button
                 variant="primary"
@@ -338,36 +388,9 @@ function Cost({ workspaceId, routineId }: { workspaceId: string; routineId: stri
   );
 }
 
-/** A trigger's kind, as its row is titled. */
-function kindKey(trigger: RoutineTrigger) {
-  if (trigger.kind === "once") return "recur.kind.schedule" as const;
-  if (onDomainEvent(trigger)) return "recur.kind.domain" as const;
-  return `recur.kind.${trigger.kind}` as const;
-}
-
-/** When it runs: one row per trigger (an event's filter beside it), the next run, and a webhook's address. */
-function Schedule({
-  workspaceId,
-  routine,
-  mayEdit,
-  actors,
-}: {
-  workspaceId: string;
-  routine: Routine;
-  mayEdit: boolean;
-  actors: Actors;
-}) {
-  const t = useMessages("work");
-  const { locale } = useLocale();
-  const triggerText = useTriggerText();
-  const when = new Intl.DateTimeFormat(locale, {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  const filterOf = (trigger: RoutineTrigger) => {
+/** What an event trigger is filtered on, in words (its raw type for a workspace event), or undefined. */
+function useFilterText(actors: Actors): (trigger: RoutineTrigger) => string | undefined {
+  return (trigger) => {
     if (trigger.kind !== "event") return undefined;
     const parts = [
       ...(onDomainEvent(trigger) ? [trigger.event] : []),
@@ -380,47 +403,83 @@ function Schedule({
     ];
     return parts.length === 0 ? undefined : parts.join(" · ");
   };
+}
+
+/**
+ * Whether the identity's sentence says when it runs: one trigger with nothing more to say about it. Otherwise the
+ * sentence only says where it answers, and the triggers are rows of their own. Never both.
+ */
+const whenInLine = (routine: Routine, filterOf: (trigger: RoutineTrigger) => string | undefined) =>
+  routine.triggers.length === 1 && routine.triggers.every((trigger) => filterOf(trigger) === undefined);
+
+/** A trigger's kind, as its row is titled. */
+function kindKey(trigger: RoutineTrigger) {
+  if (trigger.kind === "once") return "recur.kind.schedule" as const;
+  if (onDomainEvent(trigger)) return "recur.kind.domain" as const;
+  return `recur.kind.${trigger.kind}` as const;
+}
+
+/**
+ * When it runs: the triggers the identity's sentence couldn't hold (an event's filter beside it), the next run, and
+ * a webhook's address and secret.
+ */
+function Schedule({
+  routine,
+  mayEdit,
+  actors,
+  webhook,
+}: {
+  routine: Routine;
+  mayEdit: boolean;
+  actors: Actors;
+  webhook: WebhookSecret;
+}) {
+  const t = useMessages("work");
+  const { locale } = useLocale();
+  const triggerText = useTriggerText();
+  const filterOf = useFilterText(actors);
+  const when = new Intl.DateTimeFormat(locale, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
   return (
     <Group label={t("recur.schedule")} list={false}>
-      {routine.triggers.map((trigger) => {
-        const filter = filterOf(trigger);
-        return (
-          <Row
-            key={JSON.stringify(trigger)}
-            kind="property"
-            title={t(kindKey(trigger))}
-            {...(filter !== undefined && { detail: filter })}
-            value={triggerText(trigger)}
-          />
-        );
-      })}
+      {!whenInLine(routine, filterOf) &&
+        routine.triggers.map((trigger) => {
+          const filter = filterOf(trigger);
+          return (
+            <Row
+              key={JSON.stringify(trigger)}
+              kind="property"
+              title={t(kindKey(trigger))}
+              {...(filter !== undefined && { detail: filter })}
+              value={triggerText(trigger)}
+            />
+          );
+        })}
       <Row
         kind="property"
         title={t("recur.nextRun")}
         value={routine.nextFireAt === null ? t("recur.noNext") : when.format(new Date(routine.nextFireAt))}
       />
       {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
-        <Webhook workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
+        <Webhook routine={routine} mayEdit={mayEdit} webhook={webhook} />
       )}
     </Group>
   );
 }
 
-/** What it does: the instruction and where it answers, or the process it starts with the run's input. */
-function Steps({
-  workspaceId,
-  routine,
-  channels,
-}: {
-  workspaceId: string;
-  routine: Routine;
-  channels: Channel[];
-}) {
+/**
+ * What it does: the instruction, or the process it starts with its sector, its state and the run's input. Where it
+ * answers, and the process's name, are already in the identity's sentence.
+ */
+function Steps({ workspaceId, routine }: { workspaceId: string; routine: Routine }) {
   const t = useMessages("work");
-  const targetText = useTargetText();
   const target = routine.target;
   const processes = useRoutineProcesses(workspaceId, startsProcess(target));
-  const channelName = (id: string) => channels.find((channel) => channel.id === id)?.name;
   const graph = (
     <Row
       title={t("recur.graph.open")}
@@ -432,12 +491,13 @@ function Steps({
     const inputs = Object.entries(target.inputMapping);
     return (
       <Group label={t("recur.steps")} list={false}>
-        <Row
-          kind="property"
-          title={t("recur.linked.process")}
-          value={process?.name ?? (processes.settled ? t("recur.process.hidden") : "…")}
-        />
-        {process !== undefined && (
+        {process === undefined ? (
+          <Row
+            kind="property"
+            title={t("recur.linked.process")}
+            value={processes.settled ? t("recur.process.hidden") : "…"}
+          />
+        ) : (
           <>
             <Row
               kind="property"
@@ -471,34 +531,22 @@ function Steps({
         <span className="work-routine-text__label">{t("recur.instruction")}</span>
         <p className="work-routine-text__body">{routine.prompt}</p>
       </div>
-      <Row
-        kind="property"
-        title={t("recur.target")}
-        value={targetText(target, channelName, (id) => processes.process(id)?.name)}
-      />
       {graph}
     </Group>
   );
 }
 
-/** A webhook's address, and its secret: made or replaced here, shown once when it is made. */
+/** A webhook's address, and its secret: made or replaced here, held by the screen (see `Routines.tsx`). */
 function Webhook({
-  workspaceId,
   routine,
   mayEdit,
+  webhook,
 }: {
-  workspaceId: string;
   routine: Routine;
   mayEdit: boolean;
+  webhook: WebhookSecret;
 }) {
   const t = useMessages("work");
-  const common = useMessages("common");
-  const outcome = useOutcome();
-  const [secret, setSecret] = useState<string | null>(null);
-  const make = useApiMutation("createRoutineWebhookSecret", {
-    invalidates: () => [{ method: "listRoutines", args: { workspaceId } }],
-    onError: (error) => outcome.failed(error),
-  });
   return (
     <>
       {routine.webhookUrl !== null && (
@@ -515,46 +563,43 @@ function Webhook({
         value={t(routine.webhookHasSecret ? "recur.webhook.made" : "recur.webhook.none")}
         {...(mayEdit && {
           trailing: (
-            <Button
-              size="sm"
-              variant="quiet"
-              loading={make.isPending}
-              onClick={() =>
-                make.mutate(
-                  { workspaceId, routineId: routine.id },
-                  { onSuccess: (made) => setSecret(made.secret) },
-                )
-              }
-            >
+            <Button size="sm" variant="quiet" loading={webhook.making} onClick={webhook.make}>
               {t(routine.webhookHasSecret ? "recur.webhook.replace" : "recur.webhook.make")}
             </Button>
           ),
         })}
       />
-      {secret !== null && (
-        <Dialog open onOpenChange={(next) => !next && setSecret(null)}>
-          <DialogContent
-            title={t("recur.webhook.title")}
-            description={t("recur.webhook.once")}
-            closeLabel={common("action.close")}
-            footer={
-              <Button
-                variant="primary"
-                onClick={() =>
-                  void navigator.clipboard.writeText(secret).then(
-                    () => outcome.done(t("recur.webhook.copied")),
-                    (error: unknown) => outcome.failed(error),
-                  )
-                }
-              >
-                {t("recur.webhook.copy")}
-              </Button>
+    </>
+  );
+}
+
+/** The webhook's new secret, shown this once, with a way to copy it. */
+export function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void }) {
+  const t = useMessages("work");
+  const common = useMessages("common");
+  const outcome = useOutcome();
+  return (
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent
+        title={t("recur.webhook.title")}
+        description={t("recur.webhook.once")}
+        closeLabel={common("action.close")}
+        footer={
+          <Button
+            variant="primary"
+            onClick={() =>
+              void navigator.clipboard.writeText(secret).then(
+                () => outcome.done(t("recur.webhook.copied")),
+                (error: unknown) => outcome.failed(error),
+              )
             }
           >
-            <code className="work-routine-code">{secret}</code>
-          </DialogContent>
-        </Dialog>
-      )}
-    </>
+            {t("recur.webhook.copy")}
+          </Button>
+        }
+      >
+        <code className="work-routine-code">{secret}</code>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -50,18 +50,18 @@ describe("the routines", () => {
     expect(digest.getByRole("heading", { level: 1, name: "Morning digest" })).toBeDefined();
     expect(digest.getByText("Every day at 09:00. In a direct conversation with the agent.")).toBeDefined();
     expect(digest.getByRole("switch", { name: "On" })).toBeDefined();
+    // Its one trigger and where it answers are said once, in the sentence under its name.
     const schedule = within(digest.getByRole("group", { name: "Schedule and trigger" }));
-    expect(schedule.getByText("Schedule")).toBeDefined();
-    expect(schedule.getByText("Every day at 09:00")).toBeDefined();
     expect(schedule.getByText("Next run")).toBeDefined();
+    expect(schedule.queryByText("Every day at 09:00") === null).toBe(true);
     const steps = within(digest.getByRole("group", { name: "Steps" }));
     expect(steps.getByText("Sum up yesterday's print queue.")).toBeDefined();
-    expect(steps.getByText("In a direct conversation with the agent")).toBeDefined();
+    expect(steps.queryByText("In a direct conversation with the agent") === null).toBe(true);
     const runs = within(digest.getByRole("list", { name: "Recent runs" }));
     expect(runs.getByText("Three jobs printed, one waiting for paper.")).toBeDefined();
     expect(runs.getByText("Done")).toBeDefined();
     // Its address keeps it: back goes to the list.
-    expect(window.location.search).toBe("?routine=rtn_digest");
+    expect(app.address()).toBe("/workspace/workspace_birchwood/routines?routine=rtn_digest");
     await app.user.click(digest.getByRole("link", { name: "Routines" }));
     expect(await screen.findByRole("button", { name: "New routine" })).toBeDefined();
   });

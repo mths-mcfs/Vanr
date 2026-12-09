@@ -256,8 +256,14 @@ test.describe("processes, routines and the sector kill switch", () => {
     // The new routine opens, and stays bound to the process after a reload, on the server as on the page.
     await page.reload();
     const routine = page.getByRole("region", { name: ROUTINE });
+    // A workspace event doesn't fit the sentence under the name: it says what the routine starts.
     await expect(
-      routine.getByRole("group", { name: t("work", "recur.steps") }).getByText(PROCESS, { exact: true }),
+      routine.getByText(
+        t("work", "recur.sentenceWhere", {
+          where: t("work", "recur.where.processNamed", { process: PROCESS }),
+        }),
+        { exact: true },
+      ),
     ).toBeVisible();
     await expect(
       routine

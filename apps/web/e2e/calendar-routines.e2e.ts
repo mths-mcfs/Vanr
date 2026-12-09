@@ -350,7 +350,8 @@ test.describe("the routines", () => {
     await expect(routine.getByText(t("work", "recur.draft"), { exact: true })).toBeVisible();
 
     // The draft is tested: the agent runs, the issue is only recorded as what it would do.
-    await routine.getByRole("button", { name: t("work", "recur.test") }).click();
+    await routine.getByRole("button", { name: t("work", "recur.more") }).click();
+    await page.getByRole("menuitem", { name: t("work", "recur.test") }).click();
     const testing = page.getByRole("form", { name: t("work", "recur.testTitle", { name: "Paper count" }) });
     await expect(testing.getByRole("radio", { name: t("work", "recur.testDraft") })).toBeChecked();
     await testing.getByRole("button", { name: t("work", "recur.testStart") }).click();

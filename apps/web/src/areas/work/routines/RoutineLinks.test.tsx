@@ -180,9 +180,10 @@ describe("a routine that starts a process", () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const opened = await openRoutine(app, "Morning digest");
     expect(await opened.findByText(/Starts the process Onboarding\.$/)).toBeDefined();
+    // The process's name is in the sentence under the routine's name; its steps say the rest.
     const linked = within(opened.getByRole("group", { name: "Steps" }));
-    expect(await linked.findByText("Onboarding")).toBeDefined();
-    expect(linked.getByText("Operations")).toBeDefined();
+    expect(await linked.findByText("Operations")).toBeDefined();
+    expect(linked.queryByText("Onboarding") === null).toBe(true);
     expect(linked.getByText("Running")).toBeDefined();
     expect(linked.getByText("rowId ← event.subjectId")).toBeDefined();
 
@@ -332,11 +333,12 @@ describe("a routine that waits for a domain event", () => {
       { kind: "event", event: "process.run_failed" },
       { kind: "event", event: "invoice.paid", filter: { match: "refund" } },
     ]);
-    expect(
-      await routine("Morning digest").findByText(
-        /^Every day at 09:00; When a process run fails; When invoice\.paid happens, filtered\./,
-      ),
-    ).toBeDefined();
+    const schedule = within(
+      await routine("Morning digest").findByRole("group", { name: "Schedule and trigger" }),
+    );
+    expect(await schedule.findByText("When a process run fails")).toBeDefined();
+    expect(schedule.getByText("When invoice.paid happens")).toBeDefined();
+    expect(schedule.getByText("invoice.paid · /refund/")).toBeDefined();
   });
 
   test("a listed event typed in by its name gets the same filters as picked from the list", async () => {
@@ -417,7 +419,8 @@ describe("a routine that waits for a domain event", () => {
     digest.trigger = trigger;
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const opened = await openRoutine(app, "Morning digest");
-    expect(opened.getByText(/^When a row is added to a Base, filtered\./)).toBeDefined();
+    // A filtered trigger doesn't fit the sentence under the name: it says where it answers, the trigger is a row.
+    expect(opened.getByText("In a direct conversation with the agent.")).toBeDefined();
     const linked = within(opened.getByRole("group", { name: "Schedule and trigger" }));
     expect(linked.getByText("Workspace event")).toBeDefined();
     expect(linked.getByText("When a row is added to a Base")).toBeDefined();
