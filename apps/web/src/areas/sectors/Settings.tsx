@@ -170,7 +170,8 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
   const profile = sector.executionProfile;
   const [draft, setDraft] = useState<ProfileDraft>({});
   const models = useApiQuery("listModels", {});
-  // Only an admin picks among the grants; a lead's summary names only what is saved.
+  // Only an admin picks among the grants. A lead's summary names the saved runner (any member reads runners) but
+  // never asks for the credentials, which only an admin may list.
   const grants = useApiQuery(
     "listSectorGrants",
     { workspaceId, sectorId: sector.id },
@@ -179,7 +180,7 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
   const resources = useResources(
     workspaceId,
     new Set<"credential" | "runner">([
-      ...(access.admin || profile.credentialId ? ["credential" as const] : []),
+      ...(access.admin ? ["credential" as const] : []),
       ...(access.admin || profile.runnerId ? ["runner" as const] : []),
     ]),
   );
@@ -213,11 +214,15 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
       </SelectItem>
     )),
   ];
-  // What the server takes: a live grant of the kind, for use or to write.
+  // What the server takes (`sectorUses`): a live grant of the kind, for use or to write, of a resource still live (a
+  // grant outlives a revoked key or a removed runner). Until the resources load, every such grant is offered and the
+  // server has the last word. The saved one always shows, so a dead one stays visible and can be cleared.
   const granted = (kind: "credential" | "runner", saved: string | null | undefined) => {
+    const live = resources.options(kind);
     const ids = (grants.data ?? [])
       .filter((each) => each.resourceKind === kind && each.revokedAt === null && each.mode !== "read")
-      .map((each) => each.resourceId);
+      .map((each) => each.resourceId)
+      .filter((id) => live === null || live.some((each) => each.id === id));
     return [...new Set(saved ? [saved, ...ids] : ids)];
   };
 
@@ -249,10 +254,7 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
       },
     );
   };
-  const nameOf = (kind: "credential" | "runner", id: string | null | undefined) =>
-    id
-      ? resources.name(kind, id)
-      : t(kind === "credential" ? "profile.credential.none" : "profile.runner.none");
+  const runnerName = profile.runnerId ? resources.name("runner", profile.runnerId) : t("profile.runner.none");
 
   return (
     <Surface as="section" variant="panel" className="sector-block" aria-label={t("profile.title")}>
@@ -307,11 +309,12 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
             <dl className="sector-card__facts" aria-label={t("profile.adminOnly.title")}>
               <div>
                 <dt>{t("profile.credential")}</dt>
-                <dd>{nameOf("credential", profile.credentialId)}</dd>
+                {/* Unnamed: a lead may not list the workspace's credentials. */}
+                <dd>{t(profile.credentialId ? "profile.credential.own" : "profile.credential.none")}</dd>
               </div>
               <div>
                 <dt>{t("profile.runner")}</dt>
-                <dd>{nameOf("runner", profile.runnerId)}</dd>
+                <dd>{runnerName}</dd>
               </div>
             </dl>
             <p className="sector-block__note">{t("profile.adminOnly")}</p>

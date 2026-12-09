@@ -117,6 +117,7 @@ export default {
   "profile.credential.hint":
     "Pays for the sector's calls. Only credentials granted to the sector to use show here.",
   "profile.credential.none": "The workspace's",
+  "profile.credential.own": "One granted to the sector",
   "profile.runner": "Runner",
   "profile.runner.hint": "Runs the sector's commands. Only runners granted to the sector to use show here.",
   "profile.runner.none": "None",

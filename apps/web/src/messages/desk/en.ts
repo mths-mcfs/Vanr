@@ -66,6 +66,7 @@ export default {
   "composer.suggestDraft": "Suggest draft",
   "composer.draftReady": "Draft inserted for your review.",
   "composer.draftNoSector": "Bind this bridge to a sector to ask for drafts: the sector writes them.",
+  "composer.draftUnchecked": "Whether you can ask for drafts could not be checked.",
   "composer.draftOutside":
     "Only the members of this bridge's sector and workspace admins ask for its drafts.",
   "composer.pausedNotice": "This bridge is paused. Customer replies are disabled; internal notes still work.",

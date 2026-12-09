@@ -66,6 +66,7 @@ export default {
   "composer.suggestDraft": "Sugerir rascunho",
   "composer.draftReady": "Rascunho inserido para sua revisão.",
   "composer.draftNoSector": "Vincule esta ponte a um setor para pedir rascunhos: é o setor que os escreve.",
+  "composer.draftUnchecked": "Não foi possível conferir se você pode pedir rascunhos.",
   "composer.draftOutside": "Só os membros do setor desta ponte e quem administra o espaço pedem rascunhos.",
   "composer.pausedNotice": "Ponte pausada. Respostas ao cliente estão desativadas; notas internas funcionam.",
   "composer.epochNotice": "O destino desta ponte mudou. Respostas ao cliente estão desativadas.",

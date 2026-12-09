@@ -117,6 +117,7 @@ export default {
   "profile.credential.hint":
     "Paga as chamadas do setor. Só aparecem credenciais liberadas para o setor usar.",
   "profile.credential.none": "A do espaço",
+  "profile.credential.own": "Uma liberada para o setor",
   "profile.runner": "Runner",
   "profile.runner.hint": "Roda os comandos do setor. Só aparecem runners liberados para o setor usar.",
   "profile.runner.none": "Nenhum",

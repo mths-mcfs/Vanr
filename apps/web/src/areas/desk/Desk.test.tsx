@@ -1,16 +1,43 @@
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
+import { can } from "@vanr/contract";
 import { chooseOption, newServer, renderApp, setViewportWidth } from "../../../test/app.tsx";
 
 const WS = "workspace_birchwood";
 const DESK = `/workspace/${WS}/desk`;
 const BRIDGES = `/workspace/${WS}/settings/bridges`;
 
-/** A fake server whose WhatsApp and Instagram bridges answer for the Sales sector, which drafts their replies. */
-function boundServer() {
+/**
+ * A fake server whose WhatsApp and Instagram bridges answer for the Sales sector, which drafts their replies. A
+ * sector's members are read as the server answers them (routes/sectors.ts): by its members and the workspace's
+ * admins, 403 for anyone else. `failMembers` answers that many reads with a server error first.
+ */
+function boundServer(options: { failMembers?: number } = {}) {
   const server = newServer();
   for (const bridge of server.desk.bridges)
     if (bridge.id === "brg_wa_uazapi" || bridge.id === "brg_ig_meta") bridge.sectorId = "sec_sales";
+  let failing = options.failMembers ?? 0;
+  const original = server.fetch.bind(server);
+  server.fetch = (jar) => {
+    const fetch = original(jar);
+    return async (url, init) => {
+      const path = new URL(String(url), "https://vanr.test").pathname;
+      const members = new RegExp(`^/api/v1/workspaces/${WS}/sectors/([^/]+)/members$`).exec(path);
+      if (members === null || (init?.method ?? "GET").toUpperCase() !== "GET") return fetch(url, init);
+      const error = (status: number, code: string) =>
+        Response.json({ error: { code, message: code } }, { status });
+      if (failing > 0) {
+        failing -= 1;
+        return error(500, "internal");
+      }
+      const user = server.userOf(jar.session);
+      const role = server.state.members.find((m) => m.workspaceId === WS && m.userId === user?.id)?.role;
+      const list = server.desk.sectorMembers.filter((m) => m.sectorId === members[1]);
+      const inside = list.some((m) => m.userId === user?.id);
+      if (role === undefined || (!can(role, "configure") && !inside)) return error(403, "forbidden");
+      return Response.json({ members: list });
+    };
+  };
   return server;
 }
 
@@ -558,6 +585,52 @@ describe("Desk 3-pane workspace", () => {
     expect(server.calls.filter((c) => c.method === "createDeskDraft").at(-1)?.params.agentId).toBeUndefined();
     // There is no agent to assign a conversation to.
     expect(screen.queryByRole("combobox", { name: "Agent" }) === null).toBe(true);
+  });
+
+  test("taken out of the sector, a member can no longer ask for a draft, without a reload", async () => {
+    const server = boundServer();
+    server.desk.sectorMembers.push({
+      sectorId: "sec_sales",
+      userId: "usr_iris",
+      role: "member",
+      createdAt: "",
+    });
+    await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_iris", server });
+    await screen.findByText("Camila Ferreira", { selector: "h2" });
+    const suggest = screen.getByRole("button", { name: "Suggest draft" });
+    await waitFor(() => expect(suggest.hasAttribute("disabled")).toBe(false));
+
+    // The refetch the sector's change sets off is refused; the members list from before must not count.
+    server.desk.sectorMembers = [];
+    await act(async () => server.emit(WS, { type: "sector.updated", sectorId: "sec_sales" }));
+    await waitFor(() => expect(suggest.hasAttribute("disabled")).toBe(true));
+    expect(
+      screen.getByText("Only the members of this bridge's sector and workspace admins ask for its drafts."),
+    ).toBeDefined();
+  });
+
+  test("a members list that fails to load says so apart from being outside, and can be retried", async () => {
+    const server = boundServer({ failMembers: 4 });
+    server.desk.sectorMembers.push({
+      sectorId: "sec_sales",
+      userId: "usr_iris",
+      role: "member",
+      createdAt: "",
+    });
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_iris", server });
+    await screen.findByText("Camila Ferreira", { selector: "h2" });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Whether you can ask for drafts could not be checked.");
+    expect(
+      screen.queryByText(
+        "Only the members of this bridge's sector and workspace admins ask for its drafts.",
+      ) === null,
+    ).toBe(true);
+    expect(screen.getByRole("button", { name: "Suggest draft" }).hasAttribute("disabled")).toBe(true);
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Suggest draft" }).hasAttribute("disabled")).toBe(false),
+    );
   });
 
   test("non-admin member never calls admin-only listDeskBridges", async () => {

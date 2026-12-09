@@ -41,7 +41,10 @@ export class FakeDesk {
   messages: StoredMessage[] = [];
   pageLimit = 50;
   secretsByBridge = new Map<string, StoredSecrets>();
-  /** Who is in which sector, for the drafts a bridge's sector writes: only its members and admins ask for one. */
+  /**
+   * Who is in which sector, for the drafts a bridge's sector writes: only its members and admins ask for one. The
+   * sector's members list itself stays with the tests that need it, so this never answers it for every test.
+   */
   sectorMembers: T.SectorMember[] = [];
 
   constructor(private readonly host: Host) {}
@@ -676,10 +679,6 @@ export class FakeDesk {
             runId: this.host.id("run"),
           },
         });
-      }),
-      listSectorMembers: within((_s, p) => {
-        const sectorId = str(p.sectorId);
-        return ok(200, { members: this.sectorMembers.filter((m) => m.sectorId === sectorId) });
       }),
     };
   }

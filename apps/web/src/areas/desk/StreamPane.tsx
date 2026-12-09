@@ -126,14 +126,21 @@ export function StreamPane({
     { workspaceId, sectorId: draftSectorId ?? "" },
     { enabled: draftSectorId !== null && !admin },
   );
-  const drafting: "ok" | "no_sector" | "outside" | "checking" =
+  // A failed refetch keeps the last list beside its error: a 403 (taken out of the sector since) means outside at
+  // once, so the list is trusted only while no error stands. Any other failure is said apart, with a retry.
+  const inSector = !sectorMembers.isError && sectorMembers.data?.some((m) => m.userId === meId) === true;
+  const drafting: "ok" | "no_sector" | "outside" | "checking" | "unchecked" =
     draftSectorId === null
       ? "no_sector"
-      : admin || sectorMembers.data?.some((m) => m.userId === meId)
+      : admin || inSector
         ? "ok"
-        : sectorMembers.isPending && !sectorMembers.isError
-          ? "checking"
-          : "outside";
+        : sectorMembers.isError
+          ? isApiError(sectorMembers.error) && sectorMembers.error.status === 403
+            ? "outside"
+            : "unchecked"
+          : sectorMembers.isPending
+            ? "checking"
+            : "outside";
   const contactTitle = conv?.contactName ?? conv?.contactHandle;
   useDocumentTitle(contactTitle ?? t("title"));
 
@@ -803,6 +810,18 @@ export function StreamPane({
             {(drafting === "no_sector" || drafting === "outside") && (
               <p className="desk-sm desk-muted">
                 {t(drafting === "no_sector" ? "composer.draftNoSector" : "composer.draftOutside")}
+              </p>
+            )}
+            {drafting === "unchecked" && (
+              <p className="desk-sm desk-muted" role="alert">
+                {t("composer.draftUnchecked")}{" "}
+                <button
+                  type="button"
+                  className="app-link-button"
+                  onClick={() => void sectorMembers.refetch()}
+                >
+                  {common("action.retry")}
+                </button>
               </p>
             )}
             <div className="desk-row desk-wrap desk-between">
