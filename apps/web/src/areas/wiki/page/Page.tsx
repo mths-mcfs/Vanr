@@ -884,26 +884,30 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             </section>
           )}
           {canWrite && editing ? (
-            <input
-              className="wiki-doc__title"
-              aria-label={t("page.title")}
-              value={title ?? p.title}
-              maxLength={TITLE_MAX}
-              onChange={(event) => setTitle(event.target.value)}
-              onBlur={() => {
-                const next = (title ?? p.title).trim();
-                if (next !== "" && next !== p.title) void rename(next);
-                else setTitle(null);
-              }}
-              onKeyDown={(event) => {
-                // The Enter that ends an input method's composition only picks the text.
-                if (event.nativeEvent.isComposing) return;
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  editor.current?.focus();
-                } else if (event.key === "Escape") setTitle(null);
-              }}
-            />
+            <>
+              {/* The field is the visible title: the page keeps its one level-1 heading for who reads by headings. */}
+              <h1 className="vr-visually-hidden">{p.title}</h1>
+              <input
+                className="wiki-doc__title"
+                aria-label={t("page.title")}
+                value={title ?? p.title}
+                maxLength={TITLE_MAX}
+                onChange={(event) => setTitle(event.target.value)}
+                onBlur={() => {
+                  const next = (title ?? p.title).trim();
+                  if (next !== "" && next !== p.title) void rename(next);
+                  else setTitle(null);
+                }}
+                onKeyDown={(event) => {
+                  // The Enter that ends an input method's composition only picks the text.
+                  if (event.nativeEvent.isComposing) return;
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    editor.current?.focus();
+                  } else if (event.key === "Escape") setTitle(null);
+                }}
+              />
+            </>
           ) : (
             <h1 className="wiki-doc__title">{p.title}</h1>
           )}
