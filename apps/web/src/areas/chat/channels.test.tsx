@@ -707,6 +707,9 @@ describe("what CodeRabbit found on round two", () => {
 
   test("without the channel's own list, nobody is offered to add", async () => {
     const server = newServer();
+    // Others could be added, so the search is there; without the channel's list, none is offered.
+    const print = server.state.channels.find((channel) => channel.id === "ch_print");
+    if (print !== undefined) print.memberIds = ["usr_ana"];
     const app = await open("/channel/ch_print", "usr_ana", server);
     await panel(app, "People");
     server.force("listChannelMembers", { kind: "offline" }, 100);
