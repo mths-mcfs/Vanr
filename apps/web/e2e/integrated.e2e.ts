@@ -63,10 +63,9 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   expect(made.ok()).toBe(true);
   const announce = ((await made.json()) as { id: string }).id;
 
-  // The workspace's Principal Agent, set up in its settings: the old team's address leads there. It becomes
-  // Kiln Bot, and the fake model reads its debate position in its instructions.
-  await page.goto(`${home}/agents`);
-  await expect(page).toHaveURL(new RegExp(`${home}/settings/agent$`));
+  // The workspace's Principal Agent, set up in its settings. It becomes Kiln Bot, and the fake model reads its
+  // debate position in its instructions.
+  await page.goto(`${home}/settings/agent`);
   await page.getByRole("tab", { name: t("agents", "tab.settings") }).click();
   await page.getByLabel(t("agents", "field.name"), { exact: true }).fill("Kiln Bot");
   await page.getByRole("button", { name: t("agents", "settings.save") }).click();

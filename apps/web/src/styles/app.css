@@ -458,10 +458,14 @@
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     font-weight: var(--vr-weight-strong);
+  }
+
+  /* Only the button opens the run; the count alone (sectors' own runs) is not pressed. */
+  button.at-work__button {
     cursor: pointer;
   }
 
-  .at-work__button:hover {
+  button.at-work__button:hover {
     background-color: var(--vr-bg-hover);
   }
 

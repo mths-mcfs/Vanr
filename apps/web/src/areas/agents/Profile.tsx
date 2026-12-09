@@ -130,7 +130,7 @@ function Profile({ workspaceId, agentId }: { workspaceId: string; agentId: strin
           <Button
             variant="primary"
             icon={<Send size={16} />}
-            onClick={() => void go("dmAgent", { workspaceId, agentId })}
+            onClick={() => void go("principal", { workspaceId })}
           >
             {t("card.message", { name: a.name })}
           </Button>

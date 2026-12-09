@@ -226,7 +226,22 @@ describe("a live run", () => {
 
 describe("a direct message with an agent", () => {
   test("says what the agent does, who looks after it and what it runs on", async () => {
-    await open("/dm/agent/agt_ledger");
+    const server = newServer();
+    server.state.channels.push({
+      id: "dm_ledger",
+      workspaceId: WS,
+      name: "dm-ledger",
+      topic: "",
+      isGeneral: false,
+      visibility: "private",
+      budgetPerMonthUsd: null,
+      createdAt: "2026-11-14T10:00:00.000Z",
+      memberIds: ["usr_ana"],
+    });
+    server.dms.set(WS, [
+      { channelId: "dm_ledger", unread: 0, with: { id: "agt_ledger", name: "Ledger", type: "agent" } },
+    ]);
+    await open("/channel/dm_ledger", "usr_ana", server);
     const facts = await screen.findByRole("list", { name: "About this agent" });
     expect(within(facts).getByText("Looked after by Ana Beatriz Souza")).toBeDefined();
     // An agent on the API is told by its model; the kind's label adds nothing there.

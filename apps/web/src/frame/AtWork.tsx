@@ -1,15 +1,12 @@
-// Who is at work, on the right of the tabs: the faces of the agents in a run and how many they are.
-// Pressed, it opens what they are doing (see FloatingRunPanel.tsx).
-import type { Agent } from "@vanr/contract";
+// Who is at work, on the right of the tabs: the Principal Agent's face while it is in a run, and how many
+// runs are going. Pressed, it opens what they are doing (see FloatingRunPanel.tsx).
 import { AgentSigil, Skeleton, Ticker } from "@vanr/ui";
 import { useMessages } from "../i18n/react.tsx";
-
-/** How many faces fit before the count speaks for the rest. */
-const FACES = 3;
+import type { AtWorkNow } from "./at-work.ts";
 
 export type AtWorkProps = {
-  /** The agents in a run the person may see. */
-  agents: readonly Agent[] | "loading" | "failed";
+  /** The Principal Agent while it is in a run, the runs the person may see and the one the panel opens. */
+  atWork: AtWorkNow | "loading" | "failed";
   open: boolean;
   /** The id of the panel it opens. */
   panelId: string;
@@ -17,24 +14,30 @@ export type AtWorkProps = {
   onRetry: () => void;
 };
 
-export function AtWork({ agents, open, panelId, onToggle, onRetry }: AtWorkProps) {
+export function AtWork({ atWork, open, panelId, onToggle, onRetry }: AtWorkProps) {
   const t = useMessages("shell");
   const common = useMessages("common");
   return (
     <section className="at-work" aria-label={t("working.title")}>
-      {agents === "loading" ? (
+      {atWork === "loading" ? (
         <span className="at-work__loading" aria-busy="true">
           <Skeleton />
         </span>
-      ) : agents === "failed" ? (
+      ) : atWork === "failed" ? (
         <p className="at-work__failed" role="alert">
           <span>{t("working.failed")}</span>{" "}
           <button type="button" className="app-link-button" onClick={onRetry}>
             {common("action.retry")}
           </button>
         </p>
-      ) : agents.length === 0 ? (
+      ) : atWork.runs === 0 ? (
         <p className="vr-visually-hidden">{t("working.none")}</p>
+      ) : atWork.open === null ? (
+        // Only sectors' own runs: there is no agent's work to open, so it only counts.
+        <p className="at-work__button">
+          <Ticker />
+          <span className="at-work__count">{t("working.count", { count: atWork.runs })}</span>
+        </p>
       ) : (
         <button
           type="button"
@@ -43,19 +46,18 @@ export function AtWork({ agents, open, panelId, onToggle, onRetry }: AtWorkProps
           aria-controls={open ? panelId : undefined}
           onClick={onToggle}
         >
-          <span className="at-work__faces">
-            {agents.slice(0, FACES).map((agent) => (
+          {atWork.principal !== null && (
+            <span className="at-work__faces">
               <AgentSigil
-                key={agent.id}
-                agentId={agent.id}
-                name={t("working.agent", { name: agent.name })}
+                agentId={atWork.principal.id}
+                name={t("working.agent", { name: atWork.principal.name })}
                 size="sm"
                 working
               />
-            ))}
-          </span>
+            </span>
+          )}
           <Ticker />
-          <span className="at-work__count">{t("working.count", { count: agents.length })}</span>
+          <span className="at-work__count">{t("working.count", { count: atWork.runs })}</span>
         </button>
       )}
     </section>

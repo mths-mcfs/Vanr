@@ -24,10 +24,14 @@ export function destinationOf(notice: AppNotification, workspaceId: string): Des
   if (source.routineId !== undefined) return { route: "routines", params: { workspaceId } };
   if (source.calendarEventId !== undefined || source.calendarProposalId !== undefined)
     return { route: "calendar", params: { workspaceId } };
+  // The agent's direct messages are threads of the Principal Agent's own place.
+  if (notice.kind === "dm" && actor?.type === "agent") {
+    return source.threadId === undefined
+      ? { route: "principal", params: { workspaceId } }
+      : { route: "principalThread", params: { workspaceId, threadId: source.threadId } };
+  }
   if (notice.kind === "dm" && actor !== undefined) {
-    return actor.type === "agent"
-      ? { route: "dmAgent", params: { workspaceId, agentId: actor.id } }
-      : { route: "dmPerson", params: { workspaceId, userId: actor.id } };
+    return { route: "dmPerson", params: { workspaceId, userId: actor.id } };
   }
   if (source.threadId !== undefined)
     return { route: "thread", params: { workspaceId, threadId: source.threadId } };

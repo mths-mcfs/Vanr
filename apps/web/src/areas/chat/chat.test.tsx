@@ -673,22 +673,14 @@ describe("an agent at work", () => {
 });
 
 describe("direct messages", () => {
-  test("opening an agent's address opens its direct message", async () => {
+  test("an agent's old address leads to the Principal Agent's place, and a thread there to that thread", async () => {
     const app = await open("/dm/agent/agt_ledger");
-    expect(await screen.findByRole("heading", { name: "Ledger" })).toBeDefined();
-    expect(screen.getByText("Looked after by Ana Beatriz Souza")).toBeDefined();
-    const field = screen.getByRole("textbox", { name: "Write a message" });
-    await app.user.type(field, "hello");
-    expect(screen.getByText("Ledger will answer")).toBeDefined();
-    expect(
-      app.server.calls.some((call) => call.method === "createDm" && call.params.agentId === "agt_ledger"),
-    ).toBe(true);
-  });
-
-  test("the Principal Agent's address leads to its own place, and a thread there to that thread", async () => {
-    const app = await open("/dm/agent/agt_scout");
     await screen.findByRole("textbox", { name: "Start a new thread" });
     expect(app.address()).toBe(`/workspace/${WS}/agent`);
+    // No direct message with that agent is opened on the way.
+    expect(
+      app.server.calls.some((call) => call.method === "createDm" && call.params.agentId === "agt_ledger"),
+    ).toBe(false);
     app.unmount();
     const inThread = await open("/dm/agent/agt_scout?thread=msg_root");
     await waitFor(() => expect(inThread.address()).toBe(`/workspace/${WS}/agent/msg_root`));
@@ -697,7 +689,7 @@ describe("direct messages", () => {
   test("a direct message that can't be opened offers a retry", async () => {
     const server = newServer();
     server.force("createDm", { kind: "error", status: 403, code: "forbidden" }, 8);
-    await open("/dm/agent/agt_tally", "usr_tomas", server);
+    await open("/dm/person/usr_jonas", "usr_tomas", server);
     expect(await screen.findByText("The conversation couldn't be opened")).toBeDefined();
     expect(screen.getByRole("button", { name: "Retry" })).toBeDefined();
   });

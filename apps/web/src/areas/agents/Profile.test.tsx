@@ -573,23 +573,15 @@ describe("the Principal Agent's settings", () => {
     expect(await screen.findByText("This workspace has no Principal Agent yet.")).toBeDefined();
   });
 
-  test.each(["/workspace/workspace_birchwood/agents", "/workspace/workspace_birchwood/agents/new"])(
-    "the old team's address %s leads to it",
-    async (from) => {
-      const app = await renderApp({ path: from, signedInAs: "usr_jonas" });
-      await waitFor(() => expect(app.address()).toBe(SETTINGS));
-      expect(await screen.findByRole("heading", { level: 3, name: "Scout" })).toBeDefined();
-    },
-  );
-
-  test.each(["/workspace/workspace_birchwood/agents", "/workspace/workspace_birchwood/agents/new"])(
-    "a member who may not manage agents goes from %s to its own place instead (R2)",
-    async (from) => {
-      const app = await renderApp({ path: from, signedInAs: "usr_iris" });
-      await waitFor(() => expect(app.address()).toBe("/workspace/workspace_birchwood/agent"));
-      expect(screen.queryByText("This section is for admins") === null).toBe(true);
-    },
-  );
+  test.each([
+    ["/workspace/workspace_birchwood/agents", "usr_jonas"],
+    ["/workspace/workspace_birchwood/agents/new", "usr_jonas"],
+    ["/workspace/workspace_birchwood/agents", "usr_iris"],
+  ])("the old team's address %s leads %s to the Principal Agent's own place", async (from, person) => {
+    const app = await renderApp({ path: from, signedInAs: person });
+    await waitFor(() => expect(app.address()).toBe("/workspace/workspace_birchwood/agent"));
+    expect(await screen.findByRole("textbox", { name: "Start a new thread" })).toBeDefined();
+  });
 
   test("a non-admin owner of the Principal Agent cannot edit its audience, and saves appearance alone (A2)", async () => {
     const server = newServer();

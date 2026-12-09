@@ -131,7 +131,6 @@ export const ROUTES = {
   // Chat.
   channel: inWorkspace("/channel/$channelId", "chat"),
   dmPerson: inWorkspace("/dm/person/$userId", "chat"),
-  dmAgent: inWorkspace("/dm/agent/$agentId", "chat"),
   threads: inWorkspace("/threads", "chat"),
   thread: inWorkspace("/threads/$threadId", "chat"),
   // The Principal Agent: a starter view, and each of its threads.
@@ -142,9 +141,7 @@ export const ROUTES = {
   desk: inWorkspace("/desk", "desk"),
   deskConversation: inWorkspace("/desk/$conversationId", "desk"),
 
-  // Agents and runners.
-  agents: inWorkspace("/agents", "agents"),
-  agentNew: inWorkspace("/agents/new", "agents"),
+  // The agent's page and memory, the skills and the runners.
   agent: inWorkspace("/agents/$agentId", "agents"),
   agentMemory: inWorkspace("/agents/$agentId/memory", "agents"),
   skills: inWorkspace("/skills", "agents"),
@@ -227,11 +224,28 @@ export const SETTINGS_SECTIONS = {
 } as const satisfies Record<string, Area>;
 export type SettingsSection = keyof typeof SETTINGS_SECTIONS;
 
-/** Old or shortened addresses and where they lead. Same parameters on both sides. */
-export const REDIRECTS = [
+type Redirect = {
+  readonly from: string;
+  /** Where it leads. It takes no parameter the old address lacks. */
+  readonly to: string;
+  /** Where it leads instead when the address names a thread (`?thread=`), given as `$threadId`. */
+  readonly toThread?: string;
+};
+
+/** Old or shortened addresses and where they lead. */
+export const REDIRECTS: readonly Redirect[] = [
   { from: `${WORKSPACE_PREFIX}/settings`, to: `${WORKSPACE_PREFIX}/settings/general` },
   { from: `${WORKSPACE_PREFIX}/members`, to: `${WORKSPACE_PREFIX}/settings/members` },
-] as const;
+  // The team of agents, the creation of one and a direct message with one: the workspace has one agent,
+  // talked to in threads of its own place.
+  { from: `${WORKSPACE_PREFIX}/agents`, to: ROUTES.principal.path },
+  { from: `${WORKSPACE_PREFIX}/agents/new`, to: ROUTES.principal.path },
+  {
+    from: `${WORKSPACE_PREFIX}/dm/agent/$agentId`,
+    to: ROUTES.principal.path,
+    toThread: ROUTES.principalThread.path,
+  },
+];
 
 const PARAM = /\$([A-Za-z][A-Za-z0-9]*)/g;
 
@@ -255,6 +269,27 @@ export function fillPath(path: string, params: Record<string, string>, search?: 
   }
   const text = query.toString();
   return `${filled === "" ? "/" : filled}${text === "" ? "" : `?${text}`}`;
+}
+
+/** The shape of an id (`msg_…`): letters, digits, `_` and `-`, nothing a path, a query or an escape reads. */
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** A thread an address may name: only an id, so no slash, dot segment, escape or space reaches the path. */
+function isThreadId(value: unknown): value is string {
+  return typeof value === "string" && ID.test(value);
+}
+
+/** Where an old address leads, with the parameters its destination takes. */
+export function redirectDestination(
+  redirect: Redirect,
+  params: Record<string, string>,
+  search: Record<string, unknown>,
+): { to: string; params: Record<string, string> } {
+  const thread = search.thread;
+  const threaded = redirect.toThread !== undefined && isThreadId(thread);
+  const to = threaded ? (redirect.toThread ?? redirect.to) : redirect.to;
+  const known: Record<string, string> = threaded ? { ...params, threadId: thread } : params;
+  return { to, params: Object.fromEntries(paramNames(to).map((name) => [name, known[name] ?? ""])) };
 }
 
 /** The address of a route. */

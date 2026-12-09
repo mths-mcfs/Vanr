@@ -69,7 +69,7 @@ describe("the open tabs", () => {
     await waitFor(() => expect(names()).toEqual(["Home"]));
     const base = app.server.bases.bases[0];
     if (base === undefined) throw new Error("the fake server has no base");
-    const places = ["issues", "wiki", "files", "calendar", "agents", "bases", "channel/ch_general"];
+    const places = ["issues", "wiki", "files", "calendar", "sectors", "bases", "channel/ch_general"];
     for (const place of [...places, "channel/ch_print", "settings/members", "settings", `bases/${base.id}`])
       await visit(app, `/${place}`);
     await waitFor(() => expect(app.address()).toContain("view="));
@@ -90,7 +90,7 @@ describe("the open tabs", () => {
     await waitFor(() => expect(names()).toEqual(["Home"]));
     const tasks = app.server.bases.bases.find((base) => base.title === "Tasks");
     if (tasks === undefined) throw new Error("the fake server has no Tasks base");
-    const places = ["issues", "wiki", "files", "calendar", "agents", "bases", "channel/ch_general"];
+    const places = ["issues", "wiki", "files", "calendar", "sectors", "bases", "channel/ch_general"];
     for (const place of [...places, "channel/ch_print", "settings/members", "settings", `bases/${tasks.id}`])
       await visit(app, `/${place}`);
     await waitFor(() => expect(app.address()).toContain("view="));
@@ -140,7 +140,7 @@ describe("the open tabs", () => {
 
   test("with every tab taken, an address of the settings that leads to another section closes none", async () => {
     const app = await open();
-    const places = ["issues", "wiki", "files", "calendar", "agents", "bases", "channel/ch_general"];
+    const places = ["issues", "wiki", "files", "calendar", "sectors", "bases", "channel/ch_general"];
     for (const place of [...places, "channel/ch_print", "settings/data-sources", "settings", "approvals"])
       await visit(app, `/${place}`);
     await waitFor(() => expect(tabs()).toHaveLength(12));
@@ -986,7 +986,7 @@ describe("the run panel", () => {
     server.chat.startRun({ workspaceId: WS, ...RUN, initiatedBy });
     return server;
   };
-  const working = () => screen.findByRole("button", { name: /1 working$/ });
+  const working = () => screen.findByRole("button", { name: /1 run$/ });
   const openPanel = async (app: App) => {
     await app.user.click(await working());
     return screen.findByRole("dialog", { name: "Run" });
@@ -1053,7 +1053,7 @@ describe("the run panel", () => {
       const server = newServer();
       for (const id of ["agt_scout", "agt_ledger"]) server.setAgentBusy(id, false);
       const app = await open(HOME, { server });
-      await screen.findByText("No agent is at work right now.", { selector: ".at-work p" });
+      await screen.findByText("No run is going right now.", { selector: ".at-work p" });
       // Nothing else is on its way that would read the list again.
       await screen.findByRole("link", { name: "print-queue" });
       await waitFor(() => expect(app.runtime.queryClient.isFetching()).toBe(0));
@@ -1157,7 +1157,7 @@ describe("the run panel", () => {
     await within(panel).findByText("Tally is thinking…");
     server.chat.endRun("run_kiln");
     await emit(app, { type: "run.completed", messageId: null });
-    await waitFor(() => expect(screen.queryByRole("button", { name: /working$/ }) === null).toBe(true));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /\d+ runs?$/ }) === null).toBe(true));
     await app.user.click(within(panel).getByRole("button", { name: "Close the run" }));
     await waitFor(() => expect(document.activeElement?.id).toBe("content"));
   });
@@ -1173,7 +1173,7 @@ describe("the run panel", () => {
     });
     server.force("listChannelActiveRuns", { kind: "error", status: 403, code: "forbidden" }, 9);
     const app = await open(`${HOME}/wiki`, { server });
-    await app.user.click(await screen.findByRole("button", { name: /2 working$/ }));
+    await app.user.click(await screen.findByRole("button", { name: /2 runs$/ }));
     const panel = await screen.findByRole("dialog", { name: "Run" });
     // The agents of the panel are the ones at work, and one press changes to another.
     await app.user.click(await within(panel).findByRole("button", { name: "Ledger" }));

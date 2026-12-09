@@ -20,6 +20,7 @@ import {
   ROUTE_IDS,
   ROUTES,
   type RouteId,
+  redirectDestination,
   WORKSPACE_PREFIX,
 } from "../routes.ts";
 import { safeRedirect } from "../session/redirect.ts";
@@ -143,13 +144,19 @@ export function createAppRouter(
       );
     }
   }
-  for (const { from, to } of REDIRECTS) {
+  for (const each of REDIRECTS) {
     inside.push(
       createRoute({
         getParentRoute: () => workspace,
-        path: from.slice(WORKSPACE_PREFIX.length),
-        beforeLoad: ({ params }: { params: Record<string, string> }) => {
-          throw redirect({ to, params, replace: true });
+        path: each.from.slice(WORKSPACE_PREFIX.length),
+        beforeLoad: ({
+          params,
+          search,
+        }: {
+          params: Record<string, string>;
+          search: Record<string, unknown>;
+        }) => {
+          throw redirect({ ...redirectDestination(each, params, search), replace: true });
         },
       }),
     );
