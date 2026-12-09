@@ -12,7 +12,7 @@ const absent = (element: HTMLElement | null) => element === null;
 const titles = () => screen.getAllByRole("article").map((each) => each.getAttribute("aria-label"));
 
 describe("the proposals page", () => {
-  test("pending first, the diff from today's text, and what only can be refused", async () => {
+  test("pending first, the diff from today's text, and what only can be rejected", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
     const tone = await card("Answer print questions with the shop's hours");
     expect(
@@ -24,13 +24,13 @@ describe("the proposals page", () => {
       "Added: + End with the opening hours: 9 to 18.\n",
     );
     expect(within(tone).getByRole("button", { name: "Change the instructions" })).toBeDefined();
-    expect(within(tone).getByRole("button", { name: "Refuse" })).toBeDefined();
+    expect(within(tone).getByRole("button", { name: "Reject" })).toBeDefined();
 
     const stale = await card("Mention the new address");
     expect(within(stale).getByText("Out of date")).toBeDefined();
-    expect(within(stale).getByText(/can only be refused/)).toBeDefined();
+    expect(within(stale).getByText(/can only be rejected/)).toBeDefined();
     expect(absent(within(stale).queryByRole("button", { name: "Change the context" }))).toBe(true);
-    expect(within(stale).getByRole("button", { name: "Refuse" })).toBeDefined();
+    expect(within(stale).getByRole("button", { name: "Reject" })).toBeDefined();
     // No count and no picker among agents: the groups are the page.
     expect(absent(screen.queryByText(/to decide\./))).toBe(true);
     expect(absent(screen.queryByRole("combobox"))).toBe(true);
@@ -74,16 +74,16 @@ describe("the proposals page", () => {
     stored.stale = true;
     await app.user.click(within(tone).getByRole("button", { name: "Change the instructions" }));
     expect(
-      await screen.findByText("The text changed since this was proposed, so it can only be refused."),
+      await screen.findByText("The text changed since this was proposed, so it can only be rejected."),
     ).toBeDefined();
-    expect(await within(tone).findByText(/can only be refused\. Ask the agent/)).toBeDefined();
+    expect(await within(tone).findByText(/can only be rejected\. Ask the agent/)).toBeDefined();
     expect(absent(within(tone).queryByRole("button", { name: "Change the instructions" }))).toBe(true);
   });
 
-  test("refusing becomes a lesson", async () => {
+  test("rejecting becomes a lesson", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     const stale = await card("Mention the new address");
-    await app.user.click(within(stale).getByRole("button", { name: "Refuse" }));
+    await app.user.click(within(stale).getByRole("button", { name: "Reject" }));
     expect(await screen.findByText("Rejected. The agent learns from it.")).toBeDefined();
     const decided = await screen.findByRole("list", { name: "Decided" });
     const refused = within(decided).getByRole("article", { name: "Mention the new address" });
@@ -95,7 +95,7 @@ describe("the proposals page", () => {
     await renderApp({ path: PATH, signedInAs: "usr_iris" });
     const tone = await card("Answer print questions with the shop's hours");
     expect(within(tone).getByText("Waiting for someone who can decide.")).toBeDefined();
-    expect(absent(within(tone).queryByRole("button", { name: /Change|Refuse|Edit/ }))).toBe(true);
+    expect(absent(within(tone).queryByRole("button", { name: /Change|Reject|Edit/ }))).toBe(true);
   });
 
   test("nothing waiting: one sentence, and the decided ones below", async () => {

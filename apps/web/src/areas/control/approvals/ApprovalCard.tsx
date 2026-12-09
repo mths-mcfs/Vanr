@@ -119,7 +119,7 @@ function WhyStopped({ approval }: { approval: Approval }) {
   return (
     <>
       {reasons.length > 0 && (
-        <Row kind="property" className="control-fact" title={t("card.whyGate")} value={reasons.join(" ")} />
+        <Row kind="property" className="control-fact" title={t("card.stopped")} value={reasons.join(" ")} />
       )}
       {approval.flags.map((flag) => (
         <Row

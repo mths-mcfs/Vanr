@@ -29,8 +29,8 @@ describe("the approvals page", () => {
     expect(within(post).getByText("The Hartley proofs are ready for pickup.")).toBeDefined();
     expect(fact(post, "Why it asks")).toBe("Íris asked to let the print room know.");
     expect(fact(post, "Why it stopped")).toBe("The workspace asks a person before this kind of action.");
-    expect(within(post).getByRole("button", { name: "Approve sending" })).toBeDefined();
-    expect(within(post).getByRole("button", { name: "Refuse" })).toBeDefined();
+    expect(within(post).getByRole("button", { name: "Let it send" })).toBeDefined();
+    expect(within(post).getByRole("button", { name: "Reject" })).toBeDefined();
     expect(within(post).getByRole("switch", { name: "Always allow for 30 days" })).toBeDefined();
     // The rule covers exactly the channel the title names, so it does not say it again.
     expect(absent(within(post).queryByText("Posts in #print-queue"))).toBe(true);
@@ -42,7 +42,7 @@ describe("the approvals page", () => {
     expect(within(mail).getByText("The text shows one address and the link goes to another.")).toBeDefined();
     expect(fact(mail, "Read outside content")).toBe("email from billing@hartley.example");
     expect(within(mail).getByText("Waiting for Jonas Lind to decide.")).toBeDefined();
-    expect(absent(within(mail).queryByRole("button", { name: /^Approve/ }))).toBe(true);
+    expect(absent(within(mail).queryByRole("button", { name: /Let it|Allow it/ }))).toBe(true);
 
     // No count, no title and no numbers: the groups are the page.
     expect(absent(screen.queryByText(/waits for a decision\./))).toBe(true);
@@ -60,7 +60,7 @@ describe("the approvals page", () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     const post = await card("Post in #print-queue");
     await app.user.click(within(post).getByRole("switch", { name: "Always allow for 30 days" }));
-    await app.user.click(within(post).getByRole("button", { name: "Approve sending" }));
+    await app.user.click(within(post).getByRole("button", { name: "Let it send" }));
 
     expect(await within(post).findByText("Approved by Ana Beatriz Souza.")).toBeDefined();
     expect(await screen.findByText("Approved. It won't ask again for this for 30 days.")).toBeDefined();
@@ -80,16 +80,16 @@ describe("the approvals page", () => {
     expect(absent(within(receipt).queryByRole("button", { name: /Undo|Redo/ }))).toBe(true);
   });
 
-  test("refuse with a ready reason: the agent reads it", async () => {
+  test("reject with a ready reason: the agent reads it", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     const post = await card("Post in #print-queue");
-    await app.user.click(within(post).getByRole("button", { name: "Refuse" }));
-    const dialog = await screen.findByRole("dialog", { name: "Refuse this request" });
+    await app.user.click(within(post).getByRole("button", { name: "Reject" }));
+    const dialog = await screen.findByRole("dialog", { name: "Reject this request" });
     await app.user.click(within(dialog).getByRole("button", { name: "I need to review this first" }));
     expect((within(dialog).getByRole("textbox", { name: "Reason" }) as HTMLTextAreaElement).value).toBe(
       "I need to review this first",
     );
-    await app.user.click(within(dialog).getByRole("button", { name: "Refuse" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Reject" }));
     expect(
       await within(post).findByText("Rejected by Ana Beatriz Souza: I need to review this first"),
     ).toBeDefined();
@@ -154,7 +154,7 @@ describe("the approvals page", () => {
     if (stored === undefined || stored.preview === null) throw new Error("no approval");
     stored.payloadHash = "hash_post_2";
     stored.preview = { ...stored.preview, body: "The Hartley proofs are delayed." };
-    await app.user.click(within(post).getByRole("button", { name: "Approve sending" }));
+    await app.user.click(within(post).getByRole("button", { name: "Let it send" }));
     expect(
       await screen.findByText("The request changed since you opened it. Look at it again before you decide."),
     ).toBeDefined();
@@ -194,7 +194,7 @@ describe("the approvals page", () => {
     expect(await within(post).findByText("Posts in #design")).toBeDefined();
     const box = within(post).getByRole("switch", { name: "Always allow for 30 days" });
     expect(box.getAttribute("aria-checked")).toBe("false");
-    await app.user.click(within(post).getByRole("button", { name: "Approve sending" }));
+    await app.user.click(within(post).getByRole("button", { name: "Let it send" }));
     expect(await within(post).findByText("Approved by Ana Beatriz Souza.")).toBeDefined();
     expect(app.server.control.rules.map((rule) => rule.rule.label)).toEqual(["#design"]);
   });
@@ -205,15 +205,15 @@ describe("the approvals page", () => {
     expect(within(mail).getByText("Decide within 40 min")).toBeDefined();
     await app.advance(41 * 60_000);
     expect(await within(mail).findByText("Nobody decided in time, so nothing ran.")).toBeDefined();
-    expect(within(mail).queryByRole("button", { name: /^Approve|Refuse/ }) === null).toBe(true);
+    expect(within(mail).queryByRole("button", { name: /Let it|Allow it|Reject/ }) === null).toBe(true);
     expect(within(mail).getByText("Expired")).toBeDefined();
   });
 
   test("a decision made elsewhere closes the open dialog", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     const post = await card("Post in #print-queue");
-    await app.user.click(within(post).getByRole("button", { name: "Refuse" }));
-    await screen.findByRole("dialog", { name: "Refuse this request" });
+    await app.user.click(within(post).getByRole("button", { name: "Reject" }));
+    await screen.findByRole("dialog", { name: "Reject this request" });
     const stored = app.server.control.approvals[0]?.approval;
     if (stored === undefined) throw new Error("no approval");
     stored.status = "approved";
@@ -229,7 +229,7 @@ describe("the approvals page", () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_iris" });
     const post = await card("Post in #print-queue");
     expect(within(post).getByText("Waiting for Ana Beatriz Souza to decide.")).toBeDefined();
-    expect(absent(within(post).queryByRole("button", { name: /^Approve|Refuse/ }))).toBe(true);
+    expect(absent(within(post).queryByRole("button", { name: /Let it|Allow it|Reject/ }))).toBe(true);
     expect(absent(within(post).queryByRole("switch"))).toBe(true);
     expect(await screen.findByText(/^Nothing yet/)).toBeDefined();
 

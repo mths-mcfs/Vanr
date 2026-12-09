@@ -49,7 +49,7 @@ const ALLOWANCES = [
 ] as const;
 export type Allowance = (typeof ALLOWANCES)[number][0] | "anything";
 
-/** The approve button names what it lets the agent do: "Approve sending", "Approve the deploy". */
+/** The approve button names what it lets the agent do: "Let it send", "Let it deploy". */
 export function allowanceFor(tool: string): Allowance {
   const name = tool.toLowerCase();
   return ALLOWANCES.find(([, words]) => words.some((word) => name.includes(word)))?.[0] ?? "anything";
