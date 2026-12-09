@@ -67,7 +67,8 @@ describe("the inbox", () => {
     ).toBe(notice(newServer(), "ntf_dm")?.updatedAt);
     expect(screen.queryByText(/asked for your approval/) === null).toBe(true);
     expect(screen.queryByText(/has a question for you/) === null).toBe(true);
-    expect(screen.queryByRole("tab") === null).toBe(true);
+    // The tabs by kind are gone (the shell's own tab bar is outside the sheet).
+    expect(main.queryByRole("tab") === null).toBe(true);
     expect(document.title).toBe("Inbox | Birchwood Labs | Vanr");
   });
 
