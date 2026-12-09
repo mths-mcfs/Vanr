@@ -409,6 +409,24 @@
     display: inline-flex;
     align-items: center;
     gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  /* A label stays whole; a long value gives way, cut at its end. */
+  .desk-details .vr-row__title {
+    flex: 1 0 auto;
+  }
+
+  .desk-details .vr-row__value {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .desk-details__text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* A select sits under its label, as wide as the row, so no option is ever cut. */

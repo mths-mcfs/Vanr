@@ -805,7 +805,9 @@ export function StreamPane({
                   <span className="desk-details__channel">
                     <PlatformIcon platform={conv.platform} />
                     <span className="vr-visually-hidden">{t(`platform.${conv.platform}`)}</span>
-                    {`${bridge.label} · ${t(bridge.enabled ? "bridges.state.active" : "bridges.state.paused")}`}
+                    <span className="desk-details__text">
+                      {`${bridge.label} · ${t(bridge.enabled ? "bridges.state.active" : "bridges.state.paused")}`}
+                    </span>
                   </span>
                 }
               />
