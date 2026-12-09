@@ -101,7 +101,10 @@ function Feed({ workspaceId }: { workspaceId: string }) {
       outcome.failed(error);
     }
   };
-  const on = feed.data?.active === true;
+  const data = feed.data;
+  const on = data?.active === true;
+  // Since when it is on, once the answer says so; nothing is claimed while it loads or failed.
+  const since = data?.active === true ? data.createdAt : null;
   const name = t("feed.title");
   return (
     <>
@@ -109,16 +112,13 @@ function Feed({ workspaceId }: { workspaceId: string }) {
         <IdentityRow
           tile={<Tile tone="ink" icon={Link2} />}
           name={name}
-          description={
-            on && feed.data.createdAt !== null
-              ? t("feed.on", {
-                  date: new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(
-                    new Date(feed.data.createdAt),
-                  ),
-                })
-              : t("feed.off")
-          }
-          {...(feed.data !== undefined && {
+          {...(data !== undefined && {
+            description:
+              since !== null
+                ? t("feed.on", {
+                    date: new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(since)),
+                  })
+                : t("feed.off"),
             trailing: (
               <OnOff
                 name={name}

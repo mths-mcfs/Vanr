@@ -61,7 +61,7 @@ const SEARCH = z.object({
   connect: z.literal("1").optional(),
   google: z.enum(["connected", "denied", "failed"]).optional(),
 });
-const NO_SEARCH = {};
+const NO_SEARCH: z.infer<typeof SEARCH> = {};
 
 export function CalendarScreen() {
   const { workspaceId } = useRouteParams("calendar");
