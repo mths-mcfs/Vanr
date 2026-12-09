@@ -360,42 +360,136 @@
     overflow-wrap: anywhere;
   }
 
-  .bridges {
-    display: grid;
-    gap: var(--vr-space-4);
-    max-width: 52rem;
+  /* Settings -> Bridges: a group per bridge; its parts open in dialogs made of one group. */
+  .bridges-bar {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: var(--vr-space-5);
   }
 
-  .bridges__list {
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
-    overflow: hidden;
+  .bridges-tile {
+    background-color: var(--vr-bg-active);
+    color: var(--vr-fg);
   }
 
-  .bridges__row {
+  .bridges-tile svg {
+    width: 1.375rem;
+    height: 1.375rem;
+  }
+
+  .vr-tile--sm.bridges-tile svg {
+    width: 1.125rem;
+    height: 1.125rem;
+  }
+
+  .bridges-actions {
+    align-items: center;
+  }
+
+  .bridges-actions__result {
+    margin-inline-end: auto;
+    padding-inline-start: 0.25rem;
+    font-size: 0.8125rem;
+  }
+
+  .bridges-tone[data-tone="ok"] {
+    color: var(--vr-success-fg);
+  }
+
+  .bridges-tone[data-tone="warn"],
+  .bridges-note[data-tone="warn"] {
+    color: var(--vr-warning-fg);
+  }
+
+  .bridges-tone[data-tone="bad"],
+  .bridges-note[data-tone="bad"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .bridges-note {
+    margin: 0.625rem 4px 0;
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+    color: var(--vr-fg-muted);
+  }
+
+  .bridges-note--footer {
+    margin: 0 auto 0 0;
+    align-self: center;
+  }
+
+  .bridges-note-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: var(--vr-space-3);
-    padding: var(--vr-space-4);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-    border-inline-start: 3px solid var(--vr-success-fg);
-    background-color: var(--vr-bg-raised);
+    margin-top: 0.625rem;
   }
 
-  .bridges__row:last-child {
-    border-bottom: 0;
+  .bridges-note-row > .bridges-note {
+    margin: 0 4px;
   }
 
-  .bridges__row[data-state="paused"] {
-    border-inline-start-color: var(--vr-warning-fg);
+  .bridges-dialog,
+  .bridges-fieldset {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
   }
 
-  .bridges__code {
-    padding: 2px var(--vr-space-2);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-1);
-    background-color: var(--vr-bg-sunken);
+  .bridges-fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .bridges-dialog > .vr-group + .vr-group,
+  .bridges-dialog > .bridges-note + .vr-group {
+    margin-top: 1.125rem;
+  }
+
+  .bridges-dialog > :first-child,
+  .bridges-fieldset > :first-child {
+    margin-top: 0;
+  }
+
+  .bridges-fields > .vr-field,
+  .bridges-field {
+    padding: 0.875rem 1.125rem;
+  }
+
+  .bridges-field__text {
+    margin: 0 0 var(--vr-space-1);
+    color: var(--vr-fg-muted);
+  }
+
+  .bridges-wrap .vr-row__detail {
+    white-space: normal;
+  }
+
+  .bridges-copy {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 2px var(--vr-space-3);
+    padding: 0.75rem 0.875rem 0.75rem 1.125rem;
+  }
+
+  .bridges-copy__label {
+    font-size: 0.8125rem;
+    color: var(--vr-fg-muted);
+  }
+
+  .bridges-code {
+    grid-column: 1;
     font-family: var(--vr-font-mono);
-    font-size: 0.92em;
+    font-size: 0.8125rem;
     overflow-wrap: anywhere;
+  }
+
+  .bridges-copy > .vr-button {
+    grid-column: 2;
+    grid-row: 1 / span 2;
   }
 
   /* The status chips of a conversation, and the customer-service settings of a bridge. */
@@ -435,29 +529,13 @@
     background-color: var(--vr-danger-wash);
   }
 
-  .desk-runtime {
-    gap: var(--vr-space-5);
-  }
-
-  .desk-fieldset {
-    min-width: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .desk-fieldset > legend {
-    padding: 0;
-  }
-
   .desk-section-title {
     margin: 0;
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
   }
 
-  .desk-faq,
-  .desk-grant {
+  .desk-faq {
     padding: var(--vr-space-3);
     border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-2);

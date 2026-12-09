@@ -277,17 +277,16 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       const page = await context.newPage();
       const runtimeDialog = async () => {
         await page.goto(`/workspace/${workspace.id}/settings/bridges`);
-        const row = page
-          .getByRole("list", { name: t("desk", "bridges.listLabel") })
-          .getByRole("listitem")
-          .filter({ hasText: BRIDGE });
-        await expect(row.getByText(t("desk", "provider.whatsapp_cloud"))).toBeVisible();
-        await expect(row.getByText(t("desk", "bridges.sector", { name: "Commercial" }))).toBeVisible();
-        await expect(row.getByText(t("desk", "bridges.autoReply.on"))).toBeVisible();
-        await row
-          .getByRole("button", { name: t("desk", "bridges.deskRuntimeFor", { label: BRIDGE }) })
-          .click();
-        const dialog = page.getByRole("dialog", { name: t("desk", "deskRuntime.title", { label: BRIDGE }) });
+        const group = page
+          .getByRole("region", { name: t("desk", "bridges.listLabel") })
+          .getByRole("group", { name: BRIDGE });
+        const row = (key: "bridges.row.sector" | "bridges.row.connection") =>
+          group.getByRole("link", { name: new RegExp(`^${t("desk", key)}`) });
+        await expect(row("bridges.row.connection")).toContainText(t("desk", "provider.whatsapp_cloud"));
+        await expect(row("bridges.row.sector")).toContainText("Commercial");
+        await expect(group.getByRole("switch", { name: t("desk", "bridges.autoReply.label") })).toBeChecked();
+        await row("bridges.row.sector").click();
+        const dialog = page.getByRole("dialog", { name: t("desk", "bridges.row.sector") });
         return dialog
           .getByRole("region", { name: t("desk", "deskRuntime.faq.section") })
           .getByRole("list", { name: t("desk", "deskRuntime.faq.listLabel") })

@@ -15,7 +15,7 @@ import {
   same,
 } from "./deskRuntime.ts";
 import { FaqPreview } from "./FaqPreview.tsx";
-import { GrantEditor } from "./GrantEditor.tsx";
+import { BaseGrantChecks, GrantEditor, ToolGrants } from "./GrantEditor.tsx";
 import { PersonaEditor } from "./PersonaEditor.tsx";
 import { RuntimeTuning } from "./RuntimeTuning.tsx";
 import { SectorBinding, useIntake } from "./SectorBinding.tsx";
@@ -36,18 +36,25 @@ function errorKey(err: unknown): ErrorKey | null {
   return null;
 }
 
+/** The parts of a bridge's customer service, each opened from its own row and addressed by `?view=`. */
+export const RUNTIME_PARTS = ["speaks", "sector", "may", "limits"] as const;
+export type RuntimePart = (typeof RUNTIME_PARTS)[number];
+
 /**
- * The customer-service runtime of one bridge: its sector, voice, FAQ, grants and tools. The form edits the bridge as
- * it was read when the dialog opened; a save names that version, so a change another admin saved meanwhile is never
- * overwritten: the dialog says so, and moves this admin's edits onto the newer settings to review.
+ * One part of the customer-service runtime of one bridge: how it speaks, which sector answers, what it may do and
+ * read, or its limits. The form edits the bridge as it was read when the dialog opened; a save names that version,
+ * so a change another admin saved meanwhile is never overwritten: the dialog says so, and moves this admin's edits
+ * onto the newer settings to review.
  */
 export function DeskRuntimeDialog({
   workspaceId,
   bridge,
+  part,
   onClose,
 }: {
   workspaceId: string;
   bridge: T.DeskBridge;
+  part: RuntimePart;
   onClose: () => void;
 }) {
   const t = useMessages("desk");
@@ -151,18 +158,18 @@ export function DeskRuntimeDialog({
       }}
     >
       <UI.DialogContent
-        size="lg"
-        title={t("deskRuntime.title", { label: bridge.label })}
-        description={t("deskRuntime.lead")}
+        size={part === "may" ? "lg" : "md"}
+        title={t(`bridges.row.${part}`)}
+        description={bridge.label}
         closeLabel={common("action.close")}
         footer={
           <>
             {footerWarning !== null && (
-              <p className="desk-tone desk-sm" data-tone="warn">
+              <p className="bridges-note bridges-note--footer" data-tone="warn">
                 {t(footerWarning)}
               </p>
             )}
-            <UI.Button variant="secondary" disabled={busy} onClick={onClose}>
+            <UI.Button variant="quiet" disabled={busy} onClick={onClose}>
               {common("action.cancel")}
             </UI.Button>
             <UI.Button variant="primary" loading={busy} disabled={blocked} onClick={submit}>
@@ -172,6 +179,7 @@ export function DeskRuntimeDialog({
         }
       >
         <form
+          className="bridges-dialog"
           onSubmit={(e) => {
             e.preventDefault();
             submit();
@@ -209,47 +217,64 @@ export function DeskRuntimeDialog({
             </UI.Callout>
           )}
           {/* Nothing changes while a save is on its way: what it sends is what the form shows. */}
-          <fieldset key={rev} className="desk-fieldset desk-grid desk-runtime" disabled={busy}>
-            <SectorBinding
-              workspaceId={workspaceId}
-              sectorId={f.sectorId}
-              intakeProcessId={f.intakeProcessId}
-              onChange={set}
-            />
-            <FaqPreview workspaceId={workspaceId} sectorId={f.sectorId} />
-            <PersonaEditor persona={f.persona} onChange={(persona) => set({ persona })} />
-            <GrantEditor
-              workspaceId={workspaceId}
-              sectorId={f.sectorId}
-              bases={f.bases}
-              calendarIds={f.calendarIds}
-              onBasesChange={(bases) =>
-                setDraft((cur) => ({
-                  form: { ...cur.form, bases },
-                  baseConflicts: cur.baseConflicts.filter((id) => {
-                    const prev = cur.form.bases.find((g) => g.databaseId === id);
-                    const next = bases.find((g) => g.databaseId === id);
-                    return prev !== undefined && next !== undefined && same(prev, next);
-                  }),
-                }))
-              }
-              onCalendarsChange={(calendarIds) => set({ calendarIds })}
-              onBaseStatus={onBaseStatus}
-            />
-            <RuntimeTuning
-              model={f.model}
-              onModelChange={(model) => set({ model })}
-              debounceMs={f.debounceMs}
-              tools={f.tools}
-              has={{
-                bases: f.bases.length > 0,
-                calendars: f.calendarIds.length > 0,
-                intake: intake.state.kind === "active" || intake.state.kind === "loading",
-                intakeInactive: ["inactive", "missing", "failed"].includes(intake.state.kind),
-              }}
-              onDebounceChange={(debounceMs) => set({ debounceMs })}
-              onToolsChange={(tools) => set({ tools })}
-            />
+          <fieldset key={rev} className="bridges-fieldset" disabled={busy}>
+            {part === "speaks" && (
+              <PersonaEditor persona={f.persona} onChange={(persona) => set({ persona })} />
+            )}
+            {part === "sector" && (
+              <>
+                <SectorBinding
+                  workspaceId={workspaceId}
+                  sectorId={f.sectorId}
+                  intakeProcessId={f.intakeProcessId}
+                  onChange={set}
+                />
+                <FaqPreview workspaceId={workspaceId} sectorId={f.sectorId} />
+              </>
+            )}
+            {part === "may" && (
+              <>
+                <ToolGrants
+                  tools={f.tools}
+                  has={{
+                    bases: f.bases.length > 0,
+                    calendars: f.calendarIds.length > 0,
+                    intake: intake.state.kind === "active" || intake.state.kind === "loading",
+                    intakeInactive: ["inactive", "missing", "failed"].includes(intake.state.kind),
+                  }}
+                  onToolsChange={(tools) => set({ tools })}
+                />
+                <GrantEditor
+                  workspaceId={workspaceId}
+                  sectorId={f.sectorId}
+                  bases={f.bases}
+                  calendarIds={f.calendarIds}
+                  onBasesChange={(bases) =>
+                    setDraft((cur) => ({
+                      form: { ...cur.form, bases },
+                      baseConflicts: cur.baseConflicts.filter((id) => {
+                        const prev = cur.form.bases.find((g) => g.databaseId === id);
+                        const next = bases.find((g) => g.databaseId === id);
+                        return prev !== undefined && next !== undefined && same(prev, next);
+                      }),
+                    }))
+                  }
+                  onCalendarsChange={(calendarIds) => set({ calendarIds })}
+                  onBaseStatus={onBaseStatus}
+                />
+              </>
+            )}
+            {part !== "may" && (
+              <BaseGrantChecks workspaceId={workspaceId} bases={f.bases} onStatus={onBaseStatus} />
+            )}
+            {part === "limits" && (
+              <RuntimeTuning
+                model={f.model}
+                debounceMs={f.debounceMs}
+                onModelChange={(model) => set({ model })}
+                onDebounceChange={(debounceMs) => set({ debounceMs })}
+              />
+            )}
           </fieldset>
         </form>
       </UI.DialogContent>

@@ -53,17 +53,20 @@ describe("Atendimento (pt-BR)", () => {
       languages: ["pt-BR"],
     });
 
-    expect(await screen.findByRole("heading", { level: 2, name: "Pontes" })).toBeDefined();
-    const list = await screen.findByRole("list", { name: "Pontes de atendimento" });
+    const list = await screen.findByRole("region", { name: "Pontes de atendimento" });
     expect(within(list).getByText("WhatsApp Comercial")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Nova ponte" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Conectar uma ponte" })).toBeDefined();
     expect(within(list).getAllByRole("button", { name: "Testar conexão" }).length).toBeGreaterThan(0);
-    expect(within(list).getAllByRole("button", { name: "Girar segredo" }).length).toBeGreaterThan(0);
-    expect(within(list).getAllByRole("button", { name: "Revogar ponte" }).length).toBeGreaterThan(0);
+    expect(within(list).getAllByRole("link", { name: /^Como fala/ }).length).toBeGreaterThan(0);
+    const fb = within(list).getByRole("group", { name: "Facebook Birchwood Labs" });
+    expect(within(fb).getByText("Desligada: as mensagens dos clientes não chegam")).toBeDefined();
     expect(document.body.textContent?.toLowerCase()).not.toContain("chatwoot");
 
-    const igRow = within(list).getByText("Instagram @birchwoodprint").closest("li") as HTMLElement;
-    await app.user.click(within(igRow).getByRole("button", { name: "Girar segredo" }));
+    const ig = within(list).getByRole("group", { name: "Instagram @birchwoodprint" });
+    await app.user.click(
+      within(ig).getByRole("button", { name: "Mais opções de Instagram @birchwoodprint" }),
+    );
+    await app.user.click(await screen.findByRole("menuitem", { name: "Girar segredo" }));
     const rotateDialog = await screen.findByRole("dialog", { name: /Girar o segredo de Instagram/ });
     const secretField = within(rotateDialog).getByLabelText("Novo App Secret da Meta (opcional)");
     const rotateBtn = within(rotateDialog).getByRole("button", { name: "Girar segredo" });
