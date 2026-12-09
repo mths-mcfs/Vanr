@@ -121,7 +121,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     });
     await expectIdle(app, "Import XLSX");
     expect(screen.getByText("2 rows added, 0 skipped.")).toBeDefined();
-    expect(screen.queryByText("1 rows added, 0 skipped.")).toBeNull();
+    expect(screen.queryByText("1 rows added, 0 skipped.") === null).toBe(true);
   });
 
   test("overlapping CSV file.text() reads keep the newer selection's import banner even when the older read starts its mutation later", async () => {
@@ -162,7 +162,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     });
     await expectIdle(app, "Import CSV");
     await screen.findByText("3 rows added, 0 skipped.");
-    expect(screen.queryByText("1 rows added, 0 skipped.")).toBeNull();
+    expect(screen.queryByText("1 rows added, 0 skipped.") === null).toBe(true);
   });
 
   test("Bases screen Import XLSX uploads raw binary File via importBaseXlsx (zero base64 JSON)", async () => {
@@ -285,7 +285,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     // Clear secondary Base: secondary filter and secondary groupBy must be pruned, while primary filter stays!
     await app.user.selectOptions(within(dialog).getByLabelText("Join with base"), "");
     await waitFor(() => {
-      expect(within(dialog).queryByLabelText("Column of filter 2")).toBeNull();
+      expect(within(dialog).queryByLabelText("Column of filter 2") === null).toBe(true);
       expect(groupSelect.value).toBe("");
     });
     expect((within(dialog).getByLabelText("Column of filter 1") as HTMLSelectElement).value).toBe(
@@ -396,7 +396,7 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const pendingProjects = server.hold("getBase");
     await app.user.selectOptions(secondarySelect, projects.id);
     await waitFor(() => {
-      expect(within(dialog).queryByLabelText("Left key")).toBeNull();
+      expect(within(dialog).queryByLabelText("Left key") === null).toBe(true);
     });
 
     // 3. Release Projects load -> coordinated join keys pick the Tasks<->Projects relation pair.

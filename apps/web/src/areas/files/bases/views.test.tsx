@@ -73,7 +73,7 @@ describe("a chart", () => {
     await app.user.keyboard("{Escape}");
     await waitFor(async () => expect(await values()).toEqual(["To do: 2", "Done: 3"]));
     expect(screen.getByText("Sum of Hours by Status")).toBeDefined();
-    expect(screen.queryByText("Only groups above zero have a slice.")).toBeNull();
+    expect(screen.queryByText("Only groups above zero have a slice.") === null).toBe(true);
     await waitFor(() =>
       expect(tasks?.views.at(-1)?.config.chart).toEqual({
         kind: "donut",
@@ -312,7 +312,7 @@ describe("a form", () => {
     expect(tasks.rows[2]?.props).toEqual({ hours: 4, link: "https://vanr.test/" });
     await app.user.click(send);
     await within(form).findByText("Fill in at least one field.");
-    expect(within(form).queryByText("Row added.")).toBeNull();
+    expect(within(form).queryByText("Row added.") === null).toBe(true);
   });
 
   test("a refused row keeps what was typed, and sending twice adds one row", async () => {
@@ -564,7 +564,7 @@ describe("a form", () => {
     });
     const form = await screen.findByRole("form", { name: "Ask" });
     // The rollup is worked out, never asked for.
-    expect(within(form).queryByText("Total hours")).toBeNull();
+    expect(within(form).queryByText("Total hours") === null).toBe(true);
     const tasks = within(form).getByRole("button", { name: "Tasks" });
     await app.user.click(tasks);
     const dialog = await screen.findByRole("dialog", { name: "Tasks" });
@@ -579,7 +579,7 @@ describe("a form", () => {
   test("its fields are chosen for everyone, and with none it says so", async () => {
     const { app, view, server } = await openView("form", { formProps: ["hours"] });
     await screen.findByRole("textbox", { name: "Hours" });
-    expect(screen.queryByRole("searchbox", { name: "Search rows by title" })).toBeNull();
+    expect(screen.queryByRole("searchbox", { name: "Search rows by title" }) === null).toBe(true);
     const fields = within(await openDrawer(app, "Form fields", "Form fields"));
     await app.user.click(fields.getByRole("switch", { name: "Status" }));
     await app.user.click(fields.getByRole("switch", { name: "Hours" }));
@@ -626,7 +626,7 @@ describe("a calendar", () => {
     expect(asked.map((body) => body.cursor)).toEqual([null, "200", "400"]);
     // A grouped answer is cut per group, so the window is never grouped.
     expect(asked[0]).toMatchObject({ groupBy: null, within: { prop: "due", op: "overlaps" } });
-    expect(screen.queryByText("Long ago")).toBeNull();
+    expect(screen.queryByText("Long ago") === null).toBe(true);
   });
 
   test("a range covers its last day, whether it ends in its own date or in another property", async () => {
@@ -661,13 +661,13 @@ describe("a calendar", () => {
       { defs: [due], rows: [{ name: "Earlier", due: { start: day } }] },
     );
     const calendar = await screen.findByRole("region", { name: "Mine" });
-    expect(screen.queryByText("Earlier")).toBeNull();
+    expect(screen.queryByText("Earlier") === null).toBe(true);
     await app.user.click(within(calendar).getByRole("button", { name: "Previous month" }));
     await app.user.click(within(calendar).getByRole("button", { name: "Previous month" }));
     expect(await event("Earlier")).toBeDefined();
     expect(daysOf("Earlier")).toEqual([day]);
     await app.user.click(within(calendar).getByRole("button", { name: "Today" }));
-    await waitFor(() => expect(screen.queryByText("Earlier")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Earlier") === null).toBe(true));
   });
 
   test("a page that fails keeps what came, says so and goes on from there", async () => {
@@ -693,10 +693,10 @@ describe("a calendar", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The rows could not be loaded");
     expect(await event("T0")).toBeDefined();
-    expect(screen.queryByText("T200")).toBeNull();
+    expect(screen.queryByText("T200") === null).toBe(true);
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
     expect(await event("T200")).toBeDefined();
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("alert") === null).toBe(true);
   });
 
   test("it can place rows by when they were made", async () => {

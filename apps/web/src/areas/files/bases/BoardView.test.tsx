@@ -392,7 +392,7 @@ describe("two moves on their way at once", () => {
     await editHours(board, "Fold", "9");
     await waitFor(() => expect(board.updates()).toHaveLength(1));
     await board.app.user.click(screen.getByRole("button", { name: "Close" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Row" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Row" }) === null).toBe(true));
     await board.keys("Fold", " {ArrowDown} ");
     expect(board.column("To do")).toEqual(["Wash", "Iron", "Fold"]);
     board.server.force("updateBaseRow", failed, 1);

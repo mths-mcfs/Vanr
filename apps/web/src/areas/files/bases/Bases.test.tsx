@@ -216,7 +216,7 @@ describe("saving rows", () => {
     held.release();
     await waitFor(() => expect(tasks.rows[0]?.props).toMatchObject({ hours: 6 }));
     expect(tasks.rows[0]?.props[tasks.table.titlePropId]).toBe("Rinse");
-    expect(screen.queryByText("The change was not saved")).toBeNull();
+    expect(screen.queryByText("The change was not saved") === null).toBe(true);
   });
 });
 
