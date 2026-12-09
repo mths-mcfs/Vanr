@@ -282,75 +282,77 @@ function MembersPanel({ channel, onClose }: { channel: Channel; onClose: () => v
           })}
         </Group>
       )}
-      {mayAdd && (
-        <div className="chat-drawer__add">
-          <Field label={t("people.add")} hint={t("people.addHint")}>
-            <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
-          </Field>
-          {people.isPending || agents.isPending ? (
-            q !== "" && <Waiting />
-          ) : people.isError || agents.isError ? (
-            <Failed
-              error={people.isError ? people.error : agents.error}
-              onRetry={() => {
-                void people.refetch();
-                void agents.refetch();
-              }}
-            />
-          ) : pool.length === 0 ? (
-            <p className="chat-note">{t("people.none")}</p>
-          ) : q === "" ? null : candidates.length === 0 ? (
-            <p className="chat-note">{t("people.noMatch", { query: query.trim() })}</p>
-          ) : (
-            <Group aria-label={t("people.candidates")} list>
-              {candidates.map((entry) => (
-                <Row
-                  key={`${entry.type}-${entry.id}`}
-                  title={entry.name}
-                  detail={`@${entry.handle}`}
-                  trailing={
-                    <Button
-                      size="sm"
-                      variant="quiet"
-                      loading={busy.has(`add:${entry.type}:${entry.id}`)}
-                      aria-label={t("people.addNamed", { name: entry.name })}
-                      onClick={() => {
-                        setAddFailed(null);
-                        track(
-                          `add:${entry.type}:${entry.id}`,
-                          add
-                            .mutateAsync({
-                              ...args,
-                              body: entry.type === "agent" ? { agentId: entry.id } : { userId: entry.id },
-                            })
-                            .then(() => {
-                              outcome.done(t("people.added", { name: entry.name }));
-                              setQuery("");
-                            }),
-                          // Said under the search, where it was asked: each add's own failure.
-                          (error) => setAddFailed(error),
-                        );
-                      }}
-                    >
-                      {t("people.addOne")}
-                    </Button>
-                  }
-                />
-              ))}
-            </Group>
-          )}
-          {addFailed !== null && (
-            <p className="chat-note chat-note--danger" role="alert">
-              {describe(addFailed)}
-            </p>
-          )}
-        </div>
-      )}
+      {mayAdd &&
+        (people.isSuccess && agents.isSuccess && members.isSuccess && pool.length === 0 ? (
+          // Nobody is left to add: the sentence alone, no search that could find nobody.
+          <p className="chat-note chat-drawer__empty">{t("people.none")}</p>
+        ) : (
+          <div className="chat-drawer__add">
+            <Field label={t("people.add")} hint={t("people.addHint")}>
+              <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
+            </Field>
+            {people.isPending || agents.isPending ? (
+              q !== "" && <Waiting />
+            ) : people.isError || agents.isError ? (
+              <Failed
+                error={people.isError ? people.error : agents.error}
+                onRetry={() => {
+                  void people.refetch();
+                  void agents.refetch();
+                }}
+              />
+            ) : pool.length === 0 || q === "" ? null : candidates.length === 0 ? (
+              <p className="chat-note">{t("people.noMatch", { query: query.trim() })}</p>
+            ) : (
+              <Group aria-label={t("people.candidates")} list>
+                {candidates.map((entry) => (
+                  <Row
+                    key={`${entry.type}-${entry.id}`}
+                    title={entry.name}
+                    detail={`@${entry.handle}`}
+                    trailing={
+                      <Button
+                        size="sm"
+                        variant="quiet"
+                        loading={busy.has(`add:${entry.type}:${entry.id}`)}
+                        aria-label={t("people.addNamed", { name: entry.name })}
+                        onClick={() => {
+                          setAddFailed(null);
+                          track(
+                            `add:${entry.type}:${entry.id}`,
+                            add
+                              .mutateAsync({
+                                ...args,
+                                body: entry.type === "agent" ? { agentId: entry.id } : { userId: entry.id },
+                              })
+                              .then(() => {
+                                outcome.done(t("people.added", { name: entry.name }));
+                                setQuery("");
+                              }),
+                            // Said under the search, where it was asked: each add's own failure.
+                            (error) => setAddFailed(error),
+                          );
+                        }}
+                      >
+                        {t("people.addOne")}
+                      </Button>
+                    }
+                  />
+                ))}
+              </Group>
+            )}
+            {addFailed !== null && (
+              <p className="chat-note chat-note--danger" role="alert">
+                {describe(addFailed)}
+              </p>
+            )}
+          </div>
+        ))}
     </PanelBody>
   );
 }
 
-/** A channel's monthly budget for agents, in USD. */
+/** A channel's monthly budget for its agent, in USD. */
 const BUDGET = { min: 0, max: 100_000, step: "any" } as const;
 
 function SettingsPanel({ channel, onClose }: { channel: Channel; onClose: () => void }) {

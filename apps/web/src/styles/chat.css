@@ -1660,6 +1660,14 @@
     padding: var(--vr-space-4) 1.125rem;
   }
 
+  /* A topic grows with its text instead of offering the browser's resize handle. */
+  .chat-drawer__fields textarea,
+  .chat-form textarea {
+    field-sizing: content;
+    min-height: calc(2 * var(--vr-text-md-lh) + 2 * var(--vr-space-2));
+    resize: none;
+  }
+
   .chat-pin {
     display: flex;
     flex-direction: column;
