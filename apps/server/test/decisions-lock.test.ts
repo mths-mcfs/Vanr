@@ -29,12 +29,13 @@ import {
   settleApprovalItem,
 } from "../src/decisions/service";
 import { conflict, HttpError } from "../src/http";
+import { removeMember } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { swapPrincipal } from "./principal";
-import { seedWorkspace } from "./seed";
+import { memberOf, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 
@@ -168,7 +169,7 @@ const settled = (side: string, p: Promise<unknown>) =>
   );
 
 /** A pending approval of an agent `me` owns, with its queue item. */
-async function approvalOf(server: RunningServer, me: WorkspaceMember) {
+async function approvalOf(server: RunningServer, me: WorkspaceMember, requesterUserId = me.userId) {
   const { db } = server.deps;
   const agentId = newId("agt");
   await swapPrincipal(db, {
@@ -187,7 +188,7 @@ async function approvalOf(server: RunningServer, me: WorkspaceMember) {
       workspaceId: me.workspaceId,
       agentId,
       // The agent is the Principal: the person who asked decides its approval.
-      requesterUserId: me.userId,
+      requesterUserId,
       tool: "mail_send",
       scope: "mail",
       title: "Send",
@@ -208,8 +209,6 @@ const withDb = (deps: AppDeps, hooks: Parameters<typeof instrumented>[1]): AppDe
   db: instrumented(deps.db, hooks),
 });
 
-// The owner-change, demotion and rejoin races decided an ordinary agent's approval by its owner or a fallback admin;
-// one workspace keeps only the Principal, whose approval its requester decides (S3 in service.test.ts).
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once on Postgres"), () => {
   test("forced: the second resolution of one item waits on its row lock, so its writes happen once and it gets 409", async () => {
     await withServer("dec_lock", async (server, admin, { me, itemId }) => {
@@ -286,6 +285,50 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
           ),
         );
       expect(wakes.map((w) => w.id)).toEqual([pending[0]?.id ?? ""]);
+    });
+  }, 60_000);
+
+  test("forced: a Principal's decision waits on the workspace's row lock, so a requester removed first can't approve", async () => {
+    await withServer("dec_requester", async (server, admin, { me }) => {
+      // The Principal Agent's approval is its requester's to decide (S3); Bia asked, and is removed as she decides.
+      const bia = await memberOf(server, me.workspaceId, "Bia", "bia@dec-requester.test");
+      const biaMember: WorkspaceMember = {
+        workspaceId: me.workspaceId,
+        userId: bia.user.id,
+        role: "member",
+        handle: "bia",
+      };
+      const { approval, item } = await approvalOf(server, me, bia.user.id);
+      const { ports } = recordingPorts();
+      // A holds right after locking the workspace to remove Bia. With the lock B waits for A, then finds Bia no
+      // longer a member and refuses her; without it, B reads her membership from before A and approves.
+      const run = await forcedPair(
+        admin,
+        "decision-requester",
+        "select",
+        (side, hooks) => {
+          const db = instrumented(server.deps.db, hooks);
+          if (side === "B")
+            return settled(side, resolveDecision({ ...server.deps, db }, ports, biaMember, item.id, approve));
+          const input = {
+            workspaceId: me.workspaceId,
+            actorId: me.userId,
+            target: bia.user.id,
+            at: new Date(),
+          };
+          return removeMember(db, input).then(() => "A:removed");
+        },
+        { match: '"workspaces"' },
+      );
+      expect(run.aPids[0]).not.toBe(run.bPids[0]);
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.approvals)
+        .where(eq(schema.approvals.id, approval.id));
+      const got = { results: [run.a, run.b], approval: String(row?.status) };
+      const want = { results: ["A:removed", "B:403"], approval: "pending" };
+      outcome("decision-requester", got, want);
+      expect(got).toEqual(want);
     });
   }, 60_000);
 

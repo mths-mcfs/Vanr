@@ -1161,7 +1161,7 @@ jobs:
               exit 1
             fi
           done
-          set -- decision-resolve decision-owner decision-role decision-rejoin
+          set -- decision-resolve decision-requester
           for label in "$@"; do
             if ! grep -aqF "LOCK_OUTCOME_MISMATCH($label)" forced-decisions.log; then
               echo "::error::the forced $label test did not fail on its outcome without the lock"
