@@ -51,36 +51,6 @@ async function team() {
   return { workspaceId, base: `${ws(workspaceId)}/debates`, ana, beto, dora };
 }
 
-describe("seating an agent at a debate", () => {
-  test(
-    "takes its editor or whoever talks to it: someone else's owner-only agent stays off the table",
-    async () => {
-      const { workspaceId, base, ana, beto, dora } = await team();
-      const open = await seedAgent(server, workspaceId, ana, `open${n}`);
-      const solo = await seedAgent(server, workspaceId, ana, `solo${n}`);
-      await server.deps.db
-        .update(schema.agents)
-        .set({ visibilityMode: "owner" })
-        .where(eq(schema.agents.id, solo.id));
-      const debate = (who: Person, agentIds: string[]) =>
-        call(who, "POST", base, { title: "Pick", goal: "g", agentIds, rounds: 0 });
-      expect((await debate(beto, [solo.id])).status).toBe(403);
-      const mine = await debate(beto, [open.id]);
-      expect(mine.status).toBe(201);
-      // Nor can he bring it in later as the debate's host.
-      const added = await call(beto, "PUT", `${base}/${mine.body.id}/participants`, {
-        agentsToAdd: [solo.id],
-      });
-      expect(added.status).toBe(403);
-      // Its owner and whoever manages agents seat it.
-      expect((await debate(ana, [solo.id])).status).toBe(201);
-      expect((await debate(dora, [solo.id])).status).toBe(201);
-      await server.deps.runtime.settle();
-    },
-    SERVER_TEST_MS,
-  );
-});
-
 describe("a debate in a private channel", () => {
   test(
     "is read only by the channel's members: whoever took part and left loses it, its events and its turns",
@@ -432,100 +402,6 @@ describe("someone removed from the workspace", () => {
           and(eq(schema.notifications.userId, caio.user.id), eq(schema.notifications.kind, "debate_turn")),
         );
       expect(turns.map((t) => t.latest.round)).toEqual([0]);
-    },
-    SERVER_TEST_MS,
-  );
-});
-
-describe("a stall while the debate is anonymous", () => {
-  test(
-    "names neither the stalled agent nor its letter (nor its name in the reason) until the reveal",
-    async () => {
-      const { workspaceId, base, ana, beto } = await team();
-      const lia = await seedAgent(server, workspaceId, ana, `lia${n}`);
-      const rui = await seedAgent(server, workspaceId, ana, `rui${n}`);
-      const made = await call(ana, "POST", base, {
-        title: "Stall",
-        goal: "g",
-        agentIds: [lia.id, rui.id],
-        rounds: 1,
-      });
-      expect(made.status).toBe(201);
-      const id = made.body.id;
-      await waitFor(async () => (await call(beto, "GET", `${base}/${id}`)).body.status === "stalled");
-      const [row] = await server.deps.db.select().from(schema.debates).where(eq(schema.debates.id, id));
-      expect(row?.stallInfo?.agentId).toBe(rui.id);
-      const pseudonym = row?.pseudonyms[rui.id];
-      const seen = (await call(beto, "GET", `${base}/${id}`)).body;
-      // Its letter beside the agents still thinking (engagedAgentIds) would tell whose it is: neither shows.
-      expect(seen.stallInfo).toMatchObject({ agentId: null, pseudonym: null, round: 0 });
-      expect(seen.stallInfo.reason).toContain("A participant");
-      expect(JSON.stringify(seen.stallInfo).includes(`Participant ${pseudonym}`)).toBe(false);
-      expect(JSON.stringify(seen).includes(rui.name)).toBe(false);
-      expect(JSON.stringify(seen.stallInfo).includes(rui.id)).toBe(false);
-      // Revealed (closed), the stall names the agent.
-      await server.deps.db
-        .update(schema.debates)
-        .set({ status: "canceled" })
-        .where(eq(schema.debates.id, id));
-      expect((await call(beto, "GET", `${base}/${id}`)).body.stallInfo).toMatchObject({
-        agentId: rui.id,
-        pseudonym,
-      });
-    },
-    SERVER_TEST_MS,
-  );
-});
-
-describe("a stall of the lead's own turn", () => {
-  test(
-    "names neither its id nor its letter either: only the synthesis keeps the lead's id",
-    async () => {
-      const { workspaceId, base, ana, beto } = await team();
-      // Rui first and no lead chosen: Rui leads, and also speaks in the rounds.
-      const rui = await seedAgent(server, workspaceId, ana, `rui${n}`);
-      const lia = await seedAgent(server, workspaceId, ana, `lia${n}`);
-      const made = await call(ana, "POST", base, {
-        title: "Lead",
-        goal: "g",
-        agentIds: [rui.id, lia.id],
-        rounds: 1,
-      });
-      const id = made.body.id;
-      await waitFor(async () => (await call(beto, "GET", `${base}/${id}`)).body.status === "stalled");
-      const [row] = await server.deps.db.select().from(schema.debates).where(eq(schema.debates.id, id));
-      const seen = (await call(beto, "GET", `${base}/${id}`)).body;
-      expect(seen.anonymous).toBe(true);
-      expect(seen.stallInfo).toMatchObject({ agentId: null, pseudonym: null, round: 0 });
-      expect(row?.stallInfo?.agentId).toBe(rui.id);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "a stalled synthesis is marked as one and keeps the lead's id without its letter, until the reveal",
-    async () => {
-      const { workspaceId, base, ana, beto } = await team();
-      const syn = await seedAgent(server, workspaceId, ana, `syn${n}`);
-      const lia = await seedAgent(server, workspaceId, ana, `lia${n}`);
-      const made = await call(ana, "POST", base, {
-        title: "Synth",
-        goal: "g",
-        agentIds: [syn.id, lia.id],
-        rounds: 0,
-      });
-      const id = made.body.id;
-      await waitFor(async () => (await call(beto, "GET", `${base}/${id}`)).body.status === "stalled");
-      const [row] = await server.deps.db.select().from(schema.debates).where(eq(schema.debates.id, id));
-      expect(row?.stallInfo?.synthesis).toBe(true);
-      const seen = (await call(beto, "GET", `${base}/${id}`)).body;
-      expect(seen.stallInfo).toMatchObject({ agentId: syn.id, pseudonym: null });
-      expect(JSON.stringify(seen.stallInfo).includes(`Participant ${row?.pseudonyms[syn.id]}`)).toBe(false);
-      await call(ana, "POST", `${base}/${id}/cancel`);
-      expect((await call(beto, "GET", `${base}/${id}`)).body.stallInfo).toMatchObject({
-        agentId: syn.id,
-        pseudonym: row?.pseudonyms[syn.id],
-      });
     },
     SERVER_TEST_MS,
   );

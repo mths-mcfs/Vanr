@@ -3,7 +3,7 @@
 // the database requires, and the new row is the Principal. A test that needs a second agent next to the first is a
 // multi-bot test, and those were retired with the multi-bot agents.
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
 import type { AgentRow } from "../src/agents";
 
 const { agents } = schema;
@@ -31,5 +31,18 @@ export async function swapPrincipal(db: Db, values: AgentValues): Promise<AgentR
       .returning();
     if (!row) throw new Error("agent insert returned nothing");
     return row;
+  });
+}
+
+/** Makes an agent that a later `swapPrincipal` archived the workspace's Principal Agent again. */
+export async function reinstatePrincipal(db: Db, agentId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    const [row] = await tx.select().from(agents).where(eq(agents.id, agentId));
+    if (!row) throw new Error(`no agent ${agentId}`);
+    await tx
+      .update(agents)
+      .set({ archivedAt: new Date(), isPrimary: false })
+      .where(and(eq(agents.workspaceId, row.workspaceId), isNull(agents.archivedAt), ne(agents.id, agentId)));
+    await tx.update(agents).set({ archivedAt: null, isPrimary: true }).where(eq(agents.id, agentId));
   });
 }
