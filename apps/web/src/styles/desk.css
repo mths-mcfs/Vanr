@@ -412,7 +412,7 @@
     min-width: 0;
   }
 
-  /* A label stays whole; a long value gives way, cut at its end. */
+  /* A label stays whole; a long value wraps under itself rather than being cut. */
   .desk-details .vr-row__title {
     flex: 1 0 auto;
   }
@@ -420,13 +420,13 @@
   .desk-details .vr-row__value {
     flex: 0 1 auto;
     min-width: 0;
+    white-space: normal;
+    text-align: end;
   }
 
   .desk-details__text {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   /* A select sits under its label, as wide as the row, so no option is ever cut. */
