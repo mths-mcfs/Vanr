@@ -74,20 +74,52 @@ describe("navigation", () => {
   });
 
   test("the Principal Agent's place lists its threads in place of the channels, and + starts a new one", async () => {
-    const app = await open(`${HOME}/agent/thread_1`);
-    await screen.findByRole("heading", { level: 1, name: "Principal Agent thread" });
+    const server = newServer();
+    server.state.channels.push({
+      id: "dm_scout",
+      workspaceId: "workspace_birchwood",
+      name: "dm-scout",
+      topic: "",
+      isGeneral: false,
+      visibility: "private",
+      budgetPerMonthUsd: null,
+      createdAt: "2026-11-14T10:00:00.000Z",
+      memberIds: ["usr_ana"],
+    });
+    server.dms.set("workspace_birchwood", [
+      { channelId: "dm_scout", unread: 0, with: { id: "agt_scout", name: "Scout", type: "agent" } },
+    ]);
+    server.state.messages.push({
+      actions: [],
+      agentMentionIds: [],
+      author: { type: "person", id: "usr_ana" },
+      body: "Set up the support sector",
+      channelId: "dm_scout",
+      clientId: null,
+      createdAt: "2026-11-14T10:05:00.000Z",
+      editedAt: null,
+      id: "msg_support",
+      memories: [],
+      meta: { spawnsThread: true },
+      reactions: [],
+      receipts: { claimedBy: [], handled: [], viewedBy: [] },
+      replyCount: 0,
+      runId: null,
+      threadId: null,
+      usage: null,
+    });
+    server.chat.thread("msg_support", "usr_ana", { venue: "dm" });
+    const app = await open(`${HOME}/agent/msg_support`, { server });
     const place = within(rail()).getByRole("link", { name: "Principal Agent" });
     expect(place.getAttribute("href")).toBe(`${HOME}/agent`);
     expect(place.hasAttribute("aria-current")).toBe(true);
-    // Until chat builds the list of threads, its band says so, and nothing breaks.
     const threads = within(sidebar()).getByRole("region", { name: "Threads" });
-    expect(
-      await within(threads).findByText("The Principal Agent's threads are not part of this build yet."),
-    ).toBeDefined();
+    const listed = await within(threads).findByRole("link", { name: "Set up the support sector" });
+    expect(listed.getAttribute("href")).toBe(`${HOME}/agent/msg_support`);
     expect(within(sidebar()).queryByRole("region", { name: "Channels" })).toBeNull();
     expect(within(sidebar()).queryByRole("button", { name: "New tab" })).toBeNull();
     await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
-    await screen.findByRole("heading", { level: 1, name: "Principal Agent" });
+    await screen.findByRole("textbox", { name: "Start a new thread" });
     expect(app.address()).toBe(`${HOME}/agent`);
   });
 

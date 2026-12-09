@@ -1,4 +1,4 @@
-// Threads in Portuguese: the panel beside the channel and the list.
+// Threads in Portuguese: the panel beside the channel, the list, and the Principal Agent's place.
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
@@ -41,5 +41,30 @@ describe("threads em português", () => {
     const list = await screen.findByRole("list", { name: "Threads" });
     expect(within(list).getByRole("link", { name: "Papel dos cartões" })).toBeDefined();
     expect(within(list).getByText("Ainda sem respostas.")).toBeDefined();
+  });
+
+  test("o lugar do Agente Principal", async () => {
+    const app = await renderApp({
+      path: `/workspace/${WS}/agent`,
+      server: newServer(),
+      signedInAs: "usr_ana",
+      languages: ["pt-BR"],
+    });
+    const starters = await screen.findByRole("list", { name: "Mensagens para começar" });
+    expect(
+      within(starters).getByRole("button", { name: "Resuma o que cada setor fez nesta semana" }),
+    ).toBeDefined();
+    const sidebar = screen.getByRole("complementary", { name: "Barra do espaço de trabalho" });
+    expect(
+      await within(sidebar).findByText("Nenhuma thread ainda. Comece uma com o + lá em cima."),
+    ).toBeDefined();
+    await app.user.type(
+      screen.getByRole("textbox", { name: "Comece uma thread nova" }),
+      "Montar o suporte{Enter}",
+    );
+    expect(await screen.findByRole("textbox", { name: "Responda na thread" })).toBeDefined();
+    expect(
+      await within(sidebar).findByRole("list", { name: "Threads com o Agente Principal" }),
+    ).toBeDefined();
   });
 });

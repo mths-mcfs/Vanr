@@ -465,6 +465,16 @@ export class FakeAgents {
       }),
 
       getAgent: withAgent((scope, agent) => reply(200, this.detail(agent, scope))),
+      // The workspace's Principal Agent: its one active agent marked primary.
+      getPrincipalAgent: within((scope) => {
+        const principal = this.host
+          .agents()
+          .find(
+            (agent) =>
+              agent.workspaceId === scope.workspaceId && agent.isPrimary && agent.archivedAt === null,
+          );
+        return principal === undefined ? notFound("Agent") : reply(200, this.detail(principal, scope));
+      }),
       getPrivateDrafts: asEditor((_scope, agent) =>
         reply(200, { running: this.privateDrafts.get(agent.id) ?? 0 }),
       ),

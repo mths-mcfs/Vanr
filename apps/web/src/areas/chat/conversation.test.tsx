@@ -1,6 +1,6 @@
 // A conversation that stays right while things change under it: losing a private channel while it is
-// open, a run's light in the sidebar, older pages kept current, a run that survives leaving and coming
-// back, a clock that stops once runs end, and what a run says while it consults or can't work.
+// open, older pages kept current, a run that survives leaving and coming back, a clock that stops once
+// runs end, and what a run says while it consults or can't work.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
@@ -100,29 +100,6 @@ describe("losing a private channel while it is open", () => {
     const sidebar = screen.getByRole("complementary");
     await waitFor(() => expect(within(sidebar).queryByText("board-room") === null).toBe(true));
     expect(cached(app, "ch_board")).toBe(0);
-  });
-});
-
-describe("the sidebar's agents", () => {
-  test("an agent is lit only for a run this person may see", async () => {
-    const server = newServer();
-    // Scout is busy, but in a run this person's list of active runs doesn't show.
-    server.runs = [
-      {
-        agentId: "agt_scout",
-        workspaceId: "workspace_nightshift",
-        channelId: "ch_hidden",
-        runId: "run_hidden",
-        startedAt: at(-1),
-        status: "running",
-        threadId: null,
-        what: "secret",
-      },
-    ];
-    await open("/channel/ch_general", "usr_iris", server);
-    const sidebar = await screen.findByRole("complementary");
-    const link = await within(sidebar).findByRole("link", { name: "Scout" });
-    expect(link.querySelector("[data-working]") === null).toBe(true);
   });
 });
 
@@ -249,7 +226,7 @@ describe("a live run", () => {
 
 describe("a direct message with an agent", () => {
   test("says what the agent does, who looks after it and what it runs on", async () => {
-    await open("/dm/agent/agt_scout");
+    await open("/dm/agent/agt_ledger");
     const facts = await screen.findByRole("list", { name: "About this agent" });
     expect(within(facts).getByText("Looked after by Ana Beatriz Souza")).toBeDefined();
     // An agent on the API is told by its model; the kind's label adds nothing there.

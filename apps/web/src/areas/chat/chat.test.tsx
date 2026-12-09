@@ -52,7 +52,7 @@ const open = (path: string, signedInAs = "usr_ana", server = newServer()) =>
   renderApp({ path: `/workspace/${WS}${path}`, server, signedInAs });
 
 describe("the conversations in the sidebar", () => {
-  test("channels, agents and people, with private ones only for their members", async () => {
+  test("channels and people, with private ones only for their members, and no list of agents", async () => {
     const server = newServer();
     addBoard(server, true);
     server.dms.set(WS, [
@@ -64,9 +64,9 @@ describe("the conversations in the sidebar", () => {
     const board = within(sidebar).getByRole("link", { name: /board-room/ });
     expect(within(board).getByText("Private, members only")).toBeDefined();
     expect(within(board).getByText("1 unread message")).toBeDefined();
-    expect(within(sidebar).getByRole("link", { name: "Scout" }).getAttribute("href")).toBe(
-      `/workspace/${WS}/dm/agent/agt_scout`,
-    );
+    // The agents have no group here: the Principal Agent has a place of its own.
+    expect(within(sidebar).queryByRole("button", { name: /with agents/ }) === null).toBe(true);
+    expect(within(sidebar).queryByRole("link", { name: "Scout" }) === null).toBe(true);
     const jonas = within(sidebar).getByRole("link", { name: /Jonas Lind/ });
     expect(within(jonas).getByText("2 unread messages")).toBeDefined();
     // Folding a group keeps its unread count on the heading.
@@ -674,15 +674,24 @@ describe("an agent at work", () => {
 
 describe("direct messages", () => {
   test("opening an agent's address opens its direct message", async () => {
-    const app = await open("/dm/agent/agt_scout");
-    expect(await screen.findByRole("heading", { name: "Scout" })).toBeDefined();
+    const app = await open("/dm/agent/agt_ledger");
+    expect(await screen.findByRole("heading", { name: "Ledger" })).toBeDefined();
     expect(screen.getByText("Looked after by Ana Beatriz Souza")).toBeDefined();
     const field = screen.getByRole("textbox", { name: "Write a message" });
     await app.user.type(field, "hello");
-    expect(screen.getByText("Scout will answer")).toBeDefined();
+    expect(screen.getByText("Ledger will answer")).toBeDefined();
     expect(
-      app.server.calls.some((call) => call.method === "createDm" && call.params.agentId === "agt_scout"),
+      app.server.calls.some((call) => call.method === "createDm" && call.params.agentId === "agt_ledger"),
     ).toBe(true);
+  });
+
+  test("the Principal Agent's address leads to its own place, and a thread there to that thread", async () => {
+    const app = await open("/dm/agent/agt_scout");
+    await screen.findByRole("textbox", { name: "Start a new thread" });
+    expect(app.address()).toBe(`/workspace/${WS}/agent`);
+    app.unmount();
+    const inThread = await open("/dm/agent/agt_scout?thread=msg_root");
+    await waitFor(() => expect(inThread.address()).toBe(`/workspace/${WS}/agent/msg_root`));
   });
 
   test("a direct message that can't be opened offers a retry", async () => {

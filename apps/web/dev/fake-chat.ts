@@ -1,8 +1,10 @@
 // The conversation's routes the client's fake lacks: a channel's directory (who can be mentioned),
 // opening a direct message, the live runs of a channel, a run with its saved steps, and stopping a
 // run; editing and deleting a message, sending a queued one into the run, the agents' private drafts
-// (`addDraft`), the recap (the server's sample without a model), and muting an agent in a thread. Who may stop a run follows the real server: whoever manages agents, the agent's owner, or the
-// person who asked for the run. A run that already ended answers 409 `run.already_ended`. Tests start
+// (`addDraft`), the recap (the server's sample without a model), muting an agent in a thread, and the
+// person's threads with the Principal Agent (listed from their own DM with it, started from a first
+// message). Who may stop a run follows the real server: whoever manages agents, the agent's owner, or
+// the person who asked for the run. A run that already ended answers 409 `run.already_ended`. Tests start
 // a run with `startRun` and drive it with the fake server's `emit`. Never part of the production build.
 import type * as T from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
@@ -206,6 +208,64 @@ export class FakeChat {
     // A private channel answers as if it did not exist to someone who is not in it.
     if (room.visibility === "private" && !room.memberIds.includes(scope.user.id)) return undefined;
     return room;
+  }
+
+  /** The workspace's Principal Agent: its one active agent marked primary. */
+  private principal(workspaceId: string): T.Agent | undefined {
+    return this.host.agents(workspaceId).find((agent) => agent.isPrimary && agent.archivedAt === null);
+  }
+
+  /** The caller's direct message with an agent or a person, if it is open. */
+  private dmWith(scope: Scope, otherId: string, type: "agent" | "person" = "agent"): string | undefined {
+    // A direct message is the caller's with the other side: someone else's with the same person is not it.
+    return this.host.dms(scope.workspaceId).find(
+      (dm) =>
+        dm.with.id === otherId &&
+        dm.with.type === type &&
+        (this.host
+          .channels()
+          .find((each) => each.id === dm.channelId)
+          ?.memberIds.includes(scope.user.id) ??
+          false),
+    )?.channelId;
+  }
+
+  /** Finds or opens the caller's direct message with an agent or a person; undefined for no such member. */
+  private openDm(
+    scope: Scope,
+    other: { agentId: string } | { userId: string | undefined },
+  ): string | undefined {
+    const agentId = "agentId" in other ? other.agentId : undefined;
+    const userId = "userId" in other ? other.userId : undefined;
+    const otherId = agentId ?? userId;
+    if (otherId === undefined) return undefined;
+    const existing = this.dmWith(scope, otherId, agentId === undefined ? "person" : "agent");
+    if (existing !== undefined) return existing;
+    const name =
+      agentId !== undefined
+        ? this.host.agents(scope.workspaceId).find((agent) => agent.id === agentId)?.name
+        : this.host.people(scope.workspaceId).find((person) => person.userId === userId)?.name;
+    if (name === undefined) return undefined;
+    const channelId = this.host.id("dm");
+    const memberIds =
+      userId === undefined || userId === scope.user.id ? [scope.user.id] : [scope.user.id, userId];
+    this.host.channels().push({
+      id: channelId,
+      workspaceId: scope.workspaceId,
+      name: `dm-${channelId}`,
+      topic: "",
+      isGeneral: false,
+      visibility: "private",
+      budgetPerMonthUsd: null,
+      createdAt: this.host.now().toISOString(),
+      memberIds,
+    });
+    this.host.dms(scope.workspaceId).push({
+      channelId,
+      unread: 0,
+      with: { id: otherId, name, type: agentId === undefined ? "person" : "agent" },
+    });
+    return channelId;
   }
 
   operations(): Record<string, (params: Record<string, unknown>, session: string | undefined) => FilesReply> {
@@ -629,47 +689,62 @@ export class FakeChat {
       createDm: within((scope, params) => {
         const agentId = typeof params.agentId === "string" ? params.agentId : undefined;
         const userId = typeof params.userId === "string" ? params.userId : undefined;
-        const otherId = agentId ?? userId;
-        // A direct message is the caller's with the other side: someone else's with the same person is not it.
-        const isMine = (channelId: string) =>
-          this.host
-            .channels()
-            .find((each) => each.id === channelId)
-            ?.memberIds.includes(scope.user.id) ?? false;
-        const existing = this.host
-          .dms(scope.workspaceId)
-          .find(
-            (dm) =>
-              dm.with.id === otherId &&
-              dm.with.type === (agentId === undefined ? "person" : "agent") &&
-              isMine(dm.channelId),
+        const channelId = this.openDm(scope, agentId === undefined ? { userId } : { agentId });
+        return channelId === undefined
+          ? fail(404, "not_found", "Member not found")
+          : reply(200, { channelId });
+      }),
+      listPrincipalThreads: within((scope) => {
+        const principal = this.principal(scope.workspaceId);
+        if (principal === undefined) return fail(404, "not_found", "The workspace has no Principal Agent");
+        // Only the threads of the caller's own DM with it, as the server filters them (newest first).
+        const dm = this.dmWith(scope, principal.id);
+        const list = this.threads
+          .filter((info) => dm !== undefined && info.channelId === dm && info.state !== "archived")
+          .sort((a, b) =>
+            a.lastTouchedAt < b.lastTouchedAt ? 1 : a.lastTouchedAt > b.lastTouchedAt ? -1 : 0,
           );
-        if (existing !== undefined) return reply(200, { channelId: existing.channelId });
-        const name =
-          agentId !== undefined
-            ? this.host.agents(scope.workspaceId).find((agent) => agent.id === agentId)?.name
-            : this.host.people(scope.workspaceId).find((person) => person.userId === userId)?.name;
-        if (otherId === undefined || name === undefined) return fail(404, "not_found", "Member not found");
-        const channelId = this.host.id("dm");
-        const memberIds =
-          userId === undefined || userId === scope.user.id ? [scope.user.id] : [scope.user.id, userId];
-        this.host.channels().push({
-          id: channelId,
-          workspaceId: scope.workspaceId,
-          name: `dm-${channelId}`,
-          topic: "",
-          isGeneral: false,
-          visibility: "private",
-          budgetPerMonthUsd: null,
-          createdAt: this.host.now().toISOString(),
-          memberIds,
-        });
-        this.host.dms(scope.workspaceId).push({
+        return reply(200, { threads: list.map((info) => shown(scope, info)), nextCursor: null });
+      }),
+      createPrincipalThread: within((scope, params) => {
+        const principal = this.principal(scope.workspaceId);
+        if (principal === undefined) return fail(404, "not_found", "The workspace has no Principal Agent");
+        const body = typeof params.body === "string" ? params.body.trim() : "";
+        const clientId = typeof params.clientId === "string" ? params.clientId : "";
+        if (body === "") return fail(400, "invalid_request", "Message is empty");
+        const channelId = this.openDm(scope, { agentId: principal.id });
+        if (channelId === undefined) return fail(404, "not_found", "Member not found");
+        // A resend with the same clientId answers the same thread.
+        const existing = this.host
+          .messages()
+          .find((each) => each.clientId === clientId && each.author.id === scope.user.id);
+        if (existing !== undefined) return reply(200, shown(scope, this.thread(existing.id, scope.user.id)));
+        const at = this.host.now().toISOString();
+        const root: T.Message = {
+          id: this.host.id("msg"),
+          actions: [],
+          agentMentionIds: [],
+          author: { type: "person", id: scope.user.id },
+          body,
           channelId,
-          unread: 0,
-          with: { id: otherId, name, type: agentId === undefined ? "person" : "agent" },
-        });
-        return reply(200, { channelId });
+          clientId,
+          createdAt: at,
+          editedAt: null,
+          memories: [],
+          meta: { spawnsThread: true },
+          reactions: [],
+          receipts: { claimedBy: [], handled: [], viewedBy: [] },
+          replyCount: 0,
+          runId: null,
+          threadId: null,
+          usage: null,
+        };
+        this.host.messages().push(root);
+        const title = typeof params.title === "string" ? params.title.trim() : "";
+        const info = this.thread(root.id, scope.user.id, { venue: "dm", title, lastTouchedAt: at });
+        this.followers.set(root.id, new Set([scope.user.id]));
+        this.host.emit(scope.workspaceId, { type: "message.posted", message: root });
+        return reply(201, shown(scope, info));
       }),
     };
   }

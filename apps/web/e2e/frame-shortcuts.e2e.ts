@@ -166,7 +166,7 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
 }) => {
   const owner = await seedUser({ workspace: "Shortcuts Studio" });
   const api = await apiAs(owner);
-  const { generalId, agentId, wikiSlug, baseId } = await seedShortcutsWorkspace(api, owner);
+  const { generalId, wikiSlug, baseId } = await seedShortcutsWorkspace(api, owner);
   const wsHome = `/workspace/${owner.workspace.id}`;
 
   await signIn(owner);
@@ -230,7 +230,8 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await combobox.fill("reunao");
   await expect(page.getByRole("option", { name: "Reunião" })).toBeVisible();
   await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(new RegExp(`${wsHome}/dm/agent/${agentId}$`));
+  // The Principal Agent's direct message is its own place.
+  await expect(page).toHaveURL(new RegExp(`${wsHome}/agent$`));
 
   // Jump back to the open accented wiki page tab via accent-folded query `acoes`.
   await page.keyboard.press("ControlOrMeta+k");

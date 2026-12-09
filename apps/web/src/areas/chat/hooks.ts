@@ -149,7 +149,7 @@ export function useFollowEnd(loaded: boolean) {
   return { scroller, content, atEnd, onScroll };
 }
 
-const newClientId = () =>
+export const newClientId = () =>
   typeof crypto !== "undefined" && "randomUUID" in crypto
     ? crypto.randomUUID()
     : `c${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;

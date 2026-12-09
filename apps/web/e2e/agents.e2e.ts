@@ -186,17 +186,11 @@ test("an owner gives an agent a new look, and the same face shows in the list an
   const owner = await seedUser({ workspace: "Look Journey" });
   const workspaceId = owner.workspace.id;
   // Saved the way agents were before bodies existed: colour, eyes and adornment, in this key order.
-  const { agentId, generalId } = await createAgent(
-    await apiAs(owner),
-    workspaceId,
-    "Pier Scout",
-    "pier-scout",
-    {
-      adornment: "leaf",
-      eyes: "sleepy",
-      color: "moss",
-    },
-  );
+  const { agentId } = await createAgent(await apiAs(owner), workspaceId, "Pier Scout", "pier-scout", {
+    adornment: "leaf",
+    eyes: "sleepy",
+    color: "moss",
+  });
   await signIn(owner);
   const settings = `/workspace/${workspaceId}/agents/${agentId}?tab=settings`;
   const option = (part: string, name: string) =>
@@ -270,20 +264,14 @@ test("an owner gives an agent a new look, and the same face shows in the list an
   await expect(unsaved).toBeHidden();
   await ownDefs();
 
-  // The same face in the agent list and in the chat's list of agent conversations.
+  // The same face in the agent list and at the top of its direct message.
   await page.goto(`/workspace/${workspaceId}/agents`);
   await draws(
     page.getByRole("main").getByRole("listitem").filter({ hasText: "Pier Scout" }).locator(".vr-sigil"),
     look,
   );
   await ownDefs();
-  await page.goto(`/workspace/${workspaceId}/channel/${generalId}`);
-  await draws(
-    page
-      .getByRole("complementary")
-      .getByRole("link", { name: "Pier Scout", exact: true })
-      .locator(".vr-sigil"),
-    look,
-  );
+  await page.goto(`/workspace/${workspaceId}/dm/agent/${agentId}`);
+  await draws(page.getByRole("main").locator(".chat-agent .vr-sigil"), look);
   await ownDefs();
 });

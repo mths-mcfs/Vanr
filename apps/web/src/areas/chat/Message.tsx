@@ -51,6 +51,7 @@ import { ChatCalendarProposal } from "../work/calendar/Proposal.tsx";
 import { SpecFromConversation } from "../work/issues/Ai.tsx";
 import { MessageBody } from "./body.tsx";
 import { useConversation } from "./context.tsx";
+import { ProcessDraftCard } from "./ProcessDraftCard.tsx";
 import { SavedSteps } from "./Steps.tsx";
 
 /** The reason codes the server holds an agent back with, each worded in the catalog. */
@@ -371,6 +372,9 @@ function Cards({ message }: { message: Message }) {
           me={me}
           directory={directory}
         />
+      )}
+      {meta.processDraft !== undefined && (
+        <ProcessDraftCard workspaceId={workspaceId} draft={meta.processDraft} />
       )}
       {meta.calendarProposal !== undefined && (
         <ChatCalendarProposal workspaceId={workspaceId} proposalId={meta.calendarProposal.proposalId} />

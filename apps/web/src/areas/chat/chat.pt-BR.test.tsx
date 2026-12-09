@@ -26,7 +26,8 @@ describe("conversa em português", () => {
     });
     const sidebar = await screen.findByRole("complementary");
     expect(await within(sidebar).findByRole("button", { name: /em canais/ })).toBeDefined();
-    expect(within(sidebar).getByRole("button", { name: /com agentes/ })).toBeDefined();
+    // Os agentes não têm grupo aqui: o Agente Principal tem um lugar próprio.
+    expect(within(sidebar).queryByRole("button", { name: /com agentes/ }) === null).toBe(true);
     expect(within(sidebar).getByText("3 mensagens não lidas")).toBeDefined();
 
     const run = await screen.findByRole("region", { name: "Scout trabalhando" });
