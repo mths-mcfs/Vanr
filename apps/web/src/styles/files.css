@@ -1255,7 +1255,7 @@
     --fc-button-active-bg-color: var(--vr-accent-hover);
     --fc-button-active-border-color: var(--vr-accent-hover);
     --fc-event-bg-color: var(--vr-accent-wash);
-    --fc-event-border-color: var(--vr-accent-wash);
+    --fc-event-border-color: var(--vr-line-control);
     --fc-event-text-color: var(--vr-fg);
     --fc-event-selected-overlay-color: var(--vr-bg-active);
     --fc-event-resizer-thickness: var(--vr-space-2);
