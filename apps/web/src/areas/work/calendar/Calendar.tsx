@@ -126,9 +126,9 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
           aria-label={t(`cal.next.${view}`)}
           onClick={() => setAnchor(stepOf(view, anchor, 1))}
         />
-        <h1 className="work-cal__range" aria-live="polite">
+        <p className="work-cal__range" aria-live="polite">
           {title}
-        </h1>
+        </p>
       </div>
       <div className="work-cal__actions">
         <ViewSwitch label={t("cal.view")} value={view} onChange={setView} name={(v) => t(`cal.view.${v}`)} />
@@ -202,6 +202,7 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
 
   return (
     <Screen width="full" className="work-cal">
+      <h1 className="vr-visually-hidden">{shell("route.calendar")}</h1>
       {bar}
       {body}
       {creating !== null && (

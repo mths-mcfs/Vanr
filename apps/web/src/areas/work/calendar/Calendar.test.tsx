@@ -20,8 +20,9 @@ async function openConnect(app: Awaited<ReturnType<typeof renderApp>>) {
 describe("the week", () => {
   test("each day holds its events, due issues and routine runs; proposals wait above", async () => {
     await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
-    // No page title: the range shown is the screen's heading, beside previous, today and next.
-    await screen.findByRole("heading", { level: 1, name: "Nov 9 – Nov 15, 2026" });
+    // The page's name is for assistive tech only; the range shows beside previous, today and next.
+    await screen.findByRole("heading", { level: 1, name: "Calendar" });
+    expect(screen.getByText("Nov 9 – Nov 15, 2026")).toBeDefined();
     expect(within(day(/^Thursday/)).getByRole("button", { name: /Print run review/ })).toBeDefined();
     expect(
       within(day(/^Wednesday/)).getByRole("link", { name: "Due: #1 Reprint the spring catalogue" }),
