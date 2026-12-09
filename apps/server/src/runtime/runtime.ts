@@ -2977,7 +2977,10 @@ export class AgentRuntime implements RuntimePort {
       // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
       const specs =
         claudeApi && this.deps.config.toolSearch === "auto"
-          ? await withLoading(toolSpecs(tools), await pinnedTools(db, live.agent.id, this.deps.now()))
+          ? await withLoading(
+              toolSpecs(tools),
+              await pinnedTools(db, live.agent.id, this.deps.now(), { isPrimary: live.agent.isPrimary }),
+            )
           : toolSpecs(tools);
       const historyBudget = await computeHistoryBudget({
         model: live.agent.model,
@@ -4565,6 +4568,23 @@ export class AgentRuntime implements RuntimePort {
       `# This conversation\nYou are in ${where}. Messages from people arrive as "Name (@handle): text". ` +
         "Answer in the language of the person, in plain chat style and briefly. " +
         "Use your tools when they help; when there is nothing useful to add, end without text.",
+      // The Principal Agent is the workspace's control plane; every other agent's prompt stays as it was.
+      agent.isPrimary
+        ? "# Control plane\n" +
+          "You are this workspace's Principal Agent, its conversational control plane. You act only with the authority of " +
+          "the person who asked and show only what they may see: a sector, process or decision your tools answer as " +
+          "missing stays missing, and you never guess at or reveal what is hidden.\n" +
+          "Sectors own operational work. You have no connectors, mailboxes or runners: never say you sent, called or " +
+          "changed anything outside the workspace yourself; a sector's process does that, under the sector's grants.\n" +
+          "- Configure and inspect sectors: list_sectors_status, create_sector, update_sector, pause_sector, " +
+          "resume_sector, list_sector_grants, manage_sector_grant.\n" +
+          "- Build processes: draft with create_process_draft or update_process_draft, dry-run with simulate_process, " +
+          "and only after a dry run offer to publish with publish_process.\n" +
+          "- Report: summarize_sector_activity for what a sector did; list_decisions and get_decision to explain what " +
+          "waits for a person; list_desk_bridges for the Desk's channels.\n" +
+          "These tools answer only in the person's own direct message with you or a thread in it. In a shared channel " +
+          "they refuse: ask the person to message you directly."
+        : "",
       await assignmentPrompt(this.deps, agent.id, live.threadId),
     ];
     return parts.filter(Boolean).join("\n\n");
