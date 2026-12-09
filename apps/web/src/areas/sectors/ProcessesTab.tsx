@@ -1,18 +1,19 @@
-// The sector's processes: each with its state and the version new runs start with. Whoever runs the
-// sector pauses or resumes one from here; building and running them happens on the processes' own pages.
-// The server lists a sector's processes only to its members: anyone else is told so instead of an empty
-// list. An archived sector's processes can still be paused but never resumed.
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Process } from "@vanr/contract";
-import { Button, Callout, Chip, EmptyState, StatusBadge } from "@vanr/ui";
+// The sector's processes, one row each: its name, when it runs and how it last went. A process whose last
+// run waits on a person's decision says "waits for you" and opens that decision; any other opens the
+// process's own page, where it is built, run, paused and resumed. When it runs comes from the routines that
+// start it; a process no routine starts runs when someone starts it. The server lists a sector's processes
+// only to its members: anyone else is told so instead of an empty list.
+import { useApiQuery } from "@vanr/client/react";
+import type { Process, Routine } from "@vanr/contract";
+import { Group, Row, type RowValueTone } from "@vanr/ui";
 import { AppLink } from "../../app/navigation.tsx";
-import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
+import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { useTriggerText } from "../work/routines/words.ts";
 import type { SectorTabProps } from "./access.ts";
-import { isArchived } from "./shared.ts";
-import { MembersOnly, TabState } from "./TabState.tsx";
+import { SheetNote, TabState } from "./TabState.tsx";
 
-export function ProcessesTab({ workspaceId, sector, access }: SectorTabProps) {
+export function ProcessesGroup({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
   const outside = access.known && !access.member;
   const list = useApiQuery(
@@ -20,136 +21,113 @@ export function ProcessesTab({ workspaceId, sector, access }: SectorTabProps) {
     { workspaceId, query: { sectorId: sector.id } },
     { enabled: !outside },
   );
-  const archived = isArchived(sector);
-  const all = (
-    <AppLink route="processes" params={{ workspaceId }}>
-      {t("processes.all")}
-    </AppLink>
-  );
+  const routines = useApiQuery("listRoutines", { workspaceId }, { enabled: !outside });
+  const label = t("processes.title");
+  if (outside) return <SheetNote label={label}>{t("processes.forbidden")}</SheetNote>;
   return (
-    <section className="sector-tab" aria-label={t("tab.processes")}>
-      <div className="sector-tab__head">
-        <p className="sector-tab__intro">{t("processes.intro")}</p>
-        {all}
-      </div>
-      {outside ? (
-        <MembersOnly body={t("processes.forbidden")} />
-      ) : (
-        <TabState query={list} failed={t("processes.failed")}>
-          {(processes) =>
-            processes.length === 0 ? (
-              <EmptyState
-                title={t("processes.empty.title")}
-                description={t("processes.empty.body")}
-                action={all}
+    <TabState query={list} label={label} failed={t("processes.failed")}>
+      {(processes) =>
+        processes.length === 0 ? (
+          <SheetNote label={label}>
+            {t("processes.empty")}{" "}
+            <AppLink route="processes" params={{ workspaceId }}>
+              {t("processes.all")}
+            </AppLink>
+          </SheetNote>
+        ) : (
+          <Group label={label}>
+            {processes.map((process) => (
+              <ProcessRow
+                key={process.id}
+                workspaceId={workspaceId}
+                process={process}
+                routines={routines.data}
               />
-            ) : (
-              <ul className="sector-rows" aria-label={t("tab.processes")}>
-                {processes.map((process) => (
-                  <li key={process.id}>
-                    <ProcessRow
-                      workspaceId={workspaceId}
-                      process={process}
-                      canSteer={access.manage}
-                      canResume={!archived}
-                    />
-                  </li>
-                ))}
-              </ul>
-            )
-          }
-        </TabState>
-      )}
-    </section>
+            ))}
+          </Group>
+        )
+      }
+    </TabState>
   );
+}
+
+/** The routines that start a process, the active ones first. */
+function startersOf(routines: readonly Routine[], processId: string): Routine[] {
+  return routines
+    .filter((routine) => routine.target.kind === "process" && routine.target.processId === processId)
+    .sort((a, b) => Number(b.active) - Number(a.active));
 }
 
 function ProcessRow({
   workspaceId,
   process,
-  canSteer,
-  canResume,
+  routines,
 }: {
   workspaceId: string;
   process: Process;
-  canSteer: boolean;
-  /** False in an archived sector, which the server never starts again. */
-  canResume: boolean;
+  /** Undefined until the workspace's routines are read, or when they could not be. */
+  routines: Routine[] | undefined;
 }) {
   const t = useMessages("sectors");
-  const describe = useErrorMessage("sectors");
-  const changed = () => [
-    { method: "listProcesses" as const, args: { workspaceId } },
-    { method: "getProcess" as const, args: { workspaceId, processId: process.id } },
-  ];
-  const pause = useApiMutation("pauseProcess", { invalidates: changed });
-  const resume = useApiMutation("resumeProcess", { invalidates: changed });
-  const busy = pause.isPending || resume.isPending;
-  const error = pause.error ?? resume.error;
+  const trigger = useTriggerText();
+  const state = useLastState(workspaceId, process);
+  const [starter] = routines === undefined ? [] : startersOf(routines, process.id);
+  const detail =
+    process.version === null
+      ? t("processes.unpublished")
+      : starter !== undefined
+        ? trigger(starter.trigger)
+        : routines !== undefined
+          ? t("processes.manual")
+          : undefined;
   return (
-    <article className="sector-row" aria-label={process.name}>
-      <div className="sector-row__main">
-        <AppLink
-          className="sector-row__title"
-          route="process"
-          params={{ workspaceId, processId: process.id }}
-        >
-          {process.name}
-        </AppLink>
-        {process.description !== "" && <p className="sector-row__detail">{process.description}</p>}
-        {process.status === "paused" && process.pausedReason !== null && (
-          <p className="sector-row__detail">{t("processes.pausedFor", { reason: process.pausedReason })}</p>
-        )}
-        {error !== null && <Callout tone="danger">{describe(error)}</Callout>}
-      </div>
-      <div className="sector-row__side">
-        <ProcessStatus process={process} />
-        <Chip>
-          {process.version === null
-            ? t("processes.unpublished")
-            : t("processes.version", { version: process.version })}
-        </Chip>
-        {canSteer && process.status === "active" && (
-          <Button
-            size="sm"
-            loading={busy}
-            onClick={() => {
-              if (busy) return;
-              resume.reset();
-              pause.mutate({ workspaceId, processId: process.id, body: {} });
-            }}
-          >
-            {t("processes.pause")}
-          </Button>
-        )}
-        {canSteer && canResume && process.status === "paused" && (
-          <Button
-            size="sm"
-            loading={busy}
-            onClick={() => {
-              if (busy) return;
-              pause.reset();
-              resume.mutate({ workspaceId, processId: process.id });
-            }}
-          >
-            {t("processes.resume")}
-          </Button>
-        )}
-      </div>
-    </article>
+    <Row
+      title={process.name}
+      {...(detail !== undefined && { detail })}
+      {...(state.value !== undefined && { value: state.value, valueTone: state.tone })}
+      link={
+        state.decisionId !== undefined ? (
+          <AppLink route="decision" params={{ workspaceId, decisionId: state.decisionId }} />
+        ) : (
+          <AppLink route="process" params={{ workspaceId, processId: process.id }} />
+        )
+      }
+    />
   );
 }
 
-function ProcessStatus({ process }: { process: Process }) {
+type LastState = { value?: string; tone: RowValueTone; decisionId?: string };
+
+/** How the process stands: draft, paused or archived, or else how its newest run went. */
+function useLastState(workspaceId: string, process: Process): LastState {
   const t = useMessages("sectors");
-  switch (process.status) {
-    case "active":
-      return <StatusBadge status="running" label={t("processes.status.active")} />;
+  const when = useRelativeTime();
+  const active = process.status === "active";
+  const runs = useApiQuery(
+    "listProcessRuns",
+    { workspaceId, processId: process.id, query: { limit: 1 } },
+    { enabled: active },
+  );
+  if (!active) return { value: t(`processes.status.${process.status}`), tone: "muted" };
+  if (runs.data === undefined) return { tone: "muted" };
+  const [run] = runs.data.runs;
+  if (run === undefined) return { value: t("processes.run.none"), tone: "muted" };
+  const at = when(run.finishedAt ?? run.startedAt ?? run.createdAt);
+  switch (run.status) {
+    case "waiting":
+      return run.wait?.kind === "decision"
+        ? { value: t("processes.run.waitsForYou"), tone: "decision", decisionId: run.wait.decisionItemId }
+        : { value: t("processes.run.waiting"), tone: "muted" };
+    case "queued":
+    case "running":
+      return { value: t("processes.run.running"), tone: "muted" };
     case "paused":
-      return <StatusBadge status="paused" label={t("processes.status.paused")} />;
-    case "draft":
-      return <Chip>{t("processes.status.draft")}</Chip>;
-    case "archived":
-      return <Chip>{t("processes.status.archived")}</Chip>;
+      return { value: t("processes.run.paused"), tone: "muted" };
+    case "succeeded":
+      return { value: t("processes.run.succeeded", { when: at }), tone: "muted" };
+    case "failed":
+      return { value: t("processes.run.failed", { when: at }), tone: "muted" };
+    case "canceled":
+      return { value: t("processes.run.canceled", { when: at }), tone: "muted" };
   }
 }

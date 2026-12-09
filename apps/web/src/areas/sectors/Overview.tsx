@@ -1,43 +1,40 @@
-// A sector's overview: the kill switch that stops everything it runs, the month's spend against its cap,
-// how much of its work its knowledge settled alone, then its settings. An archived sector runs nothing for
-// good: its switch says so and does not move.
+// The sector itself, the first group of its page: its tile, name and what it does, with the kill switch that
+// stops everything it runs; then this month's budget, its people and its exception chat, each opening its
+// detail. An archived sector runs nothing for good: its switch says so and does not move. The budget's
+// detail is a sub-view of its own.
+import type { UseQueryResult } from "@tanstack/react-query";
+import type { ApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { CoverageWindow, Sector } from "@vanr/contract";
+import type { Sector, SectorBudgetStatus } from "@vanr/contract";
 import {
+  Avatar,
   Button,
   Callout,
   ConfirmDialog,
-  CoverageBar,
   Dialog,
   DialogContent,
   Field,
-  KillSwitchToggle,
-  Surface,
-  Tabs,
-  TabsList,
-  TabsTrigger,
+  Group,
+  IdentityRow,
+  Meter,
+  Row,
+  Switch,
   Textarea,
 } from "@vanr/ui";
-import { type FormEvent, useRef, useState } from "react";
+import { type FormEvent, useCallback, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
-import { useMessages } from "../../i18n/react.tsx";
+import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
-import { isForbidden, type SectorTabProps, sectorChanged, useMoney } from "./access.ts";
-import { SectorSettings } from "./Settings.tsx";
+import { isForbidden, type SectorTabProps, sectorChanged } from "./access.ts";
+import { ChatRow } from "./ChatTab.tsx";
 import { isArchived, isPaused, REASON_MAX } from "./shared.ts";
+import { SectorLink, SectorTile, TabState } from "./TabState.tsx";
 
-export function Overview(props: SectorTabProps) {
-  return (
-    <div className="sector-overview">
-      <KillSwitch {...props} />
-      {props.access.seesSpend && <Budget {...props} />}
-      <Coverage {...props} />
-      <SectorSettings {...props} />
-    </div>
-  );
-}
+/** How many faces the people row shows before it says how many more there are. */
+const FACES = 3;
 
-function KillSwitch({ workspaceId, sector, access }: SectorTabProps) {
+export function SectorIdentity(props: SectorTabProps) {
+  const { workspaceId, sector, access } = props;
   const t = useMessages("sectors");
   const common = useMessages("common");
   const describe = useErrorMessage("sectors");
@@ -55,39 +52,47 @@ function KillSwitch({ workspaceId, sector, access }: SectorTabProps) {
     if (resume.isPending) return;
     resume.mutate({ workspaceId, sectorId: sector.id }, { onSettled: () => setAsking(null) });
   };
+  const caption = archived ? t("state.archived") : paused ? t("switch.paused") : t("switch.running");
+
   return (
-    <Surface as="section" variant="panel" className="sector-block" aria-label={t("killSwitch.title")}>
-      <h2 className="sector-block__title">{t("killSwitch.title")}</h2>
-      <p className="sector-block__intro">{t("killSwitch.intro")}</p>
-      <KillSwitchToggle
-        ref={toggle}
-        label={t("killSwitch.label", { name: sector.name })}
-        paused={paused || archived}
-        disabled={!access.manage || archived || resume.isPending}
-        stateLabels={{
-          running: t("state.running"),
-          paused: archived ? t("state.archived") : t("state.paused"),
-        }}
-        onPausedChange={(next) => {
-          resume.reset();
-          setAsking(next ? "pause" : "resume");
-        }}
-      />
-      {archived ? (
-        <p className="sector-block__note">{t("killSwitch.archived")}</p>
-      ) : (
-        paused &&
-        sector.pausedAt !== null && (
-          <p className="sector-block__note">
-            {sector.pausedReason === null
-              ? t("killSwitch.pausedAt", { when: when(sector.pausedAt) })
-              : t("killSwitch.pausedFor", { when: when(sector.pausedAt), reason: sector.pausedReason })}
-          </p>
-        )
-      )}
-      {!archived && access.known && !access.manage && (
-        <p className="sector-block__note">{t("killSwitch.readOnly")}</p>
-      )}
+    <>
+      <Group>
+        <IdentityRow
+          tile={<SectorTile id={sector.id} />}
+          name={sector.name}
+          nameAs="h1"
+          {...(sector.description !== "" && { description: sector.description })}
+          trailing={
+            <Switch
+              ref={toggle}
+              label={caption}
+              labelPosition="start"
+              checked={!paused && !archived}
+              disabled={!access.manage || archived || resume.isPending}
+              onCheckedChange={(running) => {
+                resume.reset();
+                setAsking(running ? "resume" : "pause");
+              }}
+            />
+          }
+        />
+        {archived ? (
+          <Row kind="property" title={t("sector.archived")} />
+        ) : (
+          paused &&
+          sector.pausedAt !== null && (
+            <Row
+              kind="property"
+              title={t("switch.paused")}
+              {...(sector.pausedReason !== null && { detail: sector.pausedReason })}
+              value={when(sector.pausedAt)}
+            />
+          )
+        )}
+        {access.seesSpend && <BudgetRow {...props} />}
+        <PeopleRow {...props} />
+        <ChatRow {...props} />
+      </Group>
       {!archived && !access.known && access.error !== null && (
         <Callout
           tone="danger"
@@ -120,7 +125,7 @@ function KillSwitch({ workspaceId, sector, access }: SectorTabProps) {
         returnFocus={refocus}
         onConfirm={doResume}
       />
-    </Surface>
+    </>
   );
 }
 
@@ -189,114 +194,161 @@ function PauseDialog({
   );
 }
 
-function Budget({ workspaceId, sector }: SectorTabProps) {
-  const t = useMessages("sectors");
-  const describe = useErrorMessage("sectors");
-  const money = useMoney();
-  const budget = useApiQuery("getSectorBudget", { workspaceId, sectorId: sector.id });
-  const data = budget.data;
-  return (
-    <Surface as="section" variant="panel" className="sector-block" aria-label={t("budget.title")}>
-      <h2 className="sector-block__title">{t("budget.title")}</h2>
-      {data === undefined ? (
-        budget.isError ? (
-          <p className="sector-block__note">{describe(budget.error)}</p>
-        ) : (
-          <p className="sector-block__note">{t("budget.loading")}</p>
-        )
-      ) : data.limitUsd === null ? (
-        <>
-          <p className="sector-budget__figure">{t("budget.noCap")}</p>
-          <p className="sector-block__note">{t("budget.spentOnly", { spent: money(data.spentUsd) })}</p>
-        </>
-      ) : (
-        <>
-          <p className="sector-budget__figure">
-            {t("budget.spentOf", { spent: money(data.spentUsd), limit: money(data.limitUsd) })}
-          </p>
-          <meter
-            className="sector-budget__meter"
-            aria-label={t("budget.meter")}
-            min={0}
-            max={Math.max(data.limitUsd, 0.01)}
-            value={data.spentUsd}
-          />
-          <p className="sector-block__note">
-            {t("budget.remaining", { remaining: money(data.remainingUsd ?? 0) })}
-            {data.reservedUsd > 0 && ` ${t("budget.reserved", { reserved: money(data.reservedUsd) })}`}
-          </p>
-        </>
-      )}
-    </Surface>
+/** Dollars in the interface language: whole amounts without cents, as a person writes them. */
+function useDollars(): (usd: number) => string {
+  const { locale } = useLocale();
+  return useCallback(
+    (usd: number) => {
+      const cents = Number.isInteger(usd) ? 0 : 2;
+      return new Intl.NumberFormat(locale, {
+        style: "currency",
+        currency: "USD",
+        minimumFractionDigits: cents,
+        maximumFractionDigits: cents,
+      }).format(usd);
+    },
+    [locale],
   );
 }
 
-const WINDOWS: readonly CoverageWindow[] = ["7d", "30d"];
-
-function Coverage({ workspaceId, sector, access }: SectorTabProps) {
-  const t = useMessages("sectors");
-  const common = useMessages("common");
-  const describe = useErrorMessage("sectors");
-  const [span, setSpan] = useState<CoverageWindow>("7d");
-  // The server shows a sector's numbers to its members and to whoever sees the workspace's usage.
-  const allowed = access.member || access.seesSpend;
-  const coverage = useApiQuery(
-    "getDecisionCoverage",
-    { workspaceId, query: { window: span, sectorId: sector.id } },
-    { enabled: allowed },
+/** The budget's month by name ("December"), from its period ("2026-12"). */
+function useMonth(): (period: string) => string | undefined {
+  const { locale } = useLocale();
+  return useCallback(
+    (period: string) => {
+      const [year, month] = period.split("-").map(Number);
+      if (year === undefined || month === undefined || Number.isNaN(year) || Number.isNaN(month))
+        return undefined;
+      return new Intl.DateTimeFormat(locale, { month: "long", timeZone: "UTC" }).format(
+        new Date(Date.UTC(year, month - 1, 1)),
+      );
+    },
+    [locale],
   );
-  const data = coverage.data;
-  const refused = (access.known && !allowed) || isForbidden(coverage.error);
-  const membershipFailed = !allowed && !refused && access.error !== null;
+}
+
+function useBudgetTitle(): (budget: SectorBudgetStatus | undefined) => string {
+  const t = useMessages("sectors");
+  const monthOf = useMonth();
+  return (budget) => {
+    const month = budget === undefined ? undefined : monthOf(budget.period);
+    return month === undefined ? t("budget.title") : t("budget.month", { month });
+  };
+}
+
+/** The spend against the cap, with the bar when there is one. */
+function BudgetFigure({ budget, label }: { budget: SectorBudgetStatus; label: string }) {
+  const t = useMessages("sectors");
+  const money = useDollars();
+  if (budget.limitUsd === null)
+    return (
+      <>
+        {money(budget.spentUsd)} <small>{t("budget.noCap")}</small>
+      </>
+    );
   return (
-    <Surface as="section" variant="panel" className="sector-block" aria-label={t("coverage.title")}>
-      <div className="sector-block__row">
-        <h2 className="sector-block__title">{t("coverage.title")}</h2>
-        {!refused && (
-          <Tabs
-            value={span}
-            onValueChange={(value) => setSpan(WINDOWS.find((each) => each === value) ?? "7d")}
-          >
-            <TabsList aria-label={t("coverage.window")}>
-              {WINDOWS.map((each) => (
-                <TabsTrigger key={each} value={each}>
-                  {t(`coverage.window.${each}`)}
-                </TabsTrigger>
+    <>
+      <Meter
+        value={budget.spentUsd}
+        max={Math.max(budget.limitUsd, 0.01)}
+        label={label}
+        valueText={t("budget.spentOf", { spent: money(budget.spentUsd), limit: money(budget.limitUsd) })}
+      />
+      {money(budget.spentUsd)} <small>{t("budget.of", { limit: money(budget.limitUsd) })}</small>
+    </>
+  );
+}
+
+function BudgetRow({ workspaceId, sector }: SectorTabProps) {
+  const t = useMessages("sectors");
+  const title = useBudgetTitle();
+  const budget = useApiQuery("getSectorBudget", { workspaceId, sectorId: sector.id });
+  const data = budget.data;
+  return (
+    <Row
+      kind="property"
+      title={title(data)}
+      link={<SectorLink workspaceId={workspaceId} sectorId={sector.id} view="budget" />}
+      valueTone={data === undefined ? "muted" : "strong"}
+      {...(data !== undefined
+        ? { value: <BudgetFigure budget={data} label={title(data)} /> }
+        : budget.isError && { value: t("budget.failed") })}
+    />
+  );
+}
+
+function PeopleRow({ workspaceId, sector }: SectorTabProps) {
+  const t = useMessages("sectors");
+  const members = useApiQuery("listSectorMembers", { workspaceId, sectorId: sector.id });
+  const people = useApiQuery("listMembers", { workspaceId });
+  // Who is in the sector is its members' and the workspace admins' to see: anyone else gets no row.
+  if (isForbidden(members.error)) return null;
+  const nameOf = (userId: string) => people.data?.find((person) => person.userId === userId)?.name ?? "";
+  const list = members.data;
+  const faces = list?.slice(0, FACES) ?? [];
+  const more = (list?.length ?? 0) - faces.length;
+  return (
+    <Row
+      kind="property"
+      title={t("people.title")}
+      link={<SectorLink workspaceId={workspaceId} sectorId={sector.id} view="people" />}
+      {...(list !== undefined && {
+        value:
+          list.length === 0 ? (
+            t("people.none")
+          ) : (
+            <span
+              className="sector-faces"
+              role="img"
+              aria-label={list.map((m) => nameOf(m.userId)).join(", ")}
+            >
+              {faces.map((member) => (
+                <Avatar key={member.userId} name={nameOf(member.userId)} size="sm" />
               ))}
-            </TabsList>
-          </Tabs>
-        )}
-      </div>
-      <p className="sector-block__intro">{t("coverage.intro")}</p>
-      {refused ? (
-        <p className="sector-block__note">{t("coverage.forbidden")}</p>
-      ) : membershipFailed ? (
-        <Callout
-          tone="danger"
-          actions={
-            <Button size="sm" onClick={access.retry}>
-              {common("action.retry")}
-            </Button>
-          }
-        >
-          {describe(access.error)}
-        </Callout>
-      ) : data === undefined ? (
-        <p className="sector-block__note">
-          {coverage.isError ? describe(coverage.error) : t("coverage.loading")}
-        </p>
-      ) : data.total === 0 ? (
-        <p className="sector-block__note">{t("coverage.empty")}</p>
-      ) : (
-        <>
-          <CoverageBar
-            label={t(`coverage.label.${span}`)}
-            counts={{ auto: data.automatic, blocked: data.blocked, gap: data.gaps }}
-            legend={{ auto: t("coverage.auto"), blocked: t("coverage.blocked"), gap: t("coverage.gap") }}
+              {more > 0 && <small>{t("people.more", { count: more })}</small>}
+            </span>
+          ),
+      })}
+    />
+  );
+}
+
+/** This month's budget in full: the spend, what work in progress holds, what is left and the cap. */
+export function BudgetView({ workspaceId, sector }: SectorTabProps) {
+  const t = useMessages("sectors");
+  const title = useBudgetTitle();
+  const money = useDollars();
+  const budget: UseQueryResult<SectorBudgetStatus, ApiError> = useApiQuery("getSectorBudget", {
+    workspaceId,
+    sectorId: sector.id,
+  });
+  return (
+    <TabState query={budget} label={title(budget.data)} failed={t("budget.loadFailed")}>
+      {(data) => (
+        <Group label={title(data)}>
+          <Row
+            kind="property"
+            title={t("budget.spent")}
+            valueTone="strong"
+            value={<BudgetFigure budget={data} label={title(data)} />}
           />
-          <p className="sector-block__note">{t("coverage.total", { count: data.total })}</p>
-        </>
+          {data.reservedUsd > 0 && (
+            <Row kind="property" title={t("budget.reserved")} value={money(data.reservedUsd)} />
+          )}
+          {data.remainingUsd !== null && (
+            <Row kind="property" title={t("budget.remaining")} value={money(data.remainingUsd)} />
+          )}
+          <Row
+            kind="property"
+            title={t("budget.cap")}
+            value={
+              data.limitUsd === null
+                ? t("budget.noCap")
+                : t("budget.perMonth", { money: money(data.limitUsd) })
+            }
+          />
+        </Group>
       )}
-    </Surface>
+    </TabState>
   );
 }
