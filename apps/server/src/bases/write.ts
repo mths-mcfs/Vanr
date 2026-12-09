@@ -205,6 +205,8 @@ export interface CreateDatabaseInput {
   icon?: string | null;
   pageSlug?: string | null;
   linkedTableId?: string | null;
+  /** The sector that owns the database; the caller checks the actor may put it there. */
+  sectorId?: string | null;
   actor: ActorRef;
   /** Initial schema (an import); without it, only the title property. */
   defs?: PropDef[];
@@ -274,6 +276,7 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
         icon: input.icon ?? null,
         kind: linked ? "linked" : "database",
         pageId,
+        sectorId: input.sectorId ?? null,
         sourceFileId: input.sourceFileId ?? null,
         createdBy: input.actor,
         createdAt: at,
