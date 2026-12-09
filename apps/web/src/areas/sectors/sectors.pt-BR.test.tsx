@@ -20,7 +20,23 @@ describe("os setores em português", () => {
     expect(print.getByText("US$ 200,00 por mês")).toBeDefined();
 
     await app.user.click(print.getByRole("link"));
-    expect(await screen.findByRole("switch", { name: "Print rodando" })).toBeDefined();
-    expect(screen.getByRole("tab", { name: "Acesso e conectores" })).toBeDefined();
+    expect(await screen.findByRole("switch", { name: "Em operação" })).toBeDefined();
+  });
+
+  test("a página do setor fala a língua da pessoa", async () => {
+    const server = newServer();
+    new FakeSectors(server);
+    await renderApp({
+      path: `/workspace/${WORKSPACE}/sectors/sec_print`,
+      signedInAs: "usr_ana",
+      server,
+      languages: ["pt-BR"],
+    });
+    expect(await screen.findByRole("switch", { name: "Em operação" })).toBeDefined();
+    const budget = await screen.findByRole("link", { name: /Orçamento de novembro/ });
+    expect(within(budget).getByText("de US$ 200")).toBeDefined();
+    const refunds = await screen.findByRole("link", { name: /Refund requests/ });
+    expect(await within(refunds).findByText("espera você")).toBeDefined();
+    expect(screen.getByText("Política oficial")).toBeDefined();
   });
 });

@@ -279,13 +279,10 @@ test.describe("processes, routines and the sector kill switch", () => {
     // 6. The kill switch pauses the sector with a reason: its page, the hub and the home say it is held, and
     // its process can't start a run.
     const sectorPage = `${home}/sectors/${sectorId}`;
-    const killSwitch = page.getByRole("region", { name: t("sectors", "killSwitch.title") });
-    const toggle = killSwitch.getByRole("switch", {
-      name: t("sectors", "killSwitch.label", { name: SECTOR }),
-    });
-    const sectorHead = page
-      .locator("header")
-      .filter({ has: page.getByRole("heading", { level: 1, name: SECTOR }) });
+    // The sector's switch is captioned with its state: that caption is its name.
+    const running = t("sectors", "switch.running");
+    const held = t("sectors", "switch.paused");
+    const toggle = page.getByRole("switch", { name: new RegExp(`^(${running}|${held})$`) });
     await page.goto(sectorPage);
     await expect(toggle).toBeChecked();
     await toggle.click();
@@ -294,9 +291,9 @@ test.describe("processes, routines and the sector kill switch", () => {
     await pausing.getByRole("button", { name: t("sectors", "pause.submit") }).click();
     await expect(pausing).toHaveCount(0);
     await expect(toggle).not.toBeChecked();
-    await expect(killSwitch.getByText(REASON)).toBeVisible();
-    await expect(sectorHead.getByText(t("sectors", "state.paused"), { exact: true }).first()).toBeVisible();
-    await expect(sectorHead.getByText(t("sectors", "state.running"), { exact: true })).toHaveCount(0);
+    await expect(page.getByText(REASON, { exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("switch", { name: held, exact: true })).toBeVisible();
+    await expect(page.getByRole("switch", { name: running, exact: true })).toHaveCount(0);
 
     await page.goto(`${home}/sectors`);
     await expect(
@@ -324,8 +321,8 @@ test.describe("processes, routines and the sector kill switch", () => {
     const resuming = page.getByRole("alertdialog", { name: t("sectors", "resume.title", { name: SECTOR }) });
     await resuming.getByRole("button", { name: t("sectors", "resume.submit") }).click();
     await expect(toggle).toBeChecked();
-    await expect(sectorHead.getByText(t("sectors", "state.paused"), { exact: true })).toHaveCount(0);
-    await expect(sectorHead.getByText(t("sectors", "state.running"), { exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("switch", { name: held, exact: true })).toHaveCount(0);
+    await expect(page.getByRole("switch", { name: running, exact: true })).toBeVisible();
 
     await page.goto(home);
     await expect(
