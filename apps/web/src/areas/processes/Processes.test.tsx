@@ -42,14 +42,14 @@ describe("the processes", () => {
       ];
     });
     const finance = within(screen.getByRole("list", { name: "Finance" }));
-    const invoices = finance.getByRole("link", { name: /Pay supplier invoices/ });
+    const invoices = finance.getByRole("link", { name: "Pay supplier invoices" });
     expect(invoices.getAttribute("href")).toBe(`${LIST}/prc_invoices`);
     expect(await within(invoices).findByText("Started by hand")).toBeDefined();
     expect(await within(invoices).findByText("waits for you")).toBeDefined();
-    expect(finance.queryByRole("link", { name: /Old payroll/ }) === null).toBe(true);
+    expect(finance.queryByRole("link", { name: "Old payroll" }) === null).toBe(true);
 
     const onboard = within(screen.getByRole("list", { name: "Operations" })).getByRole("link", {
-      name: /Onboard a client/,
+      name: "Onboard a client",
     });
     // A draft says so once, on the right; the middle says when its draft would run.
     expect(within(onboard).getByText("draft")).toBeDefined();
@@ -70,11 +70,11 @@ describe("the processes", () => {
       );
     });
     const finance = within(screen.getByRole("list", { name: "Finance" }));
-    const held = finance.getByRole("link", { name: /Held with a reason/ });
+    const held = finance.getByRole("link", { name: "Held with a reason" });
     expect(within(held).getByText("The bank changed its portal")).toBeDefined();
     expect(within(held).getByText("paused")).toBeDefined();
     expect(within(held).queryByText(/Paused:/) === null).toBe(true);
-    const hand = finance.getByRole("link", { name: /Held by hand/ });
+    const hand = finance.getByRole("link", { name: "Held by hand" });
     expect(within(hand).getByText("paused")).toBeDefined();
     expect(within(hand).queryByText(/Paused/) === null).toBe(true);
   });
@@ -87,7 +87,7 @@ describe("the processes", () => {
       ];
     });
     const invoices = within(screen.getByRole("list", { name: "Finance" })).getByRole("link", {
-      name: /Pay supplier invoices/,
+      name: "Pay supplier invoices",
     });
     expect(await within(invoices).findByText(/^failed /)).toBeDefined();
     expect(within(invoices).queryByText(/^ran /) === null).toBe(true);
@@ -98,8 +98,8 @@ describe("the processes", () => {
     await pick(app, "Which processes", "Archived");
     await waitFor(() => expect(app.address()).toBe(`${LIST}?archived=1`));
     const finance = within(await screen.findByRole("list", { name: "Finance" }));
-    expect(await finance.findByRole("link", { name: /Old payroll/ })).toBeDefined();
-    expect(finance.queryByRole("link", { name: /Pay supplier invoices/ }) === null).toBe(true);
+    expect(await finance.findByRole("link", { name: "Old payroll" })).toBeDefined();
+    expect(finance.queryByRole("link", { name: "Pay supplier invoices" }) === null).toBe(true);
     expect(screen.queryByRole("list", { name: "Operations" }) === null).toBe(true);
   });
 
@@ -109,13 +109,13 @@ describe("the processes", () => {
     });
     const search = screen.getByRole("searchbox", { name: "Find a process" });
     await app.user.type(search, "invoice");
-    await waitFor(() => expect(screen.queryByRole("link", { name: /Extra 1/ }) === null).toBe(true));
-    expect(screen.getByRole("link", { name: /Pay supplier invoices/ })).toBeDefined();
+    await waitFor(() => expect(screen.queryByRole("link", { name: "Extra 1" }) === null).toBe(true));
+    expect(screen.getByRole("link", { name: "Pay supplier invoices" })).toBeDefined();
     expect(screen.queryByRole("list", { name: "Operations" }) === null).toBe(true);
 
     await app.user.clear(search);
     await app.user.type(search, "operations");
-    expect(await screen.findByRole("link", { name: /Onboard a client/ })).toBeDefined();
+    expect(await screen.findByRole("link", { name: "Onboard a client" })).toBeDefined();
     expect(screen.queryByRole("list", { name: "Finance" }) === null).toBe(true);
   });
 

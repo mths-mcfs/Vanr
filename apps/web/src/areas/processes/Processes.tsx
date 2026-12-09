@@ -6,7 +6,7 @@ import { useApiQuery } from "@vanr/client/react";
 import type { Process, ProcessRun } from "@vanr/contract";
 import { Button, Group, Input, Row, type RowValueTone, Screen, Select, SelectItem } from "@vanr/ui";
 import { Plus } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
@@ -217,12 +217,25 @@ function ProcessRow({ workspaceId, process }: { workspaceId: string; process: Pr
   );
   const detail = useWhenItRuns(process, version.data?.spec);
   const state = useStanding(process, runs.data?.runs);
+  // The link is named by the process alone; when it runs and how it stands describe it.
+  const id = useId();
+  const described = [detail !== "" && `${id}-detail`, state !== undefined && `${id}-value`].filter(Boolean);
   return (
     <Row
-      title={process.name}
-      detail={detail}
-      {...(state !== undefined && { value: state.text, valueTone: state.tone })}
-      link={<AppLink route="process" params={{ workspaceId, processId: process.id }} />}
+      title={<span id={`${id}-title`}>{process.name}</span>}
+      detail={<span id={`${id}-detail`}>{detail}</span>}
+      {...(state !== undefined && {
+        value: <span id={`${id}-value`}>{state.text}</span>,
+        valueTone: state.tone,
+      })}
+      link={
+        <AppLink
+          route="process"
+          params={{ workspaceId, processId: process.id }}
+          aria-labelledby={`${id}-title`}
+          {...(described.length > 0 && { "aria-describedby": described.join(" ") })}
+        />
+      }
     />
   );
 }
