@@ -384,21 +384,23 @@ function Copy({ workspaceId, transfer }: { workspaceId: string; transfer: Storag
           }
         />
       )}
-      <GroupActions>
-        <Button
-          variant="quiet"
-          loading={migrate.isPending}
-          disabled={transfer?.status === "running"}
-          onClick={() =>
-            migrate.mutate(
-              { workspaceId },
-              { onSuccess: () => outcome.done(t("storage.copyStarted")), onError: outcome.failed },
-            )
-          }
-        >
-          {t(transfer?.status === "failed" ? "storage.copyAgain" : "storage.copyStart")}
-        </Button>
-      </GroupActions>
+      {/* While the copy runs its row says so; the button comes back when it ends. */}
+      {transfer?.status !== "running" && (
+        <GroupActions>
+          <Button
+            variant="quiet"
+            loading={migrate.isPending}
+            onClick={() =>
+              migrate.mutate(
+                { workspaceId },
+                { onSuccess: () => outcome.done(t("storage.copyStarted")), onError: outcome.failed },
+              )
+            }
+          >
+            {t(transfer?.status === "failed" ? "storage.copyAgain" : "storage.copyStart")}
+          </Button>
+        </GroupActions>
+      )}
     </Group>
   );
 }

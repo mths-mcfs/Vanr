@@ -232,7 +232,7 @@ function MemberList({ manage }: { manage: boolean }) {
 
   return (
     <>
-      <Group label={t("members.list")}>
+      <Group label={t("members.list")} className="settings-people">
         {members.data.map((member) => (
           <Row
             key={member.userId}

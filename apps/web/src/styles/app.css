@@ -1514,6 +1514,14 @@
     font-weight: var(--vr-weight-medium);
   }
 
+  /* As a grid item with automatic side margins the column would shrink to its content: it takes
+     the row's width, up to its measure. */
+  .settings__screen {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: calc(var(--_width) + 2 * var(--vr-space-6));
+  }
+
   /* The section's own titles are for assistive tech: a first group label sits at the top. */
   .settings__screen > .vr-visually-hidden + .vr-group-label {
     margin-top: 0;
@@ -1555,6 +1563,15 @@
   .settings-face {
     --_size: 2.75rem;
     flex: none;
+  }
+
+  /* People: short roles, so the name gets the room the value column would hold. */
+  .settings-people .vr-row__detail {
+    flex-basis: 13rem;
+  }
+
+  .settings-people .vr-row__detail ~ .vr-row__value {
+    flex-basis: 4.5rem;
   }
 
   .settings-you {
