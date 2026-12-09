@@ -154,6 +154,18 @@ async function draftCard(
   };
 }
 
+/**
+ * The draft's card in the conversation. The draft is already saved: a card that fails to post (the thread gone) only
+ * logs, so the result still names the draft.
+ */
+async function postDraftCard(ctx: ToolContext, body: string, card: NonNullable<MessageMeta["processDraft"]>) {
+  try {
+    await ctx.postCard(body, { processDraft: card });
+  } catch (err) {
+    log.warn("coordinator.process_card_failed", { processId: card.processId, err });
+  }
+}
+
 const issuesText = (issues: { message: string }[]) =>
   issues.length === 0
     ? "It is ready to publish."
@@ -188,7 +200,10 @@ export const getProcessTool = () =>
     description:
       "Read one of a sector's processes (sector by id or slug, process by id or exact name): its state, its published version's steps and, for the sector's leads and workspace admins, its draft.",
     effect: "K0",
-    input: z.object({ sector: sectorRef, process: processRef }).strict(),
+    input: z
+      .object({ sector: sectorRef, process: processRef })
+      .strict()
+      .refine(isStorable, { message: "Text with a NUL or a broken character" }),
     async run(ctx, input) {
       const { sector, access } = await processFor(ctx, input.sector, input.process);
       const p = access.process;
@@ -253,9 +268,7 @@ export const createProcessDraftTool = (ports: ProcessToolPorts) =>
       );
       await changed(ctx, row);
       const card = await draftCard(ctx, row);
-      await ctx.postCard(draft?.summary ?? `Draft of "${row.name}" in ${sector.name}`, {
-        processDraft: card,
-      });
+      await postDraftCard(ctx, draft?.summary ?? `Draft of "${row.name}" in ${sector.name}`, card);
       return [
         `Created process ${row.id} "${row.name}" in ${sector.name} as a draft with ${card.stepCount} steps (not published).`,
         ...(draft ? [draft.summary] : []),
@@ -313,9 +326,7 @@ export const updateProcessDraftTool = (ports: ProcessToolPorts) =>
       );
       await changed(ctx, row);
       const card = await draftCard(ctx, row);
-      await ctx.postCard(draft?.summary ?? `Draft of "${row.name}" in ${sector.name}`, {
-        processDraft: card,
-      });
+      await postDraftCard(ctx, draft?.summary ?? `Draft of "${row.name}" in ${sector.name}`, card);
       return [
         `Updated the draft of ${row.id} "${row.name}" in ${sector.name}: ${card.stepCount} steps${row.version === null ? "" : `, over v${row.version}`} (not published).`,
         ...(draft ? [draft.summary] : []),
@@ -486,6 +497,8 @@ export const publishProcessTool = () =>
         | PlannedPublish
         | Refused;
       if ("refused" in payload) throw new ToolInputError(payload.refused);
+      // Only a call a person approved at the gate publishes: a run without that never changes production.
+      if (!planned?.approved) throw new ToolInputError("Publishing a process requires approval.");
       // The person's authority and the process read again: a role lost while the card waited stops it.
       const { r, sector, access } = await processFor(ctx, payload.sectorId, payload.processId);
       if (!access.manage) throw new ToolInputError(notManager(sector));
@@ -515,7 +528,8 @@ export const publishProcessTool = () =>
 
 const inspectInput = z
   .object({ sector: sectorRef, process: processRef, run: z.string().trim().min(1).max(64) })
-  .strict();
+  .strict()
+  .refine(isStorable, { message: "Text with a NUL or a broken character" });
 
 const jsonShown = (v: unknown) => short(JSON.stringify(v ?? null), JSON_SHOWN);
 

@@ -15,7 +15,7 @@ import { seedAgent, toolRun } from "../../../test/tool-run";
 import { type AgentRow, lockPrincipal, takePrincipal } from "../../agents";
 import { openDm } from "../../channels";
 import type { RunningServer } from "../../server";
-import { type ApprovalOutcome, type ApprovalRequest, planOf, type ToolContext } from "../tools";
+import { type ApprovalOutcome, type ApprovalRequest, planOf, type ToolContext, toolSpecs } from "../tools";
 import { processTools } from "./processes";
 
 const { agents, messages, processes, processRuns, processVersions, sectors, sectorMembers } = schema;
@@ -343,10 +343,20 @@ describe("coordinator process tools", () => {
       const tool = w.tools.find((t) => t.name === "publish_process");
       if (!tool) throw new Error("publish_process");
       const input = tool.input.parse({ sector: "sales", process: row.id });
-      const run = async (payload: unknown) => {
-        const out = await tool.run(s.ctx(), input, { payload, approved: true });
+      const run = async (payload: unknown, approved = true) => {
+        const out = await tool.run(s.ctx(), input, { payload, approved });
         return typeof out === "string" ? { content: out, isError: false } : out;
       };
+
+      // A run nobody approved at the gate publishes nothing, with or without a plan.
+      const valid = (await planOf(s.ctx(), tool, input)).payload;
+      const unapproved = await run(valid, false);
+      expect(unapproved).toMatchObject({ isError: true, content: "Publishing a process requires approval." });
+      const unplanned = await tool.run(s.ctx(), input);
+      expect(typeof unplanned === "string" ? unplanned : unplanned.content).toBe(
+        "Publishing a process requires approval.",
+      );
+      expect((await processRow(row.id)).version).toBeNull();
 
       // The draft changed after the approval's plan: nothing is published.
       const approved = (await planOf(s.ctx(), tool, input)).payload;
@@ -461,6 +471,66 @@ describe("coordinator process tools", () => {
       });
       expect(crossRun.content).toBe(`Run ${runId} not found in "Other".`);
       expect(await processRow(row.id)).toMatchObject({ name: "Refund check", version: 1 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "inputs: every tool takes an object, and a NUL is refused as input before any query",
+    async () => {
+      const w = await world();
+      const specs = toolSpecs(w.tools);
+      expect(specs.map((t) => [t.name, t.inputSchema.type])).toEqual([
+        ["get_process", "object"],
+        ["create_process_draft", "object"],
+        ["update_process_draft", "object"],
+        ["simulate_process", "object"],
+        ["publish_process", "object"],
+        ["inspect_process_run", "object"],
+      ]);
+      const row = await drafted(w);
+      const beto = await w.session(w.beto);
+      const nul = "x\u0000y";
+      const calls: [string, Record<string, unknown>][] = [
+        ["get_process", { sector: "sales", process: nul }],
+        ["get_process", { sector: nul, process: row.id }],
+        ["inspect_process_run", { sector: "sales", process: row.id, run: nul }],
+        ["inspect_process_run", { sector: "sales", process: nul, run: "prun_1" }],
+        ["simulate_process", { sector: "sales", process: nul }],
+        ["publish_process", { sector: "sales", process: nul }],
+        ["create_process_draft", { sector: "sales", name: nul, spec: spec("X") }],
+        ["update_process_draft", { sector: "sales", process: row.id, name: nul }],
+      ];
+      for (const [name, input] of calls) {
+        const out = await beto.call(name, input);
+        expect(out.isError, name).toBe(true);
+        expect(out.content, name).toContain("Text with a NUL or a broken character");
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a draft whose card can't be posted is still saved and named in the result",
+    async () => {
+      const w = await world();
+      const beto = await w.session(w.beto);
+      const out = await beto.call(
+        "create_process_draft",
+        { sector: "sales", spec: spec("Cardless") },
+        {
+          async postCard() {
+            throw new Error("thread gone");
+          },
+        },
+      );
+      expect(out.isError).toBe(false);
+      expect(out.content).toContain('"Cardless" in Sales as a draft');
+      const [row] = await server.deps.db
+        .select()
+        .from(processes)
+        .where(and(eq(processes.workspaceId, w.workspaceId), eq(processes.name, "Cardless")));
+      expect(out.content).toContain(`Created process ${row?.id}`);
     },
     SERVER_TEST_MS,
   );
