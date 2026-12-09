@@ -1588,6 +1588,11 @@
     flex-basis: 4.5rem;
   }
 
+  /* A person nobody may change has no chevron: the row keeps its room, so the columns line up. */
+  .settings-people .vr-row:not([data-trailing]) {
+    padding-inline-end: calc(0.875rem + 15px + var(--vr-space-4));
+  }
+
   .settings-you {
     font-weight: var(--vr-weight-regular);
     color: var(--vr-fg-muted);
