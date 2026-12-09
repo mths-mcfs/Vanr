@@ -680,8 +680,8 @@ function checkBody(body: string | undefined | null) {
   if (body && body.length > MAX_BODY) throw bad("base.body_too_long", "Body too long");
 }
 
-/** Creates a row inside the caller's transaction, with the source already locked (no event or search). */
-async function createRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): Promise<RowRow> {
+/** Creates a row inside the caller's transaction, with the source already locked (no publish or search). */
+async function addRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): Promise<RowRow> {
   if ((await rowTotal(tx, table.id)) >= MAX_ROWS)
     throw conflict("base.too_many_rows", "This database is full", { max: MAX_ROWS });
   checkBody(input.body);
@@ -724,11 +724,35 @@ export async function createRow(
   const { db } = deps;
   checkBody(input.body);
   const w = { actor: input.actor, names: names ?? (await namesOf(db, table.workspaceId)), at: deps.now() };
-  const row = await writeTx(db, async (tx) => createRowTx(tx, await lockTable(tx, table.id), input, w));
+  const row = await writeTx(db, async (tx) => addRowTx(tx, await lockTable(tx, table.id), input, w));
   publishRows(deps, table.workspaceId, table, { rowIds: [row.id], by: input.actor });
   await indexRows(deps, [row]);
   await settleLinks(deps, true);
   return row;
+}
+
+/**
+ * `createRow` inside the caller's transaction (a process step's, which commits with its effect key): it locks the
+ * source, checks the row cap and the values and records `base.row_created` there. `afterCommit` publishes, indexes
+ * and touches the database: run it once the transaction committed, never after a rollback.
+ */
+export async function createRowTx(
+  deps: AppDeps,
+  tx: Tx,
+  tableId: string,
+  input: RowWrite & { actor: ActorRef },
+): Promise<{ row: RowRow; table: TableRow; afterCommit: () => Promise<void> }> {
+  checkBody(input.body);
+  const table = await lockTable(tx, tableId);
+  const w = { actor: input.actor, names: await namesOf(tx, table.workspaceId), at: deps.now() };
+  const row = await addRowTx(tx, table, input, w);
+  const afterCommit = async () => {
+    publishRows(deps, table.workspaceId, table, { rowIds: [row.id], by: input.actor });
+    await indexRows(deps, [row]);
+    await settleLinks(deps, true);
+    await touchDatabase(deps.db, table.databaseId, w.at);
+  };
+  return { row, table, afterCommit };
 }
 
 /** Edits a row inside the caller's transaction (no event or search). */
@@ -967,7 +991,7 @@ export async function rewriteRows(
         return row;
       },
       create: async (input) => {
-        const row = await createRowTx(tx, fresh, input, w);
+        const row = await addRowTx(tx, fresh, input, w);
         touched.push(row);
         return row;
       },

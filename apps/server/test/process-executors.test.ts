@@ -1,21 +1,22 @@
 // The server's process executors, through the real motor on PGlite: a wiki update needs its page and leaves it in
 // its sector, a new page goes into the run's sector even when an agent started it (S3, A3), a Base query reads only
-// the table's own columns (A7), and an agent task's data can't close its <data> block (A9).
+// the table's own columns (A7), and an agent task's data can't close its <data> block (A9). Every model call runs on
+// the sector itself (`completeForSector`): no agent is granted to any sector here, and no run row names one.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import type { CompleteInput } from "../src/context";
+import type { SectorCompleteInput } from "../src/context";
 import { resolveDecision } from "../src/decisions/service";
 import type { ProcessMotor } from "../src/processes/motor";
+import { DEFAULT_POLICY, insertRoutine } from "../src/routines";
 import type { RunningServer } from "../src/server";
 import { wikiTxWriter } from "../src/wiki-official";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
-import { type Person, principalIn, seedWorkspace } from "./seed";
+import { type Person, seedWorkspace } from "./seed";
 import { seedAgent } from "./tool-run";
 
 const {
-  agents,
   connections,
   dbDatabases,
   dbRows,
@@ -46,12 +47,25 @@ beforeAll(async () => {
   ({ workspaceId } = await seedWorkspace(server, ana));
   sectorId = newId("sec");
   await server.deps.db.insert(sectors).values({ id: sectorId, workspaceId, name: "Sales", slug: "sales" });
-  const complete = server.deps.runtime.complete;
-  server.deps.runtime.complete = async (input: CompleteInput) => {
+  const complete = server.deps.runtime.completeForSector;
+  server.deps.runtime.completeForSector = async (input: SectorCompleteInput) => {
     prompts.push(input.prompt);
     return complete(input);
   };
 }, SERVER_TEST_MS);
+
+/** Answers the sector's review calls with `verdict` (each still a real call, so its run and ledger lines exist). */
+function fakeReviews(verdict: (prompt: string) => unknown) {
+  const reviews: string[] = [];
+  const complete = server.deps.runtime.completeForSector;
+  server.deps.runtime.completeForSector = async (input: SectorCompleteInput) => {
+    if (input.source !== "review") return complete(input);
+    reviews.push(input.prompt);
+    const res = await complete(input);
+    return res.ok ? { ...res, text: JSON.stringify(verdict(input.prompt)) } : res;
+  };
+  return { reviews, restore: () => (server.deps.runtime.completeForSector = complete) };
+}
 afterAll(() => server.stop(), SERVER_TEST_MS);
 
 const by = () => ({ type: "person" as const, id: ana.user.id });
@@ -214,16 +228,7 @@ describe("query_base (A7)", () => {
 });
 
 describe("agent_task (A9)", () => {
-  test("a </data> in the run's data stays inside the data block", async () => {
-    const agent = await seedAgent(server, workspaceId, ana, { name: "Rita" });
-    await server.deps.db.insert(sectorGrants).values({
-      id: newId("sgr"),
-      workspaceId,
-      sectorId,
-      resourceKind: "agent",
-      resourceId: agent.id,
-      mode: "use",
-    });
+  test("a </data> in the run's data stays inside the data block, on the sector's own run", async () => {
     prompts.length = 0;
     const { db } = server.deps;
     const processId = newId("proc");
@@ -245,7 +250,8 @@ describe("agent_task (A9)", () => {
             id: "t",
             title: "t",
             kind: "agent_task",
-            config: { instructions: "Summarize", agentId: agent.id },
+            // An older spec's agent is ignored: the sector answers.
+            config: { instructions: "Summarize", agentId: "agt_gone" },
           },
         ],
         edges: [],
@@ -266,6 +272,17 @@ describe("agent_task (A9)", () => {
     expect(prompt).toBeDefined();
     expect(prompt?.match(/<\/data/gi)).toHaveLength(1);
     expect(prompt?.trimEnd().endsWith("</data>")).toBe(true);
+    if (!launched.ok) throw new Error("no run");
+    const [stepRow] = await db
+      .select()
+      .from(processRunSteps)
+      .where(eq(processRunSteps.runId, launched.run.id));
+    expect(stepRow?.status).toBe("succeeded");
+    const [taskRun] = await db
+      .select()
+      .from(runs)
+      .where(eq(runs.id, stepRow?.agentRunId ?? ""));
+    expect(taskRun).toMatchObject({ agentId: null, sectorId, processRunId: launched.run.id });
   });
 });
 
@@ -281,26 +298,6 @@ describe("cross-sector debate_check billing (C0-D4)", () => {
       slug: `legal-${++n}`,
       budgetPerMonthUsd: 0.000001,
     });
-    // The workspace's own Principal Agent, made with it.
-    const principal = await principalIn(server, workspaceId);
-    await db.insert(sectorGrants).values([
-      {
-        id: newId("sgr"),
-        workspaceId,
-        sectorId,
-        resourceKind: "agent",
-        resourceId: principal.id,
-        mode: "use",
-      },
-      {
-        id: newId("sgr"),
-        workspaceId,
-        sectorId: legalId,
-        resourceKind: "agent",
-        resourceId: principal.id,
-        mode: "use",
-      },
-    ]);
     const step = {
       kind: "debate_check",
       config: { question: "May Sales grant a 15% discount?", sectorIds: [sectorId, legalId] },
@@ -311,7 +308,7 @@ describe("cross-sector debate_check billing (C0-D4)", () => {
     // Both seats ran through the real runtime and ledger, billed to Sales (Legal's $0.000001 cap was untouched).
     const billedRuns = await db.select().from(runs).where(eq(runs.processRunId, runId));
     expect(billedRuns.length).toBeGreaterThanOrEqual(2);
-    expect(billedRuns.every((r) => r.sectorId === sectorId)).toBe(true);
+    expect(billedRuns.every((r) => r.sectorId === sectorId && r.agentId === null)).toBe(true);
     const legalRuns = await db.select().from(runs).where(eq(runs.sectorId, legalId));
     expect(legalRuns).toEqual([]);
     const legalLines = await db.select().from(usageLines).where(eq(usageLines.sectorId, legalId));
@@ -405,20 +402,6 @@ describe("business_ci on the server's evaluator (S2)", () => {
     const { db } = server.deps;
     const ops = newId("sec");
     await db.insert(sectors).values({ id: ops, workspaceId, name: "Ops", slug: `ops-${++n}` });
-    const [primary] = await db
-      .select()
-      .from(agents)
-      .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true)));
-    const principal = primary ?? (await seedAgent(server, workspaceId, ana, { name: `Principal${++n}` }));
-    await db.update(agents).set({ isPrimary: true }).where(eq(agents.id, principal.id));
-    await db.insert(sectorGrants).values({
-      id: newId("sgr"),
-      workspaceId,
-      sectorId: ops,
-      resourceKind: "agent",
-      resourceId: principal.id,
-      mode: "use",
-    });
     const base = newId("wiki");
     await db.insert(knowledgePages).values({
       id: base,
@@ -431,20 +414,15 @@ describe("business_ci on the server's evaluator (S2)", () => {
       docKind: "policy",
       docStatus: "official",
     });
-    // Only the reviewer's model is fake: it decides on what the prompt shows it.
-    const reviews: string[] = [];
-    const complete = server.deps.runtime.complete;
-    server.deps.runtime.complete = async (input: CompleteInput) => {
-      if (input.source !== "review") return complete(input);
-      reviews.push(input.prompt);
-      const cited = [...input.prompt.matchAll(/wiki_[a-z0-9]+/g)].map((m) => m[0]);
-      const answer = input.prompt.includes("without a receipt")
+    // Only the reviewer's verdict is fake: it decides on what the prompt shows it.
+    const { reviews, restore } = fakeReviews((prompt) => {
+      const cited = [...prompt.matchAll(/wiki_[a-z0-9]+/g)].map((m) => m[0]);
+      return prompt.includes("without a receipt")
         ? { outcome: "blocked", reason: "Refunds need the receipt", citations: [base] }
-        : input.prompt.includes("Refunds abroad need a manager")
+        : prompt.includes("Refunds abroad need a manager")
           ? { outcome: "approved", reason: "The new policy covers it", citations: [...new Set(cited)] }
           : { outcome: "gap_criterion", reason: "No policy covers refunds abroad", citations: [] };
-      return { ok: true, text: JSON.stringify(answer), runId: "run_review" };
-    };
+    });
     try {
       const launch = async (action: string, policyPageIds = [base]) => {
         const processId = newId("proc");
@@ -544,8 +522,12 @@ describe("business_ci on the server's evaluator (S2)", () => {
       expect(await db.select().from(decisionItems).where(eq(decisionItems.processRunId, blocked))).toEqual(
         [],
       );
+      // Every review ran on the sector, with no agent.
+      const reviewRuns = await db.select().from(runs).where(eq(runs.processRunId, blocked));
+      expect(reviewRuns.length).toBeGreaterThan(0);
+      expect(reviewRuns.every((r) => r.agentId === null && r.sectorId === ops)).toBe(true);
     } finally {
-      server.deps.runtime.complete = complete;
+      restore();
     }
   });
 });
@@ -555,14 +537,6 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
     const { db } = server.deps;
     const ops = newId("sec");
     await db.insert(sectors).values({ id: ops, workspaceId, name: "Ops", slug: `ops-${++n}` });
-    const [primary] = await db
-      .select()
-      .from(agents)
-      .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true)));
-    const principal = primary ?? (await seedAgent(server, workspaceId, ana, { name: `Principal${++n}` }));
-    await db.update(agents).set({ isPrimary: true }).where(eq(agents.id, principal.id));
-    const grant = { workspaceId, sectorId: ops, resourceKind: "agent" as const, mode: "use" as const };
-    await db.insert(sectorGrants).values({ ...grant, id: newId("sgr"), resourceId: principal.id });
     const page = { workspaceId, sectorId: ops, docKind: "policy", docStatus: "official" } as const;
     const policy = async (policySpec: unknown, body = "", access: unknown = null) => {
       const id = newId("wiki");
@@ -576,23 +550,24 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
     const capped = await policy({ version: 1, rules: [{ ...cap, message: "Up to 100" }] });
     const mine = { kind: "private", principals: [`user:${ana.user.id}`] };
     const secret = await policy(null, "Secret threshold 91827.", mine);
-    const reviews: string[] = [];
-    const complete = server.deps.runtime.complete;
-    server.deps.runtime.complete = async (input: CompleteInput) => {
-      if (input.source !== "review") return complete(input);
-      reviews.push(input.prompt);
-      const answer = input.prompt.includes("91827")
+    const { reviews, restore } = fakeReviews((prompt) =>
+      prompt.includes("91827")
         ? { outcome: "gap_criterion", reason: "Secret threshold 91827 does not cover this", citations: [] }
-        : { outcome: "approved", reason: "Within policy", citations: [capped] };
-      return { ok: true, text: JSON.stringify(answer), runId: "run_review" };
-    };
+        : { outcome: "approved", reason: "Within policy", citations: [capped] },
+    );
     const code = (id: string, out: unknown) => ({
       id,
       title: id,
       kind: "deterministic_code",
       config: { source: JSON.stringify(out) },
     });
-    const launch = async (ids: string[], input: Record<string, unknown>, calc?: object, gapEdge = false) => {
+    const launch = async (
+      ids: string[],
+      input: Record<string, unknown>,
+      calc?: object,
+      gapEdge = false,
+      startedBy: { type: "person"; id: string } | null = by(),
+    ) => {
       const processId = newId("proc");
       const proc = { id: processId, workspaceId, sectorId: ops, name: `P${++n}`, status: "active" as const };
       await db.insert(processes).values({ ...proc, version: 1 });
@@ -617,7 +592,7 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
       };
       const ver = { id: newId("pver"), workspaceId, processId, n: 1, specHash: "0", author: by() };
       await db.insert(processVersions).values({ ...ver, spec: spec as never });
-      const go = await motor.launch({ workspaceId, processId, input, startedBy: by(), trigger: "manual" });
+      const go = await motor.launch({ workspaceId, processId, input, startedBy, trigger: "manual" });
       if (!go.ok) throw new Error(`launch: ${go.reason}`);
       await motor.idle();
       const runId = go.run.id;
@@ -658,8 +633,365 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
       expect(texted.items).toHaveLength(1);
       for (const seen of [texted.ci?.output, texted.items[0]?.summary])
         for (const word of ["91827", secret]) expect(JSON.stringify(seen)).not.toContain(word);
+
+      // A run nobody started (no person, no agent) still reviews on the sector, never blocked for want of an agent,
+      // and the restricted policy stays as hidden as for a person.
+      const unattended = await launch([capped], {}, { amount: 50 }, false, null);
+      expect(unattended.run?.status).toBe("succeeded");
+      const nobodys = await launch([secret], {}, undefined, false, null);
+      expect(nobodys.run?.status).toBe("waiting");
+      for (const seen of [nobodys.ci?.output, nobodys.items[0]?.summary])
+        for (const word of ["91827", secret]) expect(JSON.stringify(seen)).not.toContain(word);
     } finally {
-      server.deps.runtime.complete = complete;
+      restore();
+    }
+  });
+});
+
+describe("mutate_workspace issue and base_row", () => {
+  const issueStep = (input: Record<string, unknown>) => ({
+    kind: "mutate_workspace",
+    config: { target: "issue", operation: "create", input },
+  });
+  const rowStep = (input: Record<string, unknown>) => ({
+    kind: "mutate_workspace",
+    config: { target: "base_row", operation: "create", input },
+  });
+  /** A Base with one table (Name, Amount, and a relation to another Base), owned by `owner` (null: the workspace). */
+  async function baseOf(owner: string | null) {
+    const { db } = server.deps;
+    const id = newId("db");
+    const tableId = newId("dbt");
+    await db
+      .insert(dbDatabases)
+      .values({ id, workspaceId, title: "Leads", sectorId: owner, createdBy: by() });
+    await db.insert(dbTables).values({
+      id: tableId,
+      workspaceId,
+      databaseId: id,
+      name: "Leads",
+      titlePropId: "p_name",
+      defs: [
+        { id: "p_name", name: "Name", type: "text" },
+        { id: "p_amount", name: "Amount", type: "number" },
+        { id: "p_rel", name: "Payroll", type: "relation", relation: { tableId: "dbt_secret" } },
+      ],
+    });
+    return { id, tableId };
+  }
+  const rowsOf = (tableId: string) => server.deps.db.select().from(dbRows).where(eq(dbRows.tableId, tableId));
+  const grantBase = (baseId: string, mode: "read" | "use" | "write") =>
+    server.deps.db.insert(sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId,
+      sectorId,
+      resourceKind: "database",
+      resourceId: baseId,
+      mode,
+    });
+
+  test("an issue opens on the board, by whoever started the run, and fires no routine", async () => {
+    const { db } = server.deps;
+    const { run, step } = await runStep(
+      issueStep({ title: "Call ACME back", description: "They asked twice", labels: ["sales"] }),
+    );
+    expect(run?.status).toBe("succeeded");
+    const out = step?.output as { id: string; number: number; title: string };
+    expect(out).toMatchObject({ title: "Call ACME back", number: expect.any(Number) });
+    const [issue] = await db.select().from(schema.issues).where(eq(schema.issues.id, out.id));
+    expect(issue).toMatchObject({
+      workspaceId,
+      title: "Call ACME back",
+      description: "They asked twice",
+      labels: ["sales"],
+      createdBy: by(),
+      assignee: null,
+      channelId: null,
+    });
+    const [event] = await db
+      .select()
+      .from(schema.domainEvents)
+      .where(and(eq(schema.domainEvents.subjectId, out.id), eq(schema.domainEvents.type, "issue.created")));
+    expect(event?.payload).toMatchObject({ processRunId: run?.id });
+  });
+
+  test("a routine on issue.created fires for a person's issue, never for one a process wrote (no loop)", async () => {
+    const { db } = server.deps;
+    const target = newId("proc");
+    await db
+      .insert(processes)
+      .values({ id: target, workspaceId, sectorId, name: "On issue", status: "active", version: 1 });
+    await db.insert(processVersions).values({
+      id: newId("pver"),
+      workspaceId,
+      processId: target,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "On issue",
+        triggers: [{ kind: "routine" }],
+        entry: "noop",
+        steps: [{ id: "noop", title: "noop", kind: "deterministic_code", config: { source: '{"ok":true}' } }],
+        edges: [],
+      },
+      specHash: "0",
+      author: by(),
+    });
+    const routine = await insertRoutine(server.deps, {
+      workspaceId,
+      content: {
+        name: "Every issue",
+        prompt: "Handle it",
+        agentId: null,
+        target: { kind: "process", processId: target, inputMapping: {} },
+        triggers: [{ kind: "event", event: "issue.created" }],
+        policy: DEFAULT_POLICY,
+      },
+      active: true,
+      createdBy: ana.user.id,
+      author: by(),
+      sectorId,
+    });
+    // What the routine heard: one execution per issue.created it fired on (an agentless process routine is PR-6's,
+    // so the execution itself may end early; its row is what counts here).
+    const fired = async () =>
+      (
+        await db
+          .select()
+          .from(schema.routineExecutions)
+          .where(eq(schema.routineExecutions.routineId, routine.id))
+      ).length;
+    try {
+      const made = await runStep(issueStep({ title: "From a process" }));
+      expect(made.run?.status).toBe("succeeded");
+      await server.deps.runtime.settle();
+      expect(await fired()).toBe(0);
+      // The same routine does fire for an issue a person opens.
+      const opened = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
+        title: "From a person",
+      });
+      expect(opened.status).toBe(201);
+      for (let i = 0; i < 300 && (await fired()) === 0; i++) await Bun.sleep(10);
+      expect(await fired()).toBe(1);
+    } finally {
+      await db.update(schema.routines).set({ active: false }).where(eq(schema.routines.id, routine.id));
+    }
+  });
+
+  test("an issue with fields a process may not set (an assignee, a channel) writes nothing", async () => {
+    const { db } = server.deps;
+    const count = async () =>
+      (await db.select().from(schema.issues).where(eq(schema.issues.workspaceId, workspaceId))).length;
+    const before = await count();
+    for (const extra of [
+      { assignee: by() },
+      { channelId: "chn_x" },
+      { delegate: { type: "agent", id: "a" } },
+    ]) {
+      const { run, step } = await runStep(issueStep({ title: "Sneaky", ...extra }));
+      expect(run?.status).toBe("failed");
+      expect(`${run?.errorCode} ${step?.error}`).toContain("process.mutation_invalid");
+    }
+    expect(await count()).toBe(before);
+  });
+
+  test("a row goes into a Base the sector owns, by column name, as whoever started the run", async () => {
+    const base = await baseOf(sectorId);
+    const { run, step } = await runStep(
+      rowStep({ baseId: base.id, props: { Name: "ACME", p_amount: 1200 }, body: "Met at the fair" }),
+    );
+    expect(run?.status).toBe("succeeded");
+    const [row] = await rowsOf(base.tableId);
+    expect(step?.output).toEqual({ id: row?.id, baseId: base.id, tableId: base.tableId });
+    expect(row).toMatchObject({
+      props: { p_name: "ACME", p_amount: 1200 },
+      body: "Met at the fair",
+      createdBy: by(),
+    });
+  });
+
+  test("a Base the sector may only read, or not at all, takes no row", async () => {
+    const workspaceWide = await baseOf(null);
+    const other = newId("sec");
+    await server.deps.db.insert(sectors).values({ id: other, workspaceId, name: "HR", slug: `hr-${++n}` });
+    const othersBase = await baseOf(other);
+    const readOnly = await baseOf(other);
+    await grantBase(readOnly.id, "read");
+    const usable = await baseOf(other);
+    await grantBase(usable.id, "use");
+    for (const base of [workspaceWide, othersBase, readOnly, usable]) {
+      const { run, step } = await runStep(rowStep({ baseId: base.id, props: { Name: "X" } }));
+      expect(run?.status).toBe("failed");
+      expect(`${run?.errorCode} ${step?.error}`).toContain("process.base_not_writable");
+      expect(await rowsOf(base.tableId)).toEqual([]);
+    }
+    // A live `write` grant lets it in; a revoked one doesn't.
+    await server.deps.db
+      .update(sectorGrants)
+      .set({ mode: "write" })
+      .where(eq(sectorGrants.resourceId, usable.id));
+    expect((await runStep(rowStep({ baseId: usable.id, props: { Name: "Y" } }))).run?.status).toBe(
+      "succeeded",
+    );
+    await server.deps.db
+      .update(sectorGrants)
+      .set({ revokedAt: new Date() })
+      .where(eq(sectorGrants.resourceId, usable.id));
+    expect((await runStep(rowStep({ baseId: usable.id, props: { Name: "Z" } }))).run?.status).toBe("failed");
+    expect(await rowsOf(usable.tableId)).toHaveLength(1);
+  });
+
+  test("an unknown column, a relation to another Base or an extra field writes nothing", async () => {
+    const base = await baseOf(sectorId);
+    for (const input of [
+      { baseId: base.id, props: { Nope: 1 } },
+      { baseId: base.id, props: { Payroll: ["dbr_secret"] } },
+      { baseId: base.id, props: {}, createdBy: by() },
+    ]) {
+      const { run, step } = await runStep(rowStep(input));
+      expect(run?.status).toBe("failed");
+      expect(`${run?.errorCode} ${step?.error}`).toContain("process.mutation_invalid");
+    }
+    expect(await rowsOf(base.tableId)).toEqual([]);
+  });
+});
+
+describe("a whole process on a sector with no agent (PR-4 live scenario)", () => {
+  test("code, agent task, Business CI, an issue and a Base row: outputs, writes, and no agent on any run", async () => {
+    const { db } = server.deps;
+    const crm = newId("sec");
+    await db.insert(sectors).values({ id: crm, workspaceId, name: "CRM", slug: `crm-${++n}` });
+    const baseId = newId("db");
+    const tableId = newId("dbt");
+    await db
+      .insert(dbDatabases)
+      .values({ id: baseId, workspaceId, title: "Deals", sectorId: crm, createdBy: by() });
+    await db.insert(dbTables).values({
+      id: tableId,
+      workspaceId,
+      databaseId: baseId,
+      name: "Deals",
+      titlePropId: "p_name",
+      defs: [{ id: "p_name", name: "Name", type: "text" }],
+    });
+    const policy = newId("wiki");
+    await db.insert(knowledgePages).values({
+      id: policy,
+      workspaceId,
+      sectorId: crm,
+      slug: `deals-${++n}`,
+      title: "Deals",
+      body: "Every new deal gets a follow-up issue.",
+      updatedBy: by(),
+      docKind: "policy",
+      docStatus: "official",
+    });
+    const processId = newId("proc");
+    await db
+      .insert(processes)
+      .values({ id: processId, workspaceId, sectorId: crm, name: "New deal", status: "active", version: 1 });
+    const spec = {
+      version: 1,
+      name: "New deal",
+      triggers: [{ kind: "manual" }],
+      entry: "score",
+      steps: [
+        {
+          id: "score",
+          title: "Score",
+          kind: "deterministic_code",
+          config: {
+            source:
+              "const score = input.seats * 10; return { score, tier: score >= 100 ? 'gold' : 'silver', outcome: 'scored' };",
+          },
+        },
+        {
+          id: "pitch",
+          title: "Pitch",
+          kind: "agent_task",
+          context: { steps: ["score"] },
+          config: { instructions: "Write a one-line pitch for this deal." },
+        },
+        {
+          id: "ci",
+          title: "Check",
+          kind: "business_ci",
+          config: { action: "Open a follow-up issue and log the deal", policyPageIds: [policy] },
+        },
+        {
+          id: "issue",
+          title: "Follow up",
+          kind: "mutate_workspace",
+          config: { target: "issue", operation: "create", input: { title: "Follow up the new deal" } },
+        },
+        {
+          id: "row",
+          title: "Log",
+          kind: "mutate_workspace",
+          config: { target: "base_row", operation: "create", input: { baseId, props: { Name: "New deal" } } },
+        },
+      ],
+      edges: [
+        { from: "score", to: "pitch" },
+        { from: "pitch", to: "ci" },
+        { from: "ci", to: "issue", when: "approved" },
+        { from: "issue", to: "row" },
+      ],
+    };
+    await db.insert(processVersions).values({
+      id: newId("pver"),
+      workspaceId,
+      processId,
+      n: 1,
+      spec: spec as never,
+      specHash: "0",
+      author: by(),
+    });
+    // The sector holds no agent: not one grant of any kind.
+    expect(await db.select().from(sectorGrants).where(eq(sectorGrants.sectorId, crm))).toEqual([]);
+    const { reviews, restore } = fakeReviews(() => ({
+      outcome: "approved",
+      reason: "A follow-up issue is what the policy asks",
+      citations: [policy],
+    }));
+    try {
+      const launched = await motor.launch({
+        workspaceId,
+        processId,
+        input: { seats: 12 },
+        startedBy: by(),
+        trigger: "manual",
+      });
+      if (!launched.ok) throw new Error(`launch: ${launched.reason}`);
+      await motor.idle();
+      const runId = launched.run.id;
+      const [run] = await db.select().from(processRuns).where(eq(processRuns.id, runId));
+      expect(run?.status).toBe("succeeded");
+      const steps = Object.fromEntries(
+        (await db.select().from(processRunSteps).where(eq(processRunSteps.runId, runId))).map((s) => [
+          s.stepId,
+          s,
+        ]),
+      );
+      expect(steps.score?.output).toEqual({ score: 120, tier: "gold", outcome: "scored" });
+      expect(steps.pitch?.output).toMatchObject({ text: expect.any(String) });
+      expect(steps.ci?.output).toMatchObject({ outcome: "approved" });
+      expect(reviews.length).toBeGreaterThan(0);
+      const issueOut = steps.issue?.output as { id: string };
+      const [issue] = await db.select().from(schema.issues).where(eq(schema.issues.id, issueOut.id));
+      expect(issue).toMatchObject({ title: "Follow up the new deal", createdBy: by() });
+      const [row] = await db.select().from(dbRows).where(eq(dbRows.tableId, tableId));
+      expect(row?.props).toEqual({ p_name: "New deal" });
+      // Every model call of the run (the task and the reviews) ran on the sector with no agent.
+      const modelRuns = await db.select().from(runs).where(eq(runs.processRunId, runId));
+      expect(modelRuns.length).toBeGreaterThanOrEqual(2);
+      expect(modelRuns.every((r) => r.agentId === null && r.sectorId === crm)).toBe(true);
+      expect(steps.pitch?.agentRunId).toBeTruthy();
+      const lines = await db.select().from(usageLines).where(eq(usageLines.sectorId, crm));
+      expect(lines.length).toBeGreaterThan(0);
+      expect(lines.every((l) => l.agentId === null)).toBe(true);
+    } finally {
+      restore();
     }
   });
 });

@@ -6,6 +6,7 @@ import type { AppDeps, AppEnv } from "./context";
 import { errorBody, HttpError } from "./http";
 import { redactDeskWebhookPath } from "./integrations/desk-bridges";
 import { log } from "./logger";
+import { builderCompleter } from "./processes/completer";
 import { registerAccount } from "./routes/account";
 import { registerAgentLab } from "./routes/agent-lab";
 import { registerAgents } from "./routes/agents";
@@ -188,7 +189,7 @@ export function createApp(
   registerRunnerRequests(app);
   registerAssignments(app);
   registerSectors(app);
-  registerProcesses(app, { motor: () => deps.processes ?? null });
+  registerProcesses(app, { motor: () => deps.processes ?? null, completer: builderCompleter(() => deps) });
   registerDecisions(app, { wiki: wikiTxWriter(deps), memory: memoryTxWriter(deps) });
 
   app.all("/api/*", (c) =>

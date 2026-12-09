@@ -58,7 +58,7 @@ export const toColumn = (r: ColumnRow): IssueColumn => ({
 });
 
 /** The workspace's columns in board order. A new workspace gets one column per stage (empty name = the stage's name). */
-export async function columnsOf(db: Db, workspaceId: string): Promise<ColumnRow[]> {
+export async function columnsOf(db: Db | Tx, workspaceId: string): Promise<ColumnRow[]> {
   const list = () =>
     db
       .select()
@@ -809,90 +809,105 @@ async function placeIn(tx: Tx, columnId: string, issueId: string | null, spot?: 
  * another, without a repeat or a hole, and positions that don't repeat; a creation that fails takes no number.
  */
 export async function createIssue(deps: AppDeps, input: NewIssue): Promise<IssueRow> {
-  const { db } = deps;
-  const cols = await columnsOf(db, input.workspaceId);
+  const { row, afterCommit } = await deps.db.transaction((tx) => createIssueTx(deps, tx, input));
+  await afterCommit();
+  return row;
+}
+
+/**
+ * `createIssue` inside the caller's transaction (a process step's, which commits with its effect key). `afterCommit`
+ * notifies, publishes, indexes and tells the routines: run it once the transaction committed, never after a rollback.
+ * `processRunId` marks an issue a process wrote: its `issue.created` fires no routine, so a routine that starts the
+ * process again can't feed itself.
+ */
+export async function createIssueTx(
+  deps: AppDeps,
+  tx: Tx,
+  input: NewIssue & { processRunId?: string },
+): Promise<{ row: IssueRow; afterCommit: () => Promise<void> }> {
+  // The board's lock before the columns' (the order `changeColumns` takes them in).
+  await lockBoard(tx, input.workspaceId);
+  const cols = await columnsOf(tx, input.workspaceId);
   const column = input.columnId
     ? cols.find((c) => c.id === input.columnId)
     : cols.find((c) => c.stage === "todo");
   if (!column) throw notFound("Column not found");
   const at = deps.now();
-  let eventId: string | null = null;
-  const row = await db.transaction(async (tx) => {
-    await lockBoard(tx, input.workspaceId);
-    const [top] = await tx
-      .select({ n: max(issues.number) })
-      .from(issues)
-      .where(eq(issues.workspaceId, input.workspaceId));
-    await checkLinks(tx, input.workspaceId, {
-      columnId: column.id,
-      channelId: input.channelId,
-      parentId: input.parentId,
-      assignee: input.assignee,
-      delegate: input.delegate,
-      source: input.source,
-    });
-    const position = await placeIn(tx, column.id, null);
-    const [inserted] = await tx
-      .insert(issues)
-      .values({
-        id: newId("iss"),
-        workspaceId: input.workspaceId,
-        number: (top?.n ?? 0) + 1,
-        title: input.title,
-        description: input.description ?? "",
-        criteria: (input.criteria ?? []).map((text) => ({ id: newId("crit"), text, done: false })),
-        columnId: column.id,
-        boardPosition: position,
-        priority: input.priority ?? "none",
-        assignee: input.assignee ?? null,
-        delegate: input.delegate ?? null,
-        delegation: input.delegation ?? null,
-        sessionCapUsd: input.sessionCapUsd ?? null,
-        fields: input.fields ?? {},
-        createdBy: input.author,
-        dueDate: input.dueDate ?? null,
-        labels: input.labels ?? [],
-        source: input.source ?? null,
-        channelId: input.channelId ?? null,
-        parentId: input.parentId ?? null,
-        createdAt: at,
-        updatedAt: at,
-      })
-      .returning();
-    if (!inserted) throw new Error("issue insert returned nothing");
-    await tx.insert(issueTimeline).values(
-      eventValues(at, {
-        issueId: inserted.id,
-        author: input.author,
-        event: "created",
-        text: "created the issue",
-      }),
-    );
-    eventId = await issueEvent(
-      tx,
-      inserted,
-      input.author,
-      "issue.created",
-      {
-        title: inserted.title,
-        description: inserted.description,
-        labels: inserted.labels,
-        channelId: inserted.channelId,
-      },
-      `issue.created:${inserted.id}`,
-    );
-    return inserted;
+  const [top] = await tx
+    .select({ n: max(issues.number) })
+    .from(issues)
+    .where(eq(issues.workspaceId, input.workspaceId));
+  await checkLinks(tx, input.workspaceId, {
+    columnId: column.id,
+    channelId: input.channelId,
+    parentId: input.parentId,
+    assignee: input.assignee,
+    delegate: input.delegate,
+    source: input.source,
   });
-  if (row.assignee) await notifyAssigned(deps, row, input.author);
-  await publishIssue(deps, row.id);
-  await reindex(deps, { kind: "issue", id: row.id });
-  // The routines hear of it now; the event bus delivers it to everyone else, and retries this if it fails.
-  // The issue already exists, so a failure here is logged and doesn't fail its creation.
-  if (eventId)
-    await deliverNow(deps.db, eventId, [issueRoutines(deps)]).catch((err) =>
-      log.error("routine.issue_event_failed", { issueId: row.id, err }),
-    );
-  return row;
+  const position = await placeIn(tx, column.id, null);
+  const [row] = await tx
+    .insert(issues)
+    .values({
+      id: newId("iss"),
+      workspaceId: input.workspaceId,
+      number: (top?.n ?? 0) + 1,
+      title: input.title,
+      description: input.description ?? "",
+      criteria: (input.criteria ?? []).map((text) => ({ id: newId("crit"), text, done: false })),
+      columnId: column.id,
+      boardPosition: position,
+      priority: input.priority ?? "none",
+      assignee: input.assignee ?? null,
+      delegate: input.delegate ?? null,
+      delegation: input.delegation ?? null,
+      sessionCapUsd: input.sessionCapUsd ?? null,
+      fields: input.fields ?? {},
+      createdBy: input.author,
+      dueDate: input.dueDate ?? null,
+      labels: input.labels ?? [],
+      source: input.source ?? null,
+      channelId: input.channelId ?? null,
+      parentId: input.parentId ?? null,
+      createdAt: at,
+      updatedAt: at,
+    })
+    .returning();
+  if (!row) throw new Error("issue insert returned nothing");
+  await tx.insert(issueTimeline).values(
+    eventValues(at, {
+      issueId: row.id,
+      author: input.author,
+      event: "created",
+      text: "created the issue",
+    }),
+  );
+  const eventId = await issueEvent(
+    tx,
+    row,
+    input.author,
+    "issue.created",
+    {
+      title: row.title,
+      description: row.description,
+      labels: row.labels,
+      channelId: row.channelId,
+      ...(input.processRunId ? { processRunId: input.processRunId } : {}),
+    },
+    `issue.created:${row.id}`,
+  );
+  const afterCommit = async () => {
+    if (row.assignee) await notifyAssigned(deps, row, input.author);
+    await publishIssue(deps, row.id);
+    await reindex(deps, { kind: "issue", id: row.id });
+    // The routines hear of it now; the event bus delivers it to everyone else, and retries this if it fails.
+    // The issue already exists, so a failure here is logged and doesn't fail its creation.
+    if (eventId)
+      await deliverNow(deps.db, eventId, [issueRoutines(deps)]).catch((err) =>
+        log.error("routine.issue_event_failed", { issueId: row.id, err }),
+      );
+  };
+  return { row, afterCommit };
 }
 
 const createdPayload = z.object({
@@ -901,12 +916,13 @@ const createdPayload = z.object({
   description: z.string(),
   labels: z.array(z.string()),
   channelId: z.string().nullable(),
+  processRunId: z.string().optional(),
 });
 
 /**
  * Tells the routines subscribed to `issue.created`, from the event the creation committed. Only an issue a
- * person opened fires: one an agent opened doesn't (an agent that opens issues from a routine would feed itself
- * forever). The issue's id is the routine event's id, so a routine runs once per issue however many times the
+ * person opened fires: one an agent or a process step opened doesn't (an agent or a process that opens issues from
+ * a routine would feed itself forever). The issue's id is the routine event's id, so a routine runs once per issue however many times the
  * event is delivered. The issue's channel keeps a private one's text among the people who read it
  * (`fireRoutineEvent`). The facts are what a trigger's filter looks at: who opened it, its labels and its text.
  */
@@ -918,6 +934,7 @@ export function issueRoutines(deps: AppDeps): Subscriber {
       const by = event.actor;
       if (by?.type !== "person" || !event.subjectId) return;
       const issue = createdPayload.parse(event.payload);
+      if (issue.processRunId) return;
       await fireRoutineEvent(deps, {
         workspaceId: event.workspaceId,
         event: "issue.created",
