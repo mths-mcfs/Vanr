@@ -47,6 +47,8 @@ describe("the approvals page", () => {
     expect(absent(screen.queryByText(/waits for a decision\./))).toBe(true);
     expect(absent(screen.queryByText(/The gate/))).toBe(true);
     expect(document.title).toBe("Approvals | Birchwood Labs | Vanr");
+    // The page keeps its name as the one level-1 heading, for screen readers, without showing it.
+    expect(screen.getByRole("heading", { level: 1, name: "Approvals" }).className).toBe("vr-visually-hidden");
     // The rules Ana answers for close the page, each one a switch that is on.
     const rule = await screen.findByRole("switch", { name: "Posts in #design" });
     expect(rule.getAttribute("aria-checked")).toBe("true");

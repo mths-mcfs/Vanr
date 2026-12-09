@@ -31,6 +31,7 @@ export function ProposalsScreen() {
 
   return (
     <Screen className="control">
+      <h1 className="vr-visually-hidden">{shell("route.proposals")}</h1>
       {proposals.isPending ? (
         <ScreenLoading />
       ) : proposals.isError ? (

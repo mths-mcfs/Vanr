@@ -35,6 +35,7 @@ describe("the proposals page", () => {
     expect(absent(screen.queryByText(/to decide\./))).toBe(true);
     expect(absent(screen.queryByRole("combobox"))).toBe(true);
     expect(document.title).toBe("Proposals | Birchwood Labs | Vanr");
+    expect(screen.getByRole("heading", { level: 1, name: "Proposals" }).className).toBe("vr-visually-hidden");
   });
 
   test("accept after editing: the edited text is what is applied, then undo and redo it", async () => {

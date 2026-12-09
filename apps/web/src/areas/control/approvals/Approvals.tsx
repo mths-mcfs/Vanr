@@ -79,6 +79,7 @@ export function ApprovalsScreen() {
 
   return (
     <Screen className="control">
+      <h1 className="vr-visually-hidden">{shell("route.approvals")}</h1>
       {approvals.isPending ? (
         <ScreenLoading />
       ) : approvals.isError ? (
