@@ -1,13 +1,32 @@
-// One issue: its description and acceptance criteria (with their evidence and check), its parent,
-// sub-issues and blockers, the agent's session, what happened on it and the comments; beside them its
-// column, its assignee (a person), the agent it is delegated to with the limit, the triage, priority, due
-// date, typed fields and the cap per session. The same detail opens in the board's peek. A number that
-// isn't one, or an issue the person can't see, reads as an issue that isn't here.
+// One issue, as one column of groups: its identity (the sector's tile, the title, its number and stage, the
+// column it is in), the description on the sheet, then its details as rows edited in place (who has it, the
+// priority, the due date, the sector, the typed fields), the workspace's agent and its sessions, a triage that
+// waits, the acceptance criteria, what it is tied to, and the activity as a calm log with the comment box. The
+// same detail opens in the board's peek. A number that isn't one, or an issue the person can't see, reads as
+// an issue that isn't here.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority } from "@vanr/contract";
-import { Button, EmptyState, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
-import { ArrowLeft, X } from "lucide-react";
+import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority, Sector } from "@vanr/contract";
+import {
+  Button,
+  EmptyState,
+  Group,
+  IdentityRow,
+  Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
+  Row,
+  Screen,
+  SECTOR_TONES,
+  type SectorTone,
+  Select,
+  SelectItem,
+  Textarea,
+  Tile,
+} from "@vanr/ui";
+import { ArrowUp, Check, CircleDot, MoreHorizontal, Settings2, Sparkles, X } from "lucide-react";
 import { useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
@@ -15,22 +34,23 @@ import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useDraft } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
-import { RichText, safeHref } from "../RichText.tsx";
-import { TriagePanel } from "./Ai.tsx";
+import { RichText } from "../RichText.tsx";
+import { Triage, useSuggestTriage } from "./Ai.tsx";
 import { Criteria } from "./Criteria.tsx";
-import { Delegate, SessionCap, SessionPanel, useReason } from "./Delegation.tsx";
-import { IssueFields } from "./Fields.tsx";
+import { AgentPart } from "./Delegation.tsx";
+import { FieldsDialog, IssueFields } from "./Fields.tsx";
 import { Relations } from "./Relations.tsx";
 import {
   type Actors,
   COMMENT_MAX,
   ISSUES_REFRESH_MS,
   NOBODY,
+  Part,
   PRIORITIES,
   STAGES,
-  StageDot,
   useActors,
   useColumnName,
+  useMyId,
   useOutcome,
 } from "./shared.tsx";
 
@@ -43,12 +63,9 @@ export function IssueScreen() {
 
 function Missing({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("work");
-  const shell = useMessages("shell");
   return (
-    <div className="page">
-      <h1 className="page__title">{shell("route.issue")}</h1>
+    <Screen width="narrow">
       <EmptyState
-        className="page__narrow"
         title={t("issue.missing.title")}
         description={t("issue.missing.body")}
         action={
@@ -57,7 +74,7 @@ function Missing({ workspaceId }: { workspaceId: string }) {
           </AppLink>
         }
       />
-    </div>
+    </Screen>
   );
 }
 
@@ -88,23 +105,30 @@ function IssueView({ workspaceId, issueSeq }: { workspaceId: string; issueSeq: s
       />
     );
   }
-  return <IssuePage workspaceId={workspaceId} issue={issue.data} />;
-}
-
-function IssuePage({ workspaceId, issue }: { workspaceId: string; issue: Issue }) {
-  const t = useMessages("work");
   return (
-    <div className="page page--wide work work-issue">
-      <AppLink className="app-link work-issue__back" route="issues" params={{ workspaceId }}>
-        <ArrowLeft size={14} aria-hidden="true" />
-        {t("issue.back")}
-      </AppLink>
-      <IssueDetail workspaceId={workspaceId} issue={issue} />
-    </div>
+    <Screen width="narrow" className="work-issue">
+      <IssueDetail workspaceId={workspaceId} issue={issue.data} />
+    </Screen>
   );
 }
 
-/** An issue as a whole, on its page and in the board's peek (one column there, with "open" and "close"). */
+/** A sector's tone, the same on every screen: picked from its id. */
+function sectorTone(sectorId: string): SectorTone {
+  let hash = 0;
+  for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
+  return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
+}
+
+/** The sector an issue belongs to: the one its channel is the exception chat of. Null for none or unknown. */
+function useIssueSector(workspaceId: string, channelId: string | null): Sector | null {
+  const channels = useApiQuery("listChannels", { workspaceId }, { enabled: channelId !== null });
+  const sectorId = channels.data?.find((channel) => channel.id === channelId)?.sectorId ?? null;
+  const sectors = useApiQuery("listSectors", { workspaceId, query: {} }, { enabled: sectorId !== null });
+  if (sectorId === null) return null;
+  return sectors.data?.find((sector) => sector.id === sectorId) ?? null;
+}
+
+/** An issue as a whole, on its page and in the board's peek (where it also has "open" and "close"). */
 export function IssueDetail({
   workspaceId,
   issue,
@@ -121,7 +145,10 @@ export function IssueDetail({
   const actors = useActors(workspaceId);
   const columns = useApiQuery("listIssueColumns", { workspaceId });
   const fields = useApiQuery("listIssueFields", { workspaceId });
+  const sector = useIssueSector(workspaceId, issue.channelId);
+  const triage = useSuggestTriage(workspaceId, issue);
   const outcome = useOutcome();
+  const [managing, setManaging] = useState(false);
   const refreshes = () => [
     { method: "getIssueBySeq" as const, args: { workspaceId, issueSeq: String(issue.number) } },
     { method: "getIssueActivity" as const, args: { workspaceId, issueId: issue.id } },
@@ -137,142 +164,177 @@ export function IssueDetail({
       { workspaceId, issueId: issue.id, body },
       { onSuccess: () => outcome.done(t("issue.saved")) },
     );
-  const column = columns.data?.find((each) => each.id === issue.columnId);
   const columnName = useColumnName();
-  const Heading = peek ? "h2" : "h1";
+  const busy = update.isPending;
 
   return (
     <div className={peek ? "work-detail work-detail--peek" : "work-detail"}>
-      <header className="work-issue__head">
-        <Heading className="page__title">
-          <span className="work-issue__number">#{issue.number}</span> {issue.title}
-        </Heading>
-        <p className="work-issue__state">
-          <StageDot stage={issue.status} />
-          {column === undefined ? t(`stage.${issue.status}`) : columnName(column)}
-          <span className="page__muted">{t("issue.createdBy", { name: actors.name(issue.createdBy) })}</span>
-          {peek && (
-            <span className="work-detail__actions">
-              <AppLink
-                className="app-link"
-                route="issue"
-                params={{ workspaceId, issueSeq: String(issue.number) }}
-              >
-                {t("peek.open")}
-              </AppLink>
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<X size={14} />}
-                aria-label={common("action.close")}
-                onClick={onClose}
-              />
-            </span>
-          )}
-        </p>
-      </header>
-      <div className="work-issue__layout">
-        <div className="work-issue__main">
-          {issue.description.trim() === "" ? (
-            <p className="page__muted">{t("issue.noDescription")}</p>
-          ) : (
-            <RichText text={issue.description} />
-          )}
-          <Criteria workspaceId={workspaceId} issue={issue} actors={actors} />
-          <Relations workspaceId={workspaceId} issue={issue} columns={columns.data ?? []} actors={actors} />
-          <SessionPanel workspaceId={workspaceId} issue={issue} actors={actors} />
-          <Activity workspaceId={workspaceId} issue={issue} actors={actors} />
+      {peek && (
+        <div className="work-detail__actions">
+          <AppLink
+            className="app-link"
+            route="issue"
+            params={{ workspaceId, issueSeq: String(issue.number) }}
+          >
+            {t("peek.open")}
+          </AppLink>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<X size={14} />}
+            aria-label={common("action.close")}
+            onClick={onClose}
+          />
         </div>
-        <aside className="work-issue__side" aria-label={t("issue.details")}>
-          {columns.isError && columns.data === undefined ? (
-            <PartError
-              title={t("issue.columnsFailed")}
-              error={columns.error}
-              onRetry={() => void columns.refetch()}
-            />
-          ) : (
-            <Field label={t("issue.column")}>
+      )}
+      <Group>
+        <IdentityRow
+          className="work-issue__identity"
+          tile={<Tile tone={sector === null ? "ink" : sectorTone(sector.id)} icon={CircleDot} />}
+          name={issue.title}
+          nameAs={peek ? "h2" : "h1"}
+          description={t("issue.sentence", { number: issue.number, stage: t(`stage.${issue.status}`) })}
+          trailing={
+            <>
+              {columns.data !== undefined && (
+                <Select
+                  size="sm"
+                  className="work-issue__state"
+                  aria-label={t("issue.column")}
+                  value={issue.columnId}
+                  disabled={busy}
+                  onValueChange={(columnId) => patch({ columnId })}
+                >
+                  {columns.data.map((each: IssueColumn) => (
+                    <SelectItem key={each.id} value={each.id}>
+                      {columnName(each)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              )}
+              <Menu>
+                <MenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<MoreHorizontal size={16} />}
+                    aria-label={t("issue.more")}
+                  />
+                </MenuTrigger>
+                <MenuContent align="end">
+                  {triage !== null && (
+                    <MenuItem icon={<Sparkles size={14} />} disabled={triage.pending} onSelect={triage.run}>
+                      {t("triage.suggest")}
+                    </MenuItem>
+                  )}
+                  <MenuItem icon={<Settings2 size={14} />} onSelect={() => setManaging(true)}>
+                    {t("fields.manage")}
+                  </MenuItem>
+                </MenuContent>
+              </Menu>
+            </>
+          }
+        />
+      </Group>
+      {columns.isError && columns.data === undefined && (
+        <PartError
+          title={t("issue.columnsFailed")}
+          error={columns.error}
+          onRetry={() => void columns.refetch()}
+        />
+      )}
+      <div className="work-issue__description">
+        {issue.description.trim() === "" ? (
+          <p className="work-issue__quiet">{t("issue.noDescription")}</p>
+        ) : (
+          <RichText text={issue.description} />
+        )}
+      </div>
+      <Triage
+        key={issue.triage?.at ?? "none"}
+        issue={issue}
+        actors={actors}
+        columns={columns.data ?? []}
+        busy={busy}
+        onPatch={patch}
+      />
+      <Part label={t("issue.details")}>
+        <Group>
+          <Row
+            kind="property"
+            className="work-issue__edit"
+            title={t("issue.assignee")}
+            value={
               <Select
-                value={issue.columnId}
-                disabled={columns.data === undefined}
-                onValueChange={(columnId) => patch({ columnId })}
+                size="sm"
+                aria-label={t("issue.assignee")}
+                value={issue.assignee === null ? NOBODY : issue.assignee.id}
+                disabled={busy}
+                onValueChange={(value) =>
+                  patch({ assignee: value === NOBODY ? null : { type: "person", id: value } })
+                }
               >
-                {(columns.data ?? []).map((each: IssueColumn) => (
-                  <SelectItem key={each.id} value={each.id}>
-                    {columnName(each)}
+                <SelectItem value={NOBODY}>{t("nobody")}</SelectItem>
+                {issue.assignee !== null &&
+                  !actors.people.some((person) => person.id === issue.assignee?.id) && (
+                    <SelectItem value={issue.assignee.id}>{actors.name(issue.assignee)}</SelectItem>
+                  )}
+                {actors.people.map((person) => (
+                  <SelectItem key={person.id} value={person.id}>
+                    {person.name}
                   </SelectItem>
                 ))}
               </Select>
-            </Field>
-          )}
-          <Field label={t("issue.assignee")} hint={t("issue.assigneeHint")}>
-            <Select
-              value={issue.assignee === null ? NOBODY : issue.assignee.id}
-              onValueChange={(value) =>
-                patch({ assignee: value === NOBODY ? null : { type: "person", id: value } })
-              }
-            >
-              <SelectItem value={NOBODY}>{t("nobody")}</SelectItem>
-              {issue.assignee !== null &&
-                !actors.people.some((person) => person.id === issue.assignee?.id) && (
-                  <SelectItem value={issue.assignee.id}>{actors.name(issue.assignee)}</SelectItem>
-                )}
-              {actors.people.map((person) => (
-                <SelectItem key={person.id} value={person.id}>
-                  {`${person.name} (@${person.handle})`}
-                </SelectItem>
-              ))}
-            </Select>
-          </Field>
-          <Delegate
-            workspaceId={workspaceId}
-            issue={issue}
-            actors={actors}
-            busy={update.isPending}
-            onPatch={patch}
+            }
           />
-          <Work issue={issue} actors={actors} />
-          <TriagePanel
-            workspaceId={workspaceId}
-            issue={issue}
-            actors={actors}
-            columns={columns.data ?? []}
-            busy={update.isPending}
-            onPatch={patch}
+          <Row
+            kind="property"
+            className="work-issue__edit"
+            title={t("issue.priority")}
+            value={
+              <Select
+                size="sm"
+                aria-label={t("issue.priority")}
+                value={issue.priority}
+                disabled={busy}
+                onValueChange={(value) => {
+                  const priority: IssuePriority | undefined = PRIORITIES.find((level) => level === value);
+                  if (priority !== undefined) patch({ priority });
+                }}
+              >
+                {PRIORITIES.map((level) => (
+                  <SelectItem key={level} value={level}>
+                    {t(`priority.${level}`)}
+                  </SelectItem>
+                ))}
+              </Select>
+            }
           />
-          <Field label={t("issue.priority")}>
-            <Select
-              value={issue.priority}
-              onValueChange={(value) => {
-                const priority: IssuePriority | undefined = PRIORITIES.find((level) => level === value);
-                if (priority !== undefined) patch({ priority });
-              }}
-            >
-              {PRIORITIES.map((level) => (
-                <SelectItem key={level} value={level}>
-                  {t(`priority.${level}`)}
-                </SelectItem>
-              ))}
-            </Select>
-          </Field>
           <DueDate key={issue.dueDate ?? ""} saved={issue.dueDate} onSave={(dueDate) => patch({ dueDate })} />
-          <IssueFields
-            workspaceId={workspaceId}
-            issue={issue}
-            fields={fields.data ?? []}
-            actors={actors}
-            busy={update.isPending}
-            onPatch={patch}
-          />
-          <SessionCap
-            key={issue.sessionCapUsd ?? "none"}
-            value={issue.sessionCapUsd}
-            busy={update.isPending}
-            onSave={(sessionCapUsd) => patch({ sessionCapUsd })}
-          />
-          <Links workspaceId={workspaceId} issue={issue} />
-        </aside>
-      </div>
+          {sector === null ? (
+            <Row kind="property" title={t("issue.sector")} value={t("issue.noSector")} />
+          ) : (
+            <Row
+              kind="property"
+              title={t("issue.sector")}
+              value={sector.name}
+              link={<AppLink route="sector" params={{ workspaceId, sectorId: sector.id }} />}
+            />
+          )}
+          <IssueFields issue={issue} fields={fields.data ?? []} actors={actors} busy={busy} onPatch={patch} />
+        </Group>
+      </Part>
+      <AgentPart workspaceId={workspaceId} issue={issue} actors={actors} busy={busy} onPatch={patch} />
+      <Criteria workspaceId={workspaceId} issue={issue} actors={actors} />
+      <Relations workspaceId={workspaceId} issue={issue} columns={columns.data ?? []} actors={actors} />
+      <Activity workspaceId={workspaceId} issue={issue} actors={actors} />
+      {managing && (
+        <FieldsDialog
+          workspaceId={workspaceId}
+          fields={fields.data ?? []}
+          onClose={() => setManaging(false)}
+        />
+      )}
     </div>
   );
 }
@@ -282,87 +344,33 @@ function DueDate({ saved, onSave }: { saved: string | null; onSave: (date: strin
   const t = useMessages("work");
   const [value, setValue] = useState(saved ?? "");
   return (
-    <Field label={t("issue.due")}>
-      <Input
-        type="date"
-        value={value}
-        onChange={(event) => setValue(event.target.value)}
-        onBlur={() => {
-          const next = value === "" ? null : value;
-          if (next !== saved) onSave(next);
-        }}
-      />
-    </Field>
+    <Row
+      kind="property"
+      className="work-issue__edit"
+      title={t("issue.due")}
+      value={
+        <Input
+          size="sm"
+          type="date"
+          aria-label={t("issue.due")}
+          value={value}
+          onChange={(event) => setValue(event.target.value)}
+          onBlur={() => {
+            const next = value === "" ? null : value;
+            if (next !== saved) onSave(next);
+          }}
+        />
+      }
+    />
   );
 }
 
-function Work({ issue, actors }: { issue: Issue; actors: Actors }) {
-  const t = useMessages("work");
-  const reason = useReason();
-  const work = issue.work;
-  if (work === null || work.state === "idle") return null;
-  const name = issue.delegate === null ? t("someone") : actors.name(issue.delegate);
-  if (work.state === "working") {
-    return (
-      <p className="work-issue__work is-working" role="status">
-        {t("issue.work.working", { name })}
-      </p>
-    );
-  }
-  return (
-    <p className="work-issue__work is-blocked" role="status">
-      {t("issue.work.blocked", { name, reason: reason(work.reason) })}
-    </p>
-  );
-}
-
-function Links({ workspaceId, issue }: { workspaceId: string; issue: Issue }) {
-  const t = useMessages("work");
-  return (
-    <>
-      {issue.pullRequests.length > 0 && (
-        <section className="work-issue__links" aria-label={t("issue.pullRequests")}>
-          <h2 className="page__heading">{t("issue.pullRequests")}</h2>
-          <ul>
-            {issue.pullRequests.map((address) => {
-              const href = safeHref(address);
-              return (
-                <li key={address}>
-                  {href === undefined ? (
-                    <span>{address}</span>
-                  ) : (
-                    <a className="app-link" href={href} target="_blank" rel="noopener noreferrer">
-                      {address}
-                    </a>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      )}
-      {issue.debates.length > 0 && (
-        <section className="work-issue__links" aria-label={t("issue.debates")}>
-          <h2 className="page__heading">{t("issue.debates")}</h2>
-          <ul>
-            {issue.debates.map((debate) => (
-              <li key={debate.id}>
-                <AppLink className="app-link" route="debate" params={{ workspaceId, debateId: debate.id }}>
-                  {debate.title}
-                </AppLink>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-    </>
-  );
-}
-
+/** What happened on the issue as a calm log: events as quiet lines, comments as conversation, then the box. */
 function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: Issue; actors: Actors }) {
   const t = useMessages("work");
   const ago = useRelativeTime();
   const outcome = useOutcome();
+  const me = useMyId();
   const activity = useApiQuery(
     "getIssueActivity",
     { workspaceId, issueId: issue.id },
@@ -390,8 +398,7 @@ function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: 
   };
 
   return (
-    <section className="work-section" aria-label={t("issue.activity")}>
-      <h2 className="page__heading">{t("issue.activity")}</h2>
+    <Part label={t("issue.activity")}>
       {activity.isPending ? (
         <PartLoading />
       ) : activity.isError && activity.data === undefined ? (
@@ -401,56 +408,67 @@ function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: 
           onRetry={() => void activity.refetch()}
         />
       ) : activity.data.length === 0 ? (
-        <p className="page__muted">{t("issue.noActivity")}</p>
+        <p className="work-issue__quiet">{t("issue.noActivity")}</p>
       ) : (
-        <ol className="work-timeline">
+        <ol className="work-log">
           {activity.data.map((entry) =>
             entry.kind === "comment" ? (
-              <li key={entry.id} className="work-timeline__comment">
-                <p className="work-timeline__who">
-                  <strong>{actors.name(entry.author)}</strong>{" "}
-                  <time className="page__muted" dateTime={entry.createdAt}>
-                    {ago(entry.createdAt)}
-                  </time>
+              <li
+                key={entry.id}
+                className={
+                  entry.author.type === "person" && entry.author.id === me
+                    ? "work-log__comment is-mine"
+                    : "work-log__comment"
+                }
+              >
+                <p className="work-log__who">
+                  <span>{actors.name(entry.author)}</span>
+                  <time dateTime={entry.createdAt}>{ago(entry.createdAt)}</time>
                 </p>
-                <RichText text={entry.text} />
+                <div className="work-log__text">
+                  <RichText text={entry.text} />
+                </div>
               </li>
             ) : (
-              <li key={entry.id} className="work-timeline__event">
-                <span>{line(entry)}</span>{" "}
-                <time className="page__muted" dateTime={entry.createdAt}>
-                  {ago(entry.createdAt)}
-                </time>
+              <li key={entry.id} className="work-log__event">
+                <Check size={14} aria-hidden="true" />
+                <span>{line(entry)}</span>
+                <time dateTime={entry.createdAt}>{ago(entry.createdAt)}</time>
               </li>
             ),
           )}
         </ol>
       )}
       <form
-        className="work-comment"
+        className="work-composer"
         onSubmit={(event) => {
           event.preventDefault();
           send();
         }}
       >
-        <Field label={t("issue.comment")}>
-          <Textarea
-            rows={3}
-            value={text}
-            maxLength={COMMENT_MAX}
-            placeholder={t("issue.commentPlaceholder")}
-            // What is typed while it goes out would be emptied with what went out.
-            disabled={comment.isPending}
-            onChange={(event) => setText(event.target.value)}
-          />
-        </Field>
-        <div className="work-comment__send">
-          <Button variant="primary" type="submit" disabled={text.trim() === ""} loading={comment.isPending}>
-            {t("issue.commentSend")}
-          </Button>
-        </div>
+        <Textarea
+          className="work-composer__field"
+          rows={2}
+          aria-label={t("issue.comment")}
+          value={text}
+          maxLength={COMMENT_MAX}
+          placeholder={t("issue.commentPlaceholder")}
+          // What is typed while it goes out would be emptied with what went out.
+          disabled={comment.isPending}
+          onChange={(event) => setText(event.target.value)}
+        />
+        <Button
+          className="work-composer__send"
+          variant="primary"
+          size="sm"
+          type="submit"
+          icon={<ArrowUp size={16} />}
+          aria-label={t("issue.commentSend")}
+          disabled={text.trim() === ""}
+          loading={comment.isPending}
+        />
       </form>
-    </section>
+    </Part>
   );
 }
 

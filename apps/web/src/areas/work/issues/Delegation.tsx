@@ -1,16 +1,16 @@
-// The agent an issue is delegated to, apart from its assignee (always a person): who it is, the
-// delegation limit it works inside, and the session tied to the issue that moves with its run. Only agents
-// the person may talk to are offered, because delegating starts the work at once and the server refuses
-// any other. What a session spent shows only to whoever sees the workspace's spend.
+// The issue's agent: handing the issue to the workspace's Principal Agent (one action, no picker), taking it
+// back, the delegation limit it works inside, the cap per session, and the sessions tied to the issue as a
+// quiet log. An issue an older client handed to another agent still names that agent. What a session spent
+// shows only to whoever sees the workspace's spend.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { DelegationLimit, Issue, IssuePatch, IssueSession } from "@vanr/contract";
-import { Button, Field, Input, Select, SelectItem, StatusBadge, Textarea } from "@vanr/ui";
+import type { DelegationLimit, Issue, IssuePatch, IssueSession, IssueSessionState } from "@vanr/contract";
+import { Button, Dialog, DialogContent, Field, Group, Input, Row, Textarea } from "@vanr/ui";
 import { useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
-import { cleanDelegation, DELEGATION_FIELD_MAX, DELEGATION_KEYS, SESSION_STATUS } from "./rules.ts";
-import { type Actors, isClosed, NOBODY, useOutcome } from "./shared.tsx";
+import { cleanDelegation, DELEGATION_FIELD_MAX, DELEGATION_KEYS } from "./rules.ts";
+import { type Actors, isClosed, Part, useOutcome, usePrincipal } from "./shared.tsx";
 
 /** The highest session cap the server takes, in dollars. */
 export const SESSION_CAP_MAX = 1000;
@@ -48,23 +48,91 @@ export function DelegationFields({
     <fieldset className="work-delegation" disabled={disabled}>
       <legend className="work-delegation__title">{t("delegation.title")}</legend>
       <p className="page__muted">{t("delegation.help")}</p>
-      {DELEGATION_KEYS.map((key) => (
-        <Field key={key} label={t(`delegation.${key}`)}>
-          <Textarea
-            rows={2}
-            value={value[key] ?? ""}
-            maxLength={DELEGATION_FIELD_MAX}
-            placeholder={t(`delegation.${key}Hint`)}
-            onChange={(event) => onChange({ ...value, [key]: event.target.value })}
-          />
-        </Field>
-      ))}
+      <LimitFields value={value} onChange={onChange} />
     </fieldset>
   );
 }
 
-/** The delegate's field and its limit, or handing the issue to an agent while nobody has it. */
-export function Delegate({
+function LimitFields({
+  value,
+  onChange,
+}: {
+  value: DelegationLimit;
+  onChange: (next: DelegationLimit) => void;
+}) {
+  const t = useMessages("work");
+  return DELEGATION_KEYS.map((key) => (
+    <Field key={key} label={t(`delegation.${key}`)}>
+      <Textarea
+        rows={2}
+        value={value[key] ?? ""}
+        maxLength={DELEGATION_FIELD_MAX}
+        placeholder={t(`delegation.${key}Hint`)}
+        onChange={(event) => onChange({ ...value, [key]: event.target.value })}
+      />
+    </Field>
+  ));
+}
+
+/** The delegation limit, edited in a dialog over the page. */
+function LimitDialog({
+  issue,
+  busy,
+  onPatch,
+  onClose,
+}: {
+  issue: Issue;
+  busy: boolean;
+  onPatch: (body: IssuePatch) => void;
+  onClose: () => void;
+}) {
+  const t = useMessages("work");
+  const common = useMessages("common");
+  const [limit, setLimit] = useState<DelegationLimit>(issue.delegation ?? {});
+  return (
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent
+        title={t("delegation.title")}
+        description={t("delegation.help")}
+        closeLabel={common("action.close")}
+        footer={
+          <>
+            <Button variant="quiet" onClick={onClose}>
+              {common("action.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              loading={busy}
+              onClick={() => {
+                onPatch({ delegation: cleanDelegation(limit) });
+                onClose();
+              }}
+            >
+              {t("form.save")}
+            </Button>
+          </>
+        }
+      >
+        <LimitFields value={limit} onChange={setLimit} />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Where the delegate stands, in one sentence: working, stopped and why, or nothing to say. */
+function useStanding(issue: Issue, actors: Actors): string | undefined {
+  const t = useMessages("work");
+  const reason = useReason();
+  const work = issue.work;
+  if (work === null || work.state === "idle") return undefined;
+  const name = issue.delegate === null ? t("someone") : actors.name(issue.delegate);
+  return work.state === "working"
+    ? t("issue.work.working", { name })
+    : t("issue.work.blocked", { name, reason: reason(work.reason) });
+}
+
+/** The agent's part of the issue: who works on it, its limit and cap, and its sessions. */
+export function AgentPart({
   workspaceId,
   issue,
   actors,
@@ -78,66 +146,10 @@ export function Delegate({
   onPatch: (body: IssuePatch) => void;
 }) {
   const t = useMessages("work");
-  const common = useMessages("common");
-  const [editing, setEditing] = useState<DelegationLimit | null>(null);
-  const current = issue.delegate;
-  // The delegate there now is offered even when the person may no longer talk to it, so the field says who it is.
-  const offered = actors.agents.filter((agent) => agent.reachable || agent.id === current?.id);
-  return (
-    <>
-      <Field label={t("issue.delegate")} hint={t("issue.delegateHint")}>
-        <Select
-          value={current === null ? NOBODY : current.id}
-          disabled={busy}
-          onValueChange={(value) =>
-            onPatch({ delegate: value === NOBODY ? null : { type: "agent", id: value } })
-          }
-        >
-          <SelectItem value={NOBODY}>{t("issue.noAgent")}</SelectItem>
-          {offered.map((agent) => (
-            <SelectItem key={agent.id} value={agent.id}>
-              {`${agent.name} (@${agent.handle})`}
-            </SelectItem>
-          ))}
-        </Select>
-      </Field>
-      {current !== null &&
-        (editing === null ? (
-          <Button size="sm" variant="ghost" onClick={() => setEditing(issue.delegation ?? {})}>
-            {issue.delegation === null ? t("delegation.add") : t("delegation.edit")}
-          </Button>
-        ) : (
-          <div className="work-stack">
-            <DelegationFields value={editing} onChange={setEditing} />
-            <div className="work-actions">
-              <Button variant="ghost" onClick={() => setEditing(null)}>
-                {common("action.cancel")}
-              </Button>
-              <Button
-                variant="primary"
-                loading={busy}
-                onClick={() => {
-                  onPatch({ delegation: cleanDelegation(editing) });
-                  setEditing(null);
-                }}
-              >
-                {t("form.save")}
-              </Button>
-            </div>
-          </div>
-        ))}
-      {current === null && !isClosed(issue.status) && actors.reachable.length > 0 && (
-        <AskAgent workspaceId={workspaceId} issue={issue} actors={actors} />
-      )}
-    </>
-  );
-}
-
-function AskAgent({ workspaceId, issue, actors }: { workspaceId: string; issue: Issue; actors: Actors }) {
-  const t = useMessages("work");
   const outcome = useOutcome();
-  const [agentId, setAgentId] = useState("");
-  const [limit, setLimit] = useState<DelegationLimit>({});
+  const principal = usePrincipal(workspaceId);
+  const standing = useStanding(issue, actors);
+  const [limiting, setLimiting] = useState(false);
   const ask = useApiMutation("askIssueAgent", {
     invalidates: () => [
       { method: "getIssueBySeq", args: { workspaceId, issueSeq: String(issue.number) } },
@@ -147,41 +159,63 @@ function AskAgent({ workspaceId, issue, actors }: { workspaceId: string; issue: 
     ],
     onError: (error) => outcome.failed(error),
   });
+  const delegate = issue.delegate;
+  const handable = delegate === null && principal !== null && !isClosed(issue.status);
   return (
-    <section className="work-issue__ask" aria-label={t("issue.ask")}>
-      <h2 className="page__heading">{t("issue.ask")}</h2>
-      <p className="page__muted">{t("issue.askHint")}</p>
-      <Field label={t("issue.askPick")}>
-        <Select value={agentId} onValueChange={setAgentId} placeholder={t("issue.askPick")}>
-          {actors.reachable.map((agent) => (
-            <SelectItem key={agent.id} value={agent.id}>
-              {agent.name}
-            </SelectItem>
-          ))}
-        </Select>
-      </Field>
-      {agentId !== "" && <DelegationFields value={limit} onChange={setLimit} />}
-      <Button
-        disabled={agentId === ""}
-        loading={ask.isPending}
-        onClick={() =>
-          ask.mutate(
-            { workspaceId, issueId: issue.id, body: { agentId, delegation: cleanDelegation(limit) } },
-            {
-              onSuccess: () =>
-                outcome.done(t("issue.asked", { name: actors.name({ type: "agent", id: agentId }) })),
-            },
-          )
-        }
-      >
-        {t("issue.askSend")}
-      </Button>
-    </section>
+    <Part label={t("issue.agent")}>
+      <Group>
+        <Row
+          kind="property"
+          title={delegate === null ? t("issue.noAgent") : actors.name(delegate)}
+          detail={standing}
+          trailing={
+            delegate !== null ? (
+              <Button size="sm" variant="quiet" disabled={busy} onClick={() => onPatch({ delegate: null })}>
+                {t("issue.takeBack")}
+              </Button>
+            ) : handable ? (
+              <Button
+                size="sm"
+                variant="primary"
+                loading={ask.isPending}
+                onClick={() =>
+                  ask.mutate(
+                    { workspaceId, issueId: issue.id, body: { agentId: principal.id } },
+                    { onSuccess: () => outcome.done(t("issue.asked", { name: principal.name })) },
+                  )
+                }
+              >
+                {t("issue.handTo", { name: principal.name })}
+              </Button>
+            ) : undefined
+          }
+        />
+        {delegate !== null && (
+          <Row
+            kind="property"
+            title={t("delegation.title")}
+            value={issue.delegation === null ? t("delegation.none") : t("delegation.set")}
+            trailing="chevron"
+            onClick={() => setLimiting(true)}
+          />
+        )}
+        <SessionCap
+          key={issue.sessionCapUsd ?? "none"}
+          value={issue.sessionCapUsd}
+          busy={busy}
+          onSave={(sessionCapUsd) => onPatch({ sessionCapUsd })}
+        />
+      </Group>
+      <Sessions workspaceId={workspaceId} issue={issue} actors={actors} />
+      {limiting && (
+        <LimitDialog issue={issue} busy={busy} onPatch={onPatch} onClose={() => setLimiting(false)} />
+      )}
+    </Part>
   );
 }
 
-/** The cap per session: empty takes it away; saved when the field is left or on Enter. */
-export function SessionCap({
+/** The cap per session as a row: empty takes it away; saved when the field is left or on Enter. */
+function SessionCap({
   value,
   busy,
   onSave,
@@ -198,28 +232,44 @@ export function SessionCap({
     if (valid && parsed !== value) onSave(parsed);
   };
   return (
-    <Field
-      label={t("issue.sessionCap")}
-      hint={t("issue.sessionCapHint")}
-      {...(!valid && { error: t("issue.sessionCapInvalid", { max: SESSION_CAP_MAX }) })}
-    >
-      <Input
-        inputMode="decimal"
-        placeholder={t("issue.sessionCapNone")}
-        value={text}
-        disabled={busy}
-        onChange={(event) => setText(event.target.value)}
-        onBlur={commit}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") commit();
-        }}
-      />
-    </Field>
+    <Row
+      kind="property"
+      className="work-issue__edit"
+      title={t("issue.sessionCap")}
+      detail={
+        valid ? undefined : (
+          <span className="work-error" role="alert">
+            {t("issue.sessionCapInvalid", { max: SESSION_CAP_MAX })}
+          </span>
+        )
+      }
+      value={
+        <Input
+          size="sm"
+          aria-label={t("issue.sessionCap")}
+          aria-invalid={!valid || undefined}
+          inputMode="decimal"
+          placeholder={t("issue.sessionCapNone")}
+          value={text}
+          disabled={busy}
+          onChange={(event) => setText(event.target.value)}
+          onBlur={commit}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") commit();
+          }}
+        />
+      }
+    />
   );
 }
 
-/** One session: its agent and state, what started it, when it last moved and, for who may, what it spent. */
-export function SessionView({ session, actors }: { session: IssueSession; actors: Actors }) {
+/** A session's state in words; one that waits for the person is the only amber. */
+function stateTone(state: IssueSessionState) {
+  return state === "awaiting_input" ? "decision" : "muted";
+}
+
+/** One session as rows: its agent and state, what started it and what it spent, then what it did. */
+function SessionRows({ session, actors }: { session: IssueSession; actors: Actors }) {
   const t = useMessages("work");
   const { locale } = useLocale();
   const ago = useRelativeTime();
@@ -233,78 +283,65 @@ export function SessionView({ session, actors }: { session: IssueSession; actors
         ? t("session.cost", { value: usd.format(session.costUsd) })
         : t("session.costOfCap", { value: usd.format(session.costUsd), cap: usd.format(session.capUsd) });
   return (
-    <div className="work-session">
-      <p className="work-session__head">
-        <strong>{actors.name({ type: "agent", id: session.agentId })}</strong>
-        <StatusBadge status={SESSION_STATUS[session.state]} label={t(`session.state.${session.state}`)} />
-        <span className="page__muted">
-          {[t(`session.trigger.${session.trigger}`), ago(session.lastActivityAt), spent]
-            .filter((part) => part !== null)
-            .join(" · ")}
-        </span>
-      </p>
+    <>
+      <Row
+        title={actors.name({ type: "agent", id: session.agentId })}
+        detail={[t(`session.trigger.${session.trigger}`), ago(session.lastActivityAt), spent]
+          .filter((part) => part !== null)
+          .join(" · ")}
+        value={t(`session.state.${session.state}`)}
+        valueTone={stateTone(session.state)}
+      />
       {session.reason !== null && (session.state === "error" || session.state === "canceled") && (
-        <p className="page__muted">{reason(session.reason)}</p>
+        <Row kind="property" className="work-issue__note" title={reason(session.reason)} />
       )}
-      {brief !== null && (
-        <details className="work-session__brief">
-          <summary>{t("delegation.title")}</summary>
-          <dl>
-            {DELEGATION_KEYS.filter((key) => brief[key] !== undefined).map((key) => (
-              <div key={key}>
-                <dt>{t(`delegation.${key}`)}</dt>
-                <dd>{brief[key]}</dd>
-              </div>
-            ))}
-          </dl>
-        </details>
-      )}
+      {brief !== null &&
+        DELEGATION_KEYS.filter((key) => brief[key] !== undefined).map((key) => (
+          <Row
+            key={key}
+            kind="property"
+            className="work-issue__note"
+            title={
+              <>
+                <span className="work-issue__key">{t(`delegation.${key}`)}</span> {brief[key]}
+              </>
+            }
+          />
+        ))}
       {session.activities === null || session.activities === undefined ? (
-        <p className="page__muted">{t("session.private")}</p>
+        <Row kind="property" className="work-issue__note work-issue__quiet" title={t("session.private")} />
       ) : session.activities.length === 0 ? (
-        <p className="page__muted">{t("session.noActivity")}</p>
+        <Row kind="property" className="work-issue__quiet" title={t("session.noActivity")} />
       ) : (
-        <ol className="work-session__acts">
-          {session.activities.map((activity) => (
-            <li key={`${activity.runId}:${activity.seq}`} data-kind={activity.kind}>
-              <span className="page__muted">{t(`session.kind.${activity.kind}`)}</span>{" "}
-              {activity.kind === "action" ? (
-                <>
-                  <code>{activity.tool}</code>
-                  {activity.ok === false && (
-                    <span className="work-session__failed">{t("session.failed")}</span>
-                  )}
-                </>
-              ) : (
-                <span className="work-session__text">{activity.text}</span>
-              )}
-            </li>
-          ))}
-        </ol>
+        session.activities.map((activity) => (
+          <Row
+            key={`${activity.runId}:${activity.seq}`}
+            kind="property"
+            className="work-issue__note"
+            title={activity.kind === "action" ? <code>{activity.tool}</code> : activity.text}
+            detail={t(`session.kind.${activity.kind}`)}
+            {...(activity.kind === "action" &&
+              activity.ok === false && {
+                value: <span className="work-error">{t("session.failed")}</span>,
+              })}
+          />
+        ))
       )}
-    </div>
+    </>
   );
 }
 
-/** The session tied to the issue: the newest one open, the earlier ones folded away. */
-export function SessionPanel({
-  workspaceId,
-  issue,
-  actors,
-}: {
-  workspaceId: string;
-  issue: Issue;
-  actors: Actors;
-}) {
+/** The sessions tied to the issue: the newest one open, the earlier ones behind a row. */
+function Sessions({ workspaceId, issue, actors }: { workspaceId: string; issue: Issue; actors: Actors }) {
   const t = useMessages("work");
+  const [older, setOlder] = useState(false);
   const sessions = useApiQuery("listIssueSessions", { workspaceId, issueId: issue.id });
   const failed = sessions.isError && sessions.data === undefined;
-  // Without a delegate the panel shows only past sessions, but a read that failed still says so.
+  // Without a delegate only past sessions show, but a read that failed still says so.
   if (issue.delegate === null && !failed && (sessions.data?.length ?? 0) === 0) return null;
-  const [latest, ...older] = sessions.data ?? [];
+  const [latest, ...earlier] = sessions.data ?? [];
   return (
-    <section className="work-section" aria-label={t("session.title")}>
-      <h2 className="page__heading">{t("session.title")}</h2>
+    <section className="work-issue__sessions" aria-label={t("session.title")}>
       {sessions.isPending ? (
         <PartLoading />
       ) : failed ? (
@@ -313,18 +350,24 @@ export function SessionPanel({
           error={sessions.error}
           onRetry={() => void sessions.refetch()}
         />
-      ) : latest === undefined ? (
-        <p className="page__muted">{t("session.none")}</p>
       ) : (
-        <SessionView session={latest} actors={actors} />
-      )}
-      {older.length > 0 && (
-        <details className="work-session__older">
-          <summary>{t("session.older", { count: older.length })}</summary>
-          {older.map((session) => (
-            <SessionView key={session.id} session={session} actors={actors} />
-          ))}
-        </details>
+        <Group>
+          {latest === undefined ? (
+            <Row kind="property" className="work-issue__quiet" title={t("session.none")} />
+          ) : (
+            <SessionRows session={latest} actors={actors} />
+          )}
+          {earlier.length > 0 && (
+            <Row
+              kind="property"
+              title={t("session.older", { count: earlier.length })}
+              trailing={older ? null : "chevron"}
+              onClick={() => setOlder(!older)}
+            />
+          )}
+          {older &&
+            earlier.map((session) => <SessionRows key={session.id} session={session} actors={actors} />)}
+        </Group>
       )}
     </section>
   );

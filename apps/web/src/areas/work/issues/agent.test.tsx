@@ -32,13 +32,13 @@ function said(fields: Pick<Message, "id" | "body"> & Partial<Message>): Message 
 }
 
 describe("an issue's agent", () => {
-  test("delegating starts the agent's session, and the timeline says who handed it over", async () => {
+  test("handing it to the agent starts its session, and the timeline says who handed it over", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { level: 1, name: "#1 Reprint the spring catalogue" });
-    await chooseOption(app, screen.getByRole("combobox", { name: "Delegated to" }), "Scout (@scout)");
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await app.user.click(screen.getByRole("button", { name: "Hand to Scout" }));
     const session = await screen.findByRole("region", { name: "Agent session" });
     expect(await within(session).findByText("Working")).toBeDefined();
-    expect(within(session).getByText(/Delegated · .* · spent \$0\.02/)).toBeDefined();
+    expect(within(session).getByText(/Asked · .* · spent \$0\.02/)).toBeDefined();
     expect(within(session).getByText("Reading the issue and its criteria.")).toBeDefined();
     const activity = screen.getByRole("region", { name: "Activity" });
     expect(await within(activity).findByText(/Ana Beatriz Souza delegated it to Scout/)).toBeDefined();
@@ -59,13 +59,17 @@ describe("an issue's agent", () => {
 
   test("a delegation limit is saved with the delegate and its session reads it", async () => {
     const app = await renderApp({ path: issuePage("2"), signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("button", { name: "Add a delegation limit" }));
-    await app.user.type(screen.getByRole("textbox", { name: "Objective" }), "Notes for 3.2 out by Friday");
-    await app.user.click(screen.getByRole("button", { name: "Save" }));
+    await app.user.click(await screen.findByRole("button", { name: /^Delegation limit\s*Not set$/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Delegation limit" });
+    await app.user.type(
+      within(dialog).getByRole("textbox", { name: "Objective" }),
+      "Notes for 3.2 out by Friday",
+    );
+    await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(app.server.work.issues[1]?.delegation).toEqual({ objective: "Notes for 3.2 out by Friday" }),
     );
-    expect(await screen.findByRole("button", { name: "Edit the delegation limit" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: /^Delegation limit\s*Set$/ })).toBeDefined();
   });
 });
 
@@ -77,7 +81,7 @@ describe("related issues and criteria", () => {
     one.channelId = null;
     two.channelId = "ch_print";
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
-    const related = await screen.findByRole("region", { name: "Related issues" });
+    const related = await screen.findByRole("region", { name: "Related" });
     await chooseOption(
       app,
       within(related).getByRole("combobox", { name: "Blocked by…" }),
@@ -92,7 +96,7 @@ describe("related issues and criteria", () => {
 
   test("a sub-issue made from the issue, a blocker picked and taken off, and the criteria edited", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
-    const related = await screen.findByRole("region", { name: "Related issues" });
+    const related = await screen.findByRole("region", { name: "Related" });
     await app.user.click(within(related).getByRole("button", { name: "Add a sub-issue" }));
     const dialog = await screen.findByRole("dialog", { name: "New sub-issue of #1" });
     await app.user.type(within(dialog).getByRole("textbox", { name: /Title/ }), "Ask for paper quotes");
@@ -107,7 +111,9 @@ describe("related issues and criteria", () => {
     await app.user.click(within(related).getByRole("button", { name: "Add" }));
     expect(await within(related).findByRole("link", { name: /#2 Draft the release notes/ })).toBeDefined();
     await app.user.click(within(related).getByRole("button", { name: "#2 no longer blocks it" }));
-    expect(await within(related).findByText("Nothing blocks it.")).toBeDefined();
+    await waitFor(() =>
+      expect(within(related).queryByRole("link", { name: /#2 Draft the release notes/ }) === null).toBe(true),
+    );
 
     const criteria = screen.getByRole("region", { name: "Acceptance criteria" });
     await app.user.click(within(criteria).getByRole("button", { name: "Edit the criteria" }));
@@ -176,7 +182,6 @@ describe("related issues and criteria", () => {
     await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     expect(await within(criteria).findByRole("button", { name: "1 piece of evidence" })).toBeDefined();
 
-    fireEvent.click(within(criteria).getByText("Check the criteria", { selector: "summary" }));
     await app.user.click(within(criteria).getByRole("button", { name: "Check the criteria" }));
     expect(await within(criteria).findByText("The evidence shows it.")).toBeDefined();
     expect(within(criteria).getByText("No evidence yet.")).toBeDefined();
@@ -187,8 +192,12 @@ describe("related issues and criteria", () => {
 
   test("triage: the suggestion with its reason, applied without the part unpicked", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    // Nothing waits, so no triage shows until it is asked for from "more".
+    expect(screen.queryByRole("region", { name: "Triage" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Suggest a triage" }));
     const triage = await screen.findByRole("region", { name: "Triage" });
-    await app.user.click(within(triage).getByRole("button", { name: "Suggest" }));
     expect(await within(triage).findByText("Nothing in the text asks for hurry.")).toBeDefined();
     await app.user.click(within(triage).getByRole("checkbox", { name: "Labels: triaged" }));
     await app.user.click(within(triage).getByRole("button", { name: "Apply what's picked" }));
@@ -196,7 +205,8 @@ describe("related issues and criteria", () => {
     expect(app.server.work.issues[0]?.priority).toBe("medium");
     expect(app.server.work.issues[0]?.labels).toEqual([]);
     expect(app.server.work.issues[0]?.delegate).toEqual({ type: "agent", id: "agt_ledger" });
-    expect(await within(triage).findByText("The last suggestion was accepted.")).toBeDefined();
+    expect(await screen.findByText(/Ana Beatriz Souza accepted the triage/)).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Triage" }) === null).toBe(true);
   });
 });
 
@@ -249,7 +259,7 @@ describe("organising many issues", () => {
     });
     const peek = await screen.findByRole("complementary", { name: "Issue open beside the board" });
     expect(
-      await within(peek).findByRole("heading", { level: 2, name: "#1 Reprint the spring catalogue" }),
+      await within(peek).findByRole("heading", { level: 2, name: "Reprint the spring catalogue" }),
     ).toBeDefined();
     act(() => {
       fireEvent.keyDown(window, { key: "Escape" });
@@ -352,15 +362,15 @@ describe("organising many issues", () => {
     };
     await press("j");
     await press(" ");
-    await peek("#1 Reprint the spring catalogue");
+    await peek("Reprint the spring catalogue");
     await press("j");
-    await peek("#2 Draft the release notes");
+    await peek("Draft the release notes");
     await press("k");
-    const first = await peek("#1 Reprint the spring catalogue");
+    const first = await peek("Reprint the spring catalogue");
     await app.user.click(within(first).getByRole("button", { name: "Edit the criteria" }));
     expect(within(first).getByRole("textbox", { name: "Criterion 1" })).toBeDefined();
     await press("j");
-    const second = await peek("#2 Draft the release notes");
+    const second = await peek("Draft the release notes");
     expect(within(second).queryByRole("textbox", { name: "Criterion 1" }) === null).toBe(true);
   });
 
@@ -374,8 +384,9 @@ describe("organising many issues", () => {
 
   test("an admin adds a typed field and the issue keeps a value in it", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
-    const fields = await screen.findByRole("region", { name: "Fields" });
-    await app.user.click(within(fields).getByRole("button", { name: "Manage the fields" }));
+    const fields = await screen.findByRole("region", { name: "Details" });
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Manage the fields" }));
     const dialog = await screen.findByRole("dialog", { name: "Manage the fields" });
     await app.user.type(within(dialog).getByRole("textbox", { name: "Name" }), "Supplier");
     await app.user.click(within(dialog).getByRole("button", { name: "Add the field" }));
@@ -401,11 +412,8 @@ describe("organising many issues", () => {
       ],
     });
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
-    await app.user.click(
-      within(await screen.findByRole("region", { name: "Fields" })).getByRole("button", {
-        name: "Manage the fields",
-      }),
-    );
+    await app.user.click(await screen.findByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Manage the fields" }));
     const dialog = await screen.findByRole("dialog", { name: "Manage the fields" });
     const options = within(dialog).getByRole("textbox", { name: "Options of Size" });
     const stored = () => app.server.work.extras.fields[0]?.options.map((o) => [o.id, o.retired === true]);
@@ -445,8 +453,8 @@ describe("organising many issues", () => {
     if (first === undefined) throw new Error("no issue");
     first.fields = { ifld_size: "opt_m" };
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
-    const fields = await screen.findByRole("region", { name: "Fields" });
-    await app.user.click(within(fields).getByRole("button", { name: "Manage the fields" }));
+    await app.user.click(await screen.findByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Manage the fields" }));
     const dialog = await screen.findByRole("dialog", { name: "Manage the fields" });
     const options = within(dialog).getByRole("textbox", { name: "Options of Size" });
     await app.user.clear(options);
@@ -488,7 +496,7 @@ describe("an issue from a conversation", () => {
     );
     expect(app.server.work.issues).toHaveLength(3);
     await app.user.click(within(review).getByRole("button", { name: "Create issue" }));
-    expect(await screen.findByRole("heading", { level: 1, name: "#4 Restock the matte card" })).toBeDefined();
+    expect(await screen.findByRole("heading", { level: 1, name: "Restock the matte card" })).toBeDefined();
     expect(app.server.work.issues[3]?.criteria.map((criterion) => criterion.text)).toEqual([
       "500 sheets in stock",
     ]);
@@ -554,7 +562,7 @@ describe("an issue from a conversation", () => {
     const review = await screen.findByRole("dialog", { name: "New issue" });
     await app.user.click(within(review).getByRole("button", { name: "Create issue" }));
     expect(
-      await screen.findByRole("heading", { level: 1, name: "#4 Renegotiate the paper contract" }),
+      await screen.findByRole("heading", { level: 1, name: "Renegotiate the paper contract" }),
     ).toBeDefined();
     expect(app.server.work.issues.slice(3).map((issue) => [issue.title, issue.channelId])).toEqual([
       ["Renegotiate the paper contract", "ch_board"],
@@ -659,7 +667,7 @@ describe("an issue from a conversation", () => {
       ),
     ).toEqual([true, true, true, true]);
     await app.user.click(within(review).getByRole("button", { name: "Create issue" }));
-    expect(await screen.findByRole("heading", { level: 1, name: "#4 Restock the matte card" })).toBeDefined();
+    expect(await screen.findByRole("heading", { level: 1, name: "Restock the matte card" })).toBeDefined();
     expect(app.server.work.issues.map((issue) => issue.title).slice(3)).toEqual([
       "Restock the matte card",
       "Ask for quotes",

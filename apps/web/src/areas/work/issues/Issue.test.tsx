@@ -7,7 +7,11 @@ const issuePage = (number: string) => `/workspace/workspace_birchwood/issues/${n
 describe("an issue's page", () => {
   test("its description, criteria and details; checking a criterion is saved and shows in the activity", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { level: 1, name: "#1 Reprint the spring catalogue" });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    expect(screen.getByText("#1 · To do")).toBeDefined();
+    const details = screen.getByRole("region", { name: "Details" });
+    expect(within(details).getByRole("combobox", { name: "With" }).textContent).toContain("Jonas");
+    expect(within(details).getByText("Whole workspace")).toBeDefined();
     expect(screen.getByText("Friday").tagName).toBe("STRONG");
     const criteria = screen.getByRole("region", { name: "Acceptance criteria" });
     const paper = within(criteria).getByRole("checkbox", { name: "Paper ordered" });
@@ -32,17 +36,21 @@ describe("an issue's page", () => {
     expect((screen.getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement).value).toBe("");
   });
 
-  test("its priority changes from the side, and it is handed to an agent while no agent has it", async () => {
+  test("its priority changes in place, and one action hands it to the workspace's agent while no agent has it", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { level: 1, name: "#1 Reprint the spring catalogue" });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     await chooseOption(app, screen.getByRole("combobox", { name: "Priority" }), "Urgent");
     await waitFor(() => expect(app.server.work.issues[0]?.priority).toBe("urgent"));
-    const ask = screen.getByRole("region", { name: "Hand it to an agent" });
-    await chooseOption(app, within(ask).getByRole("combobox", { name: "Agent" }), "Scout");
-    await app.user.click(within(ask).getByRole("button", { name: "Ask to work on it" }));
+    const agent = screen.getByRole("region", { name: "Agent" });
+    // One agent in the workspace's eyes: no list of agents to pick from.
+    expect(within(agent).queryByRole("combobox") === null).toBe(true);
+    await app.user.click(within(agent).getByRole("button", { name: "Hand to Scout" }));
     expect(await screen.findByText("Scout is on it")).toBeDefined();
     expect(await screen.findByText("Scout is working on this.")).toBeDefined();
-    expect(screen.queryByRole("region", { name: "Hand it to an agent" }) === null).toBe(true);
+    expect(app.server.work.issues[0]?.delegate).toEqual({ type: "agent", id: "agt_scout" });
+    expect(within(agent).queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
+    await app.user.click(within(agent).getByRole("button", { name: "Take back" }));
+    await waitFor(() => expect(app.server.work.issues[0]?.delegate).toBe(null));
   });
 
   test("an agent stopped for a reason it can't name says something plain, never the code", async () => {
@@ -59,8 +67,8 @@ describe("an issue's page", () => {
     const issue = server.work.issues.find((each) => each.number === 2);
     if (issue !== undefined) issue.pullRequests = ["https://git.example/pr/7", "javascript:alert(1)"];
     await renderApp({ path: issuePage("2"), signedInAs: "usr_ana", server });
-    const prs = await screen.findByRole("region", { name: "Pull requests" });
-    expect(within(prs).getByRole("link", { name: "https://git.example/pr/7" })).toBeDefined();
+    const prs = await screen.findByRole("region", { name: "Related" });
+    expect(within(prs).getByRole("link", { name: /https:\/\/git\.example\/pr\/7/ })).toBeDefined();
     expect(within(prs).queryByRole("link", { name: /javascript/ }) === null).toBe(true);
     expect(within(prs).getByText("javascript:alert(1)")).toBeDefined();
   });
@@ -83,7 +91,6 @@ describe("an issue's page", () => {
     for (const number of ["99", "abc", "0", "3"]) {
       const view = await renderApp({ path: issuePage(number), signedInAs: "usr_iris", server });
       expect(await screen.findByText("This issue isn't here")).toBeDefined();
-      expect(screen.getByRole("heading", { level: 1, name: "Issue" })).toBeDefined();
       expect(screen.getByRole("link", { name: "All issues" })).toBeDefined();
       view.unmount();
     }
@@ -99,7 +106,7 @@ describe("an issue's page", () => {
     expect(await screen.findByText("This issue could not be loaded")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(
-      await screen.findByRole("heading", { level: 1, name: "#1 Reprint the spring catalogue" }),
+      await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" }),
     ).toBeDefined();
   });
 });
@@ -133,7 +140,7 @@ describe("an issue's page, after it opened", () => {
 
   test("an issue that stops being readable on a later read shows as not here", async () => {
     const app = await renderApp({ path: issuePage("3"), signedInAs: "usr_iris" });
-    await screen.findByRole("heading", { level: 1, name: "#3 Archive the old invoices" });
+    await screen.findByRole("heading", { level: 1, name: "Archive the old invoices" });
     await act(async () => {
       app.server.state.channels.push({
         id: "ch_board",
