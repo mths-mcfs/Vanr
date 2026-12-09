@@ -72,8 +72,8 @@ describe("an item's page, by kind", () => {
       within(misleading as HTMLElement).getByText("The text shows one address and the link goes to another."),
     ).toBeDefined();
     expect(
-      effect.getByText("hartley.example/pickup").parentElement?.getAttribute("data-misleading"),
-    ).toBeNull();
+      effect.getByText("hartley.example/pickup").parentElement?.getAttribute("data-misleading") === null,
+    ).toBe(true);
     // What cannot be undone is approved with the danger button.
     expect((await screen.findByRole("button", { name: "Approve post" })).className).toContain(
       "vr-button--danger",

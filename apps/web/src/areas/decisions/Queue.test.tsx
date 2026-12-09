@@ -55,7 +55,11 @@ describe("what waits for the person", () => {
     const main = within(screen.getByRole("main"));
     expect(main.queryByRole("figure") === null).toBe(true);
     expect(main.queryByRole("tab") === null).toBe(true);
-    expect(main.queryByRole("heading", { level: 1 }) === null).toBe(true);
+    // No page title on screen: the one h1 names the screen for assistive tech and is hidden.
+    const titles = main.getAllByRole("heading", { level: 1 });
+    expect(titles.map((title) => [title.textContent, title.className])).toEqual([
+      ["Decisions", "vr-visually-hidden"],
+    ]);
   });
 
   test("an approval is approved or refused in place, sending the hash of the effect shown", async () => {

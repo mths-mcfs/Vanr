@@ -66,6 +66,7 @@ function QueueView({ workspaceId, filter }: { workspaceId: string; filter: Filte
   );
   return (
     <Screen width="narrow" className="decisions">
+      <h1 className="vr-visually-hidden">{shell("route.decisions")}</h1>
       {filter.view === "waiting" ? (
         <ul className="decisions-list" aria-label={t("view.waiting")}>
           {pages}
