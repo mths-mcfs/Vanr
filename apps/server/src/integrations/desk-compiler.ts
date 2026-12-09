@@ -32,14 +32,14 @@ import {
 import { effectiveFilter, filterKind } from "@vanr/engine/bases/view";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, findModel, utilityModel } from "@vanr/engine/models/catalog";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
 import type { PropDef } from "@vanr/engine/props";
 import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { agentBudgetScope, workspaceBudgetScope } from "../agents";
+import { workspaceBudgetScope } from "../agents";
 import { cellText, namesOf } from "../bases/core";
 import { queryRows } from "../bases/query";
 import { BUSY_LIMIT, busyOf, expand } from "../calendar";
@@ -52,7 +52,6 @@ import { sectorBudget, sectorStopped } from "../sectors";
 import { faqCompiler } from "../wiki-official";
 
 const {
-  agents,
   calendarEntries,
   dbDatabases,
   dbTables,
@@ -72,7 +71,6 @@ const {
 type BridgeRow = typeof bridges.$inferSelect;
 type ConvRow = typeof convs.$inferSelect;
 type MsgRow = typeof msgs.$inferSelect;
-type AgentRow = typeof agents.$inferSelect;
 type SectorRow = typeof sectors.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -123,6 +121,9 @@ export const deskConfigBody = z
       .nullable()
       .optional(),
     debounceMs: z.number().int().min(0).max(MAX_DESK_DEBOUNCE_MS).optional(),
+    model: text(120)
+      .refine((m) => findModel(m) !== null, { message: "is not a known model" })
+      .optional(),
     tools: z
       .array(z.enum(DESK_TOOL_NAMES))
       .max(DESK_TOOL_NAMES.length)
@@ -296,6 +297,13 @@ export const autoReplyOn = (b: Pick<BridgeRow, "autoReplyEnabled">, c: Pick<Conv
 export const deskAutoReplies = (b: Pick<BridgeRow, "sectorId" | "enabled">) =>
   b.enabled && b.sectorId !== null;
 
+/** The model a bridge answers on: its own, then its sector's fast model, then the sector's model, then the default. */
+export const deskModelOf = (
+  b: Pick<BridgeRow, "deskConfig">,
+  sector: Pick<SectorRow, "executionProfile">,
+): string =>
+  b.deskConfig.model ?? sector.executionProfile.fastModel ?? sector.executionProfile.model ?? DEFAULT_MODEL;
+
 // ---- Ports ----
 
 /** Who answers a desk turn and on which model. `test`: the test model, which costs nothing and skips the ledger. */
@@ -306,10 +314,11 @@ export interface DeskModel {
 }
 
 export interface DeskModelPort {
+  /** `model`: the bridge's model (`deskModelOf`), which the port maps onto its provider. */
   resolve(input: {
     workspaceId: string;
     sectorId: string;
-    agent: AgentRow;
+    model: string;
   }): Promise<DeskModel | { error: string }>;
 }
 
@@ -337,10 +346,10 @@ export function bindDeskRuntime(
 }
 
 const workspaceModel = (deps: AppDeps): DeskModelPort => ({
-  async resolve({ workspaceId }) {
+  async resolve({ workspaceId, model }) {
     const provider = await deps.runtime.providerForWorkspace(workspaceId);
     if ("error" in provider) return { error: provider.error };
-    return { provider, model: utilityModel(provider.kind, DEFAULT_MODEL), test: provider.kind === "fake" };
+    return { provider, model: utilityModel(provider.kind, model), test: provider.kind === "fake" };
   },
 });
 
@@ -441,8 +450,11 @@ export function deskStepEstimateUsd(req: {
 export const requestBytes = (req: Pick<ModelRequest, "system" | "messages" | "tools">) =>
   utf8Bytes(req.system) + utf8Bytes(JSON.stringify(req.messages)) + utf8Bytes(JSON.stringify(req.tools));
 
-/** Every model call checks the sector (pause and cap) and reserves on the agent's, the workspace's and the sector's caps. */
-function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel, agent: AgentRow): ReserveStep {
+/**
+ * Every model call checks the sector (pause and cap) and reserves on the sector's and the workspace's caps. No agent
+ * answers a desk turn: the ledger line carries the sector and no agent.
+ */
+function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveStep {
   const ports = portsOf(deps);
   return async (req) => {
     const at = deps.now();
@@ -462,9 +474,13 @@ function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel, agent: Age
     });
     if (!check.ok) return null;
     if (model.test) return { settle: async () => {}, release: async () => {} };
+    // The ledger swaps the sector scope's cap for the one saved now, and refuses a paused or archived sector.
     const held = await deps.ledger.reserve({
       workspaceId: snap.workspaceId,
-      scopes: [await agentBudgetScope(deps.db, agent), await workspaceBudgetScope(deps.db, snap.workspaceId)],
+      scopes: [
+        { kind: "sector", id: snap.sectorId, limitUsd: 0, period: "month" },
+        await workspaceBudgetScope(deps.db, snap.workspaceId),
+      ],
       estimateUsd: estimate,
       at,
       sectorId: snap.sectorId,
@@ -474,7 +490,7 @@ function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel, agent: Age
       settle: async (usage) => {
         await deps.ledger.settle(held.reservation, {
           workspaceId: snap.workspaceId,
-          agentId: agent.id,
+          agentId: null,
           userId: null,
           runId: null,
           sectorId: snap.sectorId,
@@ -500,7 +516,6 @@ export interface Snapshot {
   epoch: number;
   sectorId: string;
   conversationId: string;
-  agentId: string;
 }
 
 class GrantRevoked extends Error {
@@ -569,7 +584,9 @@ export async function deskCatalogSearch(
 ): Promise<DeskRow[]> {
   const bridge = await liveBridge(deps.db, snap);
   const now = deps.now().getTime();
-  const me: ActorRef = { type: "agent", id: snap.agentId };
+  // No one reads as themselves here: the granted views' filters and columns are the whole scope, so a "me" filter
+  // matches no row.
+  const me: ActorRef = { type: "person", id: "" };
   const out: DeskRow[] = [];
   const seen = new Set<string>();
   for (const grant of bridge.deskConfig.bases ?? []) {
@@ -803,8 +820,9 @@ function withSignature(text: string, persona: T.DeskOutboundPersona | null): str
   return sig ? `${text}\n\n${sig}` : text;
 }
 
+/** Where an admitted turn's reply goes, and the name it goes out under without a persona (the sector's). */
 export interface DeskOutboundTarget {
-  agent: Pick<AgentRow, "id" | "name">;
+  sectorName: string;
   target: string;
   isGroup: boolean;
 }
@@ -885,7 +903,6 @@ export async function saveDeskOutcome(
         batchIds,
         result,
         processIds: input.processIds,
-        agentId: out.agent.id,
       });
       const now = deps.now();
       const reply = result.outcome.text?.trim() || null;
@@ -901,9 +918,10 @@ export async function saveDeskOutcome(
             bridgeId: c.bridgeId,
             destinationEpoch: c.destinationEpoch,
             direction: "outbound",
+            // Written by the desk's model for the sector: no agent of the workspace sent it.
             senderType: "agent",
-            senderId: out.agent.id,
-            senderName: persona?.name ?? out.agent.name,
+            senderId: null,
+            senderName: persona?.name ?? out.sectorName,
             body: withSignature(reply, persona),
             deliveryStatus: "pending",
             deliveryPayloadJson: {
@@ -955,7 +973,6 @@ async function insertOutcomeEvents(
     batchIds: string[];
     result: Pick<DeskTurnResult, "outcome" | "leadFields">;
     processIds: ReadonlyMap<string, string>;
-    agentId: string;
   },
 ): Promise<string[]> {
   const { snap, key, result } = input;
@@ -970,7 +987,6 @@ async function insertOutcomeEvents(
     source: `desk:${snap.bridgeId}`,
   };
   const meta = {
-    agentId: input.agentId,
     bridgeId: snap.bridgeId,
     conversationId: snap.conversationId,
     messageIds: input.batchIds,
@@ -1047,9 +1063,9 @@ async function knownLeadFields(db: Db, snap: Snapshot): Promise<Record<string, s
 
 // ---- Debounced turns ----
 
-/** What the bridge side checks before a turn and does after it: the allowlist, the agent's ACL, the send. */
+/** What the bridge side checks before a turn and does after it: the allowlist, the creator's authority, the send. */
 export interface DeskTurnHooks {
-  admit(bridge: BridgeRow, conv: ConvRow): Promise<DeskOutboundTarget | null>;
+  admit(bridge: BridgeRow, conv: ConvRow): Promise<Omit<DeskOutboundTarget, "sectorName"> | null>;
   dispatch(messageId: string): Promise<void>;
 }
 
@@ -1279,8 +1295,9 @@ async function runTurn(
     .from(sectors)
     .where(and(eq(sectors.workspaceId, bridge.workspaceId), eq(sectors.id, bridge.sectorId)));
   if (!sector || sectorStopped(sector)) return;
-  const out = await lane.hooks.admit(bridge, conv);
-  if (!out) return;
+  const admitted = await lane.hooks.admit(bridge, conv);
+  if (!admitted) return;
+  const out: DeskOutboundTarget = { ...admitted, sectorName: sector.name };
   signal.throwIfAborted();
 
   const inbound = await deps.db
@@ -1331,14 +1348,11 @@ async function runTurn(
     epoch: bridge.destinationEpoch,
     sectorId: sector.id,
     conversationId: conv.id,
-    agentId: out.agent.id,
   };
-  const [agent] = await deps.db.select().from(agents).where(eq(agents.id, out.agent.id));
-  if (!agent) return;
   const model = await portsOf(deps).model.resolve({
     workspaceId: snap.workspaceId,
     sectorId: snap.sectorId,
-    agent,
+    model: deskModelOf(bridge, sector),
   });
   if ("error" in model) {
     log.warn("desk.model_unavailable", { bridgeId: bridge.id, error: model.error });
@@ -1365,7 +1379,7 @@ async function runTurn(
         batch: inbound.map((m) => ({ id: m.id, text: m.body, at: m.createdAt })),
         stage,
         known: await knownLeadFields(deps.db, snap),
-        reserve: reserveStep(deps, snap, model, agent),
+        reserve: reserveStep(deps, snap, model),
         signal,
       })
     : {

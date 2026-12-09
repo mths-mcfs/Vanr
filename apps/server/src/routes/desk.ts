@@ -87,6 +87,7 @@ const listMsgsQuery = z.object({
 });
 const createDraftBody = z
   .object({
+    // Still accepted from older clients and ignored: the bridge's sector writes the draft.
     agentId: s(80).optional(),
     instruction: s(2000, 0).optional(),
     saveAsNote: z.boolean().optional(),

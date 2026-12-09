@@ -1,6 +1,7 @@
 // The desk runtime's outcomes as the workspace acts on them (desk.ts), through the real bus and routes on PGlite: a
-// handoff queues a decision, a process request starts the intake process, and a conversation's read says where it
-// stands (its sector, why auto-reply stopped, its open handoff and its latest run) to whoever may see each part.
+// handoff or a knowledge gap queues a decision, a process request starts the intake process, and a conversation's read
+// says where it stands (its sector, why auto-reply stopped, its open handoff and its latest run) to whoever may see
+// each part.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ProcessLaunchInput, ProcessLaunchPort } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -86,6 +87,17 @@ const handoffs = (world: World, cid: string) =>
         eq(decisionItems.subjectId, cid),
       ),
     );
+const gaps = (world: World, cid: string) =>
+  server.deps.db
+    .select()
+    .from(decisionItems)
+    .where(
+      and(
+        eq(decisionItems.workspaceId, world.workspaceId),
+        eq(decisionItems.kind, "knowledge_gap"),
+        eq(decisionItems.subjectId, cid),
+      ),
+    );
 const runsOf = (world: World) =>
   server.deps.db.select().from(processRuns).where(eq(processRuns.processId, world.intakeId));
 const conversation = async (world: World, who: Person, cid: string) => {
@@ -164,6 +176,58 @@ describe("desk outcomes", () => {
       await sub.handle({ ...event, id: newId("dev"), source: "routine" });
       await sub.handle({ ...event, id: newId("dev"), actor: { type: "person", id: world.admin.user.id } });
       expect(await handoffs(world, cid)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a question the FAQ does not answer queues one knowledge_gap decision in the sector per event, never twice",
+    async () => {
+      const world = await deskWorld(server, model);
+      const res = await world.post(`[[gap:Do you deliver on Sundays?]] [[reply:Let me ask ${world.tag}]]`);
+      const cid = res.body.conversationId as string;
+      await settle(server);
+      await waitFor(async () => (await gaps(world, cid)).length > 0);
+      const [item] = await gaps(world, cid);
+      const event = await eventOf(world, "desk.knowledge_gap");
+      expect(item).toMatchObject({
+        status: "pending",
+        sectorId: world.sectorId,
+        title: "Do you deliver on Sundays?",
+        subjectKind: "desk_conversation",
+        subjectId: cid,
+        payload: {
+          gap: "gap_evidence",
+          bridgeId: world.bridgeId,
+          conversationId: cid,
+          sectorId: world.sectorId,
+          eventId: event.id,
+        },
+      });
+      const listed = async (who: Person) =>
+        (await call(who, "GET", `${world.w}/decisions?status=open&kind=knowledge_gap`)).body.decisions.map(
+          (d: { id: string }) => d.id,
+        );
+      expect(await listed(world.admin)).toContain(item?.id);
+      // A member outside the sector doesn't see the sector's queue.
+      expect(await listed(world.member)).not.toContain(item?.id);
+
+      // Redelivered, the event queues nothing more, open or resolved; another gap event in the same conversation is
+      // another question, with its own item even while the first is open.
+      const sub = deskOutcomes(server.deps, recorder);
+      await sub.handle(event);
+      expect(await gaps(world, cid)).toHaveLength(1);
+      await sub.handle({ ...event, id: newId("dev") });
+      expect(await gaps(world, cid)).toHaveLength(2);
+      await server.deps.db
+        .update(decisionItems)
+        .set({ status: "resolved" })
+        .where(eq(decisionItems.id, item?.id ?? ""));
+      await sub.handle(event);
+      expect(await gaps(world, cid)).toHaveLength(2);
+      // An event the runtime didn't write does nothing.
+      await sub.handle({ ...event, id: newId("dev"), source: "routine" });
+      expect(await gaps(world, cid)).toHaveLength(2);
     },
     SERVER_TEST_MS,
   );

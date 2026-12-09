@@ -249,6 +249,8 @@ describe("WhatsApp Cloud webhooks, realtime events, internal notes & drafts", ()
         webhookSecret: whSec,
         verifyToken: verTok,
         agentId: t.agent.id,
+        // Drafts come from the bridge's sector (P4); auto-reply stays off.
+        sectorId: t.bound.sectorId,
       });
       const bridgeId: string = created.bridge.id;
       const hook = `${server.url}/api/v1/webhooks/bridges/${bridgeId}`;
@@ -907,11 +909,11 @@ describe("Round 8 regression coverage", () => {
         .where(eq(schema.externalConversations.id, advCid));
 
       const prompts: string[] = [];
-      const origComplete = server.deps.runtime.complete.bind(server.deps.runtime);
-      server.deps.runtime.complete = (async (req) => {
+      const origComplete = server.deps.runtime.completeForSector.bind(server.deps.runtime);
+      server.deps.runtime.completeForSector = (async (req) => {
         prompts.push(req.prompt);
         return origComplete(req);
-      }) as typeof server.deps.runtime.complete;
+      }) as typeof server.deps.runtime.completeForSector;
       const asked = model.requests.length;
       try {
         const draftRes = await call(t.member, "POST", `${t.w}/desk/conversations/${advCid}/draft`, {
@@ -934,7 +936,7 @@ describe("Round 8 regression coverage", () => {
         );
         await settle(server);
       } finally {
-        server.deps.runtime.complete = origComplete;
+        server.deps.runtime.completeForSector = origComplete;
       }
 
       expect(prompts).toHaveLength(1);
