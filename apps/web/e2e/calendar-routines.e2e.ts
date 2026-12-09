@@ -283,7 +283,18 @@ test.describe("the routines", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const { id: agentId } = await principalAgent(api, owner, { channelIds: [general] });
+    // An agent of the owner's: a routine's run has no requester, and the Principal Agent posts in a channel only for
+    // the person who asked it, so its `post_message` would find no #general.
+    const agent = await api.post(`${base}/agents`, {
+      data: {
+        name: "Tally",
+        handle: `tally${Date.now().toString(36)}`,
+        role: "assistant",
+        channelIds: [general],
+      },
+    });
+    expect(agent.ok()).toBe(true);
+    const agentId = ((await agent.json()) as { id: string }).id;
     const created = await api.post(`${base}/routines`, {
       data: {
         name: "Paper count",
