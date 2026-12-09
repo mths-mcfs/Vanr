@@ -254,11 +254,18 @@ describe("the three stores", () => {
 });
 
 describe("instruction versions", () => {
-  /** Lia made through the agents route, so her first version is the one the route writes. */
+  /**
+   * Lia made through the agents route, so her first version is the one the route writes. The route makes the
+   * Principal Agent only in a workspace with no active agent, so the one the workspace started with is archived first.
+   */
   async function withLia() {
     const ana = await signedIn(server, "Ana", email("ana"));
     const { workspaceId, general } = await seedWorkspace(server, ana, "Memory");
     const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
+    await server.deps.db
+      .update(schema.agents)
+      .set({ archivedAt: new Date(), isPrimary: false })
+      .where(eq(schema.agents.workspaceId, workspaceId));
     const lia = await call<{ id: string }>(ana, workspaceId, "POST", "/agents", {
       name: "Lia",
       handle: "lia",
