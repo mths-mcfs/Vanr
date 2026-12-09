@@ -35,7 +35,7 @@ async function sector(policy: { secretAllowlist?: string[] } = {}, more: Record<
 }
 async function grant(
   sectorId: string,
-  resourceKind: "agent" | "runner" | "runner_folder",
+  resourceKind: "runner" | "runner_folder",
   resourceId: string,
   mode: "read" | "use" | "write" = "use",
 ) {
@@ -45,10 +45,9 @@ async function grant(
     .values({ id, workspaceId, sectorId, resourceKind, resourceId, mode });
   return id;
 }
-/** A sector granted to agent `agt_1` and runner `rnr_1`. */
+/** A sector granted runner `rnr_1`. */
 async function granted(policy: { secretAllowlist?: string[] } = {}, more: Record<string, unknown> = {}) {
   const id = await sector(policy, more);
-  await grant(id, "agent", "agt_1");
   await grant(id, "runner", "rnr_1");
   return id;
 }
@@ -92,7 +91,6 @@ test("another workspace's, archived, paused or ungranted sector gets no scope", 
     reason: "no_runner_grant",
   });
   const revoked = await sector();
-  await grant(revoked, "agent", "agt_1");
   const g = await grant(revoked, "runner", "rnr_1");
   await opened.db
     .update(schema.sectorGrants)
@@ -101,27 +99,18 @@ test("another workspace's, archived, paused or ungranted sector gets no scope", 
   expect(await check(revoked)).toEqual({ ok: false, reason: "no_runner_grant" });
 });
 
-test("an agent the sector was not granted, or whose grant was revoked, gets no scope", async () => {
-  expect(await check(await granted(), { agentId: "agt_2" })).toEqual({ ok: false, reason: "no_agent_grant" });
-  const id = await sector();
-  await grant(id, "runner", "rnr_1");
-  const g = await grant(id, "agent", "agt_1");
-  await opened.db
-    .update(schema.sectorGrants)
-    .set({ revokedAt: new Date() })
-    .where(eq(schema.sectorGrants.id, g));
-  expect(await check(id)).toEqual({ ok: false, reason: "no_agent_grant" });
+test("no agent grant is read: the runner's grant decides, and the scope is bound to the agent that asked", async () => {
+  const id = await granted();
+  const other = await check(id, { agentId: "agt_2" });
+  expect(other.ok && other.scope.agentId).toBe("agt_2");
+  // Without the runner's grant, no agent gets a scope.
+  expect(await check(await sector(), { agentId: "agt_1" })).toEqual({ ok: false, reason: "no_runner_grant" });
 });
 
 test("a read grant runs nothing: a read runner grant gets no scope, a read folder grant is left out", async () => {
   const readRunner = await sector();
-  await grant(readRunner, "agent", "agt_1");
   await grant(readRunner, "runner", "rnr_1", "read");
   expect(await check(readRunner)).toEqual({ ok: false, reason: "no_runner_grant" });
-  const readAgent = await sector();
-  await grant(readAgent, "agent", "agt_1", "read");
-  await grant(readAgent, "runner", "rnr_1");
-  expect(await check(readAgent)).toEqual({ ok: false, reason: "no_agent_grant" });
   const folders = await granted();
   await grant(folders, "runner_folder", runnerFolderResource("rnr_1", "/srv/ledger"), "read");
   await grant(folders, "runner_folder", runnerFolderResource("rnr_1", "/srv/work"), "write");
