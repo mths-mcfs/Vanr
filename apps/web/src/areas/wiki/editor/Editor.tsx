@@ -284,6 +284,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             role: "textbox",
             "aria-multiline": "true",
             "aria-label": latest.current.label,
+            // Read, not edited: the text box says so, as its contenteditable does.
+            ...(!editable.current && { "aria-readonly": "true" }),
             spellcheck: "true",
           }),
         }));
