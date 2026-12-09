@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
 import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
-import { filterSectors, parseBudget, sectorChannels, sectorPages, toneOf } from "./shared.ts";
+import { filterSectors, iconOf, parseBudget, sectorChannels, sectorPages, toneOf } from "./shared.ts";
 
 const LIST = `/workspace/${WORKSPACE}/sectors`;
 
@@ -12,58 +12,81 @@ function setup() {
   return { server, sectors };
 }
 
-describe("the sectors hub", () => {
-  test("each active sector shows whether it runs, its kill switch and its cap", async () => {
+/** The live sectors' rows, by their names, in the order shown. */
+function rowNames(list: HTMLElement) {
+  return within(list)
+    .getAllByRole("link")
+    .map((link) => link.querySelector(".sectors__name")?.textContent);
+}
+
+describe("the sectors list", () => {
+  test("each live sector is a row with what it does, and says only when it is paused", async () => {
     const { server } = setup();
     await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    await screen.findByRole("heading", { level: 1, name: "Sectors" });
-    const print = within(await screen.findByRole("article", { name: "Print" }));
-    expect(print.getByText("Running")).toBeDefined();
-    expect(print.getByText("$200.00 a month")).toBeDefined();
-    expect(print.getByRole("link").getAttribute("href")).toBe(`${LIST}/sec_print`);
-    const support = within(screen.getByRole("article", { name: "Support" }));
-    expect(support.getAllByText("Paused").length).toBeGreaterThan(0);
-    expect(support.getByText("Refund storm")).toBeDefined();
-    expect(support.getByText("No monthly cap")).toBeDefined();
-    // An archived sector waits in its own view.
-    expect(screen.queryByRole("article", { name: "Wholesale" })).toBeNull();
+    const live = await screen.findByRole("list", { name: "Sectors" });
+    expect(rowNames(live)).toEqual(["Print", "Shipping", "Support"]);
+    const print = within(live).getByRole("link", { name: /Print/ });
+    expect(print.getAttribute("href")).toBe(`${LIST}/sec_print`);
+    expect(within(print).getByText("Print jobs for the shops")).toBeDefined();
+    expect(within(print).queryByText(/running/i)).toBeNull();
+    const support = within(live).getByRole("link", { name: /Support/ });
+    expect(within(support).getByText("paused")).toBeDefined();
+    // The list carries no budget, no reason and no count: the sector's own page has them.
+    expect(screen.queryByText(/a month/)).toBeNull();
+    expect(screen.queryByText("Refund storm")).toBeNull();
   });
 
-  test("a member sees no spend and cannot create a sector", async () => {
+  test("the archived sectors keep their history in a group of their own", async () => {
     const { server } = setup();
-    await renderApp({ path: LIST, signedInAs: "usr_tomas", server });
-    const print = within(await screen.findByRole("article", { name: "Print" }));
-    expect(print.queryByText(/a month/)).toBeNull();
+    await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    const archived = await screen.findByRole("list", { name: "Archived" });
+    expect(rowNames(archived)).toEqual(["Wholesale"]);
+    expect(within(screen.getByRole("list", { name: "Sectors" })).queryByText("Wholesale")).toBeNull();
+    expect(screen.queryByRole("tab")).toBeNull();
+  });
+
+  test("a member sees the list and cannot create a sector, not even at the form's address", async () => {
+    const { server } = setup();
+    await renderApp({ path: `${LIST}?new=1`, signedInAs: "usr_tomas", server });
+    await screen.findByRole("list", { name: "Sectors" });
     expect(screen.queryByRole("button", { name: "New sector" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Create sector" })).toBeNull();
   });
 
-  test("the search and the archived view narrow the list", async () => {
-    const { server } = setup();
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    await screen.findByRole("article", { name: "Print" });
+  test("a short list has no search; a long one narrows as the person types", async () => {
+    const { server, sectors } = setup();
+    const short = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "Sectors" });
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    short.unmount();
+
+    const [first] = sectors.sectors;
+    if (first === undefined) throw new Error("the fake has sectors");
+    for (const name of ["Billing", "Legal", "Marketing", "People"])
+      sectors.sectors.push({
+        ...first,
+        id: `sec_${name.toLowerCase()}`,
+        name,
+        slug: name.toLowerCase(),
+        description: "",
+      });
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server: server });
+    await screen.findByRole("list", { name: "Sectors" });
     await app.user.type(screen.getByRole("searchbox", { name: "Find a sector" }), "shops");
-    await waitFor(() => expect(screen.queryByRole("article", { name: "Shipping" })).toBeNull());
-    expect(screen.getByRole("article", { name: "Print" })).toBeDefined();
-    expect(screen.getByRole("article", { name: "Support" })).toBeDefined();
+    await waitFor(() =>
+      expect(rowNames(screen.getByRole("list", { name: "Sectors" }))).toEqual(["Print", "Support"]),
+    );
+    expect(screen.queryByRole("list", { name: "Archived" })).toBeNull();
     await app.user.type(screen.getByRole("searchbox", { name: "Find a sector" }), "zzz");
-    expect(
-      await screen.findByText("No sector matches. Clear the search or pick another view."),
-    ).toBeDefined();
-
-    await app.user.clear(screen.getByRole("searchbox", { name: "Find a sector" }));
-    await app.user.click(screen.getByRole("tab", { name: "Archived" }));
-    const wholesale = within(await screen.findByRole("article", { name: "Wholesale" }));
-    expect(wholesale.getByText("Archived")).toBeDefined();
-    // The server's archived list holds the live sectors too: the view keeps only the archived.
-    expect(screen.queryByRole("article", { name: "Print" })).toBeNull();
+    expect(await screen.findByText("No sector matches the search.")).toBeDefined();
   });
 
-  test("with no sectors, an admin is offered to create the first", async () => {
+  test("with no sectors, the screen says so in one sentence beside its one action", async () => {
     const { server, sectors } = setup();
     sectors.sectors = [];
     await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    expect(await screen.findByText("No sectors yet")).toBeDefined();
-    expect(screen.getAllByRole("button", { name: "New sector" }).length).toBe(2);
+    expect(await screen.findByText(/^No sectors yet\. Create one/)).toBeDefined();
+    expect(screen.getAllByRole("button", { name: "New sector" }).length).toBe(1);
   });
 
   test("a list that fails says so and tries again", async () => {
@@ -73,51 +96,52 @@ describe("the sectors hub", () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     expect(await screen.findByText("The sectors could not be loaded")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("article", { name: "Print" })).toBeDefined();
+    expect(await screen.findByRole("list", { name: "Sectors" })).toBeDefined();
   });
+});
 
-  test("creating a sector opens it", async () => {
+describe("creating a sector", () => {
+  test("the form has its own address, and creating opens the new sector", async () => {
     const { server, sectors } = setup();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "New sector" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New sector" }));
-    const create = dialog.getByRole("button", { name: "Create sector" });
+    expect(app.address()).toBe(`${LIST}?new=1`);
+    const form = within(await screen.findByRole("group", { name: "New sector" }));
+    const create = form.getByRole("button", { name: "Create sector" });
     expect(create.hasAttribute("disabled")).toBe(true);
-    await app.user.type(dialog.getByRole("textbox", { name: /Name/ }), "Finance");
-    await app.user.type(dialog.getByRole("textbox", { name: "What it is for" }), "Invoices and payments");
-    await app.user.type(dialog.getByRole("textbox", { name: "Monthly cap (USD)" }), "abc");
-    expect(dialog.getByText("Write an amount in dollars, such as 250, or leave it blank.")).toBeDefined();
+    await app.user.type(form.getByRole("textbox", { name: /Name/ }), "Finance");
+    await app.user.type(form.getByRole("textbox", { name: "What it is for" }), "Invoices and payments");
+    await app.user.type(form.getByRole("textbox", { name: "Monthly cap (USD)" }), "abc");
+    expect(form.getByText("Write an amount in dollars, such as 250, or leave it blank.")).toBeDefined();
     expect(create.hasAttribute("disabled")).toBe(true);
-    await app.user.clear(dialog.getByRole("textbox", { name: "Monthly cap (USD)" }));
-    await app.user.type(dialog.getByRole("textbox", { name: "Monthly cap (USD)" }), "150");
+    await app.user.clear(form.getByRole("textbox", { name: "Monthly cap (USD)" }));
+    await app.user.type(form.getByRole("textbox", { name: "Monthly cap (USD)" }), "150");
     await app.user.click(create);
-    expect(await screen.findByRole("heading", { level: 1, name: "Finance" })).toBeDefined();
-    expect(app.address()).toBe(`${LIST}/sec_finance`);
+    await waitFor(() => expect(app.address()).toBe(`${LIST}/sec_finance`));
     expect(sectors.sectors.find((row) => row.id === "sec_finance")).toMatchObject({
       description: "Invoices and payments",
       budgetPerMonthUsd: 150,
     });
   });
 
-  test("closing the new sector dialog puts the focus back on its button", async () => {
+  test("the form offers to ask the Principal Agent instead, and cancel goes back to the list", async () => {
     const { server } = setup();
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    const open = await screen.findByRole("button", { name: "New sector" });
-    await app.user.click(open);
-    await screen.findByRole("dialog", { name: "New sector" });
-    await app.user.keyboard("{Escape}");
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(document.activeElement).toBe(open));
+    const app = await renderApp({ path: `${LIST}?new=1`, signedInAs: "usr_ana", server });
+    await screen.findByRole("group", { name: "New sector" });
+    const ask = await screen.findByRole("link", { name: /^Talk to / });
+    expect(ask.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/agent`);
+    await app.user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("list", { name: "Sectors" })).toBeDefined();
+    expect(app.address()).toBe(LIST);
   });
 
-  test("a name another sector uses is refused in the dialog", async () => {
+  test("a name another sector uses is refused in the form", async () => {
     const { server } = setup();
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    await app.user.click(await screen.findByRole("button", { name: "New sector" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New sector" }));
-    await app.user.type(dialog.getByRole("textbox", { name: /Name/ }), "Print");
-    await app.user.click(dialog.getByRole("button", { name: "Create sector" }));
-    expect(await dialog.findByText("Another sector already uses this name. Pick another.")).toBeDefined();
+    const app = await renderApp({ path: `${LIST}?new=1`, signedInAs: "usr_ana", server });
+    const form = within(await screen.findByRole("group", { name: "New sector" }));
+    await app.user.type(form.getByRole("textbox", { name: /Name/ }), "Print");
+    await app.user.click(form.getByRole("button", { name: "Create sector" }));
+    expect(await form.findByText("Another sector already uses this name. Pick another.")).toBeDefined();
   });
 });
 
@@ -137,6 +161,18 @@ describe("what the sector screens work out", () => {
 
   test("a sector always wears the same tone", () => {
     expect(toneOf("sec_print")).toBe(toneOf("sec_print"));
+  });
+
+  test("a sector's icon comes from the words of its name, in either language", () => {
+    const icon = (name: string, slug = "") => iconOf({ name, slug });
+    expect(icon("Finance")).toBe(icon("Financeiro"));
+    expect(icon("Atendimento")).toBe(icon("Support"));
+    expect(icon("Comercial")).toBe(icon("Sales"));
+    expect(icon("Logística")).toBe(icon("Shipping"));
+    expect(icon("Finance")).not.toBe(icon("Support"));
+    // A name that says nothing known wears the sectors' own glyph.
+    expect(icon("Kiln B")).toBe(icon("Zebra"));
+    expect(icon("Kiln B")).not.toBe(icon("Finance"));
   });
 
   test("a cap is blank, or dollars from zero up to the server's ceiling", () => {
