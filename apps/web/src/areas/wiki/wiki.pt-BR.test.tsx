@@ -14,14 +14,12 @@ describe("a wiki em português", () => {
     expect(Object.entries(ptBR).filter(([, text]) => text === "")).toEqual([]);
   });
 
-  test("o índice mostra as páginas por pasta, as fixadas e as mais lidas", async () => {
+  test("o índice mostra as alteradas há pouco e todas as páginas, com a nova página como ação", async () => {
     await renderApp({ path: W, ...pt });
-    expect(await screen.findByText("4 páginas")).toBeDefined();
-    expect(await screen.findByRole("navigation", { name: "Páginas por pasta" })).toBeDefined();
-    expect(screen.getByRole("region", { name: "Fixadas" })).toBeDefined();
-    expect(
-      within(screen.getByRole("region", { name: "Mais lidas pelos agentes" })).getByText("12 leituras"),
-    ).toBeDefined();
+    const tree = await screen.findByRole("navigation", { name: "Todas as páginas" });
+    expect(within(tree).getAllByRole("link")).toHaveLength(4);
+    expect(screen.getByRole("list", { name: "Alteradas há pouco" })).toBeDefined();
+    expect(within(tree).getByRole("button", { name: /Print/ })).toBeDefined();
     expect(screen.getByRole("button", { name: "Nova página" })).toBeDefined();
   });
 
