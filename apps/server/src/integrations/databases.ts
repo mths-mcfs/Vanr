@@ -15,7 +15,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import type { SqlTarget } from "@vanr/engine/sqlconn";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { HttpError, notFound } from "../http";
@@ -33,10 +33,10 @@ import {
   relationText,
 } from "./sql-guard";
 import { type GuardedConnection, type GuardedSession, guardedQuery } from "./sql-identity";
-import { recordUsage, reserveUsage } from "./usage";
+import { recordUsage, reserveUsage, type UsagePrincipal } from "./usage";
 import { checkVersion, versionOf } from "./versions";
 
-const { dataSources, agentDatabases, agents } = schema;
+const { dataSources, agentDatabases, agents, sectorGrants, sectors } = schema;
 export type DatabaseRow = typeof dataSources.$inferSelect;
 type AgentDatabaseRow = typeof agentDatabases.$inferSelect;
 
@@ -546,6 +546,56 @@ const capped = (s: GuardedSession): GuardedSession => ({
   run: (statement) => s.run(`select * from (${statement}\n) as agent_query limit ${ROW_CAP + 1}`),
 });
 
+/** A guarded query's answer: its rows (at most `ROW_CAP`), or why it gave none. */
+export type QueryOutcome =
+  | { ok: true; fields: string[]; rows: Record<string, unknown>[]; truncated: boolean }
+  | { ok: false; error: string; quota?: true };
+
+/**
+ * One read-only query on the connection under `policy`, the day's quota spent by `who` (an agent or a sector). The
+ * guard's text check runs first and costs nothing; anything that reaches the database counts, a plan rejection or a
+ * failure too.
+ */
+export async function queryWithPolicy(
+  deps: AppDeps,
+  row: DatabaseRow,
+  policy: schema.DatabasePolicyRow,
+  statement: string,
+  who: UsagePrincipal & { workspaceId: string },
+): Promise<QueryOutcome> {
+  // What the text alone rejects never reaches the database, and doesn't count against the day's quota.
+  const checked = guardStatement(statement);
+  if ("failure" in checked) return { ok: false, error: explainFailure(checked.failure) };
+  // The quota is reserved before running: a query that the plan rejects or that fails also counts.
+  const usage = { ...who, resourceId: row.id, kind: "db_query" as const };
+  if (policy.queriesPerDay === null) await recordUsage(deps, usage);
+  else if (!(await reserveUsage(deps, { ...usage, cap: policy.queriesPerDay })))
+    return {
+      ok: false,
+      quota: true,
+      error: `Daily limit of ${policy.queriesPerDay} queries reached for ${row.label}.`,
+    };
+  const password = databaseSealer(deps).open(row.secret);
+  const outcome = await asToolError(() =>
+    guarded(deps, row, policy.timeoutSeconds * 1000, async (s) => {
+      try {
+        return await guardedQuery(capped(s), statement, policy);
+      } catch (err) {
+        // The planner's or the executor's error (a missing column, the timeout): the model can correct it.
+        return { error: outsideText(err, [password]) || "The query failed" };
+      }
+    }),
+  );
+  if ("isError" in outcome) return { ok: false, error: outcome.content };
+  if ("error" in outcome) return { ok: false, error: outcome.error };
+  if ("failure" in outcome) return { ok: false, error: explainFailure(outcome.failure) };
+  const { fields, rows } = outcome.result;
+  // Rows come as objects by column name: two columns with one name would show the last value twice.
+  if (new Set(fields).size !== fields.length)
+    return { ok: false, error: "Two result columns have the same name; give each one its own alias." };
+  return { ok: true, fields, rows: rows.slice(0, ROW_CAP), truncated: rows.length > ROW_CAP };
+}
+
 const dbQuery = define({
   name: "db_query",
   description: `Run one read-only SQL query (Postgres) on a connected database. At most ${ROW_CAP} rows come back; select only the columns you need.`,
@@ -556,47 +606,18 @@ const dbQuery = define({
   }),
   async run(ctx, input) {
     const { row, link } = await pick(ctx, input.database, "query");
-    // What the text alone rejects never reaches the database, and doesn't count against the day's quota.
-    const checked = guardStatement(input.sql);
-    if ("failure" in checked) return { content: explainFailure(checked.failure), isError: true };
-    const { deps } = ctx;
-    // The quota is reserved before running: a query that the plan rejects or that fails also counts.
-    const usage = {
+    const outcome = await queryWithPolicy(ctx.deps, row, link.policy, input.sql, {
       workspaceId: ctx.workspaceId,
       agentId: ctx.agent.id,
-      resourceId: row.id,
-      kind: "db_query" as const,
-    };
-    if (link.policy.queriesPerDay === null) await recordUsage(deps, usage);
-    else if (!(await reserveUsage(deps, { ...usage, cap: link.policy.queriesPerDay })))
-      throw new ToolInputError(
-        `Daily limit of ${link.policy.queriesPerDay} queries reached for ${row.label}.`,
-      );
-    const password = databaseSealer(deps).open(row.secret);
-    const outcome = await asToolError(() =>
-      guarded(deps, row, link.policy.timeoutSeconds * 1000, async (s) => {
-        try {
-          return await guardedQuery(capped(s), input.sql, link.policy);
-        } catch (err) {
-          // The planner's or the executor's error (a missing column, the timeout): the model can correct it.
-          return { error: outsideText(err, [password]) || "The query failed" };
-        }
-      }),
-    );
-    if ("isError" in outcome) return outcome;
-    if ("error" in outcome) return { content: outcome.error, isError: true };
-    if ("failure" in outcome) return { content: explainFailure(outcome.failure), isError: true };
-    const { fields, rows } = outcome.result;
-    // Rows come as objects by column name: two columns with one name would show the last value twice.
-    if (new Set(fields).size !== fields.length)
-      return {
-        content: "Two result columns have the same name; give each one its own alias.",
-        isError: true,
-      };
-    const shown = rows.slice(0, ROW_CAP);
-    const lines = [fields.join("\t"), ...shown.map((r) => fields.map((f) => cell(r[f])).join("\t"))];
-    const more = rows.length > ROW_CAP ? `\n[only the first ${ROW_CAP} rows]` : "";
-    return `${shown.length} row(s)\n${lines.join("\n")}${more}`;
+    });
+    if (!outcome.ok) {
+      if (outcome.quota) throw new ToolInputError(outcome.error);
+      return { content: outcome.error, isError: true };
+    }
+    const { fields, rows } = outcome;
+    const lines = [fields.join("\t"), ...rows.map((r) => fields.map((f) => cell(r[f])).join("\t"))];
+    const more = outcome.truncated ? `\n[only the first ${ROW_CAP} rows]` : "";
+    return `${rows.length} row(s)\n${lines.join("\n")}${more}`;
   },
 });
 
@@ -605,4 +626,61 @@ export const DATABASE_TOOLS: readonly ToolDef<unknown>[] = [dbTables, dbDescribe
 /** Does the agent read any database in this run (its workspace, and not turned off in its channel)? */
 export async function hasDatabases(run: DbRun): Promise<boolean> {
   return (await agentDbs(run)).length > 0;
+}
+
+// ---- A sector's own data sources (process runs, no agent) ----
+
+/** A `data_source` grant's limits: a whole `DatabasePolicyRow`, each name read as the guard compares it. */
+const sectorDatabasePolicy = databasePolicyInput.required();
+
+/** What a process step may do with a granted data source: it only reads. */
+export const SECTOR_DB_ACTIONS = [
+  "tables",
+  "query",
+] as const satisfies readonly (typeof DB_ACTIONS)[number][];
+
+export type SectorDataSource = { row: DatabaseRow; policy: schema.DatabasePolicyRow };
+
+/**
+ * The data source the sector holds a live grant of (any mode: a data source only reads), the sector active (not
+ * paused or archived), the source of the same workspace and active, with limits that parse whole. Anything else is
+ * a refusal with its reason: a grant with no limits or broken ones reads nothing.
+ */
+export async function sectorDataSource(
+  db: Db,
+  where: { workspaceId: string; sectorId: string },
+  sourceId: string,
+): Promise<SectorDataSource | { refused: string }> {
+  const [found] = await db
+    .select({ row: dataSources, policy: sectorGrants.policy })
+    .from(sectorGrants)
+    .innerJoin(
+      sectors,
+      and(eq(sectors.id, sectorGrants.sectorId), eq(sectors.workspaceId, sectorGrants.workspaceId)),
+    )
+    .innerJoin(
+      dataSources,
+      and(eq(dataSources.id, sectorGrants.resourceId), eq(dataSources.workspaceId, sectorGrants.workspaceId)),
+    )
+    .where(
+      and(
+        eq(sectorGrants.workspaceId, where.workspaceId),
+        eq(sectorGrants.sectorId, where.sectorId),
+        eq(sectorGrants.resourceKind, "data_source"),
+        eq(sectorGrants.resourceId, sourceId),
+        isNull(sectorGrants.revokedAt),
+        eq(sectors.status, "active"),
+        isNull(sectors.archivedAt),
+      ),
+    )
+    .limit(1);
+  if (!found) return { refused: "The sector holds no grant of this data source" };
+  if (found.row.status !== "active") return { refused: `${found.row.label} needs reconnecting` };
+  const policy = sectorDatabasePolicy.safeParse(found.policy);
+  if (!policy.success) return { refused: `The sector's grant of ${found.row.label} has no valid limits` };
+  const { tables, maskedColumns } = policy.data;
+  return {
+    row: found.row,
+    policy: { ...policy.data, tables: [...new Set(tables)], maskedColumns: [...new Set(maskedColumns)] },
+  };
 }

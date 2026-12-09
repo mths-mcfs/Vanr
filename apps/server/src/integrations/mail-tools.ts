@@ -13,6 +13,7 @@ import { randomId } from "@vanr/engine/ids";
 import { injectionNotice } from "@vanr/engine/injection";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
+import type { AppDeps } from "../context";
 import { queueSend } from "../outbox";
 import { linksIn } from "../runtime/preview";
 import { define, type ToolContext, type ToolDef, ToolInputError, type ToolPlan } from "../runtime/tools";
@@ -27,7 +28,7 @@ import { releaseUsage, reserveUsage } from "./usage";
 const { mailConnections, outbox } = schema;
 type MailboxRow = Awaited<ReturnType<typeof mailboxesOf>>[number];
 
-const FOLDER = z
+export const FOLDER = z
   .string()
   .min(1)
   .max(200)
@@ -138,7 +139,7 @@ function visible(policy: schema.MailPolicyRow, mail: ParsedMail, now: Date): boo
   return true;
 }
 
-async function readOne(
+export async function readOne(
   imap: ImapClient,
   policy: schema.MailPolicyRow,
   folder: string,
@@ -156,22 +157,42 @@ async function readOne(
   return { mail, flags: msg.flags };
 }
 
+export interface OutgoingMail {
+  to: string[];
+  cc: string[];
+  subject: string;
+  text: string;
+  inReplyTo?: string | null;
+  references?: string | null;
+}
+
+/** The message as it leaves the mailbox: from the policy's sender (else the account), with a fresh Message-ID. */
+export function composeMail(
+  deps: AppDeps,
+  account: MailAccountRow,
+  policy: schema.MailPolicyRow,
+  mail: OutgoingMail,
+) {
+  const from = policy.senderAddress ?? account.address;
+  const raw = buildMail({
+    from,
+    to: mail.to,
+    cc: mail.cc,
+    subject: mail.subject,
+    text: mail.text,
+    date: deps.now(),
+    messageId: `<${randomId(20)}@${from.slice(from.indexOf("@") + 1)}>`,
+    inReplyTo: mail.inReplyTo,
+    references: mail.references,
+  });
+  return { raw, envelope: { from, to: [...mail.to, ...mail.cc] } };
+}
+
 /**
  * Queues the send in the outbox (its undo window, its receipt in the conversation, the check of the mailbox
  * when it goes out). The day's quota is reserved first and comes back if the send is undone or fails.
  */
-async function send(
-  ctx: ToolContext,
-  b: Box,
-  mail: {
-    to: string[];
-    cc: string[];
-    subject: string;
-    text: string;
-    inReplyTo?: string | null;
-    references?: string | null;
-  },
-): Promise<string> {
+async function send(ctx: ToolContext, b: Box, mail: OutgoingMail): Promise<string> {
   const reserved = await reserveUsage(ctx.deps, {
     workspaceId: ctx.workspaceId,
     agentId: ctx.agent.id,
@@ -183,28 +204,11 @@ async function send(
     throw new ToolInputError(
       `Daily limit of ${b.box.policy.sendsPerDay} emails reached for ${b.account.address}.`,
     );
-  const from = b.box.policy.senderAddress ?? b.account.address;
-  const domain = from.slice(from.indexOf("@") + 1);
   try {
-    const raw = buildMail({
-      from,
-      to: mail.to,
-      cc: mail.cc,
-      subject: mail.subject,
-      text: mail.text,
-      date: ctx.deps.now(),
-      messageId: `<${randomId(20)}@${domain}>`,
-      inReplyTo: mail.inReplyTo,
-      references: mail.references,
-    });
+    const { envelope, raw } = composeMail(ctx.deps, b.account, b.box.policy, mail);
     await queueSend(ctx, {
       kind: "mail",
-      payload: {
-        accountId: b.account.id,
-        envelope: { from, to: [...mail.to, ...mail.cc] },
-        raw,
-        usageId: reserved,
-      },
+      payload: { accountId: b.account.id, envelope, raw, usageId: reserved },
       title: mail.to.join(", "),
     });
   } catch (err) {
@@ -279,6 +283,65 @@ const askedBy = (b: { mode: "ask" | "run" }): ToolPlan => (b.mode === "ask" ? { 
 
 const READ_UNTRUSTED = (what: string) => [{ flag: "A" as const, source: what }];
 
+/** The mailbox's folders the policy leaves open. */
+export async function allowedFolders(deps: AppDeps, account: MailAccountRow, policy: schema.MailPolicyRow) {
+  const folders = await withImap(deps, account, (imap) => imap.folders());
+  return folders
+    .filter((f) => policy.folders.length === 0 || policy.folders.includes(f.name))
+    .map((f) => ({ name: f.name, special: f.special }));
+}
+
+export const searchQuery = z.object({
+  folder: FOLDER.default("INBOX"),
+  from: SEARCH_TEXT.optional(),
+  subject: SEARCH_TEXT.optional(),
+  text: SEARCH_TEXT.optional(),
+  unreadOnly: z.boolean().default(false),
+  sinceDays: z.number().int().min(1).max(3650).optional(),
+  limit: z.number().int().min(1).max(30).default(10),
+});
+
+/** The newest messages that match, inside the policy (folder, senders, day window), at most `limit`. */
+export async function searchMailbox(
+  deps: AppDeps,
+  account: MailAccountRow,
+  policy: schema.MailPolicyRow,
+  input: z.infer<typeof searchQuery>,
+) {
+  folderAllowed(policy, input.folder);
+  const now = deps.now();
+  const days = [input.sinceDays, policy.lookbackDays].filter((d): d is number => typeof d === "number");
+  const query = {
+    all: true,
+    from: input.from || undefined,
+    subject: input.subject || undefined,
+    text: input.text || undefined,
+    ...(input.unreadOnly ? { seen: false } : {}),
+    ...(days.length ? { since: new Date(now.getTime() - Math.min(...days) * 86_400_000) } : {}),
+  };
+  return withImap(deps, account, async (imap) => {
+    await imap.open(input.folder, true);
+    const uids = (await imap.search(query)).slice(-200).reverse();
+    const out: { uid: number; date: string | null; from: string; subject: string; unread: boolean }[] = [];
+    for (let i = 0; i < uids.length && out.length < input.limit; i += 20) {
+      const batch = await imap.fetch(uids.slice(i, i + 20), 8_192);
+      for (const m of batch.sort((x, y) => y.uid - x.uid)) {
+        const mail = await parseMail(m.raw);
+        if (!visible(policy, mail, now)) continue;
+        out.push({
+          uid: m.uid,
+          date: mail.date ?? null,
+          from: mail.from,
+          subject: mail.subject,
+          unread: !m.flags.includes("\\Seen"),
+        });
+        if (out.length >= input.limit) break;
+      }
+    }
+    return out;
+  });
+}
+
 const mailFolders = define({
   name: "mail_folders",
   description: "List the folders of a mailbox you can use.",
@@ -286,14 +349,10 @@ const mailFolders = define({
   input: z.object({ account }),
   async run(ctx, input) {
     const b = await pick(ctx, input.account, "folders");
-    const folders = await withImap(ctx.deps, b.account, (imap) => imap.folders());
-    const allowed = b.box.policy.folders;
+    const folders = await allowedFolders(ctx.deps, b.account, b.box.policy);
     // The names come from the mail server: they count as outside content for the run's next calls.
     return {
-      content: folders
-        .filter((f) => allowed.length === 0 || allowed.includes(f.name))
-        .map((f) => `${f.name}${f.special ? ` (${f.special})` : ""}`)
-        .join("\n"),
+      content: folders.map((f) => `${f.name}${f.special ? ` (${f.special})` : ""}`).join("\n"),
       reads: READ_UNTRUSTED(`mail_folders ${input.account}`),
     };
   },
@@ -303,58 +362,35 @@ const mailSearch = define({
   name: "mail_search",
   description: "Search a mailbox. Returns uid, date, sender and subject; read one with mail_read.",
   effect: "K0",
-  input: z.object({
-    account,
-    folder: FOLDER.default("INBOX"),
-    from: SEARCH_TEXT.optional(),
-    subject: SEARCH_TEXT.optional(),
-    text: SEARCH_TEXT.optional(),
-    unreadOnly: z.boolean().default(false),
-    sinceDays: z.number().int().min(1).max(3650).optional(),
-    limit: z.number().int().min(1).max(30).default(10),
-  }),
+  input: searchQuery.extend({ account }),
   async plan(_ctx, input) {
     return { raises: READ_UNTRUSTED(`mail_search ${input.account}/${input.folder}`) };
   },
   async run(ctx, input) {
     const b = await pick(ctx, input.account, "search");
-    const { policy } = b.box;
-    folderAllowed(policy, input.folder);
-    const now = ctx.deps.now();
-    const days = [input.sinceDays, policy.lookbackDays].filter((d): d is number => typeof d === "number");
-    const query = {
-      all: true,
-      from: input.from || undefined,
-      subject: input.subject || undefined,
-      text: input.text || undefined,
-      ...(input.unreadOnly ? { seen: false } : {}),
-      ...(days.length ? { since: new Date(now.getTime() - Math.min(...days) * 86_400_000) } : {}),
-    };
-    const entries = await withImap(ctx.deps, b.account, async (imap) => {
-      await imap.open(input.folder, true);
-      const uids = (await imap.search(query)).slice(-200).reverse();
-      const out: { line: string; subject: string }[] = [];
-      for (let i = 0; i < uids.length && out.length < input.limit; i += 20) {
-        const batch = await imap.fetch(uids.slice(i, i + 20), 8_192);
-        for (const m of batch.sort((x, y) => y.uid - x.uid)) {
-          const mail = await parseMail(m.raw);
-          if (!visible(policy, mail, now)) continue;
-          const unread = m.flags.includes("\\Seen") ? "" : " [unread]";
-          out.push({
-            line: `${m.uid}\t${mail.date ?? ""}\t${mail.from}\t${mail.subject}${unread}`,
-            subject: mail.subject,
-          });
-          if (out.length >= input.limit) break;
-        }
-      }
-      return out;
-    });
+    const entries = await searchMailbox(ctx.deps, b.account, b.box.policy, input);
     if (!entries.length) return "No messages found.";
-    const text = `uid\tdate\tfrom\tsubject\n${entries.map((e) => e.line).join("\n")}`;
+    const lines = entries.map(
+      (e) => `${e.uid}\t${e.date ?? ""}\t${e.from}\t${e.subject}${e.unread ? " [unread]" : ""}`,
+    );
+    const text = `uid\tdate\tfrom\tsubject\n${lines.join("\n")}`;
     const notice = injectionNotice("email", ...entries.map((e) => e.subject));
     return notice ? `${notice}\n\n${text}` : text;
   },
 });
+
+/** A message as the reader sees it: its headers, its attachments by name, its text. */
+const messageText = (mail: ParsedMail) =>
+  [
+    `From: ${mail.from}`,
+    `To: ${mail.to.join(", ")}`,
+    ...(mail.cc.length ? [`Cc: ${mail.cc.join(", ")}`] : []),
+    `Date: ${mail.date ?? ""}`,
+    `Subject: ${mail.subject}`,
+    ...(mail.attachments.length ? [`Attachments: ${mail.attachments.join(", ")}`] : []),
+    "",
+    mail.text,
+  ].join("\n");
 
 const mailRead = define({
   name: "mail_read",
@@ -369,16 +405,7 @@ const mailRead = define({
     const { mail } = await withImap(ctx.deps, b.account, (imap) =>
       readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now()),
     );
-    const text = [
-      `From: ${mail.from}`,
-      `To: ${mail.to.join(", ")}`,
-      ...(mail.cc.length ? [`Cc: ${mail.cc.join(", ")}`] : []),
-      `Date: ${mail.date ?? ""}`,
-      `Subject: ${mail.subject}`,
-      ...(mail.attachments.length ? [`Attachments: ${mail.attachments.join(", ")}`] : []),
-      "",
-      mail.text,
-    ].join("\n");
+    const text = messageText(mail);
     const notice = injectionNotice("email", text);
     return notice ? `${notice}\n\n${text}` : text;
   },
@@ -508,7 +535,7 @@ function assertDeletable(b: Box) {
   if (modeOf(b, "delete") === "off") throw new ToolInputError(`You can't delete in ${b.account.address}.`);
 }
 
-const sendInput = z.object({
+export const sendInput = z.object({
   account,
   to: z.array(ADDRESS).min(1).max(50),
   cc: z.array(ADDRESS).max(50).default([]),
@@ -554,13 +581,18 @@ const participants = (mail: ParsedMail) => [
   ...mail.cc,
 ];
 
-async function replyTarget(ctx: ToolContext, b: Box, input: z.infer<typeof replyInput>) {
-  const { mail } = await withImap(ctx.deps, b.account, (imap) =>
-    readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now()),
+async function replyTarget(
+  deps: AppDeps,
+  account: MailAccountRow,
+  policy: schema.MailPolicyRow,
+  input: Pick<z.infer<typeof replyInput>, "folder" | "uid" | "replyAll">,
+) {
+  const { mail } = await withImap(deps, account, (imap) =>
+    readOne(imap, policy, input.folder, input.uid, deps.now()),
   );
   // The reply goes to the one unambiguous sender: a From that hides another address gets no reply.
   if (!mail.fromAddress) throw new ToolInputError("That message has no single sender to reply to.");
-  const self = b.account.address;
+  const self = account.address;
   const to = [mail.fromAddress].filter((a) => a !== self);
   if (to.length === 0)
     throw new ToolInputError("That message is from this mailbox; send a new email instead.");
@@ -576,7 +608,7 @@ const mailReply = define({
   input: replyInput,
   async plan(ctx, input) {
     const first = await pick(ctx, input.account, "reply");
-    const t = await replyTarget(ctx, first, input);
+    const t = await replyTarget(ctx.deps, first.account, first.box.policy, input);
     const b = await pick(ctx, input.account, "reply", [...t.to, ...t.cc]);
     return {
       ...(await outgoing(
@@ -590,7 +622,7 @@ const mailReply = define({
   },
   async run(ctx, input) {
     const first = await pick(ctx, input.account, "reply");
-    const t = await replyTarget(ctx, first, input);
+    const t = await replyTarget(ctx.deps, first.account, first.box.policy, input);
     const b = await pick(ctx, input.account, "reply", [...t.to, ...t.cc]);
     const references = [t.mail.references, t.mail.messageId].filter(Boolean).join(" ") || null;
     return send(ctx, b, {

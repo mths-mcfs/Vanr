@@ -23,6 +23,8 @@ export interface FakeMailServer {
   imapLines: string[];
   smtpLines: string[];
   deliver(folder: string, raw: string, date?: Date, encoding?: BufferEncoding): number;
+  /** Failures a test switches on and off: IMAP LIST answers NO; SMTP takes the data and drops the line unanswered. */
+  faults: { listFails: boolean; dropAfterData: boolean };
   stop(): void;
 }
 
@@ -132,6 +134,7 @@ export async function startFakeMail(
   const sent: FakeMailServer["sent"] = [];
   const imapLines: string[] = [];
   const smtpLines: string[] = [];
+  const faults: FakeMailServer["faults"] = { listFails: false, dropAfterData: false };
   const deliver: FakeMailServer["deliver"] = (folder, raw, date = new Date(), encoding = "utf8") => {
     const box = folders.get(folder);
     if (!box) throw new Error(`no folder ${folder}`);
@@ -187,6 +190,7 @@ export async function startFakeMail(
         return send(`${tag} OK namespace`);
       }
       if (cmd === "LIST") {
+        if (faults.listFails) return send(`${tag} NO list unavailable`);
         const pattern = unquote(args[1] ?? "");
         if (!pattern) send('* LIST (\\Noselect) "/" ""');
         for (const [name, box] of folders) {
@@ -321,6 +325,10 @@ export async function startFakeMail(
           buffer = buffer.slice(end + 5);
           inData = false;
           sent.push({ from, to, raw });
+          if (faults.dropAfterData) {
+            socket.destroy();
+            return;
+          }
           send("250 queued");
           continue;
         }
@@ -374,6 +382,7 @@ export async function startFakeMail(
     imapLines,
     smtpLines,
     deliver,
+    faults,
     stop() {
       imap.close();
       smtp.close();
