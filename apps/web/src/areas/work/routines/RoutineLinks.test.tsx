@@ -12,7 +12,15 @@ import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 import { buildRoutineGraph, type RoutineGraphLabels } from "./RoutineGraph.tsx";
 
 const ROUTINES = "/workspace/workspace_birchwood/routines";
-const card = (name: string) => within(screen.getByRole("article", { name }));
+type App = Awaited<ReturnType<typeof renderApp>>;
+const routine = (name: string) => within(screen.getByRole("region", { name }));
+
+/** Opens a routine's own view: from the list, or back from one of its sub-views (the link back bears its name). */
+async function openRoutine(app: App, name: string) {
+  if (screen.queryByRole("region", { name }) === null)
+    await app.user.click(await screen.findByRole("link", { name }));
+  return within(await screen.findByRole("region", { name }));
+}
 
 const sector = (id: string, name: string): Sector => ({
   id,
@@ -75,10 +83,10 @@ const processTarget = (processId: string): RoutineTarget => ({
   inputMapping: {},
 });
 
-async function openEditor(app: Awaited<ReturnType<typeof renderApp>>, name: string) {
-  await screen.findByRole("article", { name });
-  await app.user.click(card(name).getByRole("button", { name: "Edit" }));
-  return within(await screen.findByRole("dialog", { name: `Edit ${name}` }));
+async function openEditor(app: App, name: string) {
+  const opened = await openRoutine(app, name);
+  await app.user.click(opened.getByRole("button", { name: "Edit" }));
+  return within(await screen.findByRole("form", { name: `Edit ${name}` }));
 }
 
 function digestOf(server: FakeServer): Routine {
@@ -91,36 +99,36 @@ describe("a routine that starts a process", () => {
   test("picks a process with its sector and status, maps the run's input and moves to the process's sector", async () => {
     const server = withProcesses(newServer());
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    const dialog = await openEditor(app, "Morning digest");
-    await app.user.click(dialog.getByRole("combobox", { name: "Where it answers" }));
+    const form = await openEditor(app, "Morning digest");
+    await app.user.click(form.getByRole("combobox", { name: "Where it answers" }));
     await app.user.click(await screen.findByRole("option", { name: "Process" }));
     // An archived process isn't offered; the others say whose they are and whether they run.
     await chooseOption(
       app,
-      await dialog.findByRole("combobox", { name: "Process" }),
+      await form.findByRole("combobox", { name: "Process" }),
       "Onboarding · Operations · Running",
     );
     expect(screen.queryByRole("option", { name: /Old intake/ }) === null).toBe(true);
-    expect(dialog.getByText(/publishing moves the routine to it/)).toBeDefined();
+    expect(form.getByText(/publishing moves the routine to it/)).toBeDefined();
     // Asking first has nothing to hold in a process: it is off.
-    await app.user.click(dialog.getByText("Limits"));
+    await app.user.click(form.getByText("Limits"));
     expect(
-      dialog.getByRole("checkbox", { name: "Ask me before it writes anything" }).hasAttribute("disabled"),
+      form.getByRole("checkbox", { name: "Ask me before it writes anything" }).hasAttribute("disabled"),
     ).toBe(true);
 
-    await app.user.click(dialog.getByRole("button", { name: "Add an input field" }));
-    const field = dialog.getByRole("textbox", { name: "Input field" });
+    await app.user.click(form.getByRole("button", { name: "Add an input field" }));
+    const field = form.getByRole("textbox", { name: "Input field" });
     await app.user.type(field, "9row");
-    expect(dialog.getByText("Start with a letter or _, then letters, digits or _.")).toBeDefined();
-    expect(dialog.getByRole("button", { name: "Publish" }).hasAttribute("disabled")).toBe(true);
+    expect(form.getByText("Start with a letter or _, then letters, digits or _.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Publish" }).hasAttribute("disabled")).toBe(true);
     await app.user.clear(field);
     await app.user.type(field, "rowId");
-    const path = dialog.getByRole("textbox", { name: "Read from" });
+    const path = form.getByRole("textbox", { name: "Read from" });
     // The example is the path a Base's row event really carries its row in.
     expect(path.getAttribute("placeholder")).toBe("event.subjectId");
-    expect(dialog.getByText(/like event\.subjectId/)).toBeDefined();
+    expect(form.getByText(/like event\.subjectId/)).toBeDefined();
     await app.user.type(path, "event.subjectId");
-    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    await app.user.click(form.getByRole("button", { name: "Publish" }));
 
     expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "updateRoutine");
@@ -131,36 +139,36 @@ describe("a routine that starts a process", () => {
     });
     expect(sent?.params.sectorId).toBe("sec_ops");
     expect(sent?.params.policy).toMatchObject({ review: false });
-    expect(await card("Morning digest").findByText("Starts the process Onboarding")).toBeDefined();
+    expect(await routine("Morning digest").findByText(/Starts the process Onboarding\.$/)).toBeDefined();
   });
 
   test("a draft keeps the routine's sector: only publishing moves it", async () => {
     const server = withProcesses(newServer());
     digestOf(server).sectorId = "sec_sales";
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    const dialog = await openEditor(app, "Morning digest");
-    await app.user.click(dialog.getByRole("combobox", { name: "Where it answers" }));
+    const form = await openEditor(app, "Morning digest");
+    await app.user.click(form.getByRole("combobox", { name: "Where it answers" }));
     await app.user.click(await screen.findByRole("option", { name: "Process" }));
-    const process = await dialog.findByRole("combobox", { name: "Process" });
+    const process = await form.findByRole("combobox", { name: "Process" });
     // Another sector's process: the server checks a draft against the routine's sector, so only publishing can.
     await chooseOption(app, process, "Onboarding · Operations · Running");
-    expect(dialog.getByText(/a draft can't/)).toBeDefined();
-    expect(dialog.getByRole("button", { name: "Save draft" }).hasAttribute("disabled")).toBe(true);
+    expect(form.getByText(/a draft can't/)).toBeDefined();
+    expect(form.getByRole("button", { name: "Save draft" }).hasAttribute("disabled")).toBe(true);
     // The routine's own sector's process saves as a draft, with no sector in it.
     await chooseOption(app, process, "Refunds · Sales · Paused");
     // A paused process skips the routine's fires: they aren't kept for later.
     expect(
-      dialog.getByText(/each fire of the routine is skipped while it is, not kept for later/),
+      form.getByText(/each fire of the routine is skipped while it is, not kept for later/),
     ).toBeDefined();
-    expect(dialog.queryByText(/a draft can't/) === null).toBe(true);
-    await app.user.click(dialog.getByRole("button", { name: "Save draft" }));
+    expect(form.queryByText(/a draft can't/) === null).toBe(true);
+    await app.user.click(form.getByRole("button", { name: "Save draft" }));
     expect(await screen.findByText("Draft of Morning digest saved")).toBeDefined();
     const saved = app.server.calls.find((call) => call.method === "saveRoutineDraft");
     expect(saved?.params.target).toEqual({ kind: "process", processId: "prc_refund", inputMapping: {} });
     expect("sectorId" in (saved?.params ?? {})).toBe(false);
   });
 
-  test("an existing process target opens with its mapping, and the details name what it is linked to", async () => {
+  test("an existing process target opens with its mapping, and its steps name what it is linked to", async () => {
     const server = withProcesses(newServer());
     const digest = digestOf(server);
     digest.sectorId = "sec_ops";
@@ -170,22 +178,20 @@ describe("a routine that starts a process", () => {
       inputMapping: { rowId: "event.subjectId" },
     };
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    await screen.findByRole("article", { name: "Morning digest" });
-    expect(await card("Morning digest").findByText("Starts the process Onboarding")).toBeDefined();
-    await app.user.click(card("Morning digest").getByRole("button", { name: "Details of Morning digest" }));
-    const linked = within(await screen.findByRole("region", { name: "What it's linked to" }));
+    const opened = await openRoutine(app, "Morning digest");
+    expect(await opened.findByText(/Starts the process Onboarding\.$/)).toBeDefined();
+    const linked = within(opened.getByRole("group", { name: "Steps" }));
     expect(await linked.findByText("Onboarding")).toBeDefined();
     expect(linked.getByText("Operations")).toBeDefined();
     expect(linked.getByText("Running")).toBeDefined();
-    expect(linked.getByText("rowId")).toBeDefined();
-    expect(linked.getByText("event.subjectId")).toBeDefined();
+    expect(linked.getByText("rowId ← event.subjectId")).toBeDefined();
 
-    const dialog = await openEditor(app, "Morning digest");
-    expect((dialog.getByRole("textbox", { name: "Input field" }) as HTMLInputElement).value).toBe("rowId");
+    const form = await openEditor(app, "Morning digest");
+    expect((form.getByRole("textbox", { name: "Input field" }) as HTMLInputElement).value).toBe("rowId");
     // Same sector as the routine: nothing says it moves, and publishing doesn't send one.
-    expect(dialog.queryByText(/publishing moves the routine to it/) === null).toBe(true);
-    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
-    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(form.queryByText(/publishing moves the routine to it/) === null).toBe(true);
+    await app.user.type(form.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(form.getByRole("button", { name: "Publish" }));
     expect(await screen.findByText("Morning digest! published as version 2")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "updateRoutine");
     expect(sent?.params.target).toEqual(digest.target);
@@ -201,10 +207,10 @@ describe("who a routine's process is offered to", () => {
     ]);
     digestOf(server).createdBy = "usr_iris";
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_iris", server });
-    const dialog = await openEditor(app, "Morning digest");
-    await app.user.click(dialog.getByRole("combobox", { name: "Where it answers" }));
+    const form = await openEditor(app, "Morning digest");
+    await app.user.click(form.getByRole("combobox", { name: "Where it answers" }));
     await app.user.click(await screen.findByRole("option", { name: "Process" }));
-    await app.user.click(await dialog.findByRole("combobox", { name: "Process" }));
+    await app.user.click(await form.findByRole("combobox", { name: "Process" }));
     await waitFor(async () =>
       expect((await screen.findAllByRole("option")).map((option) => option.textContent)).toEqual([
         "Refunds · Sales · Paused",
@@ -218,10 +224,10 @@ describe("who a routine's process is offered to", () => {
     ]);
     digestOf(server).createdBy = "usr_iris";
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_iris", server });
-    const dialog = await openEditor(app, "Morning digest");
-    await app.user.click(dialog.getByRole("combobox", { name: "Where it answers" }));
+    const form = await openEditor(app, "Morning digest");
+    await app.user.click(form.getByRole("combobox", { name: "Where it answers" }));
     await app.user.click(await screen.findByRole("option", { name: "Process" }));
-    expect(await dialog.findByText(/No process of a sector you lead/)).toBeDefined();
+    expect(await form.findByText(/No process of a sector you lead/)).toBeDefined();
   });
 });
 
@@ -253,19 +259,17 @@ describe("a kept draft and the routine's sector", () => {
     digest.target = processTarget("prc_refund");
     digest.sectorId = "sec_sales";
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    const dialog = await openEditor(app, "Morning digest");
+    const form = await openEditor(app, "Morning digest");
     await waitFor(() =>
-      expect((dialog.getByRole("button", { name: "Keep my draft" }) as HTMLButtonElement).disabled).toBe(
-        false,
-      ),
+      expect((form.getByRole("button", { name: "Keep my draft" }) as HTMLButtonElement).disabled).toBe(false),
     );
-    await app.user.click(dialog.getByRole("button", { name: "Keep my draft" }));
+    await app.user.click(form.getByRole("button", { name: "Keep my draft" }));
     // The target the draft didn't change becomes Refunds again: nothing moves, and a draft may be saved.
     await waitFor(() =>
-      expect((dialog.getByRole("button", { name: "Save draft" }) as HTMLButtonElement).disabled).toBe(false),
+      expect((form.getByRole("button", { name: "Save draft" }) as HTMLButtonElement).disabled).toBe(false),
     );
-    expect(dialog.queryByText(/publishing moves the routine to it/) === null).toBe(true);
-    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(form.queryByText(/publishing moves the routine to it/) === null).toBe(true);
+    await app.user.click(form.getByRole("button", { name: "Publish" }));
     expect(await screen.findByText("My name published as version 3")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "updateRoutine");
     expect("sectorId" in (sent?.params ?? {})).toBe(false);
@@ -275,9 +279,9 @@ describe("a kept draft and the routine's sector", () => {
 describe("a routine that waits for a domain event", () => {
   test("picks an event from the list or types one in, with a filter", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    const dialog = await openEditor(app, "Morning digest");
-    await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
-    const second = within(dialog.getAllByRole("listitem")[1] as HTMLElement);
+    const form = await openEditor(app, "Morning digest");
+    await app.user.click(form.getByRole("button", { name: "Add a trigger" }));
+    const second = within(form.getAllByRole("listitem")[1] as HTMLElement);
     await app.user.click(second.getByRole("combobox", { name: "Runs" }));
     await app.user.click(
       await screen.findByRole("option", { name: "When something changes in the workspace" }),
@@ -298,8 +302,8 @@ describe("a routine that waits for a domain event", () => {
     expect(second.queryByRole("combobox", { name: "Only when done by" }) === null).toBe(true);
     await chooseOption(app, second.getByRole("combobox", { name: "What changes" }), "a process run fails");
 
-    await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
-    const third = within(dialog.getAllByRole("listitem")[2] as HTMLElement);
+    await app.user.click(form.getByRole("button", { name: "Add a trigger" }));
+    const third = within(form.getAllByRole("listitem")[2] as HTMLElement);
     await app.user.click(third.getByRole("combobox", { name: "Runs" }));
     await app.user.click(
       await screen.findByRole("option", { name: "When something changes in the workspace" }),
@@ -312,7 +316,7 @@ describe("a routine that waits for a domain event", () => {
     const type = third.getByRole("textbox", { name: "Event name" });
     await app.user.type(type, "Invoice Paid");
     expect(third.getByText(/Write it as area.what_happened/)).toBeDefined();
-    expect(dialog.getByRole("button", { name: "Publish" }).hasAttribute("disabled")).toBe(true);
+    expect(form.getByRole("button", { name: "Publish" }).hasAttribute("disabled")).toBe(true);
     await app.user.clear(type);
     await app.user.type(type, "invoice.paid");
     // An event typed in may carry any of them.
@@ -321,7 +325,7 @@ describe("a routine that waits for a domain event", () => {
       "refund",
     );
 
-    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    await app.user.click(form.getByRole("button", { name: "Publish" }));
     expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "updateRoutine");
     expect((sent?.params.triggers as unknown[] | undefined)?.slice(1)).toEqual([
@@ -329,17 +333,17 @@ describe("a routine that waits for a domain event", () => {
       { kind: "event", event: "invoice.paid", filter: { match: "refund" } },
     ]);
     expect(
-      await card("Morning digest").findByText(
-        "Every day at 09:00; When a process run fails; When invoice.paid happens, filtered",
+      await routine("Morning digest").findByText(
+        /^Every day at 09:00; When a process run fails; When invoice\.paid happens, filtered\./,
       ),
     ).toBeDefined();
   });
 
   test("a listed event typed in by its name gets the same filters as picked from the list", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    const dialog = await openEditor(app, "Morning digest");
-    await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
-    const second = within(dialog.getAllByRole("listitem")[1] as HTMLElement);
+    const form = await openEditor(app, "Morning digest");
+    await app.user.click(form.getByRole("button", { name: "Add a trigger" }));
+    const second = within(form.getAllByRole("listitem")[1] as HTMLElement);
     await app.user.click(second.getByRole("combobox", { name: "Runs" }));
     await app.user.click(
       await screen.findByRole("option", { name: "When something changes in the workspace" }),
@@ -362,7 +366,7 @@ describe("a routine that waits for a domain event", () => {
     expect(second.queryByRole("textbox", { name: "Only with one of the labels" }) === null).toBe(true);
     expect(second.getByRole("combobox", { name: "Only when done by" })).toBeDefined();
 
-    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    await app.user.click(form.getByRole("button", { name: "Publish" }));
     expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "updateRoutine");
     expect((sent?.params.triggers as unknown[] | undefined)?.slice(1)).toEqual([
@@ -372,9 +376,9 @@ describe("a routine that waits for a domain event", () => {
 
   test("typing a custom event name that extends process.run_failed keeps its entered match filter", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    const dialog = await openEditor(app, "Morning digest");
-    await app.user.click(dialog.getByRole("button", { name: "Add a trigger" }));
-    const second = within(dialog.getAllByRole("listitem")[1] as HTMLElement);
+    const form = await openEditor(app, "Morning digest");
+    await app.user.click(form.getByRole("button", { name: "Add a trigger" }));
+    const second = within(form.getAllByRole("listitem")[1] as HTMLElement);
     await app.user.click(second.getByRole("combobox", { name: "Runs" }));
     await app.user.click(
       await screen.findByRole("option", { name: "When something changes in the workspace" }),
@@ -397,7 +401,7 @@ describe("a routine that waits for a domain event", () => {
     }) as HTMLInputElement;
     expect(matchInput.value).toBe("refund");
 
-    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    await app.user.click(form.getByRole("button", { name: "Publish" }));
     expect(await screen.findByText("Morning digest published as version 2")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "updateRoutine");
     expect((sent?.params.triggers as unknown[] | undefined)?.slice(1)).toEqual([
@@ -405,30 +409,27 @@ describe("a routine that waits for a domain event", () => {
     ]);
   });
 
-  test("a saved domain event opens as one, and the details list it with its filter", async () => {
+  test("a saved domain event opens as one, and its schedule lists it with its filter", async () => {
     const server = newServer();
     const digest = digestOf(server);
     const trigger = { kind: "event" as const, event: "base.row_created", filter: { labels: ["vip"] } };
     digest.triggers = [trigger];
     digest.trigger = trigger;
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    await screen.findByRole("article", { name: "Morning digest" });
-    expect(await card("Morning digest").findByText("When a row is added to a Base, filtered")).toBeDefined();
-    await app.user.click(card("Morning digest").getByRole("button", { name: "Details of Morning digest" }));
-    const linked = within(await screen.findByRole("region", { name: "What it's linked to" }));
-    expect(linked.getByText("Workspace events it waits for")).toBeDefined();
-    expect(linked.getByText("base.row_created")).toBeDefined();
-    expect(linked.getByText("vip")).toBeDefined();
+    const opened = await openRoutine(app, "Morning digest");
+    expect(opened.getByText(/^When a row is added to a Base, filtered\./)).toBeDefined();
+    const linked = within(opened.getByRole("group", { name: "Schedule and trigger" }));
+    expect(linked.getByText("When something changes in the workspace")).toBeDefined();
+    expect(linked.getByText("When a row is added to a Base")).toBeDefined();
+    expect(linked.getByText("base.row_created · vip")).toBeDefined();
 
-    const dialog = await openEditor(app, "Morning digest");
-    expect(dialog.getByRole("combobox", { name: "Runs" }).textContent).toBe(
+    const form = await openEditor(app, "Morning digest");
+    expect(form.getByRole("combobox", { name: "Runs" }).textContent).toBe(
       "When something changes in the workspace",
     );
-    expect(dialog.getByRole("combobox", { name: "What changes" }).textContent).toBe(
-      "a row is added to a Base",
-    );
-    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "!");
-    await app.user.click(dialog.getByRole("button", { name: "Publish" }));
+    expect(form.getByRole("combobox", { name: "What changes" }).textContent).toBe("a row is added to a Base");
+    await app.user.type(form.getByRole("textbox", { name: "Name" }), "!");
+    await app.user.click(form.getByRole("button", { name: "Publish" }));
     await waitFor(() => expect(app.server.calls.some((call) => call.method === "updateRoutine")).toBe(true));
     expect(app.server.calls.find((call) => call.method === "updateRoutine")?.params.triggers).toEqual([
       trigger,

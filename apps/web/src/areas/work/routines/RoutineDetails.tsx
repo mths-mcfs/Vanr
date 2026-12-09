@@ -1,474 +1,481 @@
-// What opens under a routine: the process it starts and the domain events it waits for, what it costs, its last
-// ten runs (read every 3 seconds while one is going)
-// with a way into the conversation each happened in, what a test would have done and a replay of a real one,
-// its versions with a way back to an older one, and, for a webhook, its address and its secret, shown once
-// when it is made.
+// One routine: who it is (its sector's tile, its name, when it runs and where it answers, the switch), what it
+// costs, its draft and its versions, then its schedule and triggers (with a webhook's address and secret), its
+// steps (the instruction, or the process it starts with the run's input), and its last runs. Its editor, its
+// test, its graph, its versions and each run open as sub-views of the same address.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Routine, RoutineRun, RoutineRunStatus, RoutineVersion } from "@vanr/contract";
-import { Button, Chip, ConfirmDialog, Dialog, DialogContent, type WorkStatus } from "@vanr/ui";
-import { lazy, type ReactNode, Suspense, useRef, useState } from "react";
-import { AppLink } from "../../../app/navigation.tsx";
-import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
-import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { type Actors, useOutcome, useSeesUsage } from "../issues/shared.tsx";
-import { PartError, PartLoading, Standing } from "../parts.tsx";
+import type { Channel, Routine, RoutineTrigger } from "@vanr/contract";
+import {
+  Button,
+  ConfirmDialog,
+  Dialog,
+  DialogContent,
+  Group,
+  GroupActions,
+  IdentityRow,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
+  Row,
+  Screen,
+  Tile,
+} from "@vanr/ui";
+import { Ellipsis, Repeat } from "lucide-react";
+import { lazy, Suspense, useRef, useState } from "react";
+import { useLocale, useMessages } from "../../../i18n/react.tsx";
+import { toneOf } from "../../sectors/shared.ts";
+import { type Actors, useConfigures, useMyId, useOutcome, useSeesUsage } from "../issues/shared.tsx";
+import { PartLoading } from "../parts.tsx";
 import { onDomainEvent, startsProcess, useRoutineProcesses } from "./processes.ts";
-import { useTriggerText } from "./words.ts";
+import { RoutineEditor } from "./RoutineEditor.tsx";
+import { RecentRuns, RunView } from "./RoutineRuns.tsx";
+import { RoutineTest } from "./RoutineTest.tsx";
+import { RoutineVersions } from "./RoutineVersions.tsx";
+import { BackLink, LIST, type RoutineAddress, RoutineSwitch, routineLink, useRoutineGo } from "./shared.tsx";
+import { useTargetText, useTriggersText, useTriggerText } from "./words.ts";
 
 const RoutineGraph = lazy(() => import("./RoutineGraph.tsx"));
 
-const RUNS_SHOWN = 10;
-const RUNS_REFRESH_MS = 3_000;
-const RUN_BADGE: Partial<Record<RoutineRunStatus, WorkStatus>> = {
-  running: "running",
-  ok: "done",
-  silent: "done",
-  failed: "failed",
-  skipped: "paused",
-};
-const unfinished = (run: RoutineRun) =>
-  run.status === "pending" || run.status === "queued" || run.status === "running";
-
-export function RoutineDetails({
+/** A routine at one of its views: its details, or the editor, test, graph, versions or run the address names. */
+export function RoutinePage({
   workspaceId,
   routine,
-  mayEdit,
+  address,
   actors,
+  channels,
 }: {
   workspaceId: string;
   routine: Routine;
-  mayEdit: boolean;
+  address: RoutineAddress;
   actors: Actors;
+  channels: Channel[];
 }) {
-  const t = useMessages("work");
-  const [view, setView] = useState<"list" | "graph">("list");
-  // What a routine costs is usage: shown only to whoever may see the workspace's usage.
-  const seesUsage = useSeesUsage(workspaceId);
-  return (
-    <div className="work-routine__details">
-      <div className="work-routine__view">
-        <fieldset className="work-choice" aria-label={t("view.mode")}>
-          <button
-            type="button"
-            className="work-choice__option"
-            aria-pressed={view === "list"}
-            onClick={() => setView("list")}
-          >
-            {t("view.list")}
-          </button>
-          <button
-            type="button"
-            className="work-choice__option"
-            aria-pressed={view === "graph"}
-            onClick={() => setView("graph")}
-          >
-            {t("view.graph")}
-          </button>
-        </fieldset>
-      </div>
-      {view === "graph" && (
+  const shell = useMessages("shell");
+  const me = useMyId();
+  const configures = useConfigures(workspaceId);
+  const go = useRoutineGo(workspaceId);
+  const mayEdit = routine.createdBy === me || configures;
+  const home = { routine: routine.id };
+  const back = <BackLink workspaceId={workspaceId} to={home} label={routine.name} />;
+  const done = () => go(home, { replace: true });
+
+  if (address.run !== undefined)
+    return (
+      <Screen width="narrow">
+        {back}
+        <RunView workspaceId={workspaceId} routine={routine} runId={address.run} mayEdit={mayEdit} />
+      </Screen>
+    );
+  if (address.view === "edit" && mayEdit)
+    return (
+      <Screen width="narrow">
+        {back}
+        <RoutineEditor
+          workspaceId={workspaceId}
+          actors={actors}
+          channels={channels}
+          routine={routine}
+          onClose={done}
+        />
+      </Screen>
+    );
+  if (address.view === "test" && mayEdit)
+    return (
+      <Screen width="narrow">
+        {back}
+        <RoutineTest workspaceId={workspaceId} routine={routine} onClose={done} />
+      </Screen>
+    );
+  if (address.view === "graph")
+    return (
+      <Screen width="wide">
+        {back}
         <Suspense fallback={<PartLoading />}>
           <RoutineGraph workspaceId={workspaceId} routine={routine} actors={actors} />
         </Suspense>
-      )}
-      <div className="work-routine__list" hidden={view === "graph"}>
-        <section className="work-section" aria-label={t("recur.instruction")}>
-          <h3 className="work-subhead">{t("recur.instruction")}</h3>
-          <p className="work-routine__full">{routine.prompt}</p>
-        </section>
-        <Linked workspaceId={workspaceId} routine={routine} actors={actors} />
-        {seesUsage && <Cost workspaceId={workspaceId} routineId={routine.id} />}
-        <Runs workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
-        <Versions workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
-        {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
-          <Webhook workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
-        )}
-      </div>
-    </div>
-  );
-}
-
-/** The process the routine starts, with its sector and the run's input, and the domain events that fire it. */
-function Linked({ workspaceId, routine, actors }: { workspaceId: string; routine: Routine; actors: Actors }) {
-  const t = useMessages("work");
-  const triggerText = useTriggerText();
-  const target = routine.target;
-  const processes = useRoutineProcesses(workspaceId, startsProcess(target));
-  const events = routine.triggers.filter(onDomainEvent);
-  if (!startsProcess(target) && events.length === 0) return null;
-  const process = startsProcess(target) ? processes.process(target.processId) : undefined;
-  const inputs = startsProcess(target) ? Object.entries(target.inputMapping) : [];
+      </Screen>
+    );
+  if (address.view === "versions")
+    return (
+      <Screen width="narrow">
+        {back}
+        <RoutineVersions workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
+      </Screen>
+    );
   return (
-    <section className="work-section work-linked" aria-label={t("recur.linked")}>
-      <h3 className="work-subhead">{t("recur.linked")}</h3>
-      {startsProcess(target) && (
-        <dl className="work-facts">
-          <dt>{t("recur.linked.process")}</dt>
-          <dd>{process?.name ?? (processes.settled ? t("recur.process.hidden") : "…")}</dd>
-          {process !== undefined && (
-            <>
-              <dt>{t("recur.linked.sector")}</dt>
-              <dd>{processes.sectorName(process.sectorId) ?? t("recur.process.sectorHidden")}</dd>
-              <dt>{t("recur.linked.status")}</dt>
-              <dd>
-                <Chip>{t(`recur.process.status.${process.status}`)}</Chip>
-              </dd>
-            </>
-          )}
-          <dt>{t("recur.linked.input")}</dt>
-          <dd>
-            {inputs.length === 0 ? (
-              t("recur.linked.noInput")
-            ) : (
-              <ul className="work-linked__list">
-                {inputs.map(([field, path]) => (
-                  <li key={field}>
-                    <code>{field}</code> ← <code>{path}</code>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </dd>
-        </dl>
-      )}
-      {events.length > 0 && (
-        <>
-          <h4 className="work-linked__head">{t("recur.linked.events")}</h4>
-          <ul className="work-linked__list">
-            {events.map((trigger) => (
-              <li key={JSON.stringify(trigger)}>
-                {triggerText(trigger)} <code>{trigger.event}</code>
-                {trigger.filter !== undefined && (
-                  <span className="page__muted">
-                    {" "}
-                    {[
-                      ...(trigger.filter.authors ?? []).map((each) => {
-                        const [type, id = ""] = each.split(":");
-                        return actors.name({ type: type === "agent" ? "agent" : "person", id });
-                      }),
-                      ...(trigger.filter.labels ?? []),
-                      ...(trigger.filter.match === undefined ? [] : [`/${trigger.filter.match}/`]),
-                    ].join(" · ")}
-                  </span>
-                )}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </section>
-  );
-}
-
-function Cost({ workspaceId, routineId }: { workspaceId: string; routineId: string }) {
-  const t = useMessages("work");
-  const { locale } = useLocale();
-  const estimate = useApiQuery("estimateRoutine", { workspaceId, routineId });
-  const usd = new Intl.NumberFormat(locale, { style: "currency", currency: "USD", maximumFractionDigits: 2 });
-  let body: ReactNode;
-  if (estimate.isPending) body = <PartLoading />;
-  else if (estimate.isError && estimate.data === undefined)
-    body = (
-      <PartError
-        title={t("recur.cost.failed")}
-        error={estimate.error}
-        onRetry={() => void estimate.refetch()}
+    <Screen width="narrow" role="region" aria-label={routine.name}>
+      <BackLink workspaceId={workspaceId} to={LIST} label={shell("route.routines")} />
+      <Identity
+        workspaceId={workspaceId}
+        routine={routine}
+        mayEdit={mayEdit}
+        actors={actors}
+        channels={channels}
       />
-    );
-  else {
-    const { upToUsd, recent } = estimate.data;
-    const parts = [
-      ...(upToUsd === null ? [] : [t("recur.cost.upTo", { value: usd.format(upToUsd) })]),
-      ...(recent === null || recent.runs === 0
-        ? []
-        : [
-            t("recur.cost.recent", {
-              count: recent.runs,
-              avg: usd.format(recent.avgUsd),
-              max: usd.format(recent.maxUsd),
-            }),
-          ]),
-    ];
-    body = <p>{parts.length === 0 ? t("recur.cost.unknown") : parts.join(" ")}</p>;
-  }
-  return (
-    <section className="work-section" aria-label={t("recur.cost")}>
-      <h3 className="work-subhead">{t("recur.cost")}</h3>
-      {body}
-    </section>
+      <Schedule workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} actors={actors} />
+      <Steps workspaceId={workspaceId} routine={routine} channels={channels} />
+      <RecentRuns workspaceId={workspaceId} routine={routine} />
+    </Screen>
   );
 }
 
-function Runs({
-  workspaceId,
-  routine,
-  mayEdit,
-}: {
-  workspaceId: string;
-  routine: Routine;
-  mayEdit: boolean;
-}) {
-  const t = useMessages("work");
-  const { locale } = useLocale();
-  const runs = useApiQuery(
-    "listRoutineRuns",
-    { workspaceId, routineId: routine.id },
-    {
-      refetchInterval: (query) =>
-        routine.running || (query.state.data ?? []).some(unfinished) ? RUNS_REFRESH_MS : false,
-    },
-  );
-  const when = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
-  const lookup = useLookup("work");
-  // The server's key read in the person's language; its own words when the key isn't one known here.
-  const summaryOf = (run: RoutineRun) =>
-    (run.summaryKey === null
-      ? undefined
-      : lookup(`summary.${run.summaryKey}`, run.summaryVars ?? undefined)) ??
-    run.summary ??
-    "";
-  let body: ReactNode;
-  if (runs.isPending) body = <PartLoading />;
-  else if (runs.isError && runs.data === undefined)
-    body = (
-      <PartError title={t("recur.runs.failed")} error={runs.error} onRetry={() => void runs.refetch()} />
-    );
-  else if (runs.data.length === 0) body = <p className="page__muted">{t("recur.runs.none")}</p>;
-  else {
-    body = (
-      <ol className="work-runs" aria-label={t("recur.runs")}>
-        {runs.data.slice(0, RUNS_SHOWN).map((run) => {
-          const late =
-            run.scheduledFor !== null && run.startedAt !== null
-              ? Math.round((Date.parse(run.startedAt) - Date.parse(run.scheduledFor)) / 60_000)
-              : 0;
-          return (
-            <li key={run.id} className={`work-run work-run--${run.status}`}>
-              <Standing badge={RUN_BADGE[run.status]} label={t(`recur.status.${run.status}`)} />
-              <time dateTime={run.at}>{when.format(new Date(run.at))}</time>
-              {run.trigger !== null && <span className="page__muted">{t(`recur.via.${run.trigger}`)}</span>}
-              {run.version !== null && (
-                <span className="page__muted">{t("recur.run.version", { n: run.version })}</span>
-              )}
-              {run.attempt > 1 && (
-                <span className="page__muted">{t("recur.run.attempt", { count: run.attempt })}</span>
-              )}
-              {late >= 2 && <span className="page__muted">{t("recur.run.late", { minutes: late })}</span>}
-              {run.status === "queued" && run.notBefore !== null && (
-                <span className="page__muted">
-                  {t("recur.run.queued", { when: when.format(new Date(run.notBefore)) })}
-                </span>
-              )}
-              {summaryOf(run) !== "" && <p className="work-run__summary">{summaryOf(run)}</p>}
-              {run.wouldDo !== null && run.wouldDo.length > 0 && (
-                <div className="work-run__would">
-                  <h4 className="work-run__would-head">{t("recur.run.wouldDo")}</h4>
-                  <ul>
-                    {run.wouldDo.map((each, index) => (
-                      // The same tool may be recorded twice in a run: its place keeps the two apart.
-                      // biome-ignore lint/suspicious/noArrayIndexKey: the list is fixed once the run ends
-                      <li key={index}>
-                        {each.title}{" "}
-                        <span className="page__muted">{t(`recur.run.decision.${each.decision}`)}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {run.channelId !== null &&
-                (run.threadId !== null ? (
-                  <AppLink
-                    className="app-link"
-                    route="thread"
-                    params={{ workspaceId, threadId: run.threadId }}
-                  >
-                    {t("recur.run.session")}
-                  </AppLink>
-                ) : (
-                  <AppLink
-                    className="app-link"
-                    route="channel"
-                    params={{ workspaceId, channelId: run.channelId }}
-                  >
-                    {t("recur.run.session")}
-                  </AppLink>
-                ))}
-              {mayEdit && run.trigger !== "test" && !unfinished(run) && (
-                <Replay workspaceId={workspaceId} routine={routine} run={run} />
-              )}
-            </li>
-          );
-        })}
-      </ol>
-    );
-  }
-  return (
-    <section className="work-section" aria-label={t("recur.runs")}>
-      <h3 className="work-subhead">{t("recur.runs")}</h3>
-      {body}
-    </section>
-  );
-}
-
-function Replay({ workspaceId, routine, run }: { workspaceId: string; routine: Routine; run: RoutineRun }) {
-  const t = useMessages("work");
-  const outcome = useOutcome();
-  // One key per intent: a repeated click replays once; only a replay that started ends the intent.
-  const intent = useRef<string | null>(null);
-  const replay = useApiMutation("replayRoutineRun", {
-    invalidates: () => [
-      { method: "listRoutines" as const, args: { workspaceId } },
-      { method: "listRoutineRuns" as const, args: { workspaceId, routineId: routine.id } },
-    ],
-    onError: (error) => outcome.failed(error),
-  });
-  return (
-    <Button
-      size="sm"
-      variant="ghost"
-      loading={replay.isPending}
-      onClick={() => {
-        intent.current ??= crypto.randomUUID();
-        replay.mutate(
-          { workspaceId, routineId: routine.id, runId: run.id, body: { key: intent.current } },
-          {
-            onSuccess: () => {
-              intent.current = null;
-              outcome.done(t("recur.run.replayed", { name: routine.name }));
-            },
-          },
-        );
-      }}
-    >
-      {t("recur.run.replay")}
-    </Button>
-  );
-}
-
-function Versions({
+/** The routine's first group: who it is, its switch, its draft, cost and versions, and what can be done with it. */
+function Identity({
   workspaceId,
   routine,
   mayEdit,
   actors,
+  channels,
 }: {
   workspaceId: string;
   routine: Routine;
   mayEdit: boolean;
   actors: Actors;
-}) {
-  const t = useMessages("work");
-  const versions = useApiQuery("listRoutineVersions", { workspaceId, routineId: routine.id });
-  let body: ReactNode;
-  if (versions.isPending) body = <PartLoading />;
-  else if (versions.isError && versions.data === undefined)
-    body = (
-      <PartError
-        title={t("recur.versions.failed")}
-        error={versions.error}
-        onRetry={() => void versions.refetch()}
-      />
-    );
-  else
-    body = (
-      <ol className="work-versions" aria-label={t("recur.versions")}>
-        {[...versions.data]
-          .sort((a, b) => b.n - a.n)
-          .map((version) => (
-            <VersionRow
-              key={version.n}
-              workspaceId={workspaceId}
-              routine={routine}
-              version={version}
-              mayEdit={mayEdit}
-              actors={actors}
-            />
-          ))}
-      </ol>
-    );
-  return (
-    <section className="work-section" aria-label={t("recur.versions")}>
-      <h3 className="work-subhead">{t("recur.versions")}</h3>
-      {body}
-    </section>
-  );
-}
-
-function VersionRow({
-  workspaceId,
-  routine,
-  version,
-  mayEdit,
-  actors,
-}: {
-  workspaceId: string;
-  routine: Routine;
-  version: RoutineVersion;
-  mayEdit: boolean;
-  actors: Actors;
+  channels: Channel[];
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
-  const ago = useRelativeTime();
   const outcome = useOutcome();
-  // The current version the confirmation opened over is the one the restore goes over.
-  const [confirming, setConfirming] = useState<number | null>(null);
-  const restore = useApiMutation("restoreRoutineVersion", {
-    invalidates: () => [
-      { method: "listRoutines" as const, args: { workspaceId } },
-      { method: "listRoutineVersions" as const, args: { workspaceId, routineId: routine.id } },
-    ],
-  });
-  const current = version.n === routine.version;
+  const go = useRoutineGo(workspaceId);
+  const triggersText = useTriggersText();
+  const targetText = useTargetText();
+  const processes = useRoutineProcesses(workspaceId, startsProcess(routine.target));
+  // What a routine costs is usage: shown only to whoever may see the workspace's usage.
+  const seesUsage = useSeesUsage(workspaceId);
+  const [deleting, setDeleting] = useState(false);
+  const channelName = (id: string) => channels.find((channel) => channel.id === id)?.name;
+  // A copy runs as the person who makes it: with an agent they may set to work, answering where they can write.
+  const writable = (id: string) => {
+    const channel = channels.find((each) => each.id === id);
+    return channel !== undefined && (channel.visibility === "public" || channel.isMember);
+  };
+  const mayDuplicate =
+    actors.reachable.some((agent) => agent.id === routine.agentId) &&
+    (routine.target.kind !== "channel" || writable(routine.target.channelId));
+  const refresh = () => [
+    { method: "listRoutines" as const, args: { workspaceId } },
+    { method: "listRoutineRuns" as const, args: { workspaceId, routineId: routine.id } },
+  ];
+  const failed = (error: unknown) => outcome.failed(error);
+  const run = useApiMutation("runRoutine", { invalidates: refresh, onError: failed });
+  const intent = useRef<string | null>(null);
+  const duplicate = useApiMutation("duplicateRoutine", { invalidates: refresh, onError: failed });
+  const remove = useApiMutation("deleteRoutine", { invalidates: refresh, onError: failed });
+  const status = routine.running
+    ? t("recur.running")
+    : routine.pausedReason === "failures"
+      ? t("recur.pausedFailures", { count: routine.policy.pauseAfterFailures })
+      : undefined;
+
   return (
-    <li className={current ? "work-version is-current" : "work-version"}>
-      <span className="work-version__n">{t("recur.versionN", { n: version.n })}</span>
-      {current && <Chip>{t("recur.versions.current")}</Chip>}
-      <span className="page__muted">
-        {t("recur.versions.by", { who: actors.name(version.author), when: ago(version.createdAt) })}
-      </span>
-      {version.restoredFrom !== null && (
-        <span className="page__muted">{t("recur.versions.restoredFrom", { n: version.restoredFrom })}</span>
+    <Group>
+      <IdentityRow
+        tile={<Tile tone={routine.sectorId == null ? "ink" : toneOf(routine.sectorId)} icon={Repeat} />}
+        name={routine.name}
+        nameAs="h1"
+        description={t("recur.sentence", {
+          when: triggersText(routine.triggers),
+          where: targetText(routine.target, channelName, (id) => processes.process(id)?.name),
+        })}
+        {...(status !== undefined && { value: status })}
+        trailing={
+          mayEdit ? (
+            <RoutineSwitch workspaceId={workspaceId} routine={routine} caption={t("recur.on")} />
+          ) : (
+            t(routine.active ? "recur.on" : "recur.paused")
+          )
+        }
+      />
+      {routine.draft !== null && (
+        <Row
+          kind="property"
+          title={t("recur.draft")}
+          value={t("recur.draftWaits")}
+          {...(mayEdit && { link: routineLink(workspaceId, { routine: routine.id, view: "edit" }) })}
+        />
       )}
-      {mayEdit && !current && (
+      {seesUsage && <Cost workspaceId={workspaceId} routineId={routine.id} />}
+      <Row
+        kind="property"
+        title={t("recur.versions")}
+        value={t("recur.versionN", { n: routine.version })}
+        link={routineLink(workspaceId, { routine: routine.id, view: "versions" })}
+      />
+      {(mayEdit || mayDuplicate) && (
+        <GroupActions>
+          <Menu>
+            <MenuTrigger asChild>
+              <Button variant="quiet" icon={<Ellipsis size={16} />} aria-label={t("recur.more")} />
+            </MenuTrigger>
+            <MenuContent align="end">
+              {mayDuplicate && (
+                <MenuItem
+                  disabled={duplicate.isPending}
+                  onSelect={() =>
+                    duplicate.mutate(
+                      { workspaceId, routineId: routine.id, body: {} },
+                      { onSuccess: () => outcome.done(t("recur.duplicated", { name: routine.name })) },
+                    )
+                  }
+                >
+                  {t("recur.duplicate")}
+                </MenuItem>
+              )}
+              {mayEdit && (
+                <MenuItem tone="danger" onSelect={() => setDeleting(true)}>
+                  {t("recur.delete")}
+                </MenuItem>
+              )}
+            </MenuContent>
+          </Menu>
+          {mayEdit && (
+            <>
+              <Button variant="quiet" onClick={() => go({ routine: routine.id, view: "edit" })}>
+                {t("recur.edit")}
+              </Button>
+              <Button variant="quiet" onClick={() => go({ routine: routine.id, view: "test" })}>
+                {t("recur.test")}
+              </Button>
+              <Button
+                variant="primary"
+                loading={run.isPending}
+                onClick={() => {
+                  // One key per intent: a second click, or a retry after a failure whose answer may have
+                  // been lost, sends the same key, which runs once. Only a run that started ends the intent.
+                  intent.current ??= crypto.randomUUID();
+                  run.mutate(
+                    { workspaceId, routineId: routine.id, body: { key: intent.current } },
+                    {
+                      onSuccess: () => {
+                        intent.current = null;
+                        outcome.done(t("recur.started", { name: routine.name }));
+                      },
+                    },
+                  );
+                }}
+              >
+                {t("recur.runNow")}
+              </Button>
+            </>
+          )}
+        </GroupActions>
+      )}
+      {mayEdit && (
         <ConfirmDialog
-          open={confirming !== null}
-          onOpenChange={(open) => setConfirming(open ? routine.version : null)}
-          trigger={
-            <Button size="sm" variant="ghost">
-              {t("recur.versions.restore", { n: version.n })}
-            </Button>
-          }
-          title={t("recur.versions.restoreTitle", { n: version.n })}
-          description={t("recur.versions.restoreBody")}
-          confirmLabel={t("recur.versions.restore", { n: version.n })}
+          open={deleting}
+          onOpenChange={setDeleting}
+          title={t("recur.deleteTitle", { name: routine.name })}
+          description={t("recur.deleteBody")}
+          confirmLabel={t("recur.delete")}
           cancelLabel={common("action.cancel")}
-          confirming={restore.isPending}
+          tone="danger"
+          confirming={remove.isPending}
           onConfirm={() =>
-            restore.mutate(
+            remove.mutate(
+              { workspaceId, routineId: routine.id },
               {
-                workspaceId,
-                routineId: routine.id,
-                n: String(version.n),
-                query: { version: confirming ?? routine.version },
-              },
-              {
-                onSuccess: (saved) => {
-                  setConfirming(null);
-                  outcome.done(t("recur.versions.restored", { name: saved.name, n: saved.version }));
-                },
-                onError: (error) => {
-                  setConfirming(null);
-                  outcome.failed(error);
+                onSuccess: () => {
+                  setDeleting(false);
+                  outcome.done(t("recur.deleted", { name: routine.name }));
+                  go(LIST, { replace: true });
                 },
               },
             )
           }
         />
       )}
-    </li>
+    </Group>
   );
 }
 
+function Cost({ workspaceId, routineId }: { workspaceId: string; routineId: string }) {
+  const t = useMessages("work");
+  const common = useMessages("common");
+  const { locale } = useLocale();
+  const estimate = useApiQuery("estimateRoutine", { workspaceId, routineId });
+  const usd = new Intl.NumberFormat(locale, { style: "currency", currency: "USD", maximumFractionDigits: 2 });
+  if (estimate.isPending)
+    return <Row kind="property" title={t("recur.cost")} value={common("state.loading")} />;
+  if (estimate.isError && estimate.data === undefined)
+    return (
+      <Row
+        kind="property"
+        title={t("recur.cost")}
+        value={t("recur.cost.failed")}
+        trailing={
+          <Button size="sm" variant="quiet" onClick={() => void estimate.refetch()}>
+            {common("action.retry")}
+          </Button>
+        }
+      />
+    );
+  const { upToUsd, recent } = estimate.data;
+  const parts = [
+    ...(upToUsd === null ? [] : [t("recur.cost.upTo", { value: usd.format(upToUsd) })]),
+    ...(recent === null || recent.runs === 0
+      ? []
+      : [
+          t("recur.cost.recent", {
+            count: recent.runs,
+            avg: usd.format(recent.avgUsd),
+            max: usd.format(recent.maxUsd),
+          }),
+        ]),
+  ];
+  return (
+    <Row
+      kind="property"
+      className="work-routine-row--text"
+      title={t("recur.cost")}
+      value={parts.length === 0 ? t("recur.cost.unknown") : parts.join(" ")}
+    />
+  );
+}
+
+/** A trigger's kind, as its row is titled. */
+function kindKey(trigger: RoutineTrigger) {
+  if (trigger.kind === "once") return "recur.form.trigger.schedule" as const;
+  if (onDomainEvent(trigger)) return "recur.form.trigger.domain" as const;
+  return `recur.form.trigger.${trigger.kind}` as const;
+}
+
+/** When it runs: one row per trigger (an event's filter beside it), the next run, and a webhook's address. */
+function Schedule({
+  workspaceId,
+  routine,
+  mayEdit,
+  actors,
+}: {
+  workspaceId: string;
+  routine: Routine;
+  mayEdit: boolean;
+  actors: Actors;
+}) {
+  const t = useMessages("work");
+  const { locale } = useLocale();
+  const triggerText = useTriggerText();
+  const when = new Intl.DateTimeFormat(locale, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const filterOf = (trigger: RoutineTrigger) => {
+    if (trigger.kind !== "event") return undefined;
+    const parts = [
+      ...(onDomainEvent(trigger) ? [trigger.event] : []),
+      ...(trigger.filter?.authors ?? []).map((each) => {
+        const [type, id = ""] = each.split(":");
+        return actors.name({ type: type === "agent" ? "agent" : "person", id });
+      }),
+      ...(trigger.filter?.labels ?? []),
+      ...(trigger.filter?.match === undefined ? [] : [`/${trigger.filter.match}/`]),
+    ];
+    return parts.length === 0 ? undefined : parts.join(" · ");
+  };
+  return (
+    <Group label={t("recur.schedule")} list={false}>
+      {routine.triggers.map((trigger) => {
+        const filter = filterOf(trigger);
+        return (
+          <Row
+            key={JSON.stringify(trigger)}
+            kind="property"
+            title={t(kindKey(trigger))}
+            {...(filter !== undefined && { detail: filter })}
+            value={triggerText(trigger)}
+          />
+        );
+      })}
+      <Row
+        kind="property"
+        title={t("recur.nextRun")}
+        value={routine.nextFireAt === null ? t("recur.noNext") : when.format(new Date(routine.nextFireAt))}
+      />
+      {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
+        <Webhook workspaceId={workspaceId} routine={routine} mayEdit={mayEdit} />
+      )}
+    </Group>
+  );
+}
+
+/** What it does: the instruction and where it answers, or the process it starts with the run's input. */
+function Steps({
+  workspaceId,
+  routine,
+  channels,
+}: {
+  workspaceId: string;
+  routine: Routine;
+  channels: Channel[];
+}) {
+  const t = useMessages("work");
+  const targetText = useTargetText();
+  const target = routine.target;
+  const processes = useRoutineProcesses(workspaceId, startsProcess(target));
+  const channelName = (id: string) => channels.find((channel) => channel.id === id)?.name;
+  const graph = (
+    <Row
+      title={t("recur.graph.open")}
+      link={routineLink(workspaceId, { routine: routine.id, view: "graph" })}
+    />
+  );
+  if (startsProcess(target)) {
+    const process = processes.process(target.processId);
+    const inputs = Object.entries(target.inputMapping);
+    return (
+      <Group label={t("recur.steps")} list={false}>
+        <Row
+          kind="property"
+          title={t("recur.linked.process")}
+          value={process?.name ?? (processes.settled ? t("recur.process.hidden") : "…")}
+        />
+        {process !== undefined && (
+          <>
+            <Row
+              kind="property"
+              title={t("recur.linked.sector")}
+              value={processes.sectorName(process.sectorId) ?? t("recur.process.sectorHidden")}
+            />
+            <Row
+              kind="property"
+              title={t("recur.linked.status")}
+              value={t(`recur.process.status.${process.status}`)}
+            />
+          </>
+        )}
+        <Row
+          kind="property"
+          className="work-routine-row--text"
+          title={t("recur.linked.input")}
+          value={
+            inputs.length === 0
+              ? t("recur.linked.noInput")
+              : inputs.map(([field, path]) => t("recur.linked.mapped", { field, path })).join(", ")
+          }
+        />
+        {graph}
+      </Group>
+    );
+  }
+  return (
+    <Group label={t("recur.steps")} list={false}>
+      <div className="work-routine-text">
+        <span className="work-routine-text__label">{t("recur.instruction")}</span>
+        <p className="work-routine-text__body">{routine.prompt}</p>
+      </div>
+      <Row
+        kind="property"
+        title={t("recur.target")}
+        value={targetText(target, channelName, (id) => processes.process(id)?.name)}
+      />
+      {graph}
+    </Group>
+  );
+}
+
+/** A webhook's address, and its secret: made or replaced here, shown once when it is made. */
 function Webhook({
   workspaceId,
   routine,
@@ -487,24 +494,37 @@ function Webhook({
     onError: (error) => outcome.failed(error),
   });
   return (
-    <section className="work-section" aria-label={t("recur.webhook")}>
-      <h3 className="work-subhead">{t("recur.webhook")}</h3>
-      {routine.webhookUrl !== null && <code className="work-code">{routine.webhookUrl}</code>}
-      {!routine.webhookHasSecret && <p className="work-note">{t("recur.webhook.noSecret")}</p>}
-      {mayEdit && (
-        <Button
-          size="sm"
-          loading={make.isPending}
-          onClick={() =>
-            make.mutate(
-              { workspaceId, routineId: routine.id },
-              { onSuccess: (made) => setSecret(made.secret) },
-            )
-          }
-        >
-          {t(routine.webhookHasSecret ? "recur.webhook.replace" : "recur.webhook.make")}
-        </Button>
+    <>
+      {routine.webhookUrl !== null && (
+        <Row
+          kind="property"
+          className="work-routine-row--text"
+          title={t("recur.webhook")}
+          value={<code className="work-routine-code">{routine.webhookUrl}</code>}
+        />
       )}
+      <Row
+        kind="property"
+        title={t("recur.webhook.secret")}
+        value={t(routine.webhookHasSecret ? "recur.webhook.made" : "recur.webhook.none")}
+        {...(mayEdit && {
+          trailing: (
+            <Button
+              size="sm"
+              variant="quiet"
+              loading={make.isPending}
+              onClick={() =>
+                make.mutate(
+                  { workspaceId, routineId: routine.id },
+                  { onSuccess: (made) => setSecret(made.secret) },
+                )
+              }
+            >
+              {t(routine.webhookHasSecret ? "recur.webhook.replace" : "recur.webhook.make")}
+            </Button>
+          ),
+        })}
+      />
       {secret !== null && (
         <Dialog open onOpenChange={(next) => !next && setSecret(null)}>
           <DialogContent
@@ -525,10 +545,10 @@ function Webhook({
               </Button>
             }
           >
-            <code className="work-code">{secret}</code>
+            <code className="work-routine-code">{secret}</code>
           </DialogContent>
         </Dialog>
       )}
-    </section>
+    </>
   );
 }

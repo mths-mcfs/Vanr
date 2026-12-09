@@ -1,4 +1,4 @@
-// A routine's editor, new or existing: its name, the instruction (it answers through the workspace's Principal
+// A routine's editor, new or existing, as groups of fields in a view of the routines' screen: its name, the instruction (it answers through the workspace's Principal
 // Agent, or through the agent an older routine was made with; a sector's process runs with no agent),
 // what makes it run (up to 8 triggers: a schedule in plain words read back by the server with its next run, an
 // email in one of the agent's inboxes, a call to its web address, and any number of events, each with a filter:
@@ -24,9 +24,9 @@ import {
   Button,
   Callout,
   Checkbox,
-  Dialog,
-  DialogContent,
   Field,
+  Group,
+  GroupActions,
   Input,
   Select,
   SelectItem,
@@ -225,13 +225,17 @@ export function RoutineEditor({
   channels,
   routine,
   onClose,
+  onCreated,
 }: {
   workspaceId: string;
   actors: Actors;
   channels: Channel[];
   /** The routine to edit; without it, a new one. */
   routine?: Routine;
+  /** Back to where the editor opened from: after a save, or to cancel. */
   onClose: () => void;
+  /** A new routine was made: open it. */
+  onCreated?: (made: Routine) => void;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
@@ -319,9 +323,6 @@ export function RoutineEditor({
   ) as Record<NumberKey, number | undefined>;
   const limitsValid = NUMBERS.every((each) => limits[each.key] !== undefined);
   const [active, setActive] = useState(false);
-  // An older routine made with another agent than the Principal Agent still runs through it: said, not offered.
-  const legacyAgent =
-    agentId !== null && principalId !== undefined && agentId !== principalId ? agentId : null;
   // The inbox is read as the agent the routine answers through.
   const mailAgent = agentId ?? principalId ?? "";
   const timezone = browserTimezone();
@@ -524,7 +525,8 @@ export function RoutineEditor({
         {
           onSuccess: (made) => {
             outcome.done(t("recur.form.created", { name: made.name }));
-            onClose();
+            if (onCreated === undefined) onClose();
+            else onCreated(made);
           },
         },
       );
@@ -590,113 +592,47 @@ export function RoutineEditor({
   const scheduleWrong = phrase !== "" && parsed.data !== undefined && !parsed.data.ok && settled === phrase;
   const scheduleFailed = phrase !== "" && settled !== "" && parsed.isError && parsed.data === undefined;
 
+  const title = routine === undefined ? t("recur.new") : t("recur.editTitle", { name: routine.name });
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent
-        size="lg"
-        title={routine === undefined ? t("recur.new") : t("recur.editTitle", { name: routine.name })}
-        closeLabel={common("action.close")}
-        footer={
-          <>
-            <Button variant="ghost" onClick={onClose}>
-              {common("action.cancel")}
+    <form
+      id="work-routine-editor"
+      className="work-routine-form"
+      aria-label={title}
+      onSubmit={(submitted) => {
+        submitted.preventDefault();
+        submit(routine === undefined ? "create" : "publish");
+      }}
+    >
+      {routine !== undefined && overtaken ? (
+        <Callout
+          tone="warning"
+          actions={
+            <Button size="sm" disabled={!baseRead.isSuccess} onClick={() => setKept(keeping)}>
+              {t("recur.form.keepDraft")}
             </Button>
-            {routine !== undefined && draftRevision !== null && (
-              <Button
-                variant="ghost"
-                loading={discard.isPending}
-                disabled={busy}
-                onClick={() =>
-                  discard.mutate(
-                    { workspaceId, routineId: routine.id, query: { revision: draftRevision } },
-                    {
-                      onSuccess: () => {
-                        outcome.done(t("recur.form.draftDiscarded", { name: routine.name }));
-                        onClose();
-                      },
-                    },
-                  )
-                }
-              >
-                {t("recur.form.discardDraft")}
-              </Button>
-            )}
-            {routine === undefined ? (
-              <Button
-                variant="primary"
-                type="submit"
-                form="work-routine-editor"
-                disabled={!ready}
-                loading={create.isPending}
-              >
-                {t("recur.form.create")}
-              </Button>
-            ) : (
-              <>
-                <Button
-                  disabled={!ready || moves}
-                  loading={saveDraft.isPending}
-                  onClick={() => submit("draft")}
-                >
-                  {t("recur.form.saveDraft")}
-                </Button>
-                <Button
-                  variant="primary"
-                  type="submit"
-                  form="work-routine-editor"
-                  disabled={!ready}
-                  loading={publish.isPending}
-                >
-                  {t("recur.form.publish")}
-                </Button>
-              </>
-            )}
-          </>
-        }
-      >
-        <form
-          id="work-routine-editor"
-          className="work-form"
-          onSubmit={(submitted) => {
-            submitted.preventDefault();
-            submit(routine === undefined ? "create" : "publish");
-          }}
+          }
         >
-          {routine !== undefined && overtaken ? (
-            <Callout
-              tone="warning"
-              actions={
-                <Button size="sm" disabled={!baseRead.isSuccess} onClick={() => setKept(keeping)}>
-                  {t("recur.form.keepDraft")}
-                </Button>
-              }
-            >
-              {t("recur.form.draftOvertaken", { base: baseVersion ?? 1, n: routine.version })}
-              {both.length > 0 &&
-                ` ${t("recur.form.draftBoth", { fields: both.map((label) => t(label)).join(", ") })}`}
-            </Callout>
-          ) : (
-            routine?.draft != null && (
-              <Callout tone="info">
-                {t("recur.form.draftOver", { n: editVersion ?? routine.version })}
-              </Callout>
-            )
-          )}
-          <div className="work-form__row">
-            <Field label={t("recur.form.name")} required>
-              <Input
-                value={name}
-                maxLength={ROUTINE_NAME_MAX}
-                autoFocus
-                onChange={(changed) => setName(changed.target.value)}
-              />
-            </Field>
-          </div>
-          {legacyAgent !== null && targetKind !== "process" && (
-            <p className="work-triggers__hint">
-              {t("recur.form.legacyAgent", { agent: actors.name({ type: "agent", id: legacyAgent }) })}
-            </p>
-          )}
+          {t("recur.form.draftOvertaken", { base: baseVersion ?? 1, n: routine.version })}
+          {both.length > 0 &&
+            ` ${t("recur.form.draftBoth", { fields: both.map((label) => t(label)).join(", ") })}`}
+        </Callout>
+      ) : (
+        routine?.draft != null && (
+          <Callout tone="info">{t("recur.form.draftOver", { n: editVersion ?? routine.version })}</Callout>
+        )
+      )}
+      <Group>
+        <div className="work-routine-field">
+          <Field label={t("recur.form.name")} required>
+            <Input
+              value={name}
+              maxLength={ROUTINE_NAME_MAX}
+              autoFocus
+              onChange={(changed) => setName(changed.target.value)}
+            />
+          </Field>
+        </div>
+        <div className="work-routine-field">
           <Field label={t("recur.form.instruction")} hint={t("recur.form.instructionHint")} required>
             <Textarea
               rows={4}
@@ -705,150 +641,155 @@ export function RoutineEditor({
               onChange={(changed) => setPrompt(changed.target.value)}
             />
           </Field>
-          <fieldset className="work-triggers">
-            <legend className="work-subhead">{t("recur.form.triggers")}</legend>
-            <p className="work-triggers__hint">{t("recur.form.triggersHint")}</p>
-            <ul className="work-triggers__list">
-              {rows.map((row) => (
-                <li key={row.id} className="work-trigger">
-                  <div className="work-trigger__head">
-                    <Field label={t("recur.form.triggerKind")}>
-                      <Select
-                        value={row.kind}
-                        onValueChange={(value) => {
-                          const kind = KINDS.find((each) => each === value) ?? row.kind;
-                          if (!taken(kind, row.id)) change(row.id, { ...draftOf(kind), id: row.id });
-                        }}
-                      >
-                        {KINDS.filter((kind) => !taken(kind, row.id)).map((kind) => (
-                          <SelectItem key={kind} value={kind}>
-                            {t(`recur.form.trigger.${kind}`)}
-                          </SelectItem>
-                        ))}
-                      </Select>
-                    </Field>
-                    {rows.length > 1 && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="work-trigger__remove"
-                        icon={<X size={14} />}
-                        onClick={() => setRows(rows.filter((each) => each.id !== row.id))}
-                      >
-                        {t("recur.form.removeTrigger")}
-                      </Button>
-                    )}
-                  </div>
-                  {row.kind === "schedule" && (
-                    <>
-                      <Field
-                        label={t("recur.form.schedule")}
-                        {...(scheduleHint(row) !== undefined && { hint: scheduleHint(row) })}
-                        {...(scheduleWrong && { error: t("recur.form.scheduleWrong") })}
-                      >
-                        <Input
-                          value={row.phrase}
-                          maxLength={PHRASE_MAX}
-                          onChange={(changed) => change(row.id, { phrase: changed.target.value })}
-                        />
-                      </Field>
-                      {scheduleFailed && (
-                        <Callout tone="danger" role="alert">
-                          {t("recur.form.scheduleFailed")}{" "}
-                          <Button size="sm" variant="ghost" onClick={() => void parsed.refetch()}>
-                            {common("action.retry")}
-                          </Button>
-                        </Callout>
-                      )}
-                    </>
-                  )}
-                  {(row.kind === "event" || row.kind === "domain") && (
-                    <EventFields row={row} actors={actors} onChange={(patch) => change(row.id, patch)} />
-                  )}
-                  {row.kind === "email" &&
-                    (readable.length === 0 ? (
-                      <p className="work-note">{t("recur.form.noMailbox")}</p>
-                    ) : (
-                      <>
-                        <div className="work-form__row">
-                          <Field label={t("recur.form.mailbox")}>
-                            <Select
-                              value={row.accountId}
-                              onValueChange={(accountId) => change(row.id, { accountId })}
-                            >
-                              {readable.map((box) => (
-                                <SelectItem key={box.accountId} value={box.accountId}>
-                                  {box.accountId}
-                                </SelectItem>
-                              ))}
-                            </Select>
-                          </Field>
-                          <Field label={t("recur.form.folder")}>
-                            <Input
-                              value={row.folder}
-                              onChange={(changed) => change(row.id, { folder: changed.target.value })}
-                            />
-                          </Field>
-                        </div>
-                        <Field label={t("recur.form.from")} hint={t("recur.form.fromHint")}>
-                          <Input
-                            value={row.from}
-                            onChange={(changed) => change(row.id, { from: changed.target.value })}
-                          />
-                        </Field>
-                      </>
-                    ))}
-                </li>
-              ))}
-            </ul>
-            {rows.length < TRIGGERS_MAX && (
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<Plus size={14} />}
-                onClick={() => setRows([...rows, draftOf(freeKind)])}
-              >
-                {t("recur.form.addTrigger")}
-              </Button>
-            )}
-          </fieldset>
-          <div className="work-form__row">
-            <Field label={t("recur.form.target")}>
-              <Select
-                value={targetKind}
-                onValueChange={(value) =>
-                  setTargetKind(value === "kept" ? "kept" : (TARGETS.find((each) => each === value) ?? "dm"))
-                }
-              >
-                {keptTarget !== undefined && (
-                  <SelectItem value="kept">{t(`recur.where.${keptTarget.kind}`)}</SelectItem>
-                )}
-                {TARGETS.map((each) => (
-                  <SelectItem key={each} value={each}>
-                    {each === "channel"
-                      ? t("recur.form.channel")
-                      : each === "process"
-                        ? t("recur.form.process")
-                        : each === "debate"
-                          ? t("recur.where.debateSectors")
-                          : t(`recur.where.${each}`)}
-                  </SelectItem>
-                ))}
-              </Select>
-            </Field>
-            {targetKind === "channel" && (
-              <Field label={t("recur.form.channel")}>
-                <Select value={channelId} onValueChange={setChannelId}>
-                  {channels.map((channel) => (
-                    <SelectItem key={channel.id} value={channel.id}>
-                      #{channel.name}
+        </div>
+      </Group>
+      <Group label={t("recur.form.triggers")} list>
+        {rows.map((row) => (
+          <li key={row.id} className="work-routine-field">
+            <div className="work-trigger__head">
+              <Field label={t("recur.form.triggerKind")}>
+                <Select
+                  value={row.kind}
+                  onValueChange={(value) => {
+                    const kind = KINDS.find((each) => each === value) ?? row.kind;
+                    if (!taken(kind, row.id)) change(row.id, { ...draftOf(kind), id: row.id });
+                  }}
+                >
+                  {KINDS.filter((kind) => !taken(kind, row.id)).map((kind) => (
+                    <SelectItem key={kind} value={kind}>
+                      {t(`recur.form.trigger.${kind}`)}
                     </SelectItem>
                   ))}
                 </Select>
               </Field>
+              {rows.length > 1 && (
+                <Button
+                  size="sm"
+                  variant="quiet"
+                  className="work-trigger__remove"
+                  icon={<X size={14} />}
+                  onClick={() => setRows(rows.filter((each) => each.id !== row.id))}
+                >
+                  {t("recur.form.removeTrigger")}
+                </Button>
+              )}
+            </div>
+            {row.kind === "schedule" && (
+              <>
+                <Field
+                  label={t("recur.form.schedule")}
+                  {...(scheduleHint(row) !== undefined && { hint: scheduleHint(row) })}
+                  {...(scheduleWrong && { error: t("recur.form.scheduleWrong") })}
+                >
+                  <Input
+                    value={row.phrase}
+                    maxLength={PHRASE_MAX}
+                    onChange={(changed) => change(row.id, { phrase: changed.target.value })}
+                  />
+                </Field>
+                {scheduleFailed && (
+                  <Callout tone="danger" role="alert">
+                    {t("recur.form.scheduleFailed")}{" "}
+                    <Button size="sm" variant="ghost" onClick={() => void parsed.refetch()}>
+                      {common("action.retry")}
+                    </Button>
+                  </Callout>
+                )}
+              </>
             )}
+            {(row.kind === "event" || row.kind === "domain") && (
+              <EventFields row={row} actors={actors} onChange={(patch) => change(row.id, patch)} />
+            )}
+            {row.kind === "email" &&
+              (readable.length === 0 ? (
+                <p className="work-note">{t("recur.form.noMailbox")}</p>
+              ) : (
+                <>
+                  <div className="work-form__row">
+                    <Field label={t("recur.form.mailbox")}>
+                      <Select
+                        value={row.accountId}
+                        onValueChange={(accountId) => change(row.id, { accountId })}
+                      >
+                        {readable.map((box) => (
+                          <SelectItem key={box.accountId} value={box.accountId}>
+                            {box.accountId}
+                          </SelectItem>
+                        ))}
+                      </Select>
+                    </Field>
+                    <Field label={t("recur.form.folder")}>
+                      <Input
+                        value={row.folder}
+                        onChange={(changed) => change(row.id, { folder: changed.target.value })}
+                      />
+                    </Field>
+                  </div>
+                  <Field label={t("recur.form.from")} hint={t("recur.form.fromHint")}>
+                    <Input
+                      value={row.from}
+                      onChange={(changed) => change(row.id, { from: changed.target.value })}
+                    />
+                  </Field>
+                </>
+              ))}
+          </li>
+        ))}
+        <li className="work-routine-field">
+          <p className="work-routine-field--note">{t("recur.form.triggersHint")}</p>
+          {rows.length < TRIGGERS_MAX && (
+            <Button
+              size="sm"
+              variant="quiet"
+              icon={<Plus size={14} />}
+              onClick={() => setRows([...rows, draftOf(freeKind)])}
+            >
+              {t("recur.form.addTrigger")}
+            </Button>
+          )}
+        </li>
+      </Group>
+      <Group>
+        <div className="work-routine-field">
+          <Field label={t("recur.form.target")}>
+            <Select
+              value={targetKind}
+              onValueChange={(value) =>
+                setTargetKind(value === "kept" ? "kept" : (TARGETS.find((each) => each === value) ?? "dm"))
+              }
+            >
+              {keptTarget !== undefined && (
+                <SelectItem value="kept">{t(`recur.where.${keptTarget.kind}`)}</SelectItem>
+              )}
+              {TARGETS.map((each) => (
+                <SelectItem key={each} value={each}>
+                  {each === "channel"
+                    ? t("recur.form.channel")
+                    : each === "process"
+                      ? t("recur.form.process")
+                      : each === "debate"
+                        ? t("recur.where.debateSectors")
+                        : t(`recur.where.${each}`)}
+                </SelectItem>
+              ))}
+            </Select>
+          </Field>
+        </div>
+        {targetKind === "channel" && (
+          <div className="work-routine-field">
+            <Field label={t("recur.form.channel")}>
+              <Select value={channelId} onValueChange={setChannelId}>
+                {channels.map((channel) => (
+                  <SelectItem key={channel.id} value={channel.id}>
+                    #{channel.name}
+                  </SelectItem>
+                ))}
+              </Select>
+            </Field>
           </div>
-          {targetKind === "debate" && (
+        )}
+        {targetKind === "debate" && (
+          <div className="work-routine-field">
             <fieldset className="work-triggers">
               <legend className="work-subhead">{t("recur.form.debateSectors")}</legend>
               <p className="work-triggers__hint">{t("recur.form.debateSectorsHint")}</p>
@@ -910,8 +851,10 @@ export function RoutineEditor({
                 </Select>
               </Field>
             </fieldset>
-          )}
-          {targetKind === "process" && (
+          </div>
+        )}
+        {targetKind === "process" && (
+          <div className="work-routine-field">
             <ProcessFields
               processes={processes}
               offered={offered}
@@ -921,7 +864,11 @@ export function RoutineEditor({
               onMapping={setMapping}
               moves={moves && routine !== undefined}
             />
-          )}
+          </div>
+        )}
+      </Group>
+      <Group>
+        <div className="work-routine-field">
           <details className="work-limits">
             <summary>{t("recur.form.limits")}</summary>
             <div className="work-form__row">
@@ -992,22 +939,80 @@ export function RoutineEditor({
               onCheckedChange={(checked) => setPolicy({ ...policy, review: checked === true })}
             />
           </details>
-          {routine === undefined && (
+        </div>
+        {routine === undefined && (
+          <div className="work-routine-field">
             <Checkbox
               label={t("recur.form.startActive")}
               hint={t("recur.form.startActiveHint")}
               checked={active}
               onCheckedChange={(checked) => setActive(checked === true)}
             />
+          </div>
+        )}
+        <GroupActions>
+          <Button variant="quiet" onClick={onClose}>
+            {common("action.cancel")}
+          </Button>
+          {routine !== undefined && draftRevision !== null && (
+            <Button
+              variant="quiet"
+              loading={discard.isPending}
+              disabled={busy}
+              onClick={() =>
+                discard.mutate(
+                  { workspaceId, routineId: routine.id, query: { revision: draftRevision } },
+                  {
+                    onSuccess: () => {
+                      outcome.done(t("recur.form.draftDiscarded", { name: routine.name }));
+                      onClose();
+                    },
+                  },
+                )
+              }
+            >
+              {t("recur.form.discardDraft")}
+            </Button>
           )}
-          {failure != null && (
-            <Callout tone="danger" role="alert">
-              {describe(failure)}
-            </Callout>
+          {routine === undefined ? (
+            <Button
+              variant="primary"
+              type="submit"
+              form="work-routine-editor"
+              disabled={!ready}
+              loading={create.isPending}
+            >
+              {t("recur.form.create")}
+            </Button>
+          ) : (
+            <>
+              <Button
+                variant="quiet"
+                disabled={!ready || moves}
+                loading={saveDraft.isPending}
+                onClick={() => submit("draft")}
+              >
+                {t("recur.form.saveDraft")}
+              </Button>
+              <Button
+                variant="primary"
+                type="submit"
+                form="work-routine-editor"
+                disabled={!ready}
+                loading={publish.isPending}
+              >
+                {t("recur.form.publish")}
+              </Button>
+            </>
           )}
-        </form>
-      </DialogContent>
-    </Dialog>
+        </GroupActions>
+      </Group>
+      {failure != null && (
+        <Callout tone="danger" role="alert">
+          {describe(failure)}
+        </Callout>
+      )}
+    </form>
   );
 }
 

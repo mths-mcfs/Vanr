@@ -51,12 +51,15 @@ test("the calendar and the routines, in Portuguese", async () => {
   await app.user.click(dialog.getByRole("button", { name: "Cancelar" }));
 
   await app.user.click(screen.getByRole("link", { name: "Rotinas" }));
-  await screen.findByRole("heading", { level: 1, name: "Rotinas" });
-  const digest = within(screen.getByRole("article", { name: "Morning digest" }));
-  expect(digest.getByText("Todo dia às 09:00")).toBeDefined();
-  expect(digest.getByText("Numa conversa direta com o agente")).toBeDefined();
+  const routines = within(await screen.findByRole("list", { name: "Fora de um setor" }));
+  expect(routines.getByText("Todo dia às 09:00")).toBeDefined();
+  expect(routines.getByText("Ainda não rodou")).toBeDefined();
+  expect(routines.getByRole("switch", { name: "Executar Invoice watcher" })).toBeDefined();
+  await app.user.click(routines.getByRole("link", { name: "Morning digest" }));
+  const digest = within(await screen.findByRole("region", { name: "Morning digest" }));
+  expect(digest.getByText("Todo dia às 09:00. Numa conversa direta com o agente.")).toBeDefined();
+  expect(digest.getByRole("switch", { name: "Ligada" })).toBeDefined();
   expect(digest.getByRole("button", { name: "Executar agora" })).toBeDefined();
-  expect(within(screen.getByRole("article", { name: "Invoice watcher" })).getByText("Pausada")).toBeDefined();
 });
 
 test("the assignments, in Portuguese", async () => {
@@ -88,20 +91,20 @@ test("os limites em dólares usam a vírgula decimal: o ponto é separador de mi
     languages: ["pt-BR"],
   });
   await app.user.click(await screen.findByRole("button", { name: "Nova rotina" }));
-  const dialog = within(await screen.findByRole("dialog", { name: "Nova rotina" }));
-  await app.user.click(dialog.getByText("Limites"));
-  const cost = dialog.getByRole("textbox", { name: "O máximo que pode gastar por execução (USD)" });
+  const form = within(await screen.findByRole("form", { name: "Nova rotina" }));
+  await app.user.click(form.getByText("Limites"));
+  const cost = form.getByRole("textbox", { name: "O máximo que pode gastar por execução (USD)" });
   await app.user.clear(cost);
   await app.user.type(cost, "1.000");
   expect(
-    dialog.getByText(/^Um valor de 0,01 a 100, escrito como 1,50, sem separador de milhar\.$/),
+    form.getByText(/^Um valor de 0,01 a 100, escrito como 1,50, sem separador de milhar\.$/),
   ).toBeDefined();
   await app.user.clear(cost);
   await app.user.type(cost, "1.5");
-  expect(dialog.getByText(/^Um valor de 0,01 a 100/)).toBeDefined();
+  expect(form.getByText(/^Um valor de 0,01 a 100/)).toBeDefined();
   await app.user.clear(cost);
   await app.user.type(cost, "1,5");
-  expect(dialog.queryByText(/^Um valor de 0,01 a 100/) === null).toBe(true);
+  expect(form.queryByText(/^Um valor de 0,01 a 100/) === null).toBe(true);
 });
 
 test("o limite de gasto de uma atribuição usa a vírgula decimal", async () => {

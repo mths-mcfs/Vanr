@@ -371,7 +371,7 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await asgToggle.getByRole("button", { name: t("work", "view.list") }).click();
     await expect(page.getByRole("region", { name: t("work", "asg.panel") })).toBeVisible();
 
-    // 2. Routine triggers -> agent -> target graph toggle.
+    // 2. Routine triggers -> agent -> target graph, opened from the routine.
     const rtnRes = await api.post(`${base}/routines`, {
       data: {
         name: "Daily graph digest",
@@ -385,15 +385,13 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     expect(rtnRes.ok()).toBe(true);
 
     await page.goto(`/workspace/${owner.workspace.id}/routines`);
-    const rtnCard = page.getByRole("article", { name: "Daily graph digest" });
-    await rtnCard
-      .getByRole("button", { name: t("work", "recur.details", { name: "Daily graph digest" }) })
+    // The routine opens on its own view; its graph is a sub-view of it.
+    await page.getByRole("link", { name: "Daily graph digest" }).click();
+    await page
+      .getByRole("region", { name: "Daily graph digest" })
+      .getByRole("link", { name: t("work", "recur.graph.open") })
       .click();
-    await rtnCard
-      .getByRole("group", { name: t("work", "view.mode") })
-      .getByRole("button", { name: t("work", "view.graph") })
-      .click();
-    const rtnGraph = rtnCard.getByRole("region", { name: t("work", "recur.graph.label") });
+    const rtnGraph = page.getByRole("region", { name: t("work", "recur.graph.label") });
     await expect(rtnGraph).toBeVisible();
     await expect(rtnGraph.locator(".work-graph__node")).toHaveCount(3);
     await expect(rtnGraph.locator('.work-graph__node[data-decision="true"]')).toHaveCount(0);
