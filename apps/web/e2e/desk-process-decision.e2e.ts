@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type APIRequestContext, type BrowserContext, request } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 const BOOT = join(import.meta.dirname, "desk-process-boot.ts");
 const BOOT_MS = 60_000;
@@ -178,17 +179,10 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
         await api.get(`${W}/channels`),
         "channels",
       );
-      const agent = await json<{ id: string }>(
-        await api.post(`${W}/agents`, {
-          data: {
-            name: "Desk",
-            handle: `desk${id}`,
-            role: "assistant",
-            channelIds: channels.filter((c) => c.isGeneral).map((c) => c.id),
-            isPrimary: true,
-          },
-        }),
-        "agent",
+      const agent = await principalAgent(
+        api,
+        { workspace },
+        { channelIds: channels.filter((c) => c.isGeneral).map((c) => c.id) },
       );
       const sector = async (name: string) => {
         const { sector: row } = await json<{ sector: { id: string } }>(

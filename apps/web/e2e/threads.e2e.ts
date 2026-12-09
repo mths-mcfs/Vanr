@@ -2,6 +2,7 @@
 // thread on a message beside the channel, an agent answers inside it, the thread shows in the list
 // and on its own page, and the person who started it closes it.
 import { expect, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 test.describe("threads", () => {
   test.setTimeout(90_000);
@@ -20,11 +21,7 @@ test.describe("threads", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const handle = `loom${Date.now().toString(36)}`;
-    const created = await api.post(`${base}/agents`, {
-      data: { name: "Loom", handle, role: "assistant", channelIds: [general] },
-    });
-    expect(created.ok()).toBe(true);
+    const { handle } = await principalAgent(api, owner, { channelIds: [general] });
     const posted = await api.post(`${base}/channels/${general}/messages`, {
       data: { body: "Which thread count for the linen run?", clientId: `thread-root-${handle}` },
     });

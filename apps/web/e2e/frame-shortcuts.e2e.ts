@@ -2,6 +2,7 @@
 // and pre-dispatch editor protection in real Chromium against the PGlite-backed server.
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 async function seedShortcutsWorkspace(api: APIRequestContext, owner: SeededMember) {
   const base = `/api/v1/workspaces/${owner.workspace.id}`;
@@ -11,16 +12,7 @@ async function seedShortcutsWorkspace(api: APIRequestContext, owner: SeededMembe
   const generalId = channels.find((channel) => channel.isGeneral)?.id;
   if (generalId === undefined) throw new Error("the workspace has no #general");
 
-  const agentRes = await api.post(`${base}/agents`, {
-    data: {
-      name: "Reunião",
-      handle: `reuniao${Date.now().toString(36)}`,
-      role: "assistant",
-      channelIds: [generalId],
-    },
-  });
-  expect(agentRes.ok()).toBe(true);
-  const { id: agentId } = (await agentRes.json()) as { id: string };
+  const { id: agentId } = await principalAgent(api, owner, { name: "Reunião", channelIds: [generalId] });
 
   const pageRes = await api.post(`${base}/wiki/pages`, {
     data: { title: "Ações da semana", body: "Initial notes." },

@@ -6,6 +6,7 @@
 //    node inspection, and computed WCAG contrast across light/dark + all 4 accents with data-grain="off".
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 /** Builds a minimal valid store-only ZIP archive in memory (no compression, zero external deps). */
 function makeStoreZip(entries: { name: string; content: string }[]): Buffer {
@@ -328,17 +329,7 @@ test.describe("visual graph views & JSON Canvas preview", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    const suffix = Date.now().toString(36);
-    const agentRes = await api.post(`${base}/agents`, {
-      data: {
-        name: "GraphAgent",
-        handle: `graphagent${suffix}`,
-        role: "assistant",
-        channelIds: [general],
-      },
-    });
-    expect(agentRes.ok()).toBe(true);
-    const { id: agentId } = (await agentRes.json()) as { id: string };
+    const { id: agentId } = await principalAgent(api, owner, { channelIds: [general] });
 
     // 1. Assignment with a pending human decision -> verify amber rail + contrast.
     const asgRes = await api.post(`${base}/assignments`, {

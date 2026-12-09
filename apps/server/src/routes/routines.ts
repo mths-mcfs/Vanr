@@ -35,7 +35,7 @@ import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, desc, eq, isNotNull, lte, ne, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { type AgentRow, agentInWorkspace, seesSpend } from "../agents";
+import { type AgentRow, agentInWorkspace, principalOf, seesSpend } from "../agents";
 import { writableChannel } from "../channels";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { estimateRoutine, recentRoutineCosts } from "../estimates";
@@ -75,6 +75,7 @@ import {
   skipRun,
   startRoutineRun,
   stopsRoutine,
+  storedTargetOf,
   targetSchema,
   toRoutine,
   toRoutines,
@@ -102,7 +103,8 @@ export const MAX_WEBHOOK_BODY = 10_000;
 
 const routineFields = {
   name: z.string().trim().max(120).optional(),
-  agentId: z.string().min(1),
+  /** Null (or left out at creation): none for a sector's process routine, the Principal Agent for any other. */
+  agentId: z.string().min(1).nullable(),
   prompt: z.string().trim().min(1).max(10_000),
   target: targetSchema,
   /** One trigger: the same as `triggers: [trigger]`. */
@@ -113,7 +115,12 @@ const routineFields = {
 /** The sector the routine runs for: a setting of the routine (like `active`), outside its versions and drafts. */
 const sectorField = z.string().min(1).max(80).nullable().optional();
 const routineInput = z
-  .object({ ...routineFields, active: z.boolean().optional(), sectorId: sectorField })
+  .object({
+    ...routineFields,
+    agentId: routineFields.agentId.default(null),
+    active: z.boolean().optional(),
+    sectorId: sectorField,
+  })
   .strict() satisfies z.ZodType<RoutineInput>;
 const routinePatch = z
   .object({
@@ -243,14 +250,14 @@ async function checkInput(
       "Review mode only works for routines that answer in a conversation",
     );
   if (input.target.kind === "process")
-    await requireRoutineProcess(deps.db, me.workspaceId, input.target, sectorId);
-  // Agentless (sector) process routines don't run yet: one without an agent is refused as a missing agent.
-  if (!input.agentId) throw notFound("Agent not found");
-  const agent = await agentInWorkspace(deps.db, me.workspaceId, input.agentId);
-  if (agent.archivedAt) throw notFound("Agent not found");
-  await requireCanTalk(deps.db, agent, me.userId);
+    await requireRoutineProcess(deps.db, me.workspaceId, me.userId, input.target, sectorId);
+  // Only a sector's process routine runs with no agent (`withAgent` gives any other the Principal Agent).
+  const agent = input.agentId ? await agentInWorkspace(deps.db, me.workspaceId, input.agentId) : null;
+  if (!agent && input.target.kind !== "process") throw notFound("Agent not found");
+  if (agent?.archivedAt) throw notFound("Agent not found");
+  if (agent) await requireCanTalk(deps.db, agent, me.userId);
   const { target } = input;
-  if (target.kind === "channel") {
+  if (target.kind === "channel" && agent) {
     await writableChannel(deps.db, {
       workspaceId: me.workspaceId,
       userId: me.userId,
@@ -288,7 +295,12 @@ async function checkInput(
       await checkTrigger(deps, me, agent, trigger);
 }
 
-async function checkTrigger(deps: AppDeps, me: WorkspaceMember, agent: AgentRow, trigger: RoutineTrigger) {
+async function checkTrigger(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  agent: AgentRow | null,
+  trigger: RoutineTrigger,
+) {
   if (trigger.kind === "event" && trigger.filter?.match) {
     const problem = await patternProblem(deps.db, trigger.filter.match);
     if (problem)
@@ -302,7 +314,9 @@ async function checkTrigger(deps: AppDeps, me: WorkspaceMember, agent: AgentRow,
     if (new Date(trigger.at) <= deps.now()) throw new HttpError(400, "rule.past", "That time has passed");
   }
   if (trigger.kind === "email") {
-    // The routine reads the inbox as the agent: it needs access to the inbox and to the folder.
+    // The routine reads the inbox as the agent: it needs one, with access to the inbox and to the folder.
+    if (!agent)
+      throw new HttpError(400, "routine.email_no_agent", "A routine with no agent can't read an inbox");
     const account = await mailAccountById(deps.db, me.workspaceId, trigger.accountId);
     if (account.via !== "imap")
       throw new HttpError(400, "routine.email_unsupported", "Use an inbox connected by IMAP", {
@@ -318,6 +332,21 @@ async function checkTrigger(deps: AppDeps, me: WorkspaceMember, agent: AgentRow,
         folder: trigger.folder,
       });
   }
+}
+
+/**
+ * The content with the agent it answers through: a sector's process routine may have none; any other routine with
+ * none answers through the workspace's Principal Agent.
+ */
+async function withAgent<T extends { agentId: string | null; target: StoredTarget }>(
+  deps: AppDeps,
+  workspaceId: string,
+  content: T,
+): Promise<T> {
+  if (content.agentId || content.target.kind === "process") return content;
+  const principal = await principalOf(deps.db, workspaceId);
+  if (!principal) throw notFound("The workspace has no Principal Agent");
+  return { ...content, agentId: principal.id };
 }
 
 /**
@@ -385,7 +414,7 @@ const defaultName = (prompt: string) => {
 const merged = (base: StoredContent, patch: Partial<RoutineFields>): StoredContent => ({
   name: patch.name !== undefined ? patch.name || defaultName(patch.prompt ?? base.prompt) : base.name,
   prompt: patch.prompt ?? base.prompt,
-  agentId: patch.agentId ?? base.agentId,
+  agentId: patch.agentId !== undefined ? patch.agentId : base.agentId,
   target: patch.target ?? base.target,
   triggers: triggersFrom(patch) ?? base.triggers,
   policy: patch.policy ? { ...base.policy, ...patch.policy } : base.policy,
@@ -551,14 +580,15 @@ export function registerRoutines(app: Hono<AppEnv>) {
     if (!triggers) throw new HttpError(400, "routine.no_trigger", "Give the routine a trigger");
     const sectorId = input.sectorId ?? null;
     if (sectorId) await requireRoutineSector(deps.db, me, sectorId);
-    await checkInput(deps, me, { ...input, triggers }, me.userId, undefined, sectorId);
+    const { agentId } = await withAgent(deps, me.workspaceId, input);
+    await checkInput(deps, me, { ...input, agentId, triggers }, me.userId, undefined, sectorId);
     // It starts paused: turning it on is an explicit action (`active: true` here, or the switch later).
     const row = await insertRoutine(deps, {
       workspaceId: me.workspaceId,
       content: {
         name: input.name || defaultName(input.prompt),
         prompt: input.prompt,
-        agentId: input.agentId,
+        agentId,
         target: input.target,
         triggers,
         policy: { ...DEFAULT_POLICY, ...input.policy },
@@ -587,14 +617,18 @@ export function registerRoutines(app: Hono<AppEnv>) {
       opened,
       async (scoped, row, me, kept) => {
         await checkSectorMove(scoped, me, row.sectorId, sectorId, row.createdBy);
-        const content = kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields));
+        const content = await withAgent(
+          scoped,
+          me.workspaceId,
+          kept(merged((draft ? draftContent(row) : null) ?? contentOf(row), fields)),
+        );
         const edit = { content, active: active ?? row.active, paused: active === false, sectorId };
         if (draft) return publish(scoped, row, me, { ...edit, clearDraft: true });
         // The screen sends the triggers on every publication: only different triggers start the series again (the
         // `count` and a "once" that already ran stay as they were).
         const sent = triggersFrom(fields);
         const restart = !!sent && !sameTriggers(content.triggers, triggersOf(row));
-        if (fields.agentId || fields.target || sent || fields.policy || sectorId !== undefined)
+        if (fields.agentId !== undefined || fields.target || sent || fields.policy || sectorId !== undefined)
           await checkInput(
             scoped,
             me,
@@ -615,7 +649,11 @@ export function registerRoutines(app: Hono<AppEnv>) {
   app.put(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
     const { version, draftRevision, ...patch } = await readJson(c, draftBody);
     return lockedEdit(c, { version, draftRevision, draft: true }, async (scoped, row, me, kept) => {
-      const content = kept(merged(draftContent(row) ?? contentOf(row), patch));
+      const content = await withAgent(
+        scoped,
+        me.workspaceId,
+        kept(merged(draftContent(row) ?? contentOf(row), patch)),
+      );
       await checkInput(scoped, me, content, row.createdBy, row);
       return saveDraft(scoped, row, content, me.userId, version);
     });
@@ -973,10 +1011,12 @@ export function registerRoutines(app: Hono<AppEnv>) {
     // The sender keeps the message and delivers it again once the sector resumes.
     if (await sectorStop(deps.db, row.workspaceId, row.sectorId))
       return c.json(errorBody("routine.sector_paused", "This routine's sector is paused"), 409);
-    const [agent] = row.agentId
-      ? await deps.db.select({ id: agents.id }).from(agents).where(eq(agents.id, row.agentId))
-      : [];
-    if (!agent) return c.json(errorBody("not_found", "Unknown webhook"), 404);
+    // A sector's process routine has no agent; any other routine needs its own to still exist.
+    if (row.agentId !== null) {
+      const [agent] = await deps.db.select({ id: agents.id }).from(agents).where(eq(agents.id, row.agentId));
+      if (!agent) return c.json(errorBody("not_found", "Unknown webhook"), 404);
+    } else if (storedTargetOf(row).kind !== "process")
+      return c.json(errorBody("not_found", "Unknown webhook"), 404);
     const reg = await registerFire(deps, row.id, {
       trigger: "webhook",
       key: `webhook:${check.id}`,
