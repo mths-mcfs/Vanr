@@ -39,7 +39,7 @@ describe("a wiki page", () => {
     const about = await screen.findByRole("dialog", { name: "About this page" });
     expect(within(about).getByText("Scout, yesterday")).toBeDefined();
     expect(within(about).getByText("Version 2")).toBeDefined();
-    expect(within(about).getByText("Read 12 times")).toBeDefined();
+    expect(within(about).getByText("12 times")).toBeDefined();
     await app.user.click(within(about).getByRole("button", { name: /^Links/ }));
     await waitFor(() => expect(app.address()).toBe(LINKS));
     const links = await screen.findByRole("dialog", { name: "Links" });

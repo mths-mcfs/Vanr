@@ -265,16 +265,17 @@ export default {
   "side.state.trashed": "na lixeira",
   "side.state.broken_anchor": "título sumiu",
   "side.failed": "Não foi possível carregar os links",
-  "side.readCount": { one: "Lida {count} vez", other: "Lida {count} vezes" },
+  "side.readCount": { one: "{count} vez", other: "{count} vezes" },
 
   "about.back": "Voltar para Sobre esta página",
   "about.changed": "Última alteração",
   "about.changedBy": "{who}, {when}",
-  "about.reads": "Lida por agentes",
+  "about.reads": "Lida pelo agente",
   "about.details": "Detalhes",
   "about.notes": "Comentários e propostas",
   "about.watched": { one: "{count} premissa", other: "{count} premissas" },
   "about.links": "Links",
+  "about.noBacklinks": "Nenhuma página liga aqui",
   "about.provenanceHint": "Marca cada bloco como escrito por uma pessoa ou por um agente.",
 
   "history.title": "Histórico de {title}",
@@ -441,7 +442,7 @@ export default {
   "governance.status.official": "Oficial",
   "governance.status.archived": "Arquivada",
   "governance.scope": "Pertence a",
-  "governance.global": "Todo o workspace",
+  "governance.global": "Todo o espaço de trabalho",
   "governance.sectorHidden": "Um setor que você não pode abrir",
   "governance.kind": "Tipo",
   "governance.kind.doc": "Documento",
@@ -450,7 +451,7 @@ export default {
   "governance.promote": "Tornar oficial",
   "governance.toDraft": "Voltar a rascunho",
   "governance.archive": "Arquivar",
-  "governance.onlyAdmins": "Só um admin pode tornar oficiais as páginas do workspace.",
+  "governance.onlyAdmins": "Só um admin pode tornar oficiais as páginas do espaço de trabalho.",
   "governance.onlyLeads": "Só quem lidera o setor ou um admin pode tornar oficiais as páginas dele.",
   "governance.publishFirst":
     "Publique ou descarte as alterações não publicadas antes: a situação da página muda só na versão publicada.",
@@ -477,7 +478,8 @@ export default {
   },
   "promotion.testModel":
     "Não há chave de modelo: as contradições foram conferidas por um modelo de teste, não um de verdade.",
-  "promotion.outOfBudget": "O workspace estourou o orçamento: algumas páginas não puderam ser conferidas.",
+  "promotion.outOfBudget":
+    "O espaço de trabalho estourou o orçamento: algumas páginas não puderam ser conferidas.",
   "promotion.staleTitle": "A página mudou",
   "promotion.stale":
     "Alguém salvou uma versão mais nova, ou as páginas oficiais mudaram. Confira como a página está agora.",
@@ -632,7 +634,7 @@ export default {
   "error.wiki.official.proposals":
     "Uma mudança proposta não cabe na página a que se destina. Copie o trecho exatamente.",
   "error.wiki.policy_spec": "Os limites da política não são válidos.",
-  "error.wiki.sector": "Escolha um setor ativo deste workspace.",
+  "error.wiki.sector": "Escolha um setor ativo deste espaço de trabalho.",
   "error.wiki.sector.member": "Só quem está no setor pode pôr uma página nele ou vigiar os dados dele.",
   "error.wiki.watcher.sector": "O setor da vigia tem de ser o da Base e o da página.",
   "error.wiki.watcher.manager": "Só quem criou a vigia, um admin ou quem lidera o setor pode mudá-la.",

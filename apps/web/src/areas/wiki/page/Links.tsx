@@ -3,7 +3,7 @@
 // (marked when the page is missing, in the trash or the anchor is gone). A view of the page's drawer.
 import { useApiQuery } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
-import { Button, Callout, Group, GroupLabel, Row, Skeleton } from "@vanr/ui";
+import { Button, Callout, Group, Row, Skeleton } from "@vanr/ui";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { plainSnippet } from "../shared.tsx";
@@ -53,9 +53,12 @@ export function Links({
       </div>
     );
 
-  const backlinks = t("side.backlinks", { count: panel.data.inboundLinks.length });
+  const backlinks =
+    panel.data.inboundLinks.length === 0
+      ? t("about.noBacklinks")
+      : t("side.backlinks", { count: panel.data.inboundLinks.length });
   const mentions = t("side.mentions", { count: panel.data.mentions.length });
-  const out = t("side.outgoing", { count: outgoing.length });
+  const out = outgoing.length === 0 ? t("side.noOutgoing") : t("side.outgoing", { count: outgoing.length });
   return (
     <>
       {panel.data.outline.length > 1 && (
@@ -88,10 +91,7 @@ export function Links({
       )}
       <section className="wiki-links__section" aria-label={backlinks}>
         {panel.data.inboundLinks.length === 0 ? (
-          <>
-            <GroupLabel>{backlinks}</GroupLabel>
-            <p className="wiki-about__empty">{t("side.noBacklinks")}</p>
-          </>
+          <p className="wiki-about__empty">{t("side.noBacklinks")}</p>
         ) : (
           <Group label={backlinks}>
             {panel.data.inboundLinks.map((link) => (
@@ -130,10 +130,7 @@ export function Links({
       )}
       <section className="wiki-links__section" aria-label={out}>
         {outgoing.length === 0 ? (
-          <>
-            <GroupLabel>{out}</GroupLabel>
-            <p className="wiki-about__empty">{t("side.noOutgoing")}</p>
-          </>
+          <p className="wiki-about__empty">{t("side.noOutgoing")}</p>
         ) : (
           <Group label={out}>
             {outgoing.map((link) => (

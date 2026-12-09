@@ -1328,6 +1328,14 @@
     min-width: 0;
   }
 
+  .wiki-history__against {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2) var(--vr-space-4);
+    color: var(--vr-fg-muted);
+  }
+
   .wiki-diff {
     display: flex;
     flex-direction: column;

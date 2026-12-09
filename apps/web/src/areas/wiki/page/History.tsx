@@ -6,7 +6,7 @@ import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WikiDiff, WikiPage } from "@vanr/contract";
 import { Button, Callout, Icon, Radio, RadioGroup, Spinner } from "@vanr/ui";
 import { RotateCcw } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
@@ -98,6 +98,7 @@ export function HistoryView({
   const versions = page.history;
   const [picked, setPicked] = useState(versions[0]?.version ?? page.version);
   const [against, setAgainst] = useState<Against>("previous");
+  const againstLabel = useId();
   // The first version is compared with itself: its whole text shows as it was.
   const from = against === "current" ? picked : Math.max(1, picked - 1);
   const to = against === "current" ? page.version : picked;
@@ -167,15 +168,18 @@ export function HistoryView({
           ))}
         </ol>
         <div className="wiki-history__compare">
-          <RadioGroup
-            aria-label={t("history.against")}
-            orientation="horizontal"
-            value={against}
-            onValueChange={(value) => setAgainst(value === "current" ? "current" : "previous")}
-          >
-            <Radio value="previous" label={t("history.previous")} />
-            <Radio value="current" label={t("history.current")} />
-          </RadioGroup>
+          <div className="wiki-history__against">
+            <span id={againstLabel}>{t("history.against")}</span>
+            <RadioGroup
+              aria-labelledby={againstLabel}
+              orientation="horizontal"
+              value={against}
+              onValueChange={(value) => setAgainst(value === "current" ? "current" : "previous")}
+            >
+              <Radio value="previous" label={t("history.previous")} />
+              <Radio value="current" label={t("history.current")} />
+            </RadioGroup>
+          </div>
           {restore.isError && (
             <Callout tone="danger" role="alert" title={t("history.restoreFailed")}>
               {describe(restore.error)}

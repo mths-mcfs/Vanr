@@ -195,7 +195,10 @@ export function AboutMain({
           kind="property"
           title={t("about.links")}
           {...(panel.data !== undefined && {
-            value: t("side.backlinks", { count: panel.data.inboundLinks.length }),
+            value:
+              panel.data.inboundLinks.length === 0
+                ? t("about.noBacklinks")
+                : t("side.backlinks", { count: panel.data.inboundLinks.length }),
           })}
           trailing="chevron"
           onClick={() => onView("links")}
