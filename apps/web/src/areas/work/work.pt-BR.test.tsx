@@ -66,19 +66,20 @@ test("the assignments, in Portuguese", async () => {
     languages: ["pt-BR"],
   });
   await screen.findByRole("heading", { level: 1, name: "Atribuições" });
-  const paper = within(screen.getByRole("article", { name: "Restock the paper room" }));
-  expect(paper.getByText("Trabalhando")).toBeDefined();
-  expect(paper.getByText("1 de 2 passos")).toBeDefined();
-  expect(paper.getByText("3 coisas esperam você")).toBeDefined();
-  expect(screen.getByRole("tab", { name: "Encerradas (1)" })).toBeDefined();
-  await app.user.click(paper.getByRole("link", { name: "Restock the paper room" }));
+  const waiting = within(await screen.findByRole("list", { name: "Esperando você" }));
+  const paper = waiting.getByRole("link", { name: /Restock the paper room/ });
+  expect(within(paper).getByText("1 decisão e mais 2")).toBeDefined();
+  expect(screen.getByRole("button", { name: "Mostrar 1 atribuição encerrada" })).toBeDefined();
+  await app.user.click(paper);
   const panel = within(await screen.findByRole("region", { name: "Atribuição" }));
-  expect(panel.getByText("Você é o dono")).toBeDefined();
+  expect(panel.getByText("trabalhando")).toBeDefined();
+  expect(panel.getByText("Dono")).toBeDefined();
+  expect(panel.getByText("1 execução")).toBeDefined();
   expect(panel.getByRole("button", { name: "Pausar" })).toBeDefined();
-  await app.user.click(panel.getByRole("tab", { name: "Esperando você" }));
   const decision = within(await panel.findByRole("article", { name: "Decisão" }));
+  expect(decision.getByText("espera você")).toBeDefined();
   expect(decision.getByRole("button", { name: "Escolher Northpaper" })).toBeDefined();
-  expect(decision.getByText("Recomendada")).toBeDefined();
+  expect(decision.getByText("recomendada")).toBeDefined();
 });
 
 test("os limites em dólares usam a vírgula decimal: o ponto é separador de milhar", async () => {
@@ -115,7 +116,7 @@ test("o limite de gasto de uma atribuição usa a vírgula decimal", async () =>
     languages: ["pt-BR"],
   });
   const panel = within(await screen.findByRole("region", { name: "Atribuição" }));
-  await app.user.click(panel.getByRole("tab", { name: "Configurações" }));
+  await app.user.click(panel.getByRole("button", { name: "Como roda" }));
   const dollars = await panel.findByRole("textbox", { name: "Limite de gasto (USD)" });
   // What is saved shows as Portuguese writes it.
   expect((dollars as HTMLInputElement).value).toBe("2,5");

@@ -30,7 +30,7 @@ import { useChannelSubscription } from "../../../realtime/react.tsx";
 import { type Actors, useActors, useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { RichText } from "../RichText.tsx";
-import { Files, People, Settings, Steps, Trail, Waiting } from "./PanelParts.tsx";
+import { Files, type LimitsDraft, People, Settings, Steps, Trail, Waiting } from "./PanelParts.tsx";
 import {
   assignmentKeys,
   CLOSE_NOTE_MAX,
@@ -108,6 +108,7 @@ function PanelBody({
   const view = onView === undefined ? ownView : shownView;
   const open = onView ?? setOwnView;
   const [closing, setClosing] = useState(false);
+  const [limitsDraft, setLimitsDraft] = useState<LimitsDraft | null>(null);
   const rights = {
     act: assignment.actionable,
     comment: assignment.role !== null && assignment.role !== "view",
@@ -157,7 +158,7 @@ function PanelBody({
           {view === "trail" && <Trail {...part} actors={actors} />}
           {view === "people" && <People {...part} />}
           {view === "files" && <Files {...part} />}
-          {view === "settings" && <Settings {...part} />}
+          {view === "settings" && <Settings {...part} draft={limitsDraft} onDraft={setLimitsDraft} />}
           {view === "map" && (
             <Suspense fallback={<PartLoading />}>
               <AssignmentGraph workspaceId={workspaceId} assignment={assignment} />

@@ -712,15 +712,12 @@ describe("List/Graph screen toggles", () => {
       { kind: "error", status: 500, code: "internal" },
       1 + QUERY_RETRIES,
     );
+    // Straight to the map, as from its address: the page's own cards would read the decisions first.
     const app = await renderApp({
-      path: "/workspace/workspace_birchwood/assignments/asg_paper",
+      path: "/workspace/workspace_birchwood/assignments/asg_paper?view=map",
       signedInAs: "usr_ana",
       server,
     });
-    await screen.findByRole("heading", { level: 1, name: "Restock the paper room" });
-    await app.user.click(
-      within(screen.getByRole("group", { name: "View mode" })).getByRole("button", { name: "Graph" }),
-    );
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("What waits on you could not be loaded");
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
@@ -774,25 +771,27 @@ describe("List/Graph screen toggles", () => {
     expect(await screen.findByRole("dialog", { name: "The webhook's secret" })).toBeDefined();
   });
 
-  test("assignment preserves unsaved Settings input across List <-> Graph toggles and supports keyboard node inspection", async () => {
+  test("assignment keeps unsaved settings input across the map and back, and supports keyboard node inspection", async () => {
     const app = await renderApp({
       path: "/workspace/workspace_birchwood/assignments/asg_paper",
       signedInAs: "usr_ana",
     });
     await screen.findByRole("heading", { level: 1, name: "Restock the paper room" });
-    await app.user.click(screen.getByRole("tab", { name: "Settings" }));
+    await app.user.click(screen.getByRole("button", { name: "How it runs" }));
     const minutes = await screen.findByRole("textbox", { name: /Minutes/i });
     await app.user.clear(minutes);
     await app.user.type(minutes, "45");
 
-    const mode = screen.getByRole("group", { name: "View mode" });
-    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
+    // Back to the assignment, then to its map: the settings view is gone from the page meanwhile.
+    await app.user.click(screen.getByRole("button", { name: "Restock the paper room" }));
+    await app.user.click(await screen.findByRole("button", { name: "See it as a map" }));
     const graphRegion = await screen.findByRole("region", { name: "Assignment graph" });
+    expect(screen.queryByRole("textbox", { name: /Minutes/i }) === null).toBe(true);
 
     // S3: Enter/Space opens inspector; Escape from inside inspector or node closes it without
     // reaching document-level Escape listeners (e.g. Radix Dialog) and restores node focus.
     const node = graphRegion.querySelector<HTMLElement>(".react-flow__node[data-id]");
-    expect(node).not.toBeNull();
+    expect(node === null).toBe(false);
     let docEscapes = 0;
     const onDocEscape = (e: KeyboardEvent) => {
       if (e.key === "Escape") docEscapes++;
@@ -805,7 +804,9 @@ describe("List/Graph screen toggles", () => {
       const inspector = await screen.findByRole("complementary", { name: "Selected node" });
       within(inspector).getByRole("button", { name: "Close details" }).focus();
       await app.user.keyboard("{Escape}");
-      await waitFor(() => expect(screen.queryByRole("complementary", { name: "Selected node" })).toBeNull());
+      await waitFor(() =>
+        expect(screen.queryByRole("complementary", { name: "Selected node" }) === null).toBe(true),
+      );
       expect(document.activeElement).toBe(node);
       expect(docEscapes).toBe(0);
 
@@ -818,15 +819,18 @@ describe("List/Graph screen toggles", () => {
       await app.user.keyboard(" ");
       expect(await screen.findByRole("complementary", { name: "Selected node" })).toBeDefined();
       await app.user.keyboard("{Escape}");
-      await waitFor(() => expect(screen.queryByRole("complementary", { name: "Selected node" })).toBeNull());
+      await waitFor(() =>
+        expect(screen.queryByRole("complementary", { name: "Selected node" }) === null).toBe(true),
+      );
       expect(docEscapes).toBe(2);
     } finally {
       document.removeEventListener("keydown", onDocEscape, { capture: true });
       document.removeEventListener("keydown", onDocEscape);
     }
 
-    // S2: switching back to List keeps the unsaved Settings minutes value intact.
-    await app.user.click(within(mode).getByRole("button", { name: "List" }));
+    // S2: back from the map to how it runs, the unsaved minutes are still there.
+    await app.user.click(screen.getByRole("button", { name: "Restock the paper room" }));
+    await app.user.click(await screen.findByRole("button", { name: "How it runs" }));
     const after = await screen.findByRole("textbox", { name: /Minutes/i });
     expect((after as HTMLInputElement).value).toBe("45");
   });

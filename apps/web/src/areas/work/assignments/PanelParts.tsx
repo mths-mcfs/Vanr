@@ -475,14 +475,38 @@ const BOUNDS: Record<(typeof LIMITS)[number], Limit> = {
   minutes: { min: 0, max: 1_000_000, step: 1 },
 };
 
+type LimitValues = Record<(typeof LIMITS)[number], string>;
+
+/**
+ * What the person typed in the limit fields and not saved yet, with the language they typed it in. The panel
+ * keeps it, so it survives going to another sub-view (the map) and back.
+ */
+export type LimitsDraft = { locale: string; values: LimitValues };
+
 /** How the assignment runs: what it used, command approval on the runner, its limits, and resuming jobs. */
-export function Settings(part: Part) {
+export function Settings({
+  draft,
+  onDraft,
+  ...part
+}: Part & { draft: LimitsDraft | null; onDraft: (draft: LimitsDraft) => void }) {
   // A change of language starts the fields again, so an amount is written with that language's mark.
   const { locale } = useLocale();
-  return <SettingsForm key={locale} {...part} />;
+  return (
+    <SettingsForm
+      key={locale}
+      {...part}
+      typed={draft?.locale === locale ? draft.values : null}
+      onType={(values) => onDraft({ locale, values })}
+    />
+  );
 }
 
-function SettingsForm({ workspaceId, assignment }: Part) {
+function SettingsForm({
+  workspaceId,
+  assignment,
+  typed,
+  onType,
+}: Part & { typed: LimitValues | null; onType: (values: LimitValues) => void }) {
   const t = useMessages("work");
   const mark = decimalMark(useLocale().locale);
   const outcome = useOutcome();
@@ -499,11 +523,13 @@ function SettingsForm({ workspaceId, assignment }: Part) {
   const policy = useApiMutation("setAssignmentCommandApproval", refresh);
   const update = useApiMutation("updateAssignment", refresh);
   const dropRule = useApiMutation("deleteAssignmentCommandRule", refresh);
-  const [limits, setLimits] = useState(() => ({
+  // Until the person types, the fields show the limits as saved.
+  const limits = typed ?? {
     dollars: assignment.limits.dollars === null ? "" : formatLimit(assignment.limits.dollars, mark),
     steps: assignment.limits.steps === null ? "" : String(assignment.limits.steps),
     minutes: assignment.limits.minutes === null ? "" : String(assignment.limits.minutes),
-  }));
+  };
+  const setLimits = onType;
   const used = <Summary workspaceId={workspaceId} assignment={assignment} />;
   if (!assignment.manageable)
     return (
