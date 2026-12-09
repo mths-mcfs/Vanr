@@ -746,6 +746,11 @@ interface VersionMeta {
   author: Author;
   reason?: string;
   approvedByUserId?: string | null;
+  /**
+   * The person an agent's precedent write stands on (S7): checked as the writer, never recorded as an approval.
+   * Without it, an agent's change stands on `approvedByUserId`.
+   */
+  requesterUserId?: string | null;
   restoredFromSeq?: number | null;
 }
 
@@ -1010,8 +1015,8 @@ export async function changeMemory(
             candidateStore.workspaceId,
             candidateStore.sectorId,
             { type: meta.author.type, id: meta.author.id },
-            // An agent's change stands on the person who approved it.
-            meta.approvedByUserId ?? null,
+            // An agent's change stands on the person who asked for it, or else on the one who approved it.
+            meta.requesterUserId ?? meta.approvedByUserId ?? null,
           );
         await lockStore(tx, candidateStore);
         lockedStore = candidateStore;
@@ -1747,7 +1752,11 @@ export function memoryTxWriter(deps: { now: () => Date }): MemoryTxWriterPort<Tx
           at: at.toISOString(),
         },
       };
-      const meta = { author: authorOf(input.actor), reason: "precedent" };
+      const meta = {
+        author: authorOf(input.actor),
+        reason: "precedent",
+        requesterUserId: input.requesterUserId ?? null,
+      };
       const row = input.supersedes
         ? (await supersedeMemory(tx, at, input.supersedes, values, { ...meta, store, endsAt: validFrom }))
             .created

@@ -611,6 +611,30 @@ describe("who writes", () => {
   });
 });
 
+describe("an agent superseding a precedent", () => {
+  test("stands on the person who asked: their authority supersedes, someone else's is refused, and no approval is recorded", async () => {
+    const t = await team();
+    const asked = (requester: Person) => ({
+      actor: { type: "agent" as const, id: t.bot },
+      requesterUserId: requester.user.id,
+    });
+    const old = await write(t, { processId: t.quote, path: "rule.md", text: "Rule v1" });
+    // A member who only reads the sector and someone outside it supersede nothing, and the old item stays in force.
+    for (const who of [t.mia, t.olga]) {
+      const err = await failure(
+        write(t, { ...asked(who), processId: t.quote, text: "Rule v2", supersedes: old }),
+      );
+      expect([err.status, err.code]).toEqual([403, "memory.precedent_writer"]);
+    }
+    expect((await rowOf(old)).supersededBy).toBeNull();
+    // The lead's request supersedes it; the requester is the writer, not an approver of the versions.
+    const next = await write(t, { ...asked(t.leo), processId: t.quote, text: "Rule v2", supersedes: old });
+    expect((await rowOf(old)).supersededBy).toBe(next);
+    const versions = [...(await versionsOf(old)), ...(await versionsOf(next))];
+    expect(versions.map((v) => v.approvedByUserId)).toEqual(versions.map(() => null));
+  });
+});
+
 describe("routes", () => {
   test("members of the sector read; everyone else gets 404; only the lead and admins write", async () => {
     const t = await team();
