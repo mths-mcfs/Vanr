@@ -1,21 +1,38 @@
-// Every thread of the workspace this person can read, newest activity first, in tabs (all, at work,
-// assignments, closed, archived), with filters for what needs them and what is theirs, and a search.
+// Every thread of the workspace this person can read, newest activity first, in groups by day. One
+// compact control picks which threads (all, at work, assignments, closed, archived) and narrows them to
+// what waits on the person or what they started; the choice lives in the address, so it can be shared
+// and the browser's back undoes it. A search finds a thread by its title or first message.
 // The list follows no channel live: it is read again when the screen comes back and once a minute.
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { queryKey, shouldRetry, useVanrClient } from "@vanr/client/react";
 import type { ThreadInfo } from "@vanr/contract";
-import { Button, Checkbox, Chip, EmptyState, Icon, Input, Tabs, TabsList, TabsTrigger } from "@vanr/ui";
-import { MessagesSquare } from "lucide-react";
+import {
+  Button,
+  EmptyState,
+  Group,
+  Icon,
+  Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuSeparator,
+  MenuTrigger,
+  Row,
+  Screen,
+} from "@vanr/ui";
+import { Check, ChevronDown, MessagesSquare } from "lucide-react";
 import { useEffect, useState } from "react";
-import { AppLink, useRouteParams } from "../../app/navigation.tsx";
+import { z } from "zod";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
-import { useMessages } from "../../i18n/react.tsx";
-import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
 import { useDirectory } from "../control/cards.ts";
 
-export const TABS = ["all", "working", "assignments", "closed", "archived"] as const;
-type Tab = (typeof TABS)[number];
+export const VIEWS = ["all", "working", "assignments", "closed", "archived"] as const;
+type View = (typeof VIEWS)[number];
 
 /** Threads per page, as the server sends them. */
 const PAGE = 30;
@@ -26,6 +43,15 @@ export const SEARCH_WAIT_MS = 250;
 /** The list is read again this often while it is open. */
 const REFRESH_MS = 60_000;
 
+/** Which threads, from the address: `?view=closed&needsMe=1&mine=1`. */
+const ListSearch = z.object({
+  view: z.enum(VIEWS).optional(),
+  needsMe: z.literal("1").optional(),
+  mine: z.literal("1").optional(),
+});
+type ListSearch = z.infer<typeof ListSearch>;
+const NO_SEARCH: ListSearch = {};
+
 function useSettled(value: string, ms: number): string {
   const clock = useClock();
   const [settled, setSettled] = useState(value);
@@ -33,52 +59,140 @@ function useSettled(value: string, ms: number): string {
   return settled;
 }
 
-function Row({ thread }: { thread: ThreadInfo }) {
+const dayKey = (date: Date) => `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+
+/** The threads in runs of the same day, in the order they came. */
+function byDay(threads: readonly ThreadInfo[]): { key: string; date: Date; threads: ThreadInfo[] }[] {
+  const days: { key: string; date: Date; threads: ThreadInfo[] }[] = [];
+  for (const thread of threads) {
+    const date = new Date(thread.lastTouchedAt);
+    const key = dayKey(date);
+    const last = days.at(-1);
+    if (last?.key === key) last.threads.push(thread);
+    else days.push({ key, date, threads: [thread] });
+  }
+  return days;
+}
+
+/** "Today", "Yesterday", or the date: "Monday, December 7", with the year when it isn't this one. */
+function useDayLabel(): (date: Date) => string {
   const t = useMessages("chat");
-  const ago = useRelativeTime();
+  const { locale } = useLocale();
+  const now = new Date(useClock().now());
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  return (date) => {
+    if (dayKey(date) === dayKey(now)) return t("threads.today");
+    if (dayKey(date) === dayKey(yesterday)) return t("threads.yesterday");
+    return new Intl.DateTimeFormat(locale, {
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      ...(date.getFullYear() !== now.getFullYear() && { year: "numeric" }),
+    }).format(date);
+  };
+}
+
+function ThreadRow({ thread, view }: { thread: ThreadInfo; view: View }) {
+  const t = useMessages("chat");
+  const { locale } = useLocale();
   const { workspaceId } = useRouteParams("threads");
   const directory = useDirectory(workspaceId);
-  const title = thread.title !== "" ? thread.title : thread.openingText;
+  const nameOf = (actor: ThreadInfo["opener"]) =>
+    actor.type === "agent" ? directory.agentName(actor.id) : directory.personName(actor.id);
   const where =
     thread.venue === "channel"
       ? `#${thread.channelName}`
-      : t("threads.dmWith", {
-          name:
-            thread.opener.type === "agent"
-              ? directory.agentName(thread.opener.id)
-              : directory.personName(thread.opener.id),
-        });
+      : t("threads.dmWith", { name: nameOf(thread.opener) });
   const last = thread.lastMessage;
+  // A closed thread among the open ones says so; in its own view it goes without saying.
+  const state = thread.state !== "open" && view === "all" ? t(`thread.state.${thread.state}`) : null;
   return (
-    <li className="chat-threads__row">
-      <AppLink className="chat-threads__link" route="thread" params={{ workspaceId, threadId: thread.id }}>
-        <span className="chat-threads__title">{title}</span>
-      </AppLink>
-      <span className="chat-threads__meta">
-        <span>{where}</span>
-        <span>
-          {thread.replyCount === 0
-            ? t("thread.noReplies")
-            : t("thread.replies", { count: thread.replyCount })}
-        </span>
-        <time dateTime={thread.lastTouchedAt}>{ago(thread.lastTouchedAt)}</time>
-        {thread.state !== "open" && <Chip>{t(`thread.state.${thread.state}`)}</Chip>}
-        {thread.working && <Chip>{t("threads.working")}</Chip>}
-        {thread.actionNeeded && <Chip>{t("threads.waitsOnYou")}</Chip>}
-        {thread.assignment !== null && <Chip>{t("threads.assignment")}</Chip>}
-      </span>
-      {last !== null && (
-        <span className="chat-threads__last">
-          {t("threads.last", {
-            name:
-              last.author.type === "agent"
-                ? directory.agentName(last.author.id)
-                : directory.personName(last.author.id),
-            text: last.excerpt,
-          })}
-        </span>
-      )}
-    </li>
+    <Row
+      title={thread.title !== "" ? thread.title : thread.openingText}
+      detail={last === null ? where : t("threads.detail", { where, name: nameOf(last.author) })}
+      value={
+        thread.actionNeeded ? (
+          t("threads.waitsOnYou")
+        ) : state !== null ? (
+          state
+        ) : (
+          <time dateTime={thread.lastTouchedAt}>
+            {new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" }).format(
+              new Date(thread.lastTouchedAt),
+            )}
+          </time>
+        )
+      }
+      valueTone={thread.actionNeeded ? "decision" : "muted"}
+      // A thread an agent is working in is lit, as in the sidebar.
+      trailing={
+        thread.working ? (
+          <span className="chat-threads__working">
+            <span className="vr-visually-hidden">{t("threads.working")}</span>
+          </span>
+        ) : undefined
+      }
+      link={<AppLink route="thread" params={{ workspaceId, threadId: thread.id }} />}
+    />
+  );
+}
+
+/** The one control over which threads show: a view, and two narrowings that go with all but one. */
+function Which({ search, onChange }: { search: ListSearch; onChange: (next: ListSearch) => void }) {
+  const t = useMessages("chat");
+  const view = search.view ?? "all";
+  const narrows = view !== "assignments";
+  const picked = [
+    t(`threads.view.${view}`),
+    ...(narrows && search.needsMe !== undefined ? [t("threads.needsMe")] : []),
+    ...(narrows && search.mine !== undefined ? [t("threads.own")] : []),
+  ];
+  const toggle = (key: "needsMe" | "mine") =>
+    onChange({ ...search, [key]: search[key] === undefined ? "1" : undefined });
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button variant="quiet" aria-label={t("threads.which", { picked: picked.join(", ") })}>
+          {picked.join(" · ")}
+          <Icon icon={ChevronDown} size="sm" />
+        </Button>
+      </MenuTrigger>
+      <MenuContent align="end">
+        <MenuRadioGroup
+          value={view}
+          onValueChange={(value) => {
+            const next = VIEWS.find((each) => each === value) ?? "all";
+            onChange({ ...search, view: next === "all" ? undefined : next });
+          }}
+        >
+          {VIEWS.map((each) => (
+            <MenuRadioItem key={each} value={each}>
+              {t(`threads.view.${each}`)}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+        {narrows && (
+          <>
+            <MenuSeparator />
+            {(["needsMe", "mine"] as const).map((key) => (
+              <MenuItem
+                key={key}
+                role="menuitemcheckbox"
+                aria-checked={search[key] !== undefined}
+                icon={search[key] !== undefined ? <Icon icon={Check} size="sm" /> : undefined}
+                onSelect={(event) => {
+                  event.preventDefault();
+                  toggle(key);
+                }}
+              >
+                {t(key === "needsMe" ? "threads.needsMe" : "threads.own")}
+              </MenuItem>
+            ))}
+          </>
+        )}
+      </MenuContent>
+    </Menu>
   );
 }
 
@@ -87,21 +201,23 @@ export function ThreadsScreen() {
   const shell = useMessages("shell");
   const describe = useErrorMessage("chat");
   const client = useVanrClient();
+  const go = useGo();
+  const dayLabel = useDayLabel();
   const { workspaceId } = useRouteParams("threads");
-  const [tab, setTab] = useState<Tab>("all");
-  const [needsMe, setNeedsMe] = useState(false);
-  const [mine, setMine] = useState(false);
+  const search = useSearch(ListSearch, NO_SEARCH);
+  const view = search.view ?? "all";
   const [typed, setTyped] = useState("");
   const q = useSettled(typed.trim(), SEARCH_WAIT_MS);
   useDocumentTitle(shell("route.threads"));
-  const filters = tab !== "assignments";
+  const narrows = view !== "assignments";
   const query = {
-    tab,
-    ...(filters && needsMe && { actionNeeded: true as const }),
-    ...(filters && mine && { mine: true as const }),
+    tab: view,
+    ...(narrows && search.needsMe !== undefined && { actionNeeded: true as const }),
+    ...(narrows && search.mine !== undefined && { mine: true as const }),
     ...(q !== "" && { q }),
     limit: PAGE,
   };
+  const narrowed = q !== "" || view !== "all" || query.actionNeeded === true || query.mine === true;
   const pages = useInfiniteQuery({
     queryKey: [...queryKey(client, "listThreads", { workspaceId, query }), "pages"],
     queryFn: ({ pageParam, signal }) =>
@@ -119,19 +235,16 @@ export function ThreadsScreen() {
   const threads = pages.data?.pages.flatMap((page) => page.threads) ?? [];
   // A later page or a refresh that failed keeps the pages already shown, with a note under them.
   const moreFailed = pages.isError && pages.data !== undefined ? pages.error : null;
+  const choose = (next: ListSearch) =>
+    void go(
+      "threads",
+      { workspaceId },
+      { search: { view: next.view, needsMe: next.needsMe, mine: next.mine } },
+    );
 
   return (
-    <div className="page chat-threads">
-      <h1 className="page__title">{shell("route.threads")}</h1>
-      <Tabs value={tab} onValueChange={(value) => setTab(TABS.find((each) => each === value) ?? "all")}>
-        <TabsList aria-label={t("threads.tabs")}>
-          {TABS.map((each) => (
-            <TabsTrigger key={each} value={each}>
-              {t(`threads.tab.${each}`)}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-      </Tabs>
+    <Screen className="chat-threads">
+      <h1 className="vr-visually-hidden">{shell("route.threads")}</h1>
       <div className="chat-threads__tools">
         <Input
           type="search"
@@ -141,20 +254,7 @@ export function ThreadsScreen() {
           value={typed}
           onChange={(event) => setTyped(event.target.value)}
         />
-        {filters && (
-          <>
-            <Checkbox
-              label={t("threads.needsMe")}
-              checked={needsMe}
-              onCheckedChange={(value) => setNeedsMe(value === true)}
-            />
-            <Checkbox
-              label={t("threads.own")}
-              checked={mine}
-              onCheckedChange={(value) => setMine(value === true)}
-            />
-          </>
-        )}
+        <Which search={search} onChange={choose} />
       </div>
       {pages.isPending ? (
         <ScreenLoading />
@@ -169,22 +269,45 @@ export function ThreadsScreen() {
         <EmptyState
           icon={<Icon icon={MessagesSquare} size="lg" />}
           title={q !== "" ? t("threads.noMatch", { query: q }) : t("threads.empty")}
-          description={t("threads.emptyHint")}
+          description={narrowed ? undefined : t("threads.emptyHint")}
+          action={
+            narrowed ? (
+              <Button
+                variant="quiet"
+                onClick={() => {
+                  setTyped("");
+                  choose({});
+                }}
+              >
+                {t("threads.showAll")}
+              </Button>
+            ) : undefined
+          }
         />
       ) : (
         <>
           {/* A first page emptied by a lost channel still leads to the pages after it. */}
           {threads.length > 0 && (
-            <ul className="chat-threads__list" aria-label={t("threads.rows")}>
-              {threads.map((thread) => (
-                <Row key={thread.id} thread={thread} />
+            <section className="chat-threads__days" aria-label={t("threads.rows")}>
+              {byDay(threads).map((day) => (
+                <Group key={day.key} label={dayLabel(day.date)} list>
+                  {day.threads.map((thread) => (
+                    <ThreadRow key={thread.id} thread={thread} view={view} />
+                  ))}
+                </Group>
               ))}
-            </ul>
+            </section>
           )}
           {pages.hasNextPage && (
-            <Button loading={pages.isFetchingNextPage} onClick={() => void pages.fetchNextPage()}>
-              {t("threads.next")}
-            </Button>
+            <div className="chat-threads__more">
+              <Button
+                variant="quiet"
+                loading={pages.isFetchingNextPage}
+                onClick={() => void pages.fetchNextPage()}
+              >
+                {t("threads.next")}
+              </Button>
+            </div>
           )}
           {moreFailed !== null && (
             <p className="chat-note chat-note--danger" role="alert">
@@ -193,6 +316,6 @@ export function ThreadsScreen() {
           )}
         </>
       )}
-    </div>
+    </Screen>
   );
 }

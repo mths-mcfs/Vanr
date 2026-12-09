@@ -7,9 +7,19 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Message, ThreadInfo, ThreadState } from "@vanr/contract";
-import { Button, Chip, Icon, Menu, MenuContent, MenuItem, MenuTrigger, Skeleton } from "@vanr/ui";
-import { ArrowLeft, Bell, BellOff, Maximize2, MicOff, X } from "lucide-react";
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Button,
+  Icon,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuSeparator,
+  MenuTrigger,
+  Screen,
+  Skeleton,
+} from "@vanr/ui";
+import { ArrowLeft, Bell, BellOff, Maximize2, Mic, MicOff, MoreHorizontal, X } from "lucide-react";
+import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -41,44 +51,54 @@ const EXCERPT = 80;
 /** Two replies of one author closer than this read as one, as in the channel. */
 const RUN_OF_MESSAGES_MS = 5 * 60_000;
 
-/** Mutes an agent in this thread (it carries on only when mentioned), or lets it carry on again. */
-function MuteMenu({
+/**
+ * What else can be done with the thread, in one menu: muting an agent in it (it then carries on only
+ * when mentioned) and, for whoever may manage it, closing, reopening or bringing it back from the
+ * archive. Nothing to offer, no menu.
+ */
+function ThreadMenu({
   rootId,
+  info,
   agentIds,
-  muted,
 }: {
   rootId: string;
+  info: ThreadInfo | undefined;
   agentIds: readonly string[];
-  muted: readonly string[];
 }) {
   const t = useMessages("chat");
-  const { workspaceId, directory } = useConversation();
+  const { workspaceId, member, directory } = useConversation();
   const outcome = useOutcome();
-  const stale = () => [{ method: "getThread" as const, args: { workspaceId, threadId: rootId } }];
+  const stale = () => [
+    { method: "getThread" as const, args: { workspaceId, threadId: rootId } },
+    { method: "listThreads" as const, args: { workspaceId } },
+  ];
   const mute = useApiMutation("muteThreadAgent", { invalidates: stale });
   const unmute = useApiMutation("unmuteThreadAgent", { invalidates: stale });
+  const act = useApiMutation("runActionOnThread", { invalidates: stale });
+  const muted = info?.mutedAgentIds ?? [];
   // A muted agent stays on the list even once its replies scrolled out of the loaded ones.
-  const options = [...new Set([...agentIds, ...muted])];
-  if (options.length === 0) return null;
+  const agents = member ? [...new Set([...agentIds, ...muted])] : [];
+  const next = info?.manageable === true ? NEXT_STATE[info.state] : undefined;
+  if (agents.length === 0 && next === undefined) return null;
   return (
     <Menu>
       <MenuTrigger asChild>
         <Button
           size="sm"
           variant="ghost"
-          loading={mute.isPending || unmute.isPending}
-          icon={<Icon icon={MicOff} size="sm" />}
-        >
-          {muted.length === 0 ? t("mute.button") : t("mute.buttonCount", { count: muted.length })}
-        </Button>
+          aria-label={t("thread.more")}
+          loading={mute.isPending || unmute.isPending || act.isPending}
+          icon={<Icon icon={MoreHorizontal} size="sm" />}
+        />
       </MenuTrigger>
-      <MenuContent>
-        {options.map((agentId) => {
+      <MenuContent align="end">
+        {agents.map((agentId) => {
           const name = directory.agentName(agentId);
           const quiet = muted.includes(agentId);
           return (
             <MenuItem
               key={agentId}
+              icon={<Icon icon={quiet ? Mic : MicOff} size="sm" />}
               onSelect={() =>
                 (quiet ? unmute : mute).mutate(
                   { workspaceId, threadId: rootId, agentId },
@@ -93,6 +113,22 @@ function MuteMenu({
             </MenuItem>
           );
         })}
+        {agents.length > 0 && next !== undefined && <MenuSeparator />}
+        {next !== undefined && (
+          <MenuItem
+            onSelect={() =>
+              act.mutate(
+                { workspaceId, threadId: rootId, action: next },
+                {
+                  onSuccess: () => outcome.done(t(ACTION_TEXT[next].done)),
+                  onError: (error) => outcome.failed(error),
+                },
+              )
+            }
+          >
+            {t(ACTION_TEXT[next].label)}
+          </MenuItem>
+        )}
       </MenuContent>
     </Menu>
   );
@@ -108,7 +144,7 @@ function Controls({
   agentIds: readonly string[];
 }) {
   const t = useMessages("chat");
-  const { workspaceId, member } = useConversation();
+  const { workspaceId } = useConversation();
   const outcome = useOutcome();
   const stale = () => [
     { method: "getThread" as const, args: { workspaceId, threadId: rootId } },
@@ -116,10 +152,8 @@ function Controls({
   ];
   const follow = useApiMutation("followThread", { invalidates: stale });
   const unfollow = useApiMutation("unfollowThread", { invalidates: stale });
-  const act = useApiMutation("runActionOnThread", { invalidates: stale });
   const following = info?.following ?? false;
   const toggle = following ? unfollow : follow;
-  const next = info === undefined ? undefined : NEXT_STATE[info.state];
   return (
     <div className="chat-thread__controls">
       <Button
@@ -134,26 +168,8 @@ function Controls({
       >
         {following ? t("thread.tracking") : t("thread.track")}
       </Button>
-      {member && <MuteMenu rootId={rootId} agentIds={agentIds} muted={info?.mutedAgentIds ?? []} />}
       <RecapButton threadId={rootId} />
-      {info?.manageable === true && next !== undefined && (
-        <Button
-          size="sm"
-          variant="ghost"
-          loading={act.isPending}
-          onClick={() =>
-            act.mutate(
-              { workspaceId, threadId: rootId, action: next },
-              {
-                onSuccess: () => outcome.done(t(ACTION_TEXT[next].done)),
-                onError: (error) => outcome.failed(error),
-              },
-            )
-          }
-        >
-          {t(ACTION_TEXT[next].label)}
-        </Button>
-      )}
+      <ThreadMenu rootId={rootId} info={info} agentIds={agentIds} />
     </div>
   );
 }
@@ -163,9 +179,12 @@ export function ThreadPanel({
   member,
   onClose,
   onLost,
+  lead,
 }: {
   rootId: string;
   member: boolean;
+  /** At the start of the head: on the thread's own page, the way back and into the channel. */
+  lead?: ReactNode;
   /** Beside the channel: closes the panel. Left out on the thread's own page. */
   onClose?: () => void;
   /** The person can no longer read the thread's channel. */
@@ -174,7 +193,7 @@ export function ThreadPanel({
   const t = useMessages("chat");
   const common = useMessages("common");
   const describe = useErrorMessage("chat");
-  const { workspaceId, channelId, me, readableChannels } = useConversation();
+  const { workspaceId, channelId, me } = useConversation();
   const info = useApiQuery("getThread", { workspaceId, threadId: rootId });
   const history = useHistory(workspaceId, channelId, me.userId, rootId);
   const { runs, active } = useLiveRuns(workspaceId, channelId);
@@ -237,18 +256,15 @@ export function ThreadPanel({
       data-page={onClose === undefined || undefined}
     >
       <header className="chat-thread__head">
-        <div className="chat-thread__titles">
-          <h2 className="chat-thread__title">{title}</h2>
-          <p className="chat-thread__where">
-            {data !== undefined && readableChannels.has(data.channelId) && data.venue === "channel" && (
-              <AppLink route="channel" params={{ workspaceId, channelId: data.channelId }}>
-                #{data.channelName}
-              </AppLink>
-            )}
-            {state !== "open" && <Chip>{t(`thread.state.${state}`)}</Chip>}
-            {replyCount > 0 && <span>{counted}</span>}
-          </p>
-        </div>
+        {/* The title is the root message or names it, and the list or the sidebar shows it: here it
+            only names the region. */}
+        <h2 className="vr-visually-hidden">{title}</h2>
+        {lead}
+        {state !== "open" && <span className="chat-thread__state">{t(`thread.state.${state}`)}</span>}
+        <span className="chat-thread__fill" />
+        {(data !== undefined || root !== undefined) && (
+          <Controls rootId={rootId} info={data} agentIds={spoke} />
+        )}
         {onClose !== undefined && (
           <div className="chat-thread__window">
             {/* A thread with no record yet has no page of its own: it lives beside its channel. */}
@@ -271,9 +287,6 @@ export function ThreadPanel({
               <Icon icon={X} size="sm" />
             </button>
           </div>
-        )}
-        {(data !== undefined || root !== undefined) && (
-          <Controls rootId={rootId} info={data} agentIds={spoke} />
         )}
       </header>
       {info.isError && info.error.status !== 404 && (
@@ -437,53 +450,59 @@ function ThreadPage({ workspaceId, threadId }: { workspaceId: string; threadId: 
   );
   if (missing)
     return (
-      <div className="page">
-        {back}
+      <Screen width="narrow" className="chat-thread-gone">
         <ForgetThread workspaceId={workspaceId} threadId={threadId} channelId={forgotten.current} />
-        <h1 className="page__title">{t("thread.gone")}</h1>
-        <p className="page__lead">{t("thread.goneText")}</p>
-      </div>
+        <h1 className="chat-thread-gone__title">{t("thread.gone")}</h1>
+        <p className="chat-thread-gone__text">{t("thread.goneText")}</p>
+        {back}
+      </Screen>
     );
   if (info.isPending || channels.isPending) return <ScreenLoading />;
   if (info.isError || channels.isError)
     return (
-      <div className="page">
-        {back}
-        <h1 className="page__title">{t("thread.pageFailed")}</h1>
-        {
-          <p className="page__lead">
-            {describe(info.isError ? info.error : channels.error)}{" "}
-            <Button
-              onClick={() => {
-                void info.refetch();
-                void channels.refetch();
-              }}
-            >
-              {common("action.retry")}
-            </Button>
-          </p>
-        }
-      </div>
+      <Screen width="narrow" className="chat-thread-gone">
+        <h1 className="chat-thread-gone__title">{t("thread.pageFailed")}</h1>
+        <p className="chat-thread-gone__text">{describe(info.isError ? info.error : channels.error)}</p>
+        <div className="chat-thread-gone__actions">
+          <Button
+            variant="primary"
+            onClick={() => {
+              void info.refetch();
+              void channels.refetch();
+            }}
+          >
+            {common("action.retry")}
+          </Button>
+          {back}
+        </div>
+      </Screen>
     );
   const thread = info.data;
   const member = channels.data.find((channel) => channel.id === thread.channelId)?.isMember ?? true;
   return (
     <ConversationProvider workspaceId={workspaceId} channelId={thread.channelId} member={member}>
       <div className="chat chat--thread">
-        <header className="chat__head">
-          {back}
-          <h1 className="vr-visually-hidden">{thread.title || t("thread.untitled")}</h1>
-          {thread.venue === "channel" && (
-            <AppLink
-              route="channel"
-              params={{ workspaceId, channelId: thread.channelId }}
-              search={{ thread: thread.id }}
-            >
-              {t("thread.inChannel", { channel: thread.channelName })}
-            </AppLink>
-          )}
-        </header>
-        <ThreadPanel rootId={thread.id} member={member} onLost={onLost} />
+        <h1 className="vr-visually-hidden">{thread.title || t("thread.untitled")}</h1>
+        <ThreadPanel
+          rootId={thread.id}
+          member={member}
+          onLost={onLost}
+          lead={
+            <>
+              {back}
+              {thread.venue === "channel" && (
+                <AppLink
+                  className="chat-thread__where"
+                  route="channel"
+                  params={{ workspaceId, channelId: thread.channelId }}
+                  search={{ thread: thread.id }}
+                >
+                  {t("thread.inChannel", { channel: thread.channelName })}
+                </AppLink>
+              )}
+            </>
+          }
+        />
       </div>
     </ConversationProvider>
   );
