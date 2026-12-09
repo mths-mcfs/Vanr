@@ -1,5 +1,6 @@
 // Threads against the fake server: beside a channel and on their own page, following and managing
-// them, the list with its tabs, filters and search, and correcting an agent's answer.
+// them, the list with its tabs, filters and search, correcting an agent's answer, and the Principal
+// Agent's threads (started from its place, listed in the sidebar, lit while at work).
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
@@ -906,5 +907,124 @@ describe("the thread list after a lost channel", () => {
         true,
       ),
     );
+  });
+});
+
+describe("the Principal Agent's threads", () => {
+  const sidebar = () => screen.getByRole("complementary", { name: "Workspace sidebar" });
+  const listed = () =>
+    within(within(sidebar()).getByRole("region", { name: "Threads" }))
+      .queryAllByRole("link")
+      .map((link) => link.textContent);
+
+  test("each first message from the start page opens a thread of its own, and both list in the sidebar, no channel's", async () => {
+    const server = newServer();
+    seedThread(server);
+    const app = await open("/agent", "usr_ana", server);
+    const starters = await screen.findByRole("list", { name: "Messages to begin with" });
+    expect(
+      within(starters)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([
+      "Help me set up a sector for our support team",
+      "Draft a process for handling a refund request",
+      "Summarize what each sector did this week",
+    ]);
+    expect(await within(sidebar()).findByText("No threads yet. Start one with the + above.")).toBeDefined();
+
+    await app.user.type(screen.getByRole("textbox", { name: "Start a new thread" }), "Set up support{Enter}");
+    const panel = await screen.findByRole("region", { name: "Thread" });
+    expect(app.address()).toMatch(new RegExp(`/workspace/${WS}/agent/msg_\\w+$`));
+    expect(within(panel).getByRole("heading", { level: 2, name: "Set up support" })).toBeDefined();
+    expect(within(panel).getByRole("textbox", { name: "Reply in the thread" })).toBeDefined();
+    // Who the agent is stays above the thread.
+    expect(screen.getByRole("heading", { level: 1, name: "Scout" })).toBeDefined();
+    await waitFor(() => expect(listed()).toEqual(["Set up support"]));
+
+    await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
+    await app.user.type(
+      await screen.findByRole("textbox", { name: "Start a new thread" }),
+      "Summarize the week{Enter}",
+    );
+    await waitFor(() => expect(listed().sort()).toEqual(["Set up support", "Summarize the week"]));
+    const started = server.calls.filter((call) => call.method === "createPrincipalThread");
+    expect(started.map((call) => call.params.body)).toEqual(["Set up support", "Summarize the week"]);
+    // The channel's thread never shows among them.
+    expect(listed().includes("Hartley paper")).toBe(false);
+    const current = within(sidebar()).getByRole("link", { name: "Summarize the week" });
+    expect(current.getAttribute("aria-current")).toBe("page");
+  });
+
+  test("a thread is lit in the sidebar while a run works in it", async () => {
+    const server = newServer();
+    const app = await open("/agent", "usr_ana", server);
+    await app.user.type(await screen.findByRole("textbox", { name: "Start a new thread" }), "Busy{Enter}");
+    await screen.findByRole("region", { name: "Thread" });
+    await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
+    await app.user.type(await screen.findByRole("textbox", { name: "Start a new thread" }), "Idle{Enter}");
+    await waitFor(() => expect(listed().sort()).toEqual(["Busy", "Idle"]));
+    const busy = server.chat.threads.find((each) => each.openingText === "Busy");
+    if (busy === undefined) throw new Error("no thread");
+    const run = {
+      workspaceId: WS,
+      runId: "run_busy",
+      agentId: "agt_scout",
+      channelId: busy.channelId,
+      initiatedBy: "usr_ana",
+      threadId: busy.id,
+    };
+    await act(async () => {
+      server.chat.startRun(run);
+      server.emit(WS, { type: "run.status_changed", ...run, status: "running" }, busy.channelId);
+    });
+    const link = (name: string) => within(sidebar()).getByRole("link", { name: new RegExp(`^${name}`) });
+    await waitFor(() => expect(link("Busy").textContent).toBe("Busyat work"));
+    expect(link("Idle").textContent).toBe("Idle");
+    await act(async () => {
+      server.chat.endRun("run_busy");
+      server.emit(WS, { type: "run.stopped", ...run }, busy.channelId);
+    });
+    await waitFor(() => expect(link("Busy").textContent).toBe("Busy"));
+  });
+
+  test("a thread that didn't start says why, and the retry sends the same message once more", async () => {
+    const server = newServer();
+    server.force("createPrincipalThread", { kind: "error", status: 500, code: "internal" });
+    const app = await open("/agent", "usr_ana", server);
+    await app.user.type(await screen.findByRole("textbox", { name: "Start a new thread" }), "Hello{Enter}");
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/^The thread didn't start: /);
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await screen.findByRole("region", { name: "Thread" });
+    const sent = server.calls.filter((call) => call.method === "createPrincipalThread");
+    expect(sent.length).toBe(2);
+    expect(sent[1]?.params.clientId).toBe(sent[0]?.params.clientId);
+    expect(server.chat.threads.filter((each) => each.openingText === "Hello").length).toBe(1);
+  });
+
+  test("a channel's thread at the Principal Agent's address opens on the threads' own page", async () => {
+    const server = newServer();
+    seedThread(server);
+    const app = await open("/agent/msg_root", "usr_ana", server);
+    await waitFor(() => expect(app.address()).toBe(`/workspace/${WS}/threads/msg_root`));
+    expect(await screen.findByRole("link", { name: "Open in #general" })).toBeDefined();
+  });
+
+  test("a thread that isn't there says so and leads to a new one", async () => {
+    await open("/agent/msg_nope");
+    expect(await screen.findByRole("heading", { level: 1, name: "There's no thread here" })).toBeDefined();
+    expect(screen.getByRole("link", { name: "Start a new thread" }).getAttribute("href")).toBe(
+      `/workspace/${WS}/agent`,
+    );
+  });
+
+  test("a workspace with no Principal Agent says so", async () => {
+    const server = newServer();
+    for (const agent of server.agents) agent.isPrimary = false;
+    await open("/agent", "usr_ana", server);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "This workspace has no Principal Agent yet" }),
+    ).toBeDefined();
   });
 });

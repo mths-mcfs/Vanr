@@ -24,8 +24,9 @@ describe("an agent's profile", () => {
     expect(cover).toContain("At work");
     await waitFor(() => expect(screen.getByText("Model · Claude Haiku 5.5")).toBeDefined());
     expect(document.title).toBe("Scout | Birchwood Labs | Vanr");
+    // Scout is the Principal Agent: its direct message is its own place.
     await app.user.click(screen.getByRole("button", { name: "Message Scout" }));
-    expect(app.address()).toBe("/workspace/workspace_birchwood/dm/agent/agt_scout");
+    await waitFor(() => expect(app.address()).toBe("/workspace/workspace_birchwood/agent"));
   });
 
   test("the header says it is at work, not that a run is going: the run may wait on a person", async () => {

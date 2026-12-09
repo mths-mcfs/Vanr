@@ -585,6 +585,26 @@ export function DmPersonScreen() {
 }
 
 export function DmAgentScreen() {
-  const { agentId } = useRouteParams("dmAgent");
+  const t = useMessages("chat");
+  const { workspaceId, agentId } = useRouteParams("dmAgent");
+  const { thread } = useSearch(ThreadAddress, NO_THREAD);
+  const go = useGo();
+  // The Principal Agent is talked to in threads of its own place; any other agent keeps its direct message.
+  const principal = useApiQuery("getPrincipalAgent", { workspaceId });
+  const isPrincipal = principal.data?.id === agentId;
+  // Once: on the way out the address changes under this screen, and the thread would be lost.
+  const redirected = useRef(false);
+  useEffect(() => {
+    if (!isPrincipal || redirected.current) return;
+    redirected.current = true;
+    if (thread === undefined) void go("principal", { workspaceId }, { replace: true });
+    else void go("principalThread", { workspaceId, threadId: thread }, { replace: true });
+  }, [isPrincipal, thread, go, workspaceId]);
+  if (principal.isPending || isPrincipal)
+    return (
+      <div className="page" aria-busy="true">
+        <Spinner label={t("dm.starting")} />
+      </div>
+    );
   return <DirectScreen key={agentId} target={{ kind: "agent", agentId }} />;
 }

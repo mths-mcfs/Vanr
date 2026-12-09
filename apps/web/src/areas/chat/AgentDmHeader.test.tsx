@@ -7,8 +7,10 @@ import { firstSentence } from "./AgentDmHeader.tsx";
 
 const WS = "workspace_birchwood";
 
+/** A direct message with Scout, here not the Principal Agent: the Principal's address is its own place. */
 function serverWithDm(): FakeServer {
   const server = newServer();
+  for (const agent of server.agents) agent.isPrimary = false;
   server.state.channels.push({
     id: "dm_scout",
     workspaceId: WS,

@@ -1,8 +1,9 @@
-// The conversations in the sidebar, in three groups that fold: channels, agents and people. Only
-// what the server lists is drawn, so a private channel someone is not in never shows, not even its
-// count. A conversation with something unread stands out and says how much.
+// The conversations in the sidebar, in two groups that fold: channels and people (the Principal Agent
+// has a place of its own, with its threads in the sidebar). Only what the server lists is drawn, so a
+// private channel someone is not in never shows, not even its count. A conversation with something
+// unread stands out and says how much.
 import { useApiQuery } from "@vanr/client/react";
-import { AgentSigil, Avatar, Icon, Skeleton } from "@vanr/ui";
+import { Avatar, Icon, Skeleton } from "@vanr/ui";
 import { ChevronDown, Compass, Hash, Lock, Plus } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
@@ -103,23 +104,15 @@ function WorkspaceChannels({ workspaceId }: { workspaceId: string }) {
   const [dialog, setDialog] = useState<"create" | "browse" | "dm" | null>(null);
   const channels = useApiQuery("listChannels", scope);
   const dms = useApiQuery("getDms", scope);
-  const agents = useApiQuery("listAgents", scope);
   const members = useApiQuery("getPeople", scope);
 
   const dmChannels = new Set((dms.data ?? []).map((dm) => dm.channelId));
   const rooms = (channels.data ?? []).filter((channel) => !dmChannels.has(channel.id));
   const visible = rooms.filter((channel) => channel.isMember);
-  const agentUnread = new Map(
-    (dms.data ?? []).filter((dm) => dm.with.type === "agent").map((dm) => [dm.with.id, dm.unread]),
-  );
   const people = (dms.data ?? []).filter((dm) => dm.with.type === "person");
   const online = new Set(
     (members.data ?? []).filter((member) => member.online).map((member) => member.userId),
   );
-  const teammates = (agents.data ?? []).filter((agent) => agent.archivedAt === null);
-  // Lit only for a run this person may see: the server's list follows who can read each run.
-  const runs = useApiQuery("listActiveRuns", scope);
-  const atWork = new Set((runs.data ?? []).map((run) => run.agentId));
 
   const close = () => setDialog(null);
   return (
@@ -177,45 +170,6 @@ function WorkspaceChannels({ workspaceId }: { workspaceId: string }) {
                       count={channel.unreadCount}
                       label={t("side.unread", { count: channel.unreadCount })}
                     />
-                  </AppLink>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </Group>
-      <Group
-        title={t("side.agents")}
-        label={t("side.agentsGroup")}
-        count={[...agentUnread.values()].reduce((sum, count) => sum + count, 0)}
-      >
-        {agents.isPending ? (
-          <Loading />
-        ) : agents.isError ? (
-          <Failed what={t("side.agentsFailed")} onRetry={() => void agents.refetch()} />
-        ) : teammates.length === 0 ? (
-          <p className="side__quiet">{t("side.noAgents")}</p>
-        ) : (
-          <ul className="chat-side__list">
-            {teammates.map((agent) => {
-              const unread = agentUnread.get(agent.id) ?? 0;
-              return (
-                <li key={agent.id}>
-                  <AppLink
-                    className="side__link chat-side__link"
-                    route="dmAgent"
-                    params={{ workspaceId, agentId: agent.id }}
-                    data-unread={unread > 0 || undefined}
-                  >
-                    <AgentSigil
-                      agentId={agent.id}
-                      name=""
-                      size="sm"
-                      aria-hidden="true"
-                      working={atWork.has(agent.id)}
-                    />
-                    <span className="chat-side__name">{agent.name}</span>
-                    <Unread count={unread} label={t("side.unread", { count: unread })} />
                   </AppLink>
                 </li>
               );

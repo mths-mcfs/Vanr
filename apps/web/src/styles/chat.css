@@ -2379,4 +2379,86 @@
     width: 100%;
     box-sizing: border-box;
   }
+
+  /* ---------- The Principal Agent's place ---------- */
+
+  /* A thread at work in the sidebar's list: a lit dot at the end of its row. */
+  .chat-side__working {
+    flex: none;
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    border-radius: 50%;
+    background-color: var(--vr-accent);
+  }
+
+  /* The start page and a thread are one wide column under who the agent is. */
+  .chat--principal .chat-thread[data-page] {
+    max-width: none;
+  }
+
+  .chat-principal {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: var(--vr-space-3);
+    min-height: 100%;
+  }
+
+  .chat-principal__lead {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .chat-principal__starting {
+    padding: var(--vr-space-3) var(--vr-space-4);
+  }
+
+  /* A process draft, in place in the conversation. */
+  .chat-process {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    margin-block: var(--vr-space-2);
+    padding: var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .chat-process__head,
+  .chat-process__facts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .chat-process__name {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-strong);
+    overflow-wrap: anywhere;
+  }
+
+  .chat-process__steps {
+    margin: 0;
+    padding-inline-start: var(--vr-space-5);
+  }
+
+  .chat-process__more,
+  .chat-process__dry {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .chat-process__open {
+    align-self: flex-start;
+    color: var(--vr-accent-fg);
+  }
 }
