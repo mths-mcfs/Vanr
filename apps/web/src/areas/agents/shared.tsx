@@ -11,10 +11,7 @@ import { useSession } from "../../session/react.tsx";
 /** The server's own limits: the forms stop at them instead of sending what it would refuse. */
 export const NAME_MAX = 60;
 export const INSTRUCTIONS_MAX = 20_000;
-export const DESCRIPTION_MAX = 2_000;
 export const REASON_MAX = 500;
-export const HANDLE_MAX = 32;
-export const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 export const SKILL_NAME_MAX = 120;
 export const SKILL_DESCRIPTION_MAX = 1000;
 export const SKILL_BODY_MAX = 100_000;
@@ -48,18 +45,6 @@ export const RUN_BADGE: Record<RunStatus, WorkStatus> = {
   canceled: "paused",
 };
 
-/** A handle from a name: no accents, lowercase, words joined by a hyphen, at most 32 characters. */
-export function handleFromName(name: string): string {
-  return name
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^[-_]+|-+$/g, "")
-    .slice(0, HANDLE_MAX)
-    .replace(/-+$/, "");
-}
-
 export type AgentRights = {
   role: Role;
   userId: string | undefined;
@@ -73,8 +58,6 @@ export type AgentRights = {
   editScope: boolean;
   /** Sees the owner's tools (the lab's cases, the agent's skills), archived or not. */
   editor: boolean;
-  /** Names the workspace's Principal Agent: whoever configures the workspace and manages agents (the server's rule). */
-  principal: boolean;
 };
 
 /** What the signed-in person may do in a workspace, and with one agent of it. The server decides; this hides. */
@@ -95,7 +78,6 @@ export function useAgentRights(
     editLook: (manage || owner) && live,
     editScope: (manage || (owner && agent?.isPrimary !== true)) && live,
     editor: manage || owner,
-    principal: manage && can(role, "configure"),
   };
 }
 

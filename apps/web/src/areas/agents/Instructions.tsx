@@ -24,22 +24,31 @@ const refetchAgent = (workspaceId: string, agentId: string) => [
   { method: "listAgentInstructionVersions" as const, args: { workspaceId, agentId } },
 ];
 
+type Save = ReturnType<typeof useApiMutation<"updateAgent">>;
+
 export function Instructions({ agent, workspaceId, rights }: Props) {
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  // Here, not in the editor: the saved text comes back and starts the editor over before the history's refetch
+  // ends, and the save's pending state and its toast outlive that.
+  const save = useApiMutation("updateAgent", {
+    invalidates: () => refetchAgent(workspaceId, agent.id),
+    onSuccess: () => outcome.done(t("instructions.saved")),
+    onError: outcome.failed,
+  });
   return (
     <>
       {/* A new text from elsewhere (a restore, another tab) starts the editor over. */}
-      <Editor key={agent.instructions} agent={agent} workspaceId={workspaceId} rights={rights} />
+      <Editor key={agent.instructions} agent={agent} workspaceId={workspaceId} rights={rights} save={save} />
       <History agent={agent} workspaceId={workspaceId} rights={rights} />
     </>
   );
 }
 
-function Editor({ agent, workspaceId, rights }: Props) {
+function Editor({ agent, workspaceId, rights, save }: Props & { save: Save }) {
   const t = useMessages("agents");
-  const outcome = useOutcome();
   const [text, setText] = useState(agent.instructions);
   const [reason, setReason] = useState("");
-  const save = useApiMutation("updateAgent", { invalidates: () => refetchAgent(workspaceId, agent.id) });
   const dirty = text !== agent.instructions;
   return (
     <Section title={t("instructions.title")} help={t("instructions.help")}>
@@ -78,17 +87,14 @@ function Editor({ agent, workspaceId, rights }: Props) {
               variant="primary"
               loading={save.isPending}
               onClick={() =>
-                save.mutate(
-                  {
-                    workspaceId,
-                    agentId: agent.id,
-                    body: {
-                      instructions: text,
-                      ...(reason.trim() !== "" && { instructionsReason: reason.trim() }),
-                    },
+                save.mutate({
+                  workspaceId,
+                  agentId: agent.id,
+                  body: {
+                    instructions: text,
+                    ...(reason.trim() !== "" && { instructionsReason: reason.trim() }),
                   },
-                  { onSuccess: () => outcome.done(t("instructions.saved")), onError: outcome.failed },
-                )
+                })
               }
             >
               {t("instructions.save")}

@@ -119,6 +119,9 @@ function Report({ workspaceId, report }: { workspaceId: string; report: UsageRep
   const t = useMessages("control");
   const { locale } = useLocale();
   const dollars = useDollars();
+  // The Principal Agent's name leads to its settings section; any other agent's, to its page.
+  const agents = useApiQuery("listAgents", { workspaceId });
+  const principalId = agents.data?.find((agent) => agent.isPrimary === true)?.id;
   const since = new Intl.DateTimeFormat(locale, { dateStyle: "long", timeZone: "UTC" }).format(
     new Date(report.since),
   );
@@ -189,13 +192,23 @@ function Report({ workspaceId, report }: { workspaceId: string; report: UsageRep
           <ul className="spend-list" aria-label={t("use.byAgent")}>
             {report.agents.map((agent) => (
               <li key={agent.agentId} className="spend-list__row spend-list__row--agent">
-                <AppLink
-                  className="app-link spend-list__name"
-                  route="agent"
-                  params={{ workspaceId, agentId: agent.agentId }}
-                >
-                  {agent.name}
-                </AppLink>
+                {agent.agentId === principalId ? (
+                  <AppLink
+                    className="app-link spend-list__name"
+                    route="settings"
+                    params={{ workspaceId, section: "agent" }}
+                  >
+                    {agent.name}
+                  </AppLink>
+                ) : (
+                  <AppLink
+                    className="app-link spend-list__name"
+                    route="agent"
+                    params={{ workspaceId, agentId: agent.agentId }}
+                  >
+                    {agent.name}
+                  </AppLink>
+                )}
                 <span className="spend-list__calls">
                   {t(agent.budgetInherited ? "use.agentDefault" : "use.agentOwn", {
                     budget: dollars(agent.budgetPerMonthUsd),

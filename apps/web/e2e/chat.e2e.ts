@@ -369,24 +369,11 @@ test.describe("chat", () => {
     await expect(log.getByText(word)).toHaveCount(0);
     expect(await found()).toBe(0);
 
-    // From its profile the owner lets Kiln answer every message in #general, directly.
-    const channelOf = async () => {
-      const read = await api.get(`${base}/agents/${agent.id}`);
-      expect(read.ok()).toBe(true);
-      const { channels } = (await read.json()) as {
-        channels: { id: string; replyMode: string; draftFirst: boolean }[];
-      };
-      return channels.find((each) => each.id === general);
-    };
-    await page.goto(`/workspace/${owner.workspace.id}/agents/${agent.id}`);
-    const where = page.getByRole("list", { name: t("agents", "overview.where") });
-    await where
-      .getByRole("combobox", { name: t("agents", "overview.modeIn", { channel: "general" }) })
-      .click();
-    await page.getByRole("option", { name: t("agents", "overview.mode.auto"), exact: true }).click();
-    await expect.poll(async () => (await channelOf())?.replyMode).toBe("auto");
-    await where.getByRole("checkbox", { name: t("agents", "overview.draftFirst") }).click();
-    await expect.poll(async () => (await channelOf())?.draftFirst).toBe(false);
+    // The owner lets Kiln answer every message in #general, directly.
+    const direct = await api.put(`${base}/agents/${agent.id}/channels`, {
+      data: { channels: [{ channelId: general, replyMode: "auto", draftFirst: false }] },
+    });
+    expect(direct.ok()).toBe(true);
 
     // Back in #general a message without @ reaches it.
     await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);

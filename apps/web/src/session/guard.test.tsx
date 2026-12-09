@@ -88,30 +88,30 @@ describe("a session that ends in the middle", () => {
     app.server.blockConnections(true);
     app.server.expireSessions();
     // Three calls fail at once: the frame's own and the screen's.
-    await app.user.click(screen.getByRole("link", { name: "Agents" }));
+    await app.user.click(screen.getByRole("link", { name: "Knowledge" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
     expect((await screen.findByRole("status")).textContent).toBe(
       "Your session ended. Sign in to pick up where you left off.",
     );
     expect(app.address()).toMatch(
-      /^\/login\?redirect=%2Fworkspace%2Fworkspace_birchwood(%2Fagents)?&reason=ended$/,
+      /^\/login\?redirect=%2Fworkspace%2Fworkspace_birchwood(%2Fwiki)?&reason=ended$/,
     );
     app.server.blockConnections(false);
     await signIn(app, "ana@birchwood.example");
-    await waitFor(() => expect(app.address()).toMatch(/^\/workspace\/workspace_birchwood(\/agents)?$/));
+    await waitFor(() => expect(app.address()).toMatch(/^\/workspace\/workspace_birchwood(\/wiki)?$/));
     expect(screen.queryByRole("heading", { level: 1, name: "Sign in" })).toBeNull();
   });
 
   test("the real-time connection closing with 4401 does the same", async () => {
     const app = await renderApp({
-      path: "/workspace/workspace_birchwood/agents",
+      path: "/workspace/workspace_birchwood/skills",
       signedInAs: "usr_ana",
     });
-    await screen.findByRole("heading", { level: 1, name: "Agents" });
+    await screen.findByRole("heading", { level: 1, name: "Skills" });
     await waitFor(() => expect(app.server.openSockets()).toHaveLength(1));
     await act(async () => app.server.expireSessions());
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
-    expect(app.address()).toBe("/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fagents&reason=ended");
+    expect(app.address()).toBe("/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fskills&reason=ended");
   });
 
   test("an open form keeps what was typed and gives it back to the same person", async () => {

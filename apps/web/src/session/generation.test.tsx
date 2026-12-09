@@ -148,9 +148,9 @@ describe("two tabs of one browser", () => {
     expect(app.jar.session).toBeUndefined();
     // Nothing tells this tab until it asks the server for something.
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Birchwood Labs");
-    await app.user.click(screen.getByRole("link", { name: "Agents" }));
+    await app.user.click(screen.getByRole("link", { name: "Knowledge" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
-    expect(app.address()).toBe("/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fagents&reason=ended");
+    expect(app.address()).toBe("/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fwiki&reason=ended");
     expect(app.runtime.gate.userId()).toBeNull();
     expect(app.server.openSockets()).toEqual([]);
   });

@@ -1,30 +1,21 @@
-// Agents end to end, against the real server and its runtime with the fake model: a new workspace's Principal Agent,
-// create an agent, test new instructions in the lab, turn one of its runs into a workspace skill, and give it a new look.
+// The workspace's Principal Agent end to end, against the real server and its runtime with the fake model: its
+// settings at `/settings/agent` (where the old team's address leads), new instructions tested in the lab, one of its
+// runs turned into a workspace skill, and a new look.
 import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
-/** An agent made through the API, in the workspace's #general. */
-async function createAgent(
-  api: APIRequestContext,
-  workspaceId: string,
-  name: string,
-  handle: string,
-  appearance?: Record<string, string>,
-) {
+/** The workspace's #general. */
+async function generalOf(api: APIRequestContext, workspaceId: string) {
   const channels = await api.get(`/api/v1/workspaces/${workspaceId}/channels`);
   expect(channels.ok()).toBe(true);
   const { channels: list } = (await channels.json()) as { channels: { id: string; isGeneral: boolean }[] };
   const general = list.find((channel) => channel.isGeneral);
   if (general === undefined) throw new Error("the workspace has no #general");
-  const created = await api.post(`/api/v1/workspaces/${workspaceId}/agents`, {
-    data: { name, handle, role: "assistant", channelIds: [general.id], appearance },
-  });
-  expect(created.ok()).toBe(true);
-  const agent = (await created.json()) as { id: string };
-  return { agentId: agent.id, generalId: general.id };
+  return general.id;
 }
 
-test("an owner creates an agent step by step, and a member sees it after a reload", async ({
+test("an owner finds the Principal Agent in the workspace's settings, with no team, harness or archive", async ({
   page,
   t,
   seedUser,
@@ -32,57 +23,42 @@ test("an owner creates an agent step by step, and a member sees it after a reloa
 }) => {
   const owner = await seedUser({ workspace: "Agent Journey" });
   const member = await seedUser({ joins: { by: owner } });
+  const settings = `/workspace/${owner.workspace.id}/settings/agent`;
   await signIn(owner);
+  // The old team's address leads to the workspace's one agent.
   await page.goto(`/workspace/${owner.workspace.id}/agents`);
-  // A new workspace already has its Principal Agent, and nothing else.
-  await expect(page.getByRole("region", { name: t("agents", "principal.title") })).toContainText(
-    "@principal",
-  );
-  await expect(page.getByText(t("agents", "team.empty.title"))).toHaveCount(0);
-  await page.getByRole("button", { name: t("agents", "team.add") }).click();
+  await expect(page).toHaveURL(new RegExp(`${settings}$`));
+  await expect(page.getByRole("main").getByText("@principal")).toBeVisible();
+  const tabs = page.getByRole("tablist", { name: t("agents", "profile.tabs") }).getByRole("tab");
+  await expect(tabs).toHaveText([
+    t("agents", "tab.overview"),
+    t("agents", "tab.instructions"),
+    t("agents", "tab.lab"),
+    t("agents", "tab.memory"),
+    t("agents", "tab.model"),
+    t("agents", "tab.skills"),
+    t("agents", "tab.activity"),
+    t("agents", "tab.settings"),
+  ]);
 
-  const step = (name: string, at: number) =>
-    page.getByRole("form", { name: t("agents", "new.stepOf", { at, total: 6, step: name }) });
-  const next = () => page.getByRole("button", { name: t("agents", "new.next") }).click();
+  // The model is picked among the key's models: no harness on a runner to switch to.
+  await page.getByRole("tab", { name: t("agents", "tab.model") }).click();
+  await expect(page).toHaveURL(new RegExp(`${settings}\\?tab=model$`));
+  await expect(page.getByRole("combobox", { name: t("agents", "model.field") })).toBeVisible();
+  await expect(page.getByRole("tabpanel").getByRole("radio")).toHaveCount(0);
 
-  await expect(step(t("agents", "new.step.role"), 1)).toBeVisible();
-  await page.getByRole("button", { name: new RegExp(`^${t("agents", "role.support")}`) }).click();
-  await next();
-  await page.getByLabel(t("agents", "field.name"), { exact: true }).fill("Harbor Bot");
-  await expect(page.getByLabel(t("agents", "field.handle"))).toHaveValue("harbor-bot");
-  await next();
-  await page
-    .getByRole("textbox", { name: t("agents", "field.instructions") })
-    .fill("Answer about the harbor.");
-  await next();
-  await expect(page.getByRole("checkbox", { name: "#general" })).toBeChecked();
-  await next();
-  await expect(page.getByRole("combobox", { name: t("agents", "field.model") })).not.toBeEmpty();
-  await next();
-  const summary = page.getByLabel(t("agents", "new.summary"));
-  await expect(summary).toContainText("@harbor-bot");
-  await expect(summary).toContainText("#general");
-  await page.getByRole("button", { name: t("agents", "new.create") }).click();
-  await expect(
-    page.getByRole("heading", { name: t("agents", "new.created", { name: "Harbor Bot" }) }),
-  ).toBeVisible();
+  // Its settings are its own: nothing names another Principal Agent or archives this one.
+  await page.getByRole("tab", { name: t("agents", "tab.settings") }).click();
+  const panel = page.getByRole("tabpanel");
+  await expect(panel.getByRole("region")).toHaveCount(1);
+  await expect(panel.getByRole("region", { name: t("agents", "settings.title") })).toBeVisible();
+  await expect(panel.getByRole("button", { name: t("agents", "settings.save") })).toBeVisible();
 
+  // A member may not manage agents: the section says so instead of its content.
   await signIn(member);
-  await page.goto(`/workspace/${owner.workspace.id}/agents`);
-  const group = page.getByRole("list", { name: t("agents", "team.owner", { name: owner.name }) });
-  await expect(group.getByRole("listitem").filter({ hasText: "Harbor Bot" })).toContainText("@harbor-bot");
-  // A member sees the profile but not the controls of whoever manages agents.
-  await group.getByRole("button", { name: "Harbor Bot" }).click();
-  await page
-    .getByRole("region", { name: "Harbor Bot" })
-    .getByRole("link", { name: t("agents", "card.profile") })
-    .click();
-  await page.getByRole("tab", { name: t("agents", "tab.instructions") }).click();
-  await expect(page.getByRole("textbox", { name: t("agents", "field.instructions") })).toHaveValue(
-    "Answer about the harbor.",
-  );
-  await expect(page.getByText(t("agents", "instructions.adminOnly"))).toBeVisible();
-  await expect(page.getByRole("button", { name: t("agents", "team.add") })).toHaveCount(0);
+  await page.goto(settings);
+  await expect(page.getByText(t("shell", "settings.locked.title"))).toBeVisible();
+  await expect(page.getByRole("tablist", { name: t("agents", "profile.tabs") })).toHaveCount(0);
 });
 
 test("an owner tests new instructions in the lab with the fake model", async ({
@@ -90,12 +66,10 @@ test("an owner tests new instructions in the lab with the fake model", async ({
   t,
   seedUser,
   signIn,
-  apiAs,
 }) => {
   const owner = await seedUser({ workspace: "Lab Journey" });
-  const { agentId } = await createAgent(await apiAs(owner), owner.workspace.id, "Tide Teller", "tide-teller");
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/agents/${agentId}?tab=lab`);
+  await page.goto(`/workspace/${owner.workspace.id}/settings/agent?tab=lab`);
   await expect(page.getByText(t("agents", "lab.casesEmpty"))).toBeVisible();
   await page.getByLabel(t("agents", "lab.input")).fill("Say hello to the harbor");
   await page.getByLabel(t("agents", "lab.mustInclude")).fill("hello");
@@ -117,7 +91,7 @@ test("an owner tests new instructions in the lab with the fake model", async ({
   );
 });
 
-test("an owner turns an agent's run into a skill and turns it on for the agent", async ({
+test("an owner turns the Principal Agent's run into a skill and turns it on for it", async ({
   page,
   t,
   seedUser,
@@ -127,16 +101,17 @@ test("an owner turns an agent's run into a skill and turns it on for the agent",
   const owner = await seedUser({ workspace: "Skill Journey" });
   const api = await apiAs(owner);
   const workspaceId = owner.workspace.id;
-  const { agentId, generalId } = await createAgent(api, workspaceId, "Shelf Keeper", "shelf-keeper");
-  const posted = await api.post(`/api/v1/workspaces/${workspaceId}/channels/${generalId}/messages`, {
-    data: { body: "@shelf-keeper count the shelves", clientId: `skill-${Date.now()}` },
+  const general = await generalOf(api, workspaceId);
+  const agent = await principalAgent(api, owner, { name: "Shelf Keeper", channelIds: [general] });
+  const posted = await api.post(`/api/v1/workspaces/${workspaceId}/channels/${general}/messages`, {
+    data: { body: `@${agent.handle} count the shelves`, clientId: `skill-${Date.now()}` },
   });
   expect(posted.ok()).toBe(true);
   // The real runtime answers with the fake model; the run ends on its own.
   await expect
     .poll(
       async () => {
-        const answer = await api.get(`/api/v1/workspaces/${workspaceId}/runs?agentId=${agentId}`);
+        const answer = await api.get(`/api/v1/workspaces/${workspaceId}/runs?agentId=${agent.id}`);
         const { runs } = (await answer.json()) as { runs: { status: string }[] };
         return runs[0]?.status;
       },
@@ -145,7 +120,7 @@ test("an owner turns an agent's run into a skill and turns it on for the agent",
     .toBe("done");
 
   await signIn(owner);
-  await page.goto(`/workspace/${workspaceId}/agents/${agentId}?tab=activity`);
+  await page.goto(`/workspace/${workspaceId}/settings/agent?tab=activity`);
   const runs = page.getByRole("list", { name: t("agents", "activity.title") });
   await expect(runs.getByRole("listitem").first()).toContainText(t("agents", "run.done"));
   await runs
@@ -176,7 +151,7 @@ test("an owner turns an agent's run into a skill and turns it on for the agent",
   await expect(page.getByRole("list", { name: t("shell", "route.skills") })).toContainText("Shelf count");
 });
 
-test("an owner gives an agent a new look, and the same face shows in the list and the chat after a reload", async ({
+test("an owner gives the Principal Agent a new look, and the same face shows in its settings and its place after a reload", async ({
   page,
   t,
   seedUser,
@@ -185,14 +160,15 @@ test("an owner gives an agent a new look, and the same face shows in the list an
 }) => {
   const owner = await seedUser({ workspace: "Look Journey" });
   const workspaceId = owner.workspace.id;
+  const api = await apiAs(owner);
+  const agent = await principalAgent(api, owner, { name: "Pier Scout" });
   // Saved the way agents were before bodies existed: colour, eyes and adornment, in this key order.
-  const { agentId } = await createAgent(await apiAs(owner), workspaceId, "Pier Scout", "pier-scout", {
-    adornment: "leaf",
-    eyes: "sleepy",
-    color: "moss",
+  const old = await api.patch(`/api/v1/workspaces/${workspaceId}/agents/${agent.id}`, {
+    data: { appearance: { adornment: "leaf", eyes: "sleepy", color: "moss" } },
   });
+  expect(old.ok()).toBe(true);
   await signIn(owner);
-  const settings = `/workspace/${workspaceId}/agents/${agentId}?tab=settings`;
+  const settings = `/workspace/${workspaceId}/settings/agent?tab=settings`;
   const option = (part: string, name: string) =>
     page.getByRole("group", { name: part, exact: true }).getByRole("button", { name, exact: true });
   const picked = async (looks: [part: string, name: string][]) => {
@@ -223,7 +199,7 @@ test("an owner gives an agent a new look, and the same face shows in the list an
       }),
     ).toEqual({ faces: true, repeated: 0, strays: 0 });
 
-  // The agent saved before shows as the options it is drawn as, with nothing waiting to save.
+  // The look saved before shows as the options it is drawn as, with nothing waiting to save.
   await page.goto(settings);
   await picked([
     [t("agents", "appearance.color"), t("agents", "appearance.color.lima")],
@@ -262,16 +238,12 @@ test("an owner gives an agent a new look, and the same face shows in the list an
   const look: [string, string, string, string] = ["lavanda", "ghost", "bean", "light"];
   await draws(preview, look);
   await expect(unsaved).toBeHidden();
+  // The cover above the tabs draws the same face.
+  await draws(page.locator(".agent-cover .vr-sigil"), look);
   await ownDefs();
 
-  // The same face in the agent list and at the top of its direct message.
-  await page.goto(`/workspace/${workspaceId}/agents`);
-  await draws(
-    page.getByRole("main").getByRole("listitem").filter({ hasText: "Pier Scout" }).locator(".vr-sigil"),
-    look,
-  );
-  await ownDefs();
-  await page.goto(`/workspace/${workspaceId}/dm/agent/${agentId}`);
+  // The same face at the top of the Principal Agent's own place.
+  await page.goto(`/workspace/${workspaceId}/agent`);
   await draws(page.getByRole("main").locator(".chat-agent .vr-sigil"), look);
   await ownDefs();
 });

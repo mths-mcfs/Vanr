@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
-import { browserOf, card, dayRegion, lane, signUpThroughForm } from "./helpers.ts";
+import { browserOf, card, dayRegion, lane, principalAgent, signUpThroughForm } from "./helpers.ts";
 import { runnerCli } from "./runner-cli.ts";
 
 /** Narrower than the docked sidebar's 900 px: the navigation is a drawer, as on a tablet. */
@@ -63,33 +63,27 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   expect(made.ok()).toBe(true);
   const announce = ((await made.json()) as { id: string }).id;
 
-  // An agent, step by step, in #general and #announce. The fake model reads its debate position here.
+  // The workspace's Principal Agent, set up in its settings: the old team's address leads there. It becomes
+  // Kiln Bot, and the fake model reads its debate position in its instructions.
   await page.goto(`${home}/agents`);
-  await page.getByRole("button", { name: t("agents", "team.add") }).click();
-  const next = () => page.getByRole("button", { name: t("agents", "new.next") }).click();
-  await expect(
-    page.getByRole("form", {
-      name: t("agents", "new.stepOf", { at: 1, total: 6, step: t("agents", "new.step.role") }),
-    }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: new RegExp(`^${t("agents", "role.support")}`) }).click();
-  await next();
+  await expect(page).toHaveURL(new RegExp(`${home}/settings/agent$`));
+  await page.getByRole("tab", { name: t("agents", "tab.settings") }).click();
   await page.getByLabel(t("agents", "field.name"), { exact: true }).fill("Kiln Bot");
-  await expect(page.getByLabel(t("agents", "field.handle"))).toHaveValue("kiln-bot");
-  await next();
+  await page.getByRole("button", { name: t("agents", "settings.save") }).click();
+  await expect(page.getByText(t("agents", "settings.saved"), { exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: t("agents", "tab.instructions") }).click();
   await page
     .getByRole("textbox", { name: t("agents", "field.instructions") })
     .fill("Keep the studio's notes. [[debate:Yes|Yes]]");
-  await next();
-  await expect(page.getByRole("checkbox", { name: "#general" })).toBeChecked();
-  await page.getByRole("checkbox", { name: "#announce" }).click();
-  await next();
-  await expect(page.getByRole("combobox", { name: t("agents", "field.model") })).not.toBeEmpty();
-  await next();
-  await page.getByRole("button", { name: t("agents", "new.create") }).click();
-  await expect(
-    page.getByRole("heading", { name: t("agents", "new.created", { name: "Kiln Bot" }) }),
-  ).toBeVisible();
+  await page.getByRole("button", { name: t("agents", "instructions.save") }).click();
+  await expect(page.getByText(t("agents", "instructions.saved"), { exact: true })).toBeVisible();
+  // It answers when mentioned in #general and #announce.
+  const bot = await principalAgent(
+    ownerApi,
+    { workspace: { id: workspaceId } },
+    { channelIds: [general, announce] },
+  );
+  expect(bot.name).toBe("Kiln Bot");
 
   // The owner invites the member by email; the member opens the link on a tablet and accepts.
   await page.goto(`${home}/settings/members`);
@@ -135,7 +129,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     const composer = (tab: Page) =>
       tab.getByRole("textbox", { name: t("chat", "composer.hintChannel", { channel: "general" }) });
     const directive = JSON.stringify({ channel: "#announce", text: post });
-    await composer(page).fill(`@kiln-bot tell them [[tool:post_message ${directive}]]`);
+    await composer(page).fill(`@${bot.handle} tell them [[tool:post_message ${directive}]]`);
     await composer(page).press("Enter");
     const theirLog = theirs.getByRole("log", { name: t("chat", "history.label") });
     await expect(theirLog.getByText(/tell them/)).toBeVisible();

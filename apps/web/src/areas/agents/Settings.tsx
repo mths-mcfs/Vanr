@@ -1,49 +1,45 @@
-// The agent's name, role, owner, appearance and audience, whether it is the workspace's Principal Agent,
-// and archiving it. Whoever manages agents changes all of it; the owner changes only the appearance and
-// the audience (the server's rule, so the save sends nothing else for them). Naming the Principal Agent
-// is a workspace setting, for whoever also configures the workspace. Its budget and operational
-// connectors are not here: the sectors own them. An archived agent is read-only.
+// The agent's name, role, owner, appearance and audience. Whoever manages agents changes all of it; the owner
+// changes only the appearance and the audience (the server's rule, so the save sends nothing else for them).
+// The workspace has one Principal Agent for good: no one names another or archives it here. Its budget and
+// operational connectors are not here either: the sectors own them. An archived agent is read-only.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentAppearance, AgentAudience, AgentDetail, AgentRole } from "@vanr/contract";
-import { Button, ConfirmDialog, Field, Input, Select, SelectItem, sameLook } from "@vanr/ui";
-import { useRef, useState } from "react";
-import { useGo } from "../../app/navigation.tsx";
+import { Button, Field, Input, Select, SelectItem, sameLook } from "@vanr/ui";
+import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { AppearanceFields, AudienceFields } from "./fields.tsx";
-import { SectorLinks } from "./SectorLinks.tsx";
 import { type AgentRights, NAME_MAX, PartError, ROLES, Section, useOutcome } from "./shared.tsx";
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
-export function Settings(props: Props) {
-  const t = useMessages("agents");
-  const { agent } = props;
-  return (
-    <>
-      <Form
-        key={JSON.stringify([agent.name, agent.role, agent.ownerUserId, agent.appearance, agent.audience])}
-        {...props}
-      />
-      <Principal {...props} />
-      <Section title={t("sectors.title")}>
-        <SectorLinks workspaceId={props.workspaceId} text={t("sectors.settings")} />
-      </Section>
-      {props.rights.manage && agent.archivedAt === null && <Archive {...props} />}
-    </>
-  );
-}
+type Save = ReturnType<typeof useApiMutation<"updateAgent">>;
 
-function Form({ agent, workspaceId, rights }: Props) {
+export function Settings(props: Props) {
+  const { agent, workspaceId } = props;
   const t = useMessages("agents");
   const outcome = useOutcome();
-  const members = useApiQuery("listMembers", { workspaceId });
+  // Here, not in the form: the saved agent comes back and starts the form over before the agent list's refetch
+  // ends, and the save's pending state and its toast outlive that.
   const save = useApiMutation("updateAgent", {
     invalidates: () => [
       { method: "getAgent" as const, args: { workspaceId, agentId: agent.id } },
-      { method: "getTeam" as const, args: { workspaceId } },
       { method: "listAgents" as const, args: { workspaceId } },
     ],
+    onSuccess: () => outcome.done(t("settings.saved")),
+    onError: outcome.failed,
   });
+  return (
+    <Form
+      key={JSON.stringify([agent.name, agent.role, agent.ownerUserId, agent.appearance, agent.audience])}
+      {...props}
+      save={save}
+    />
+  );
+}
+
+function Form({ agent, workspaceId, rights, save }: Props & { save: Save }) {
+  const t = useMessages("agents");
+  const members = useApiQuery("listMembers", { workspaceId });
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState<AgentRole>(agent.role);
   const [owner, setOwner] = useState(agent.ownerUserId);
@@ -69,18 +65,15 @@ function Form({ agent, workspaceId, rights }: Props) {
           event.preventDefault();
           // A read-only form (another person's agent, an archived one) sends nothing, Enter included.
           if (!valid || !rights.editLook) return;
-          save.mutate(
-            {
-              workspaceId,
-              agentId: agent.id,
-              body: rights.editAll
-                ? { name: name.trim(), role, ownerUserId: owner, appearance, audience }
-                : rights.editScope
-                  ? { appearance, audience }
-                  : { appearance },
-            },
-            { onSuccess: () => outcome.done(t("settings.saved")), onError: outcome.failed },
-          );
+          save.mutate({
+            workspaceId,
+            agentId: agent.id,
+            body: rights.editAll
+              ? { name: name.trim(), role, ownerUserId: owner, appearance, audience }
+              : rights.editScope
+                ? { appearance, audience }
+                : { appearance },
+          });
         }}
       >
         <Field label={t("field.name")}>
@@ -147,148 +140,6 @@ function Form({ agent, workspaceId, rights }: Props) {
           </div>
         )}
       </form>
-    </Section>
-  );
-}
-
-/**
- * Whether this agent is the workspace's Principal Agent, the one that coordinates across sectors. Whoever
- * names it (see `principal` in useAgentRights) gives it the role or takes it away; the server moves the role
- * off any other agent in the same change. Everyone else only reads it, and only when it holds the role.
- */
-function Principal({ agent, workspaceId, rights }: Props) {
-  const t = useMessages("agents");
-  const outcome = useOutcome();
-  const primary = agent.isPrimary === true;
-  const change = rights.principal && agent.archivedAt === null;
-  const agents = useApiQuery("listAgents", { workspaceId }, { enabled: change });
-  const otherPrincipal = (agents.data ?? []).find(
-    (other) => other.isPrimary === true && other.id !== agent.id,
-  );
-  const [open, setOpen] = useState(false);
-  const openRef = useRef(false);
-  const setDialogOpen = (next: boolean) => {
-    openRef.current = next;
-    setOpen(next);
-  };
-  const [dialog, setDialog] = useState<{
-    naming: boolean;
-    replacingName: string | null;
-  }>({ naming: !primary, replacingName: null });
-  const save = useApiMutation("updateAgent", {
-    invalidates: () => [
-      { method: "getAgent" as const, args: { workspaceId } },
-      { method: "getTeam" as const, args: { workspaceId } },
-      { method: "listAgents" as const, args: { workspaceId } },
-    ],
-  });
-  if (!primary && !change) return null;
-  const naming = !primary;
-  const waitingForAgents = naming && agents.isPending;
-  return (
-    <Section title={t("principal.title")} help={t(primary ? "principal.isThis" : "principal.makeHelp")}>
-      {change && (
-        <div>
-          <Button
-            variant={naming ? "primary" : "secondary"}
-            loading={waitingForAgents}
-            onClick={() => {
-              if (waitingForAgents) return;
-              setDialog({
-                naming,
-                replacingName: naming ? (otherPrincipal?.name ?? null) : null,
-              });
-              setDialogOpen(true);
-            }}
-          >
-            {t(naming ? "principal.make" : "principal.unset", { name: agent.name })}
-          </Button>
-        </div>
-      )}
-      <ConfirmDialog
-        open={open}
-        onOpenChange={(next) => {
-          if (!next) setDialogOpen(false);
-        }}
-        tone={dialog.naming ? "default" : "danger"}
-        title={t(dialog.naming ? "principal.makeTitle" : "principal.unsetTitle", { name: agent.name })}
-        description={
-          dialog.naming
-            ? dialog.replacingName !== null
-              ? t("principal.makeBodyReplace", { name: dialog.replacingName })
-              : t("principal.makeBody")
-            : t("principal.unsetBody")
-        }
-        confirmLabel={t(dialog.naming ? "principal.make" : "principal.unset", { name: agent.name })}
-        cancelLabel={t("instructions.discard")}
-        confirming={save.isPending}
-        onConfirm={() => {
-          if (!open || !openRef.current || save.isPending) return;
-          const action = dialog;
-          save.mutate(
-            { workspaceId, agentId: agent.id, body: { isPrimary: action.naming } },
-            {
-              onSuccess: () => {
-                setDialogOpen(false);
-                outcome.done(
-                  t(action.naming ? "principal.made" : "principal.unsetDone", { name: agent.name }),
-                );
-              },
-              onError: (error) => {
-                setDialogOpen(false);
-                outcome.failed(error);
-              },
-            },
-          );
-        }}
-      />
-    </Section>
-  );
-}
-
-function Archive({ agent, workspaceId }: Props) {
-  const t = useMessages("agents");
-  const outcome = useOutcome();
-  const go = useGo();
-  const [asking, setAsking] = useState(false);
-  const archive = useApiMutation("deleteAgent", {
-    invalidates: () => [
-      { method: "getTeam" as const, args: { workspaceId } },
-      { method: "listAgents" as const, args: { workspaceId } },
-    ],
-  });
-  return (
-    <Section title={t("settings.archive")} help={t("settings.archiveHelp")}>
-      <div>
-        <Button variant="danger" onClick={() => setAsking(true)}>
-          {t("settings.archiveAction", { name: agent.name })}
-        </Button>
-      </div>
-      <ConfirmDialog
-        open={asking}
-        onOpenChange={setAsking}
-        tone="danger"
-        title={t("settings.archiveTitle", { name: agent.name })}
-        description={t("settings.archiveBody", { handle: agent.handle })}
-        confirmLabel={t("settings.archiveAction", { name: agent.name })}
-        cancelLabel={t("instructions.discard")}
-        confirming={archive.isPending}
-        onConfirm={() =>
-          archive.mutate(
-            { workspaceId, agentId: agent.id },
-            {
-              onSuccess: () => {
-                outcome.done(t("settings.archived", { name: agent.name }));
-                void go("agents", { workspaceId });
-              },
-              onError: (error) => {
-                setAsking(false);
-                outcome.failed(error);
-              },
-            },
-          )
-        }
-      />
     </Section>
   );
 }

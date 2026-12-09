@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
-import type { Agent, AgentAppearance, AgentHarness } from "@vanr/contract";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import type { Agent, AgentAppearance } from "@vanr/contract";
 import { type App, chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
 const SERVER_AGENTS = join(import.meta.dirname, "../../../../server/src/agents.ts");
@@ -39,34 +39,12 @@ describe("an agent's profile", () => {
     expect(cover?.querySelectorAll('[data-status="running"]').length).toBe(0);
   });
 
-  test("the overview: where it works, its owner and what it did lately", async () => {
-    await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
-    const where = await screen.findByRole("list", { name: "Channels it is in" });
-    expect(within(where).getByRole("link", { name: "#general" })).toBeDefined();
-    await waitFor(() => expect(screen.getByText("Owner: Ana Beatriz Souza")).toBeDefined());
+  test("the overview: what it did lately, and no channel modes to set", async () => {
+    await renderApp({ path: path("agt_scout"), signedInAs: "usr_ana" });
     const lately = await screen.findByRole("list", { name: "Lately" });
     expect(lately.textContent).toContain("Summarized the print queue");
-  });
-
-  test("its owner sets when it speaks in each channel and whether it drafts first; others only read it", async () => {
-    const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_ana" });
-    const where = await screen.findByRole("list", { name: "Channels it is in" });
-    await chooseOption(
-      app,
-      within(where).getByRole("combobox", { name: "When it speaks in #general" }),
-      "Every message",
-    );
-    await waitFor(() =>
-      expect(
-        app.server.calls.filter((call) => call.method === "setAgentChannels").at(-1)?.params.channels,
-      ).toEqual([{ channelId: "ch_general", replyMode: "auto", draftFirst: false }]),
-    );
-    await app.user.click(within(where).getByRole("checkbox", { name: "Private draft first" }));
-    await waitFor(() =>
-      expect(
-        app.server.calls.filter((call) => call.method === "setAgentChannels").at(-1)?.params.channels,
-      ).toEqual([{ channelId: "ch_general", replyMode: "auto", draftFirst: true }]),
-    );
+    expect(screen.queryByRole("combobox") === null).toBe(true);
+    expect(screen.queryByRole("checkbox") === null).toBe(true);
   });
 
   test("its owner learns only that someone's private draft is being written, and can stop it", async () => {
@@ -84,19 +62,13 @@ describe("an agent's profile", () => {
     const server = newServer();
     server.agentWork.privateDrafts.set("agt_scout", 1);
     await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris", server });
-    await screen.findByRole("list", { name: "Channels it is in" });
+    await screen.findByRole("list", { name: "Lately" });
     expect(screen.queryByText(/private draft/i) === null).toBe(true);
-  });
-
-  test("whoever may not change the agent reads its mode in each channel", async () => {
-    await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
-    const where = await screen.findByRole("list", { name: "Channels it is in" });
-    expect(within(where).queryByRole("combobox") === null).toBe(true);
   });
 
   test("the month's spend shows only to whoever may view usage", async () => {
     await renderApp({ path: path("agt_scout"), signedInAs: "usr_iris" });
-    await screen.findByRole("list", { name: "Channels it is in" });
+    await screen.findByRole("list", { name: "Lately" });
     expect(screen.queryByRole("heading", { name: "This month" }) === null).toBe(true);
     expect(screen.queryByText("Spent") === null).toBe(true);
   });
@@ -193,6 +165,18 @@ describe("the instructions and their history", () => {
     );
   });
 
+  test("the saved toast survives the editor starting over before the history comes back (R1)", async () => {
+    const app = await renderApp({ path: path("agt_scout", "instructions"), signedInAs: "usr_jonas" });
+    await screen.findByRole("list", { name: "History" });
+    const history = app.server.hold("listAgentInstructionVersions");
+    await app.user.type(screen.getByRole("textbox", { name: "Instructions" }), "Be brief.");
+    await app.user.click(screen.getByRole("button", { name: "Save instructions" }));
+    // The agent comes back with the new text first: the editor starts over while the history still loads.
+    await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
+    history.release();
+    expect(await screen.findByText("Instructions saved")).toBeDefined();
+  });
+
   test("a member reads the instructions and their history, and changes nothing", async () => {
     const server = newServer();
     const scout = server.agents.find((agent) => agent.id === "agt_scout");
@@ -216,115 +200,47 @@ describe("the instructions and their history", () => {
   });
 });
 
-/**
- * Scout on Claude Code, on a runner its viewer paired. The fake server only runs the model harness, so the runtime's
- * two calls are answered here, with Claude Code's real list (its default comes as an empty model). `hold` keeps the
- * next save's answer back until its release, the state already saved.
- */
-function onClaudeCode(server: ReturnType<typeof newServer>) {
-  const saved = { model: "" };
-  const bodies: unknown[] = [];
-  let gate: Promise<void> | undefined;
-  const defaults = { value: "", label: "Default", recommended: true };
-  const view = (): AgentHarness => ({
-    harness: "claude_code",
-    environment: "rnr_laptop",
-    fallback: false,
-    resolvedModel: saved.model,
-    options: [
-      { kind: "model", available: true, reason: null, defaultModel: "claude-haiku-5-5", models: [] },
-      {
-        kind: "claude_code",
-        available: true,
-        reason: null,
-        defaultModel: "",
-        models: [
-          defaults,
-          { value: "opus", label: "Opus" },
-          { value: "sonnet", label: "Sonnet" },
-          { value: "haiku", label: "Haiku" },
-        ],
-      },
-      { kind: "codex", available: false, reason: "not_installed", defaultModel: "", models: [defaults] },
-    ],
-    runners: [],
+describe("the model", () => {
+  test("an admin changes the model, and the pick stays on the model harness: no runner's plan to choose", async () => {
+    const app = await renderApp({ path: path("agt_scout", "model"), signedInAs: "usr_jonas" });
+    await chooseOption(app, await screen.findByRole("combobox", { name: "Model" }), "Claude Opus 5.5");
+    expect(await screen.findByText("Model saved")).toBeDefined();
+    expect(agentIn(app, "agt_scout").model).toBe("claude-opus-5-5");
+    const sent = app.server.calls.filter((call) => call.method === "setAgentRuntime").at(-1)?.params ?? {};
+    expect(sent.harness).toBe("model");
+    expect(screen.queryByRole("radio") === null).toBe(true);
+    expect(screen.queryByText(/Claude Code|Codex/) === null).toBe(true);
   });
-  const fetch = server.fetch.bind(server);
-  server.fetch = (jar) => {
-    const inner = fetch(jar);
-    return async (url, init) => {
-      if (!new URL(url, "https://vanr.test").pathname.endsWith("/agents/agt_scout/runtime"))
-        return inner(url, init);
-      if (init.method !== "PUT") return Response.json(view());
-      const body = JSON.parse(String(init.body)) as { model?: string };
-      bodies.push(body);
-      saved.model = body.model ?? saved.model;
-      const answer = view();
-      await gate;
-      return Response.json(answer);
-    };
-  };
-  return {
-    bodies,
-    hold: () => {
-      let release = () => {};
-      gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      return () => {
-        gate = undefined;
-        release();
-      };
-    },
-  };
-}
 
-describe("the harness and the model", () => {
-  test("a runner's harness offers its default model once, under the harness's name", async () => {
+  test("an older agent on a runner's harness picks even its saved model to come back to the model harness (R3)", async () => {
     const server = newServer();
-    onClaudeCode(server);
-    const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas", server });
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) {
+      tally.model = "claude-opus-5-5";
+      tally.harness = { ...tally.harness, kind: "claude_code", modelLabel: "Opus" };
+    }
+    const app = await renderApp({ path: path("agt_tally", "model"), signedInAs: "usr_jonas", server });
     const model = await screen.findByRole("combobox", { name: "Model" });
-    expect(model.textContent).toBe("The harness's default");
+    // The runner's "Opus" is not one of the key's models: nothing shows as picked.
+    expect(model.textContent).toBe("Pick a model");
+    expect(screen.getByText(/It answers through Claude Code on a runner/)).toBeDefined();
     await app.user.click(model);
     const options = await screen.findAllByRole("option");
-    expect(options.map((each) => each.textContent)).toEqual([
-      "The harness's default",
-      "Opus",
-      "Sonnet",
-      "Haiku",
-    ]);
+    expect(options.map((each) => each.textContent)).not.toContain("Opus");
+    await app.user.click(options.find((each) => each.textContent === "Claude Opus 5.5") as HTMLElement);
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "setAgentRuntime").at(-1)?.params).toMatchObject({
+        harness: "model",
+        model: "claude-opus-5-5",
+      }),
+    );
   });
 
-  test("saving Opus says so, though the new model reaches the screen before the save's answer", async () => {
-    const server = newServer();
-    const { bodies, hold } = onClaudeCode(server);
-    const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas", server });
-    const release = hold();
-    await chooseOption(app, await screen.findByRole("combobox", { name: "Model" }), "Opus");
-    await waitFor(() => expect(bodies).toEqual([{ harness: "claude_code", model: "opus" }]));
-    // Another screen's refresh reads the saved model while this save still waits for its answer.
-    await act(() => app.runtime.queryClient.invalidateQueries());
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "Model" }).textContent).toBe("Opus"));
-    await act(async () => release());
-    expect(await screen.findByText("Harness saved")).toBeDefined();
-    expect(screen.getByRole("combobox", { name: "Model" }).textContent).toBe("Opus");
-  });
-
-  test("an admin changes the model; a harness that cannot run here says why", async () => {
-    const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas" });
-    const claude = await screen.findByRole("radio", { name: /Claude Code/ });
-    expect(claude.hasAttribute("disabled") || claude.getAttribute("data-disabled") !== null).toBe(true);
-    expect(screen.getAllByText("The agent has no runner yet.").length).toBeGreaterThan(0);
-    await chooseOption(app, screen.getByRole("combobox", { name: "Model" }), "Claude Opus 5.5");
-    expect(await screen.findByText("Harness saved")).toBeDefined();
-    expect(agentIn(app, "agt_scout").model).toBe("claude-opus-5-5");
-  });
-
-  test("a member sees the choices locked", async () => {
-    await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_iris" });
-    expect(await screen.findByText("Only admins change the harness and the model.")).toBeDefined();
-    expect(screen.getByRole("radio", { name: /^Model/ }).hasAttribute("disabled")).toBe(true);
+  test("a member sees the model locked", async () => {
+    await renderApp({ path: path("agt_scout", "model"), signedInAs: "usr_iris" });
+    expect(await screen.findByText("Only admins change the model.")).toBeDefined();
+    const model = screen.getByRole("combobox", { name: "Model" });
+    expect(model.hasAttribute("disabled") || model.getAttribute("data-disabled") !== null).toBe(true);
   });
 
   test("only the models its key runs are offered, none without a key, and the saved one keeps its name", async () => {
@@ -334,7 +250,7 @@ describe("the harness and the model", () => {
       agent.harness = { ...agent.harness, model: "gpt-6.2-sol", modelLabel: "GPT-6.2 Sol" };
     }
     const offered = async (name = "GPT-6.2 Sol") => {
-      const app = await renderApp({ path: path("agt_scout", "harness"), signedInAs: "usr_jonas", server });
+      const app = await renderApp({ path: path("agt_scout", "model"), signedInAs: "usr_jonas", server });
       const model = await screen.findByRole("combobox", { name: "Model" });
       expect(model.textContent).toBe(name);
       await app.user.click(model);
@@ -496,7 +412,6 @@ describe("the agent's settings", () => {
     expect(agentIn(app, "agt_tally").audience.mode).toBe("owner");
     const sent = server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
     expect(Object.keys(sent).sort()).toEqual(["agentId", "appearance", "audience", "workspaceId"]);
-    expect(screen.queryByRole("button", { name: "Archive Tally" }) === null).toBe(true);
   });
 
   test("a new look shows in the preview and on the cover once saved, and leaves nothing unsaved", async () => {
@@ -585,56 +500,98 @@ describe("the agent's settings", () => {
     await app.user.type(await screen.findByLabelText("Name"), "{Enter}");
     expect(server.calls.some((call) => call.method === "updateAgent")).toBe(false);
   });
-
-  test("an admin archives an agent after confirming", async () => {
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
-    await app.user.click(await screen.findByRole("button", { name: "Archive Tally" }));
-    const dialog = await screen.findByRole("alertdialog", { name: "Archive Tally?" });
-    await app.user.click(within(dialog).getByRole("button", { name: "Archive Tally" }));
-    await screen.findByRole("heading", { level: 1, name: "Agents" });
-    expect(app.address()).toBe(BASE);
-    expect(agentIn(app, "agt_tally").archivedAt === null).toBe(false);
-  });
 });
 
-describe("the Principal Agent", () => {
-  test("its cover says so, and its settings say what it does, to a member who can't change it", async () => {
-    const server = newServer();
-    const tally = server.agents.find((agent) => agent.id === "agt_tally");
-    if (tally !== undefined) tally.isPrimary = true;
-    await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_iris", server });
-    await screen.findByRole("heading", { level: 1, name: "Tally" });
-    const cover = document.querySelector(".agent-cover");
-    expect(cover?.textContent).toContain("Principal Agent");
-    const section = await screen.findByRole("region", { name: "Principal Agent" });
-    expect(within(section).getByText(/This agent coordinates the work/)).toBeDefined();
-    expect(within(section).queryByRole("button") === null).toBe(true);
+describe("the Principal Agent's settings", () => {
+  const SETTINGS = "/workspace/workspace_birchwood/settings/agent";
+
+  test("an admin finds it in the workspace's settings, with its own tabs and no Environment", async () => {
+    await renderApp({ path: SETTINGS, signedInAs: "usr_jonas" });
+    const name = await screen.findByRole("heading", { level: 3, name: "Scout" });
+    expect(name.parentElement?.textContent).toContain("Principal Agent");
+    const tabs = within(screen.getByRole("tablist", { name: "Agent sections" })).getAllByRole("tab");
+    expect(tabs.map((tab) => tab.textContent)).toEqual([
+      "Overview",
+      "Instructions",
+      "Lab",
+      "Memory",
+      "Model",
+      "Skills",
+      "Activity",
+      "Settings",
+    ]);
+    // Its own place is where people talk to it: no button for it here.
+    expect(screen.queryByRole("button", { name: "Message Scout" }) === null).toBe(true);
   });
 
-  test("a member sees no Principal Agent section on an ordinary agent", async () => {
-    await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_iris" });
-    await screen.findByRole("region", { name: "Settings" });
-    expect(screen.queryByRole("region", { name: "Principal Agent" }) === null).toBe(true);
+  test("its tabs live in the address, and one it does not have opens the overview", async () => {
+    const app = await renderApp({ path: `${SETTINGS}?tab=environment`, signedInAs: "usr_jonas" });
+    expect((await screen.findByRole("tab", { name: "Overview" })).getAttribute("aria-selected")).toBe("true");
+    await app.user.click(screen.getByRole("tab", { name: "Activity" }));
+    expect(app.address()).toBe(`${SETTINGS}?tab=activity`);
+    expect(await screen.findByRole("list", { name: "Activity" })).toBeDefined();
   });
 
-  test("an admin names it after confirming, and the change asks only for the role", async () => {
+  test("the saved toast survives the form starting over before the agent list comes back (R1)", async () => {
+    const app = await renderApp({ path: `${SETTINGS}?tab=settings`, signedInAs: "usr_jonas" });
+    const form = await screen.findByRole("form", { name: "Settings" });
+    const agents = app.server.hold("listAgents");
+    await app.user.clear(within(form).getByLabelText("Name"));
+    await app.user.type(within(form).getByLabelText("Name"), "Kiln Bot");
+    await app.user.click(within(form).getByRole("button", { name: "Save settings" }));
+    // The agent comes back renamed first: the form starts over while the list of agents still loads.
+    await waitFor(() => expect(screen.getByRole("heading", { level: 3 }).textContent).toBe("Kiln Bot"));
+    await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
+    agents.release();
+    expect(await screen.findByText("Settings saved")).toBeDefined();
+  });
+
+  test("its settings neither name another Principal Agent nor archive it", async () => {
+    const app = await renderApp({ path: `${SETTINGS}?tab=settings`, signedInAs: "usr_jonas" });
+    const form = await screen.findByRole("form", { name: "Settings" });
+    await app.user.clear(within(form).getByLabelText("Name"));
+    await app.user.type(within(form).getByLabelText("Name"), "Kiln Bot");
+    await app.user.click(within(form).getByRole("button", { name: "Save settings" }));
+    expect(await screen.findByText("Settings saved")).toBeDefined();
+    expect(agentIn(app, "agt_scout").name).toBe("Kiln Bot");
+    // The shell's section is named after it; inside, its settings are the form alone.
+    const panel = within(screen.getByRole("tabpanel"));
+    expect(panel.getAllByRole("region").map((region) => region.getAttribute("aria-label"))).toEqual([
+      "Settings",
+    ]);
+    expect(panel.queryByRole("button", { name: /Principal Agent|Remove the role|Archive/ }) === null).toBe(
+      true,
+    );
+    const sent = app.server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
+    expect("isPrimary" in sent).toBe(false);
+  });
+
+  test("a workspace without one says so", async () => {
     const server = newServer();
     for (const agent of server.agents) agent.isPrimary = false;
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
-    const section = await screen.findByRole("region", { name: "Principal Agent" });
-    const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
-    await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());
-    await app.user.click(button);
-    const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
-    expect(within(dialog).getByText(/goes back to being a regular one/)).toBeDefined();
-    await app.user.click(within(dialog).getByRole("button", { name: "Make Tally the Principal Agent" }));
-    expect(await screen.findByText("Tally is now the Principal Agent")).toBeDefined();
-    const sent = app.server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
-    expect(sent.isPrimary).toBe(true);
-    expect(Object.keys(sent).sort()).toEqual(["agentId", "isPrimary", "workspaceId"]);
+    await renderApp({ path: SETTINGS, signedInAs: "usr_jonas", server });
+    expect(await screen.findByText("This workspace has no Principal Agent yet.")).toBeDefined();
   });
 
-  test("a non-admin owner of the Principal Agent cannot edit its audience or channels, and saves appearance alone (A2)", async () => {
+  test.each(["/workspace/workspace_birchwood/agents", "/workspace/workspace_birchwood/agents/new"])(
+    "the old team's address %s leads to it",
+    async (from) => {
+      const app = await renderApp({ path: from, signedInAs: "usr_jonas" });
+      await waitFor(() => expect(app.address()).toBe(SETTINGS));
+      expect(await screen.findByRole("heading", { level: 3, name: "Scout" })).toBeDefined();
+    },
+  );
+
+  test.each(["/workspace/workspace_birchwood/agents", "/workspace/workspace_birchwood/agents/new"])(
+    "a member who may not manage agents goes from %s to its own place instead (R2)",
+    async (from) => {
+      const app = await renderApp({ path: from, signedInAs: "usr_iris" });
+      await waitFor(() => expect(app.address()).toBe("/workspace/workspace_birchwood/agent"));
+      expect(screen.queryByText("This section is for admins") === null).toBe(true);
+    },
+  );
+
+  test("a non-admin owner of the Principal Agent cannot edit its audience, and saves appearance alone (A2)", async () => {
     const server = newServer();
     const tally = server.agents.find((agent) => agent.id === "agt_tally");
     if (tally !== undefined) {
@@ -643,8 +600,6 @@ describe("the Principal Agent", () => {
     }
     const app = await renderApp({ path: path("agt_tally"), signedInAs: "usr_iris", server });
     await screen.findByRole("heading", { level: 1, name: "Tally" });
-    const where = screen.getByRole("region", { name: "Channels it is in" });
-    expect(within(where).queryByRole("combobox") === null).toBe(true);
     await app.user.click(screen.getByRole("tab", { name: "Settings" }));
     const form = await screen.findByRole("form", { name: "Settings" });
     const radios = within(form).getAllByRole("radio");
@@ -657,78 +612,5 @@ describe("the Principal Agent", () => {
     const sent = server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
     expect(sent.appearance).toBeDefined();
     expect("audience" in sent).toBe(false);
-  });
-
-  test("replacing an existing Principal Agent names who loses the role and invalidates its cached profile (S3, A5, A8)", async () => {
-    const server = newServer();
-    const scout = server.agents.find((agent) => agent.id === "agt_scout");
-    if (scout !== undefined) scout.isPrimary = true;
-    const app = await renderApp({ path: path("agt_scout"), signedInAs: "usr_jonas", server });
-    await screen.findByRole("heading", { level: 1, name: "Scout" });
-    const scoutQuery = () =>
-      app.runtime.queryClient.getQueryCache().findAll({
-        predicate: (query) =>
-          query.queryKey[2] === "getAgent" &&
-          (query.queryKey[3] as { agentId?: string } | undefined)?.agentId === "agt_scout",
-      })[0];
-    expect(scoutQuery()?.state.isInvalidated).toBe(false);
-    await act(() => app.runtime.router.navigate({ to: path("agt_tally", "settings") }));
-    const section = await screen.findByRole("region", { name: "Principal Agent" });
-    const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
-    await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());
-    await app.user.click(button);
-    const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
-    expect(within(dialog).getByText(/Scout will go back to being a regular agent/)).toBeDefined();
-    await app.user.click(within(dialog).getByRole("button", { name: "Make Tally the Principal Agent" }));
-    expect(await screen.findByText("Tally is now the Principal Agent")).toBeDefined();
-    expect(scoutQuery()?.state.isInvalidated).toBe(true);
-  });
-
-  test("promoting waits for the agent list so the confirmation names the outgoing Principal (S5)", async () => {
-    const server = newServer();
-    const scout = server.agents.find((agent) => agent.id === "agt_scout");
-    if (scout !== undefined) scout.isPrimary = true;
-    const held = server.hold("listAgents");
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
-    const section = await screen.findByRole("region", { name: "Principal Agent" });
-    const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
-    expect(button.getAttribute("aria-busy")).toBe("true");
-    await app.user.click(button);
-    expect(screen.queryByRole("alertdialog") === null).toBe(true);
-    held.release();
-    await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());
-    await app.user.click(button);
-    const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
-    expect(within(dialog).getByText(/Scout will go back to being a regular agent/)).toBeDefined();
-  });
-
-  test("cancelling the promotion dialog does not submit if Confirm is triggered during close (S6)", async () => {
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas" });
-    const section = await screen.findByRole("region", { name: "Principal Agent" });
-    const button = within(section).getByRole("button", { name: "Make Tally the Principal Agent" });
-    await waitFor(() => expect(button.getAttribute("aria-busy")).toBeNull());
-    await app.user.click(button);
-    const dialog = await screen.findByRole("alertdialog", { name: "Make Tally the Principal Agent?" });
-    const confirm = within(dialog).getByRole("button", { name: "Make Tally the Principal Agent" });
-    confirm.focus();
-    await app.user.keyboard("{Escape}");
-    confirm.click();
-    expect(app.server.calls.filter((call) => call.method === "updateAgent")).toHaveLength(0);
-  });
-
-  test("an admin may take the role away from the agent that holds it", async () => {
-    const server = newServer();
-    const tally = server.agents.find((agent) => agent.id === "agt_tally");
-    if (tally !== undefined) tally.isPrimary = true;
-    const app = await renderApp({ path: path("agt_tally", "settings"), signedInAs: "usr_jonas", server });
-    const section = await screen.findByRole("region", { name: "Principal Agent" });
-    await app.user.click(within(section).getByRole("button", { name: "Remove the role from Tally" }));
-    const dialog = await screen.findByRole("alertdialog", {
-      name: "Remove the Principal Agent role from Tally?",
-    });
-    await app.user.click(within(dialog).getByRole("button", { name: "Remove the role from Tally" }));
-    expect(await screen.findByText("Tally is no longer the Principal Agent")).toBeDefined();
-    const sent = server.calls.filter((call) => call.method === "updateAgent").at(-1)?.params ?? {};
-    expect(sent.isPrimary).toBe(false);
   });
 });

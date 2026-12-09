@@ -32,14 +32,15 @@ export const COVERAGE: readonly Journey[] = [
     by: [
       {
         file: "agents.e2e.ts",
-        test: "an owner creates an agent step by step, and a member sees it after a reload",
+        test: "an owner finds the Principal Agent in the workspace's settings, with no team, harness or archive",
       },
       {
         file: "chat.e2e.ts",
         test: "message an agent, watch the reply stream in, and open the result of the tool it used",
       },
     ],
-    missing: "Stopping another run, the direct conversation, the profile and the usage after the chat.",
+    missing:
+      "Stopping another run, the direct conversation and the usage after the chat. The workspace's one agent is set up in its settings, not created.",
     rest: "#159",
   },
   { journey: 2, name: "The handle of an archived agent", status: "pending", rest: "#159" },
@@ -309,10 +310,6 @@ export const COVERAGE: readonly Journey[] = [
       {
         file: "connectors.e2e.ts",
         test: "an owner adds an MCP server, reviews what each tool may do, and the decision holds",
-      },
-      {
-        file: "agent-reach.e2e.ts",
-        test: "an owner sets an agent's access to a connection and its channel access",
       },
       {
         file: "connectors.e2e.ts",
