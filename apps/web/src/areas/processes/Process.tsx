@@ -120,6 +120,8 @@ function ProcessLoader({ workspaceId, processId }: { workspaceId: string; proces
   if (source === null && query.isError)
     return (
       <Screen width="narrow" className="processes">
+        {/* The process is not known, so there is no identity row to carry the page's heading. */}
+        <h1 className="vr-visually-hidden">{shell("route.process")}</h1>
         <ScreenError
           title={t("process.failed")}
           error={query.error}

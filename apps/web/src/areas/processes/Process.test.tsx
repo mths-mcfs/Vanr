@@ -129,7 +129,7 @@ describe("the process editor's three views", () => {
     await app.user.type(check.getByRole("textbox", { name: "Title" }), "Check it");
     await back(app);
     expect(screen.getByText("Unsaved changes")).toBeDefined();
-    expect(stepRow("Check it")).not.toBeNull();
+    expect(stepRow("Check it") !== null).toBe(true);
 
     await app.user.click(mode("Flow"));
     const canvas = await screen.findByRole("region", { name: "Process flow" });
@@ -147,7 +147,7 @@ describe("the process editor's three views", () => {
     await setCode(JSON.stringify(edited, null, 2));
     expect(await screen.findByText("No problems.")).toBeDefined();
     await app.user.click(mode("Document"));
-    expect(stepRow("Mark it paid")).toBeNull();
+    expect(stepRow("Mark it paid") === null).toBe(true);
     const pay = await openStep(app, "Pay it");
     expect(pay.getByRole("combobox", { name: "What changes" })).toHaveProperty("value", "base_row");
   });
@@ -198,9 +198,9 @@ describe("the process editor's three views", () => {
     await waitFor(() => expect(mode("Document")).toHaveProperty("disabled", false));
     expect(code()).toBe(good);
     await app.user.click(mode("Document"));
-    expect(stepRow("Check the invoice")).not.toBeNull();
+    expect(stepRow("Check the invoice") !== null).toBe(true);
     // Nothing is left to publish: the published version is what the editor holds again.
-    expect(screen.queryByRole("button", { name: "Publish" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Publish" }) === null).toBe(true);
   });
 
   test("a step added on the canvas is a step in the document, with what it still lacks", async () => {
@@ -310,7 +310,9 @@ describe("the canvas's Undo", () => {
     card("agent_task-1").focus();
     await app.user.keyboard("{Enter}");
     await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
-    await waitFor(() => expect(canvas.querySelector('.react-flow__node[data-id="agent_task-1"]')).toBeNull());
+    await waitFor(() =>
+      expect(canvas.querySelector('.react-flow__node[data-id="agent_task-1"]') === null).toBe(true),
+    );
     await app.user.click(toolbar.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(card("agent_task-1")).toBeDefined());
     expect(await screen.findByText("Ready to publish")).toBeDefined();
@@ -511,7 +513,7 @@ describe("saving, publishing and the versions", () => {
   test("save sends the working copy; publish asks for a note and makes the next version", async () => {
     const { app, fake } = await openEditor();
     // A published process with nothing new in it has nothing to publish.
-    expect(screen.queryByRole("button", { name: "Publish" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Publish" }) === null).toBe(true);
     const check = await openStep(app, "Check the invoice");
     await app.user.clear(check.getByRole("textbox", { name: "Title" }));
     await app.user.type(check.getByRole("textbox", { name: "Title" }), "Check it");
@@ -568,8 +570,8 @@ describe("saving, publishing and the versions", () => {
     expect(
       await screen.findByText("Version 1 is open as the working copy. Save it to make it the draft."),
     ).toBeDefined();
-    expect(stepRow("Finance signs off")).toBeNull();
-    expect(stepRow("Check the invoice")).not.toBeNull();
+    expect(stepRow("Finance signs off") === null).toBe(true);
+    expect(stepRow("Check the invoice") !== null).toBe(true);
 
     await openPanel(app, "Versions");
     await app.user.click(await screen.findByRole("link", { name: /^Version 1/ }));
@@ -676,7 +678,7 @@ describe("what the editor never loses or overwrites", () => {
     await setCode(broken.replace('"Check the invoice"', '"Check the invoice",'));
     expect(await screen.findByText("No problems.")).toBeDefined();
     await waitFor(() => expect(mode("Document")).toHaveProperty("disabled", false));
-    expect(screen.queryByText("Fix the code before leaving it")).toBeNull();
+    expect(screen.queryByText("Fix the code before leaving it") === null).toBe(true);
   });
 
   test("typing a link's outcome keeps the field in focus", async () => {
@@ -702,7 +704,9 @@ describe("what the editor never loses or overwrites", () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Publish version 3" }));
     await app.user.click(dialog.getByRole("button", { name: "Save and publish" }));
     await app.user.click(dialog.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Publish version 3" })).toBeNull());
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Publish version 3" }) === null).toBe(true),
+    );
 
     release();
     expect(await screen.findByText("Draft saved")).toBeDefined();
@@ -722,12 +726,12 @@ describe("what the editor never loses or overwrites", () => {
     );
     const dialog = within(await screen.findByRole("dialog", { name: "Restore version 1" }));
     expect(dialog.getByText(/the saved draft is put away/)).toBeDefined();
-    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
     await app.user.click(dialog.getByRole("button", { name: "Restore" }));
     expect(await screen.findByText("Version 1 restored as version 3")).toBeDefined();
 
     await back(app);
-    expect(stepRow("Finance signs off")).toBeNull();
+    expect(stepRow("Finance signs off") === null).toBe(true);
     expect(await unavailable(app, "Save draft")).toBe(true);
     await app.user.type(
       (await openStep(app, "Check the invoice")).getByRole("textbox", { name: "Title" }),
@@ -759,7 +763,7 @@ describe("what the editor never loses or overwrites", () => {
     const ask = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
     expect(ask.getByText(/Restoring version 1 replaces the changes you have not saved/)).toBeDefined();
     await app.user.click(ask.getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog", { name: "Restore version 1" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Restore version 1" }) === null).toBe(true);
 
     await restore();
     const again = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
@@ -787,7 +791,7 @@ describe("what the editor never loses or overwrites", () => {
     await app.user.click(ask.getByRole("button", { name: "Cancel" }));
     await back(app);
     expect(code()).toBe(broken);
-    expect(screen.queryByText(/Version 1 is open as the working copy/)).toBeNull();
+    expect(screen.queryByText(/Version 1 is open as the working copy/) === null).toBe(true);
   });
 
   test("starting a run over unsaved changes asks first", async () => {
@@ -800,8 +804,8 @@ describe("what the editor never loses or overwrites", () => {
     await choose(app, "Start a run");
     const ask = within(await screen.findByRole("alertdialog", { name: "Leave your unsaved changes?" }));
     await app.user.click(ask.getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog", { name: "Start a run" })).toBeNull();
-    expect(stepRow("Check the invoice!")).not.toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Start a run" }) === null).toBe(true);
+    expect(stepRow("Check the invoice!") !== null).toBe(true);
 
     await choose(app, "Start a run");
     const again = within(await screen.findByRole("alertdialog", { name: "Leave your unsaved changes?" }));
@@ -813,7 +817,7 @@ describe("what the editor never loses or overwrites", () => {
     const { app } = await openEditor();
     await choose(app, "Start a run");
     expect(await screen.findByRole("dialog", { name: "Start a run" })).toBeDefined();
-    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
   });
 
   test("opening an older version over unsaved changes asks first", async () => {
@@ -836,7 +840,7 @@ describe("what the editor never loses or overwrites", () => {
     const ask = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
     await app.user.click(ask.getByRole("button", { name: "Cancel" }));
     await back(app);
-    expect(stepRow("Check the invoice!")).not.toBeNull();
+    expect(stepRow("Check the invoice!") !== null).toBe(true);
 
     await openFirst();
     const again = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
@@ -844,7 +848,7 @@ describe("what the editor never loses or overwrites", () => {
     expect(
       await screen.findByText("Version 1 is open as the working copy. Save it to make it the draft."),
     ).toBeDefined();
-    expect(stepRow("Finance signs off")).toBeNull();
+    expect(stepRow("Finance signs off") === null).toBe(true);
   });
 
   /** Leaves for another process and changes the invoices' draft on the server meanwhile. */
@@ -862,31 +866,31 @@ describe("what the editor never loses or overwrites", () => {
 
   test("reopening the editor starts from the server's draft, not from an earlier read", async () => {
     const { app, fake } = await openEditor();
-    expect(stepRow("Finance signs off")).not.toBeNull();
+    expect(stepRow("Finance signs off") !== null).toBe(true);
     await leaveAndChange(app, fake);
     await act(() => app.runtime.router.history.push(EDITOR));
     await screen.findByRole("heading", { level: 1, name: "Pay supplier invoices" });
-    await waitFor(() => expect(stepRow("Check the invoice")).not.toBeNull());
-    expect(stepRow("Finance signs off")).toBeNull();
-    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    await waitFor(() => expect(stepRow("Check the invoice") !== null).toBe(true));
+    expect(stepRow("Finance signs off") === null).toBe(true);
+    expect(screen.queryByText("Unsaved changes") === null).toBe(true);
   });
 
   test("a cached process whose fresh read fails shows the failure, never the old copy to edit", async () => {
     const { app, fake } = await openEditor();
-    expect(stepRow("Finance signs off")).not.toBeNull();
+    expect(stepRow("Finance signs off") !== null).toBe(true);
     await leaveAndChange(app, fake);
     fake.failing.add("getProcess");
     await act(() => app.runtime.router.history.push(EDITOR));
     expect(await screen.findByText("The process could not be loaded")).toBeDefined();
-    expect(stepRow("Finance signs off")).toBeNull();
-    expect(stepRow("Check the invoice")).toBeNull();
-    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    expect(stepRow("Finance signs off") === null).toBe(true);
+    expect(stepRow("Check the invoice") === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "More actions" }) === null).toBe(true);
 
     fake.failing.delete("getProcess");
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(stepRow("Check the invoice")).not.toBeNull());
-    expect(stepRow("Finance signs off")).toBeNull();
-    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    await waitFor(() => expect(stepRow("Check the invoice") !== null).toBe(true));
+    expect(stepRow("Finance signs off") === null).toBe(true);
+    expect(screen.queryByText("Unsaved changes") === null).toBe(true);
   });
 
   test("a version that could not be read is said so, never shown as an empty process", async () => {
@@ -896,12 +900,12 @@ describe("what the editor never loses or overwrites", () => {
       fake.versions = fake.versions.filter((each) => each.n !== 2);
     });
     expect(await screen.findByText("Version 2 of the process could not be loaded")).toBeDefined();
-    expect(screen.queryByText(/No steps yet/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    expect(screen.queryByText(/No steps yet/) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "More actions" }) === null).toBe(true);
 
     fake.versions = all;
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(stepRow("Finance signs off")).not.toBeNull());
+    await waitFor(() => expect(stepRow("Finance signs off") !== null).toBe(true));
   });
 
   test("archiving warns that runs under way are canceled and that it cannot be undone", async () => {
@@ -921,11 +925,11 @@ describe("who may change a process", () => {
         "You can read this process. Only the sector's leads and workspace admins change or run it.",
       ),
     ).toBeDefined();
-    expect(screen.queryByRole("toolbar", { name: "Process actions" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Publish" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    expect(screen.queryByRole("toolbar", { name: "Process actions" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Publish" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "More actions" }) === null).toBe(true);
     expect(screen.getByRole("link", { name: /^Dry run/ })).toBeDefined();
-    expect(screen.queryByText("Redraft from a description")).toBeNull();
+    expect(screen.queryByText("Redraft from a description") === null).toBe(true);
   });
 
   test("a plain member cannot change the document, the canvas or the code", async () => {
@@ -947,15 +951,15 @@ describe("who may change a process", () => {
     );
     await screen.findByText(/You can read this process/);
     expect(screen.getByText("No steps yet.")).toBeDefined();
-    expect(screen.queryByText(/Add the first one/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Add step" })).toBeNull();
-    expect(screen.queryByText("Before publishing")).toBeNull();
-    expect(screen.queryByText(/to fix/)).toBeNull();
+    expect(screen.queryByText(/Add the first one/) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Add step" }) === null).toBe(true);
+    expect(screen.queryByText("Before publishing") === null).toBe(true);
+    expect(screen.queryByText(/to fix/) === null).toBe(true);
 
     await app.user.click(mode("Flow"));
     expect(await screen.findByText("No steps yet.")).toBeDefined();
-    expect(screen.queryByRole("group", { name: "Add the first step" })).toBeNull();
-    expect(screen.queryByRole("toolbar", { name: "Edit steps" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Add the first step" }) === null).toBe(true);
+    expect(screen.queryByRole("toolbar", { name: "Edit steps" }) === null).toBe(true);
   });
 
   test("the sector's lead gets the changes", async () => {
@@ -963,7 +967,7 @@ describe("who may change a process", () => {
     const menu = await more(app);
     expect(menu.getByRole("menuitem", { name: "Save draft" })).toBeDefined();
     expect(menu.getByRole("menuitem", { name: "Start a run" })).toBeDefined();
-    expect(screen.queryByText(/You can read this process/)).toBeNull();
+    expect(screen.queryByText(/You can read this process/) === null).toBe(true);
   });
 
   test("an archived process is read, not changed or run", async () => {
@@ -978,9 +982,9 @@ describe("who may change a process", () => {
       "Old payroll",
     );
     expect(await screen.findByText(/This process is archived/)).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Publish" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Publish" }) === null).toBe(true);
     const menu = await more(app);
-    expect(menu.queryByRole("menuitem", { name: "Save draft" })).toBeNull();
+    expect(menu.queryByRole("menuitem", { name: "Save draft" }) === null).toBe(true);
     expect(menu.getByRole("menuitem", { name: "Start a run" }).getAttribute("aria-disabled")).toBe("true");
     expect(menu.getByRole("menuitem", { name: "Archive" }).getAttribute("aria-disabled")).toBe("true");
   });
@@ -1005,27 +1009,27 @@ describe("who may change a process", () => {
 async function expectLocked(app: App, name = "Pay supplier invoices") {
   const check = await openStep(app, "Check the invoice");
   const title = check.getByRole("textbox", { name: "Title" });
-  expect(title.closest("fieldset[disabled]")).not.toBeNull();
+  expect(title.closest("fieldset[disabled]") !== null).toBe(true);
   await app.user.type(title, "!");
   expect(title).toHaveProperty("value", "Check the invoice");
-  expect(check.queryByRole("button", { name: "Remove Check the invoice" })).toBeNull();
-  expect(check.queryByRole("button", { name: "Add link" })).toBeNull();
+  expect(check.queryByRole("button", { name: "Remove Check the invoice" }) === null).toBe(true);
+  expect(check.queryByRole("button", { name: "Add link" }) === null).toBe(true);
   await back(app, name);
-  expect(screen.queryByRole("button", { name: "Add step" })).toBeNull();
-  expect(screen.queryByText("Redraft from a description")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Add step" }) === null).toBe(true);
+  expect(screen.queryByText("Redraft from a description") === null).toBe(true);
 
   await app.user.click(mode("Flow"));
   await screen.findByRole("region", { name: "Process flow" });
-  expect(screen.queryByRole("toolbar", { name: "Edit steps" })).toBeNull();
-  expect(document.querySelector(".work-graph--editable")).toBeNull();
+  expect(screen.queryByRole("toolbar", { name: "Edit steps" }) === null).toBe(true);
+  expect(document.querySelector(".work-graph--editable") === null).toBe(true);
 
   await app.user.click(mode("Code"));
   expect(codeView().contentDOM.getAttribute("contenteditable")).toBe("false");
   await setCode(code().replace('"Check the invoice",', '"Check the invoice"'));
-  expect(screen.queryByText("Fix the code before leaving it")).toBeNull();
+  expect(screen.queryByText("Fix the code before leaving it") === null).toBe(true);
   await app.user.click(mode("Document"));
-  expect(stepRow("Finance signs off")).not.toBeNull();
-  expect(screen.queryByText("Unsaved changes")).toBeNull();
+  expect(stepRow("Finance signs off") !== null).toBe(true);
+  expect(screen.queryByText("Unsaved changes") === null).toBe(true);
 }
 
 describe("a paused or archived sector", () => {
@@ -1077,7 +1081,7 @@ describe("the dry run's answers", () => {
     expect(await screen.findByText("No problems.")).toBeDefined();
 
     const panel = await openDryRun(app);
-    expect(panel.queryByRole("textbox", { name: "Sign it" })).toBeNull();
+    expect(panel.queryByRole("textbox", { name: "Sign it" }) === null).toBe(true);
     await app.user.type(panel.getByRole("textbox", { name: "Finance signs off" }), "reject");
     await app.user.click(panel.getByRole("button", { name: "Run the dry run" }));
     await screen.findByRole("region", { name: "What the run would do" });
