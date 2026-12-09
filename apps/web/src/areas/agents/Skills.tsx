@@ -1,29 +1,32 @@
-// The workspace's skills: the shared catalog agents draw on, and which ones every new agent gets.
-// Everyone reads the catalog and exports a skill as its SKILL.md; whoever manages agents writes one,
-// imports one from GitHub, edits, imports again and deletes. The first skills show at once; the rest
-// open with "Show all", where a search filters by name and description.
+// The workspace's skills: one group with a row per skill and a switch for whether the Principal Agent
+// has it. A skill opens as a sub-view (`?skill=`): what it is, where it came from, its instructions, and
+// for whoever manages agents the ways to edit it, import it again or delete it. Adding or editing one is
+// another sub-view (`?edit=new` or `?edit=<id>`): write it here or import it from GitHub. Everyone reads
+// the catalog and downloads a skill as its SKILL.md. The first skills show at once; the rest open with
+// "Show all", where a search filters by name and description.
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Skill, SkillDetail } from "@vanr/contract";
 import {
   Button,
   Callout,
-  Chip,
   ConfirmDialog,
-  Dialog,
-  DialogContent,
   EmptyState,
   Field,
+  Group,
+  GroupActions,
+  IdentityRow,
   Input,
+  Row,
+  Screen,
   Switch,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
+  SwitchRow,
   Textarea,
+  Tile,
 } from "@vanr/ui";
-import { Download, Plus, RefreshCw } from "lucide-react";
-import { type FormEvent, type ReactNode, useState } from "react";
-import { useRouteParams } from "../../app/navigation.tsx";
+import { ArrowLeft, Download, Plus, RefreshCw, Sparkles } from "lucide-react";
+import { type FormEvent, useState } from "react";
+import { z } from "zod";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import {
@@ -40,6 +43,11 @@ import {
 /** How many skills show before "Show all". */
 export const SHORT_LIST = 6;
 const URL_MAX = 500;
+/** `?edit=new` opens the editor for a skill that does not exist yet. */
+const NEW = "new";
+
+const View = z.object({ skill: z.string().optional(), edit: z.string().optional() });
+const LIST: z.infer<typeof View> = {};
 
 /** The skills whose name or description holds the words typed, ignoring case. */
 export function filterSkills(skills: readonly Skill[], query: string): Skill[] {
@@ -50,12 +58,55 @@ export function filterSkills(skills: readonly Skill[], query: string): Skill[] {
   });
 }
 
-type Editing = { kind: "new" } | { kind: "edit"; id: string };
-
 export function SkillsScreen() {
   const { workspaceId } = useRouteParams("skills");
   // Another workspace starts over: nothing opened in one stays open in the next.
   return <Catalog key={workspaceId} workspaceId={workspaceId} />;
+}
+
+/** Which skills the Principal Agent has, and the switch that changes it. */
+type Principal = {
+  name: string;
+  /** Whether it has the skill; undefined while that is not known yet. */
+  has: (skillId: string) => boolean | undefined;
+  /** Whether the signed-in person may change it now. */
+  canChange: boolean;
+  set: (skill: Skill, enabled: boolean) => void;
+};
+
+function usePrincipal(workspaceId: string): Principal | undefined {
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  const agents = useApiQuery("listAgents", { workspaceId });
+  const agent = agents.data?.find((each) => each.isPrimary === true && each.archivedAt === null);
+  const rights = useAgentRights(workspaceId, agent);
+  const args = { workspaceId, agentId: agent?.id ?? "" };
+  const skills = useApiQuery("listAgentSkills", args, { enabled: agent !== undefined });
+  const change = useApiMutation("setAgentSkills", {
+    invalidates: (asked) => [
+      {
+        method: "listAgentSkills" as const,
+        args: { workspaceId: asked.workspaceId, agentId: asked.agentId },
+      },
+    ],
+  });
+  if (agent === undefined) return undefined;
+  return {
+    name: agent.name,
+    has: (skillId) => skills.data?.find((skill) => skill.id === skillId)?.enabled,
+    canChange: rights.editLook && !change.isPending,
+    set: (skill, enabled) =>
+      change.mutate(
+        { ...args, body: { skills: [{ id: skill.id, enabled }] } },
+        {
+          onSuccess: () =>
+            outcome.done(
+              t(enabled ? "skill.onDone" : "skill.offDone", { agent: agent.name, name: skill.name }),
+            ),
+          onError: outcome.failed,
+        },
+      ),
+  };
 }
 
 function Catalog({ workspaceId }: { workspaceId: string }) {
@@ -63,9 +114,8 @@ function Catalog({ workspaceId }: { workspaceId: string }) {
   const shell = useMessages("shell");
   const rights = useAgentRights(workspaceId);
   const skills = useApiQuery("listSkills", { workspaceId });
-  const [all, setAll] = useState(false);
-  const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState<Editing | null>(null);
+  const principal = usePrincipal(workspaceId);
+  const view = useSearch(View, LIST);
   useDocumentTitle(shell("route.skills"));
 
   if (skills.isPending) return <ScreenLoading />;
@@ -79,96 +129,184 @@ function Catalog({ workspaceId }: { workspaceId: string }) {
       />
     );
   }
-  const add = rights.manage && (
-    <Button variant="primary" icon={<Plus size={16} />} onClick={() => setEditing({ kind: "new" })}>
+  if (rights.manage && view.edit !== undefined) {
+    return <Editor workspaceId={workspaceId} skillId={view.edit === NEW ? null : view.edit} />;
+  }
+  if (view.skill !== undefined) {
+    const skill = skills.data.find((each) => each.id === view.skill);
+    return (
+      <Screen width="narrow">
+        <Back workspaceId={workspaceId} />
+        {skill === undefined ? (
+          <EmptyState title={t("skill.missing")} description={t("skill.missingBody")} />
+        ) : (
+          <SkillView
+            key={skill.id}
+            skill={skill}
+            workspaceId={workspaceId}
+            manage={rights.manage}
+            principal={principal}
+          />
+        )}
+      </Screen>
+    );
+  }
+  return <List skills={skills.data} workspaceId={workspaceId} manage={rights.manage} principal={principal} />;
+}
+
+/** The way back to the list, or to the skill an editor was opened from. */
+function Back({ workspaceId, skillId }: { workspaceId: string; skillId?: string }) {
+  const t = useMessages("agents");
+  return (
+    <div className="agents-head">
+      <AppLink
+        className="app-link skills-back"
+        route="skills"
+        params={{ workspaceId }}
+        search={skillId === undefined ? {} : { skill: skillId }}
+      >
+        <ArrowLeft size={16} aria-hidden="true" /> {t(skillId === undefined ? "skill.back" : "skill.backTo")}
+      </AppLink>
+    </div>
+  );
+}
+
+function List({
+  skills,
+  workspaceId,
+  manage,
+  principal,
+}: {
+  skills: Skill[];
+  workspaceId: string;
+  manage: boolean;
+  principal: Principal | undefined;
+}) {
+  const t = useMessages("agents");
+  const shell = useMessages("shell");
+  const go = useGo();
+  const [all, setAll] = useState(false);
+  const [query, setQuery] = useState("");
+  const add = manage && (
+    <Button
+      variant="primary"
+      icon={<Plus size={16} />}
+      onClick={() => void go("skills", { workspaceId }, { search: { edit: NEW } })}
+    >
       {t("skills.add")}
     </Button>
   );
-  const shown = all ? filterSkills(skills.data, query) : skills.data.slice(0, SHORT_LIST);
-  return (
-    <div className="page page--wide">
-      <header className="agents-head">
-        <div>
-          <h1 className="page__title">{shell("route.skills")}</h1>
-          <p className="page__muted">{t("skills.lead")}</p>
-        </div>
-        {skills.data.length > 0 && add}
-      </header>
-      {skills.data.length === 0 ? (
+  if (skills.length === 0) {
+    return (
+      <Screen>
         <EmptyState
-          className="page__narrow"
           title={t("skills.empty")}
-          description={t(rights.manage ? "skills.emptyBody" : "skills.emptyAsk")}
+          description={t(manage ? "skills.emptyBody" : "skills.emptyAsk")}
           action={add || undefined}
         />
+      </Screen>
+    );
+  }
+  const shown = all ? filterSkills(skills, query) : skills.slice(0, SHORT_LIST);
+  return (
+    <Screen>
+      {add && <div className="agents-head skills-bar">{add}</div>}
+      {all && (
+        <div className="skills-search">
+          <Field label={t("skills.search")}>
+            <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
+          </Field>
+        </div>
+      )}
+      {shown.length === 0 ? (
+        <p className="skills-note" role="status">
+          {t("skills.noMatch", { query: query.trim() })}
+        </p>
       ) : (
-        <>
-          {all && (
-            <Field label={t("skills.search")}>
-              <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
-            </Field>
-          )}
-          {shown.length === 0 ? (
-            <p className="page__muted" role="status">
-              {t("skills.noMatch", { query: query.trim() })}
-            </p>
-          ) : (
-            <ul className="skill-list" aria-label={shell("route.skills")}>
-              {shown.map((skill) => (
-                <SkillRow
-                  key={skill.id}
-                  skill={skill}
-                  workspaceId={workspaceId}
-                  manage={rights.manage}
-                  onEdit={() => setEditing({ kind: "edit", id: skill.id })}
-                />
-              ))}
-            </ul>
-          )}
-          {skills.data.length > SHORT_LIST && (
-            <div>
-              <Button variant="ghost" onClick={() => setAll(!all)}>
-                {all ? t("skills.showFewer") : t("skills.showAll", { count: skills.data.length })}
-              </Button>
-            </div>
-          )}
-        </>
+        <Group list aria-label={shell("route.skills")}>
+          {shown.map((skill) => (
+            <SkillRow key={skill.id} skill={skill} workspaceId={workspaceId} principal={principal} />
+          ))}
+        </Group>
       )}
-      {rights.manage && editing !== null && (
-        <SkillDialog editing={editing} workspaceId={workspaceId} onClose={() => setEditing(null)} />
+      {skills.length > SHORT_LIST && (
+        <div className="skills-more">
+          <Button variant="quiet" onClick={() => setAll(!all)}>
+            {all ? t("skills.showFewer") : t("skills.showAll", { count: skills.length })}
+          </Button>
+        </div>
       )}
-    </div>
+    </Screen>
   );
+}
+
+/** What a skill lets the agent do, or that something in it needs fixing. */
+function SkillLine({ skill }: { skill: Skill }) {
+  const t = useMessages("agents");
+  if (skill.problems.length === 0) return skill.description;
+  return <span className="skills-problem">{t("skills.problemCount", { count: skill.problems.length })}</span>;
 }
 
 function SkillRow({
   skill,
   workspaceId,
+  principal,
+}: {
+  skill: Skill;
+  workspaceId: string;
+  principal: Principal | undefined;
+}) {
+  const open = { route: "skills", params: { workspaceId }, search: { skill: skill.id } } as const;
+  if (principal === undefined) {
+    return <Row title={skill.name} detail={<SkillLine skill={skill} />} link={<AppLink {...open} />} />;
+  }
+  const has = principal.has(skill.id);
+  return (
+    <SwitchRow
+      className="skills-row"
+      // The name opens the skill; clicking it never flips the switch, since a link inside a label keeps its own click.
+      title={
+        <AppLink {...open} className="skills-row__name">
+          {skill.name}
+        </AppLink>
+      }
+      detail={<SkillLine skill={skill} />}
+      checked={has === true}
+      disabled={has === undefined || !principal.canChange}
+      onCheckedChange={(enabled) => principal.set(skill, enabled)}
+    />
+  );
+}
+
+function SkillView({
+  skill,
+  workspaceId,
   manage,
-  onEdit,
+  principal,
 }: {
   skill: Skill;
   workspaceId: string;
   manage: boolean;
-  onEdit: () => void;
+  principal: Principal | undefined;
 }) {
   const t = useMessages("agents");
+  const go = useGo();
   const outcome = useOutcome();
   const { api } = useVanrClient();
   const [deleting, setDeleting] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const args = { workspaceId, skillId: skill.id };
+  const detail = useApiQuery("getSkill", args);
   const refetch = () => [{ method: "listSkills" as const, args: { workspaceId } }];
   const reimport = useApiMutation("reimportSkill", {
-    invalidates: () => [
-      ...refetch(),
-      { method: "getSkill" as const, args: { workspaceId, skillId: skill.id } },
-    ],
+    invalidates: () => [...refetch(), { method: "getSkill" as const, args }],
   });
   const remove = useApiMutation("deleteSkill", { invalidates: refetch });
+  const has = principal?.has(skill.id);
   const download = async () => {
     setExporting(true);
     try {
-      const md = await api.getSkillSkillMd({ workspaceId, skillId: skill.id });
+      const md = await api.getSkillSkillMd(args);
       const url = URL.createObjectURL(new Blob([md.markdown], { type: "text/markdown" }));
       const link = document.createElement("a");
       link.href = url;
@@ -182,173 +320,192 @@ function SkillRow({
     }
   };
   return (
-    <li className="skill-row">
-      <div className="skill-row__text">
-        <p className="skill-row__name">
-          <strong>{skill.name}</strong>
-          <Chip>{t(`skill.source.${skill.source}`)}</Chip>
-          <span className="page__muted">{t("skill.version", { version: skill.version })}</span>
-          {skill.autoGrantNewAgents && <Chip>{t("skill.default")}</Chip>}
-        </p>
-        {skill.description !== "" && <p className="page__muted">{skill.description}</p>}
-        {skill.problems.length > 0 && (
-          <ul className="agent-plain" aria-label={t("skill.problems", { name: skill.name })}>
-            {skill.problems.map((problem) => (
-              <li key={problem} className="agent-error">
-                {problem}
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-      <div className="skill-row__actions">
-        <Button
-          variant="ghost"
-          size="sm"
-          icon={<Download size={16} />}
-          loading={exporting}
-          aria-label={t("skill.export", { name: skill.name })}
-          onClick={() => void download()}
-        />
-        {manage && (
-          <>
-            {skill.source === "github" && (
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<RefreshCw size={16} />}
-                loading={reimport.isPending}
-                aria-label={t("skill.reimport", { name: skill.name })}
-                onClick={() =>
-                  reimport.mutate(
-                    { workspaceId, skillId: skill.id },
-                    {
-                      onSuccess: () => outcome.done(t("skill.reimported", { name: skill.name })),
-                      onError: outcome.failed,
-                    },
-                  )
-                }
+    <>
+      <Group>
+        <IdentityRow
+          tile={<Tile tone="ink" icon={Sparkles} />}
+          name={skill.name}
+          nameAs="h1"
+          description={skill.description === "" ? undefined : skill.description}
+          trailing={
+            principal === undefined ? null : (
+              <Switch
+                label={t("skill.on")}
+                labelPosition="start"
+                checked={has === true}
+                disabled={has === undefined || !principal.canChange}
+                onCheckedChange={(enabled) => principal.set(skill, enabled)}
               />
-            )}
-            <Button variant="secondary" size="sm" disabled={reimport.isPending} onClick={onEdit}>
+            )
+          }
+        />
+        <Row
+          kind="property"
+          className="skills-source"
+          title={t("skill.source")}
+          value={
+            <span>
+              {skill.source === "github" && skill.sourceUrl !== null
+                ? skill.sourceUrl
+                : t(`skill.source.${skill.source}`)}
+            </span>
+          }
+        />
+        <Row
+          kind="property"
+          title={t("skill.versionTitle")}
+          value={t("skill.version", { version: skill.version })}
+        />
+        <GroupActions>
+          <Button
+            variant="quiet"
+            icon={<Download size={16} />}
+            loading={exporting}
+            onClick={() => void download()}
+          >
+            {t("skill.download")}
+          </Button>
+          {manage && skill.source === "github" && (
+            <Button
+              variant="quiet"
+              icon={<RefreshCw size={16} />}
+              loading={reimport.isPending}
+              onClick={() =>
+                reimport.mutate(args, {
+                  onSuccess: () => outcome.done(t("skill.reimported", { name: skill.name })),
+                  onError: outcome.failed,
+                })
+              }
+            >
+              {t("skill.reimport")}
+            </Button>
+          )}
+          {manage && (
+            <Button
+              variant="quiet"
+              disabled={reimport.isPending}
+              onClick={() => void go("skills", { workspaceId }, { search: { edit: skill.id } })}
+            >
               {t("skill.edit")}
             </Button>
-            <Button variant="ghost" size="sm" disabled={reimport.isPending} onClick={() => setDeleting(true)}>
-              {t("skill.delete")}
-            </Button>
-            <ConfirmDialog
-              open={deleting}
-              onOpenChange={setDeleting}
-              tone="danger"
-              title={t("skill.deleteTitle", { name: skill.name })}
-              description={t("skill.deleteBody")}
-              confirmLabel={t("skill.delete")}
-              cancelLabel={t("instructions.discard")}
-              confirming={remove.isPending}
-              onConfirm={() =>
-                remove.mutate(
-                  { workspaceId, skillId: skill.id },
-                  {
-                    onSuccess: () => {
-                      setDeleting(false);
-                      outcome.done(t("skill.deleted", { name: skill.name }));
-                    },
-                    onError: (error) => {
-                      setDeleting(false);
-                      outcome.failed(error);
-                    },
-                  },
-                )
-              }
-            />
-          </>
+          )}
+        </GroupActions>
+      </Group>
+      {skill.problems.length > 0 && (
+        <Group label={t("skill.problems")} list={false}>
+          <ul className="skills-problems">
+            {skill.problems.map((problem) => (
+              <li key={problem}>{problem}</li>
+            ))}
+          </ul>
+        </Group>
+      )}
+      <Group label={t("skill.body")} list={false}>
+        {detail.isPending ? (
+          <PartLoading />
+        ) : detail.isError ? (
+          <PartError
+            title={t("skill.loadFailed")}
+            error={detail.error}
+            onRetry={() => void detail.refetch()}
+          />
+        ) : (
+          <div className="skills-text">{detail.data.body}</div>
         )}
-      </div>
-    </li>
+      </Group>
+      {manage && (
+        <Group>
+          <Row
+            className="skills-remove"
+            title={t("skill.deleteRow")}
+            disabled={reimport.isPending}
+            onClick={() => setDeleting(true)}
+          />
+        </Group>
+      )}
+      <ConfirmDialog
+        open={deleting}
+        onOpenChange={setDeleting}
+        tone="danger"
+        title={t("skill.deleteTitle", { name: skill.name })}
+        description={t("skill.deleteBody")}
+        confirmLabel={t("skill.delete")}
+        cancelLabel={t("skill.keep")}
+        confirming={remove.isPending}
+        onConfirm={() =>
+          remove.mutate(args, {
+            onSuccess: () => {
+              setDeleting(false);
+              outcome.done(t("skill.deleted", { name: skill.name }));
+              void go("skills", { workspaceId });
+            },
+            onError: (error) => {
+              setDeleting(false);
+              outcome.failed(error);
+            },
+          })
+        }
+      />
+    </>
   );
 }
 
-function SkillDialog({
-  editing,
-  workspaceId,
-  onClose,
-}: {
-  editing: Editing;
-  workspaceId: string;
-  onClose: () => void;
-}) {
+/** Writing a new skill or importing one, or editing one that exists. */
+function Editor({ workspaceId, skillId }: { workspaceId: string; skillId: string | null }) {
   const t = useMessages("agents");
-  const common = useMessages("common");
   const detail = useApiQuery(
     "getSkill",
-    { workspaceId, skillId: editing.kind === "edit" ? editing.id : "" },
-    { enabled: editing.kind === "edit" },
+    { workspaceId, skillId: skillId ?? "" },
+    { enabled: skillId !== null },
   );
-  let body: ReactNode;
-  if (editing.kind === "new") body = <NewSkill workspaceId={workspaceId} onDone={onClose} />;
-  else if (detail.isPending) body = <PartLoading />;
-  else if (detail.isError)
-    body = (
-      <PartError title={t("skill.loadFailed")} error={detail.error} onRetry={() => void detail.refetch()} />
-    );
-  // A newer version (saved or imported again meanwhile) starts the form over from it.
-  else
-    body = (
-      <SkillForm key={detail.data.version} workspaceId={workspaceId} skill={detail.data} onDone={onClose} />
-    );
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <DialogContent
-        size="lg"
-        closeLabel={common("action.close")}
-        title={t(editing.kind === "new" ? "skill.newTitle" : "skill.editTitle")}
-      >
-        {body}
-      </DialogContent>
-    </Dialog>
+    <Screen width="narrow">
+      <Back workspaceId={workspaceId} {...(skillId !== null && { skillId })} />
+      {skillId === null ? (
+        <>
+          <SkillForm workspaceId={workspaceId} skill={null} />
+          <ImportForm workspaceId={workspaceId} />
+        </>
+      ) : detail.isPending ? (
+        <PartLoading />
+      ) : detail.isError ? (
+        <PartError title={t("skill.loadFailed")} error={detail.error} onRetry={() => void detail.refetch()} />
+      ) : (
+        // A newer version (saved or imported again meanwhile) starts the form over from it.
+        <SkillForm key={detail.data.version} workspaceId={workspaceId} skill={detail.data} />
+      )}
+    </Screen>
   );
 }
 
-function NewSkill({ workspaceId, onDone }: { workspaceId: string; onDone: () => void }) {
+function ImportForm({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("agents");
   const describe = useErrorMessage("agents");
   const outcome = useOutcome();
+  const go = useGo();
   const [url, setUrl] = useState("");
   const importing = useApiMutation("importSkill", {
     invalidates: () => [{ method: "listSkills" as const, args: { workspaceId } }],
   });
   return (
-    <Tabs defaultValue="write">
-      <TabsList aria-label={t("skill.newTitle")}>
-        <TabsTrigger value="write">{t("skill.write")}</TabsTrigger>
-        <TabsTrigger value="import">{t("skill.import")}</TabsTrigger>
-      </TabsList>
-      <TabsContent value="write">
-        <SkillForm workspaceId={workspaceId} skill={null} onDone={onDone} />
-      </TabsContent>
-      <TabsContent value="import">
-        <form
-          className="section-form"
-          aria-label={t("skill.import")}
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (url.trim() === "") return;
-            importing.mutate(
-              { workspaceId, body: { url: url.trim() } },
-              {
-                onSuccess: (skill) => {
-                  outcome.done(t("skill.imported", { name: skill.name }));
-                  onDone();
-                },
-              },
-            );
-          }}
-        >
+    <form
+      aria-label={t("skill.import")}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (url.trim() === "") return;
+        importing.mutate(
+          { workspaceId, body: { url: url.trim() } },
+          {
+            onSuccess: (skill) => {
+              outcome.done(t("skill.imported", { name: skill.name }));
+              void go("skills", { workspaceId }, { search: { skill: skill.id } });
+            },
+          },
+        );
+      }}
+    >
+      <Group label={t("skill.import")} list={false}>
+        <div className="skills-fields">
           <Field label={t("skill.url")} hint={t("skill.urlHint")}>
             <Input
               type="url"
@@ -363,38 +520,26 @@ function NewSkill({ workspaceId, onDone }: { workspaceId: string; onDone: () => 
               {describe(importing.error)}
             </Callout>
           )}
-          <div className="section-form__actions">
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={url.trim() === ""}
-              loading={importing.isPending}
-            >
-              {t("skill.importAction")}
-            </Button>
-          </div>
-        </form>
-      </TabsContent>
-    </Tabs>
+        </div>
+        <GroupActions>
+          <Button type="submit" variant="quiet" disabled={url.trim() === ""} loading={importing.isPending}>
+            {t("skill.importAction")}
+          </Button>
+        </GroupActions>
+      </Group>
+    </form>
   );
 }
 
-function SkillForm({
-  workspaceId,
-  skill,
-  onDone,
-}: {
-  workspaceId: string;
-  skill: SkillDetail | null;
-  onDone: () => void;
-}) {
+function SkillForm({ workspaceId, skill }: { workspaceId: string; skill: SkillDetail | null }) {
   const t = useMessages("agents");
+  const common = useMessages("common");
   const describe = useErrorMessage("agents");
   const outcome = useOutcome();
+  const go = useGo();
   const [name, setName] = useState(skill?.name ?? "");
   const [description, setDescription] = useState(skill?.description ?? "");
   const [text, setText] = useState(skill?.body ?? "");
-  const [auto, setAuto] = useState(skill?.autoGrantNewAgents ?? false);
   const invalidates = () => [{ method: "listSkills" as const, args: { workspaceId } }];
   const create = useApiMutation("createSkill", { invalidates });
   const update = useApiMutation("updateSkill", {
@@ -406,10 +551,10 @@ function SkillForm({
   const failed = create.error ?? update.error;
   const nameWrong = name.trim() !== "" && !SKILL_NAME_RE.test(name.trim());
   const valid = name.trim() !== "" && !nameWrong && description.trim() !== "" && text.trim() !== "";
-  const body = { name: name.trim(), description: description.trim(), body: text, autoGrantNewAgents: auto };
+  const body = { name: name.trim(), description: description.trim(), body: text };
   const done = (saved: SkillDetail) => {
     outcome.done(t("skill.saved", { name: saved.name }));
-    onDone();
+    void go("skills", { workspaceId }, { search: { skill: saved.id } });
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -418,63 +563,82 @@ function SkillForm({
     else update.mutate({ workspaceId, skillId: skill.id, body }, { onSuccess: done });
   };
   const skipped = skill?.files.filter((file) => file.status === "skipped") ?? [];
+  const title = t(skill === null ? "skill.write" : "skill.editTitle");
   return (
-    <form className="section-form" aria-label={t("skill.write")} onSubmit={submit}>
+    <>
       {skill?.source === "github" && (
-        <Callout tone="warning">{t("skill.importedFrom", { url: skill.sourceUrl ?? "" })}</Callout>
+        <p className="skills-note">{t("skill.importedFrom", { url: skill.sourceUrl ?? "" })}</p>
       )}
-      <Field label={t("skill.name")} error={nameWrong ? t("skill.nameWrong") : undefined}>
-        <Input value={name} maxLength={SKILL_NAME_MAX} onChange={(event) => setName(event.target.value)} />
-      </Field>
-      <Field label={t("skill.description")} hint={t("skill.descriptionHint")}>
-        <Textarea
-          rows={2}
-          value={description}
-          maxLength={SKILL_DESCRIPTION_MAX}
-          onChange={(event) => setDescription(event.target.value)}
-        />
-      </Field>
-      <Field label={t("skill.body")}>
-        <Textarea
-          rows={12}
-          mono
-          value={text}
-          maxLength={SKILL_BODY_MAX}
-          onChange={(event) => setText(event.target.value)}
-        />
-      </Field>
-      <Switch label={t("skill.auto")} hint={t("skill.autoHint")} checked={auto} onCheckedChange={setAuto} />
+      <form aria-label={title} onSubmit={submit}>
+        <Group label={title} list={false}>
+          <div className="skills-fields">
+            <Field label={t("skill.name")} error={nameWrong ? t("skill.nameWrong") : undefined}>
+              <Input
+                value={name}
+                maxLength={SKILL_NAME_MAX}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </Field>
+            <Field label={t("skill.description")} hint={t("skill.descriptionHint")}>
+              <Textarea
+                rows={2}
+                value={description}
+                maxLength={SKILL_DESCRIPTION_MAX}
+                onChange={(event) => setDescription(event.target.value)}
+              />
+            </Field>
+            <Field label={t("skill.body")}>
+              <Textarea
+                rows={12}
+                mono
+                value={text}
+                maxLength={SKILL_BODY_MAX}
+                onChange={(event) => setText(event.target.value)}
+              />
+            </Field>
+            {failed !== null && (
+              <Callout tone="danger" role="alert">
+                {describe(failed)}
+              </Callout>
+            )}
+          </div>
+          <GroupActions>
+            <Button
+              variant="quiet"
+              onClick={() =>
+                void go("skills", { workspaceId }, { search: skill === null ? {} : { skill: skill.id } })
+              }
+            >
+              {common("action.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!valid}
+              loading={create.isPending || update.isPending}
+            >
+              {t("skill.save")}
+            </Button>
+          </GroupActions>
+        </Group>
+      </form>
       {skill !== null && skill.files.length > 0 && (
-        <div className="page__section">
-          <h3 className="page__heading">{t("skill.files")}</h3>
-          <ul className="agent-plain" aria-label={t("skill.files")}>
+        <>
+          <Group label={t("skill.files")}>
             {skill.files.map((file) => (
-              <li key={file.path}>
-                <code>{file.path}</code>
-                {file.status === "skipped" && <span className="page__muted"> · {t("skill.skipped")}</span>}
-              </li>
+              <Row
+                key={file.path}
+                kind="property"
+                title={<code>{file.path}</code>}
+                {...(file.status === "skipped" && { value: t("skill.skipped") })}
+              />
             ))}
-          </ul>
+          </Group>
           {skipped.length > 0 && (
-            <p className="page__muted">{t("skill.skippedHint", { count: skipped.length })}</p>
+            <p className="skills-note">{t("skill.skippedHint", { count: skipped.length })}</p>
           )}
-        </div>
+        </>
       )}
-      {failed !== null && (
-        <Callout tone="danger" role="alert">
-          {describe(failed)}
-        </Callout>
-      )}
-      <div className="section-form__actions">
-        <Button
-          type="submit"
-          variant="primary"
-          disabled={!valid}
-          loading={create.isPending || update.isPending}
-        >
-          {t("skill.save")}
-        </Button>
-      </div>
-    </form>
+    </>
   );
 }
