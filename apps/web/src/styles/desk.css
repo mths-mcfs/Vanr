@@ -216,8 +216,9 @@
   }
 
   .desk-convo__column {
-    box-sizing: content-box;
-    max-width: 42.5rem;
+    box-sizing: border-box;
+    width: 100%;
+    max-width: calc(42.5rem + 2 * var(--vr-space-6));
     margin-inline: auto;
     padding-inline: var(--vr-space-6);
   }
@@ -325,7 +326,6 @@
   .desk-convo__foot {
     display: grid;
     gap: var(--vr-space-3);
-    width: auto;
     padding-bottom: 1.375rem;
   }
 
@@ -398,8 +398,13 @@
     gap: var(--vr-space-2);
   }
 
-  .desk-details__select {
-    width: 11rem;
+  .desk-details .vr-row__title {
+    flex: 1 0 auto;
+  }
+
+  .desk-details .vr-row__value:has(.desk-details__select) {
+    flex: 0 1 9.5rem;
+    min-width: 0;
   }
 
   .desk-grid {
