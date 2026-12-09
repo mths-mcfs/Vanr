@@ -41,7 +41,7 @@ const viewSwitch = (page: Page, t: Text) => {
 };
 
 /** Makes a new view of a type from the view switch. */
-async function newView(page: Page, t: Text, type: string) {
+async function newView(page: Page, t: Text, type: "board" | "chart" | "form" | "calendar") {
   await viewSwitch(page, t).click();
   await page.getByRole("menuitem", { name: t("files", `view.type.${type}`), exact: true }).click();
 }
