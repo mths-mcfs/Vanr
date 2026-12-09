@@ -25,7 +25,8 @@ describe("the search", () => {
   test("opens with the field and one sentence, then groups what matches with the words marked", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     expect(await screen.findByText("Find pages, messages, files and rows you can see.")).toBeDefined();
-    expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+    // The page is named for screen readers, without a visible title.
+    expect(screen.getByRole("heading", { level: 1, name: "Search" })).toBeDefined();
     await app.user.type(field(), "drying");
     const files = await screen.findByRole("list", { name: "Files" });
     const hit = within(files).getByRole("link", { name: /field-notes\.txt/ });

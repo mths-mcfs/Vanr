@@ -101,6 +101,7 @@ export function SearchScreen() {
 
   return (
     <Screen className="files-search">
+      <h1 className="vr-visually-hidden">{t("search.title")}</h1>
       <form
         className="files-search__field"
         onSubmit={(event) => {
