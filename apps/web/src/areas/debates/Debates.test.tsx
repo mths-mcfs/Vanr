@@ -15,7 +15,7 @@ const METRICS = `${LIST}?view=metrics`;
 const link = (question: string) =>
   screen.queryAllByRole("link").find((each) => each.textContent?.startsWith(question)) ?? null;
 const row = (list: ReturnType<typeof within>, question: string) => {
-  const found = list.getAllByRole("link").find((each) => each.textContent?.startsWith(question));
+  const found = list.getAllByRole("link").find((each: HTMLElement) => each.textContent?.startsWith(question));
   if (found === undefined) throw new Error(`no row for ${question}`);
   return found;
 };
