@@ -130,9 +130,9 @@
     flex-basis: 10rem;
   }
 
-  /* A deleted file's line says who made it and when it went: it takes the room a version would. */
+  /* A deleted file's line says who made it and when it went: it shares the row with the name. */
   .drive-row--trash .vr-row__detail {
-    flex-basis: 21rem;
+    flex: 2 1 0;
   }
 
   /* The thumbnail view, the one other way of looking at the same files. */
