@@ -244,14 +244,14 @@
 
   .access-muted {
     color: var(--vr-fg-muted);
-    font-size: 0.8125rem;
+    font-size: var(--vr-text-md);
   }
 
   .access-note,
   .usage-note {
     margin: var(--vr-space-3) 4px 0;
-    font-size: 0.8125rem;
-    line-height: var(--vr-text-sm-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     color: var(--vr-fg-muted);
   }
 
