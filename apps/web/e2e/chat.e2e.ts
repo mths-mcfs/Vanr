@@ -26,7 +26,7 @@ test.describe("chat", () => {
   // A run that streams slowly, and a post that waits out the send queue: more than the usual 30 s.
   test.setTimeout(120_000);
 
-  test("start a thread with the Principal Agent, watch the reply stream in, and open the result of the tool it used", async ({
+  test("message an agent, watch the reply stream in, and open the result of the tool it used", async ({
     page,
     t,
     seedUser,
