@@ -65,6 +65,8 @@ function SectorList({ workspaceId, admin }: { workspaceId: string; admin: boolea
   const archived = shown.filter(isArchived);
   return (
     <Screen className="sectors">
+      {/* The screen's heading, for assistive tech and the outline: the screen shows no title. */}
+      <h1 className="vr-visually-hidden">{shell("route.sectors")}</h1>
       {(admin || searchable) && (
         <div className="sectors__bar">
           {searchable && (

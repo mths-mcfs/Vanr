@@ -28,12 +28,12 @@ describe("the sectors list", () => {
     const print = within(live).getByRole("link", { name: /Print/ });
     expect(print.getAttribute("href")).toBe(`${LIST}/sec_print`);
     expect(within(print).getByText("Print jobs for the shops")).toBeDefined();
-    expect(within(print).queryByText(/running/i)).toBeNull();
+    expect(within(print).queryByText(/running/i) === null).toBe(true);
     const support = within(live).getByRole("link", { name: /Support/ });
     expect(within(support).getByText("paused")).toBeDefined();
     // The list carries no budget, no reason and no count: the sector's own page has them.
-    expect(screen.queryByText(/a month/)).toBeNull();
-    expect(screen.queryByText("Refund storm")).toBeNull();
+    expect(screen.queryByText(/a month/) === null).toBe(true);
+    expect(screen.queryByText("Refund storm") === null).toBe(true);
   });
 
   test("the archived sectors keep their history in a group of their own", async () => {
@@ -41,23 +41,25 @@ describe("the sectors list", () => {
     await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     const archived = await screen.findByRole("list", { name: "Archived" });
     expect(rowNames(archived)).toEqual(["Wholesale"]);
-    expect(within(screen.getByRole("list", { name: "Sectors" })).queryByText("Wholesale")).toBeNull();
-    expect(screen.queryByRole("tab")).toBeNull();
+    expect(within(screen.getByRole("list", { name: "Sectors" })).queryByText("Wholesale") === null).toBe(
+      true,
+    );
+    expect(screen.queryByRole("tab") === null).toBe(true);
   });
 
   test("a member sees the list and cannot create a sector, not even at the form's address", async () => {
     const { server } = setup();
     await renderApp({ path: `${LIST}?new=1`, signedInAs: "usr_tomas", server });
     await screen.findByRole("list", { name: "Sectors" });
-    expect(screen.queryByRole("button", { name: "New sector" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Create sector" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New sector" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Create sector" }) === null).toBe(true);
   });
 
   test("a short list has no search; a long one narrows as the person types", async () => {
     const { server, sectors } = setup();
     const short = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await screen.findByRole("list", { name: "Sectors" });
-    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.queryByRole("searchbox") === null).toBe(true);
     short.unmount();
 
     const [first] = sectors.sectors;
@@ -76,7 +78,7 @@ describe("the sectors list", () => {
     await waitFor(() =>
       expect(rowNames(screen.getByRole("list", { name: "Sectors" }))).toEqual(["Print", "Support"]),
     );
-    expect(screen.queryByRole("list", { name: "Archived" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "Archived" }) === null).toBe(true);
     await app.user.type(screen.getByRole("searchbox", { name: "Find a sector" }), "zzz");
     expect(await screen.findByText("No sector matches the search.")).toBeDefined();
   });

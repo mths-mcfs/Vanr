@@ -295,9 +295,13 @@ test.describe("processes, routines and the sector kill switch", () => {
     await expect(sectorHead.getByText(t("sectors", "state.paused"), { exact: true }).first()).toBeVisible();
     await expect(sectorHead.getByText(t("sectors", "state.running"), { exact: true })).toHaveCount(0);
 
+    // The hub says it is held in a word on its row; the reason stays on the sector's own page, seen above.
     await page.goto(`${home}/sectors`);
     await expect(
-      page.getByRole("article", { name: SECTOR }).getByText(REASON, { exact: true }),
+      page
+        .getByRole("list", { name: t("shell", "route.sectors") })
+        .getByRole("link", { name: new RegExp(SECTOR) })
+        .getByText(t("sectors", "list.paused"), { exact: true }),
     ).toBeVisible();
     await page.goto(home);
     await expect(

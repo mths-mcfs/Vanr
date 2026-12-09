@@ -44,6 +44,8 @@ export function NewSector({ workspaceId }: { workspaceId: string }) {
 
   return (
     <Screen width="narrow" className="sector-new">
+      {/* The screen's heading, for assistive tech and the outline: the group's label is all that shows. */}
+      <h1 className="vr-visually-hidden">{t("create.title")}</h1>
       <form onSubmit={submit}>
         <Group label={t("create.title")} list={false}>
           <div className="sector-new__field">
