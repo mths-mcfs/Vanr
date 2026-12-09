@@ -5,7 +5,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, gt } from "drizzle-orm";
 import { createMemory } from "../src/agent-memory";
-import { createAssignment, } from "../src/assignments/engine";
+import { createAssignment } from "../src/assignments/engine";
 import { assignmentToolsFor } from "../src/assignments/tools";
 import { archiveAgent, DECISION_TTL_MS, trailEntry } from "../src/control";
 import { applyConsolidation } from "../src/memory-consolidation";
