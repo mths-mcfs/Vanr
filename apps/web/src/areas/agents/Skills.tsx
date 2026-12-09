@@ -138,7 +138,10 @@ function Catalog({ workspaceId }: { workspaceId: string }) {
       <Screen width="narrow">
         <Back workspaceId={workspaceId} />
         {skill === undefined ? (
-          <EmptyState title={t("skill.missing")} description={t("skill.missingBody")} />
+          <>
+            <Title />
+            <EmptyState title={t("skill.missing")} description={t("skill.missingBody")} />
+          </>
         ) : (
           <SkillView
             key={skill.id}
@@ -152,6 +155,12 @@ function Catalog({ workspaceId }: { workspaceId: string }) {
     );
   }
   return <List skills={skills.data} workspaceId={workspaceId} manage={rights.manage} principal={principal} />;
+}
+
+/** The page's name for screen readers: the list, the editor and the missing skill have no identity row. */
+function Title() {
+  const shell = useMessages("shell");
+  return <h1 className="vr-visually-hidden">{shell("route.skills")}</h1>;
 }
 
 /** The way back to the list, or to the skill an editor was opened from. */
@@ -199,6 +208,7 @@ function List({
   if (skills.length === 0) {
     return (
       <Screen>
+        <Title />
         <EmptyState
           title={t("skills.empty")}
           description={t(manage ? "skills.emptyBody" : "skills.emptyAsk")}
@@ -210,6 +220,7 @@ function List({
   const shown = all ? filterSkills(skills, query) : skills.slice(0, SHORT_LIST);
   return (
     <Screen>
+      <Title />
       {add && <div className="agents-head skills-bar">{add}</div>}
       {all && (
         <div className="skills-search">
@@ -460,6 +471,7 @@ function Editor({ workspaceId, skillId }: { workspaceId: string; skillId: string
   );
   return (
     <Screen width="narrow">
+      <Title />
       <Back workspaceId={workspaceId} {...(skillId !== null && { skillId })} />
       {skillId === null ? (
         <>

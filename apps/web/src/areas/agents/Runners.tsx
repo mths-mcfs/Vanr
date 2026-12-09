@@ -98,12 +98,22 @@ export function RunnerScreen() {
   useDocumentTitle(runner?.name ?? t("runner.title"));
   if (runners.isPending) return <ScreenLoading />;
   let body: ReactNode;
+  // Without the runner there is no identity row to name the page: the heading is for screen readers.
+  const title = <h1 className="vr-visually-hidden">{t("runner.title")}</h1>;
   if (runners.isError)
     body = (
-      <PartError title={t("runners.failed")} error={runners.error} onRetry={() => void runners.refetch()} />
+      <>
+        {title}
+        <PartError title={t("runners.failed")} error={runners.error} onRetry={() => void runners.refetch()} />
+      </>
     );
   else if (runner === undefined)
-    body = <EmptyState title={t("runner.missing")} description={t("runner.missingBody")} />;
+    body = (
+      <>
+        {title}
+        <EmptyState title={t("runner.missing")} description={t("runner.missingBody")} />
+      </>
+    );
   else
     body = (
       <RunnerDetails
