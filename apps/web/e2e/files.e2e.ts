@@ -76,15 +76,14 @@ test("search: find a document by a word inside it and open it", async ({
   await expect(page.getByRole("heading", { level: 1, name: user.workspace.name })).toBeVisible();
   await page.keyboard.press("Control+k");
   await page.getByRole("option", { name: t("shell", "palette.search"), exact: true }).click();
-  await expect(page.getByRole("heading", { level: 1, name: t("files", "search.title") })).toBeVisible();
   const field = page.getByRole("searchbox", { name: t("files", "search.field") });
-  await expect(page.getByText(t("files", "search.typeMore"))).toBeVisible();
+  await expect(field).toBeVisible();
+  await expect(page.getByText(t("files", "search.start"))).toBeVisible();
 
   await field.fill("quillwort");
-  const results = page.getByRole("list", { name: t("files", "search.results") });
+  const results = page.getByRole("main").getByRole("list", { name: t("files", "search.kinds.file") });
   const hit = results.getByRole("listitem").filter({ hasText: "Paper suppliers" });
   await expect(hit).toBeVisible();
-  await expect(hit.getByText(t("files", "search.kind.file"), { exact: true })).toBeVisible();
   await expect(hit.locator("mark").first()).toHaveText(/quillwort/i);
   await expect(page).toHaveURL(/\/search\?q=quillwort$/);
 
