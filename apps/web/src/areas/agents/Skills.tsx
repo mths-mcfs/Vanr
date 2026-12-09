@@ -14,8 +14,13 @@ import {
   Field,
   Group,
   GroupActions,
+  Icon,
   IdentityRow,
   Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
   Row,
   Screen,
   Switch,
@@ -23,7 +28,7 @@ import {
   Textarea,
   Tile,
 } from "@vanr/ui";
-import { ArrowLeft, Download, Plus, RefreshCw, Sparkles } from "lucide-react";
+import { ArrowLeft, Download, MoreHorizontal, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
@@ -368,29 +373,35 @@ function SkillView({
           value={t("skill.version", { version: skill.version })}
         />
         <GroupActions>
-          <Button
-            variant="quiet"
-            icon={<Download size={16} />}
-            loading={exporting}
-            onClick={() => void download()}
-          >
-            {t("skill.download")}
-          </Button>
-          {manage && skill.source === "github" && (
-            <Button
-              variant="quiet"
-              icon={<RefreshCw size={16} />}
-              loading={reimport.isPending}
-              onClick={() =>
-                reimport.mutate(args, {
-                  onSuccess: () => outcome.done(t("skill.reimported", { name: skill.name })),
-                  onError: outcome.failed,
-                })
-              }
-            >
-              {t("skill.reimport")}
-            </Button>
-          )}
+          {/* Editing is the skill's one action; downloading and importing again wait in "more". */}
+          <Menu>
+            <MenuTrigger asChild>
+              <Button
+                variant="quiet"
+                icon={<Icon icon={MoreHorizontal} />}
+                loading={exporting || reimport.isPending}
+                aria-label={t("skill.more")}
+              />
+            </MenuTrigger>
+            <MenuContent align="end">
+              <MenuItem icon={<Icon icon={Download} />} onSelect={() => void download()}>
+                {t("skill.download")}
+              </MenuItem>
+              {manage && skill.source === "github" && (
+                <MenuItem
+                  icon={<Icon icon={RefreshCw} />}
+                  onSelect={() =>
+                    reimport.mutate(args, {
+                      onSuccess: () => outcome.done(t("skill.reimported", { name: skill.name })),
+                      onError: outcome.failed,
+                    })
+                  }
+                >
+                  {t("skill.reimport")}
+                </MenuItem>
+              )}
+            </MenuContent>
+          </Menu>
           {manage && (
             <Button
               variant="quiet"

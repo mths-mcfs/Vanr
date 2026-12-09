@@ -35,7 +35,7 @@ test("as skills, em português", async () => {
   expect(screen.getByRole("button", { name: "Adicionar uma skill" })).toBeDefined();
   await app.user.click(within(list).getByRole("link", { name: "Invoice check" }));
   expect(await screen.findByText("De onde veio")).toBeDefined();
-  expect(screen.getByRole("button", { name: "Baixar SKILL.md" })).toBeDefined();
+  expect(screen.getByRole("button", { name: "Mais ações" })).toBeDefined();
 });
 
 test("memória e ambiente, em português", async () => {

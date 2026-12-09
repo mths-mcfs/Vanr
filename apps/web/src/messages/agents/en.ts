@@ -285,6 +285,7 @@ export default {
   "skill.missing": "No such skill",
   "skill.missingBody": "It was deleted, or it belongs to another workspace.",
   "skill.download": "Download SKILL.md",
+  "skill.more": "More actions",
   "skill.problems": "Problems to fix",
   "skill.reimport": "Import again",
   "skill.reimported": "{name} was imported again",

@@ -275,6 +275,7 @@ export default {
   "skill.missing": "Skill não encontrada",
   "skill.missingBody": "Ela foi excluída ou é de outro espaço de trabalho.",
   "skill.download": "Baixar SKILL.md",
+  "skill.more": "Mais ações",
   "skill.problems": "Problemas a corrigir",
   "skill.reimport": "Importar de novo",
   "skill.reimported": "{name} foi importada de novo",

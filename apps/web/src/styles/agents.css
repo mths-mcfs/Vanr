@@ -894,6 +894,10 @@
     padding: 1.125rem 1.125rem var(--vr-space-2);
   }
 
+  .skills-fields textarea {
+    resize: none;
+  }
+
   /* Removing, at the end of a page: quiet, in the danger tone. */
   .skills-remove .vr-row__title,
   .runner-remove .vr-row__title {

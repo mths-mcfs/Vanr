@@ -82,7 +82,10 @@ describe("the workspace's skills", () => {
     expect(screen.getByText("v1")).toBeDefined();
     expect(await screen.findByText(/^# Invoice check/)).toBeDefined();
     expect(screen.getByRole("switch", { name: "In use" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "Download SKILL.md" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "More actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Download SKILL.md" })).toBeDefined();
+    expect(screen.queryByRole("menuitem", { name: "Import again" }) === null).toBe(true);
+    await app.user.keyboard("{Escape}");
     // Only whoever manages agents edits or deletes it.
     expect(screen.queryByRole("button", { name: "Edit" }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Delete this skill" }) === null).toBe(true);
