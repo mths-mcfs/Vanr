@@ -327,40 +327,43 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
           checked={s.quietHours.enabled}
           onCheckedChange={(enabled) => set({ quietHours: { ...s.quietHours, enabled } })}
         />
-        <Row
-          kind="property"
-          title={t("prefs.quietFrom")}
-          value={
-            <Input
-              type="time"
-              size="sm"
-              className="prefs__time"
-              aria-label={t("prefs.quietFromLabel")}
-              disabled={!s.quietHours.enabled}
-              value={s.quietHours.start}
-              onChange={(event) =>
-                set({ quietHours: { ...s.quietHours, start: event.target.value || s.quietHours.start } })
+        {/* The times only matter while quiet hours are on. */}
+        {s.quietHours.enabled && (
+          <>
+            <Row
+              kind="property"
+              title={t("prefs.quietFrom")}
+              value={
+                <Input
+                  type="time"
+                  size="sm"
+                  className="prefs__time"
+                  aria-label={t("prefs.quietFromLabel")}
+                  value={s.quietHours.start}
+                  onChange={(event) =>
+                    set({ quietHours: { ...s.quietHours, start: event.target.value || s.quietHours.start } })
+                  }
+                />
               }
             />
-          }
-        />
-        <Row
-          kind="property"
-          title={t("prefs.quietTo")}
-          value={
-            <Input
-              type="time"
-              size="sm"
-              className="prefs__time"
-              aria-label={t("prefs.quietToLabel")}
-              disabled={!s.quietHours.enabled}
-              value={s.quietHours.end}
-              onChange={(event) =>
-                set({ quietHours: { ...s.quietHours, end: event.target.value || s.quietHours.end } })
+            <Row
+              kind="property"
+              title={t("prefs.quietTo")}
+              value={
+                <Input
+                  type="time"
+                  size="sm"
+                  className="prefs__time"
+                  aria-label={t("prefs.quietToLabel")}
+                  value={s.quietHours.end}
+                  onChange={(event) =>
+                    set({ quietHours: { ...s.quietHours, end: event.target.value || s.quietHours.end } })
+                  }
+                />
               }
             />
-          }
-        />
+          </>
+        )}
       </Group>
       <p className="prefs__note">{t("prefs.critical")}</p>
 
