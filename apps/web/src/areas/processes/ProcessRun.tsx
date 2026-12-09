@@ -1,24 +1,39 @@
-// One run of a process: how it started and where it stands, what it was given and what it gave back, then each
-// step in order with how long it took and what it made, and the decision a waiting step is waiting on. A run that
-// has not ended can be canceled and a paused one asked to go on, by a lead of its sector or a workspace admin.
+// One run of a process, as groups of rows: who or what started it and where it stands, each step in order with
+// what it did and how long it took, the question a waiting step asks (answered here), and what the run produced.
+// The raw input, output and log open in a drawer from the "more" menu. A lead of the run's sector or a workspace
+// admin may cancel a run that has not ended, ask a paused one to go on, and run an ended one again.
 import { type KeyPrefix, useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { ProcessRun, ProcessRunStep } from "@vanr/contract";
-import { Button, Callout, ConfirmDialog } from "@vanr/ui";
-import { useState } from "react";
-import { AppLink, useRouteParams } from "../../app/navigation.tsx";
-import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
-import { useMessages } from "../../i18n/react.tsx";
-import { WouldDoTable } from "./Simulate.tsx";
+import type { DecisionItem, ProcessRun, ProcessRunStep } from "@vanr/contract";
 import {
-  JsonView,
-  RunState,
-  runOpen,
-  useDateTime,
-  useDuration,
-  useManagedSectors,
-  useOutcome,
-} from "./shared.tsx";
-import { STEP_KINDS } from "./spec.ts";
+  Button,
+  ConfirmDialog,
+  Drawer,
+  DrawerClose,
+  DrawerContent,
+  Group,
+  GroupActions,
+  Icon,
+  IdentityRow,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuSeparator,
+  MenuTrigger,
+  Row,
+  Screen,
+  SECTOR_TONES,
+  type SectorTone,
+  Ticker,
+  Tile,
+} from "@vanr/ui";
+import { Ellipsis, Scale, Workflow } from "lucide-react";
+import { type ReactElement, useMemo, useState } from "react";
+import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
+import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
+import { useLocale, useMessages } from "../../i18n/react.tsx";
+import { useClock } from "../../platform/clock.tsx";
+import { JsonView, runOpen, useDuration, useManagedSectors, useOutcome } from "./shared.tsx";
+import { type ProcessStep, readSpec, STEP_KINDS } from "./spec.ts";
 
 export function ProcessRunScreen() {
   const { workspaceId, processId, runId } = useRouteParams("processRun");
@@ -27,24 +42,26 @@ export function ProcessRunScreen() {
   );
 }
 
-function RunView({
-  workspaceId,
-  processId,
-  runId,
-}: {
-  workspaceId: string;
-  processId: string;
-  runId: string;
-}) {
+/** What the drawer shows: the run's raw input, output or log, or one step's full record. */
+type Opened = { kind: "input" } | { kind: "output" } | { kind: "log" } | { kind: "step"; id: string };
+
+type Ids = { workspaceId: string; processId: string; runId: string };
+
+function RunView({ workspaceId, processId, runId }: Ids) {
   const t = useMessages("processes");
-  const shell = useMessages("shell");
   const common = useMessages("common");
-  const date = useDateTime();
   const outcome = useOutcome(workspaceId, processId);
+  const go = useGo();
   const args = { workspaceId, processId, runId };
   const process = useApiQuery("getProcess", { workspaceId, processId });
   const query = useApiQuery("getProcessRun", args);
   const steps = useApiQuery("listProcessRunSteps", args);
+  const run = query.data;
+  const version = useApiQuery(
+    "getProcessVersion",
+    { workspaceId, processId, n: String(run?.version ?? 0) },
+    { enabled: run !== undefined },
+  );
   const reads = (): KeyPrefix[] => [
     { method: "getProcessRun", args },
     { method: "listProcessRunSteps", args },
@@ -52,92 +69,172 @@ function RunView({
   ];
   const cancel = useApiMutation("cancelProcessRun", { invalidates: reads });
   const resume = useApiMutation("resumeProcessRun", { invalidates: reads });
+  const again = useApiMutation("startProcessRun", {
+    invalidates: () => [{ method: "listProcessRuns", args: { workspaceId, processId } }],
+  });
   const [canceling, setCanceling] = useState(false);
-  const access = useManagedSectors(workspaceId, query.data === undefined ? [] : [query.data.sectorId]);
-  useDocumentTitle(t("run.name", { id: runId }));
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const access = useManagedSectors(workspaceId, run === undefined ? [] : [run.sectorId]);
+  const titles = useMemo(() => {
+    const spec = version.data === undefined ? null : readSpec(version.data.spec);
+    return new Map((spec?.steps ?? []).map((step) => [step.id, step]));
+  }, [version.data]);
+  useDocumentTitle(process.data?.name ?? t("run.name", { id: runId }));
 
   if (query.isPending) return <ScreenLoading />;
-  if (query.data === undefined)
+  if (run === undefined)
     return (
-      <div className="page">
-        <h1 className="page__title">{t("run.name", { id: runId })}</h1>
+      <Screen width="narrow" className="process-run">
         <ScreenError
           title={t("run.failed")}
           error={query.error}
           onRetry={() => void query.refetch()}
           namespace="processes"
         />
-      </div>
+      </Screen>
     );
-  const run = query.data;
+
   const manage = access.manages(run.sectorId);
+  const ended = !runOpen(run.status);
+  const runnable =
+    manage && process.data !== undefined && process.data.status === "active" && process.data.version !== null;
+  const list = steps.data ?? [];
+  const stepOf = (id: string) => titles.get(id);
+  const name = process.data?.name ?? t("run.name", { id: run.id });
+  const openStep = list.find((step) => opened?.kind === "step" && step.id === opened.id);
+
+  const runAgain = () =>
+    again.mutate(
+      { workspaceId, processId, body: { input: run.input, mode: run.mode } },
+      {
+        onSuccess: (result) => {
+          outcome.done(t("run.again.done"));
+          void go("processRun", { workspaceId, processId, runId: result.run.id });
+        },
+        onError: outcome.failed,
+      },
+    );
+
+  const primary =
+    manage && run.status === "paused" ? (
+      <Button
+        variant="primary"
+        loading={resume.isPending}
+        onClick={() =>
+          resume.mutate(args, {
+            onSuccess: () => outcome.done(t("run.resumed")),
+            onError: outcome.failed,
+          })
+        }
+      >
+        {t("run.resume")}
+      </Button>
+    ) : ended && runnable ? (
+      <Button variant="primary" loading={again.isPending} onClick={runAgain}>
+        {t("run.again")}
+      </Button>
+    ) : null;
 
   return (
-    <div className="page page--wide processes processes--run">
-      <nav className="processes__crumbs" aria-label={t("process.crumbs")}>
-        <AppLink route="processes" params={{ workspaceId }}>
-          {shell("route.processes")}
-        </AppLink>
-        <span aria-hidden="true"> / </span>
-        <AppLink route="process" params={{ workspaceId, processId }}>
-          {process.data?.name ?? t("run.process")}
-        </AppLink>
-      </nav>
-      <header className="processes__head">
-        <div className="processes__lead">
-          <h1 className="page__title">{t("run.name", { id: run.id })}</h1>
-          <p className="processes__meta">
-            <RunState status={run.status} /> · {t(`mode.${run.mode}`)} ·{" "}
-            {t("row.version", { n: run.version })} · {t(`trigger.${run.trigger}`)}
-          </p>
-        </div>
-        <div className="processes__actions" role="toolbar" aria-label={t("run.actions")}>
-          {manage && run.status === "paused" && (
-            <Button
-              variant="primary"
-              loading={resume.isPending}
-              onClick={() =>
-                resume.mutate(args, {
-                  onSuccess: () => outcome.done(t("run.resumed")),
-                  onError: outcome.failed,
-                })
-              }
-            >
-              {t("run.resume")}
-            </Button>
-          )}
-          {manage && runOpen(run.status) && (
-            <Button variant="danger" onClick={() => setCanceling(true)}>
-              {t("run.cancel")}
-            </Button>
-          )}
-        </div>
-      </header>
+    <Screen width="narrow" className="process-run">
+      <div className="process-run__bar">
+        {primary}
+        <Menu>
+          <MenuTrigger asChild>
+            <Button variant="quiet" icon={<Icon icon={Ellipsis} />} aria-label={t("run.more")} />
+          </MenuTrigger>
+          <MenuContent align="end">
+            <MenuItem onSelect={() => setOpened({ kind: "input" })}>{t("run.input")}</MenuItem>
+            {run.output !== null && (
+              <MenuItem onSelect={() => setOpened({ kind: "output" })}>{t("run.output")}</MenuItem>
+            )}
+            <MenuItem onSelect={() => setOpened({ kind: "log" })}>{t("run.log")}</MenuItem>
+            {manage && !ended && (
+              <>
+                <MenuSeparator />
+                <MenuItem tone="danger" onSelect={() => setCanceling(true)}>
+                  {t("run.cancel")}
+                </MenuItem>
+              </>
+            )}
+          </MenuContent>
+        </Menu>
+      </div>
 
-      <RunFacts workspaceId={workspaceId} run={run} date={date} />
-
-      <section className="processes__card" aria-label={t("run.steps")}>
-        <h2 className="processes__card-title">{t("run.steps")}</h2>
-        {steps.data === undefined ? (
-          steps.isError ? (
-            <Callout tone="danger" role="alert">
-              {outcome.describe(steps.error)}
-            </Callout>
-          ) : (
-            <p className="page__muted">{t("runs.loading")}</p>
-          )
-        ) : steps.data.length === 0 ? (
-          <p className="page__muted">{t("run.steps.none")}</p>
-        ) : (
-          <ol className="processes__timeline" aria-label={t("run.steps")}>
-            {steps.data.map((step) => (
-              <li key={step.id}>
-                <StepRow workspaceId={workspaceId} step={step} />
-              </li>
-            ))}
-          </ol>
+      <Group>
+        <IdentityRow
+          tile={<Tile tone={sectorTone(run.sectorId)} icon={Workflow} />}
+          name={name}
+          nameAs="h1"
+          description={<StartedSentence workspaceId={workspaceId} run={run} />}
+          value={<RunState run={run} />}
+          valueTone={waitsForPerson(run) ? "decision" : "muted"}
+          link={<AppLink route="process" params={{ workspaceId, processId }} aria-label={name} />}
+        />
+        {run.error !== null && !list.some((step) => step.error === run.error) && (
+          <Row kind="property" title={t("run.whyFailed")} value={run.error} className="process-run__why" />
         )}
-      </section>
+        <Row kind="property" title={t("run.version")} value={run.version} />
+        <Row
+          kind="property"
+          title={t("run.cost")}
+          value={t("run.costValue", { cost: run.costUsd.toFixed(4) })}
+        />
+      </Group>
+
+      <Steps
+        workspaceId={workspaceId}
+        run={run}
+        steps={steps}
+        stepOf={stepOf}
+        manage={manage}
+        onOpen={(id) => setOpened({ kind: "step", id })}
+      />
+
+      {run.wouldDo !== null ? (
+        <WouldWrite writes={run.wouldDo} />
+      ) : (
+        <Produced workspaceId={workspaceId} steps={list} stepOf={stepOf} />
+      )}
+
+      <Drawer open={opened !== null} onOpenChange={(open) => !open && setOpened(null)}>
+        {opened !== null && (
+          <DrawerContent
+            side="right"
+            variant="floating"
+            className="process-run__drawer"
+            title={
+              opened.kind === "step"
+                ? t("run.step.drawer", { step: stepName(openStep, stepOf) })
+                : t(`run.${opened.kind}`)
+            }
+          >
+            <div className="process-run__drawer-head">
+              <h2 className="process-run__drawer-title">
+                {opened.kind === "step"
+                  ? t("run.step.drawer", { step: stepName(openStep, stepOf) })
+                  : t(`run.${opened.kind}`)}
+              </h2>
+              <DrawerClose asChild>
+                <Button variant="quiet" size="sm">
+                  {common("action.close")}
+                </Button>
+              </DrawerClose>
+            </div>
+            {opened.kind === "input" && <JsonView value={run.input} label={t("run.input")} />}
+            {opened.kind === "output" && <JsonView value={run.output} label={t("run.output")} />}
+            {opened.kind === "log" && (
+              <JsonView
+                value={{ error: run.error, errorCode: run.errorCode, steps: list }}
+                label={t("run.log")}
+              />
+            )}
+            {opened.kind === "step" && openStep !== undefined && (
+              <StepRecord workspaceId={workspaceId} step={openStep} name={stepName(openStep, stepOf)} />
+            )}
+          </DrawerContent>
+        )}
+      </Drawer>
 
       <ConfirmDialog
         open={canceling}
@@ -161,111 +258,503 @@ function RunView({
           })
         }
       />
-    </div>
+    </Screen>
   );
 }
 
-function RunFacts({
+/** A sector always wears the same tone, picked from its id: the rule every screen follows. */
+function sectorTone(sectorId: string): SectorTone {
+  let hash = 0;
+  for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
+  return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
+}
+
+const waitsForPerson = (run: ProcessRun) => run.status === "waiting" && run.wait?.kind === "decision";
+
+const stepName = (step: ProcessRunStep | undefined, stepOf: (id: string) => ProcessStep | undefined) =>
+  step === undefined ? "" : (stepOf(step.stepId)?.title ?? step.stepId);
+
+/** "today at 9:12", "yesterday at 9:12", "on Dec 2, 2026 at 9:12", from the app's clock. */
+function useWhen() {
+  const t = useMessages("processes");
+  const { locale } = useLocale();
+  const clock = useClock();
+  return useMemo(() => {
+    const time = new Intl.DateTimeFormat(locale, { timeStyle: "short" });
+    const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium" });
+    const day = (at: Date) => new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
+    return (iso: string) => {
+      const at = new Date(iso);
+      const days = Math.round((day(new Date(clock.now())) - day(at)) / 86_400_000);
+      if (days === 0) return t("run.when.today", { time: time.format(at) });
+      if (days === 1) return t("run.when.yesterday", { time: time.format(at) });
+      return t("run.when.on", { date: date.format(at), time: time.format(at) });
+    };
+  }, [locale, clock, t]);
+}
+
+/** One sentence: what started the run and when. A dry run says so first. */
+function StartedSentence({ workspaceId, run }: { workspaceId: string; run: ProcessRun }) {
+  const t = useMessages("processes");
+  const when = useWhen();
+  const actor = run.trigger === "routine" || run.trigger === "event" ? null : run.startedBy;
+  const members = useApiQuery("listMembers", { workspaceId }, { enabled: actor?.type === "person" });
+  const agents = useApiQuery("listAgents", { workspaceId }, { enabled: actor?.type === "agent" });
+  const name =
+    actor === null
+      ? undefined
+      : actor.type === "person"
+        ? members.data?.find((member) => member.userId === actor.id)?.name
+        : agents.data?.find((agent) => agent.id === actor.id)?.name;
+  const sentence =
+    run.startedAt === null
+      ? t("run.queuedAt", { when: when(run.createdAt) })
+      : name !== undefined
+        ? t("run.by.person", { name, when: when(run.startedAt) })
+        : t(`run.by.${run.trigger}`, { when: when(run.startedAt) });
+  return <>{run.mode === "dry_run" ? t("run.dry", { sentence }) : sentence}</>;
+}
+
+/** Where the run stands, in quiet words: amber when it waits for a person, red when it failed. */
+function RunState({ run }: { run: ProcessRun }) {
+  const t = useMessages("processes");
+  const duration = useDuration();
+  switch (run.status) {
+    case "succeeded":
+      return run.startedAt !== null && run.finishedAt !== null
+        ? t("run.state.doneIn", { took: duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt)) })
+        : t("run.state.done");
+    case "failed":
+      return <span className="process-run__failed">{t("run.state.failed")}</span>;
+    case "waiting":
+      return waitsForPerson(run) ? t("run.state.waitsForYou") : t("run.state.waiting");
+    default:
+      return t(`run.state.${run.status}`);
+  }
+}
+
+/**
+ * The steps in order, one row each. A step stopped on a person's answer becomes a group of its own where it
+ * stands, answered here; the steps after it follow in another group.
+ */
+function Steps({
   workspaceId,
   run,
-  date,
+  steps,
+  stepOf,
+  manage,
+  onOpen,
 }: {
   workspaceId: string;
   run: ProcessRun;
-  date: (iso: string) => string;
+  steps: ReturnType<typeof useApiQuery<"listProcessRunSteps">>;
+  stepOf: (id: string) => ProcessStep | undefined;
+  manage: boolean;
+  onOpen: (id: string) => void;
 }) {
   const t = useMessages("processes");
+  const outcome = useOutcome(workspaceId, run.processId);
+  if (steps.data === undefined)
+    return (
+      <Group label={t("run.steps")} list={false}>
+        <Row
+          kind="property"
+          title={steps.isError ? outcome.describe(steps.error) : t("run.loading")}
+          className="process-run__note-row"
+        />
+      </Group>
+    );
+  if (steps.data.length === 0)
+    return (
+      <Group label={t("run.steps")} list={false}>
+        <Row kind="property" title={t("run.steps.none")} className="process-run__note-row" />
+      </Group>
+    );
+
+  const list = steps.data;
+  const asking = list.findIndex(
+    (step) => step.status === "waiting" && step.decisionItemId !== null && waitsForPerson(run),
+  );
+  const row = (step: ProcessRunStep) => (
+    <StepRow key={step.id} run={run} step={step} stepOf={stepOf} onOpen={() => onOpen(step.id)} />
+  );
+  if (asking === -1)
+    return (
+      <Group label={t("run.steps")} list>
+        {list.map(row)}
+      </Group>
+    );
+
+  const before = list.slice(0, asking);
+  const after = list.slice(asking + 1);
+  const waiting = list[asking];
   return (
-    <section className="processes__card" aria-label={t("run.facts")}>
-      <dl className="processes__facts">
-        <dt>{t("run.created")}</dt>
-        <dd>{date(run.createdAt)}</dd>
-        {run.startedAt !== null && (
-          <>
-            <dt>{t("run.started")}</dt>
-            <dd>{date(run.startedAt)}</dd>
-          </>
-        )}
-        {run.finishedAt !== null && (
-          <>
-            <dt>{t("run.finished")}</dt>
-            <dd>{date(run.finishedAt)}</dd>
-          </>
-        )}
-        <dt>{t("run.cost")}</dt>
-        <dd>{t("run.costValue", { cost: run.costUsd.toFixed(4) })}</dd>
-      </dl>
-      {run.wait !== null && (
-        <Callout tone="decision" title={t("run.waiting")}>
-          {run.wait.kind === "decision" ? (
-            <AppLink route="decision" params={{ workspaceId, decisionId: run.wait.decisionItemId }}>
-              {t("run.wait.decision")}
-            </AppLink>
-          ) : run.wait.kind === "event" ? (
-            t("run.wait.event", { event: run.wait.eventType })
-          ) : (
-            t("run.wait.until", { when: date(run.wait.until) })
-          )}
-        </Callout>
+    <>
+      {before.length > 0 && (
+        <Group label={t("run.steps")} list>
+          {before.map(row)}
+        </Group>
       )}
-      {run.error !== null && (
-        <Callout tone="danger" title={t("run.error")}>
-          {run.errorCode !== null && <code>{run.errorCode}</code>} {run.error}
-        </Callout>
+      {waiting?.decisionItemId != null && (
+        <AskGroup
+          workspaceId={workspaceId}
+          run={run}
+          decisionId={waiting.decisionItemId}
+          stepName={stepName(waiting, stepOf)}
+          label={before.length === 0 ? t("run.steps") : undefined}
+          manage={manage}
+        />
       )}
-      <h3 className="processes__card-title">{t("run.input")}</h3>
-      <JsonView value={run.input} label={t("run.input")} />
-      {run.output !== null && (
-        <>
-          <h3 className="processes__card-title">{t("run.output")}</h3>
-          <JsonView value={run.output} label={t("run.output")} />
-        </>
+      {after.length > 0 && (
+        <Group aria-label={t("run.steps")} list>
+          {after.map(row)}
+        </Group>
       )}
-      {run.wouldDo !== null && (
-        <>
-          <h3 className="processes__card-title">{t("sim.wouldDo")}</h3>
-          {run.wouldDo.length === 0 ? (
-            <p className="page__muted">{t("sim.wouldDo.none")}</p>
-          ) : (
-            <WouldDoTable writes={run.wouldDo} />
-          )}
-        </>
-      )}
-    </section>
+    </>
   );
 }
 
-function StepRow({ workspaceId, step }: { workspaceId: string; step: ProcessRunStep }) {
+function StepRow({
+  run,
+  step,
+  stepOf,
+  onOpen,
+}: {
+  run: ProcessRun;
+  step: ProcessRunStep;
+  stepOf: (id: string) => ProcessStep | undefined;
+  onOpen: () => void;
+}) {
   const t = useMessages("processes");
   const duration = useDuration();
-  const kind = STEP_KINDS.find((each) => each === step.kind);
+  const when = useWhen();
+  const answerLabel = useAnswerLabel();
   const took =
     step.startedAt !== null && step.finishedAt !== null
       ? Date.parse(step.finishedAt) - Date.parse(step.startedAt)
       : null;
+  const said = ((): string => {
+    switch (step.status) {
+      case "running":
+        return t("run.step.running");
+      case "pending":
+        return t("run.step.pending");
+      case "skipped":
+        return t("run.step.skipped");
+      case "canceled":
+        return t("run.step.canceled");
+      case "failed":
+        return step.error ?? t("run.step.failed");
+      case "waiting": {
+        const wait = run.wait?.stepId === step.stepId ? run.wait : null;
+        if (wait?.kind === "event") return t("run.step.waitEvent", { event: wait.eventType });
+        if (wait?.kind === "duration") return t("run.step.waitUntil", { when: when(wait.until) });
+        if (wait?.kind === "decision") return t("run.step.waitDecision");
+        return t("run.step.waiting");
+      }
+      case "succeeded": {
+        const answer = step.output?.outcome;
+        if (step.kind === "wait_decision" && typeof answer === "string" && answer !== "")
+          return t("run.step.answered", { answer: answerLabel(answer) });
+        const kind = STEP_KINDS.find((each) => each === step.kind);
+        return kind === undefined ? t("step.status.succeeded") : t(`run.step.did.${kind}`);
+      }
+    }
+  })();
+  const detail = step.attempt > 1 ? t("run.step.attempt", { sentence: said, n: step.attempt }) : said;
+  const opens = step.output !== null || step.error !== null || step.decisionItemId !== null;
   return (
-    <article className="processes__timeline-item" data-status={step.status} aria-label={step.stepId}>
-      <p>
-        <span className="processes__timeline-name">{step.stepId}</span>{" "}
-        <span className="processes__kind">{kind === undefined ? step.kind : t(`kind.${kind}`)}</span>{" "}
-        <span className="processes__timeline-status">{t(`step.status.${step.status}`)}</span>
-        {step.attempt > 1 && (
-          <span className="processes__meta"> · {t("step.attempt", { n: step.attempt })}</span>
-        )}
-        {took !== null && <span className="processes__meta"> · {duration(took)}</span>}
-      </p>
+    <Row
+      title={stepName(step, stepOf)}
+      detail={detail}
+      value={step.status === "running" ? <Ticker /> : took === null ? undefined : duration(took)}
+      className={
+        step.status === "failed" ? "process-run__line process-run__line--failed" : "process-run__line"
+      }
+      onClick={opens ? onOpen : undefined}
+      trailing={opens ? "chevron" : undefined}
+    />
+  );
+}
+
+/** A step's full record in the drawer: its error, its decision and everything it gave back. */
+function StepRecord({
+  workspaceId,
+  step,
+  name,
+}: {
+  workspaceId: string;
+  step: ProcessRunStep;
+  name: string;
+}) {
+  const t = useMessages("processes");
+  return (
+    <>
+      {step.error !== null && <p className="process-run__drawer-error">{step.error}</p>}
       {step.decisionItemId !== null && (
-        <AppLink route="decision" params={{ workspaceId, decisionId: step.decisionItemId }}>
-          {step.status === "waiting" ? t("step.decision.waiting") : t("step.decision")}
+        <AppLink
+          className="process-run__drawer-link"
+          route="decision"
+          params={{ workspaceId, decisionId: step.decisionItemId }}
+        >
+          {t("run.decision.open")}
         </AppLink>
       )}
-      {step.error !== null && <p className="processes__error">{step.error}</p>}
-      {step.output !== null && (
-        <details>
-          <summary>{t("step.output")}</summary>
-          <JsonView value={step.output} label={t("step.outputOf", { step: step.stepId })} />
-        </details>
+      {step.output !== null && <JsonView value={step.output} label={t("run.step.drawer", { step: name })} />}
+    </>
+  );
+}
+
+/** The question a waiting step asks, like any decision: why it stopped and the two answers, decided here. */
+function AskGroup({
+  workspaceId,
+  run,
+  decisionId,
+  stepName,
+  label,
+  manage,
+}: {
+  workspaceId: string;
+  run: ProcessRun;
+  decisionId: string;
+  stepName: string;
+  label: string | undefined;
+  manage: boolean;
+}) {
+  const t = useMessages("processes");
+  const when = useWhen();
+  const decision = useApiQuery("getDecision", { workspaceId, decisionId });
+  const item = decision.data;
+  const open = item?.status === "pending";
+  // The run's own row already says it waits for the person: this one says by when, or that it was answered.
+  const due = !open || item?.dueAt == null ? undefined : t("run.decision.due", { when: when(item.dueAt) });
+  return (
+    <Group label={label} list={false} className="process-run__ask">
+      <IdentityRow
+        tile={<Tile tone={sectorTone(run.sectorId)} icon={Scale} />}
+        name={item?.title ?? stepName}
+        nameAs="h3"
+        description={t("run.decision.asked", { step: stepName })}
+        value={item !== undefined && !open ? t("run.decision.answered") : due}
+        valueTone={open ? "decision" : "muted"}
+      />
+      <Row
+        kind="property"
+        title={item === undefined ? t("run.decision.answer") : t("run.decision.why")}
+        value={item?.summary === "" ? undefined : item?.summary}
+        link={<AppLink route="decision" params={{ workspaceId, decisionId }} />}
+      />
+      {item !== undefined && open && (
+        <Answers workspaceId={workspaceId} run={run} item={item} manage={manage} />
       )}
-    </article>
+    </Group>
+  );
+}
+
+/** The two answers a question takes, or nothing when it takes another kind of answer (the row links to it). */
+function Answers({
+  workspaceId,
+  run,
+  item,
+  manage,
+}: {
+  workspaceId: string;
+  run: ProcessRun;
+  item: DecisionItem;
+  manage: boolean;
+}) {
+  const t = useMessages("processes");
+  const outcome = useOutcome(workspaceId, run.processId);
+  const answerLabel = useAnswerLabel();
+  const approval = useApiQuery(
+    "getApproval",
+    { workspaceId, approvalId: item.approvalId ?? "" },
+    { enabled: item.approvalId !== null },
+  );
+  const runArgs = { workspaceId, processId: run.processId, runId: run.id };
+  const resolve = useApiMutation("resolveDecision", {
+    invalidates: () => [
+      { method: "getDecision", args: { workspaceId, decisionId: item.id } },
+      { method: "listDecisions", args: { workspaceId } },
+      { method: "getProcessRun", args: runArgs },
+      { method: "listProcessRunSteps", args: runArgs },
+    ],
+  });
+
+  const options = ((): { choice: string; label: string }[] | null => {
+    if (item.approvalId !== null) {
+      if (approval.data?.decidable !== true) return null;
+      return [
+        { choice: "reject", label: t("run.decision.reject") },
+        { choice: "approve", label: t("run.decision.approve") },
+      ];
+    }
+    if (!manage) return null;
+    const offered = Array.isArray(item.payload.options) ? item.payload.options : [];
+    const texts = offered.filter((each): each is string => typeof each === "string" && each !== "");
+    if (texts.length !== 2 || item.payload.allowFreeText === true) return null;
+    // The first option is the one the process expects: it takes the dark button, on the right.
+    return [texts[1], texts[0]].map((choice) => ({ choice: choice ?? "", label: answerLabel(choice ?? "") }));
+  })();
+  if (options === null) return null;
+
+  const send = (choice: string) =>
+    resolve.mutate(
+      {
+        workspaceId,
+        decisionId: item.id,
+        body: {
+          choice,
+          ...(choice === "approve" && approval.data?.payloadHash != null
+            ? { payloadHash: approval.data.payloadHash }
+            : {}),
+        },
+      },
+      { onSuccess: () => outcome.done(t("run.decision.done")), onError: outcome.failed },
+    );
+  return (
+    <GroupActions>
+      {options.map((option, index) => (
+        <Button
+          key={option.choice}
+          variant={index === options.length - 1 ? "primary" : "quiet"}
+          disabled={resolve.isPending}
+          loading={resolve.isPending && resolve.variables?.body.choice === option.choice}
+          onClick={() => send(option.choice)}
+        >
+          {option.label}
+        </Button>
+      ))}
+    </GroupActions>
+  );
+}
+
+/** An answer as the person reads it: the server's own approve and reject in their language, others as written. */
+function useAnswerLabel() {
+  const t = useMessages("processes");
+  return (choice: string): string =>
+    choice === "approve"
+      ? t("run.decision.approve")
+      : choice === "reject"
+        ? t("run.decision.reject")
+        : choice;
+}
+
+type Made = { key: string; title: string; detail: string; value: string; link?: ReactElement };
+
+const text = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
+
+/** What the run's finished writes created or changed in the workspace, each linked to where it lives. */
+function Produced({
+  workspaceId,
+  steps,
+  stepOf,
+}: {
+  workspaceId: string;
+  steps: readonly ProcessRunStep[];
+  stepOf: (id: string) => ProcessStep | undefined;
+}) {
+  const t = useMessages("processes");
+  const made = steps.flatMap((step): Made[] => {
+    if (step.status !== "succeeded" || step.output === null) return [];
+    const spec = stepOf(step.stepId);
+    const name = spec?.title ?? step.stepId;
+    const out = step.output;
+    if (step.kind === "connector_action") {
+      const service = spec?.kind === "connector_action" ? spec.config.service : "";
+      return [
+        {
+          key: step.id,
+          title: name,
+          detail: service === "" ? t("run.step.did.connector_action") : t("run.made.connector", { service }),
+          value: t("run.made.done"),
+        },
+      ];
+    }
+    if (step.kind !== "mutate_workspace") return [];
+    const config = spec?.kind === "mutate_workspace" ? spec.config : null;
+    const value = config === null ? t("run.made.done") : t(`run.made.${config.operation}`);
+    const id = text(out.id);
+    const baseId = text(out.baseId);
+    if (id !== null && baseId !== null)
+      return [
+        {
+          key: step.id,
+          title: name,
+          detail: t("run.made.base_row"),
+          value,
+          link: <AppLink route="baseRow" params={{ workspaceId, baseId, rowId: id }} />,
+        },
+      ];
+    if (typeof out.number === "number")
+      return [
+        {
+          key: step.id,
+          title: text(out.title) ?? name,
+          detail: t("run.made.issue"),
+          value,
+          link: <AppLink route="issue" params={{ workspaceId, issueSeq: String(out.number) }} />,
+        },
+      ];
+    if (config?.target === "wiki_page" && id !== null)
+      return [
+        {
+          key: step.id,
+          title: text(out.title) ?? name,
+          detail: t("run.made.wiki_page"),
+          value,
+          link: <AppLink route="wikiPage" params={{ workspaceId, pageId: id }} />,
+        },
+      ];
+    return [
+      {
+        key: step.id,
+        title: name,
+        detail: config === null ? t("run.step.did.mutate_workspace") : t(`run.made.${config.target}`),
+        value,
+      },
+    ];
+  });
+  if (made.length === 0) return null;
+  return (
+    <Group label={t("run.produced")}>
+      {made.map((each) => (
+        <Row
+          key={each.key}
+          title={each.title}
+          detail={each.detail}
+          value={each.value}
+          link={each.link}
+          className="process-run__line"
+        />
+      ))}
+    </Group>
+  );
+}
+
+/** A dry run's writes, each with what the gate would have said. */
+function WouldWrite({ writes }: { writes: NonNullable<ProcessRun["wouldDo"]> }) {
+  const t = useMessages("processes");
+  const said = (decision: string) =>
+    decision === "allow" || decision === "ask" || decision === "deny" ? t(`run.would.${decision}`) : decision;
+  if (writes.length === 0)
+    return (
+      <Group label={t("run.would")} list={false}>
+        <Row kind="property" title={t("run.would.none")} className="process-run__note-row" />
+      </Group>
+    );
+  return (
+    <Group label={t("run.would")}>
+      {writes.map((write, index) => (
+        <Row
+          // biome-ignore lint/suspicious/noArrayIndexKey: the writes have no id and keep their order.
+          key={index}
+          title={write.title}
+          detail={`${write.tool} · ${write.effect}`}
+          className="process-run__line"
+          value={said(write.decision)}
+        />
+      ))}
+    </Group>
   );
 }

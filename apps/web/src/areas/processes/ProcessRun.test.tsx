@@ -1,9 +1,54 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
+import type { DecisionItem } from "@vanr/contract";
+import type { FakeServer } from "../../../dev/fake-server.ts";
 import { newServer, renderApp } from "../../../test/app.tsx";
 import { run, runStep, WORKSPACE, withProcesses } from "./testing.test.ts";
 
 const RUN = `/workspace/${WORKSPACE}/processes/prc_invoices/runs`;
+
+const question = (extra: Partial<DecisionItem> = {}): DecisionItem => ({
+  id: "dec_9",
+  approvalId: null,
+  createdAt: "2026-11-10T09:00:42.000Z",
+  createdBy: null,
+  dueAt: null,
+  effect: null,
+  kind: "process_ask",
+  payload: { stepId: "approve", options: ["approve", "reject"], allowFreeText: false },
+  processRunId: "run_1",
+  resolution: null,
+  resolvedAt: null,
+  resolvedBy: null,
+  sectorId: "sec_finance",
+  status: "pending",
+  subjectId: null,
+  subjectKind: null,
+  summary: "INV-7 is above the US$ 3,000 the process pays on its own.",
+  title: "Pay US$ 4,280 to Acme Print",
+  updatedAt: "2026-11-10T09:00:42.000Z",
+  ...extra,
+});
+
+/** The decision a waiting step asks, answered in front of the process fake. */
+function withDecision(server: FakeServer, item: DecisionItem) {
+  const state = { item, resolved: [] as Record<string, unknown>[] };
+  const fetchOf = server.fetch.bind(server);
+  server.fetch = (jar) => {
+    const inner = fetchOf(jar);
+    return async (url, init) => {
+      const path = new URL(url, "http://vanr.test").pathname;
+      if (path.endsWith(`/decisions/${item.id}`)) return Response.json(state.item);
+      if (path.endsWith(`/decisions/${item.id}/resolve`)) {
+        state.resolved.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        state.item = { ...state.item, status: "resolved" };
+        return Response.json(state.item);
+      }
+      return inner(url, init);
+    };
+  };
+  return state;
+}
 
 async function openRun(
   prepare: (fake: ReturnType<typeof withProcesses>) => void,
@@ -12,10 +57,11 @@ async function openRun(
 ) {
   const server = newServer();
   const fake = withProcesses(server);
+  const decision = withDecision(server, question());
   prepare(fake);
   const app = await renderApp({ path: `${RUN}/${runId}`, signedInAs, server });
-  await screen.findByRole("heading", { level: 1, name: `Run ${runId}` });
-  return { app, fake };
+  await screen.findByRole("heading", { level: 1, name: "Pay supplier invoices" });
+  return { app, fake, decision };
 }
 
 const waitingRun = (fake: ReturnType<typeof withProcesses>) => {
@@ -43,55 +89,147 @@ const waitingRun = (fake: ReturnType<typeof withProcesses>) => {
 };
 
 describe("a process run", () => {
-  test("its header, its input and each step in order, with the decision a waiting step waits on", async () => {
+  test("opens with who started it and where it stands, then each step in order", async () => {
     await openRun(waitingRun);
-    expect(screen.getByText("Waiting", { selector: ".vr-status span" })).toBeDefined();
-    expect(screen.getByText(/Live · Version 2 · Started by hand/)).toBeDefined();
-    expect(screen.getByRole("link", { name: "Pay supplier invoices" })).toBeDefined();
-    const facts = within(screen.getByRole("region", { name: "About this run" }));
-    expect(facts.getByRole("link", { name: "Open the decision it waits on" }).getAttribute("href")).toBe(
-      `/workspace/${WORKSPACE}/decisions/dec_9`,
-    );
-    expect(facts.getByRole("figure", { name: "Input" }).textContent).toContain('"invoice": "INV-7"');
+    const identity = screen.getByRole("link", { name: /Pay supplier invoices/ });
+    expect(identity.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/processes/prc_invoices`);
+    expect(await within(identity).findByText(/^Started by Ana Beatriz Souza, Nov 10, 2026 at/)).toBeDefined();
+    expect(within(identity).getByText("Waits for you")).toBeDefined();
+    expect(screen.getByText("US$ 0.0123")).toBeDefined();
 
-    const timeline = within(await screen.findByRole("list", { name: "Steps" }));
-    const items = timeline.getAllByRole("article");
-    expect(items.map((item) => item.getAttribute("aria-label"))).toEqual(["check", "approve", "pay"]);
-    const check = within(timeline.getByRole("article", { name: "check" }));
-    expect(check.getByText("Done")).toBeDefined();
-    expect(check.getByText(/42 seconds/)).toBeDefined();
-    const approve = within(timeline.getByRole("article", { name: "approve" }));
-    expect(approve.getByText("Ask a person")).toBeDefined();
-    expect(approve.getByRole("link", { name: "Answer the decision it waits on" }).getAttribute("href")).toBe(
-      `/workspace/${WORKSPACE}/decisions/dec_9`,
-    );
-    expect(within(timeline.getByRole("article", { name: "pay" })).getByText("Pending")).toBeDefined();
+    // The steps before the question and the steps after it: two lists around the question's group.
+    const [before, after] = await screen.findAllByRole("list", { name: "Steps" });
+    if (before === undefined || after === undefined)
+      throw new Error("the steps are not split around the question");
+    const check = within(await within(before).findByRole("button", { name: /Check the invoice/ }));
+    expect(check.getByText("Did the task")).toBeDefined();
+    expect(check.getByText("42 seconds")).toBeDefined();
+    expect(within(after).getByText("Mark it paid")).toBeDefined();
+    expect(within(after).getByText("Not started yet")).toBeDefined();
   });
 
-  test("a run that has not ended is canceled after asking", async () => {
+  test("the question a waiting step asks is answered in place", async () => {
+    const { app, decision } = await openRun(waitingRun);
+    const ask = within(await screen.findByRole("heading", { level: 3, name: "Pay US$ 4,280 to Acme Print" }))
+      .getByText("Pay US$ 4,280 to Acme Print")
+      .closest(".vr-group");
+    if (!(ask instanceof HTMLElement)) throw new Error("the question has no group");
+    const group = within(ask);
+    expect(group.getByText("Asked at Finance signs off")).toBeDefined();
+    expect(group.getByRole("link", { name: /Why it stopped/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/decisions/dec_9`,
+    );
+    await app.user.click(group.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByText("Answer sent: the run goes on")).toBeDefined();
+    expect(decision.resolved).toEqual([{ choice: "approve" }]);
+    await waitFor(() => expect(group.queryByRole("button", { name: "Approve" })).toBeNull());
+    expect(group.getByText("Answered")).toBeDefined();
+  });
+
+  test("a run that has not ended is canceled from the more menu, after asking", async () => {
     const { app, fake } = await openRun(waitingRun);
-    expect(screen.queryByRole("button", { name: "Resume run" })).toBeNull();
-    await app.user.click(screen.getByRole("button", { name: "Cancel run" }));
+    expect(screen.queryByRole("button", { name: "Run again" })).toBeNull();
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Cancel run" }));
     const confirm = within(await screen.findByRole("alertdialog", { name: "Cancel this run?" }));
     await app.user.click(confirm.getByRole("button", { name: "Cancel run" }));
     expect(await screen.findByText("Run canceled")).toBeDefined();
     expect(fake.callsOf("cancelProcessRun")).toHaveLength(1);
-    await waitFor(() => expect(screen.getByText("Canceled", { selector: ".vr-status span" })).toBeDefined());
-    expect(screen.queryByRole("button", { name: "Cancel run" })).toBeNull();
-    const timeline = within(screen.getByRole("list", { name: "Steps" }));
-    await waitFor(() =>
-      expect(within(timeline.getByRole("article", { name: "pay" })).getByText("Canceled")).toBeDefined(),
-    );
+    await waitFor(() => expect(screen.getByText("Canceled")).toBeDefined());
+    expect(await screen.findAllByText("Canceled with the run")).toHaveLength(2);
+    expect(await screen.findByRole("button", { name: "Run again" })).toBeDefined();
   });
 
-  test("a paused run goes on; a finished dry run shows what it would have written", async () => {
+  test("a paused run goes on; an ended one runs again with the same input", async () => {
     const { app, fake } = await openRun((fake) => {
       fake.runs = [run("run_1", { status: "paused" })];
     });
     await app.user.click(screen.getByRole("button", { name: "Resume run" }));
     expect(await screen.findByText(/Asked the run to go on/)).toBeDefined();
     expect(fake.callsOf("resumeProcessRun")).toHaveLength(1);
-    await waitFor(() => expect(screen.getByText("Running", { selector: ".vr-status span" })).toBeDefined());
+    await waitFor(() => expect(screen.getByText("Running")).toBeDefined());
+    app.unmount();
+
+    const next = await openRun((fake) => {
+      fake.runs = [
+        run("run_9", {
+          status: "succeeded",
+          input: { invoice: "INV-9" },
+          finishedAt: "2026-11-10T09:00:40.000Z",
+        }),
+      ];
+    }, "run_9");
+    expect(screen.getByText("Done in 40 seconds")).toBeDefined();
+    await next.app.user.click(screen.getByRole("button", { name: "Run again" }));
+    expect(await screen.findByText("Started a new run with the same input")).toBeDefined();
+    expect(next.fake.callsOf("startProcessRun")[0]?.body).toEqual({
+      input: { invoice: "INV-9" },
+      mode: "live",
+    });
+    // The new run's page opens.
+    expect(await screen.findByText("Queued")).toBeDefined();
+  });
+
+  test("a failed step says why in its row and opens its full output in a drawer", async () => {
+    const { app } = await openRun((fake) => {
+      fake.runs = [
+        run("run_1", {
+          status: "failed",
+          finishedAt: "2026-11-10T09:01:00.000Z",
+          error: "The column Paid is read-only",
+        }),
+      ];
+      fake.steps = [
+        runStep("st_3", "pay", {
+          kind: "mutate_workspace",
+          status: "failed",
+          error: "The column Paid is read-only",
+          output: { column: "Paid" },
+        }),
+      ];
+    });
+    expect(screen.getByText("Failed")).toBeDefined();
+    const row = await screen.findByRole("button", { name: /Mark it paid/ });
+    expect(within(row).getByText("The column Paid is read-only")).toBeDefined();
+    // The step carries the run's error: it is not said twice.
+    expect(screen.queryByText("Why it failed")).toBeNull();
+    await app.user.click(row);
+    const drawer = within(await screen.findByRole("dialog", { name: "What Mark it paid did" }));
+    expect(drawer.getByText("The column Paid is read-only")).toBeDefined();
+    expect(drawer.getByRole("figure").textContent).toContain('"column": "Paid"');
+  });
+
+  test("the raw input, output and log open from the more menu", async () => {
+    const { app } = await openRun((fake) => {
+      fake.runs = [run("run_1", { status: "succeeded", output: { paid: true } })];
+    });
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Input" }));
+    const input = within(await screen.findByRole("dialog", { name: "Input" }));
+    expect(input.getByRole("figure", { name: "Input" }).textContent).toContain('"invoice": "INV-7"');
+    await app.user.click(input.getByRole("button", { name: "Close" }));
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Output" }));
+    const output = within(await screen.findByRole("dialog", { name: "Output" }));
+    expect(output.getByRole("figure", { name: "Output" }).textContent).toContain('"paid": true');
+  });
+
+  test("what the run produced links to where it lives; a dry run says what it would write", async () => {
+    const { app } = await openRun((fake) => {
+      fake.runs = [run("run_1", { status: "succeeded", finishedAt: "2026-11-10T09:00:40.000Z" })];
+      fake.steps = [
+        runStep("st_3", "pay", {
+          kind: "mutate_workspace",
+          status: "succeeded",
+          output: { id: "row_7", baseId: "base_invoices", tableId: "tbl_1" },
+        }),
+      ];
+    });
+    const produced = within(await screen.findByRole("list", { name: "What it produced" }));
+    const made = produced.getByRole("link", { name: /Mark it paid/ });
+    expect(made.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/bases/base_invoices/rows/row_7`);
+    expect(within(made).getByText("A row of a base")).toBeDefined();
+    expect(within(made).getByText("Updated")).toBeDefined();
     app.unmount();
 
     await openRun((fake) => {
@@ -99,16 +237,16 @@ describe("a process run", () => {
         run("run_2", {
           mode: "dry_run",
           status: "succeeded",
-          finishedAt: "2026-11-10T09:05:00.000Z",
-          output: { paid: true },
           wouldDo: [{ tool: "base_row.update", title: "Mark it paid", effect: "K1", decision: "allow" }],
         }),
       ];
     }, "run_2");
-    expect(screen.getByText(/Dry run · Version 2/)).toBeDefined();
-    expect(screen.getByRole("row", { name: "Mark it paid base_row.update K1 Allowed" })).toBeDefined();
-    expect(screen.getByRole("figure", { name: "Output" }).textContent).toContain('"paid": true');
-    expect(screen.queryByRole("button", { name: "Cancel run" })).toBeNull();
+    expect(screen.getByText(/^Dry run\. Started by/)).toBeDefined();
+    const would = within(screen.getByRole("list", { name: "What it would write" }));
+    expect(would.getByText("Mark it paid")).toBeDefined();
+    expect(would.getByText("base_row.update · K1")).toBeDefined();
+    expect(would.getByText("Allowed")).toBeDefined();
+    expect(screen.queryByRole("list", { name: "What it produced" })).toBeNull();
   });
 
   test("a run started from the editor opens its page, and the history lists it", async () => {
@@ -129,7 +267,7 @@ describe("a process run", () => {
     await app.user.click(dialog.getByRole("radio", { name: /Dry run/ }));
     await app.user.type(dialog.getByRole("textbox", { name: "Repeat key" }), "inv8");
     await app.user.click(dialog.getByRole("button", { name: "Start" }));
-    await screen.findByRole("heading", { level: 1, name: "Run run_inv8" });
+    await screen.findByText("Queued");
     expect(fake.callsOf("startProcessRun")[0]?.body).toEqual({
       input: { invoice: "INV-8" },
       mode: "dry_run",
@@ -146,16 +284,14 @@ describe("a process run", () => {
     expect(await screen.findByText("No runs yet.")).toBeDefined();
   });
 
-  test("a plain member of the sector follows a run but is not offered to cancel or resume it", async () => {
-    await openRun(
-      (fake) => {
-        fake.runs = [run("run_1", { status: "paused" })];
-      },
-      "run_1",
-      "usr_iris",
-    );
-    await screen.findByRole("region", { name: "Steps" });
+  test("a plain member of the sector follows a run but cannot act on it", async () => {
+    const { app } = await openRun(waitingRun, "run_1", "usr_iris");
+    await screen.findByRole("heading", { level: 3, name: "Pay US$ 4,280 to Acme Print" });
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Resume run" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Cancel run" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run again" })).toBeNull();
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    expect(await screen.findByRole("menuitem", { name: "Log" })).toBeDefined();
+    expect(screen.queryByRole("menuitem", { name: "Cancel run" })).toBeNull();
   });
 });
