@@ -269,3 +269,11 @@ export function registerSectors(app: Hono<AppEnv>) {
     return c.json({ grant: toSectorGrant(row) });
   });
 }
+
+// The same checks for the Principal Agent's sector tools (runtime/coordinator/sectors.ts).
+export {
+  budget as sectorBudgetInput,
+  executionProfile as sectorProfileInput,
+  grantPolicy as sectorGrantPolicyInput,
+  policy as sectorPolicyInput,
+};
