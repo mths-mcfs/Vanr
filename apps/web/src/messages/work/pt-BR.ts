@@ -186,7 +186,6 @@ export default {
   "commands.delegate": "Delegar a",
   "commands.undelegate": "Tirar do agente",
 
-  "new.delegateHint": "O agente começa a trabalhar nela na hora, dentro do limite que você der.",
   "new.subTitle": "Nova sub-tarefa da #{number}",
   "new.subOf": "Embaixo da #{number} {title}",
   "new.subIssues": "Sub-tarefas para criar junto",

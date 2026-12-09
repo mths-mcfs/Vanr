@@ -187,7 +187,6 @@ export default {
   "commands.delegate": "Delegate to",
   "commands.undelegate": "Take it back from the agent",
 
-  "new.delegateHint": "The agent starts working on it right away, inside the limit you set.",
   "new.subTitle": "New sub-issue of #{number}",
   "new.subOf": "Under #{number} {title}",
   "new.subIssues": "Sub-issues to create with it",

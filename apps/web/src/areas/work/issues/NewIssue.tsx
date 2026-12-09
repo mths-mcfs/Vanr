@@ -308,7 +308,6 @@ export function NewIssueDialog({
             {principal !== null && (
               <SwitchRow
                 title={t("new.handTo", { agent: principal.name })}
-                detail={t("new.delegateHint")}
                 checked={handed}
                 disabled={locked}
                 onCheckedChange={setHanded}

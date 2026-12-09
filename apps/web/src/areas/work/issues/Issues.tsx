@@ -560,11 +560,12 @@ function IssueRow({
         </>
       }
       detail={withWhom.length === 0 ? t("nobody") : withWhom.join(" · ")}
+      // Always a value, even an empty one, so the details line up down the group.
       value={
         due !== null
           ? t("list.due", { date: due })
           : issue.priority === "none"
-            ? undefined
+            ? ""
             : t(`priority.${issue.priority}`)
       }
       className={selected ? "work-row is-selected" : "work-row"}
