@@ -1,5 +1,5 @@
 // The top bar of the card, above the sheet. From the left: the button that shows or hides the context
-// column, the way home (on Home itself it is one surface with the sheet), and on the right the open
+// column, the way home (a plain link, in full ink on Home itself), and on the right the open
 // screen's action and "more" menu, the bell and the field that searches or asks the Principal Agent.
 //
 // A screen puts its actions here with two components, rendered anywhere inside the screen:
@@ -54,7 +54,7 @@ export type TopBarProps = {
   listCollapsed: boolean;
   onToggleList: () => void;
   toggleRef: Ref<HTMLButtonElement>;
-  /** Home is open: the way home is one surface with the sheet. */
+  /** Home is open: the way home says so by its ink and weight. */
   home: boolean;
   /** Something new waits in the inbox. */
   news: boolean;

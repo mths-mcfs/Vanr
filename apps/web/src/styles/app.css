@@ -650,9 +650,8 @@
     margin-right: 26px;
   }
 
-  /* The way home: a quiet pill, and on Home one surface with the sheet, with concave joints at its foot. */
+  /* The way home: a quiet link. On Home it reads as where you are by its ink and weight alone. */
   .bar__home {
-    position: relative;
     display: flex;
     flex-shrink: 0;
     align-items: center;
@@ -672,32 +671,8 @@
   }
 
   .bar__home[data-here] {
-    height: 2.375rem;
-    margin-bottom: 0;
-    padding: 0 var(--vr-space-4) 1px 13px;
-    border-radius: var(--vr-radius-3) var(--vr-radius-3) 0 0;
-    background-color: var(--vr-bg-canvas);
     color: var(--vr-fg);
-  }
-
-  .bar__home[data-here]::before,
-  .bar__home[data-here]::after {
-    content: "";
-    position: absolute;
-    bottom: 0;
-    width: var(--vr-radius-3);
-    height: var(--vr-radius-3);
-    pointer-events: none;
-  }
-
-  .bar__home[data-here]::before {
-    right: 100%;
-    background: radial-gradient(circle at 0 0, transparent 11.5px, var(--vr-bg-canvas) var(--vr-radius-3));
-  }
-
-  .bar__home[data-here]::after {
-    left: 100%;
-    background: radial-gradient(circle at 100% 0, transparent 11.5px, var(--vr-bg-canvas) var(--vr-radius-3));
+    font-weight: var(--vr-weight-strong);
   }
 
   .bar__end {

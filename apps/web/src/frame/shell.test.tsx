@@ -270,7 +270,9 @@ describe("global navigation chords and shortcuts dialog", () => {
     expect(kbds).toContain("?");
 
     await app.user.keyboard("{Escape}");
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull());
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" }) === null).toBe(true),
+    );
     await waitFor(() => expect(document.activeElement === button).toBe(true));
   });
 
@@ -383,7 +385,10 @@ describe("global navigation chords and shortcuts dialog", () => {
       // `?` MUST NOT open the shortcuts dialog or prevent default.
       const qEvent = sendKey(target, "?", { shiftKey: true });
       expect(qEvent.defaultPrevented, `${name}: ?`).toBe(false);
-      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" }), `${name}: no dialog`).toBeNull();
+      expect(
+        screen.queryByRole("dialog", { name: "Keyboard shortcuts" }) === null,
+        `${name}: no dialog`,
+      ).toBe(true);
 
       // `Mod+B` MUST NOT be prevented or collapse the sidebar.
       const bEvent = sendKey(target, "b", { ctrlKey: true });
@@ -405,7 +410,7 @@ describe("global navigation chords and shortcuts dialog", () => {
     sendKey(taken, "?", { shiftKey: true });
     await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
     expect(app.address()).toBe(`${HOME}/wiki`);
-    expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" }) === null).toBe(true);
     taken.remove();
   });
 
@@ -425,7 +430,7 @@ describe("global navigation chords and shortcuts dialog", () => {
       sendKey(document.body, "?", { shiftKey: true });
       await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
       expect(viewHandled).toBe(1);
-      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" }) === null).toBe(true);
     } finally {
       window.removeEventListener("keydown", onWindowKey);
     }
@@ -527,7 +532,10 @@ describe("global navigation chords and shortcuts dialog", () => {
         const qEvent = sendKey(button, "?", { shiftKey: true, composed: true });
         await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
         expect(qEvent.defaultPrevented, `${name}: ?`).toBe(false);
-        expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" }), `${name}: no dialog`).toBeNull();
+        expect(
+          screen.queryByRole("dialog", { name: "Keyboard shortcuts" }) === null,
+          `${name}: no dialog`,
+        ).toBe(true);
       } finally {
         button.blur();
         host.remove();
@@ -573,7 +581,7 @@ describe("global navigation chords and shortcuts dialog", () => {
       outsideBtn.focus();
       sendKey(outsideBtn, "?", { shiftKey: true });
       await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
-      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" }) === null).toBe(true);
 
       for (const target of [directBtn, nestedBtn]) {
         target.focus();
@@ -776,7 +784,7 @@ describe("the run panel", () => {
       for (const id of ["agt_scout", "agt_ledger"]) server.setAgentBusy(id, false);
       const app = await open(HOME, { server });
       await screen.findByRole("region", { name: "Conversations" });
-      expect(screen.queryByRole("region", { name: "In progress" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "In progress" }) === null).toBe(true);
       // Nothing else is on its way that would read the list again.
       await waitFor(() => expect(app.runtime.queryClient.isFetching()).toBe(0));
       const asked = () => server.calls.filter((call) => call.method === "listActiveRuns").length;

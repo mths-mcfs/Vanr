@@ -401,7 +401,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
               actionSlot={setActionSlot}
               moreSlot={setMoreSlot}
             />
-            <div className="frame__sheet" data-home={onHome || undefined}>
+            <div className="frame__sheet">
               <ConnectionBanner />
               <main className="frame__content" id="content" tabIndex={-1} ref={content}>
                 <TitleScopeProvider scope={workspace.name}>

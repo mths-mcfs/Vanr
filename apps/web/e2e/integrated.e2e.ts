@@ -39,7 +39,8 @@ async function openArea(tab: Page, t: Text, area: Area) {
     .getByRole("link", { name: t("shell", `rail.${PLACE[area]}`), exact: true });
   if ((await place.getAttribute("aria-current")) !== "page") await place.click();
   await expect(
-    drawer.getByRole("heading", { level: 2, name: t("shell", `rail.${PLACE[area]}`) }),
+    // Exact: "Work" is also part of the drawer's own title, "Workspace sidebar".
+    drawer.getByRole("heading", { level: 2, name: t("shell", `rail.${PLACE[area]}`), exact: true }),
   ).toBeVisible();
   await drawer.getByRole("link", { name: t("shell", `route.${area}`), exact: true }).click();
   await expect(drawer).toHaveCount(0);
