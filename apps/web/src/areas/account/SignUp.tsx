@@ -91,7 +91,7 @@ function SignUpForm({
   email: startEmail,
   redirect,
 }: {
-  why: string;
+  why: string | undefined;
   email: string | undefined;
   redirect: string | undefined;
 }) {

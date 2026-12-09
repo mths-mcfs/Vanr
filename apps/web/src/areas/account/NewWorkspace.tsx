@@ -6,14 +6,7 @@ import { z } from "zod";
 import { AppLink, useGo, useSearch } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useCompleteSignIn, useDraft, useSession, useSignOut } from "../../session/react.tsx";
-import {
-  ACCOUNT_TITLE_ID,
-  AccountForm,
-  AccountPage,
-  PrimaryAction,
-  ServerProblem,
-  useSubmit,
-} from "./shared.tsx";
+import { AccountForm, AccountPage, PrimaryAction, ServerProblem, useSubmit } from "./shared.tsx";
 
 /** The step is in the address, so the browser's back goes from the second question to the first. */
 const Search = z.object({ step: z.enum(["context"]).optional() });
@@ -135,8 +128,8 @@ function NewWorkspaceForm({ me }: { me: Me | null | undefined }) {
           <Textarea
             name="context"
             rows={4}
-            // The step's sentence is the question, so it names the field and no label repeats it.
-            aria-labelledby={ACCOUNT_TITLE_ID}
+            // The step's sentence is the question, so no visible label repeats it.
+            aria-label={t("workspace.context")}
             aria-describedby={CONTEXT_HINT_ID}
             value={context}
             disabled={createdId !== undefined}

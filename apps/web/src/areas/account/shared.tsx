@@ -111,7 +111,7 @@ export function AccountPage({
   const head = (
     <div className="account__head">
       {step !== undefined && <p className="account__step">{t("step", step)}</p>}
-      <h1 className="account__title" id={ACCOUNT_TITLE_ID} tabIndex={-1} ref={heading}>
+      <h1 className="account__title" tabIndex={-1} ref={heading}>
         {title}
       </h1>
       {why !== undefined && <p className="account__why">{why}</p>}
@@ -141,9 +141,6 @@ export function AccountPage({
     </div>
   );
 }
-
-/** The id of the page's sentence, for a field the sentence itself names (one question per step). */
-export const ACCOUNT_TITLE_ID = "account-title";
 
 /** A form whose fields are validated by the screen, not by the browser's bubbles. */
 export function AccountForm({ onSubmit, children }: { onSubmit: () => void; children: ReactNode }) {
