@@ -130,6 +130,11 @@
     flex-basis: 10rem;
   }
 
+  /* A deleted file's line says who made it and when it went: it takes the room a version would. */
+  .drive-row--trash .vr-row__detail {
+    flex-basis: 21rem;
+  }
+
   /* The thumbnail view, the one other way of looking at the same files. */
   .drive-grid {
     display: grid;
@@ -284,7 +289,9 @@
   }
 
   .drive-version__shown {
+    min-width: 3.5rem;
     color: var(--vr-fg-subtle);
+    text-align: end;
   }
 
   /* The list: one line per file, the name first. */

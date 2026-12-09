@@ -131,7 +131,7 @@ describe("the Drive", () => {
     await waitFor(async () => expect(await names()).toContain("press.txt"));
     expect(await names()).toContain("ink.txt");
     await app.user.click(screen.getByRole("button", { name: "Clear finished" }));
-    expect(screen.queryByRole("list", { name: "Uploads" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "Uploads" }) === null).toBe(true);
   });
 
   test("a file over 1 GB is refused before anything is sent", async () => {

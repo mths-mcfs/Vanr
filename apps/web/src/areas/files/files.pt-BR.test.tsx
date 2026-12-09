@@ -13,7 +13,7 @@ describe("arquivos em português", () => {
     await screen.findByRole("heading", { level: 1, name: "Arquivos" });
     const list = await screen.findByRole("list", { name: "Arquivos" });
     expect(list.textContent).toContain("Documento, versão 2");
-    expect(list.textContent).toContain("Ana Beatriz Souza, há 2 dias");
+    expect(list.textContent).toContain("Ana Beatriz Souza, anteontem");
     expect(screen.getByRole("button", { name: "Enviar arquivos" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Mostrar miniaturas" })).toBeDefined();
   });

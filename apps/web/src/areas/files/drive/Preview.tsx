@@ -367,11 +367,12 @@ function Opened({
                   className="drive-version"
                   title={t("preview.versionShort", { version: each.version })}
                   detail={t("preview.versionLine", { name: name(each.author), when: when(each.createdAt) })}
-                  {...(each.note !== null && { value: each.note })}
+                  // Every row keeps its note and mark slots, so the authors line up down the group.
+                  value={each.note ?? ""}
                   trailing={
-                    each.version === detail.viewVersion ? (
-                      <span className="drive-version__shown">{t("preview.shown")}</span>
-                    ) : null
+                    <span className="drive-version__shown">
+                      {each.version === detail.viewVersion ? t("preview.shown") : ""}
+                    </span>
                   }
                   onClick={() => onVersion(each.version === detail.version ? undefined : each.version)}
                 />

@@ -32,7 +32,7 @@ describe("a file's preview", () => {
     await app.user.click(within(history).getByRole("button", { name: /^Version 1/ }));
     await waitFor(() => expect(within(open).getByTestId("files-version").textContent).toBe("Version 1 of 2"));
     expect(app.address()).toBe(`${PATH}?file=fil_plan&v=1`);
-    expect(within(open).queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(within(open).queryByRole("button", { name: "Edit" }) === null).toBe(true);
     await app.user.click(within(open).getByRole("button", { name: "Show the latest version" }));
     await waitFor(() => expect(within(open).getByTestId("files-version").textContent).toBe("Version 2 of 2"));
   });
@@ -135,7 +135,7 @@ describe("the trash", () => {
     const old = within(trash).getByText("Old flyer").closest("li");
     expect(old?.textContent).toContain("2 days left");
     expect(old?.textContent).toContain("Made by Jonas Lind");
-    expect(within(trash).queryByRole("button", { name: "Restore Old flyer" })).toBeNull();
+    expect(within(trash).queryByRole("button", { name: "Restore Old flyer" }) === null).toBe(true);
     expect(screen.getByText(/Only a file's author or an admin can restore it\./)).toBeDefined();
     const mine = within(trash).getByText("Draft poster").closest("li");
     expect(mine?.textContent).toContain("29 days left");

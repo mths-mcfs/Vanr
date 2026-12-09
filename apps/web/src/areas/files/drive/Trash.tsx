@@ -70,7 +70,7 @@ export function Trash({ workspaceId }: { workspaceId: string }) {
           return (
             <Row
               key={file.id}
-              className="drive-row"
+              className="drive-row drive-row--trash"
               leading={<KindTile kind={file.kind} />}
               title={file.title}
               detail={t("trash.madeDeleted", { name: name(file.createdBy), when: when(file.deletedAt) })}
