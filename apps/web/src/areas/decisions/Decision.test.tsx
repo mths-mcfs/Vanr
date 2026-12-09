@@ -57,8 +57,11 @@ describe("an item's page, by kind", () => {
         })),
     });
     const effect = within(await screen.findByRole("group", { name: "What would happen" }));
+    // The first reason is the head's "why it stopped"; the risk flags follow in a group of their own.
+    expect(
+      await screen.findByText("The run read outside content and wants to send something outside."),
+    ).toBeDefined();
     const gate = within(screen.getByRole("group", { name: "Why it needs you" }));
-    expect(gate.getByText("The run read outside content and wants to send something outside.")).toBeDefined();
     expect(gate.getByText("Read outside content: hartley.example/brief")).toBeDefined();
     expect(gate.getByText("Acts outside: post_message")).toBeDefined();
     const misleading = effect.getByText(
@@ -88,9 +91,8 @@ describe("an item's page, by kind", () => {
           },
         })),
     });
-    const gate = within(await screen.findByRole("group", { name: "Why it needs you" }));
     expect(
-      gate.getByText(
+      await screen.findByText(
         "The command deletes (/srv/proofs, /srv/archive). A delete the command reader recognizes asks a person.",
       ),
     ).toBeDefined();
@@ -204,10 +206,29 @@ describe("an item's page, by kind", () => {
 
   test("a promotion conflict lists the pages it conflicts with", async () => {
     await openItem("dec_promote");
-    const conflicts = within(screen.getByRole("group", { name: "Conflicts found when promoting" }));
-    expect(conflicts.getByText("Old press rules")).toBeDefined();
-    expect(conflicts.getByText("Says to oil the rollers daily")).toBeDefined();
-    expect(conflicts.getByText("Checked on version 2 of the page.")).toBeDefined();
+    // One conflict: the head names it and says why. More would get a group listing them all.
+    expect(screen.getByText("Old press rules")).toBeDefined();
+    expect(screen.getByText("Says to oil the rollers daily")).toBeDefined();
+    expect(screen.getByText("Version checked")).toBeDefined();
+    expect(screen.queryByRole("group", { name: "Conflicts found when promoting" }) === null).toBe(true);
+    cleanup();
+    await openItem("dec_promote", {
+      setup: ({ state }) => {
+        const promote = state.items.find((each) => each.id === "dec_promote");
+        if (promote)
+          promote.payload = {
+            ...promote.payload,
+            conflicts: [
+              { pageId: "pg_old", title: "Old press rules", reason: "Says to oil the rollers daily" },
+              { pageId: "pg_ink", title: "Ink suppliers", reason: "Names a supplier that closed" },
+            ],
+          };
+      },
+    });
+    expect(screen.getByText("Old press rules and 1 more")).toBeDefined();
+    const all = within(screen.getByRole("group", { name: "Conflicts found when promoting" }));
+    expect(all.getByText("Ink suppliers")).toBeDefined();
+    expect(all.getByText("Names a supplier that closed")).toBeDefined();
     // No sector: no precedent to keep.
     expect(screen.getByRole("switch", { name: /Save a precedent/ }).getAttribute("data-disabled")).toBe("");
   });

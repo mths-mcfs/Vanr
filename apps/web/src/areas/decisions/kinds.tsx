@@ -1,10 +1,12 @@
 // What each kind of item says about itself, as key-value rows under its identity: the evidence the person
-// needs and the reason it stopped, each row leading to where it came from (the conversation, the process run,
-// the debate, the desk conversation). On the item's page, what a row can only hint at gets a group of its own
-// below: the sectors at a debate's table, every page a promotion conflicts with. An approval's rows and
-// evidence come from the approval itself (Approval.tsx).
+// needs and the reason it stopped. In the queue that is all, and the reason opens the item's page; on the
+// page, rows also lead to where it came from (the conversation, the process run, the debate, the desk
+// conversation), and what a row can only hint at gets a group of its own below: the sectors at a debate's
+// table, every page a promotion conflicts with. An approval's rows and evidence come from the approval itself
+// (Approval.tsx).
 import type { Approval, DecisionItem } from "@vanr/contract";
 import { Group, Row, Tile } from "@vanr/ui";
+import { Blocks } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useLookup, useMessages } from "../../i18n/react.tsx";
@@ -89,17 +91,20 @@ export function KindFacts({
   const page = onPage ? undefined : (
     <AppLink route="decision" params={{ workspaceId, decisionId: item.id }} />
   );
+  // Where it came from is a way out of the page; in the queue the identity row already says it.
   const process =
-    item.processRunId === null ? null : (
+    !onPage || item.processRunId === null ? null : (
       <Fact title={t("fact.process")} value={processes.nameOf(item)} link={processLink(workspaceId, item)} />
     );
   switch (view.kind) {
     case "action_approval": {
       const recipients = approval?.preview?.recipients ?? [];
       const reason = approval === undefined ? undefined : gateReasons(approval, control)[0];
+      // An effect that cannot be undone is already the reason it stopped.
+      const effect = approval?.gateReason === "irreversible" ? null : item.effect;
       return (
         <>
-          {item.effect !== null && <Fact title={t("fact.effect")} value={t(`effect.${item.effect}`)} />}
+          {effect !== null && <Fact title={t("fact.effect")} value={t(`effect.${effect}`)} />}
           {recipients.length > 0 && <Fact title={t("approval.recipients")} value={recipients.join(", ")} />}
           {process}
           <Fact title={t("fact.why")} value={reason ?? (approval?.why || item.summary)} link={page} />
@@ -115,7 +120,7 @@ export function KindFacts({
             link={page}
           />
           {view.gap !== null && item.summary !== "" && <Fact title={t("fact.detail")} value={item.summary} />}
-          {view.channelId !== null && (
+          {onPage && view.channelId !== null && (
             <Fact
               title={t("link.channel")}
               link={<AppLink route="channel" params={{ workspaceId, channelId: view.channelId }} />}
@@ -144,7 +149,7 @@ export function KindFacts({
         <>
           {item.summary !== "" && <Fact title={t("debate.synthesis")} value={item.summary} />}
           <Fact title={t("debate.objection")} value={view.objection} link={page} />
-          {item.subjectKind === "debate" && item.subjectId !== null ? (
+          {!onPage ? null : item.subjectKind === "debate" && item.subjectId !== null ? (
             <Fact
               title={t("link.debate")}
               link={<AppLink route="debate" params={{ workspaceId, debateId: item.subjectId }} />}
@@ -177,6 +182,7 @@ export function KindFacts({
             }
           />
           <Fact title={t("fact.why")} value={first.reason} link={page} />
+          {onPage && view.version !== null && <Fact title={t("fact.version")} value={String(view.version)} />}
         </>
       );
     }
@@ -188,7 +194,7 @@ export function KindFacts({
             value={item.summary === "" ? t("handoff.body") : item.summary}
             link={page}
           />
-          {item.subjectKind === "desk_conversation" && item.subjectId !== null && (
+          {onPage && item.subjectKind === "desk_conversation" && item.subjectId !== null && (
             <Fact
               title={t("link.desk")}
               link={
@@ -211,25 +217,19 @@ export function KindEvidence({ view, sectors }: { view: KindView; sectors: Secto
           {view.sectors.map((sectorId) => (
             <Row
               key={sectorId}
-              leading={<Tile tone={sectorTone(sectorId)} size="sm" />}
+              leading={<Tile tone={sectorTone(sectorId)} icon={Blocks} size="sm" />}
               title={sectors.byId(sectorId)?.name ?? sectorId}
             />
           ))}
         </Group>
       );
+    // The head names the first conflict: the group lists them all when there are more.
     case "wiki_promote_conflict":
-      return (
-        <Group label={t("promote.title")} list={false}>
-          {view.conflicts.length === 0 ? (
-            <p className="decision-note">{t("promote.hidden")}</p>
-          ) : (
-            view.conflicts.map((conflict) => (
-              <Fact key={conflict.pageId} title={conflict.title} value={conflict.reason} />
-            ))
-          )}
-          {view.version !== null && (
-            <p className="decision-note">{t("promote.version", { version: view.version })}</p>
-          )}
+      return view.conflicts.length < 2 ? null : (
+        <Group label={t("promote.title")}>
+          {view.conflicts.map((conflict) => (
+            <Fact key={conflict.pageId} title={conflict.title} value={conflict.reason} />
+          ))}
         </Group>
       );
     default:

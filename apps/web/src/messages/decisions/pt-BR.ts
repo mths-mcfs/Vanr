@@ -51,6 +51,7 @@ export default {
   "fact.detail": "Detalhe",
   "fact.conflicts": "Conflita com",
   "fact.conflicts.more": "{title} e mais {count}",
+  "fact.version": "Versão conferida",
 
   "link.channel": "Conversa",
   "link.debate": "Debate",
@@ -81,7 +82,6 @@ export default {
   "premise.title": "O que os dados mostram agora",
   "premise.body": "Um fato numa base contradiz uma página oficial.",
   "promote.title": "Conflitos achados na promoção",
-  "promote.version": "Conferido na versão {version} da página.",
   "promote.hidden": "As páginas em conflito são páginas que você não lê.",
   "handoff.body": "O balcão repassou esta conversa.",
 

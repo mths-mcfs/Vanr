@@ -46,9 +46,8 @@ describe("what waits for the person", () => {
       `/workspace/${WORKSPACE}/decisions/dec_gap`,
     );
     expect(gap.getByText("No rule covers this case")).toBeDefined();
-    expect(gap.getByRole("link", { name: "Conversation" }).getAttribute("href")).toBe(
-      `/workspace/${WORKSPACE}/channel/ch_general`,
-    );
+    // Where it came from is on the item's page: in the queue the identity row already says it.
+    expect(gap.queryByRole("link", { name: "Conversation" }) === null).toBe(true);
 
     // Due today: said in the decision tone. No count and no statistics anywhere.
     const ask = await group("Which paper for the Hartley job?");
@@ -98,7 +97,8 @@ describe("what waits for the person", () => {
 
     const gap = await group("Do we refund a misprinted rush order?");
     const decide = await gap.findByRole("button", { name: "Decide" });
-    expect(decide.hasAttribute("disabled")).toBe(true);
+    await app.user.click(decide);
+    expect(state.resolved.some((each) => each.decisionId === "dec_gap")).toBe(false);
     await app.user.type(gap.getByRole("textbox", { name: "Decision" }), "Refund half");
     await app.user.click(decide);
     await waitFor(() =>

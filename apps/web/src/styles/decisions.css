@@ -57,6 +57,11 @@
     min-width: 0;
   }
 
+  /* A row that only leads somewhere keeps its chevron at the end. */
+  .decision-fact .vr-row__chevron {
+    margin-inline-start: auto;
+  }
+
   .decision-fact__value {
     min-width: 0;
     overflow: hidden;

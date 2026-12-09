@@ -132,7 +132,6 @@ export function ApprovalPage({
     <>
       <Effect approval={a} />
       {a.status === "pending" && <WhyGate approval={a} />}
-      {a.status === "approved" && <ApprovalResult approval={a} />}
       {a.runId !== null && <RunEvidence workspaceId={workspaceId} runId={a.runId} />}
       {a.status === "approved" && a.channelId !== null && a.runId !== null && (
         <RunReceipt
@@ -148,8 +147,8 @@ export function ApprovalPage({
   );
 }
 
-/** Whether an approved action finished, is still running, or failed when it ran (A13). */
-function ApprovalResult({ approval }: { approval: Approval }) {
+/** Whether an approved action finished, is still running, or failed when it ran (A13): a line of the outcome. */
+export function ApprovalResult({ approval }: { approval: Approval }) {
   const control = useMessages("control");
   const failed = approval.result !== null && !approval.result.ok;
   const text =
@@ -161,15 +160,13 @@ function ApprovalResult({ approval }: { approval: Approval }) {
           ? control("result.failed")
           : control("result.failedWith", { text: approval.result.text });
   return (
-    <Group>
-      <p
-        className="decision-note"
-        data-tone={failed ? "danger" : undefined}
-        role={failed ? "alert" : undefined}
-      >
-        {text}
-      </p>
-    </Group>
+    <p
+      className="decision-note"
+      data-tone={failed ? "danger" : undefined}
+      role={failed ? "alert" : undefined}
+    >
+      {text}
+    </p>
   );
 }
 
@@ -184,9 +181,6 @@ function Effect({ approval }: { approval: Approval }) {
     <Group label={t("approval.effect")} list={false}>
       {approval.why !== "" && <p className="decision-note">{approval.why}</p>}
       <Row kind="property" title={t("approval.tool")} value={<code>{approval.tool}</code>} />
-      {preview?.recipients !== undefined && preview.recipients.length > 0 && (
-        <Row kind="property" title={t("approval.recipients")} value={preview.recipients.join(", ")} />
-      )}
       {links.map((link) => (
         <div key={link} className="decision-link" data-misleading={isMisleading(link) || undefined}>
           <code>{link}</code>
@@ -207,11 +201,14 @@ function Effect({ approval }: { approval: Approval }) {
   );
 }
 
-/** Why the request needs a person: the gate's reason or the command policy's, and the run's risk flags. */
+/**
+ * Why the request needs a person, past the first reason the head already gives: the command policy's other
+ * reasons, and the run's risk flags.
+ */
 function WhyGate({ approval }: { approval: Approval }) {
   const control = useMessages("control");
   const lookup = useLookup("control");
-  const reasons = gateReasons(approval, lookup);
+  const reasons = gateReasons(approval, lookup).slice(1);
   if (reasons.length === 0 && approval.flags.length === 0) return null;
   return (
     <Group label={control("card.whyGate")} list={false}>

@@ -140,7 +140,8 @@ export function QuickAnswer({
         maxLength={CHOICE_MAX}
         onChange={(event) => setFree(event.target.value)}
       />
-      <Button type="submit" variant="primary" loading={decide.pending} disabled={!answerFits(view, free)}>
+      {/* Never a greyed-out primary: an empty answer just sends nothing. */}
+      <Button type="submit" variant="primary" loading={decide.pending}>
         {t("answer.submit")}
       </Button>
     </form>

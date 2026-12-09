@@ -9,13 +9,14 @@ import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem } from "@vanr/contract";
 import { Button, ErrorState, Group, IdentityRow, Row, Screen, Skeleton, Tile } from "@vanr/ui";
 import { Scale } from "lucide-react";
+import type { ReactNode } from "react";
 import { useRouteParams } from "../../app/navigation.tsx";
 import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useLookup, useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useDirectory } from "../control/cards.ts";
 import { AnswerGroups } from "./Answer.tsx";
-import { ApprovalPage, useApproval } from "./Approval.tsx";
+import { ApprovalPage, ApprovalResult, useApproval } from "./Approval.tsx";
 import { DecisionHead, StaleNote } from "./DecisionGroup.tsx";
 import { useDecide } from "./decide.ts";
 import { LinkedProposal } from "./Evidence.tsx";
@@ -88,13 +89,28 @@ function ItemPage({ workspaceId, item }: { workspaceId: string; item: DecisionIt
       ) : (
         isOpen(item) && <AnswerGroups workspaceId={workspaceId} item={item} view={view} decide={decide} />
       )}
-      {!isOpen(item) && <Outcome workspaceId={workspaceId} item={item} />}
+      {!isOpen(item) && (
+        <Outcome
+          workspaceId={workspaceId}
+          item={item}
+          result={approval.data?.status === "approved" ? <ApprovalResult approval={approval.data} /> : null}
+        />
+      )}
     </Screen>
   );
 }
 
-/** How a closed item ended: who, when, the answer and note, and what was written with it. */
-function Outcome({ workspaceId, item }: { workspaceId: string; item: DecisionItem }) {
+/** How a closed item ended: who, when, the answer and note, what was written with it, and how the action ran. */
+function Outcome({
+  workspaceId,
+  item,
+  result,
+}: {
+  workspaceId: string;
+  item: DecisionItem;
+  /** How an approved action ran. */
+  result: ReactNode;
+}) {
   const t = useMessages("decisions");
   const when = useRelativeTime();
   const directory = useDirectory(workspaceId);
@@ -127,6 +143,7 @@ function Outcome({ workspaceId, item }: { workspaceId: string; item: DecisionIte
       )}
       {resolution?.precedentId != null && <p className="decision-note">{t("outcome.precedent")}</p>}
       {resolution?.wikiPageId != null && <p className="decision-note">{t("outcome.wiki")}</p>}
+      {result}
     </Group>
   );
 }
