@@ -462,14 +462,30 @@
   .work-issue__state {
     width: auto;
     max-width: 12rem;
+    font-size: var(--vr-text-md);
+  }
+
+  /* The issue that isn't here: one sentence on the sheet, then the way back as a row. */
+  .work-issue__missing {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: 0 4px var(--vr-space-5);
+  }
+
+  .work-issue__lead {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
   }
 
   /* The description is text on the sheet, at reading width, between the identity and the groups. */
   .work-issue__description {
     margin: var(--vr-space-6) 4px 0;
     max-width: 38rem;
-    font-size: 0.9375rem;
-    line-height: 1.5rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
   }
 
   .work-issue__quiet,
@@ -489,6 +505,7 @@
     background-color: transparent;
     box-shadow: none;
     color: var(--vr-fg);
+    font-size: var(--vr-text-md);
     text-align: end;
     justify-content: flex-end;
   }
@@ -551,8 +568,8 @@
     align-items: baseline;
     gap: var(--vr-space-2);
     margin: var(--vr-space-3) 4px 0;
-    font-size: 0.8125rem;
-    line-height: 1.25rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     color: var(--vr-fg-subtle);
   }
 
@@ -569,7 +586,7 @@
   .work-log__who time {
     flex: none;
     color: var(--vr-fg-subtle);
-    font-size: 0.8125rem;
+    font-size: var(--vr-text-md);
   }
 
   .work-log__comment {
@@ -589,14 +606,14 @@
     align-items: baseline;
     gap: var(--vr-space-2);
     margin: 0;
-    font-size: 0.8125rem;
-    line-height: 1.25rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     font-weight: var(--vr-weight-medium);
   }
 
   .work-log__text {
-    font-size: 0.9375rem;
-    line-height: 1.5rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
     overflow-wrap: anywhere;
   }
 
@@ -610,7 +627,7 @@
     padding: 10px 15px;
     border-radius: 18px 18px 6px 18px;
     background-color: var(--vr-bg-sunken);
-    line-height: 1.375rem;
+    line-height: var(--vr-text-md-lh);
   }
 
   /* The comment box: one raised field with the send button inside it, as in a conversation. */
@@ -628,9 +645,9 @@
     border-radius: 20px;
     background-color: transparent;
     box-shadow: none;
-    font-size: 0.9375rem;
-    line-height: 1.5rem;
-    resize: vertical;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
+    resize: none;
   }
 
   .work-composer__send {
@@ -2203,8 +2220,8 @@
     margin: 0;
     padding-inline-start: var(--vr-space-6);
     color: var(--vr-fg-muted);
-    font-size: 0.8125rem;
-    line-height: 1.25rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     font-weight: var(--vr-weight-regular);
   }
 

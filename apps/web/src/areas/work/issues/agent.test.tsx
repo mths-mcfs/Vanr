@@ -38,7 +38,8 @@ describe("an issue's agent", () => {
     await app.user.click(screen.getByRole("button", { name: "Hand to Scout" }));
     const session = await screen.findByRole("region", { name: "Agent session" });
     expect(await within(session).findByText("Working")).toBeDefined();
-    expect(within(session).getByText(/Asked · .* · spent \$0\.02/)).toBeDefined();
+    expect(within(session).getByText("Asked")).toBeDefined();
+    expect(within(session).getByText(/spent \$0\.02/)).toBeDefined();
     expect(within(session).getByText("Reading the issue and its criteria.")).toBeDefined();
     const activity = screen.getByRole("region", { name: "Activity" });
     expect(await within(activity).findByText(/Ana Beatriz Souza delegated it to Scout/)).toBeDefined();
@@ -87,7 +88,6 @@ describe("related issues and criteria", () => {
       within(related).getByRole("combobox", { name: "Blocked by…" }),
       "#2 Draft the release notes",
     );
-    await app.user.click(within(related).getByRole("button", { name: "Add" }));
     await within(related).findByRole("link", { name: /#2 Draft the release notes/ });
     const activity = screen.getByRole("region", { name: "Activity" });
     expect(await within(activity).findAllByText(/marked it blocked by a private issue/)).toHaveLength(1);
@@ -108,7 +108,6 @@ describe("related issues and criteria", () => {
       within(related).getByRole("combobox", { name: "Blocked by…" }),
       "#2 Draft the release notes",
     );
-    await app.user.click(within(related).getByRole("button", { name: "Add" }));
     expect(await within(related).findByRole("link", { name: /#2 Draft the release notes/ })).toBeDefined();
     await app.user.click(within(related).getByRole("button", { name: "#2 no longer blocks it" }));
     await waitFor(() =>
@@ -204,7 +203,7 @@ describe("related issues and criteria", () => {
     await waitFor(() => expect(app.server.work.issues[0]?.triage?.state).toBe("accepted"));
     expect(app.server.work.issues[0]?.priority).toBe("medium");
     expect(app.server.work.issues[0]?.labels).toEqual([]);
-    expect(app.server.work.issues[0]?.delegate).toEqual({ type: "agent", id: "agt_ledger" });
+    expect(app.server.work.issues[0]?.delegate).toEqual({ type: "agent", id: "agt_scout" });
     expect(await screen.findByText(/Ana Beatriz Souza accepted the triage/)).toBeDefined();
     expect(screen.queryByRole("region", { name: "Triage" }) === null).toBe(true);
   });

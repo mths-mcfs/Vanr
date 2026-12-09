@@ -9,7 +9,6 @@ import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority, Sector } from "@vanr/contract";
 import {
   Button,
-  EmptyState,
   Group,
   IdentityRow,
   Input,
@@ -61,19 +60,20 @@ export function IssueScreen() {
   return <IssueView key={`${workspaceId}/${issueSeq}`} workspaceId={workspaceId} issueSeq={issueSeq} />;
 }
 
+/** No issue at this number for this person: what that means, in one sentence, and the way back. */
 function Missing({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("work");
+  const shell = useMessages("shell");
   return (
-    <Screen width="narrow">
-      <EmptyState
-        title={t("issue.missing.title")}
-        description={t("issue.missing.body")}
-        action={
-          <AppLink className="app-link" route="issues" params={{ workspaceId }}>
-            {t("issue.back")}
-          </AppLink>
-        }
-      />
+    <Screen width="narrow" className="work-issue">
+      <h1 className="vr-visually-hidden">{shell("route.issue")}</h1>
+      <div className="work-issue__missing">
+        <p className="work-issue__lead">{t("issue.missing.title")}</p>
+        <p className="work-issue__quiet">{t("issue.missing.body")}</p>
+      </div>
+      <Group>
+        <Row title={t("issue.back")} link={<AppLink route="issues" params={{ workspaceId }} />} />
+      </Group>
     </Screen>
   );
 }

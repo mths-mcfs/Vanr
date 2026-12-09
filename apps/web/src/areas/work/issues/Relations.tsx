@@ -43,7 +43,6 @@ export function Relations({
   const t = useMessages("work");
   const outcome = useOutcome();
   const [creating, setCreating] = useState(false);
-  const [blocker, setBlocker] = useState("");
   const all = useApiQuery("listIssues", { workspaceId }, { enabled: !isClosed(issue.status) });
   const refreshes = () => [
     { method: "getIssueBySeq" as const, args: { workspaceId, issueSeq: String(issue.number) } },
@@ -136,10 +135,13 @@ export function Relations({
         <GroupActions className="work-relations__actions">
           {candidates.length > 0 && (
             <span className="work-relations__add">
+              {/* Picking an issue adds it: the picker empties again for the next one. */}
               <Select
-                size="sm"
-                value={blocker}
-                onValueChange={setBlocker}
+                value=""
+                disabled={block.isPending}
+                onValueChange={(issueId) =>
+                  issueId !== "" && block.mutate({ workspaceId, issueId: issue.id, body: { issueId } })
+                }
                 aria-label={t("relations.addBlocker")}
                 placeholder={t("relations.addBlocker")}
               >
@@ -149,19 +151,6 @@ export function Relations({
                   </SelectItem>
                 ))}
               </Select>
-              <Button
-                variant="quiet"
-                disabled={blocker === ""}
-                loading={block.isPending}
-                onClick={() =>
-                  block.mutate(
-                    { workspaceId, issueId: issue.id, body: { issueId: blocker } },
-                    { onSuccess: () => setBlocker("") },
-                  )
-                }
-              >
-                {t("form.add")}
-              </Button>
             </span>
           )}
           <Button variant="quiet" icon={<Plus size={14} />} onClick={() => setCreating(true)}>

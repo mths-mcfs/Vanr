@@ -170,12 +170,11 @@ export function AgentPart({
           detail={standing}
           trailing={
             delegate !== null ? (
-              <Button size="sm" variant="quiet" disabled={busy} onClick={() => onPatch({ delegate: null })}>
+              <Button variant="quiet" disabled={busy} onClick={() => onPatch({ delegate: null })}>
                 {t("issue.takeBack")}
               </Button>
             ) : handable ? (
               <Button
-                size="sm"
                 variant="primary"
                 loading={ask.isPending}
                 onClick={() =>
@@ -269,7 +268,7 @@ function stateTone(state: IssueSessionState) {
 }
 
 /** One session as rows: its agent and state, what started it and what it spent, then what it did. */
-function SessionRows({ session, actors }: { session: IssueSession; actors: Actors }) {
+function SessionRows({ issue, session, actors }: { issue: Issue; session: IssueSession; actors: Actors }) {
   const t = useMessages("work");
   const { locale } = useLocale();
   const ago = useRelativeTime();
@@ -285,10 +284,13 @@ function SessionRows({ session, actors }: { session: IssueSession; actors: Actor
   return (
     <>
       <Row
-        title={actors.name({ type: "agent", id: session.agentId })}
-        detail={[t(`session.trigger.${session.trigger}`), ago(session.lastActivityAt), spent]
-          .filter((part) => part !== null)
-          .join(" · ")}
+        // The agent part names the agent working now; an older session of another one says whose it was.
+        title={
+          session.agentId === issue.delegate?.id
+            ? t(`session.trigger.${session.trigger}`)
+            : `${actors.name({ type: "agent", id: session.agentId })} · ${t(`session.trigger.${session.trigger}`)}`
+        }
+        detail={[ago(session.lastActivityAt), spent].filter((part) => part !== null).join(" · ")}
         value={t(`session.state.${session.state}`)}
         valueTone={stateTone(session.state)}
       />
@@ -355,7 +357,7 @@ function Sessions({ workspaceId, issue, actors }: { workspaceId: string; issue: 
           {latest === undefined ? (
             <Row kind="property" className="work-issue__quiet" title={t("session.none")} />
           ) : (
-            <SessionRows session={latest} actors={actors} />
+            <SessionRows issue={issue} session={latest} actors={actors} />
           )}
           {earlier.length > 0 && (
             <Row
@@ -366,7 +368,9 @@ function Sessions({ workspaceId, issue, actors }: { workspaceId: string; issue: 
             />
           )}
           {older &&
-            earlier.map((session) => <SessionRows key={session.id} session={session} actors={actors} />)}
+            earlier.map((session) => (
+              <SessionRows key={session.id} issue={issue} session={session} actors={actors} />
+            ))}
         </Group>
       )}
     </section>
