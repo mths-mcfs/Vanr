@@ -20,8 +20,11 @@
 //   read-only SQL query, K0). Any other action on them, a reply included, is K3 and refused.
 // - mutate_workspace writes a wiki page, a precedent, an issue or a row of a Base the sector may write, inside the
 //   motor's transaction; other targets fail.
+// - The runner (runner-port.ts): `business_ci` checks (`validate.run`) and the staged writes of a `connector_action`
+//   on `runner:<runnerId>`, on a folder granted to the sector, run by the sector itself with no agent (G11).
 // The effect policy narrows the gate with the same connection: its tool's class, an `approval` tool asks a person,
-// and a destination is only one the sector holds a credential for.
+// and a destination is only one the sector holds a credential for. A runner write is K2, always asks a person, and
+// reaches only a folder the sector holds a live `runner_folder` grant of, on a runner it holds a live grant of.
 import type { ActorRef, EffectClass, MemoryKind, SectorBudgetPort, SectorGrantMode } from "@vanr/contract";
 import { effectiveFilter } from "@vanr/engine/bases/view";
 import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
@@ -29,6 +32,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import type { GateCall } from "@vanr/engine/effects";
 import { DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
+import { RUNNER_WRITE_ACTION, runnerOfService } from "@vanr/engine/process-spec";
 import type { PropDef } from "@vanr/engine/props";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
@@ -62,6 +66,7 @@ import {
 import { redactToolOutput } from "../integrations/tools";
 import { createIssueTx } from "../issues";
 import { createIssueBody } from "../routes/issues";
+import { authorizeSectorPrincipal } from "../runners/sector-scope";
 import { BusinessCIReviewCache, REVIEWER_MODEL } from "../runtime/reviewer";
 import { type SectorRow, sectorCredentials, sectorIn, sectorStopped } from "../sectors";
 import { wikiTxWriter } from "../wiki-official";
@@ -80,6 +85,7 @@ import {
   type StepResult,
   type WorkspaceMutationPort,
 } from "./motor";
+import { runnerPort } from "./runner-port";
 import type { Tx } from "./service";
 import { factsOf } from "./simulate";
 
@@ -208,9 +214,14 @@ async function sectorResourceAction(
 
 const sectorQueryInput = z.object({ sql: z.string().min(1).max(20_000) }).strict();
 
+/** The folder a runner write's input names, when it names one. */
+const folderOf = (input: Record<string, unknown>) => (typeof input.folder === "string" ? input.folder : null);
+
 export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
   return {
     async classify({ workspaceId, sectorId, service, action }): Promise<EffectClass | null> {
+      // A write on a person's machine: reversible until the promote, outside the workspace after it.
+      if (runnerOfService(service)) return action === RUNNER_WRITE_ACTION ? "K2" : "K3";
       const resource = sectorResourceOf(service);
       if (resource) return sectorResourceClass(resource, action);
       const picked = await sectorConnection(getDeps().db, { workspaceId, sectorId }, service);
@@ -220,6 +231,13 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
       return tool.access === "read" ? "K0" : "K2";
     },
     async destinationAllowed({ workspaceId, sectorId, service, input }) {
+      const runnerId = runnerOfService(service);
+      const folder = folderOf(input);
+      if (runnerId) {
+        if (!folder) return false;
+        const db = getDeps().db;
+        return (await authorizeSectorPrincipal(db, { workspaceId, sectorId, runnerId, folder })).ok;
+      }
       const resource = sectorResourceOf(service);
       if (resource?.kind === "mail")
         return sectorMailDestinationAllowed(getDeps().db, { workspaceId, sectorId }, resource.id, input);
@@ -230,6 +248,8 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
       if (tool.startsWith("workspace.")) return null;
       const parts = splitTool(tool);
       if (!parts) return null;
+      // A person reads the runner's diff before any staged file reaches the folder.
+      if (runnerOfService(parts.service)) return "ask";
       const resource = sectorResourceOf(parts.service);
       if (resource?.kind === "data_source") return null;
       if (resource) {
@@ -862,6 +882,7 @@ export function processExecutors(
       debate: debatePort(getDeps, budget),
       connector: connectorPort(getDeps),
       mutate: mutationPort(getDeps),
+      runner: runnerPort(getDeps),
     },
     effects: processEffectPolicy(getDeps),
   };

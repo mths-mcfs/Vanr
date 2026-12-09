@@ -819,7 +819,12 @@ export function stagingPromoteOp(
   return staging.promote({ signal: ctx.signal, ...(keyed ? { key: keyed.key } : {}) });
 }
 
-/** A keyed retry whose first run got as far as removing the staging finds it gone: then it is discarded. */
+/**
+ * A keyed retry whose first run got as far as removing the staging finds it gone: then it is discarded. A discard
+ * removes only the staging's own folder in the runner's home and never touches the work folder, so it does not
+ * need the staging's folder to still be one the principal may use: a sector whose folder grant was revoked, or
+ * whose server-side cleanup scope opens no folder, still drops what it staged.
+ */
 export function stagingDiscardOp(
   ctx: OpContext,
   args: { stagingId: string },
@@ -829,7 +834,7 @@ export function stagingDiscardOp(
   ctx.access.requireActive();
   let staging: StagingWorkspace;
   try {
-    staging = openStaging(ctx, home, args.stagingId);
+    staging = StagingWorkspace.open(join(stagingsOf(home, needAgent(ctx)), args.stagingId));
   } catch (err) {
     if (keyed?.resumed && err instanceof RunnerError && err.code === "not_found") return { discarded: true };
     throw err;

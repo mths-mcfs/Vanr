@@ -1,0 +1,541 @@
+// The runner port's mapping (a check's answer to a Business CI outcome, the staged write a step asks for, the pin a
+// person approves) and the motor's use of it on PGlite with a scripted runner: checks block or wait for a person,
+// and a staged write is promoted once on a yes, discarded on a no, a cancel, a refusal or a conflict, and replayed
+// under its key after an answer that never came back, without writing twice.
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import type { SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
+import { type OpenDb, openDb, schema } from "@vanr/engine/db";
+import { newId, sha256Hex } from "@vanr/engine/ids";
+import type { ProcessStep } from "@vanr/engine/process-spec";
+import type { StagingPromoteResult, ValidateRunResult } from "@vanr/engine/runner-protocol";
+import { and, eq } from "drizzle-orm";
+import type { AppDeps, WorkspaceMember } from "../context";
+import { resolveDecision } from "../decisions/service";
+import { createWorkspace } from "../members";
+import { wikiTxWriter } from "../wiki-official";
+import { ProcessMotor } from "./motor";
+import {
+  type CheckRun,
+  checkFindings,
+  checkRunOf,
+  pinOf,
+  type RunnerPort,
+  RunnerPortError,
+  type StagingPin,
+  samePin,
+  stagedMismatch,
+  stagedWriteOf,
+} from "./runner-port";
+import { processAccess, publishProcess } from "./service";
+
+const { processes, processRuns, processRunSteps, decisionItems, effectKeys } = schema;
+
+const result = (over: Partial<ValidateRunResult> = {}): ValidateRunResult => ({
+  outcome: "passed",
+  started: true,
+  exitCode: 0,
+  signal: null,
+  stdout: "",
+  stderr: "",
+  outputTruncated: false,
+  assertions: [],
+  snapshot: { sha256: "0", files: 0, bytes: 0, intact: true, excluded: 0 },
+  durationMs: 1,
+  ...over,
+});
+
+describe("mapping", () => {
+  test("only a check that started and finished passes or fails; anything else can't answer", () => {
+    expect(checkRunOf("unit", result())).toMatchObject({ outcome: "passed", exitCode: 0 });
+    expect(
+      checkRunOf(
+        "unit",
+        result({
+          outcome: "failed",
+          exitCode: 2,
+          stderr: `${"x".repeat(1_000)}boom`,
+          assertions: [
+            { kind: "exit_code", passed: false },
+            { kind: "stdout_includes", passed: true },
+          ],
+        }),
+      ),
+    ).toMatchObject({ outcome: "failed", exitCode: 2, failedAssertions: ["exit_code"] });
+    const failed = checkRunOf("unit", result({ outcome: "failed", stderr: `${"x".repeat(1_000)}boom` }));
+    expect(failed.outcome === "failed" && failed.output.length).toBeLessThanOrEqual(401);
+    for (const r of [
+      result({ outcome: "failed", started: false, exitCode: null }),
+      result({ outcome: "timed_out", exitCode: null }),
+      result({ outcome: "canceled", exitCode: null }),
+    ])
+      expect(checkRunOf("unit", r).outcome).toBe("unavailable");
+  });
+
+  test("a failed check blocks, one that can't run is a gap, a pass says nothing", () => {
+    const runs: CheckRun[] = [
+      { name: "a", outcome: "passed", exitCode: 0, durationMs: 1 },
+      {
+        name: "b",
+        outcome: "failed",
+        exitCode: 1,
+        failedAssertions: ["exit_code"],
+        output: "nope",
+        durationMs: 1,
+      },
+      { name: "c", outcome: "unavailable", reason: "the runner is offline" },
+    ];
+    expect(checkFindings(runs)).toEqual([
+      {
+        outcome: "blocked",
+        message: 'Check "b" failed: exit code 1; assertion exit_code failed; output: nope',
+        policyId: null,
+        ruleId: null,
+        check: "b",
+      },
+      {
+        outcome: "gap_evidence",
+        message: 'Check "c" could not run: the runner is offline',
+        policyId: null,
+        ruleId: null,
+        check: "c",
+      },
+    ]);
+  });
+
+  test("a runner step's write is read strictly; any other service is no runner step", () => {
+    const step = (config: Record<string, unknown>) =>
+      ({ id: "w", title: "W", kind: "connector_action", config: { effect: "K2", ...config } }) as Extract<
+        ProcessStep,
+        { kind: "connector_action" }
+      >;
+    expect(stagedWriteOf(step({ service: "slack", action: "post" }))).toBeNull();
+    expect(stagedWriteOf(step({ service: "runner:rnr_1", action: "exec", input: {} }))).toMatchObject({
+      ok: false,
+    });
+    expect(stagedWriteOf(step({ service: "runner:rnr_1", action: "write_files", input: {} }))).toMatchObject({
+      ok: false,
+    });
+    const files = [{ path: "a.txt", content: "x" }];
+    expect(
+      stagedWriteOf(
+        step({ service: "runner:rnr_1", action: "write_files", input: { folder: "/srv", files } }),
+      ),
+    ).toEqual({ ok: true, write: { runnerId: "rnr_1", folder: "/srv", files } });
+  });
+
+  test("the runner must stage exactly the step's files with their content", () => {
+    const write = {
+      runnerId: "r",
+      folder: "/srv",
+      files: [
+        { path: "a.txt", content: "a" },
+        { path: "gone.txt", content: null },
+      ],
+    };
+    const entry = (path: string, staged: string | null) => ({
+      path,
+      change: staged === null ? ("deleted" as const) : ("added" as const),
+      baseSha256: null,
+      stagedSha256: staged === null ? null : sha256Hex(staged),
+      size: 0,
+    });
+    expect(stagedMismatch(write, [entry("a.txt", "a"), entry("gone.txt", null)])).toBeNull();
+    expect(stagedMismatch(write, [entry("a.txt", "A")])).toContain("other content");
+    expect(stagedMismatch(write, [entry("b.txt", "a")])).toContain("does not write");
+    expect(stagedMismatch(write, [entry("gone.txt", "back")])).toContain("other content");
+  });
+
+  test("a pin read back from jsonb, keys reordered, is the same pin; any changed file or diff is not", () => {
+    const pin: StagingPin = {
+      runnerId: "r",
+      folder: "/srv",
+      stagingId: "staging-abcdef",
+      diffSha256: "a".repeat(64),
+      manifest: [{ path: "a.txt", change: "added", baseSha256: null, stagedSha256: "b".repeat(64), size: 1 }],
+    };
+    // Keys in another order, as jsonb gives them back.
+    const reordered = JSON.parse(
+      JSON.stringify({
+        staging: {
+          manifest: pin.manifest.map((m) => ({
+            size: m.size,
+            stagedSha256: m.stagedSha256,
+            path: m.path,
+            change: m.change,
+            baseSha256: m.baseSha256,
+          })),
+          stagingId: pin.stagingId,
+          folder: pin.folder,
+          diffSha256: pin.diffSha256,
+          runnerId: pin.runnerId,
+        },
+      }),
+    );
+    const back = pinOf(reordered);
+    if (!back) throw new Error("no pin");
+    expect(samePin(back, pin)).toBe(true);
+    expect(samePin({ ...pin, diffSha256: "c".repeat(64) }, pin)).toBe(false);
+    const other = { ...pin.manifest[0], stagedSha256: "d".repeat(64) } as StagingPin["manifest"][number];
+    expect(samePin({ ...pin, manifest: [other] }, pin)).toBe(false);
+    expect(pinOf({ staging: { ...pin, stagingId: "../../etc" } })).toBeNull();
+  });
+});
+
+// ---- the motor with a scripted runner ----
+
+let opened: OpenDb;
+let deps: AppDeps;
+let ws = "";
+const sector = "sec_dev";
+const ana = { id: "u_ana", name: "Ana" };
+let me: WorkspaceMember;
+let motor: ProcessMotor;
+
+const status = (sectorId: string): SectorBudgetStatus => ({
+  sectorId,
+  limitUsd: 10,
+  paused: false,
+  period: "2026-12",
+  remainingUsd: 10,
+  reservedUsd: 0,
+  spentUsd: 0,
+});
+const budget: SectorBudgetPort = {
+  status: async ({ sectorId }) => status(sectorId),
+  check: async ({ sectorId }) => ({ ok: true, status: status(sectorId) }),
+};
+
+/** A runner in memory: the folder's files, its stagings, its keyed promote answers, and what it was asked. */
+const runner = {
+  disk: new Map<string, string>(),
+  stagings: new Map<string, Map<string, string | null>>(),
+  ledger: new Map<string, { stagingId: string; result: StagingPromoteResult }>(),
+  calls: [] as string[],
+  applied: 0,
+  /** The next promote's fate: run and answer, run but lose the answer, refuse before it reaches, or conflict. */
+  promoteAs: "ok" as "ok" | "lost" | "refused" | "conflict",
+};
+let seq = 0;
+
+const port: RunnerPort = {
+  async check(_where, check) {
+    runner.calls.push(`check:${check.argv[0]}`);
+    const argv0 = check.argv[0];
+    if (argv0 === "offline")
+      return { name: check.name, outcome: "unavailable", reason: "the runner is offline" };
+    return checkRunOf(
+      check.name,
+      argv0 === "fail" ? result({ outcome: "failed", exitCode: 1, stderr: "lint: 2 errors" }) : result(),
+    );
+  },
+  async stage(_where, write, key) {
+    runner.calls.push(`stage:${key}`);
+    const stagingId = `staging-${String(++seq).padStart(6, "0")}`;
+    runner.stagings.set(stagingId, new Map(write.files.map((f) => [f.path, f.content])));
+    return port.diff(_where, {
+      runnerId: write.runnerId,
+      folder: write.folder,
+      stagingId,
+      diffSha256: "",
+      manifest: [],
+    });
+  },
+  async diff(_where, pin) {
+    const files = runner.stagings.get(pin.stagingId);
+    if (!files) throw new RunnerPortError("runner.not_found", "No staging there", true);
+    const diff = [...files].map(([p, c]) => `+++ ${p}\n+${c}`).join("\n");
+    return {
+      pin: {
+        ...pin,
+        diffSha256: sha256Hex(diff),
+        manifest: [...files].map(([path, c]) => ({
+          path,
+          change: c === null ? "deleted" : "added",
+          baseSha256: null,
+          stagedSha256: c === null ? null : sha256Hex(c),
+          size: c?.length ?? 0,
+        })),
+      },
+      diff,
+      truncated: false,
+    };
+  },
+  async promote(_where, pin, key) {
+    runner.calls.push(`promote:${key}`);
+    const kept = runner.ledger.get(key);
+    if (kept) {
+      if (kept.stagingId !== pin.stagingId)
+        throw new RunnerPortError("runner.bad_request", "Key reused", true);
+      return kept.result;
+    }
+    const fate = runner.promoteAs;
+    runner.promoteAs = "ok";
+    if (fate === "refused") throw new RunnerPortError("runner.no_folder_grant", "The runner refuses", false);
+    if (fate === "conflict")
+      return {
+        status: "conflicted",
+        promoted: [],
+        rolledBack: [],
+        conflicts: [{ path: "a.txt", phase: "preflight", reason: "modified", message: "a.txt changed" }],
+      };
+    for (const [p, c] of runner.stagings.get(pin.stagingId) ?? []) {
+      if (c === null) runner.disk.delete(p);
+      else runner.disk.set(p, c);
+    }
+    runner.applied += 1;
+    const res: StagingPromoteResult = {
+      status: "promoted",
+      promoted: [...(runner.stagings.get(pin.stagingId)?.keys() ?? [])],
+      rolledBack: [],
+      conflicts: [],
+    };
+    runner.ledger.set(key, { stagingId: pin.stagingId, result: res });
+    if (fate === "lost")
+      throw new RunnerPortError("runner.timeout", "The runner did not answer in time", true);
+    return res;
+  },
+  async discard(_where, pin) {
+    runner.calls.push(`discard:${pin.stagingId}`);
+    runner.stagings.delete(pin.stagingId);
+  },
+};
+
+beforeAll(async () => {
+  opened = await openDb({ kind: "pglite", dataDir: null });
+  const { db } = opened;
+  await db.insert(schema.users).values({ ...ana, email: "ana@runner-port.test" });
+  ws = (await createWorkspace(db, { name: "Dev", context: "", user: ana })).workspaceId;
+  await db.insert(schema.sectors).values({ id: sector, workspaceId: ws, name: "Dev", slug: "dev" });
+  me = { workspaceId: ws, userId: ana.id, role: "owner", handle: "ana" };
+  await db.insert(schema.knowledgePages).values({
+    id: "pg_ship",
+    workspaceId: ws,
+    slug: "ship-policy",
+    title: "Ship policy",
+    docKind: "policy",
+    docStatus: "official",
+    sectorId: sector,
+    updatedBy: { type: "person", id: ana.id } as never,
+    policySpec: {
+      version: 1,
+      rules: [
+        {
+          kind: "compare",
+          id: "cap",
+          left: { fact: "amount" },
+          op: "<=",
+          right: { value: 100 },
+          message: "Up to 100",
+        },
+      ],
+    } as never,
+  });
+  deps = { db, now: () => new Date() } as unknown as AppDeps;
+});
+afterAll(() => opened.close());
+
+beforeEach(async () => {
+  runner.calls.length = 0;
+  runner.applied = 0;
+  runner.disk.clear();
+  runner.promoteAs = "ok";
+  motor = new ProcessMotor(() => deps, {
+    budget,
+    executors: { runner: port },
+    sweepEveryMs: 0,
+    stepsPerSector: 1,
+  });
+  await motor.start();
+});
+afterEach(() => motor.stop());
+
+async function run(steps: Record<string, unknown>[], caps?: Record<string, unknown>) {
+  const id = newId("prc");
+  const edges = steps.slice(1).map((s, i) => ({ from: steps[i]?.id as string, to: s.id as string }));
+  const spec = {
+    version: 1,
+    name: "P",
+    triggers: [{ kind: "manual" }],
+    entry: steps[0]?.id,
+    steps,
+    edges,
+    ...(caps ? { caps } : {}),
+  };
+  await deps.db
+    .insert(processes)
+    .values({ id, workspaceId: ws, sectorId: sector, name: "P", draftSpec: spec as never });
+  await publishProcess(deps.db, await processAccess(deps.db, me, id), {
+    by: ana.id,
+    note: null,
+    at: new Date(),
+  });
+  const go = await motor.launch({
+    workspaceId: ws,
+    processId: id,
+    input: { amount: 1 },
+    trigger: "manual",
+    startedBy: { type: "person", id: ana.id },
+  });
+  if (!go.ok) throw new Error(go.reason);
+  await motor.idle();
+  return go.run.id;
+}
+const runOf = async (id: string) =>
+  (await deps.db.select().from(processRuns).where(eq(processRuns.id, id)))[0];
+const stepOf = async (id: string, stepId: string) =>
+  (
+    await deps.db
+      .select()
+      .from(processRunSteps)
+      .where(and(eq(processRunSteps.runId, id), eq(processRunSteps.stepId, stepId)))
+  ).sort((a, b) => b.attempt - a.attempt)[0];
+const itemsOf = (id: string) =>
+  deps.db.select().from(decisionItems).where(eq(decisionItems.processRunId, id));
+async function decide(id: string, choice: "approve" | "reject") {
+  const [item] = await itemsOf(id);
+  if (!item) throw new Error("no item");
+  const noMemory = { writePrecedent: async (): Promise<never> => Promise.reject(new Error("none")) };
+  await resolveDecision(deps, { wiki: wikiTxWriter(deps), memory: noMemory }, me, item.id, {
+    outcome: "resolved",
+    choice,
+    note: null,
+  });
+  await motor.wake(id, "decision");
+  await motor.idle();
+}
+
+const ci = (argv0: string) => ({
+  id: "ci",
+  title: "Lint",
+  kind: "business_ci",
+  config: {
+    action: "Ship",
+    policyPageIds: ["pg_ship"],
+    checks: [{ name: "lint", runnerId: "rnr_1", folder: "/srv/app", argv: [argv0] }],
+  },
+});
+const done = { id: "done", title: "Done", kind: "deterministic_code", config: { source: '{"ok":true}' } };
+const write = {
+  id: "edit",
+  title: "Edit",
+  kind: "connector_action",
+  config: {
+    service: "runner:rnr_1",
+    action: "write_files",
+    effect: "K2",
+    input: { folder: "/srv/app", files: [{ path: "a.txt", content: "new" }] },
+  },
+};
+
+describe("business_ci checks in the motor", () => {
+  test("a pass goes on, a failure blocks with the check's words, one that can't run waits for a person", async () => {
+    const ok = await run([ci("pass"), done]);
+    expect((await runOf(ok))?.status).toBe("succeeded");
+    expect((await stepOf(ok, "ci"))?.output).toMatchObject({
+      outcome: "approved",
+      checks: [{ name: "lint", outcome: "passed" }],
+    });
+
+    const blocked = await run([ci("fail"), done]);
+    expect(await runOf(blocked)).toMatchObject({ status: "failed", errorCode: "business_ci.blocked" });
+    expect((await runOf(blocked))?.error).toContain(
+      'Check "lint" failed: exit code 1; output: lint: 2 errors',
+    );
+    expect(await itemsOf(blocked)).toEqual([]);
+
+    const gap = await run([ci("offline"), done]);
+    expect((await runOf(gap))?.status).toBe("waiting");
+    expect((await stepOf(gap, "ci"))?.output).toMatchObject({ outcome: "gap_evidence" });
+    const [item] = await itemsOf(gap);
+    expect(item).toMatchObject({ kind: "knowledge_gap" });
+    expect(JSON.stringify(item)).toContain("could not run: the runner is offline");
+    // A yes runs the checks again; one that still can't run fails the step instead of asking twice.
+    await decide(gap, "approve");
+    expect(await runOf(gap)).toMatchObject({ status: "failed", errorCode: "business_ci.gap_unresolved" });
+    expect(runner.calls.filter((c) => c === "check:offline")).toHaveLength(2);
+  });
+});
+
+describe("staged writes in the motor", () => {
+  test("a yes promotes once under process:<run>:<step> and drops what is left of the staging", async () => {
+    const id = await run([write]);
+    expect((await runOf(id))?.status).toBe("waiting");
+    const [item] = await itemsOf(id);
+    expect(item).toMatchObject({ kind: "process_ask" });
+    const preview = (item?.payload as { preview?: { diff?: string } } | undefined)?.preview;
+    expect(preview?.diff).toContain("+new");
+    expect(runner.disk.size).toBe(0);
+    await decide(id, "approve");
+    expect((await runOf(id))?.status).toBe("succeeded");
+    expect(runner.disk.get("a.txt")).toBe("new");
+    expect(runner.calls.filter((c) => c.startsWith("promote:"))).toEqual([`promote:process:${id}:edit`]);
+    expect(runner.calls.at(-1)).toMatch(/^discard:staging-/);
+  });
+
+  test("a no discards the staging and promotes nothing", async () => {
+    const id = await run([write]);
+    await decide(id, "reject");
+    expect(await runOf(id)).toMatchObject({ status: "failed", errorCode: "process.effect_rejected" });
+    expect(runner.calls.some((c) => c.startsWith("promote:"))).toBe(false);
+    expect(runner.calls.filter((c) => c.startsWith("discard:"))).toHaveLength(1);
+    expect(runner.disk.size).toBe(0);
+  });
+
+  test("a cancel discards the staging and promotes nothing", async () => {
+    const id = await run([write]);
+    await motor.cancel({ id, workspaceId: ws }, { type: "person", id: ana.id });
+    await motor.idle();
+    expect((await runOf(id))?.status).toBe("canceled");
+    expect(runner.calls.filter((c) => c.startsWith("discard:"))).toHaveLength(1);
+    expect(runner.calls.some((c) => c.startsWith("promote:"))).toBe(false);
+    // The waiting step no longer names a staging: a later look at the ended run asks the runner nothing.
+    expect(pinOf((await stepOf(id, "edit"))?.output)).toBeNull();
+  });
+
+  test("a promote refused before it reached the runner releases the key and discards the staging", async () => {
+    const id = await run([write]);
+    runner.promoteAs = "refused";
+    await decide(id, "approve");
+    expect(await runOf(id)).toMatchObject({ status: "failed", errorCode: "runner.no_folder_grant" });
+    expect(
+      await deps.db
+        .select()
+        .from(effectKeys)
+        .where(eq(effectKeys.key, `process:${id}:edit`)),
+    ).toEqual([]);
+    expect(runner.calls.at(-1)).toMatch(/^discard:/);
+    expect(runner.applied).toBe(0);
+  });
+
+  test("a conflicted promote writes nothing, fails the step and discards the staging", async () => {
+    const id = await run([write]);
+    runner.promoteAs = "conflict";
+    await decide(id, "approve");
+    expect(await runOf(id)).toMatchObject({ status: "failed", errorCode: "process.staging_conflicted" });
+    expect((await runOf(id))?.error).toContain("a.txt changed");
+    expect(runner.calls.at(-1)).toMatch(/^discard:/);
+    expect(runner.applied).toBe(0);
+  });
+
+  test("a promote whose answer was lost is asked again under the same key and never applied twice", async () => {
+    const id = await run([write], { maxAttempts: 2 });
+    runner.promoteAs = "lost";
+    await decide(id, "approve");
+    for (let i = 0; i < 200 && (await runOf(id))?.status !== "succeeded"; i++) {
+      await motor.idle();
+      await Bun.sleep(20);
+    }
+    expect((await runOf(id))?.status).toBe("succeeded");
+    const promotes = runner.calls.filter((c) => c.startsWith("promote:"));
+    expect(promotes).toEqual([`promote:process:${id}:edit`, `promote:process:${id}:edit`]);
+    expect(runner.applied).toBe(1);
+    // The second attempt took the claimed key's pin: it staged nothing new and asked no one again.
+    expect(runner.calls.filter((c) => c.startsWith("stage:"))).toHaveLength(1);
+    expect(await itemsOf(id)).toHaveLength(1);
+    const [key] = await deps.db
+      .select()
+      .from(effectKeys)
+      .where(eq(effectKeys.key, `process:${id}:edit`));
+    expect(key?.status).toBe("done");
+  });
+});

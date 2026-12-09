@@ -245,6 +245,8 @@ const SECTOR_REFUSED: Record<SectorScopeRefusal, string> = {
   paused: "This conversation's sector is paused; nothing was done until it resumes.",
   no_agent_grant: "You are not granted to work for this conversation's sector; nothing was done.",
   no_runner_grant: "This runner is not granted to this conversation's sector; nothing was done.",
+  runner_gone: "This runner was revoked or removed; nothing was done.",
+  no_folder_grant: "This folder is not granted to this conversation's sector; nothing was done.",
   too_many_grants: "This sector has more runner grants than a request can carry; nothing was done.",
 };
 

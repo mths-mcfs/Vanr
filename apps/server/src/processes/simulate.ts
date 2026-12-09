@@ -16,6 +16,9 @@
 //   template can't loop or grow without bound.
 // - Effects as the gate sees them: the server classifies a connector call (the stricter of its class and the spec's
 //   wins), the sector's allowlist decides its destination, and the approval card shows tool, destination and input.
+//   A staged write on a runner folder (`runner:<runnerId>`) always goes to a person, as in a live run.
+// - A `business_ci` step's runner checks don't run in a dry run: its output lists them as simulated, and only its
+//   policies decide its outcome. A live run runs them; a failed one blocks and one that can't run is a gap.
 //
 // `simulateProcess` is pure: it takes the spec, the input and the policies' rules as data and returns what each step
 // would do and the writes the run would make (`wouldDo`), each with the effect gate's decision. It holds no
@@ -36,7 +39,7 @@ import {
   RiskTracker,
   type RunRisk,
 } from "@vanr/engine/effects";
-import type { ProcessSpec, ProcessStep } from "@vanr/engine/process-spec";
+import { type ProcessSpec, type ProcessStep, runnerOfService } from "@vanr/engine/process-spec";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 
 // ---- The walk ----
@@ -873,7 +876,17 @@ function simulateStep(
     case "business_ci": {
       const calls = gatedEffects(sim.spec, step.id).map((s) => effectCall(s, contextFor(s)));
       const verdict = businessCiVerdict(step, ctx, sim.policies ?? [], risk, calls, { dry: true });
-      return { outcome: verdict.outcome, findings: verdict.findings };
+      const checks = (step.config.checks ?? []).map((c) => ({
+        name: c.name,
+        runnerId: c.runnerId,
+        folder: c.folder,
+        simulated: true,
+      }));
+      return {
+        outcome: verdict.outcome,
+        findings: verdict.findings,
+        ...(checks.length > 0 ? { checks } : {}),
+      };
     }
     case "debate_check":
       return { simulated: true, outcome: "approved" };
@@ -887,8 +900,11 @@ function simulateStep(
     case "mutate_workspace": {
       let call = effectCall(step, contextFor(step));
       const scoped = (sim.toolPolicies ?? []).filter((p) => appliesToTool(p, call.tool));
-      // A restricted tool policy isn't evaluated in a dry run: the call goes to a person instead.
-      let ask = scoped.some((p) => p.restricted);
+      // A restricted tool policy isn't evaluated in a dry run: the call goes to a person instead. So does a staged
+      // write on a runner: a person reads its diff first.
+      let ask =
+        scoped.some((p) => p.restricted) ||
+        (step.kind === "connector_action" && runnerOfService(step.config.service) !== null);
       const visible = scoped.filter((p) => !p.restricted);
       if (visible.length > 0) {
         const v = policyVerdict({

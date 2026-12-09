@@ -4,13 +4,17 @@ import {
   applyDocEditToSpec,
   applyFlowEditToSpec,
   type FlowGraph,
+  MAX_RUNNER_WRITE_FILES,
   type ProcessSpec,
   type ProcessSpecIssueCode,
+  RUNNER_WRITE_ACTION,
+  runnerOfService,
   specToCodeStub,
   specToDocOutline,
   specToFlowGraph,
   validateProcessSpec,
 } from "./process-spec";
+import { opArgs, VALIDATE_RUN_MAX_SECONDS } from "./runner-protocol";
 
 const video: ProcessSpec = {
   version: 1,
@@ -524,5 +528,100 @@ describe("process spec views", () => {
     const { spec, issues } = applyCodeEditToSpec(discount, specToCodeStub(cyclic));
     expect(spec).toEqual(cyclic);
     expect(issues.map((i) => i.code)).toEqual(["cycle"]);
+  });
+});
+
+describe("runner checks and staged writes", () => {
+  const check = {
+    name: "lint",
+    runnerId: "rnr_1",
+    folder: "/srv/app",
+    argv: ["bun", "run", "lint"],
+    assertions: [{ kind: "exit_code", equals: 0 }],
+    timeoutSeconds: 120,
+  };
+  const withCi = (config: Record<string, unknown>) =>
+    discount.steps.map((s) => (s.id === "ci" ? { ...s, config: { ...s.config, ...config } } : s));
+  const write = (config: Record<string, unknown>) => ({
+    ...discount,
+    steps: [
+      ...discount.steps,
+      {
+        id: "edit",
+        kind: "connector_action",
+        title: "Edit the price file",
+        config: { effect: "K2", ...config },
+      },
+    ],
+    edges: [...discount.edges, { from: "apply", to: "edit" }],
+  });
+  const files = [{ path: "prices.json", content: "{}" }];
+
+  test("a business_ci step takes up to ten checks shaped like validate.run's arguments", () => {
+    expect(codes({ ...discount, steps: withCi({ checks: [check] }) })).toEqual([]);
+    expect(codes({ ...discount, steps: withCi({ checks: [] }) })).toEqual([]);
+    // Every accepted check is a valid validate.run request for its folder.
+    const parsed = validateProcessSpec({ ...discount, steps: withCi({ checks: [check] }) });
+    const ci = parsed.ok ? parsed.spec.steps.find((s) => s.kind === "business_ci") : null;
+    const c = ci?.kind === "business_ci" ? ci.config.checks?.[0] : undefined;
+    if (!c) throw new Error("no check");
+    const args = { argv: c.argv, path: c.folder, assertions: c.assertions, timeoutSeconds: c.timeoutSeconds };
+    expect(opArgs["validate.run"].safeParse(args).success).toBe(true);
+  });
+
+  test("a check out of validate.run's bounds or shape is a schema issue", () => {
+    for (const bad of [
+      { ...check, argv: [] },
+      { ...check, argv: [""] },
+      { ...check, timeoutSeconds: VALIDATE_RUN_MAX_SECONDS + 1 },
+      { ...check, timeoutSeconds: 0 },
+      { ...check, folder: "" },
+      { ...check, name: " " },
+      { ...check, runnerId: "" },
+      { ...check, assertions: [{ kind: "exit_code", equals: 1.5 }] },
+      { ...check, assertions: [{ kind: "network_used" }] },
+      { ...check, shell: "bash" },
+      { argv: ["true"] },
+    ])
+      expect([...new Set(codes({ ...discount, steps: withCi({ checks: [bad] }) }))]).toEqual(["schema"]);
+    const many = Array.from({ length: 11 }, (_, i) => ({ ...check, name: `c${i}` }));
+    expect(codes({ ...discount, steps: withCi({ checks: many }) })).toEqual(["schema"]);
+  });
+
+  test("a runner service names its runner; any other service is none", () => {
+    expect(runnerOfService("runner:rnr_1")).toBe("rnr_1");
+    for (const service of ["runner:", "runner:a/b", "runners:rnr_1", "gmail", "mail:mc_1", "runner:rnr 1"])
+      expect(runnerOfService(service)).toBeNull();
+  });
+
+  test("a runner step writes files in one folder with `write_files`, nothing else", () => {
+    const ok = { service: "runner:rnr_1", action: RUNNER_WRITE_ACTION, input: { folder: "/srv/app", files } };
+    expect(codes(write(ok))).toEqual([]);
+    expect(
+      codes(write({ ...ok, input: { folder: "/srv/app", files: [{ path: "old.txt", content: null }] } })),
+    ).toEqual([]);
+    for (const bad of [
+      { ...ok, action: "exec" },
+      { ...ok, input: undefined },
+      { ...ok, input: { files } },
+      { ...ok, input: { folder: "/srv/app", files: [] } },
+      { ...ok, input: { folder: "/srv/app", files: [{ path: "", content: "x" }] } },
+      { ...ok, input: { folder: "/srv/app", files: [{ path: "a", content: 1 }] } },
+      { ...ok, input: { folder: "/srv/app", files: [...files, ...files] } },
+      { ...ok, input: { folder: "/srv/app", files, command: "rm -rf /" } },
+      {
+        ...ok,
+        input: {
+          folder: "/srv/app",
+          files: Array.from({ length: MAX_RUNNER_WRITE_FILES + 1 }, (_, i) => ({
+            path: `f${i}`,
+            content: "",
+          })),
+        },
+      },
+    ])
+      expect([...new Set(codes(write(bad)))]).toEqual(["schema"]);
+    // Another service keeps its free-form input.
+    expect(codes(write({ service: "shop", action: "exec", input: { anything: 1 } }))).toEqual([]);
   });
 });

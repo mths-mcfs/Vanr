@@ -2,13 +2,17 @@
 // the test plays the runner, reading the `request` frames and answering through the hub.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
+import { openDb, schema } from "@vanr/engine/db";
 import {
   INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
+  SECTOR_PRINCIPAL_FEATURE,
   SECTOR_SCOPE_FEATURE,
   STAGING_OVERLAY_FEATURE,
   VALIDATE_RUN_FEATURE,
 } from "@vanr/engine/runner-protocol";
+import { eq } from "drizzle-orm";
+import { createWorkspace } from "../members";
 import {
   defaultDeadlineMs,
   RunnerCallError,
@@ -18,7 +22,7 @@ import {
   TERMINAL_INPUT_BURST,
   TERMINAL_LEASE_MS,
 } from "./hub";
-import type { AuthorizedSectorScope } from "./sector-scope";
+import { type AuthorizedSectorScope, authorizeSectorPrincipal, runnerFolderResource } from "./sector-scope";
 
 let hub = new RunnerHub();
 const sockets = new Map<string, RunnerSocket>();
@@ -971,4 +975,156 @@ describe("sector scope and capabilities over wire v2", () => {
       r.ws.close();
     }
   });
+});
+
+// The sector itself on the runner (G11): no agent on the frame, only validations and stagings, only to a runner that
+// says it takes them, and only with a scope `authorizeSectorPrincipal` made from the sector's live grants.
+describe("the sector itself, with no agent", () => {
+  const ALL = [SECTOR_SCOPE_FEATURE, SECTOR_PRINCIPAL_FEATURE, VALIDATE_RUN_FEATURE, STAGING_OVERLAY_FEATURE];
+  const frame = { workspaceId: "w1", sectorId: "sec_a", secretAllowlist: [], folders: ["/srv/app"] };
+  const self = (runnerId: string) => ({ frame, agentId: null, runnerId }) as unknown as AuthorizedSectorScope;
+  const lia = { id: "a1", handle: "lia" };
+  const promote = { stagingId: "staging-abcdef" };
+
+  test("a runner that doesn't take the sector without an agent gets none of its requests", async () => {
+    const r = await runner("scoped-only", [
+      SECTOR_SCOPE_FEATURE,
+      VALIDATE_RUN_FEATURE,
+      STAGING_OVERLAY_FEATURE,
+    ]);
+    try {
+      const out = await failure(
+        hub.call("scoped-only", "staging.promote", promote, { sector: self("scoped-only") }),
+      );
+      expect(out.code).toBe("not_allowed");
+      await Bun.sleep(20);
+      expect(r.frames).toEqual([]);
+    } finally {
+      r.ws.close();
+    }
+  });
+
+  test("it goes out with no agent, the scope and the key; any other op, an agent or another runner never goes", async () => {
+    const r = await runner("self-runner", ALL);
+    try {
+      const call = hub.call("self-runner", "staging.promote", promote, {
+        sector: self("self-runner"),
+        idempotencyKey: "process:prun_1:write",
+      });
+      const [request] = await r.until(1);
+      expect(request).toMatchObject({
+        op: "staging.promote",
+        agent: null,
+        scope: frame,
+        idempotencyKey: "process:prun_1:write",
+        args: promote,
+      });
+      hub.onResult(socketOf("self-runner"), {
+        id: request?.id as string,
+        ok: true,
+        data: { status: "promoted" },
+      });
+      expect(await call).toEqual({ status: "promoted" });
+      const refused = [
+        hub.call("self-runner", "exec", { command: "ls" }, { sector: self("self-runner") }),
+        hub.call("self-runner", "read", { path: "a.txt" }, { sector: self("self-runner") }),
+        hub.call("self-runner", "staging.promote", promote, { agent: lia, sector: self("self-runner") }),
+        hub.call("self-runner", "staging.promote", promote, { sector: self("other-runner") }),
+      ];
+      for (const out of await Promise.all(refused.map(failure))) expect(out.code).toBe("bad_request");
+      await Bun.sleep(20);
+      expect(r.frames).toHaveLength(1);
+    } finally {
+      r.ws.close();
+    }
+  });
+
+  test("dispatch follows the live grants: revoked, paused or archived, the next call has no scope to go with", async () => {
+    const opened = await openDb({ kind: "pglite", dataDir: null });
+    const r = await runner("granted-runner", ALL);
+    try {
+      const { db } = opened;
+      await db.insert(schema.users).values({ id: "u1", name: "Ana", email: "u1@hub.test" });
+      const { workspaceId } = await createWorkspace(db, {
+        name: "W",
+        context: "",
+        user: { id: "u1", name: "Ana" },
+      });
+      await db.insert(schema.runners).values({
+        id: "granted-runner",
+        workspaceId,
+        name: "Box",
+        tokenHash: "h",
+        storeKey: "k",
+        pairedByUserId: "u1",
+      });
+      const grantOf = async (sectorId: string, kind: "runner" | "runner_folder", resourceId: string) => {
+        const id = `sgr_${kind}_${sectorId}`;
+        await db
+          .insert(schema.sectorGrants)
+          .values({ id, workspaceId, sectorId, resourceKind: kind, resourceId, mode: "use" });
+        return id;
+      };
+      const sectorOf = async (id: string) => {
+        await db.insert(schema.sectors).values({ id, workspaceId, name: id, slug: id });
+        return {
+          runner: await grantOf(id, "runner", "granted-runner"),
+          folder: await grantOf(id, "runner_folder", runnerFolderResource("granted-runner", "/srv/app")),
+        };
+      };
+      const authorize = (sectorId: string) =>
+        authorizeSectorPrincipal(db, {
+          workspaceId,
+          sectorId,
+          runnerId: "granted-runner",
+          folder: "/srv/app",
+        });
+      const validate = async (sectorId: string) => {
+        const res = await authorize(sectorId);
+        if (!res.ok) return res.reason;
+        const call = hub.call(
+          "granted-runner",
+          "validate.run",
+          { argv: ["true"], path: "/srv/app" },
+          { sector: res.scope },
+        );
+        const frames = await r.until(r.frames.length + 1);
+        const request = frames.at(-1);
+        expect(request).toMatchObject({
+          op: "validate.run",
+          agent: null,
+          scope: { sectorId, folders: ["/srv/app"] },
+        });
+        hub.onResult(socketOf("granted-runner"), {
+          id: request?.id as string,
+          ok: true,
+          data: { outcome: "passed" },
+        });
+        return (await call) as unknown;
+      };
+      const revoke = (id: string) =>
+        db.update(schema.sectorGrants).set({ revokedAt: new Date() }).where(eq(schema.sectorGrants.id, id));
+      // No agent is granted to any sector here: the sector's own runner and folder grants are all it takes.
+      const a = await sectorOf("sec_live_a");
+      expect(await validate("sec_live_a")).toEqual({ outcome: "passed" });
+      await revoke(a.folder);
+      expect(await validate("sec_live_a")).toBe("no_folder_grant");
+      const b = await sectorOf("sec_live_b");
+      await revoke(b.runner);
+      expect(await validate("sec_live_b")).toBe("no_runner_grant");
+      await sectorOf("sec_live_c");
+      await db.update(schema.sectors).set({ status: "paused" }).where(eq(schema.sectors.id, "sec_live_c"));
+      expect(await validate("sec_live_c")).toBe("paused");
+      await sectorOf("sec_live_d");
+      await db
+        .update(schema.sectors)
+        .set({ archivedAt: new Date() })
+        .where(eq(schema.sectors.id, "sec_live_d"));
+      expect(await validate("sec_live_d")).toBe("archived");
+      expect(r.frames).toHaveLength(1);
+    } finally {
+      r.ws.close();
+      await opened.close();
+    }
+  }, 30_000);
 });

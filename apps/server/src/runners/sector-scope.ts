@@ -9,12 +9,13 @@ import { and, type Column, eq, inArray, isNull } from "drizzle-orm";
 declare const checked: unique symbol;
 
 /**
- * A sector scope the server checked, for one agent on one runner. `RunnerHub.call` takes no other, and refuses it
- * for another agent or runner; only `authorizeSectorScope` makes one (and `removalSectorScope`, which opens nothing).
+ * A sector scope the server checked, for one agent on one runner, or for the sector itself (`agentId: null`, no
+ * agent on the request). `RunnerHub.call` takes no other, and refuses it for another agent or runner; only
+ * `authorizeSectorScope` and `authorizeSectorPrincipal` make one (and `removalSectorScope`, which opens nothing).
  */
 export interface AuthorizedSectorScope {
   readonly frame: SectorScope;
-  readonly agentId: string;
+  readonly agentId: string | null;
   readonly runnerId: string;
   readonly [checked]: true;
 }
@@ -25,6 +26,8 @@ export type SectorScopeRefusal =
   | "paused"
   | "no_agent_grant"
   | "no_runner_grant"
+  | "runner_gone"
+  | "no_folder_grant"
   | "too_many_grants";
 
 /** A `runner_folder` grant names the runner and one of its folders, as the person allowed it there. */
@@ -36,9 +39,46 @@ export const runnerFolderResource = (runnerId: string, path: string) => `${runne
  * Its folders are its live `use`/`write` `runner_folder` grants on this runner, and its secrets the ones its
  * policy's `secretAllowlist` names (none when the list is missing). A sector past the wire's caps gets no scope.
  */
-export async function authorizeSectorScope(
+export function authorizeSectorScope(
   db: Db,
   input: { workspaceId: string; sectorId: string; agentId: string; runnerId: string },
+): Promise<{ ok: true; scope: AuthorizedSectorScope } | { ok: false; reason: SectorScopeRefusal }> {
+  return authorize(db, input);
+}
+
+/**
+ * The sector itself may work on the runner, with no agent (a process's `validate.run` and stagings, G11): the same
+ * checks as `authorizeSectorScope` without the agent grant, and the runner must still be one of the workspace's
+ * (neither revoked nor removed). With `folder`, that folder must be one of the sector's live `runner_folder` grants
+ * on the runner. Read again before every call: a revoked grant, a paused or archived sector refuses the next one.
+ */
+export async function authorizeSectorPrincipal(
+  db: Db,
+  input: { workspaceId: string; sectorId: string; runnerId: string; folder?: string },
+): Promise<{ ok: true; scope: AuthorizedSectorScope } | { ok: false; reason: SectorScopeRefusal }> {
+  const { runners } = schema;
+  const [runner] = await db
+    .select({ id: runners.id })
+    .from(runners)
+    .where(
+      and(
+        eq(runners.id, input.runnerId),
+        eq(runners.workspaceId, input.workspaceId),
+        isNull(runners.revokedAt),
+        isNull(runners.removedAt),
+      ),
+    );
+  const res = await authorize(db, { ...input, agentId: null });
+  if (!res.ok) return res;
+  if (!runner) return { ok: false, reason: "runner_gone" };
+  if (input.folder !== undefined && !res.scope.frame.folders.includes(input.folder))
+    return { ok: false, reason: "no_folder_grant" };
+  return res;
+}
+
+async function authorize(
+  db: Db,
+  input: { workspaceId: string; sectorId: string; agentId: string | null; runnerId: string },
 ): Promise<{ ok: true; scope: AuthorizedSectorScope } | { ok: false; reason: SectorScopeRefusal }> {
   const { sectors, sectorGrants } = schema;
   const [sector] = await db
@@ -60,7 +100,7 @@ export async function authorizeSectorScope(
         isNull(sectorGrants.revokedAt),
       ),
     );
-  if (!grants.some((g) => g.kind === "agent" && g.resourceId === input.agentId))
+  if (input.agentId !== null && !grants.some((g) => g.kind === "agent" && g.resourceId === input.agentId))
     return { ok: false, reason: "no_agent_grant" };
   if (!grants.some((g) => g.kind === "runner" && g.resourceId === input.runnerId))
     return { ok: false, reason: "no_runner_grant" };
@@ -99,13 +139,14 @@ export async function sectorPolicyOf(db: Db, workspaceId: string, sectorId: stri
 }
 
 /**
- * A scope that can only take a secret out of the sector's vault on the runner: no folder and no secret to open. It
- * skips the pause and grant checks of `authorizeSectorScope` on purpose, so a paused sector, or one whose grants
- * were revoked, can still have a secret deleted; the sector must still exist in the workspace.
+ * A scope that can only take something out of the sector's partition on the runner (a secret from its vault, or,
+ * with `agentId: null`, a staging the sector made): no folder and no secret to open. It skips the pause and grant
+ * checks of `authorizeSectorScope` on purpose, so a paused sector, or one whose grants were revoked, can still
+ * have a secret deleted or a staging discarded; the sector must still exist in the workspace.
  */
 export async function removalSectorScope(
   db: Db,
-  input: { workspaceId: string; sectorId: string; agentId: string; runnerId: string },
+  input: { workspaceId: string; sectorId: string; agentId: string | null; runnerId: string },
 ): Promise<AuthorizedSectorScope | null> {
   const { sectors } = schema;
   const [sector] = await db

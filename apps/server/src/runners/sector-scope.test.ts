@@ -5,7 +5,12 @@ import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { MAX_SECTOR_FOLDERS, MAX_SECTOR_SECRETS } from "@vanr/engine/runner-protocol";
 import { eq } from "drizzle-orm";
 import { createWorkspace } from "../members";
-import { authorizeSectorScope, runnerFolderResource } from "./sector-scope";
+import {
+  authorizeSectorPrincipal,
+  authorizeSectorScope,
+  removalSectorScope,
+  runnerFolderResource,
+} from "./sector-scope";
 
 let opened: OpenDb;
 let workspaceId = "";
@@ -133,4 +138,97 @@ test("a sector past the wire's caps gets no scope instead of a frame the runner 
   for (let i = 0; i <= MAX_SECTOR_FOLDERS; i++)
     await grant(wide, "runner_folder", runnerFolderResource("rnr_1", `/srv/f${i}`));
   expect(await check(wide)).toEqual({ ok: false, reason: "too_many_grants" });
+});
+
+// ---- the sector itself, with no agent (G11) ----
+
+async function runnerRow(id: string, more: Record<string, unknown> = {}) {
+  await opened.db.insert(schema.runners).values({
+    id,
+    workspaceId,
+    name: id,
+    tokenHash: `hash_${id}`,
+    storeKey: "k",
+    pairedByUserId: "u1",
+    ...more,
+  });
+}
+const self = (sectorId: string, over: { runnerId?: string; folder?: string; ws?: string } = {}) =>
+  authorizeSectorPrincipal(opened.db, {
+    workspaceId: over.ws ?? workspaceId,
+    sectorId,
+    runnerId: over.runnerId ?? "rnr_self",
+    ...(over.folder !== undefined ? { folder: over.folder } : {}),
+  });
+
+test("the sector itself needs no agent grant: its runner and folder grants make its scope", async () => {
+  await runnerRow("rnr_self");
+  const id = await sector({ secretAllowlist: ["API"] });
+  await grant(id, "runner", "rnr_self");
+  await grant(id, "runner_folder", runnerFolderResource("rnr_self", "/srv/app"));
+  expect(await self(id, { folder: "/srv/app" })).toEqual({
+    ok: true,
+    scope: {
+      frame: { workspaceId, sectorId: id, secretAllowlist: ["API"], folders: ["/srv/app"] },
+      agentId: null,
+      runnerId: "rnr_self",
+    } as never,
+  });
+  // A folder it holds no live grant of is refused, and so is a read grant of one.
+  await grant(id, "runner_folder", runnerFolderResource("rnr_self", "/srv/ro"), "read");
+  for (const folder of ["/srv/other", "/srv/ro", "/srv/app/sub"])
+    expect(await self(id, { folder })).toEqual({ ok: false, reason: "no_folder_grant" });
+});
+
+test("the sector itself is refused once paused, archived, or a grant of its runner or folder is revoked", async () => {
+  await runnerRow("rnr_live");
+  const setup = async (more: Record<string, unknown> = {}) => {
+    const id = await sector({}, more);
+    const runner = await grant(id, "runner", "rnr_live");
+    const folder = await grant(id, "runner_folder", runnerFolderResource("rnr_live", "/srv/app"));
+    return { id, runner, folder };
+  };
+  const revoke = (grantId: string) =>
+    opened.db
+      .update(schema.sectorGrants)
+      .set({ revokedAt: new Date() })
+      .where(eq(schema.sectorGrants.id, grantId));
+  const at = { runnerId: "rnr_live", folder: "/srv/app" };
+  const a = await setup();
+  expect((await self(a.id, at)).ok).toBe(true);
+  await opened.db.update(schema.sectors).set({ status: "paused" }).where(eq(schema.sectors.id, a.id));
+  expect(await self(a.id, at)).toEqual({ ok: false, reason: "paused" });
+  const b = await setup({ archivedAt: new Date() });
+  expect(await self(b.id, at)).toEqual({ ok: false, reason: "archived" });
+  const c = await setup();
+  await revoke(c.folder);
+  expect(await self(c.id, at)).toEqual({ ok: false, reason: "no_folder_grant" });
+  const d = await setup();
+  await revoke(d.runner);
+  expect(await self(d.id, at)).toEqual({ ok: false, reason: "no_runner_grant" });
+  expect(await self((await setup()).id, { ...at, ws: otherWorkspace })).toEqual({
+    ok: false,
+    reason: "not_found",
+  });
+});
+
+test("the sector itself gets no scope on a runner revoked, removed or of another workspace", async () => {
+  await runnerRow("rnr_revoked", { revokedAt: new Date() });
+  await runnerRow("rnr_removed", { removedAt: new Date() });
+  const id = await sector();
+  for (const runnerId of ["rnr_revoked", "rnr_removed", "rnr_unknown"]) {
+    await grant(id, "runner", runnerId);
+    expect(await self(id, { runnerId })).toEqual({ ok: false, reason: "runner_gone" });
+  }
+});
+
+test("a cleanup scope for the sector itself opens nothing and survives a paused sector", async () => {
+  const id = await sector({ secretAllowlist: ["API"] }, { status: "paused" });
+  expect(
+    await removalSectorScope(opened.db, { workspaceId, sectorId: id, agentId: null, runnerId: "rnr_x" }),
+  ).toEqual({
+    frame: { workspaceId, sectorId: id, secretAllowlist: [], folders: [] },
+    agentId: null,
+    runnerId: "rnr_x",
+  } as never);
 });

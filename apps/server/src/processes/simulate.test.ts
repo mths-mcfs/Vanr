@@ -833,3 +833,61 @@ describe("the approval card and the server's class (A19, A21)", () => {
     expect(effectCall(step("gmail", "list", "K0"), { serverEffect: "K0" }).effect).toBe("K0");
   });
 });
+
+describe("runner checks and staged writes in a dry run", () => {
+  const spec = valid({
+    version: 1,
+    name: "Ship",
+    triggers: [{ kind: "manual" }],
+    entry: "ci",
+    steps: [
+      {
+        id: "ci",
+        title: "Lint",
+        kind: "business_ci",
+        config: {
+          action: "Ship",
+          policyPageIds: ["pg_cap"],
+          checks: [{ name: "lint", runnerId: "rnr_1", folder: "/srv/app", argv: ["bun", "run", "lint"] }],
+        },
+      },
+      {
+        id: "edit",
+        title: "Edit",
+        kind: "connector_action",
+        config: {
+          service: "runner:rnr_1",
+          action: "write_files",
+          effect: "K2",
+          input: { folder: "/srv/app", files: [{ path: "a.txt", content: "x" }] },
+        },
+      },
+    ],
+    edges: [{ from: "ci", to: "edit" }],
+  });
+
+  test("checks are listed as simulated and the policies decide; a staged write always asks a person", () => {
+    const sim = simulateProcess({
+      spec,
+      input: { amount: 1 },
+      policies: [policy],
+      allowedServices: ["runner:rnr_1"],
+    });
+    expect(sim.status).toBe("succeeded");
+    expect(sim.steps[0]?.output).toMatchObject({
+      outcome: "approved",
+      checks: [{ name: "lint", runnerId: "rnr_1", folder: "/srv/app", simulated: true }],
+    });
+    expect(sim.wouldDo).toEqual([
+      { tool: "runner:rnr_1.write_files", title: "Edit", effect: "K2", decision: "ask" },
+    ]);
+    // Not granted the runner, a staged write still only asks (no outside content in the run).
+    expect(simulateProcess({ spec, input: { amount: 1 }, policies: [policy] }).wouldDo[0]?.decision).toBe(
+      "ask",
+    );
+    // A run started by outside content can't stage on a runner the sector isn't granted.
+    const untrusted = simulateProcess({ spec, input: { amount: 1 }, policies: [policy], untrusted: true });
+    expect(untrusted.status).toBe("failed");
+    expect(untrusted.wouldDo.filter((w) => w.decision !== "deny")).toEqual([]);
+  });
+});

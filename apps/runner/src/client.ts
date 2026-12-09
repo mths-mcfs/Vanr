@@ -27,6 +27,8 @@ import {
   type RunnerError as RunnerErrorBody,
   type RunnerFrame,
   type RunnerOp,
+  SECTOR_PRINCIPAL_FEATURE,
+  SECTOR_PRINCIPAL_OPS,
   SECTOR_SCOPE_FEATURE,
   type ServerFrame,
   STAGING_OVERLAY_FEATURE,
@@ -35,7 +37,7 @@ import {
 } from "@vanr/engine/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
 import { z } from "zod";
-import { Access, type Principal, RunnerError, scopeKey } from "./access";
+import { Access, type Principal, RunnerError, scopeKey, sectorPrincipal } from "./access";
 import type { BrowserDriver } from "./browser";
 import { CdpBrowser, type CdpBrowserOptions, sentHook } from "./cdp";
 import { BROWSER_NO_SANDBOX_ENV, findChrome } from "./chrome";
@@ -130,6 +132,7 @@ const FEATURES = [
   JOB_DENY_FEATURE,
   CODE_EVAL_FEATURE,
   SECTOR_SCOPE_FEATURE,
+  SECTOR_PRINCIPAL_FEATURE,
   VALIDATE_RUN_FEATURE,
   STAGING_OVERLAY_FEATURE,
 ];
@@ -168,6 +171,8 @@ const SECTOR_OPS: ReadonlySet<string> = new Set<RunnerOp>([
   "staging.promote",
   "staging.discard",
 ]);
+/** The ops a sector runs as itself, with no agent on the request. */
+const SECTOR_SELF_OPS: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
 export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
   ...(hasBrowser ? [BROWSER_GUARD_FEATURE] : []),
@@ -696,17 +701,21 @@ export class RunnerClient {
     if (frame.idempotencyKey && !IDEMPOTENT.has(op))
       return this.fail(id, { code: "bad_request", message: `${op} takes no idempotency key` });
     // A sector request runs only as what the server authorized: an agent of this runner's workspace, in an op
-    // that keeps the sector's partition.
+    // that keeps the sector's partition, or the sector itself (no agent) in a validation or a staging.
     const { scope } = frame;
     if (scope) {
-      if (!frame.agent)
-        return this.fail(id, { code: "bad_request", message: "A sector request needs an agent" });
+      if (!frame.agent && !SECTOR_SELF_OPS.has(op))
+        return this.fail(id, { code: "bad_request", message: `A sector request for ${op} needs an agent` });
       if (!SECTOR_OPS.has(op))
         return this.fail(id, { code: "not_allowed", message: `${op} does not run for a sector yet` });
       if (scope.workspaceId !== this.config.workspaceId)
         return this.fail(id, { code: "not_allowed", message: "This environment is not in that workspace" });
     }
-    const principal: Principal | null = frame.agent && scope ? { ...frame.agent, scope } : frame.agent;
+    const principal: Principal | null = scope
+      ? frame.agent
+        ? { ...frame.agent, scope }
+        : sectorPrincipal(scope)
+      : frame.agent;
     const controller = new AbortController();
     this.inflight.set(id, controller);
     // The agent's secrets, for every frame this request sends.

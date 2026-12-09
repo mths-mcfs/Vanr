@@ -4,7 +4,7 @@
 // the caller may not see answers 404, like one that doesn't exist.
 import type { ProcessLaunchResult } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
@@ -423,5 +423,44 @@ export async function builderContext(db: Db, me: WorkspaceMember, sectorId: stri
     policies: policies.slice(0, 50),
     agents: granted,
     connectors: [...new Set(grants.map((g) => g.connector))],
+    runners: await sectorRunners(db, me.workspaceId, sectorId),
   };
+}
+
+/** The runners the sector holds a live `use`/`write` grant of, each with its live `runner_folder` grants there. */
+async function sectorRunners(db: Db, workspaceId: string, sectorId: string) {
+  const { sectorGrants, runners } = schema;
+  const grants = await db
+    .select({ kind: sectorGrants.resourceKind, resourceId: sectorGrants.resourceId })
+    .from(sectorGrants)
+    .where(
+      and(
+        eq(sectorGrants.workspaceId, workspaceId),
+        eq(sectorGrants.sectorId, sectorId),
+        inArray(sectorGrants.resourceKind, ["runner", "runner_folder"]),
+        inArray(sectorGrants.mode, ["use", "write"]),
+        isNull(sectorGrants.revokedAt),
+      ),
+    );
+  const ids = grants.filter((g) => g.kind === "runner").map((g) => g.resourceId);
+  if (ids.length === 0) return [];
+  const rows = await db
+    .select({ id: runners.id, name: runners.name })
+    .from(runners)
+    .where(
+      and(
+        eq(runners.workspaceId, workspaceId),
+        inArray(runners.id, ids),
+        isNull(runners.revokedAt),
+        isNull(runners.removedAt),
+      ),
+    )
+    .limit(20);
+  return rows.map((r) => ({
+    ...r,
+    folders: grants
+      .filter((g) => g.kind === "runner_folder" && g.resourceId.startsWith(`${r.id}:`))
+      .map((g) => g.resourceId.slice(r.id.length + 1))
+      .slice(0, 50),
+  }));
 }
