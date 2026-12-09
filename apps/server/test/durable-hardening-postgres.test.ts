@@ -29,7 +29,7 @@ import { HarnessError } from "../src/runtime/remote-harness";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
-import { swapPrincipal } from "./principal";
+import { reinstatePrincipal, swapPrincipal } from "./principal";
 import { seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -55,6 +55,36 @@ function makeDebateProvider(onCall: (agent: string, isSynthesis: boolean) => str
   return {
     kind: "fake" as const,
     stream: (req: ModelRequest) => (isDebate(req) ? scripted : fake).stream(req),
+  };
+}
+
+/**
+ * The fake provider, except that the agent `@handle` fails as a Codex agent with no runner did before the Principal
+ * always ran on the model (`runHarnessFor`): the same `HarnessError`, thrown on the model path, so the run ends
+ * `harness.no_environment` with its notice exactly as before.
+ */
+function noRunnerFor(
+  inner: ReturnType<typeof fakeProvider>,
+  handle: string,
+): ReturnType<typeof fakeProvider> {
+  return {
+    ...inner,
+    stream: (req) =>
+      req.system.includes(`(@${handle})`)
+        ? (noEnvironment() as ReturnType<typeof inner.stream>)
+        : inner.stream(req),
+  };
+}
+
+function noEnvironment(): AsyncIterable<never> {
+  return {
+    [Symbol.asyncIterator]() {
+      return {
+        async next(): Promise<IteratorResult<never>> {
+          throw new HarnessError("no_environment", "Codex is not available (no_environment)", "codex", null);
+        },
+      };
+    },
   };
 }
 
@@ -1960,7 +1990,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         server1 = await startTestServer({
           env: { DATABASE_URL: url },
           engine: "dbos",
-          modelProvider: fakeProvider(),
+          modelProvider: noRunnerFor(fakeProvider(), "r5pgcodexdraft"),
         });
         const s1 = server1;
         const ana = await signedIn(s1, "Ana", "ana@hard-r5.test");
@@ -1984,9 +2014,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           role: "support",
           instructions: "",
           model: "claude-haiku-5-5",
-          harnessKind: "codex",
-          harnessFallback: false,
-          environmentId: null,
           ownerUserId: ana.user.id,
           appearance: { color: "purple", eyes: "dot", adornment: "none" },
         });
@@ -2157,6 +2184,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         try {
           // 1. P2: Failed top-level `finish()` update after acknowledged reply commit.
           {
+            await reinstatePrincipal(origDb, pubBot.id);
             const createRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
               title: "PG R5 Acked Reply Failed Finish",
             });
@@ -2242,6 +2270,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
 
           // 2. P3: Lost-ACK committed failed private draft recovers `draft.created` once.
           {
+            await reinstatePrincipal(origDb, codexDraftBot.id);
             const { runId, triggerMessageId } = await triggerLostAckAllReadsDown({
               agent: codexDraftBot,
               isDraft: true,
@@ -2285,6 +2314,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
 
           // 3. P3: Failed reaction delete keeps 👀 retryable across Tick 2 AND boot `cleanupInterruptedRuns()`.
           {
+            await reinstatePrincipal(origDb, pubBot.id);
             const part3 = await triggerLostAckAllReadsDown({
               issueTitle: "PG R5 Reaction Delete Retry",
               agent: pubBot,
@@ -2333,6 +2363,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
 
           // 4. P3: Failed `effectsPending = false` mark after `message.posted` finishes on Tick 2 with ZERO duplicate `message.posted`.
           {
+            await reinstatePrincipal(origDb, pubBot.id);
             const part4 = await triggerLostAckAllReadsDown({
               issueTitle: "PG R5 EffectsPending Retry",
               agent: pubBot,
@@ -2408,14 +2439,16 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
       let streamHandler: ((req: ModelRequest) => AsyncIterable<unknown>) | null = null;
 
       try {
-        const fake = fakeProvider();
+        const fake = noRunnerFor(fakeProvider(), "r6pgcodexpub");
         server1 = await startTestServer({
           env: { DATABASE_URL: url },
           engine: "dbos",
           modelProvider: {
             kind: "fake",
             stream: (req) =>
-              (streamHandler ? streamHandler(req) : fake.stream(req)) as ReturnType<typeof fake.stream>,
+              (streamHandler && !req.system.includes("(@r6pgcodexpub)")
+                ? streamHandler(req)
+                : fake.stream(req)) as ReturnType<typeof fake.stream>,
           },
         });
         const s1 = server1;
@@ -2451,9 +2484,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           role: "support",
           instructions: "",
           model: "claude-haiku-5-5",
-          harnessKind: "codex",
-          harnessFallback: false,
-          environmentId: null,
           ownerUserId: ana.user.id,
           appearance: { color: "purple", eyes: "dot", adornment: "none" },
         });
@@ -2540,6 +2570,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
               }
               return typeof value === "function" ? value.bind(target) : value;
             };
+            await reinstatePrincipal(origDb, codexPubBot.id);
             s1.deps.db = new Proxy(origDb, {
               get(target, prop) {
                 if (prop === "transaction") {
@@ -2657,6 +2688,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
                 });
               })();
             let failedCancel = false;
+            await reinstatePrincipal(origDb, pubBot.id);
             s1.deps.db = new Proxy(origDb, {
               get(target, prop) {
                 const value = Reflect.get(target, prop, target);
@@ -2719,6 +2751,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
 
           // 2. Multi-turn private draft cancel with ZERO DB faults emits `draft.created` only once.
           {
+            await reinstatePrincipal(origDb, draftBot.id);
             let turnCount = 0;
             let t1Enter!: () => void;
             const t1Entered = new Promise<void>((r) => {
@@ -2791,6 +2824,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
 
           // 3. Turn-1 ordinary reply + Turn-2 HarnessError("offline") with rolled-back notice keeps `messageId: null`.
           {
+            await reinstatePrincipal(origDb, pubBot.id);
             let turnCount = 0;
             let t1Enter!: () => void;
             const t1Entered = new Promise<void>((r) => {
@@ -2889,6 +2923,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           // 4. Round 7 P2 on real PostgreSQL 18: overlapping tick() retry write rejecting while original
           //    `closeWaits()` / `ended()` finishes preserves explicit `canceled` outcome instead of `failed/internal`.
           {
+            await reinstatePrincipal(origDb, pubBot.id);
             const createR7 = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
               title: "PG R7 Overlapping Retry Cancel",
             });

@@ -1091,6 +1091,62 @@ describe("review round 2", () => {
     expect(pages[0]?.docKind).not.toBe("policy");
   });
 
+  test("S7: through the agent, a restricted page answers 404 to a requester who can't read it and takes a reader's edit", async () => {
+    const { workspaceId, ana, beto, caio } = await team();
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    const wiki = wikiApi(ana.browser);
+    const page = await wiki.createWikiPage(workspaceId, { title: "Payroll notes", body: "v1" });
+    await wiki.setWikiPageAccess(workspaceId, page.slug, {
+      kind: "private",
+      userIds: [beto.user.id],
+      agentIds: [agent.id],
+    });
+    const slug = (await wiki.listWikiPages(workspaceId)).find((p) => p.title === "Payroll notes")?.slug ?? "";
+    const before = await rowOf(workspaceId, slug);
+    const edit = (requester: Person) =>
+      db().transaction(async (tx) => {
+        const out = await wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          requesterUserId: requester.user.id,
+          pageId: before?.id ?? "",
+          version: before?.version,
+          title: "Payroll notes",
+          body: "v2",
+        });
+        return out.value;
+      });
+    await expect(edit(caio)).rejects.toMatchObject({ status: 404 });
+    expect(await edit(beto)).toMatchObject({ version: (before?.version ?? 0) + 1 });
+    expect((await rowOf(workspaceId, slug))?.body).toBe("v2");
+  });
+
+  test("S7: a requester outside the workspace gets no plain page and no body edit through the agent", async () => {
+    const { workspaceId, ana } = await team();
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    const stranger = await signedIn(server, "Uri", email("uri"));
+    const write = (pageId: string | null, version?: number) =>
+      db().transaction((tx) =>
+        wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          requesterUserId: stranger.user.id,
+          pageId,
+          ...(version !== undefined ? { version } : {}),
+          title: "Open notes",
+          body: "From outside",
+        }),
+      );
+    await expect(write(null)).rejects.toMatchObject({ status: 403 });
+    const open = await wikiApi(ana.browser).createWikiPage(workspaceId, {
+      title: "Open notes",
+      body: "Inside",
+    });
+    const row = await rowOf(workspaceId, open.slug);
+    await expect(write(row?.id ?? "", row?.version)).rejects.toMatchObject({ status: 403 });
+    expect((await rowOf(workspaceId, open.slug))?.body).toBe("Inside");
+  });
+
   test("setting an active watcher active again keeps its break: no new event", async () => {
     const { workspaceId, ana } = await team();
     const base = await basesApi(ana.browser).create(workspaceId, { title: "Empty" });

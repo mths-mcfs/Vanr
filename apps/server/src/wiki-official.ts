@@ -159,7 +159,7 @@ function requesterOf(requesterUserId: string | null): ActorRef {
     throw new HttpError(
       403,
       "wiki.requester",
-      "An agent changes a page's kind, sector or status only for the person who asked it",
+      "An agent writes a page, or changes its kind, sector or status, only for the person who asked it",
     );
   return { type: "person", id: requesterUserId };
 }
@@ -598,6 +598,16 @@ async function requireAgentWriter(tx: Tx, workspaceId: string, agentId: string, 
 }
 
 /**
+ * The person an agent's page write stands on (S7): someone asked it, and they are still a member of the workspace,
+ * whatever the write touches (a plain page, a body edit or document fields).
+ */
+async function requireRequester(tx: Tx, workspaceId: string, requesterUserId: string | null | undefined) {
+  const requester = requesterOf(requesterUserId ?? null);
+  await requireWriter(tx, workspaceId, requester);
+  return requester;
+}
+
+/**
  * The wiki's writer inside a caller's transaction (`WikiTxWriterPort`): the same checks as the routes (member,
  * reader, lock, sector, governor), and the version and `wiki.page_updated` written in `tx`. The search and the
  * live session go to `afterCommit`, which the caller runs once it committed. It runs no promotion check: the
@@ -622,8 +632,10 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
       if (input.pageId === null) {
         checkVersion({ ...version, title: input.title }, { title: "" });
         await requireWriter(tx, input.workspaceId, input.actor);
-        if (input.actor.type === "agent")
+        if (input.actor.type === "agent") {
           await requireAgentWriter(tx, input.workspaceId, input.actor.id, null);
+          await requireRequester(tx, input.workspaceId, input.requesterUserId);
+        }
         await checkDocChange(tx, input.workspaceId, null, doc, input.actor, input.requesterUserId ?? null);
         row = await insertPage(
           tx,
@@ -637,8 +649,8 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
         // neither does the person it writes for (a restricted page answers as missing).
         if (input.actor.type === "agent") {
           await requireAgentWriter(tx, input.workspaceId, input.actor.id, current);
-          if (input.requesterUserId)
-            await requireReader(tx, current, { type: "person", id: input.requesterUserId });
+          const requester = await requireRequester(tx, input.workspaceId, input.requesterUserId);
+          await requireReader(tx, current, requester);
         }
         checkVersion({ ...version, title: input.title }, current);
         const saved = await writeVersion(

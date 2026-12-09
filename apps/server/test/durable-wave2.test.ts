@@ -67,6 +67,36 @@ const {
   runs,
 } = schema;
 
+/**
+ * The fake provider, except that the agent `@handle` fails as a Codex agent with no runner did before the Principal
+ * always ran on the model (`runHarnessFor`): the same `HarnessError`, thrown on the model path, so the run ends
+ * `harness.no_environment` with its notice exactly as before.
+ */
+function noRunnerFor(
+  inner: ReturnType<typeof fakeProvider>,
+  handle: string,
+): ReturnType<typeof fakeProvider> {
+  return {
+    ...inner,
+    stream: (req) =>
+      req.system.includes(`(@${handle})`)
+        ? (noEnvironment() as ReturnType<typeof inner.stream>)
+        : inner.stream(req),
+  };
+}
+
+function noEnvironment(): AsyncIterable<never> {
+  return {
+    [Symbol.asyncIterator]() {
+      return {
+        async next(): Promise<IteratorResult<never>> {
+          throw new HarnessError("no_environment", "Codex is not available (no_environment)", "codex", null);
+        },
+      };
+    },
+  };
+}
+
 describe("Wave 2E live WebSocket resumable stream", () => {
   let server: RunningServer;
   let workspaceId: string;
@@ -1650,7 +1680,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     let codexBot: typeof agents.$inferSelect;
 
     beforeAll(async () => {
-      srv = await startTestServer({ modelProvider: fakeProvider() });
+      srv = await startTestServer({ modelProvider: noRunnerFor(fakeProvider(), "codexnoenv") });
       ana = await signedIn(srv, "Ana", "ana@r3-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 3 Regressions"));
       const b = await swapPrincipal(srv.deps.db, {
@@ -1672,9 +1702,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         role: "support",
         instructions: "",
         model: "claude-haiku-5-5",
-        harnessKind: "codex",
-        harnessFallback: false,
-        environmentId: null,
         ownerUserId: ana.user.id,
         appearance: { color: "purple", eyes: "dot", adornment: "none" },
       });
@@ -2469,7 +2496,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     let codexDraftBot: typeof agents.$inferSelect;
 
     beforeAll(async () => {
-      srv = await startTestServer({ modelProvider: fakeProvider() });
+      srv = await startTestServer({ modelProvider: noRunnerFor(fakeProvider(), "r5codexdraft") });
       ana = await signedIn(srv, "Ana", "ana@r5-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 5 Regressions"));
       const pb = await swapPrincipal(srv.deps.db, {
@@ -2491,9 +2518,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         role: "support",
         instructions: "",
         model: "claude-haiku-5-5",
-        harnessKind: "codex",
-        harnessFallback: false,
-        environmentId: null,
         ownerUserId: ana.user.id,
         appearance: { color: "purple", eyes: "dot", adornment: "none" },
       });
@@ -3148,12 +3172,14 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     let streamHandler: ((req: ModelRequest) => AsyncIterable<unknown>) | null = null;
 
     beforeAll(async () => {
-      const fake = fakeProvider();
+      const fake = noRunnerFor(fakeProvider(), "r6codexpub");
       srv = await startTestServer({
         modelProvider: {
           kind: "fake",
           stream: (req) =>
-            (streamHandler ? streamHandler(req) : fake.stream(req)) as ReturnType<typeof fake.stream>,
+            (streamHandler && !req.system.includes("(@r6codexpub)")
+              ? streamHandler(req)
+              : fake.stream(req)) as ReturnType<typeof fake.stream>,
         },
       });
       ana = await signedIn(srv, "Ana", "ana@r6-regressions.test");
@@ -3188,9 +3214,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         role: "support",
         instructions: "",
         model: "claude-haiku-5-5",
-        harnessKind: "codex",
-        harnessFallback: false,
-        environmentId: null,
         ownerUserId: ana.user.id,
         appearance: { color: "purple", eyes: "dot", adornment: "none" },
       });

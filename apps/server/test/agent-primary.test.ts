@@ -275,57 +275,65 @@ describe("the Principal Agent", () => {
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 
 describe("the Principal Agent's harness", () => {
-  test("is always the model, even with a personal-plan harness left on its row", async () => {
-    const server = await startTestServer();
-    try {
-      const ana = await signedIn(server, "Ana", email("ana"));
-      const { workspaceId } = await seedWorkspace(server, ana, "Harness");
-      const principal = await principalIn(server, workspaceId);
-      const onPlan = { ...principal, harnessKind: "claude_code" as const, harnessModel: "opus" };
-      expect(await runHarnessFor(server.deps, onPlan, ana.user.id)).toEqual({ kind: "model" });
-      expect(await runHarnessFor(server.deps, onPlan, null)).toEqual({ kind: "model" });
-      // The same row without the flag would look for a runner it doesn't have.
-      expect((await runHarnessFor(server.deps, { ...onPlan, isPrimary: false }, ana.user.id)).kind).toBe(
-        "unavailable",
-      );
-    } finally {
-      await server.stop();
-    }
-  });
+  test(
+    "is always the model, even with a personal-plan harness left on its row",
+    async () => {
+      const server = await startTestServer();
+      try {
+        const ana = await signedIn(server, "Ana", email("ana"));
+        const { workspaceId } = await seedWorkspace(server, ana, "Harness");
+        const principal = await principalIn(server, workspaceId);
+        const onPlan = { ...principal, harnessKind: "claude_code" as const, harnessModel: "opus" };
+        expect(await runHarnessFor(server.deps, onPlan, ana.user.id)).toEqual({ kind: "model" });
+        expect(await runHarnessFor(server.deps, onPlan, null)).toEqual({ kind: "model" });
+        // The same row without the flag would look for a runner it doesn't have.
+        expect((await runHarnessFor(server.deps, { ...onPlan, isPrimary: false }, ana.user.id)).kind).toBe(
+          "unavailable",
+        );
+      } finally {
+        await server.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe("a second active agent's violation", () => {
-  test("names the singleton index, which POST /agents maps to agent.singleton", async () => {
-    const server = await startTestServer();
-    try {
-      const ana = await signedIn(server, "Ana", email("ana"));
-      const { workspaceId } = await seedWorkspace(server, ana, "Singleton");
-      const err = await server.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "Second",
-          handle: `second${n}`,
-          role: "assistant",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          isPrimary: true,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .then(
-          () => null,
-          (e: unknown) => e,
-        );
-      expect([isUniqueViolation(err), pgConstraint(err)]).toEqual([true, "agents_workspace_singleton_uq"]);
-      // postgres.js names it `constraint_name`, under Drizzle's wrapper.
-      const wrapped = { cause: { code: "23505", constraint_name: "agents_workspace_singleton_uq" } };
-      expect(pgConstraint(wrapped)).toBe("agents_workspace_singleton_uq");
-    } finally {
-      await server.stop();
-    }
-  });
+  test(
+    "names the singleton index, which POST /agents maps to agent.singleton",
+    async () => {
+      const server = await startTestServer();
+      try {
+        const ana = await signedIn(server, "Ana", email("ana"));
+        const { workspaceId } = await seedWorkspace(server, ana, "Singleton");
+        const err = await server.deps.db
+          .insert(agents)
+          .values({
+            id: newId("agt"),
+            workspaceId,
+            name: "Second",
+            handle: `second${n}`,
+            role: "assistant",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            isPrimary: true,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          })
+          .then(
+            () => null,
+            (e: unknown) => e,
+          );
+        expect([isUniqueViolation(err), pgConstraint(err)]).toEqual([true, "agents_workspace_singleton_uq"]);
+        // postgres.js names it `constraint_name`, under Drizzle's wrapper.
+        const wrapped = { cause: { code: "23505", constraint_name: "agents_workspace_singleton_uq" } };
+        expect(pgConstraint(wrapped)).toBe("agents_workspace_singleton_uq");
+      } finally {
+        await server.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the Principal Agent on Postgres"), () => {
