@@ -1101,6 +1101,25 @@ describe("the Principal Agent's threads", () => {
     await waitFor(() => expect(link.getAttribute("data-working")).toBe("true"));
   });
 
+  test("a thread started elsewhere shows as soon as its first answer gives it a record", async () => {
+    const server = newServer();
+    seedPrincipalThread(server);
+    server.chat.threads = [];
+    await open("/agent", "usr_ana", server);
+    await screen.findByRole("textbox", { name: "Start a new thread" });
+    expect(await within(sidebar()).findByText("No threads yet. Start one with the + above.")).toBeDefined();
+    // A routine's thread: the agent answered, the server made its record and told the conversation.
+    server.chat.thread("msg_refund", "usr_ana", { venue: "dm" });
+    await act(async () => {
+      server.emit(
+        WS,
+        { type: "thread.info_changed", threadId: "msg_refund", channelId: "dm_scout", replyCount: 1 },
+        "dm_scout",
+      );
+    });
+    expect(await within(sidebar()).findByRole("link", { name: "Draft a refund process" })).toBeDefined();
+  });
+
   test("a thread address that is a dot segment is not followed", async () => {
     const app = await open("/dm/agent/agt_scout?thread=..");
     await screen.findByRole("textbox", { name: "Start a new thread" });

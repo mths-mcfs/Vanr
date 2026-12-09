@@ -1,9 +1,9 @@
-// Chat end to end, against the real server and its runtime with the fake model: a person messages an
-// agent and watches the reply stream in with the tool it used, opens what that tool returned, approves
-// an agent's post from the card in the conversation and withdraws the post from its receipt once it
-// went out, a private channel stays out of sight for someone who is not in it, and an agent's private
-// draft stays the asker's (its run too) until it is posted, while an edit doesn't run the agent again
-// and a deleted message leaves search.
+// Chat end to end, against the real server and its runtime with the fake model: a person starts a thread
+// with the Principal Agent and watches the reply stream in with the tool it used, opens what that tool
+// returned, approves an agent's post from the card in the conversation and withdraws the post from its
+// receipt once it went out, a private channel stays out of sight for someone who is not in it, and an
+// agent's private draft stays the asker's (its run too) until it is posted, while an edit doesn't run the
+// agent again and a deleted message leaves search.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
@@ -26,7 +26,7 @@ test.describe("chat", () => {
   // A run that streams slowly, and a post that waits out the send queue: more than the usual 30 s.
   test.setTimeout(120_000);
 
-  test("message an agent, watch the reply stream in, and open the result of the tool it used", async ({
+  test("start a thread with the Principal Agent, watch the reply stream in, and open the result of the tool it used", async ({
     page,
     t,
     seedUser,
@@ -39,17 +39,27 @@ test.describe("chat", () => {
     const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
 
     await signIn(owner);
+    // Its direct message is its own place: a start page whose first message opens a thread.
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
+    await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent$`));
     await expect(page.getByRole("heading", { name: "Kiln" })).toBeVisible();
-    const field = page.getByRole("textbox", { name: t("chat", "composer.hintDm") });
+    const field = page.getByRole("textbox", { name: t("chat", "principal.hint") });
     // Each piece stays longer than the second between two looks of an assertion, or the words below are missed.
     await field.fill('[[slow:1500]] note this [[tool:remember {"text":"Kiln B runs hot"}]]');
     await expect(page.getByText(t("chat", "composer.answering", { count: 1, agents: "Kiln" }))).toBeVisible();
     await field.press("Enter");
-    await expect(field).toHaveValue("");
+    await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent/[^/]+$`));
+    const thread = page.getByRole("region", { name: t("chat", "thread.label") });
+    await expect(thread.getByRole("textbox", { name: t("chat", "thread.hint") })).toHaveValue("");
+    // The thread lists in the sidebar from its first message on.
+    await expect(
+      page
+        .getByRole("region", { name: t("shell", "threads.title") })
+        .getByRole("link", { name: /note this/ }),
+    ).toBeVisible();
 
     // While it works: its row, its first words streaming, then (the row opened) the tool it called.
-    const run = page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) });
+    const run = thread.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) });
     await expect(run).toBeVisible({ timeout: 30_000 });
     // The words themselves, as they stream: not the note they turn into once the tool is called.
     await expect(run.getByTestId("run-text")).toContainText(/save to memory/i);
@@ -58,7 +68,7 @@ test.describe("chat", () => {
     await expect(steps.getByRole("button", { name: /remember/ })).toBeVisible({ timeout: 30_000 });
 
     // The answer takes the run's place and says what the tool did.
-    const log = page.getByRole("log", { name: t("chat", "history.label") });
+    const log = thread.getByRole("log", { name: t("chat", "thread.log") });
     const answer = log.getByRole("article").filter({ hasText: "Saved to memory: Kiln B runs hot" });
     await expect(answer).toBeVisible({ timeout: 30_000 });
     await expect(run).toHaveCount(0);
@@ -69,7 +79,7 @@ test.describe("chat", () => {
     await saved.getByRole("button", { name: /remember/ }).click();
     await expect(saved.getByRole("region", { name: t("chat", "step.output") })).not.toBeEmpty();
 
-    // From there, and from the top of the conversation, the panel has the whole run.
+    // From there, and from the top of the thread, the panel has the whole run.
     const panel = page.getByRole("dialog", { name: t("shell", "run.panel"), exact: true });
     await answer.getByRole("button", { name: t("chat", "run.details") }).click();
     await expect(panel.getByRole("button", { name: /remember/ })).toBeVisible();
@@ -97,11 +107,14 @@ test.describe("chat", () => {
     const { general } = await channelsOf(api, owner);
     const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
-    const field = page.getByRole("textbox", { name: t("chat", "composer.hintDm") });
+    // In a channel, where the conversation's own column is measured.
+    await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
+    const field = page.getByRole("textbox", {
+      name: t("chat", "composer.hintChannel", { channel: "general" }),
+    });
     const steps = ["done", "done", "in_progress", "pending"].map((status) => ({ text: "Fire it", status }));
     await field.fill(
-      `[[slow:1000]] ${"a line\n".repeat(16)} [[tool:update_plan ${JSON.stringify({ steps })}]] [[tool:remember ${JSON.stringify({ text: "hot ".repeat(45) })}]]`,
+      `@${agent.handle} [[slow:1000]] ${"a line\n".repeat(16)} [[tool:update_plan ${JSON.stringify({ steps })}]] [[tool:remember ${JSON.stringify({ text: "hot ".repeat(45) })}]]`,
     );
     await field.press("Enter");
     const run = page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) });

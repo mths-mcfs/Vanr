@@ -106,14 +106,14 @@ test.describe("the calendar", () => {
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
     const { id: agentId, handle } = await principalAgent(api, owner, { channelIds: [general] });
 
-    // A routine that answers in the direct conversation, every day late in the evening.
+    // A routine that answers in a thread of its own in the direct conversation, every day late in the evening.
     const made = await api.post(`${base}/routines`, {
       data: {
         name: "Evening note",
         agentId,
         prompt: "Write the bluebird note.",
         triggers: [{ kind: "schedule", rule: { freq: "daily", times: ["23:30"], timezone: "UTC" } }],
-        target: { kind: "dm" },
+        target: { kind: "conversation" },
         active: true,
       },
     });
@@ -121,7 +121,13 @@ test.describe("the calendar", () => {
     const routineId = ((await made.json()) as { id: string }).id;
     expect((await api.post(`${base}/routines/${routineId}/run`, { data: {} })).ok()).toBe(true);
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agentId}`);
+    // The thread lists among the Principal Agent's once the agent answers in it, and opens from there.
+    await page.goto(`/workspace/${owner.workspace.id}/agent`);
+    const thread = page
+      .getByRole("region", { name: t("shell", "threads.title") })
+      .getByRole("link", { name: /bluebird note/ });
+    await thread.click({ timeout: 60_000 });
+    await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent/[^/]+$`));
     // The agent's own answer, not the routine's prompt: only a message the agent wrote counts.
     await expect(
       page

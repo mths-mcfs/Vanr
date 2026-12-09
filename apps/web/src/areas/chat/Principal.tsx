@@ -267,9 +267,9 @@ function PrincipalThreads({ workspaceId }: { workspaceId: string }) {
     seen.current = working;
     readAgain();
   }, [working, readAgain]);
-  useRealtimeEvent("thread.info_changed", (event) => {
-    if (listed.has(event.payload.threadId)) readAgain();
-  });
+  // A thread changed, or one started elsewhere (a routine, another tab) got its first answer and with it a
+  // record: either way the list is read again.
+  useRealtimeEvent("thread.info_changed", readAgain);
   // A run that ends without a word (stopped early, or answered as a private draft) changes nothing else
   // here, and the list's own `working` would stay lit until the next read.
   const ended = (event: { payload: { threadId?: string | null } }) => {
