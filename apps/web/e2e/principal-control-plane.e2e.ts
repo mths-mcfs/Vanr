@@ -1,6 +1,6 @@
 // The workspace's control plane end to end, against the real server and its runtime with the fake model. A new
 // workspace comes with its one Principal Agent and no other agent, and the old team's address leads to the agent's
-// own place, `/agent`, with its threads in the sidebar. Each new thread is a conversation of its own. In one of
+// own place, `/agent`, with its threads in its column. Each new thread is a conversation of its own. In one of
 // them the owner has the agent create a sector (approved on the card in the thread), draft a process for it (its
 // card in the thread), dry run the draft and publish it (approved on its card). The published process runs an
 // `agent_task` and a `business_ci` step on the sector itself: the reviewer, on the
@@ -125,8 +125,8 @@ test.describe("the Principal Agent's control plane", () => {
     await page.goto(`${home}/agents`);
     await expect(page).toHaveURL(new RegExp(`${home}/agent$`));
 
-    // 2. Its threads are in the sidebar, and each new one is a conversation of its own.
-    const threads = page.getByRole("region", { name: t("shell", "threads.title"), exact: true });
+    // 2. Its threads are in its column, and each new one is a conversation of its own.
+    const threads = page.getByRole("region", { name: t("shell", "scout.conversations"), exact: true });
     await expect(threads.getByText(t("chat", "principal.threadsEmpty"))).toBeVisible();
     const start = page.getByRole("textbox", { name: t("chat", "principal.hint"), exact: true });
     await start.fill("Hello from the first thread");
@@ -135,7 +135,7 @@ test.describe("the Principal Agent's control plane", () => {
     const first = new URL(page.url()).pathname;
     await expect(threads.getByRole("link", { name: /Hello from the first thread/ })).toBeVisible();
 
-    await page.getByRole("button", { name: t("shell", "threads.new"), exact: true }).click();
+    await page.getByRole("button", { name: t("shell", "scout.new"), exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`${home}/agent$`));
     await start.fill(
       `Set up the front desk ${directive("create_sector", { name: SECTOR, slug: SLUG, executionProfile: { effort: "low" } })}`,

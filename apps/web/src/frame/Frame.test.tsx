@@ -5,16 +5,24 @@ import { AppProviders } from "../app/context.tsx";
 import { ReservedScreen } from "../app/screens.tsx";
 import { STORAGE_KEYS } from "../platform/storage.ts";
 import { ROUTE_IDS, ROUTES } from "../routes.ts";
-import { AREA_ROUTES, SECTIONS } from "./sections.ts";
 
 const HOME = "/workspace/workspace_birchwood";
 const open = (path = HOME, options: Partial<Parameters<typeof renderApp>[0]> = {}) =>
   renderApp({ path, signedInAs: "usr_ana", ...options });
 const rail = () => screen.getByRole("navigation", { name: "Areas" });
-const sidebar = () => screen.getByRole("complementary", { name: "Workspace sidebar" });
-const working = () => screen.getByRole("region", { name: "At work" });
-/** The links of that name on the rail and in the list beside it: a place and its area share one. */
-const both = (name: string) => within(sidebar()).findAllByRole("link", { name });
+/** The context column beside the sheet: only what belongs to the open place. */
+const column = () => screen.getByRole("complementary", { name: "Workspace sidebar" });
+const findColumn = () => screen.findByRole("complementary", { name: "Workspace sidebar" });
+/** The Principal Agent's runs going on now, in its column. */
+const inProgress = () => screen.findByRole("region", { name: "In progress" });
+const runsListed = () => {
+  const region = screen.queryByRole("region", { name: "In progress" });
+  return region === null ? 0 : within(region).getAllByRole("button").length;
+};
+/** Every link of that name in the frame: a count lives on the Decisions place alone. */
+const both = (name: string) => screen.findAllByRole("link", { name });
+const visit = (app: App, path: string) =>
+  act(() => app.runtime.router.navigate({ to: `${HOME}${path}` as "/" }));
 const calls = (app: App, method: string) => app.server.calls.filter((call) => call.method === method).length;
 
 afterEach(() => {
@@ -24,55 +32,82 @@ afterEach(() => {
 });
 
 describe("navigation", () => {
-  test("the rail leads to the eight places, and says which one the open screen is in", async () => {
+  test("the rail leads to the six places, and says which one the open screen is in", async () => {
     await open(`${HOME}/wiki`);
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
     const links = within(rail()).getAllByRole("link");
-    expect(links.map((link) => link.getAttribute("aria-label")?.split(",")[0])).toEqual([
-      "Home",
-      "Principal Agent",
-      "Decisions",
-      "Sectors",
-      "Chat",
-      "Desk",
-      "Work",
-      "Knowledge",
-    ]);
+    await waitFor(() =>
+      expect(links.map((link) => link.getAttribute("aria-label")?.split(",")[0])).toEqual([
+        "Scout",
+        "Decisions",
+        "Sectors",
+        "Conversations",
+        "Work",
+        "Knowledge",
+      ]),
+    );
     expect(
       links
         .filter((link) => link.hasAttribute("aria-current"))
         .map((link) => link.getAttribute("aria-label")),
     ).toEqual(["Knowledge"]);
-    // Chat opens the conversation everyone is in.
-    const chat = within(rail()).getByRole("link", { name: /^Chat/ });
-    await waitFor(() => expect(chat.getAttribute("href")).toBe(`${HOME}/channel/ch_general`));
+    // Each place says what it opens, by name, in a tooltip; the settings sit at the foot.
+    expect(links.map((link) => link.getAttribute("href"))).toEqual([
+      HOME,
+      `${HOME}/decisions`,
+      `${HOME}/sectors`,
+      `${HOME}/threads`,
+      `${HOME}/issues`,
+      `${HOME}/wiki`,
+    ]);
+    expect(screen.getByRole("link", { name: "Settings" }).getAttribute("href")).toBe(
+      `${HOME}/settings/agent`,
+    );
   });
 
-  test("every area is one link in the sidebar, whatever place is open", async () => {
+  test("each place's column lists only its own areas, and no area is listed twice", async () => {
     const app = await open();
-    for (const { id, route } of SECTIONS) {
-      await act(() =>
-        app.runtime.router.navigate({ to: `${HOME}${ROUTES[route].path.split("$workspaceId")[1]}` }),
-      );
-      const links = within(sidebar())
-        .getAllByRole("navigation")
-        .flatMap((nav) => within(nav).getAllByRole("link"));
-      for (const area of AREA_ROUTES) {
-        const href = ROUTES[area].path.replace("$workspaceId", "workspace_birchwood");
-        const listed = links.filter(
-          (link) => link.getAttribute("href") === href && !rail().contains(link),
-        ).length;
-        const onRail = links.some((link) => link.getAttribute("href") === href && rail().contains(link));
-        // Home, the Principal Agent and Desk are places themselves: the rail has them, and the
-        // list does not repeat them.
-        const railOnly = SECTIONS.some((section) => section.route === area && !section.areas.includes(area));
-        expect(listed, `${area} in ${id}`).toBe(railOnly ? 0 : 1);
-        if (railOnly) expect(onRail).toBe(true);
-      }
+    const columns: [path: string, head: string, links: string[]][] = [
+      ["/decisions", "Decisions", ["/decisions", "/decisions?status=closed", "/approvals", "/proposals"]],
+      ["/sectors", "Sectors", ["/processes", "/routines", "/debates"]],
+      ["/issues", "Work", ["/issues", "/assignments", "/calendar"]],
+      ["/wiki", "Knowledge", ["/wiki", "/files", "/bases", "/search"]],
+    ];
+    for (const [path, head, links] of columns) {
+      await visit(app, path);
+      await waitFor(() => expect(within(column()).getByRole("heading", { level: 2 }).textContent).toBe(head));
+      expect(
+        within(column())
+          .getAllByRole("link")
+          .map((link) => link.getAttribute("href")?.replace(HOME, "")),
+      ).toEqual(links);
     }
+    await visit(app, "/threads");
+    await within(await findColumn()).findByRole("link", { name: /general/ });
+    const hrefs = within(column())
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href")?.replace(HOME, ""));
+    expect(hrefs.slice(-2)).toEqual(["/threads", "/desk"]);
+    expect(new Set(hrefs).size).toBe(hrefs.length);
+    // No list of other areas and no list of what waits: the rail, the bell and the palette lead there.
+    expect(within(column()).queryByRole("link", { name: "Wiki" })).toBeNull();
+    expect(within(column()).queryByRole("region", { name: "Waiting on you" })).toBeNull();
   });
 
-  test("the Principal Agent's place lists its threads in place of the channels, and + starts a new one", async () => {
+  test("the settings' column lists the sections the person may open, the agent first", async () => {
+    await open(`${HOME}/settings/general`);
+    await within(await findColumn()).findByRole("heading", { level: 2, name: "Settings" });
+    const names = within(column())
+      .getAllByRole("link")
+      .map((link) => link.textContent);
+    expect(names.slice(0, 3)).toEqual(["Scout", "General", "Members"]);
+    expect(names).toContain("Profile");
+    expect(within(column()).getByRole("link", { name: "General" }).getAttribute("aria-current")).toBe("page");
+    expect(within(column()).getByRole("button", { name: "Appearance" })).toBeDefined();
+    expect(screen.getByRole("link", { name: "Settings" }).getAttribute("aria-current")).toBe("page");
+  });
+
+  test("the Principal Agent's place lists its conversations, and + starts a new one", async () => {
     const server = newServer();
     server.state.channels.push({
       id: "dm_scout",
@@ -109,32 +144,28 @@ describe("navigation", () => {
     });
     server.chat.thread("msg_support", "usr_ana", { venue: "dm" });
     const app = await open(`${HOME}/agent/msg_support`, { server });
-    const place = within(rail()).getByRole("link", { name: "Principal Agent" });
-    expect(place.getAttribute("href")).toBe(`${HOME}/agent`);
+    const place = await within(rail()).findByRole("link", { name: "Scout" });
+    expect(place.getAttribute("href")).toBe(HOME);
     expect(place.hasAttribute("aria-current")).toBe(true);
-    const threads = within(sidebar()).getByRole("region", { name: "Threads" });
+    const threads = within(column()).getByRole("region", { name: "Conversations" });
     const listed = await within(threads).findByRole("link", { name: "Set up the support sector" });
     expect(listed.getAttribute("href")).toBe(`${HOME}/agent/msg_support`);
-    expect(within(sidebar()).queryByRole("region", { name: "Channels" })).toBeNull();
-    expect(within(sidebar()).queryByRole("button", { name: "New tab" })).toBeNull();
-    await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
+    expect(within(column()).queryByRole("region", { name: "Channels" })).toBeNull();
+    await app.user.click(within(column()).getByRole("button", { name: "New conversation" }));
     await screen.findByRole("textbox", { name: "Start a new thread" });
     expect(app.address()).toBe(`${HOME}/agent`);
   });
 
-  test("the agent's page, its skills and its runners are in the Principal Agent's place", async () => {
+  test("the agent's page, its skills and its runners are in the settings", async () => {
     const app = await open(`${HOME}/skills`);
     await screen.findByRole("heading", { level: 1, name: "Skills" });
-    const current = () =>
-      within(rail())
-        .getAllByRole("link")
-        .filter((link) => link.hasAttribute("aria-current"))
-        .map((link) => link.getAttribute("aria-label"));
-    expect(current()).toEqual(["Principal Agent"]);
-    await act(() => app.runtime.router.navigate({ to: `${HOME}/agents/agt_scout` }));
+    const settings = () => screen.getByRole("link", { name: "Settings" });
+    expect(settings().getAttribute("aria-current")).toBe("page");
+    expect(within(rail()).queryAllByRole("link", { current: "page" })).toEqual([]);
+    await visit(app, "/agents/agt_scout");
     await screen.findByRole("heading", { level: 1, name: "Scout" });
-    expect(current()).toEqual(["Principal Agent"]);
-    expect(within(sidebar()).getByRole("region", { name: "Threads" })).toBeDefined();
+    expect(settings().getAttribute("aria-current")).toBe("page");
+    expect(within(column()).getByRole("link", { name: "Scout" }).getAttribute("aria-current")).toBe("page");
   });
 
   test("the team's old address and an agent's direct message lead to the Principal Agent's place", async () => {
@@ -147,54 +178,43 @@ describe("navigation", () => {
     await waitFor(() => expect(app.address()).toBe(`${HOME}/agent/msg_root`));
   });
 
-  test("Home is not marked as open on the screens under it", async () => {
+  test("the Principal Agent's place is not marked as open on the screens of another place", async () => {
     await open(`${HOME}/issues`);
     await screen.findByRole("heading", { level: 1, name: "Issues" });
-    expect(within(rail()).getByRole("link", { name: /^Home/ }).getAttribute("aria-current")).toBeNull();
+    expect(within(rail()).getByRole("link", { name: "Scout" }).getAttribute("aria-current")).toBeNull();
   });
 
-  test("what waits for the person is counted beside the area and on its place, with a spoken name", async () => {
+  test("what waits for a decision is counted on its place alone; the inbox is a dot on the bell", async () => {
     await open();
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
-    expect(await within(sidebar()).findByRole("link", { name: "Inbox, 3 waiting" })).toBeDefined();
     const decisions = await both("Decisions, 2 waiting");
-    expect(decisions.map((link) => [rail().contains(link), link.textContent])).toEqual([
-      [true, ""],
-      [false, "Decisions2"],
-    ]);
-    // The approvals list is one view of the same queue: its link carries no second count.
-    expect(within(sidebar()).getByRole("link", { name: "Approvals" }).textContent).toBe("Approvals");
-    expect(within(sidebar()).getByRole("link", { name: "Threads" }).textContent).toBe("Threads");
-    expect(within(rail()).getByRole("link", { name: "Home, 3 waiting" })).toBeDefined();
+    expect(decisions.map((link) => [rail().contains(link), link.textContent])).toEqual([[true, "2"]]);
+    expect(screen.getByRole("link", { name: "Inbox, something new" })).toBeDefined();
+    expect(within(rail()).getByRole("link", { name: "Conversations, something unread" })).toBeDefined();
     expect(within(rail()).getByRole("link", { name: "Sectors" })).toBeDefined();
     expect(within(rail()).getByRole("link", { name: "Work" })).toBeDefined();
   });
 
-  test("failed counter refreshes hide cached badges and can be retried", async () => {
+  test("a count that fails to refresh leaves the place, and comes back with the next answer", async () => {
     const app = await open(`${HOME}/wiki`);
-    await within(sidebar()).findByRole("link", { name: "Inbox, 3 waiting" });
     await both("Decisions, 2 waiting");
-    const counts = await app.runtime.api.client.api.listNotificationCounts({
-      workspaceId: "workspace_birchwood",
-    });
     app.server.force("getOverview", { kind: "error", status: 200, code: "malformed" });
-    app.server.force("listNotificationCounts", { kind: "error", status: 200, code: "malformed" });
     await act(async () => {
       app.server.emit("workspace_birchwood", {
         type: "approval.resolved",
         approvalId: "appr_1",
         agentId: "agt_scout",
       });
+    });
+    await within(rail()).findByRole("link", { name: "Decisions" });
+    app.server.unforce("getOverview");
+    await act(async () => {
       app.server.emit("workspace_birchwood", {
-        type: "notification.counts_updated",
-        counts,
+        type: "approval.resolved",
+        approvalId: "appr_1",
+        agentId: "agt_scout",
       });
     });
-    const error = await within(sidebar()).findByRole("alert");
-    expect(within(sidebar()).queryByRole("link", { name: "Inbox, 3 waiting" })).toBeNull();
-    expect(within(sidebar()).queryAllByRole("link", { name: "Decisions, 2 waiting" })).toHaveLength(0);
-    await app.user.click(within(error).getByRole("button", { name: "Retry" }));
-    await within(sidebar()).findByRole("link", { name: "Inbox, 3 waiting" });
     await both("Decisions, 2 waiting");
   });
 
@@ -278,7 +298,7 @@ describe("the workspace menu", () => {
     await app.user.click(screen.getByRole("menuitemradio", { name: "Night Shift" }));
     await screen.findByRole("heading", { level: 1, name: "Night Shift" });
     expect(app.address()).toBe("/workspace/workspace_nightshift");
-    expect(await within(working()).findByText("No run is going right now.")).toBeDefined();
+    expect(screen.queryByRole("region", { name: "In progress" })).toBeNull();
   });
 
   test("leads to members, settings and creating a workspace", async () => {
@@ -305,17 +325,14 @@ describe("the account menu", () => {
     const app = await open();
     await menu(app);
     await app.user.click(await screen.findByRole("menuitemradio", { name: "Português (Brasil)" }));
-    await screen.findByRole("navigation", { name: "Áreas" });
-    expect(
-      within(screen.getByRole("complementary", { name: "Barra do espaço de trabalho" })).getByRole("link", {
-        name: "Caixa de entrada, 3 esperando",
-      }),
-    ).toBeDefined();
+    const areas = await screen.findByRole("navigation", { name: "Áreas" });
+    expect(await within(areas).findByRole("link", { name: "Decisões, 2 esperando" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Buscar ou pedir ao Scout" })).toBeDefined();
     expect(screen.getByText(/2 decisões esperam por você\./)).toBeDefined();
     expect(document.documentElement.lang).toBe("pt-BR");
     app.unmount();
     await open(HOME, { server: app.server, store: app.runtime.store, languages: ["en-US"] });
-    expect(await screen.findByRole("region", { name: "Em atividade" })).toBeDefined();
+    expect(await screen.findByRole("region", { name: "Em andamento" })).toBeDefined();
   });
 
   test("the language the person picked is the one sent with the calls that follow", async () => {
@@ -323,7 +340,7 @@ describe("the account menu", () => {
     expect(app.runtime.language.current).toBe("en");
     await menu(app);
     await app.user.click(await screen.findByRole("menuitemradio", { name: "Português (Brasil)" }));
-    await screen.findByRole("region", { name: "Em atividade" });
+    await screen.findByRole("navigation", { name: "Áreas" });
     expect(app.runtime.language.current).toBe("pt-BR");
   });
 
@@ -361,49 +378,37 @@ describe("the account menu", () => {
   });
 });
 
-describe("at work", () => {
-  test("shows only the Principal Agent's face, lit, and how many runs are going", async () => {
+describe("in progress, in the Principal Agent's column", () => {
+  test("lists each run going on, lit, with where it stands", async () => {
     await open();
-    const lit = await within(working()).findAllByRole("img");
-    expect(
-      lit.map((sigil) => [sigil.getAttribute("aria-label"), sigil.hasAttribute("data-working")]),
-    ).toEqual([["Scout, at work", true]]);
-    expect(within(working()).getByRole("button").textContent).toContain("2 runs");
-  });
-
-  test("a run with no Principal Agent in it only counts", async () => {
-    const app = await open();
-    await within(working()).findByRole("img", { name: "Scout, at work" });
-    await act(async () => app.server.setAgentBusy("agt_scout", false));
-    await waitFor(() => expect(within(working()).queryAllByRole("img")).toHaveLength(0));
-    expect(within(working()).getByRole("button").textContent).toContain("1 run");
+    await waitFor(() => expect(runsListed()).toBe(2));
+    const [first] = within(await inProgress()).getAllByRole("button");
+    expect(first?.textContent).toContain("Working");
   });
 
   test("follows the workspace in real time, without a reload", async () => {
     const app = await open();
-    await within(working()).findByRole("img", { name: "Scout, at work" });
+    await waitFor(() => expect(runsListed()).toBe(2));
     await act(async () => app.server.setAgentBusy("agt_tally", true));
-    await within(working()).findByText("3 runs");
+    await waitFor(() => expect(runsListed()).toBe(3));
     await act(async () => {
       for (const id of ["agt_scout", "agt_ledger", "agt_tally"]) app.server.setAgentBusy(id, false);
     });
-    expect(await within(working()).findByText("No run is going right now.")).toBeDefined();
+    // Asserting on the element itself makes a failing try print the whole document, which Bun can't.
+    await waitFor(() => expect(screen.queryByRole("region", { name: "In progress" }) === null).toBe(true));
     expect(screen.getByText(/No agent is at work right now\./, { selector: ".page__lead" })).toBeDefined();
   });
 
-  test("a failure to load the agents says so and can be retried", async () => {
-    const server = newServer();
-    server.force("listAgents", { kind: "error", status: 403, code: "forbidden" }, 50);
-    const app = await open(`${HOME}/wiki`, { server });
-    expect(await within(working()).findByText("What is at work could not be loaded.")).toBeDefined();
-    server.unforce("listAgents");
-    await app.user.click(within(working()).getByRole("button", { name: "Retry" }));
-    await within(working()).findByRole("img", { name: "Scout, at work" });
+  test("the top bar has no agents at work: the column is where runs show", async () => {
+    await open(`${HOME}/wiki`);
+    await screen.findByRole("heading", { level: 1, name: "Wiki" });
+    expect(screen.queryByRole("region", { name: "At work" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "In progress" })).toBeNull();
   });
 
-  test("the channel list is the chat area's: its conversations show in the Channels band", async () => {
-    await open();
-    const band = screen.getByRole("region", { name: "Channels" });
+  test("the channel list is the chat area's: its conversations show in the Conversations column", async () => {
+    await open(`${HOME}/threads`);
+    const band = await within(await findColumn()).findByRole("region", { name: "Channels" });
     expect(await within(band).findByRole("link", { name: /general/ })).toBeDefined();
   });
 });
@@ -411,7 +416,7 @@ describe("at work", () => {
 describe("a lost connection", () => {
   test("shows the banner, reconnects on request and refetches what may have changed", async () => {
     const app = await open();
-    await within(working()).findByRole("img", { name: "Scout, at work" });
+    await waitFor(() => expect(runsListed()).toBe(2));
     expect(screen.queryByText("Connection lost. Reconnecting.")).toBeNull();
     await act(async () => {
       app.server.blockConnections(true);
@@ -425,13 +430,13 @@ describe("a lost connection", () => {
     const before = calls(app, "listAgents");
     await app.user.click(screen.getByRole("button", { name: "Reconnect now" }));
     await waitFor(() => expect(screen.queryByText("Connection lost. Reconnecting.")).toBeNull());
-    await within(working()).findByText("3 runs");
+    await waitFor(() => expect(runsListed()).toBe(3));
     expect(calls(app, "listAgents")).toBeGreaterThan(before);
   });
 
   test("it also comes back on its own, after the first wait", async () => {
     const app = await open();
-    await within(working()).findByRole("img", { name: "Scout, at work" });
+    await inProgress();
     await act(async () => app.server.dropConnections());
     await screen.findByText("Connection lost. Reconnecting.");
     await app.advance(500);
@@ -442,74 +447,83 @@ describe("a lost connection", () => {
     const app = await open(`${HOME}/skills`);
     await screen.findByRole("heading", { level: 1, name: "Skills" });
     expect(app.server.openSockets()).toHaveLength(1);
-    await app.user.click(within(sidebar()).getByRole("link", { name: "Wiki" }));
+    await app.user.click(within(rail()).getByRole("link", { name: "Knowledge" }));
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
     expect(app.server.openSockets()).toHaveLength(1);
   });
 });
 
-describe("the sidebar on a small screen", () => {
-  test("it is a drawer: closed at first, with the working agents kept in the header", async () => {
+describe("the column on a small screen", () => {
+  test("it is a drawer with the rail: closed at first, the top bar kept", async () => {
     await setViewportWidth(390);
     const app = await open();
-    expect(await within(working()).findByText("2 runs")).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Search or ask Scout" })).toBeDefined();
     expect(screen.queryByRole("navigation", { name: "Areas" })).toBeNull();
     expect(screen.queryByRole("complementary")).toBeNull();
     await app.user.click(screen.getByRole("button", { name: "Open navigation" }));
     const drawer = await screen.findByRole("dialog", { name: "Workspace sidebar" });
     expect(within(drawer).getByRole("navigation", { name: "Areas" })).toBeDefined();
-    expect(within(drawer).getByRole("region", { name: "Channels" })).toBeDefined();
+    expect(within(drawer).getByRole("region", { name: "Conversations" })).toBeDefined();
     expect(within(drawer).getByRole("button", { name: "Ana Beatriz Souza, account menu" })).toBeDefined();
   });
 
-  test("it closes on navigating and on Escape", async () => {
+  test("a place picked on its rail keeps it open on that place's column; an area closes it, as Escape does", async () => {
     await setViewportWidth(390);
     const app = await open();
     const toggle = await screen.findByRole("button", { name: "Open navigation" });
     await app.user.click(toggle);
-    await app.user.click(within(await screen.findByRole("dialog")).getByRole("link", { name: "Routines" }));
-    await screen.findByRole("heading", { level: 1, name: "Routines" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const drawer = await screen.findByRole("dialog");
+    await app.user.click(within(drawer).getByRole("link", { name: "Work" }));
+    // The page behind is out of reach while the drawer is open: its column says where it went.
+    await within(screen.getByRole("dialog")).findByRole("heading", { level: 2, name: "Work" });
+    const calendar = within(screen.getByRole("dialog")).getByRole("link", { name: "Calendar" });
+    await app.user.click(calendar);
+    await screen.findByRole("heading", { level: 1, name: "Calendar" });
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
     await app.user.click(screen.getByRole("button", { name: "Open navigation" }));
     await screen.findByRole("dialog");
     await app.user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  test("no working agents, no count in the header", async () => {
+  test("the area already open, picked in it, closes it too", async () => {
     await setViewportWidth(390);
-    await open("/workspace/workspace_nightshift");
-    await screen.findByRole("heading", { level: 1, name: "Night Shift" });
-    expect(await within(working()).findByText("No run is going right now.")).toBeDefined();
-    expect(within(working()).queryByRole("button")).toBeNull();
+    const app = await open();
+    await app.user.click(await screen.findByRole("button", { name: "Open navigation" }));
+    await app.user.click(within(await screen.findByRole("dialog")).getByRole("link", { name: "Work" }));
+    const issues = await within(screen.getByRole("dialog")).findByRole("link", { name: "Issues" });
+    await waitFor(() => expect(issues.getAttribute("aria-current")).toBe("page"));
+    await app.user.click(issues);
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    await screen.findByRole("heading", { level: 1, name: "Issues" });
   });
 });
 
-describe("the sidebar on a wide screen", () => {
-  test("the list collapses to the rail, and the choice is remembered", async () => {
+describe("the column on a wide screen", () => {
+  test("it collapses, leaving the rail and the top bar, and the choice is remembered", async () => {
     const app = await open();
-    await screen.findByRole("region", { name: "Channels" });
+    await within(await findColumn()).findByRole("region", { name: "Conversations" });
     await app.user.click(screen.getByRole("button", { name: "Hide navigation" }));
-    expect(screen.queryByRole("region", { name: "Channels" })).toBeNull();
-    expect(within(sidebar()).getByRole("navigation", { name: "Areas" })).toBeDefined();
-    expect(await within(working()).findByText("2 runs")).toBeDefined();
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(rail()).toBeDefined();
+    expect(screen.getByRole("button", { name: "Search or ask Scout" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Show navigation" }).getAttribute("aria-expanded")).toBe(
       "false",
     );
     app.unmount();
     const again = await open(HOME, { server: app.server, store: app.runtime.store });
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
-    expect(screen.queryByRole("region", { name: "Channels" })).toBeNull();
+    expect(screen.queryByRole("complementary")).toBeNull();
     await again.user.click(screen.getByRole("button", { name: "Show navigation" }));
-    expect(screen.getByRole("region", { name: "Channels" })).toBeDefined();
+    expect(column()).toBeDefined();
   });
 
-  test("a stored choice that is not one leaves the sidebar shown", async () => {
+  test("a stored choice that is not one leaves the column shown", async () => {
     const app = await open();
     app.unmount();
     app.runtime.store.setItem(STORAGE_KEYS.sidebar, '{"hidden":true}');
     await open(HOME, { server: app.server, store: app.runtime.store });
-    expect(await screen.findByRole("region", { name: "Channels" })).toBeDefined();
+    expect(await within(await findColumn()).findByRole("region", { name: "Conversations" })).toBeDefined();
   });
 });
 
@@ -518,7 +532,11 @@ describe("the home of a workspace", () => {
     within(await screen.findByRole("list", { name: "Where things stand" }))
       .getAllByRole("listitem")
       .map((card) => card.textContent);
-  const card = async (label: string) => (await screen.findByText(label)).closest("li") as HTMLElement;
+  /** One card of the home, by its title: the frame says "Principal Agent" too, beside the sheet. */
+  const card = async (label: string) => {
+    const list = await screen.findByRole("list", { name: "Where things stand" });
+    return (await within(list).findByText(label)).closest("li") as HTMLElement;
+  };
   const pulse = () => screen.getByRole("region", { name: "Sectors" });
   /** A server whose answers to the paths ending in a key are what its function makes of them. */
   const answering = (changes: Record<string, (body: Record<string, unknown>, url: URL) => unknown>) => {
@@ -662,7 +680,7 @@ describe("the home of a workspace", () => {
     expect((await card("Waiting for your decision")).textContent).toBe(
       "Waiting for your decision5 decisions3 due within a dayOpen the queue",
     );
-    expect(await both("Decisions, 5 waiting")).toHaveLength(2);
+    expect(await both("Decisions, 5 waiting")).toHaveLength(1);
   });
 
   test("a page full of read-only approvals does not invent 99+, and paging finds later resolvable items", async () => {
@@ -706,7 +724,7 @@ describe("the home of a workspace", () => {
     expect((await card("Waiting for your decision")).textContent).toBe(
       "Waiting for your decision2 decisionsOpen the queue",
     );
-    expect(await both("Decisions, 2 waiting")).toHaveLength(2);
+    expect(await both("Decisions, 2 waiting")).toHaveLength(1);
   });
 
   test("100 resolvable decisions announce a lower bound when more pages remain, and exact 100 when done", async () => {
@@ -720,7 +738,7 @@ describe("the home of a workspace", () => {
     expect((await card("Waiting for your decision")).textContent).toBe(
       "Waiting for your decision99+ decisionsOlder items in the queue were not checked.Open the queue",
     );
-    expect(await both("Decisions, 100 or more waiting")).toHaveLength(2);
+    expect(await both("Decisions, 100 or more waiting")).toHaveLength(1);
     app.unmount();
 
     const exactServer = answering({
@@ -732,7 +750,7 @@ describe("the home of a workspace", () => {
     expect((await card("Waiting for your decision")).textContent).toBe(
       "Waiting for your decision99+ decisionsOpen the queue",
     );
-    expect(await both("Decisions, 100 waiting")).toHaveLength(2);
+    expect(await both("Decisions, 100 waiting")).toHaveLength(1);
   });
 
   test("hitting the scan limit with unread pages never claims Nothing to decide or hides the nav cue", async () => {
@@ -755,7 +773,7 @@ describe("the home of a workspace", () => {
     expect(within(decisionsCard).queryByText("Nothing to decide") === null).toBe(true);
     expect(decisionsCard.querySelector(".side__decision") !== null).toBe(true);
     expect(await screen.findByText(/Older open items could not all be checked here\./)).toBeDefined();
-    expect(await both("Decisions, older items not checked")).toHaveLength(2);
+    expect(await both("Decisions, older items not checked")).toHaveLength(1);
   });
 
   test("a 403 membership check settles as not a lead, while a 500 fails the decisions card and retries", async () => {
@@ -836,7 +854,7 @@ describe("the home of a workspace", () => {
     expect((await card("Waiting for your decision")).textContent).toBe(
       "Waiting for your decision1 decision1 due within a dayOpen the queue",
     );
-    expect(await both("Decisions, 1 waiting")).toHaveLength(2);
+    expect(await both("Decisions, 1 waiting")).toHaveLength(1);
   });
 
   test("decisions that fail to load leave the rest of the home, and can be retried from the card", async () => {
@@ -927,6 +945,21 @@ describe("the home of a workspace", () => {
     );
   });
 
+  test("the sectors' column lists the live sectors with their tone, a paused one said so", async () => {
+    const sectors = [
+      sector("sec_sales", "Sales"),
+      sector("sec_print", "Print room", true),
+      { ...sector("sec_old", "Old desk"), archivedAt: AT },
+    ];
+    await open(`${HOME}/sectors/sec_sales`, { server: answering({ "/sectors": () => ({ sectors }) }) });
+    const side = await findColumn();
+    const print = await within(side).findByRole("link", { name: /Print room/ });
+    expect(print.textContent).toBe("Print roompaused");
+    expect(print.getAttribute("href")).toBe(`${HOME}/sectors/sec_print`);
+    expect(within(side).getByRole("link", { name: "Sales" }).getAttribute("aria-current")).toBe("page");
+    expect(within(side).queryByRole("link", { name: "Old desk" })).toBeNull();
+  });
+
   test("sectors that fail to load leave the rest of the home, and can be retried", async () => {
     const server = newServer();
     server.force("listSectors", { kind: "error", status: 403, code: "forbidden" });
@@ -995,8 +1028,9 @@ describe("where focus goes when the drawer or a menu closes", () => {
     await setViewportWidth(390);
     const app = await open();
     const { drawer } = await openDrawer(app);
-    await app.user.click(within(drawer).getByRole("link", { name: "Routines" }));
-    await screen.findByRole("heading", { level: 1, name: "Routines" });
+    await app.user.click(within(drawer).getByRole("link", { name: "Work" }));
+    await app.user.click(await within(screen.getByRole("dialog")).findByRole("link", { name: "Calendar" }));
+    await screen.findByRole("heading", { level: 1, name: "Calendar" });
     await closed();
     expect(screen.getByRole("main").id).toBe("content");
     expect(focused()).toBe("content");
@@ -1088,12 +1122,11 @@ describe("leaving a workspace", () => {
 });
 
 describe("desktop host chrome", () => {
-  test("keeps the floating window chrome in a normal browser and drops it when hosted by Vanr Desktop", async () => {
+  test("marks the frame when hosted by Vanr Desktop, whose window owns the outer chrome", async () => {
     const browserView = await open();
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
     const browserFrame = browserView.container.querySelector(".frame");
     expect(browserFrame?.getAttribute("data-desktop")).toBeNull();
-    expect(browserView.container.querySelector(".frame__window")).not.toBeNull();
 
     // Setting the desktop marker dynamically (as shell-bridge preload does) adapts the frame in place.
     await act(async () => {
@@ -1103,7 +1136,6 @@ describe("desktop host chrome", () => {
     await waitFor(() => {
       expect(browserFrame?.getAttribute("data-desktop")).toBe("true");
       expect(browserFrame?.getAttribute("data-desktop-platform")).toBe("macos");
-      expect(browserView.container.querySelector(".frame__window")).toBeNull();
     });
   });
 });
