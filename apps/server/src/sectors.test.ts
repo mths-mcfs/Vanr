@@ -1,5 +1,5 @@
 // Sectors on PGlite: the routes (who may do what, tenant isolation, who sees money), the kill switch, delete
-// versus archive, writes racing an archive, the credential precedence (sector > agent > workspace) and the
+// versus archive, writes racing an archive, the credentials a sector's work acts with (its own grants) and the
 // sector's budget in the ledger.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
@@ -263,7 +263,10 @@ describe("sectors: routes and access", () => {
     expect(made.status).toBe(201);
     expect(made.json.grant).toMatchObject({ resourceKind: "connection", mode: "use", revokedAt: null });
     expect((await grant("connection", shared)).json.error.code).toBe("sector.grant_exists");
-    expect((await grant("agent", lia)).status).toBe(201);
+    // An agent is no sector resource: a sector runs on itself (#287).
+    expect((await grant("agent", lia)).status).toBe(400);
+    const asana = await connection(ws, "Shop Asana", null, { connector: "asana" });
+    expect((await grant("connection", asana)).status).toBe(201);
     expect((await grant("runner_folder", "rn_missing:/srv")).status).toBe(404);
     const revoked = await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${made.json.grant.id}`);
     expect(revoked.json.grant.revokedAt).toBe(at.toISOString());
@@ -273,7 +276,7 @@ describe("sectors: routes and access", () => {
     await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
     const live = await call(bia, "GET", `${ws}/sectors/${s.id}/grants`);
     expect(live.status).toBe(200);
-    expect(live.json.grants.map((g: { resourceId: string }) => g.resourceId)).toEqual([lia]);
+    expect(live.json.grants.map((g: { resourceId: string }) => g.resourceId)).toEqual([asana]);
     expect((await call(bia, "GET", `${ws}/sectors/${s.id}/grants?revoked=1`)).json.grants).toHaveLength(2);
     // Granted again after the revoke.
     expect((await grant("connection", shared)).status).toBe(201);
@@ -554,65 +557,62 @@ describe("sectors: a write that read the sector before an archive committed", ()
 });
 
 describe("sectors: credentials by precedence", () => {
-  test("sector > agent > workspace in a sector's work; agent > workspace without a sector", async () => {
+  test("a sector's work acts with the sector's account only; an agent gets none in a sector, nor a connection (S8)", async () => {
     const s = await sector("Credentials");
     const lia = await agent(ws, "lia-creds");
     const plain = await connection(ws, "Shop Linear");
     await grantAgent(lia, plain);
     const sales = await connection(ws, "Sales Linear");
-    await connection(ws, "Rui's Linear", await agent(ws, "rui-creds"));
-    for (const [resourceKind, resourceId] of [
-      ["agent", lia],
-      ["connection", sales],
-    ])
-      await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, { resourceKind, resourceId });
+    await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
+      resourceKind: "connection",
+      resourceId: sales,
+    });
     const port = sectorCredentials(opened.db);
     const tiers = async (sectorId: string | null, agentId: string | null) =>
       (await port.candidates({ workspaceId: ws, sectorId, agentId, service: "linear" })).map(
         (c) => `${c.owner}:${c.id}`,
       );
-    // The sector's account; without a sector, the workspace account granted to Lia.
-    expect(await tiers(s.id, lia)).toEqual([`sector:${sales}`]);
-    expect(await tiers(null, lia)).toEqual([`workspace:${plain}`]);
-    // Her own account comes in under the sector's and over the workspace's.
-    const own = await connection(ws, "Lia's Linear", lia);
-    expect(await tiers(s.id, lia)).toEqual([`sector:${sales}`]);
-    expect(await tiers(null, lia)).toEqual([`agent:${own}`]);
-    // Strict: another workspace, an agent the sector wasn't granted, an agent of another workspace.
-    expect(
-      await port.candidates({ workspaceId: other, sectorId: s.id, agentId: lia, service: "linear" }),
-    ).toEqual([]);
-    expect(await tiers(s.id, await agent(ws, "outsider"))).toEqual([]);
-    expect(await tiers(s.id, await agent(other, "foreign"))).toEqual([]);
     // A sector run with no agent acts only with the sector's account.
     expect(await tiers(s.id, null)).toEqual([`sector:${sales}`]);
+    // An agent asking with a sector gets none: no agent works with a sector's accounts.
+    expect(await tiers(s.id, lia)).toEqual([]);
+    // Lia is the Principal Agent: neither the workspace's account granted to her nor an own account acts for her.
+    expect(await tiers(null, lia)).toEqual([]);
+    await connection(ws, "Lia's Linear", lia);
+    expect(await tiers(null, lia)).toEqual([]);
+    // Strict: another workspace.
+    expect(
+      await port.candidates({ workspaceId: other, sectorId: s.id, agentId: null, service: "linear" }),
+    ).toEqual([]);
+    // Nor can a sector be granted the wiki's sync account.
+    const wiki = await connection(ws, "Wiki sync", null, { connector: "wiki_git" });
+    const res = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
+      resourceKind: "connection",
+      resourceId: wiki,
+    });
+    expect(res.status).toBe(404);
   });
 
   test("within a sector's grants, use/write accounts rank ahead of an older read account (A16)", async () => {
     const s = await sector("Two accounts");
-    const lia = await agent(ws, "lia-two");
     const olderRead = await connection(ws, "Older Read Linear", null, { connector: "linear" });
     const newerWrite = await connection(ws, "Newer Write Linear", null, { connector: "linear" });
-    await connection(ws, "Lia Own Linear", lia, { connector: "linear" });
-    await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, { resourceKind: "agent", resourceId: lia });
     const readGrant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
       resourceKind: "connection",
       resourceId: olderRead,
       mode: "read",
     });
     const port = sectorCredentials(opened.db);
-    // Sole sector read grant still takes precedence over the agent's own account.
+    // The sole sector read grant acts.
     expect(
-      await port.candidates({ workspaceId: ws, sectorId: s.id, agentId: lia, service: "linear" }),
+      await port.candidates({ workspaceId: ws, sectorId: s.id, agentId: null, service: "linear" }),
     ).toEqual([expect.objectContaining({ id: olderRead, owner: "sector", mode: "read" })]);
-    // Adding a newer write grant ranks it ahead of the older read grant for both chat and processes.
+    // Adding a newer write grant ranks it ahead of the older read grant.
     const writeGrant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
       resourceKind: "connection",
       resourceId: newerWrite,
       mode: "write",
     });
-    const both = await port.candidates({ workspaceId: ws, sectorId: s.id, agentId: lia, service: "linear" });
-    expect(both.map((c) => `${c.id}:${c.mode}`)).toEqual([`${newerWrite}:write`, `${olderRead}:read`]);
     const procBoth = await port.candidates({
       workspaceId: ws,
       sectorId: s.id,
@@ -626,68 +626,21 @@ describe("sectors: credentials by precedence", () => {
     const readOnly = await port.candidates({
       workspaceId: ws,
       sectorId: s.id,
-      agentId: lia,
+      agentId: null,
       service: "linear",
     });
     expect(readOnly.map((c) => `${c.id}:${c.mode}`)).toEqual([`${olderRead}:read`]);
   });
 
-  test("an own account that needs a new sign-in hides the workspace's: no silent switch of identity", async () => {
-    const lia = await agent(ws, "lia-reauth");
-    const shop = await connection(ws, "Reauth shop", null, { connector: "notion" });
-    await grantAgent(lia, shop);
-    const port = sectorCredentials(opened.db);
-    const notion = { workspaceId: ws, sectorId: null, agentId: lia, service: "notion" };
-    expect((await port.candidates(notion)).map((c) => c.id)).toEqual([shop]);
-    await connection(ws, "Lia's Notion", lia, { connector: "notion", status: "reauth_required" });
-    expect(await port.candidates(notion)).toEqual([]);
-    expect(
-      await port.revalidate({
-        ...notion,
-        credential: { id: shop, kind: "connection", label: "", owner: "workspace", service: "notion" },
-      }),
-    ).toBe(false);
-  });
-
-  test("a workspace account acts only when granted to the agent; the wiki's sync account never", async () => {
-    const lia = await agent(ws, "lia-grant");
-    const github = await connection(ws, "Shop GitHub", null, { connector: "github" });
-    const wiki = await connection(ws, "Wiki sync", null, { connector: "wiki_git" });
-    await grantAgent(lia, wiki);
-    const port = sectorCredentials(opened.db);
-    const who = { workspaceId: ws, sectorId: null, agentId: lia };
-    expect(await port.candidates({ ...who, service: "github" })).toEqual([]);
-    expect(await port.candidates({ ...who, service: "wiki_git" })).toEqual([]);
-    await grantAgent(lia, github);
-    const [picked] = await port.candidates({ ...who, service: "github" });
-    if (!picked) throw new Error("no credential");
-    expect(picked).toMatchObject({ id: github, owner: "workspace" });
-    expect(await port.revalidate({ ...who, credential: picked })).toBe(true);
-    await opened.db
-      .delete(schema.agentGrants)
-      .where(and(eq(schema.agentGrants.agentId, lia), eq(schema.agentGrants.connectionId, github)));
-    expect(await port.revalidate({ ...who, credential: picked })).toBe(false);
-    // Nor can a sector be granted the wiki's account.
-    const s = await sector("Wiki grant");
-    const res = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
-      resourceKind: "connection",
-      resourceId: wiki,
-    });
-    expect(res.status).toBe(404);
-  });
-
   test("a revoked sector grant or a paused sector fails a queued continuation's revalidation", async () => {
     const s = await sector("Revocation");
-    const lia = await agent(ws, "lia-revoke");
     const sales = await connection(ws, "Revocation Linear", null, { connector: "asana" });
-    await grantAgent(lia, sales);
-    await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, { resourceKind: "agent", resourceId: lia });
     const grant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
       resourceKind: "connection",
       resourceId: sales,
     });
     const port = sectorCredentials(opened.db);
-    const who = { workspaceId: ws, sectorId: s.id, agentId: lia };
+    const who = { workspaceId: ws, sectorId: s.id, agentId: null };
     const [picked] = await port.candidates({ ...who, service: "asana" });
     if (!picked) throw new Error("no credential");
     expect(picked).toMatchObject({ id: sales, owner: "sector", kind: "connection" });
@@ -700,9 +653,8 @@ describe("sectors: credentials by precedence", () => {
 
     await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${grant.json.grant.id}`);
     expect(await port.revalidate({ ...who, credential: picked })).toBe(false);
-    // The account is still there, granted to Lia, but as the workspace's, not the sector's.
-    const after = await port.candidates({ ...who, service: "asana" });
-    expect(after.map((c) => `${c.owner}:${c.id}`)).toEqual([`workspace:${sales}`]);
+    // The account is still the workspace's, but the sector's work no longer reaches it.
+    expect(await port.candidates({ ...who, service: "asana" })).toEqual([]);
   });
 });
 
