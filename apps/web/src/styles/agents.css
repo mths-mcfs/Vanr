@@ -934,10 +934,9 @@
   .pair-command {
     margin: 0;
     padding: var(--vr-space-3) var(--vr-space-4);
-    overflow-x: auto;
     border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-sunken);
-    white-space: pre;
+    overflow-wrap: anywhere;
     font-family: var(--vr-font-mono);
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
