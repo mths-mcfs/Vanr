@@ -33,7 +33,7 @@ describe("an open debate", () => {
 
   test("on their turn the person gives an answer, how sure they are and why", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana" });
-    const turn = within(await screen.findByRole("region", { name: "It's your turn" }));
+    const turn = within(await screen.findByRole("form", { name: "It's your turn" }));
     await chooseOption(app, turn.getByRole("combobox", { name: "Your answer" }), "Mill & Co");
     await chooseOption(app, turn.getByRole("combobox", { name: "How sure are you?" }), "60%");
     await app.user.type(turn.getByRole("textbox", { name: "Your argument" }), "Cheaper wins this quarter.");
@@ -46,14 +46,14 @@ describe("an open debate", () => {
       confidence: 0.6,
     });
     // The turn is over: what is left is a comment, which never counts as a position.
-    expect(await screen.findByRole("region", { name: "Add a comment" })).toBeDefined();
+    expect(await screen.findByRole("form", { name: "Add a comment" })).toBeDefined();
     expect(screen.getByText("2 answers are sealed until everyone in this round has answered.")).toBeDefined();
   });
 
   test("a sealed position shows once the round closes", async () => {
     const server = newServer();
     const asAna = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana", server });
-    const turn = within(await screen.findByRole("region", { name: "It's your turn" }));
+    const turn = within(await screen.findByRole("form", { name: "It's your turn" }));
     await asAna.user.type(turn.getByRole("textbox", { name: "Your argument" }), "Speed beats price.");
     await asAna.user.click(turn.getByRole("button", { name: "Give my position" }));
     expect(await screen.findByText("Your position is in")).toBeDefined();
@@ -63,14 +63,14 @@ describe("an open debate", () => {
 
     const asJonas = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_jonas", server });
     await asJonas.user.click(await screen.findByRole("button", { name: "Conclude now" }));
-    await screen.findByRole("region", { name: "Synthesis" });
+    await screen.findByRole("group", { name: "Synthesis" });
     expect(await screen.findByText("Speed beats price.")).toBeDefined();
   });
 
   test("the round's majority counts the positions published when it closes", async () => {
     const server = newServer();
     const asAna = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana", server });
-    const turn = within(await screen.findByRole("region", { name: "It's your turn" }));
+    const turn = within(await screen.findByRole("form", { name: "It's your turn" }));
     await chooseOption(asAna, turn.getByRole("combobox", { name: "Your answer" }), "Mill & Co");
     await asAna.user.type(turn.getByRole("textbox", { name: "Your argument" }), "Cheaper wins.");
     await asAna.user.click(turn.getByRole("button", { name: "Give my position" }));
@@ -79,7 +79,7 @@ describe("an open debate", () => {
 
     const asJonas = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_jonas", server });
     await asJonas.user.click(await screen.findByRole("button", { name: "Conclude now" }));
-    const synthesis = within(await screen.findByRole("region", { name: "Synthesis" }));
+    const synthesis = within(await screen.findByRole("group", { name: "Synthesis" }));
     // Scout's sealed Northpaper and Ana's Mill & Co both count: round 1 is split, not Scout's alone.
     expect(synthesis.getByText("The table did not settle.")).toBeDefined();
     expect(grid().getByText("Split, Northpaper 1, Mill & Co 1")).toBeDefined();
@@ -90,17 +90,17 @@ describe("an open debate", () => {
 
   test("skipping the turn", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana" });
-    const turn = within(await screen.findByRole("region", { name: "It's your turn" }));
+    const turn = within(await screen.findByRole("form", { name: "It's your turn" }));
     await app.user.click(turn.getByRole("button", { name: "Skip my turn" }));
     expect(await screen.findByText("You skipped this round")).toBeDefined();
-    await waitFor(() => expect(screen.queryByRole("region", { name: "It's your turn" }) === null).toBe(true));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "It's your turn" }) === null).toBe(true));
   });
 
   test("a turn that moved on keeps the draft and says so", async () => {
     const server = newServer();
     server.force("createDebatePost", { kind: "error", status: 409, code: "debate.turn_changed" }, 1);
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana", server });
-    const turn = within(await screen.findByRole("region", { name: "It's your turn" }));
+    const turn = within(await screen.findByRole("form", { name: "It's your turn" }));
     await app.user.type(turn.getByRole("textbox", { name: "Your argument" }), "Faster wins.");
     await app.user.click(turn.getByRole("button", { name: "Give my position" }));
     expect(await screen.findByText(/The turn moved on while you were writing/)).toBeDefined();
@@ -111,9 +111,9 @@ describe("an open debate", () => {
 
   test("someone outside the table comments, and doesn't steer", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_iris" });
-    const box = within(await screen.findByRole("region", { name: "Add a comment" }));
+    const box = within(await screen.findByRole("form", { name: "Add a comment" }));
     expect(screen.queryByRole("button", { name: "Conclude now" }) === null).toBe(true);
-    expect(screen.queryByRole("button", { name: "Cancel debate" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "More" }) === null).toBe(true);
     await app.user.type(box.getByRole("textbox", { name: "Add a comment" }), "Ask the print room too.");
     await app.user.click(box.getByRole("button", { name: "Comment" }));
     expect(await screen.findByText("Comment posted")).toBeDefined();
@@ -125,7 +125,7 @@ describe("an open debate", () => {
   test("who opened it concludes it, and the synthesis follows", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_jonas" });
     await app.user.click(await screen.findByRole("button", { name: "Conclude now" }));
-    const synthesis = within(await screen.findByRole("region", { name: "Synthesis" }));
+    const synthesis = within(await screen.findByRole("group", { name: "Synthesis" }));
     expect(synthesis.getByText("The table settled on Northpaper.")).toBeDefined();
     expect(screen.getByText("It was concluded by hand.")).toBeDefined();
     // Closed, so revealed: the letters give way to names.
@@ -136,15 +136,17 @@ describe("an open debate", () => {
 
   test("cancelling asks first, then closes the debate", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_jonas" });
-    await app.user.click(await screen.findByRole("button", { name: "Cancel debate" }));
+    await app.user.click(await screen.findByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Cancel debate" }));
     const dialog = within(await screen.findByRole("alertdialog", { name: "Cancel this debate?" }));
     await app.user.click(dialog.getByRole("button", { name: "Keep it going" }));
     expect(app.server.debates.debates.find((row) => row.id === "deb_paper")?.status).toBe("open");
-    await app.user.click(screen.getByRole("button", { name: "Cancel debate" }));
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Cancel debate" }));
     const again = within(await screen.findByRole("alertdialog", { name: "Cancel this debate?" }));
     await app.user.click(again.getByRole("button", { name: "Cancel debate" }));
     expect(await screen.findByText("The debate was canceled")).toBeDefined();
-    expect(await screen.findByText("This debate is closed. Nothing more can be posted.")).toBeDefined();
+    expect(await screen.findByText("It was canceled.")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Conclude now" }) === null).toBe(true);
     // A canceled debate is no longer blind: who said what shows.
     expect(await screen.findByRole("rowheader", { name: /^Scout/ })).toBeDefined();
@@ -183,7 +185,7 @@ describe("an action starts once, however fast the clicks", () => {
 
   test("a position", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana" });
-    const turn = within(await screen.findByRole("region", { name: "It's your turn" }));
+    const turn = within(await screen.findByRole("form", { name: "It's your turn" }));
     await app.user.type(turn.getByRole("textbox", { name: "Your argument" }), "Faster wins.");
     await twice(turn.getByRole("button", { name: "Give my position" }));
     expect(await screen.findByText("Your position is in")).toBeDefined();
@@ -211,8 +213,8 @@ describe("an action starts once, however fast the clicks", () => {
 
   test("steps into issues: a click while the debate reloads makes nothing twice", async () => {
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana" });
-    const synthesis = within(await screen.findByRole("region", { name: "Synthesis" }));
-    const button = synthesis.getByRole("button", { name: "Turn 2 steps into issues" });
+    const steps = within(await screen.findByRole("group", { name: "Next steps" }));
+    const button = steps.getByRole("button", { name: "Turn 2 steps into issues" });
     // The reload after the issues are made answers late, as on a slow network.
     const late = app.server.delay("getDebate");
     await app.user.click(button);
@@ -221,9 +223,7 @@ describe("an action starts once, however fast the clicks", () => {
       fireEvent.click(button);
     });
     late.release();
-    await waitFor(() =>
-      expect(synthesis.queryByRole("button", { name: /into issues?/ }) === null).toBe(true),
-    );
+    await waitFor(() => expect(steps.queryByRole("button", { name: /into issues?/ }) === null).toBe(true));
     expect(callsOf(app, "createDebateIssue")).toBe(1);
     expect(app.server.debates.debates.find((row) => row.id === "deb_logo")?.issues.length).toBe(2);
   });
@@ -240,8 +240,8 @@ describe("an action starts once, however fast the clicks", () => {
       return true;
     });
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
-    const synthesis = within(await screen.findByRole("region", { name: "Synthesis" }));
-    const button = synthesis.getByRole("button", { name: "Turn 2 steps into issues" });
+    const steps = within(await screen.findByRole("group", { name: "Next steps" }));
+    const button = steps.getByRole("button", { name: "Turn 2 steps into issues" });
     // The reload that would show them as made is slow.
     const late = server.delay("getDebate");
     await app.user.click(button);
@@ -251,7 +251,7 @@ describe("an action starts once, however fast the clicks", () => {
     });
     late.release();
     await waitFor(() =>
-      expect(synthesis.queryByRole("button", { name: /into (issues|an issue)/ }) === null).toBe(true),
+      expect(screen.queryByRole("button", { name: /into (issues|an issue)/ }) === null).toBe(true),
     );
     expect(callsOf(app, "createDebateIssue")).toBe(1);
     expect(logo.issues.length).toBe(2);
@@ -261,7 +261,7 @@ describe("an action starts once, however fast the clicks", () => {
     const server = newServer();
     const logo = server.debates.debates.find((row) => row.id === "deb_logo");
     if (logo?.synthesis == null) throw new Error("the seed has no logo synthesis");
-    logo.synthesis.structured.items = Array.from({ length: 31 }, (_, n) => ({ title: `Step ${n + 1}` }));
+    logo.steps.structured.items = Array.from({ length: 31 }, (_, n) => ({ title: `Step ${n + 1}` }));
     // The second batch (the 31st step alone) fails once.
     server.force(
       "createDebateIssue",
@@ -270,11 +270,11 @@ describe("an action starts once, however fast the clicks", () => {
       (params) => Array.isArray(params.items) && params.items.length === 1,
     );
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
-    const synthesis = within(await screen.findByRole("region", { name: "Synthesis" }));
+    const steps = within(await screen.findByRole("group", { name: "Next steps" }));
     // The reload after the batches fails too, so the page can't learn from the server what was made.
     server.force("getDebate", { kind: "error", status: 503, code: "unavailable" }, 50);
-    await app.user.click(synthesis.getByRole("button", { name: "Turn 31 steps into issues" }));
-    const retry = await synthesis.findByRole("button", { name: "Turn 1 step into an issue" });
+    await app.user.click(steps.getByRole("button", { name: "Turn 31 steps into issues" }));
+    const retry = await screen.findByRole("button", { name: "Turn 1 step into an issue" });
     await app.user.click(retry);
     expect(await screen.findByText("1 issue created")).toBeDefined();
     const sent = app.server.calls
@@ -287,7 +287,7 @@ describe("an action starts once, however fast the clicks", () => {
 
   test("a comment typed while the last one was sending stays", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_iris" });
-    const box = within(await screen.findByRole("region", { name: "Add a comment" }));
+    const box = within(await screen.findByRole("form", { name: "Add a comment" }));
     const field = box.getByRole("textbox", { name: "Add a comment" }) as HTMLTextAreaElement;
     await app.user.type(field, "First thought.");
     const held = app.server.hold("createDebatePost");
@@ -300,8 +300,8 @@ describe("an action starts once, however fast the clicks", () => {
 
   test("steps into issues: each one is made once", async () => {
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana" });
-    const synthesis = within(await screen.findByRole("region", { name: "Synthesis" }));
-    await twice(synthesis.getByRole("button", { name: "Turn 2 steps into issues" }));
+    const steps = within(await screen.findByRole("group", { name: "Next steps" }));
+    await twice(steps.getByRole("button", { name: "Turn 2 steps into issues" }));
     expect(await screen.findByText("2 issues created")).toBeDefined();
     expect(callsOf(app, "createDebateIssue")).toBe(1);
     expect(app.server.debates.debates.find((row) => row.id === "deb_logo")?.issues.length).toBe(2);
@@ -314,7 +314,7 @@ describe("a stuck debate", () => {
     const conclude = await screen.findByRole("button", { name: "Conclude now" });
     expect(conclude.hasAttribute("disabled")).toBe(false);
     await app.user.click(conclude);
-    expect(await screen.findByRole("region", { name: "Synthesis" })).toBeDefined();
+    expect(await screen.findByRole("group", { name: "Synthesis" })).toBeDefined();
   });
 
   test("who opened it tries again; anyone else only reads why", async () => {
@@ -325,7 +325,7 @@ describe("a stuck debate", () => {
     await asOpener.user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("The debate picked up again")).toBeDefined();
     // Nobody was left to answer in the round: it goes on to the synthesis.
-    expect(await screen.findByRole("region", { name: "Synthesis" })).toBeDefined();
+    expect(await screen.findByRole("group", { name: "Synthesis" })).toBeDefined();
     asOpener.unmount();
 
     const server = newServer();
@@ -348,30 +348,33 @@ describe("a concluded debate", () => {
 
   test("the synthesis, its open points and the vote before and after", async () => {
     await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_iris" });
-    const synthesis = within(await screen.findByRole("region", { name: "Synthesis" }));
+    const synthesis = within(await screen.findByRole("group", { name: "Synthesis" }));
     expect(synthesis.getByText("Use the round mark on the sign.")).toBeDefined();
     expect(synthesis.getByText("It reads at any size")).toBeDefined();
     expect(synthesis.getByText("would have to show: that it shows at night")).toBeDefined();
     expect(synthesis.getByText("Split, Round mark 1, Wordmark 1")).toBeDefined();
     // Iris didn't open it: no steps to turn into issues, no verdict buttons.
-    expect(synthesis.queryByRole("button", { name: /into issues?/ }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: /into issues?/ }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Revert the verdict" }) === null).toBe(true);
     expect(screen.getByText(/^Accepted by Ana Beatriz Souza/)).toBeDefined();
   });
 
   test("who steers it turns steps into issues, and they aren't offered again", async () => {
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana" });
-    const synthesis = within(await screen.findByRole("region", { name: "Synthesis" }));
-    expect(synthesis.getByRole("checkbox", { name: "Order the sign (for Scout)" })).toBeDefined();
-    await app.user.click(synthesis.getByRole("checkbox", { name: "Tell the landlord" }));
-    await app.user.click(synthesis.getByRole("button", { name: "Turn 1 step into an issue" }));
+    const steps = within(await screen.findByRole("group", { name: "Next steps" }));
+    expect(steps.getByRole("switch", { name: "Order the sign" })).toBeDefined();
+    expect(steps.getByText("For Scout")).toBeDefined();
+    await app.user.click(steps.getByRole("switch", { name: "Tell the landlord" }));
+    await app.user.click(steps.getByRole("button", { name: "Turn 1 step into an issue" }));
     expect(await screen.findByText("1 issue created")).toBeDefined();
-    expect(await synthesis.findByRole("link", { name: /^#\d+ Order the sign$/ })).toBeDefined();
+    const issues = within(await screen.findByRole("list", { name: "Issues from this debate" }));
+    expect(issues.getByRole("link", { name: /^#\d+ Order the sign$/ })).toBeDefined();
     // The issue was really made, where the debate lives.
     const made = app.server.work.issues.find((issue) => issue.title === "Order the sign");
     expect(made?.channelId ?? null).toBe(null);
-    expect(synthesis.queryByRole("checkbox", { name: "Order the sign (for Scout)" }) === null).toBe(true);
-    expect(synthesis.getByRole("checkbox", { name: "Tell the landlord" })).toBeDefined();
+    const left = within(screen.getByRole("group", { name: "Next steps" }));
+    expect(left.queryByRole("switch", { name: "Order the sign" }) === null).toBe(true);
+    expect(left.getByRole("switch", { name: "Tell the landlord" })).toBeDefined();
   });
 
   test("the verdict is reverted by who steers it", async () => {
@@ -435,11 +438,13 @@ describe("a concluded debate", () => {
 
   test("spend shows only to who may see it", async () => {
     const asOwner = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana" });
-    expect(await screen.findByText("Spent so far: $0.0123")).toBeDefined();
+    expect(await screen.findByText("Spent")).toBeDefined();
+    expect(screen.getByText("$0.0123")).toBeDefined();
     asOwner.unmount();
     await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_iris" });
     await screen.findByRole("heading", { level: 1, name: "Which logo goes on the new sign?" });
-    expect(screen.queryByText(/Spent so far/) === null).toBe(true);
+    expect(screen.queryByText("Spent") === null).toBe(true);
+    expect(screen.queryByText("$0.0123") === null).toBe(true);
   });
 });
 

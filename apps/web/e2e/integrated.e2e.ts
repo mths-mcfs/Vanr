@@ -239,24 +239,24 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       .getByRole("button", { name: t("debates", "list.start") })
       .first()
       .click();
-    const table = page.getByRole("dialog", { name: t("debates", "start.title") });
+    const table = page.getByRole("form", { name: t("debates", "start.title") });
     await table.getByRole("textbox", { name: t("debates", "start.question") }).fill(question);
     await table.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await table.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
     await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
-    await table.getByRole("checkbox", { name: "Kilns" }).click();
-    await table.getByRole("checkbox", { name: member.name }).click();
+    await table.getByRole("switch", { name: "Kilns" }).click();
+    await table.getByRole("switch", { name: member.name }).click();
     await table.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: question })).toBeVisible();
     const debate = new URL(page.url()).pathname;
     await openArea(theirs, t, "debates");
     await expect(
       theirs
-        .getByRole("region", { name: t("debates", "list.group.you", { count: 1 }) })
-        .getByRole("article", { name: question }),
+        .getByRole("list", { name: t("debates", "list.group.running") })
+        .getByRole("link", { name: new RegExp(question.replace("?", "\\?")) }),
     ).toBeVisible({ timeout: 30_000 });
     await theirs.goto(debate);
-    const turn = theirs.getByRole("region", { name: t("debates", "turn.title") });
+    const turn = theirs.getByRole("group", { name: t("debates", "turn.title") });
     await turn.getByRole("combobox", { name: t("debates", "turn.answer") }).click();
     await theirs.getByRole("option", { name: "Yes", exact: true }).click();
     await turn.getByRole("combobox", { name: t("debates", "turn.confidence") }).click();
@@ -266,7 +266,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await turn.getByRole("textbox", { name: t("debates", "turn.text") }).fill("The orders keep growing.");
     await turn.getByRole("button", { name: t("debates", "turn.send") }).click();
     await expect(theirs.getByText(t("debates", "turn.sent"), { exact: true })).toBeVisible();
-    await expect(theirs.getByRole("region", { name: t("debates", "out.title") })).toBeVisible({
+    await expect(theirs.getByRole("group", { name: t("debates", "out.title") })).toBeVisible({
       timeout: 45_000,
     });
     await page.reload();

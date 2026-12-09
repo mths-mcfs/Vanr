@@ -1,33 +1,36 @@
-// The debates the person sees. In the plain view, the ones that wait on them and the ones being argued
-// right now come first, each in its own group, and are not repeated below. A search or another view
-// shows one list instead. Each debate shows its question, its state, the round it is in, its table, its
-// goal (or why it is stuck) and when it last moved. Starting one opens its page.
+// The debates the person sees, in two groups: running (what waits on them first) and concluded. A row is
+// the question, the sectors at its table and its state or how it ended; it opens the debate. A search
+// narrows both groups, and the "more" menu keeps only the debates the person takes part in. Two sub-views
+// have their own address: `?view=new` starts a debate and `?view=metrics` says how the last 90 days went.
 import { useApiQuery } from "@vanr/client/react";
 import type { Debate } from "@vanr/contract";
-import { Button, EmptyState, Field, Input, Tabs, TabsList, TabsTrigger } from "@vanr/ui";
-import { Plus } from "lucide-react";
+import { Button, EmptyState, Group, Icon, Input, MenuRadioGroup, MenuRadioItem, Row, Screen } from "@vanr/ui";
+import { Plus, Search } from "lucide-react";
 import { useState } from "react";
-import { AppLink, useRouteParams } from "../../app/navigation.tsx";
+import { z } from "zod";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { DebateMetrics } from "./Metrics.tsx";
-import { NewDebateDialog } from "./NewDebate.tsx";
-import { DebateState, RoundRail, Table, useRoundLabel } from "./parts.tsx";
+import { NewDebate } from "./NewDebate.tsx";
+import { MoreMenu, useOutcomeOf, useStateOf } from "./parts.tsx";
 import {
   type Directory,
   isFinished,
   needsMe,
   QUESTION_MAX,
   seatsOf,
-  stalledBy,
+  sectorsOf,
   takesPart,
   useDirectory,
   useMe,
 } from "./shared.tsx";
 
-const VIEWS = ["ongoing", "finished", "yours"] as const;
-type View = (typeof VIEWS)[number];
+const ListSearch = z.object({
+  view: z.enum(["new", "metrics"]).optional(),
+  mine: z.literal("1").optional(),
+});
+const NO_SEARCH: z.infer<typeof ListSearch> = {};
 
 export function DebatesScreen() {
   const { workspaceId } = useRouteParams("debates");
@@ -35,23 +38,38 @@ export function DebatesScreen() {
 }
 
 function DebatesView({ workspaceId }: { workspaceId: string }) {
-  const t = useMessages("debates");
   const shell = useMessages("shell");
-  const me = useMe(workspaceId).id;
+  const search = useSearch(ListSearch, NO_SEARCH);
   const directory = useDirectory(workspaceId);
-  const [view, setView] = useState<View>("ongoing");
-  const [text, setText] = useState("");
-  const [starting, setStarting] = useState(false);
   useDocumentTitle(shell("route.debates"));
+  if (search.view === "new") return <NewDebate workspaceId={workspaceId} directory={directory} />;
+  if (search.view === "metrics") return <DebateMetrics workspaceId={workspaceId} />;
+  return <DebateList workspaceId={workspaceId} directory={directory} mine={search.mine === "1"} />;
+}
+
+function DebateList({
+  workspaceId,
+  directory,
+  mine,
+}: {
+  workspaceId: string;
+  directory: Directory;
+  mine: boolean;
+}) {
+  const t = useMessages("debates");
+  const me = useMe(workspaceId).id;
+  const go = useGo();
+  const [text, setText] = useState("");
   const list = useApiQuery("listDebates", { workspaceId });
 
   const start = (
-    <Button variant="primary" icon={<Plus size={16} />} onClick={() => setStarting(true)}>
+    <Button
+      variant="primary"
+      icon={<Icon icon={Plus} size="sm" />}
+      onClick={() => void go("debates", { workspaceId }, { search: { view: "new" } })}
+    >
       {t("list.start")}
     </Button>
-  );
-  const dialog = starting && (
-    <NewDebateDialog workspaceId={workspaceId} directory={directory} onClose={() => setStarting(false)} />
   );
 
   if (list.isPending) return <ScreenLoading />;
@@ -66,6 +84,13 @@ function DebatesView({ workspaceId }: { workspaceId: string }) {
     );
   }
   const all = list.data;
+  if (all.length === 0)
+    return (
+      <Screen>
+        <EmptyState title={t("list.empty")} action={start} />
+      </Screen>
+    );
+
   const needle = text.trim().toLocaleLowerCase();
   const matches = (debate: Debate) =>
     needle === "" ||
@@ -73,110 +98,66 @@ function DebatesView({ workspaceId }: { workspaceId: string }) {
       .join("\n")
       .toLocaleLowerCase()
       .includes(needle);
-  const inView = (debate: Debate) =>
-    view === "ongoing"
-      ? !isFinished(debate)
-      : view === "finished"
-        ? isFinished(debate)
-        : takesPart(debate, me);
-  // Only the plain view groups; there a debate shown in a group is not listed again below.
-  const grouped = view === "ongoing" && needle === "";
-  const mine = grouped ? all.filter((debate) => needsMe(debate, me)) : [];
-  const live = grouped
-    ? all.filter((debate) => debate.status === "open" && debate.phase === "debating" && !needsMe(debate, me))
-    : [];
-  const above = new Set([...mine, ...live].map((debate) => debate.id));
-  const rest = all.filter((debate) => !above.has(debate.id) && inView(debate) && matches(debate));
-  const rows = (debates: Debate[], label: string) => (
-    <ul className="debate-list" aria-label={label}>
-      {debates.map((debate) => (
-        <li key={debate.id}>
-          <DebateRow workspaceId={workspaceId} debate={debate} me={me} directory={directory} />
-        </li>
-      ))}
-    </ul>
-  );
-  const groupTitle = (count: number) => t("list.group.you", { count });
-  const liveTitle = t("list.group.live", { count: live.length });
+  const shown = all.filter((debate) => matches(debate) && (!mine || takesPart(debate, me)));
+  // What waits on the person comes first; otherwise the server's order (last moved first) stands.
+  const running = shown
+    .filter((debate) => !isFinished(debate))
+    .sort((a, b) => Number(needsMe(b, me)) - Number(needsMe(a, me)));
+  const concluded = shown.filter(isFinished);
+  const rows = (debates: Debate[]) =>
+    debates.map((debate) => (
+      <DebateRow key={debate.id} workspaceId={workspaceId} debate={debate} me={me} directory={directory} />
+    ));
 
   return (
-    <div className="page page--wide debates">
-      <header className="debates__head">
-        <div className="debates__lead">
-          <h1 className="page__title">{shell("route.debates")}</h1>
-          <p className="page__muted">{t("list.intro")}</p>
+    <Screen className="debates">
+      <div className="debates-bar">
+        <div className="debates-bar__search">
+          <Icon icon={Search} size="sm" />
+          <Input
+            type="search"
+            aria-label={t("list.search")}
+            placeholder={t("list.search")}
+            value={text}
+            maxLength={QUESTION_MAX}
+            onChange={(event) => setText(event.target.value)}
+          />
         </div>
+        <MoreMenu label={t("list.more")}>
+          <MenuRadioGroup
+            value={mine ? "mine" : "all"}
+            onValueChange={(value) =>
+              void go("debates", { workspaceId }, { search: value === "mine" ? { mine: "1" } : {} })
+            }
+          >
+            <MenuRadioItem value="all">{t("list.view.all")}</MenuRadioItem>
+            <MenuRadioItem value="mine">{t("list.view.yours")}</MenuRadioItem>
+          </MenuRadioGroup>
+        </MoreMenu>
         {start}
-      </header>
-      <DebateMetrics workspaceId={workspaceId} />
-      {all.length === 0 ? (
-        <EmptyState
-          className="page__narrow"
-          title={t("list.empty.title")}
-          description={t("list.empty.body")}
-          action={start}
-        />
-      ) : (
-        <>
-          {mine.length > 0 && (
-            <section className="debates__group debates__group--you" aria-label={groupTitle(mine.length)}>
-              <h2 className="debates__group-title">{groupTitle(mine.length)}</h2>
-              {rows(mine, groupTitle(mine.length))}
-            </section>
-          )}
-          {live.length > 0 && (
-            <section className="debates__group" aria-label={liveTitle}>
-              <h2 className="debates__group-title">{liveTitle}</h2>
-              {rows(live, liveTitle)}
-            </section>
-          )}
-          <div className="debates__tools">
-            <Field label={t("list.search")} hint={t("list.search.hint")} className="debates__search">
-              <Input
-                type="search"
-                value={text}
-                maxLength={QUESTION_MAX}
-                onChange={(event) => setText(event.target.value)}
-              />
-            </Field>
-            <Tabs
-              value={view}
-              onValueChange={(value) => setView(VIEWS.find((each) => each === value) ?? "ongoing")}
-            >
-              <TabsList aria-label={t("list.view")}>
-                {VIEWS.map((each) => (
-                  <TabsTrigger key={each} value={each}>
-                    {t(`list.view.${each}`)}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </Tabs>
-          </div>
-          {rest.length > 0 ? (
-            rows(rest, above.size > 0 ? t("list.group.rest") : t("list.all"))
-          ) : (
-            <p className="debates__note">{above.size > 0 ? t("list.noneLeft") : t("list.noMatch")}</p>
-          )}
-        </>
+      </div>
+      {running.length === 0 && concluded.length === 0 && <p className="debates__note">{t("list.noMatch")}</p>}
+      {running.length > 0 && (
+        <Group list label={t("list.group.running")}>
+          {rows(running)}
+        </Group>
       )}
-      {dialog}
-    </div>
+      {concluded.length > 0 && (
+        <Group list label={t("list.group.concluded")}>
+          {rows(concluded)}
+        </Group>
+      )}
+      <Group label={t("list.group.numbers")}>
+        <Row
+          title={t("metrics.toggle", { days: 90 })}
+          link={<AppLink route="debates" params={{ workspaceId }} search={{ view: "metrics" }} />}
+        />
+      </Group>
+    </Screen>
   );
 }
 
-/** Why a row is stuck, saying no more than the person may know about who stalled it. */
-function StuckText({ debate, directory }: { debate: Debate; directory: Directory }) {
-  const t = useMessages("debates");
-  if (debate.stallInfo === null) return null;
-  const who = stalledBy(debate.stallInfo, debate.anonymous);
-  if (who.kind === "agent")
-    return t("row.stuck", {
-      who: directory.name({ type: "agent", id: who.agentId }),
-      reason: debate.stallInfo.reason,
-    });
-  return who.kind === "letter" ? t("row.stuckLetter", { letter: who.letter }) : t("row.stuckBlind");
-}
-
+/** One debate: its question, the sectors at its table, and its state or how it ended. */
 function DebateRow({
   workspaceId,
   debate,
@@ -188,31 +169,17 @@ function DebateRow({
   me: string;
   directory: Directory;
 }) {
-  const t = useMessages("debates");
-  const when = useRelativeTime();
-  const roundLabel = useRoundLabel();
-  const stuck = debate.status === "stalled" ? debate.stallInfo : null;
+  const stateOf = useStateOf();
+  const outcomeOf = useOutcomeOf();
+  const sectors = sectorsOf(debate).map((id) => directory.name({ type: "sector", id }));
+  const state = stateOf(debate, me);
   return (
-    <article className="debate-row" data-status={debate.status} aria-label={debate.title}>
-      <div className="debate-row__head">
-        <AppLink className="debate-row__title" route="debate" params={{ workspaceId, debateId: debate.id }}>
-          {debate.title}
-        </AppLink>
-        <DebateState debate={debate} me={me} />
-      </div>
-      <div className="debate-row__progress">
-        <RoundRail debate={debate} />
-        <span>{roundLabel(debate)}</span>
-        <Table debate={debate} directory={directory} />
-      </div>
-      {/* A goal left blank is the question again: shown once. While the debate is blind, which agent
-          got stuck would give away its letter, so the row says only that someone is. */}
-      {(stuck !== null || debate.goal.trim() !== debate.title.trim()) && (
-        <p className="debate-row__goal" data-stuck={stuck !== null || undefined}>
-          {stuck === null ? debate.goal : <StuckText debate={debate} directory={directory} />}
-        </p>
-      )}
-      <p className="debate-row__when">{t("list.updated", { when: when(debate.updatedAt) })}</p>
-    </article>
+    <Row
+      title={debate.title}
+      detail={sectors.length > 0 ? sectors.join(", ") : undefined}
+      value={isFinished(debate) ? outcomeOf(debate) : state.text}
+      valueTone={!isFinished(debate) && state.mine ? "decision" : "muted"}
+      link={<AppLink route="debate" params={{ workspaceId, debateId: debate.id }} />}
+    />
   );
 }
