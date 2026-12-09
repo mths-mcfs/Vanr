@@ -53,9 +53,11 @@ describe("general settings", () => {
     expect(screen.queryByRole("button", { name: /Time zone/ }) === null).toBe(true);
     expect(screen.getByRole("switch", { name: /Approval reviewer/ }).hasAttribute("disabled")).toBe(true);
     // The context opens to be read in full, with nothing to save.
-    await app.user.click(screen.getByRole("button", { name: /Context for agents/ }));
-    const dialog = await screen.findByRole("dialog", { name: "What the agents know about this workspace" });
-    expect((within(dialog).getByLabelText("Context for agents") as HTMLTextAreaElement).readOnly).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: /Context for the agent/ }));
+    const dialog = await screen.findByRole("dialog", { name: "What the agent knows about this workspace" });
+    expect((within(dialog).getByLabelText("Context for the agent") as HTMLTextAreaElement).readOnly).toBe(
+      true,
+    );
     expect(within(dialog).queryByRole("button", { name: "Save" }) === null).toBe(true);
   });
 

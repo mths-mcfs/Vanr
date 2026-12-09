@@ -12,55 +12,38 @@ import {
   DialogContent,
   Field,
   Group,
+  GroupLabel,
   Icon,
-  IdentityRow,
   Input,
   Row,
   Select,
   SelectItem,
 } from "@vanr/ui";
 import { Copy } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useSession } from "../../../session/react.tsx";
-import {
-  EditDialog,
-  SectionError,
-  SectionLoading,
-  useOutcome,
-  useWorkspaceAccess,
-  useWorkspaceSummary,
-  WorkspaceTile,
-} from "./shared.tsx";
+import { EditDialog, SectionError, SectionLoading, useOutcome, useWorkspaceAccess } from "./shared.tsx";
 
 export function MembersSection() {
   const t = useMessages("settings");
-  const { workspaceId, may } = useWorkspaceAccess();
-  const workspace = useWorkspaceSummary();
-  const members = useApiQuery("listMembers", { workspaceId });
+  const { may } = useWorkspaceAccess();
+  const label = useId();
   const [inviting, setInviting] = useState(false);
   const manage = may("manage_members");
   return (
     <>
-      <Group>
-        <IdentityRow
-          tile={<WorkspaceTile name={workspace.name} logo={workspace.logo} />}
-          name={workspace.name}
-          nameAs="h3"
-          {...(members.data !== undefined && {
-            description: t("members.count", { count: members.data.length }),
-          })}
-          trailing={
-            manage ? (
-              <Button variant="primary" onClick={() => setInviting(true)}>
-                {t("members.inviteOpen")}
-              </Button>
-            ) : undefined
-          }
-        />
-      </Group>
-      <MemberList manage={manage} />
+      {/* The people's label and the screen's one primary action share the first line. */}
+      <div className="settings-head">
+        <GroupLabel id={label}>{t("members.list")}</GroupLabel>
+        {manage && (
+          <Button variant="primary" onClick={() => setInviting(true)}>
+            {t("members.inviteOpen")}
+          </Button>
+        )}
+      </div>
+      <MemberList manage={manage} labelledBy={label} />
       {manage && <PendingInvitations />}
       {inviting && <InviteDialog onClose={() => setInviting(false)} />}
     </>
@@ -200,7 +183,7 @@ function InviteResults({ results }: { results: readonly BatchInviteResult[] }) {
 const ROLES: readonly Role[] = ["member", "admin", "owner"];
 const roleOf = (value: string): Role => ROLES.find((role) => role === value) ?? "member";
 
-function MemberList({ manage }: { manage: boolean }) {
+function MemberList({ manage, labelledBy }: { manage: boolean; labelledBy: string }) {
   const t = useMessages("settings");
   const { workspaceId, may } = useWorkspaceAccess();
   const { me } = useSession();
@@ -232,7 +215,7 @@ function MemberList({ manage }: { manage: boolean }) {
 
   return (
     <>
-      <Group label={t("members.list")} className="settings-people">
+      <Group aria-labelledby={labelledBy} className="settings-people">
         {members.data.map((member) => (
           <Row
             key={member.userId}
@@ -250,7 +233,7 @@ function MemberList({ manage }: { manage: boolean }) {
                 {member.userId === me?.user.id && <span className="settings-you"> {t("members.you")}</span>}
               </>
             }
-            detail={`@${member.handle} · ${member.email}`}
+            detail={member.email}
             value={t(`role.${member.role}`)}
             {...(changeable(member) && { onClick: () => setOpen(member.userId), trailing: "chevron" })}
           />

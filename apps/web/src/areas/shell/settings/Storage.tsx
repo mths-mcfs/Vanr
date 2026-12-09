@@ -13,7 +13,6 @@ import {
   Field,
   Group,
   GroupActions,
-  IdentityRow,
   Input,
   Meter,
   Radio,
@@ -25,15 +24,7 @@ import { useRef, useState } from "react";
 import { z } from "zod";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import {
-  EditDialog,
-  SectionError,
-  SectionLoading,
-  useOutcome,
-  useWorkspaceAccess,
-  useWorkspaceSummary,
-  WorkspaceTile,
-} from "./shared.tsx";
+import { EditDialog, SectionError, SectionLoading, useOutcome, useWorkspaceAccess } from "./shared.tsx";
 
 // The server's limits (routes/integrations.ts, s3Input).
 const LIMIT = { endpoint: 500, region: 64, bucketMin: 3, bucketMax: 63, prefix: 200, key: 200 } as const;
@@ -89,18 +80,11 @@ export function StorageSection() {
 
 function Overview({ workspaceId, current }: { workspaceId: string; current: StorageConfig }) {
   const t = useMessages("settings");
-  const workspace = useWorkspaceSummary();
   const [editing, setEditing] = useState(false);
   const edit = { onClick: () => setEditing(true), trailing: "chevron" as const };
   return (
     <>
-      <Group>
-        <IdentityRow
-          tile={<WorkspaceTile name={workspace.name} logo={workspace.logo} />}
-          name={workspace.name}
-          nameAs="h3"
-          description={t("storage.lead")}
-        />
+      <Group aria-describedby="storage-lead">
         <Row
           kind="property"
           title={t("storage.where")}
@@ -130,6 +114,9 @@ function Overview({ workspaceId, current }: { workspaceId: string; current: Stor
           </>
         )}
       </Group>
+      <p className="settings-note" id="storage-lead">
+        {t("storage.lead")}
+      </p>
       {current.kind === "s3" && <Copy workspaceId={workspaceId} transfer={current.transfer} />}
       {editing && <Editor workspaceId={workspaceId} current={current} onClose={() => setEditing(false)} />}
     </>

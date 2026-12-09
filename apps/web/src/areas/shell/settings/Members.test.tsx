@@ -1,6 +1,6 @@
 // Members and invitations. Ana owns Birchwood, Jonas is an admin there, Íris and Tomás are members.
 import { describe, expect, test } from "bun:test";
-import { act, screen, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 import { parseEmails } from "./Members.tsx";
 
@@ -15,7 +15,7 @@ const roleOf = (server: ReturnType<typeof newServer>, userId: string) =>
 type App = Awaited<ReturnType<typeof renderApp>>;
 /** Opens a person's dialog from their row. */
 const open = async (app: App, name: string) => {
-  await app.user.click(await screen.findByRole("button", { name: new RegExp(`^${name} @`) }));
+  await app.user.click(await screen.findByRole("button", { name: new RegExp(`^${name} \\S+@`) }));
   return screen.findByRole("dialog", { name });
 };
 /** Opens the invitation form. */
@@ -27,9 +27,9 @@ const inviting = async (app: App) => {
 describe("members", () => {
   test("a member sees who is here and their roles, and nothing to change", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_iris" });
-    expect(await screen.findByText("4 members")).toBeDefined();
     await screen.findByRole("list", { name: "People" });
-    expect(row("Jonas Lind")?.textContent).toContain("@jonas · jonas@birchwood.example");
+    expect(within(people()).getAllByRole("listitem")).toHaveLength(4);
+    expect(row("Jonas Lind")?.textContent).toContain("jonas@birchwood.example");
     expect(row("Jonas Lind")?.textContent).toContain("Admin");
     expect(within(people()).queryByRole("button") === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Invite people" }) === null).toBe(true);
@@ -106,7 +106,8 @@ describe("members", () => {
     );
     expect(await screen.findByText("Tomás Eriksen was removed.")).toBeDefined();
     expect(roleOf(app.server, "usr_tomas")).toBeUndefined();
-    expect(await screen.findByText("3 members")).toBeDefined();
+    await waitFor(() => expect(row("Tomás Eriksen") === null).toBe(true));
+    expect(within(people()).getAllByRole("listitem")).toHaveLength(3);
   });
 });
 

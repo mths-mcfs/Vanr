@@ -15,10 +15,10 @@ export default {
   "general.you.member": "Você é membro deste espaço de trabalho.",
   "general.name": "Nome",
   "general.nameRequired": "O espaço de trabalho precisa de um nome.",
-  "general.context": "Contexto para os agentes",
+  "general.context": "Contexto para o agente",
   "general.contextEmpty": "Ainda não escrito",
   "general.contextHint":
-    "O que os agentes devem saber deste espaço de trabalho: quem vocês são, o que fazem, como trabalham.",
+    "O que o agente deve saber deste espaço de trabalho: quem vocês são, o que fazem, como trabalham.",
   "general.contextLeft": { one: "Resta {count} caractere.", other: "Restam {count} caracteres." },
   "general.timezone": "Fuso horário",
   "general.timezoneHint":
@@ -28,7 +28,7 @@ export default {
   "general.saveFailed": "As configurações não foram salvas",
   "general.approvals": "Aprovações",
   "general.edit.name": "Renomear o espaço de trabalho",
-  "general.edit.context": "O que os agentes sabem deste espaço de trabalho",
+  "general.edit.context": "O que o agente sabe deste espaço de trabalho",
   "general.edit.timezone": "Mudar o fuso horário",
   "general.reviewer": "Revisor de aprovações",
   "general.reviewerHint":
@@ -71,7 +71,6 @@ export default {
   "members.inviteFailed": "O convite não foi enviado",
   "members.copied": "Link do convite copiado.",
   "members.failed": "Não foi possível carregar os membros",
-  "members.count": { one: "{count} membro", other: "{count} membros" },
   "members.list": "Pessoas",
   "members.you": "(você)",
   "members.changeRole": "Mudar o papel de {name}",

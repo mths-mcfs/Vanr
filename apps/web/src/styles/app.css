@@ -1522,6 +1522,20 @@
     max-width: calc(var(--_width) + 2 * var(--vr-space-6));
   }
 
+  /* A group label sharing its line with the screen's one primary action, on the right. */
+  .settings-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-4);
+    min-height: 2.25rem;
+    margin-bottom: 0.625rem;
+  }
+
+  .settings-head .vr-group-label {
+    margin: 0 4px;
+  }
+
   /* The section's own titles are for assistive tech: a first group label sits at the top. */
   .settings__screen > .vr-visually-hidden + .vr-group-label {
     margin-top: 0;

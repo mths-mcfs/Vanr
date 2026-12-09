@@ -23,9 +23,8 @@ describe("em português", () => {
       signedInAs: "usr_jonas",
       languages,
     });
-    expect(await screen.findByText("4 membros")).toBeDefined();
-    expect(screen.getByRole("list", { name: "Pessoas" })).toBeDefined();
-    await app.user.click(await screen.findByRole("button", { name: /^Tomás Eriksen @/ }));
+    expect(await screen.findByRole("list", { name: "Pessoas" })).toBeDefined();
+    await app.user.click(await screen.findByRole("button", { name: /^Tomás Eriksen tomas@/ }));
     const dialog = await screen.findByRole("dialog", { name: "Tomás Eriksen" });
     await chooseOption(
       app,
