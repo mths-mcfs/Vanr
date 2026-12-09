@@ -94,6 +94,7 @@ export function DeskScreen() {
   if (conversationId)
     return (
       <div className="desk" data-conversation="open">
+        <h1 className="vr-visually-hidden">{t("title")}</h1>
         <section className="desk-side" aria-label={t("queue.label")}>
           {queue.waiting.length > 0 && (
             <SideList
@@ -211,10 +212,11 @@ export function DeskScreen() {
   );
 }
 
+/** The page's one level-1 heading: the Desk's name, for assistive tech; the screen shows no title. */
 function QueueTitle() {
   const t = useMessages("desk");
   useDocumentTitle(t("title"));
-  return null;
+  return <h1 className="vr-visually-hidden">{t("title")}</h1>;
 }
 
 /** The channel a conversation came through: a small quiet icon, named for assistive tech. */

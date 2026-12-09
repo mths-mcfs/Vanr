@@ -15,6 +15,7 @@ describe("Atendimento (pt-BR)", () => {
       server,
     });
 
+    expect(await screen.findByRole("heading", { level: 1, name: "Atendimento" })).toBeDefined();
     expect(await screen.findByRole("region", { name: "Fila de atendimento" })).toBeDefined();
     expect(await screen.findByText("Nota interna · visível só para o time e agentes")).toBeDefined();
     expect(screen.getByRole("button", { name: "Carregar anteriores" })).toBeDefined();
