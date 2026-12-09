@@ -692,7 +692,9 @@ describe("direct messages", () => {
     const server = newServer();
     server.force("createDm", { kind: "error", status: 403, code: "forbidden" }, 8);
     await open("/dm/person/usr_jonas", "usr_tomas", server);
-    expect(await screen.findByText("The conversation couldn't be opened")).toBeDefined();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "The conversation couldn't be opened" }),
+    ).toBeDefined();
     expect(screen.getByRole("button", { name: "Retry" })).toBeDefined();
   });
 });
