@@ -25,7 +25,7 @@ import {
 } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
 import { readableChannelsSql } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
 import {
@@ -153,7 +153,7 @@ type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork: boolea
 /**
  * The items the viewer sees, as one SQL condition, so a limit counts only those. An approval's item: its
  * owner, whoever decides for it, or a reader of its channel. Any other item: the sector's members (admins:
- * every sector), only readers of its wiki page (and the Base's host page, when named) and only readers of the
+ * every sector), only readers of its wiki page (and the Base's host pages, when named) and only readers of the
  * channel it came from when it names one.
  */
 function visibleSql(me: WorkspaceMember): SQL {
@@ -162,9 +162,12 @@ function visibleSql(me: WorkspaceMember): SQL {
   const inSector = admin
     ? sql`true`
     : sql`(${decisionItems.sectorId} is null or ${decisionItems.sectorId} in ${mySectors})`;
-  const readsPage = sql`(${decisionItems.subjectKind} is distinct from 'page' or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.subjectId} and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
+  // A page in the trash has no readers: its items leave the queue with it.
+  const readsPage = sql`(${decisionItems.subjectKind} is distinct from 'page' or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.subjectId} and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
   // A challenged premise on a Base hosted inside another wiki page requires read access to that host page too.
-  const readsHostPage = sql`(${decisionItems.payload}->>'hostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'hostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
+  const readsHostPage = sql`(${decisionItems.payload}->>'hostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'hostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
+  // A premise read through a linked view requires read access to the source Base's host page as well.
+  const readsSourceHostPage = sql`(${decisionItems.payload}->>'sourceHostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'sourceHostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
   // canDecideFor: the Principal Agent's requester; any other agent's owner, or whoever has manage_agents once the owner
   // left the workspace.
   const ownerLeft = can(me.role, "manage_agents")
@@ -179,7 +182,7 @@ function visibleSql(me: WorkspaceMember): SQL {
   const readsApproval = sql`(${decides} or ${noChannel} or ${approvals.channelId} in ${readableChannelsSql(me)})`;
   // An item raised from a channel (a Business CI gap) quotes it: only the channel's readers see it.
   const readsChannel = sql`(${decisionItems.payload}->>'channelId' is null or ${decisionItems.payload}->>'channelId' in ${readableChannelsSql(me)})`;
-  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsHostPage} and ${readsChannel}) end)`;
+  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsHostPage} and ${readsSourceHostPage} and ${readsChannel}) end)`;
 }
 
 /** Whether an approval's reader also sees its sector and process run: its decider, the sector, or an admin. */
@@ -199,7 +202,7 @@ const listed = (db: Db, me: WorkspaceMember) =>
     )
     .leftJoin(agents, eq(agents.id, approvals.agentId));
 
-/** A promotion conflict's pages the viewer does not read drop out of the item. */
+/** A promotion conflict's pages the viewer does not read, or that are in the trash, drop out of the item. */
 async function withoutUnreadPages(db: Db, me: WorkspaceMember, items: Listed[]): Promise<DecisionItem[]> {
   const conflictsOf = (l: Listed) =>
     l.row.kind === "wiki_promote_conflict" && Array.isArray(l.row.payload.conflicts)
@@ -217,6 +220,7 @@ async function withoutUnreadPages(db: Db, me: WorkspaceMember, items: Listed[]):
               and(
                 eq(knowledgePages.workspaceId, me.workspaceId),
                 inArray(knowledgePages.id, ids),
+                isNull(knowledgePages.deletedAt),
                 readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId }),
               ),
             )

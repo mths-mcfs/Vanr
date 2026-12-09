@@ -4,8 +4,8 @@
 // `knowledge.premise_challenged` in the same transaction that recorded the check, once per break: it fires
 // again only after the condition held again. A retried check finds the event's key taken and records nothing.
 //
-// Who may: anyone in the workspace who reads the page and the database's page, and for a sector's watcher
-// someone in that sector (or an admin). Changing or deleting one is for who created it, an admin or the
+// Who may: anyone in the workspace who reads the page and the database's page (and, for a query on a linked
+// view, the source database's page), and for a sector's watcher someone in that sector (or an admin). Changing or deleting one is for who created it, an admin or the
 // sector's lead. Every check runs as who created it: one who left the workspace, lost the page, or a database
 // that moved to another sector stops the watcher from checking.
 import type { ActorRef, KnowledgeWatcher, KnowledgeWatcherStatus } from "@vanr/contract";
@@ -119,6 +119,21 @@ async function readableDatabase(tx: Tx, viewer: WikiViewer, databaseId: string) 
   return base;
 }
 
+/**
+ * A linked view's source: when the query reads a table of another database (one a view of this one shows),
+ * `viewer` must read that database's page too, as if they opened the source itself.
+ */
+async function readableSource(tx: Tx, viewer: WikiViewer, databaseId: string, tableId: string | undefined) {
+  if (!tableId) return;
+  const [table] = await tx
+    .select({ databaseId: dbTables.databaseId })
+    .from(dbTables)
+    .where(and(eq(dbTables.workspaceId, viewer.workspaceId), eq(dbTables.id, tableId)));
+  // A table that is gone answers where the query runs (`tableOf`).
+  if (!table || table.databaseId === databaseId) return;
+  await readableDatabase(tx, viewer, table.databaseId);
+}
+
 /** The table the query reads: the database's own, or one a view of it shows (the bases' rule). */
 async function tableOf(tx: Tx, workspaceId: string, databaseId: string, tableId: string | undefined) {
   const own = await tx
@@ -184,10 +199,15 @@ async function requireManager(tx: Tx, row: WatcherRow, me: WorkspaceMember) {
   );
 }
 
-/** Whether `viewer` reads the watcher: its page (if any) and its database's page (if any). */
+/**
+ * Whether `viewer` reads the watcher: its page (if any), its database's page (if any) and, for a query on a
+ * linked view, the source database's page (if any).
+ */
 async function readsWatcher(tx: Tx, viewer: WikiViewer, row: WatcherRow): Promise<boolean> {
   try {
     await readableDatabase(tx, viewer, row.databaseId);
+    const tableId = row.query.tableId;
+    await readableSource(tx, viewer, row.databaseId, typeof tableId === "string" ? tableId : undefined);
   } catch (err) {
     if (err instanceof HttpError && err.status === 404) return false;
     throw err;
@@ -217,6 +237,7 @@ export async function createWatcher(deps: AppDeps, me: WorkspaceMember, input: W
     const page = input.pageSlug ? await pageBySlug(tx, viewer, input.pageSlug) : null;
     const sectorId = await sectorFor(tx, me, input.sectorId, base, page);
     await tableOf(tx, me.workspaceId, base.id, input.query.tableId);
+    await readableSource(tx, viewer, base.id, input.query.tableId);
     const [row] = await tx
       .insert(knowledgeWatchers)
       .values({
@@ -264,7 +285,10 @@ export async function updateWatcher(
   return writeTx(deps.db, async (tx) => {
     const row = await visibleWatcher(tx, me, id, true);
     await requireManager(tx, row, me);
-    if (patch.query) await tableOf(tx, row.workspaceId, row.databaseId, patch.query.tableId);
+    if (patch.query) {
+      await tableOf(tx, row.workspaceId, row.databaseId, patch.query.tableId);
+      await readableSource(tx, viewerOf(me), row.databaseId, patch.query.tableId);
+    }
     // A new condition starts armed: the next check fires if it is already broken. The same condition (or an
     // active watcher set active again) keeps the break it already reported.
     const rearm =

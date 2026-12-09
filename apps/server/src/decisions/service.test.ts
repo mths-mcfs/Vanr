@@ -658,6 +658,86 @@ describe("who sees and who resolves", () => {
     expect(await status(getDecision(db, people.caio, onSecret.id))).toBe("404:not_found");
   });
 
+  test("S11: a page in the trash leaves the queue: as an item's subject or host page, and from a conflict list", async () => {
+    const { db } = server.deps;
+    const page = async (title: string) => {
+      const id = newId("pg");
+      const updatedBy = { type: "person" as const, id: people.ana.userId };
+      await db.insert(schema.knowledgePages).values({ id, workspaceId: ws, slug: id, title, updatedBy });
+      return id;
+    };
+    const trash = (id: string) =>
+      db.update(schema.knowledgePages).set({ deletedAt: new Date() }).where(eq(schema.knowledgePages.id, id));
+    const subject = await page("Refunds");
+    const host = await page("Deals board");
+    const watched = await page("Margins");
+    const promoted = await page("Discounts");
+    const rival = await page("Old discounts");
+    const kept = await page("Sale rules");
+    const onSubject = (
+      await enqueueDecision(
+        db,
+        fromWikiPromoteConflict({
+          workspaceId: ws,
+          sectorId: null,
+          pageId: subject,
+          pageTitle: "Refunds",
+          version: 1,
+          conflicts: [],
+        }),
+      )
+    ).row;
+    const onHost = (
+      await enqueueDecision(
+        db,
+        fromPremiseChallenged({
+          workspaceId: ws,
+          sectorId: null,
+          watcherId: "kw",
+          pageId: watched,
+          hostPageId: host,
+          title: "Premise",
+          observed: "x",
+          eventId: newId("evt"),
+        }),
+      )
+    ).row;
+    const withRival = (
+      await enqueueDecision(
+        db,
+        fromWikiPromoteConflict({
+          workspaceId: ws,
+          sectorId: null,
+          pageId: promoted,
+          pageTitle: "Discounts",
+          version: 1,
+          conflicts: [
+            { pageId: rival, title: "Old discounts", reason: "says 5%" },
+            { pageId: kept, title: "Sale rules", reason: "says 20%" },
+          ],
+        }),
+      )
+    ).row;
+    const ids = [onSubject.id, onHost.id, withRival.id];
+    const seen = async (me: WorkspaceMember) =>
+      (await listDecisions(db, me)).decisions.filter((d) => ids.includes(d.id));
+    expect((await seen(people.caio)).length).toBe(3);
+
+    await trash(subject);
+    await trash(host);
+    await trash(rival);
+    for (const me of [people.caio, people.ana]) {
+      const left = await seen(me);
+      expect(left.map((d) => d.id)).toEqual([withRival.id]);
+      expect(left[0]?.payload.conflicts).toEqual([{ pageId: kept, title: "Sale rules", reason: "says 20%" }]);
+      expect(await status(getDecision(db, me, onSubject.id))).toBe("404:not_found");
+      expect(await status(getDecision(db, me, onHost.id))).toBe("404:not_found");
+      expect((await getDecision(db, me, withRival.id)).payload.conflicts).toEqual([
+        { pageId: kept, title: "Sale rules", reason: "says 20%" },
+      ]);
+    }
+  });
+
   test("S6: the limit counts only what the viewer sees, and the cursor reaches the oldest item", async () => {
     const { db } = server.deps;
     const lane = newId("sec");

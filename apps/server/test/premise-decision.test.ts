@@ -87,7 +87,7 @@ describe("premise_challenged decision subscriber", () => {
     expect(queued).toMatchObject({
       kind: "premise_challenged",
       title: "Margin floor",
-      summary: "min(p_margin) = 12 (expected >= 30)",
+      summary: "min(Margin) = 12 (expected >= 30)",
       subjectKind: "page",
       subjectId: pageRow.id,
       status: "pending",

@@ -166,6 +166,8 @@ export const fromPremiseChallenged = (p: {
   pageId: string;
   /** The Base's host page when distinct from `pageId`: readers must also read it. */
   hostPageId?: string | null;
+  /** On a linked view, the source Base's host page when distinct from both: readers must also read it. */
+  sourceHostPageId?: string | null;
   title: string;
   observed: string;
   /** The domain event that carried it: one item per event. */
@@ -182,6 +184,7 @@ export const fromPremiseChallenged = (p: {
     watcherId: p.watcherId,
     eventId: p.eventId,
     ...(p.hostPageId ? { hostPageId: p.hostPageId } : {}),
+    ...(p.sourceHostPageId ? { sourceHostPageId: p.sourceHostPageId } : {}),
   },
   dedupeKey: `premise:${p.eventId}`,
   createdBy: null,

@@ -25,7 +25,7 @@ import { handleDomainEventForRoutines } from "../routines";
 import { checkWatchersForDatabase } from "../wiki-watchers";
 import { decisionWakeRelay, type Subscriber } from "./bus";
 
-const { dbDatabases, decisionItems, knowledgePages, knowledgeWatchers } = schema;
+const { dbDatabases, dbTables, decisionItems, knowledgePages, knowledgeWatchers } = schema;
 
 /** The row writes of a Base, one event per row and one per import. */
 export const BASE_ROW_EVENTS = [
@@ -76,7 +76,8 @@ const ASSERTION_SYMBOL: Record<string, string> = {
   neq: "!=",
 };
 
-function formatObservedPremise(payload: Record<string, unknown>): string {
+/** `min(Margin) = 12 (expected >= 30)`: the column by its name (`columnName`), its id only once it is gone. */
+function formatObservedPremise(payload: Record<string, unknown>, columnName: string | null): string {
   const agg = str(payload.agg);
   const value = num(payload.value);
   const assertion =
@@ -86,7 +87,7 @@ function formatObservedPremise(payload: Record<string, unknown>): string {
   const op = assertion ? str(assertion.op) : null;
   const expected = assertion ? num(assertion.value) : null;
   if (!agg || value === null || !op || expected === null) return "";
-  const prop = str(payload.prop);
+  const prop = columnName ?? str(payload.prop);
   const metric = prop ? `${agg}(${prop})` : agg;
   return `${metric} = ${value} (expected ${ASSERTION_SYMBOL[op] ?? op} ${expected})`;
 }
@@ -144,10 +145,42 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
       const hostPage = base.pageId !== null ? await livePage(base.pageId) : null;
       if (base.pageId !== null && !hostPage) return;
 
-      const subjectPage = watchedPage ?? hostPage;
-      const hostPageId = hostPage && subjectPage && hostPage.id !== subjectPage.id ? hostPage.id : null;
+      // The table the check read, and on a linked view the Base it belongs to: its host page is read too, so a
+      // restricted source never shows its column or its number to someone who doesn't read it.
+      const tableId = str(event.payload.tableId);
+      const [table] = tableId
+        ? await deps.db
+            .select({ databaseId: dbTables.databaseId, defs: dbTables.defs })
+            .from(dbTables)
+            .where(and(eq(dbTables.workspaceId, event.workspaceId), eq(dbTables.id, tableId)))
+            .limit(1)
+        : [];
+      if (tableId && !table) return;
+      let sourceHostPage: { id: string; title: string } | null = null;
+      if (table && table.databaseId !== watcher.databaseId) {
+        const [source] = await deps.db
+          .select({ pageId: dbDatabases.pageId })
+          .from(dbDatabases)
+          .where(and(eq(dbDatabases.workspaceId, event.workspaceId), eq(dbDatabases.id, table.databaseId)))
+          .limit(1);
+        if (!source) return;
+        if (source.pageId !== null) {
+          sourceHostPage = await livePage(source.pageId);
+          if (!sourceHostPage) return;
+        }
+      }
+
+      // Every page a reader must read, once each: the first is the item's subject, the others its payload's.
+      const pages = [watchedPage, hostPage, sourceHostPage]
+        .filter((p): p is { id: string; title: string } => p !== null)
+        .filter((p, i, all) => all.findIndex((q) => q.id === p.id) === i);
+      const [subjectPage = null, host = null, sourceHost = null] = pages;
       const title = watcher.name.trim() || subjectPage?.title || "Premise challenged";
-      const observed = formatObservedPremise(event.payload);
+      const prop = str(event.payload.prop);
+      const observed = formatObservedPremise(
+        event.payload,
+        (prop && table?.defs.find((d) => d.id === prop)?.name) || null,
+      );
       const input =
         subjectPage !== null
           ? fromPremiseChallenged({
@@ -155,7 +188,8 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
               sectorId: watcher.sectorId,
               watcherId: watcher.id,
               pageId: subjectPage.id,
-              hostPageId,
+              hostPageId: host?.id ?? null,
+              sourceHostPageId: sourceHost?.id ?? null,
               title,
               observed,
               eventId: event.id,
