@@ -88,17 +88,17 @@ describe("a session that ends in the middle", () => {
     app.server.blockConnections(true);
     app.server.expireSessions();
     // Three calls fail at once: the frame's own and the screen's.
-    await app.user.click(screen.getByRole("link", { name: "Agents" }));
+    await app.user.click(screen.getByRole("link", { name: "Knowledge" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
     expect((await screen.findByRole("status")).textContent).toBe(
       "Your session ended. Sign in to pick up where you left off.",
     );
     expect(app.address()).toMatch(
-      /^\/login\?redirect=%2Fworkspace%2Fworkspace_birchwood(%2Fagents)?&reason=ended$/,
+      /^\/login\?redirect=%2Fworkspace%2Fworkspace_birchwood(%2Fwiki)?&reason=ended$/,
     );
     app.server.blockConnections(false);
     await signIn(app, "ana@birchwood.example");
-    await waitFor(() => expect(app.address()).toMatch(/^\/workspace\/workspace_birchwood(\/agents)?$/));
+    await waitFor(() => expect(app.address()).toMatch(/^\/workspace\/workspace_birchwood(\/wiki)?$/));
     expect(screen.queryByRole("heading", { level: 1, name: "Sign in" })).toBeNull();
   });
 

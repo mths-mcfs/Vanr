@@ -215,6 +215,8 @@ export default {
   "model.testModel":
     "Nenhuma chave de modelo foi configurada, então o modelo de teste responde por enquanto.",
   "model.adminOnly": "Só admins mudam o modelo.",
+  "model.pick": "Escolha um modelo",
+  "model.onRunner": "Ele responde pelo {harness} num runner. Escolha um modelo para o Vanr chamá-lo direto.",
   "model.saved": "Modelo salvo",
   "harness.kind.model": "Modelo",
   "harness.kind.claude_code": "Claude Code",

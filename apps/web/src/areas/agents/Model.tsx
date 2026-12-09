@@ -36,13 +36,22 @@ export function Model({ agent, workspaceId, rights }: Props) {
     );
   // What the agent's key runs, nothing without one. A saved model left behind by a key change still shows.
   const runs = runtime.data.options.find((option) => option.kind === "model")?.models ?? [];
-  const stale = !runs.some((model) => model.value === agent.model);
+  // An agent made before the Principal Agent may still answer through Claude Code or Codex on a runner. Its label
+  // then names the runner's model, not one of these: nothing shows as picked, so any pick brings it back here.
+  const onModel = agent.harness.kind === "model";
+  const stale = onModel && !runs.some((model) => model.value === agent.model);
   return (
     <Section title={t("model.title")} help={t("model.help")}>
       <div className="section-form">
-        <Field label={t("model.field")}>
+        <Field
+          label={t("model.field")}
+          hint={
+            onModel ? undefined : t("model.onRunner", { harness: t(`harness.kind.${agent.harness.kind}`) })
+          }
+        >
           <Select
-            value={agent.model}
+            value={onModel ? agent.model : ""}
+            placeholder={t("model.pick")}
             disabled={!rights.editAll || save.isPending}
             onValueChange={(model) => save.mutate({ ...args, body: { harness: "model", model } })}
           >

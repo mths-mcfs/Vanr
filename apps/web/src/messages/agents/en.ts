@@ -222,6 +222,8 @@ export default {
   "model.field": "Model",
   "model.testModel": "No model key is set up, so the test model answers for now.",
   "model.adminOnly": "Only admins change the model.",
+  "model.pick": "Pick a model",
+  "model.onRunner": "It answers through {harness} on a runner. Pick a model to have Vanr call it directly.",
   "model.saved": "Model saved",
   "harness.kind.model": "Model",
   "harness.kind.claude_code": "Claude Code",

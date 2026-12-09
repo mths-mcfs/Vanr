@@ -165,6 +165,18 @@ describe("the instructions and their history", () => {
     );
   });
 
+  test("the saved toast survives the editor starting over before the history comes back (R1)", async () => {
+    const app = await renderApp({ path: path("agt_scout", "instructions"), signedInAs: "usr_jonas" });
+    await screen.findByRole("list", { name: "History" });
+    const history = app.server.hold("listAgentInstructionVersions");
+    await app.user.type(screen.getByRole("textbox", { name: "Instructions" }), "Be brief.");
+    await app.user.click(screen.getByRole("button", { name: "Save instructions" }));
+    // The agent comes back with the new text first: the editor starts over while the history still loads.
+    await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
+    history.release();
+    expect(await screen.findByText("Instructions saved")).toBeDefined();
+  });
+
   test("a member reads the instructions and their history, and changes nothing", async () => {
     const server = newServer();
     const scout = server.agents.find((agent) => agent.id === "agt_scout");
@@ -198,6 +210,30 @@ describe("the model", () => {
     expect(sent.harness).toBe("model");
     expect(screen.queryByRole("radio") === null).toBe(true);
     expect(screen.queryByText(/Claude Code|Codex/) === null).toBe(true);
+  });
+
+  test("an older agent on a runner's harness picks even its saved model to come back to the model harness (R3)", async () => {
+    const server = newServer();
+    const tally = server.agents.find((agent) => agent.id === "agt_tally");
+    if (tally !== undefined) {
+      tally.model = "claude-opus-5-5";
+      tally.harness = { ...tally.harness, kind: "claude_code", modelLabel: "Opus" };
+    }
+    const app = await renderApp({ path: path("agt_tally", "model"), signedInAs: "usr_jonas", server });
+    const model = await screen.findByRole("combobox", { name: "Model" });
+    // The runner's "Opus" is not one of the key's models: nothing shows as picked.
+    expect(model.textContent).toBe("Pick a model");
+    expect(screen.getByText(/It answers through Claude Code on a runner/)).toBeDefined();
+    await app.user.click(model);
+    const options = await screen.findAllByRole("option");
+    expect(options.map((each) => each.textContent)).not.toContain("Opus");
+    await app.user.click(options.find((each) => each.textContent === "Claude Opus 5.5") as HTMLElement);
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "setAgentRuntime").at(-1)?.params).toMatchObject({
+        harness: "model",
+        model: "claude-opus-5-5",
+      }),
+    );
   });
 
   test("a member sees the model locked", async () => {
@@ -496,6 +532,20 @@ describe("the Principal Agent's settings", () => {
     expect(await screen.findByRole("list", { name: "Activity" })).toBeDefined();
   });
 
+  test("the saved toast survives the form starting over before the agent list comes back (R1)", async () => {
+    const app = await renderApp({ path: `${SETTINGS}?tab=settings`, signedInAs: "usr_jonas" });
+    const form = await screen.findByRole("form", { name: "Settings" });
+    const agents = app.server.hold("listAgents");
+    await app.user.clear(within(form).getByLabelText("Name"));
+    await app.user.type(within(form).getByLabelText("Name"), "Kiln Bot");
+    await app.user.click(within(form).getByRole("button", { name: "Save settings" }));
+    // The agent comes back renamed first: the form starts over while the list of agents still loads.
+    await waitFor(() => expect(screen.getByRole("heading", { level: 3 }).textContent).toBe("Kiln Bot"));
+    await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
+    agents.release();
+    expect(await screen.findByText("Settings saved")).toBeDefined();
+  });
+
   test("its settings neither name another Principal Agent nor archive it", async () => {
     const app = await renderApp({ path: `${SETTINGS}?tab=settings`, signedInAs: "usr_jonas" });
     const form = await screen.findByRole("form", { name: "Settings" });
@@ -529,6 +579,15 @@ describe("the Principal Agent's settings", () => {
       const app = await renderApp({ path: from, signedInAs: "usr_jonas" });
       await waitFor(() => expect(app.address()).toBe(SETTINGS));
       expect(await screen.findByRole("heading", { level: 3, name: "Scout" })).toBeDefined();
+    },
+  );
+
+  test.each(["/workspace/workspace_birchwood/agents", "/workspace/workspace_birchwood/agents/new"])(
+    "a member who may not manage agents goes from %s to its own place instead (R2)",
+    async (from) => {
+      const app = await renderApp({ path: from, signedInAs: "usr_iris" });
+      await waitFor(() => expect(app.address()).toBe("/workspace/workspace_birchwood/agent"));
+      expect(screen.queryByText("This section is for admins") === null).toBe(true);
     },
   );
 

@@ -12,27 +12,34 @@ import { type AgentRights, NAME_MAX, PartError, ROLES, Section, useOutcome } fro
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
+type Save = ReturnType<typeof useApiMutation<"updateAgent">>;
+
 export function Settings(props: Props) {
-  const { agent } = props;
+  const { agent, workspaceId } = props;
+  const t = useMessages("agents");
+  const outcome = useOutcome();
+  // Here, not in the form: the saved agent comes back and starts the form over before the agent list's refetch
+  // ends, and the save's pending state and its toast outlive that.
+  const save = useApiMutation("updateAgent", {
+    invalidates: () => [
+      { method: "getAgent" as const, args: { workspaceId, agentId: agent.id } },
+      { method: "listAgents" as const, args: { workspaceId } },
+    ],
+    onSuccess: () => outcome.done(t("settings.saved")),
+    onError: outcome.failed,
+  });
   return (
     <Form
       key={JSON.stringify([agent.name, agent.role, agent.ownerUserId, agent.appearance, agent.audience])}
       {...props}
+      save={save}
     />
   );
 }
 
-function Form({ agent, workspaceId, rights }: Props) {
+function Form({ agent, workspaceId, rights, save }: Props & { save: Save }) {
   const t = useMessages("agents");
-  const outcome = useOutcome();
   const members = useApiQuery("listMembers", { workspaceId });
-  const save = useApiMutation("updateAgent", {
-    invalidates: () => [
-      { method: "getAgent" as const, args: { workspaceId, agentId: agent.id } },
-      { method: "getTeam" as const, args: { workspaceId } },
-      { method: "listAgents" as const, args: { workspaceId } },
-    ],
-  });
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState<AgentRole>(agent.role);
   const [owner, setOwner] = useState(agent.ownerUserId);
@@ -58,18 +65,15 @@ function Form({ agent, workspaceId, rights }: Props) {
           event.preventDefault();
           // A read-only form (another person's agent, an archived one) sends nothing, Enter included.
           if (!valid || !rights.editLook) return;
-          save.mutate(
-            {
-              workspaceId,
-              agentId: agent.id,
-              body: rights.editAll
-                ? { name: name.trim(), role, ownerUserId: owner, appearance, audience }
-                : rights.editScope
-                  ? { appearance, audience }
-                  : { appearance },
-            },
-            { onSuccess: () => outcome.done(t("settings.saved")), onError: outcome.failed },
-          );
+          save.mutate({
+            workspaceId,
+            agentId: agent.id,
+            body: rights.editAll
+              ? { name: name.trim(), role, ownerUserId: owner, appearance, audience }
+              : rights.editScope
+                ? { appearance, audience }
+                : { appearance },
+          });
         }}
       >
         <Field label={t("field.name")}>
