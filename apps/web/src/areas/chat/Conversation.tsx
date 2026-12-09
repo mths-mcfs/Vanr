@@ -475,7 +475,12 @@ function NotFound() {
 
 /** A conversation that could not be opened: what failed, why, and a retry. */
 function Failed({ title, error, onRetry }: { title: string; error: unknown; onRetry: () => void }) {
-  return <ScreenError title={title} error={error} onRetry={onRetry} namespace="chat" />;
+  return (
+    <>
+      <h1 className="vr-visually-hidden">{title}</h1>
+      <ScreenError title={title} error={error} onRetry={onRetry} namespace="chat" />
+    </>
+  );
 }
 
 export function ChannelScreen() {
