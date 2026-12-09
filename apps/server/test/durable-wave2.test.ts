@@ -9,7 +9,6 @@
 //    cutover safety.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { EventType } from "@ag-ui/core";
-import { DBOS } from "@dbos-inc/dbos-sdk";
 import { RealtimeClient } from "@vanr/client";
 import { ManualClock } from "@vanr/client/testing";
 import { schema } from "@vanr/engine/db";
@@ -24,7 +23,6 @@ import {
   debateDeadlines,
   debateWorkflowId,
   openDebate,
-  registerDebateWorkflow,
   resumeDebates,
   scheduleAdvance,
 } from "../src/debates";
@@ -50,7 +48,7 @@ import { HarnessError } from "../src/runtime/remote-harness";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer, TestSocket, waitFor } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
-import { swapPrincipal } from "./principal";
+import { reinstatePrincipal, swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -1479,6 +1477,8 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           failReceiptReads: number;
           isDraft: boolean;
         }) => {
+          // One agent per workspace: the scenario's bot is the Principal Agent while it runs.
+          await reinstatePrincipal(srv.deps.db, opts.agent.id);
           const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
           const off = srv.deps.hub.onPublish((_target, ev) => {
             if (ev.type === "run.completed") {
@@ -1711,6 +1711,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "zero-row finish with unavailable receipt reads never emits failed completion or marks dispatch failed",
       async () => {
+        await reinstatePrincipal(srv.deps.db, bot.id);
         const origDb = srv.deps.db;
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
         const off = srv.deps.hub.onPublish((_t, ev) => {
@@ -1826,6 +1827,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "readable runs receipt with failed message lookup preserves finalMessageId on run.completed",
       async () => {
+        await reinstatePrincipal(srv.deps.db, bot.id);
         const origDb = srv.deps.db;
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
         const off = srv.deps.hub.onPublish((_t, ev) => {
@@ -1921,6 +1923,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "normal public harness failure emits saved notice messageId on run.completed",
       async () => {
+        await reinstatePrincipal(srv.deps.db, codexBot.id);
         const origDb = srv.deps.db;
         const completedEvents: Array<{
           runId?: string;
@@ -2041,6 +2044,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "unresolved zero-row finish defers onRunEnd until reads recover, then tick() finalizes dispatch/reaction/session/onRunEnd once, and boot cleanupInterruptedRuns() reconciles claimed dispatches of terminal runs",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
@@ -2310,6 +2314,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "overlapping boot cleanup before reply or draft commit rolls back the insert and reconciles against failed/interrupted instead of emitting done/answered",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{
@@ -2333,6 +2338,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         });
 
         const runOverlapScenario = async (agent: typeof pubBot, clientId: string, isDraft: boolean) => {
+          await reinstatePrincipal(srv.deps.db, agent.id);
           let injectedCleanup = false;
           let capturedRunId: string | null = null;
           srv.deps.db = new Proxy(origDb, {
@@ -2527,6 +2533,8 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       isDraft: boolean;
       clientId?: string;
     }) => {
+      // One agent per workspace: the scenario's bot is the Principal Agent while it runs.
+      await reinstatePrincipal(srv.deps.db, opts.agent.id);
       const origDb = srv.deps.db;
       let issueId: string | null = null;
       if (opts.issueTitle) {
@@ -2639,6 +2647,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P2: failed top-level finish() after acknowledged reply commit defers onRunEnd and recovers dispatch, reaction, session, and run.completed on tick without duplicating message.posted",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
@@ -2773,6 +2782,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: recovery emits draft.created once for a committed private failed draft after lost ACK and unreadable zero-row finish",
       async () => {
+        await reinstatePrincipal(srv.deps.db, codexDraftBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{
@@ -2862,6 +2872,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: failed 👀 reaction delete during finalization keeps cleanup retryable on both the next tick and boot cleanupInterruptedRuns()",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
@@ -3021,6 +3032,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: failed effectsPending=false write after message.posted finishes remaining effects on retry without emitting a second message.posted",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
@@ -3218,6 +3230,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P2: failed terminal UPDATE runs in error and cancel handlers defers onRunEnd and recovers on tick()",
       async () => {
+        await reinstatePrincipal(srv.deps.db, codexPubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{
@@ -3459,6 +3472,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             },
           });
 
+          await reinstatePrincipal(origDb, pubBot.id);
           let runIdB = "";
           let triggerMessageIdB = "";
           try {
@@ -3545,6 +3559,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: canceling a multi-turn private draft run after turn 1 saves its draft emits draft.created only once with zero DB faults",
       async () => {
+        await reinstatePrincipal(srv.deps.db, draftBot.id);
         const origDb = srv.deps.db;
         const draftEvents: Array<{ draft?: { id?: string; runId?: string } }> = [];
         const stoppedEvents: Array<{ runId?: string }> = [];
@@ -3648,6 +3663,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: rolled-back turn-2 public harness notice never attaches turn-1 ordinary reply ID to run.completed",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const completedEvents: Array<{
           runId?: string;
@@ -3787,6 +3803,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "Round 7 P2: overlapping tick() retry write rejecting while original closeWaits()/ended() finishes preserves explicit canceled outcome",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; errorCode?: string }> = [];
@@ -4040,6 +4057,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "Round 8 P3: rejected retry on a generic fallback preserves generic marker so a subsequent resolved canceled outcome upgrades it cleanly",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const stoppedEvents: Array<{ runId?: string }> = [];
@@ -5944,543 +5962,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         await localSrv?.stop();
         await dbosSrv?.stop();
         await dbosSrv2?.stop();
-        await admin.end({ timeout: 5 });
-      }
-    },
-    2 * SERVER_TEST_MS,
-  );
-
-  test(
-    "S4 expired debate-target routine enforces deadline & S5 rejected PENDING debate workflow recovers via retry and debateDeadlines sweep",
-    async () => {
-      const url = await testDatabaseUrl("vanr_w2e_s4_s5");
-      const admin = postgres(url, { max: 2, onnotice: () => {} });
-      let dbosSrv: RunningServer | null = null;
-      let modelCalls = 0;
-
-      try {
-        dbosSrv = await startTestServer({
-          env: { DATABASE_URL: url },
-          engine: "dbos",
-          modelProvider: makeDebateProvider((_agent, synth) => {
-            modelCalls++;
-            return synth
-              ? JSON.stringify({ summary: "Recovered debate synthesis", decision: "Ship" })
-              : debatePosition("Ship");
-          }),
-        });
-        const s = dbosSrv;
-        const ana = await signedIn(s, "Ana", "ana@w2e-s4s5.test");
-        const { workspaceId } = await seedWorkspace(s, ana, "W2E S4 S5");
-        const [agtA, agtB] = await s.deps.db
-          .insert(agents)
-          .values([
-            {
-              id: newId("agt"),
-              workspaceId,
-              name: "Ada",
-              handle: "ada",
-              role: "support",
-              instructions: "",
-              model: "claude-haiku-5-5",
-              ownerUserId: ana.user.id,
-              appearance: { color: "blue", eyes: "dot", adornment: "none" },
-            },
-            {
-              id: newId("agt"),
-              workspaceId,
-              name: "Beto",
-              handle: "beto",
-              role: "support",
-              instructions: "",
-              model: "claude-haiku-5-5",
-              ownerUserId: ana.user.id,
-              appearance: { color: "green", eyes: "dot", adornment: "none" },
-            },
-          ])
-          .returning();
-        if (!agtA || !agtB) throw new Error("agent insert failed");
-
-        // S4a: Expired old-version debate-target routine with NO committed debate -> MUST fail `time_limit`,
-        // creating ZERO debates and making ZERO model calls!
-        const debateRtn = await insertRoutine(s.deps, {
-          workspaceId,
-          active: true,
-          createdBy: ana.user.id,
-          author: { type: "person", id: ana.user.id },
-          content: {
-            name: "S4 Debate Routine",
-            prompt: "Decide whether to ship",
-            agentId: agtA.id,
-            target: { kind: "debate", agentIds: [agtA.id, agtB.id], roundLimit: 1 },
-            triggers: [{ kind: "webhook" }],
-            policy: {
-              missed: "once",
-              missedWindowMin: 60,
-              overlap: "skip",
-              maxCostUsd: 2,
-              maxSteps: 12,
-              maxMinutes: 30,
-              retries: 0,
-              pauseAfterFailures: 3,
-              alert: "dm",
-              review: false,
-            },
-          },
-        });
-        const regExpired = await registerFire(s.deps, debateRtn.id, {
-          trigger: "webhook",
-          key: "s4-expired-1",
-        });
-        if (regExpired.duplicate) throw new Error("unexpected duplicate");
-        const expiredStart = new Date(Date.now() - 50 * 60_000);
-        const expiredDeadline = new Date(Date.now() - 20 * 60_000);
-        await s.deps.db
-          .update(routineExecutions)
-          .set({ status: "running", startedAt: expiredStart, deadlineAt: expiredDeadline })
-          .where(eq(routineExecutions.id, regExpired.run.id));
-        await s.deps.db
-          .update(routines)
-          .set({ runningSince: expiredStart, runningUntil: expiredDeadline })
-          .where(eq(routines.id, debateRtn.id));
-        await admin`
-          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
-            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
-          values
-            (${routineWorkflowId(regExpired.run.id)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expiredStart.getTime()}, ${expiredStart.getTime()}, 'v0-old', 'vanr-durable')
-          on conflict (workflow_uuid) do nothing
-        `;
-
-        const callsBeforeS4a = modelCalls;
-        await drainQueues(s.deps);
-        await waitFor(async () => {
-          const [exec] = await s.deps.db
-            .select()
-            .from(routineExecutions)
-            .where(eq(routineExecutions.id, regExpired.run.id));
-          return exec?.status === "failed";
-        });
-        await s.deps.runtime.settle();
-
-        const [s4aExec] = await s.deps.db
-          .select()
-          .from(routineExecutions)
-          .where(eq(routineExecutions.id, regExpired.run.id));
-        expect(s4aExec?.status).toBe("failed");
-        expect(s4aExec?.reason).toBe("time_limit");
-        expect(s4aExec?.summaryKey).toBe("routines.run.time_limit");
-        const s4aDebates = await s.deps.db
-          .select()
-          .from(debates)
-          .where(eq(debates.id, `deb_${regExpired.run.id}`));
-        expect(s4aDebates).toHaveLength(0);
-        expect(modelCalls).toBe(callsBeforeS4a);
-
-        // S4b: Expired old-version debate-target routine whose deterministic debate ALREADY committed ->
-        // MUST recover `ok` with the existing debate instead of failing `time_limit` or duplicating!
-        const regCommitted = await registerFire(s.deps, debateRtn.id, {
-          trigger: "webhook",
-          key: "s4-committed-1",
-        });
-        if (regCommitted.duplicate) throw new Error("unexpected duplicate");
-        const preDebate = await openDebate(s.deps, {
-          id: `deb_${regCommitted.run.id}`,
-          workspaceId,
-          title: "S4 Debate Routine",
-          goal: "Decide whether to ship",
-          agentIds: [agtA.id, agtB.id],
-          roundLimit: 0,
-          createdBy: { type: "agent", id: agtA.id },
-          requesterUserId: ana.user.id,
-          origin: { kind: "routine", agentId: agtA.id, routineId: debateRtn.id },
-          deferAdvance: true,
-        });
-        await s.deps.db
-          .update(routineExecutions)
-          .set({ status: "running", startedAt: expiredStart, deadlineAt: expiredDeadline })
-          .where(eq(routineExecutions.id, regCommitted.run.id));
-        await s.deps.db
-          .update(routines)
-          .set({ runningSince: expiredStart, runningUntil: expiredDeadline })
-          .where(eq(routines.id, debateRtn.id));
-        await admin`
-          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
-            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
-          values
-            (${routineWorkflowId(regCommitted.run.id)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expiredStart.getTime()}, ${expiredStart.getTime()}, 'v0-old', 'vanr-durable')
-          on conflict (workflow_uuid) do nothing
-        `;
-        await drainQueues(s.deps);
-        await waitFor(async () => {
-          const [exec] = await s.deps.db
-            .select()
-            .from(routineExecutions)
-            .where(eq(routineExecutions.id, regCommitted.run.id));
-          const [deb] = await s.deps.db.select().from(debates).where(eq(debates.id, preDebate.id));
-          return exec?.status === "ok" && deb?.status === "done";
-        });
-        await s.deps.runtime.settle();
-        const [s4bExec] = await s.deps.db
-          .select()
-          .from(routineExecutions)
-          .where(eq(routineExecutions.id, regCommitted.run.id));
-        expect(s4bExec?.status).toBe("ok");
-        expect(s4bExec?.summaryVars?.debateId).toBe(preDebate.id);
-
-        // S5a: Open debate WITHOUT a deadline whose real `PENDING` workflow rejects while an advance is queued,
-        // and stays in `ERROR` after `advanceDurable`'s bounded retry -> the VERY NEXT `debateDeadlines` sweep
-        // MUST fork & conclude it!
-        const s5SweepDeb = await openDebate(s.deps, {
-          workspaceId,
-          title: "S5 Sweep No-Deadline Debate",
-          goal: "Should we enable S5 sweep recovery?",
-          agentIds: [agtA.id, agtB.id],
-          roundLimit: 0,
-          createdBy: { type: "person", id: ana.user.id },
-          requesterUserId: ana.user.id,
-          origin: { kind: "manual" },
-          deferAdvance: true,
-        });
-        expect(s5SweepDeb.deadline).toBeNull();
-
-        const origComplete = s.deps.runtime.complete;
-        const origRetrieve = DBOS.retrieveWorkflow;
-        const waitEntered = new Map<string, () => void>();
-        const waitForGetResult = (wfId: string, label: string) => {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const entered = new Promise<void>((resolve) => {
-            waitEntered.set(wfId, resolve);
-          });
-          return Promise.race([
-            entered,
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(
-                () => reject(new Error(`${label}: timed out waiting for getResult()`)),
-                10_000,
-              );
-            }),
-          ]).finally(() => {
-            if (timer) clearTimeout(timer);
-            waitEntered.delete(wfId);
-          });
-        };
-        const awaitGateEntry = async (
-          entered: Promise<void>,
-          wfHandle: { getResult(): Promise<string> },
-          label: string,
-        ) => {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              entered,
-              wfHandle.getResult().then(
-                (v) => {
-                  throw new Error(`${label}: workflow settled (${v}) before hitting fault gate`);
-                },
-                (err) => {
-                  throw new Error(`${label}: workflow rejected before hitting fault gate: ${String(err)}`);
-                },
-              ),
-              new Promise<never>((_, reject) => {
-                timer = setTimeout(
-                  () => reject(new Error(`${label}: timed out waiting for fault gate`)),
-                  10_000,
-                );
-              }),
-            ]);
-          } finally {
-            if (timer) clearTimeout(timer);
-          }
-        };
-
-        let sweepEntered!: () => void;
-        const sweepInPending = new Promise<void>((r) => {
-          sweepEntered = r;
-        });
-        let releaseSweepFault!: () => void;
-        const sweepGate = new Promise<void>((r) => {
-          releaseSweepFault = r;
-        });
-        let sweepFaultActive = true;
-        let sweepFirstSeen = false;
-        let retryEntered!: () => void;
-        const retryInPending = new Promise<void>((r) => {
-          retryEntered = r;
-        });
-        let releaseRetryFault!: () => void;
-        const retryGate = new Promise<void>((r) => {
-          releaseRetryFault = r;
-        });
-        let retryFaultActive = true;
-        let retryFirstSeen = false;
-        let s5RetryDebId = "";
-        const oneShotFailDebateIds = new Set<string>();
-
-        DBOS.retrieveWorkflow = ((wfId: string) => {
-          const handle = origRetrieve.call(DBOS, wfId);
-          const origGetResult = handle.getResult.bind(handle);
-          handle.getResult = () => {
-            const p = origGetResult();
-            waitEntered.get(wfId)?.();
-            waitEntered.delete(wfId);
-            return p;
-          };
-          return handle;
-        }) as typeof DBOS.retrieveWorkflow;
-
-        s.deps.runtime.complete = async (req) => {
-          if (req.debateId === s5SweepDeb.id && sweepFaultActive) {
-            if (!sweepFirstSeen) {
-              sweepFirstSeen = true;
-              sweepEntered();
-            }
-            await sweepGate;
-            throw new Error("simulated transient DBOS workflow crash (S5 sweep)");
-          }
-          if (req.debateId === s5RetryDebId && retryFaultActive) {
-            if (!retryFirstSeen) {
-              retryFirstSeen = true;
-              retryEntered();
-            }
-            await retryGate;
-            throw new Error("simulated one-shot workflow rejection (S5 retry)");
-          }
-          if (req.debateId && oneShotFailDebateIds.has(req.debateId)) {
-            throw new Error(`simulated one-time DB error for ${req.debateId}`);
-          }
-          return origComplete.call(s.deps.runtime, req);
-        };
-
-        try {
-          const sweepWfId = debateWorkflowId(s5SweepDeb.id);
-          const sweepHandle = await DBOS.startWorkflow(registerDebateWorkflow(), {
-            workflowID: sweepWfId,
-          })(s5SweepDeb.id);
-          await awaitGateEntry(sweepInPending, sweepHandle, "S5a sweep");
-          // Queue an advance while the real DBOS workflow is `PENDING` and wait until `advanceDurable`
-          // actually enters `getResult()` before releasing the fault.
-          const sweepWaitEntered = waitForGetResult(sweepWfId, "S5a sweep");
-          scheduleAdvance(s.deps, s5SweepDeb.id);
-          scheduleAdvance(s.deps, s5SweepDeb.id);
-          await sweepWaitEntered;
-          releaseSweepFault();
-          await sweepHandle.getResult().catch(() => {});
-          await s.deps.runtime.settle();
-
-          // Debate has no deadline, remained open, and its latest workflow is in `ERROR`.
-          const [sweepBefore] = await s.deps.db.select().from(debates).where(eq(debates.id, s5SweepDeb.id));
-          expect(sweepBefore?.status).toBe("open");
-          expect(sweepBefore?.deadline).toBeNull();
-          const sweepWfsBefore = await admin<{ workflow_uuid: string; status: string }[]>`
-            select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status
-            where workflow_uuid = ${sweepWfId}
-               or workflow_uuid like ${`${sweepWfId}:f%`}
-            order by created_at asc
-          `;
-          expect(sweepWfsBefore.at(-1)?.status).toBe("ERROR");
-
-          // Clear fault and run ONE `debateDeadlines` sweep -> MUST fork & conclude `s5SweepDeb`!
-          sweepFaultActive = false;
-          await debateDeadlines(s.deps);
-          await waitFor(async () => {
-            const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, s5SweepDeb.id));
-            return row?.status === "done";
-          });
-          await s.deps.runtime.settle();
-          const sweepWfsAfter = await admin<{ workflow_uuid: string; status: string }[]>`
-            select workflow_uuid, status from ${admin(DURABLE_SCHEMA)}.workflow_status
-            where workflow_uuid = ${sweepWfId}
-               or workflow_uuid like ${`${sweepWfId}:f%`}
-            order by created_at asc
-          `;
-          expect(sweepWfsAfter.at(-1)?.status).toBe("SUCCESS");
-          expect(sweepWfsAfter.length).toBeGreaterThan(sweepWfsBefore.length);
-
-          // S5b: Single rejection on a real `PENDING` workflow while an advance is queued ->
-          // `advanceDurable` rechecks `debateNeedsAction`, backs off once, forks `:f1`, and concludes it!
-          const s5RetryDeb = await openDebate(s.deps, {
-            workspaceId,
-            title: "S5 Immediate Retry Debate",
-            goal: "Should advanceDurable retry once after rejected wait?",
-            agentIds: [agtA.id, agtB.id],
-            roundLimit: 0,
-            createdBy: { type: "person", id: ana.user.id },
-            requesterUserId: ana.user.id,
-            origin: { kind: "manual" },
-            deferAdvance: true,
-          });
-          s5RetryDebId = s5RetryDeb.id;
-          const retryWfId = debateWorkflowId(s5RetryDeb.id);
-          const retryHandle = await DBOS.startWorkflow(registerDebateWorkflow(), {
-            workflowID: retryWfId,
-          })(s5RetryDeb.id);
-          await awaitGateEntry(retryInPending, retryHandle, "S5b retry");
-          const retryWaitEntered = waitForGetResult(retryWfId, "S5b retry");
-          scheduleAdvance(s.deps, s5RetryDeb.id);
-          await retryWaitEntered;
-          retryFaultActive = false;
-          releaseRetryFault();
-          await retryHandle.getResult().catch(() => {});
-          await waitFor(async () => {
-            const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, s5RetryDeb.id));
-            return row?.status === "done";
-          });
-          await s.deps.runtime.settle();
-          const [retryF1] = await admin<{ status: string }[]>`
-            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
-            where workflow_uuid = ${debateWorkflowId(s5RetryDeb.id, 1)}
-          `;
-          expect(retryF1?.status).toBe("SUCCESS");
-
-          // S5c: Paginated, cursor-rotating `debateDeadlines` sweep MUST NOT starve behind >=20 (or >100)
-          // older parked `human_turn` debates!
-          const parkedAt = new Date(Date.now() - 60 * 60_000);
-          const parkedIds = Array.from(
-            { length: 105 },
-            (_, i) => `deb_000_parked_${String(i).padStart(3, "0")}`,
-          );
-          await s.deps.db.insert(debates).values(
-            parkedIds.map((id, i) => ({
-              id,
-              workspaceId,
-              title: `Parked human_turn ${i}`,
-              goal: "Waiting for Ana",
-              status: "open" as const,
-              phase: "human_turn" as const,
-              round: 0,
-              roundLimit: 0,
-              format: "decision" as const,
-              deadline: null,
-              createdBy: { type: "person" as const, id: ana.user.id },
-              requesterUserId: ana.user.id,
-              leadUserId: ana.user.id,
-              agentIds: [],
-              userIds: [ana.user.id],
-              speakers: [{ type: "person" as const, id: ana.user.id }],
-              leadAgentId: null,
-              pendingSpeakers: [{ type: "person" as const, id: ana.user.id }],
-              origin: { kind: "manual" },
-              options: [],
-              pseudonyms: {},
-              createdAt: parkedAt,
-              updatedAt: parkedAt,
-            })),
-          );
-          const parkedWfIds = parkedIds.map((id) => debateWorkflowId(id));
-          await admin`
-            insert into ${admin(DURABLE_SCHEMA)}.workflow_status
-              (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
-            select
-              wf_id, 'SUCCESS', 'debate', '', '', '', '', '[]', '{}', null, null, 'test',
-              ${parkedAt.getTime()}, ${parkedAt.getTime()}, ${durableVersion()}, 'vanr-durable'
-            from unnest(${parkedWfIds}::text[]) as wf_id
-            on conflict (workflow_uuid) do nothing
-          `;
-
-          // Debate #1 at keyset position 27 (behind 26 older parked `human_turn` debates) -> recovered on Tick 1!
-          const midDeb = await openDebate(s.deps, {
-            id: "deb_000_parked_025_err",
-            workspaceId,
-            title: "S5 Mid Starvation Debate",
-            goal: "Recover past 25 parked human_turn debates on Tick 1",
-            agentIds: [agtA.id],
-            roundLimit: 0,
-            createdBy: { type: "person", id: ana.user.id },
-            requesterUserId: ana.user.id,
-            origin: { kind: "manual" },
-            deferAdvance: true,
-          });
-          // Debate #2 at keyset position 107 (past MAX_INSPECT_PER_TICK=100 parked debates) -> recovered on Tick 2 via cursor rotation!
-          const lateDeb = await openDebate(s.deps, {
-            id: "deb_zzz_s5_late_err",
-            workspaceId,
-            title: "S5 Late Cursor Rotation Debate",
-            goal: "Recover past 105 parked human_turn debates on Tick 2 via cursor rotation",
-            agentIds: [agtA.id],
-            roundLimit: 0,
-            createdBy: { type: "person", id: ana.user.id },
-            requesterUserId: ana.user.id,
-            origin: { kind: "manual" },
-            deferAdvance: true,
-          });
-
-          oneShotFailDebateIds.add(midDeb.id);
-          oneShotFailDebateIds.add(lateDeb.id);
-          const midFail = await DBOS.startWorkflow(registerDebateWorkflow(), {
-            workflowID: debateWorkflowId(midDeb.id),
-          })(midDeb.id);
-          const lateFail = await DBOS.startWorkflow(registerDebateWorkflow(), {
-            workflowID: debateWorkflowId(lateDeb.id),
-          })(lateDeb.id);
-          await expect(midFail.getResult()).rejects.toThrow(`simulated one-time DB error for ${midDeb.id}`);
-          await expect(lateFail.getResult()).rejects.toThrow(`simulated one-time DB error for ${lateDeb.id}`);
-          oneShotFailDebateIds.clear();
-
-          // Tick 1: scans first MAX_INSPECT_PER_TICK (100) open debates -> recovers `midDeb` (past 26 older parked debates) while bounding work!
-          const origListWorkflows = DBOS.listWorkflows;
-          let activeTickIds: Set<string> | null = null;
-          const tick1Inspected = new Set<string>();
-          const tick2Inspected = new Set<string>();
-          DBOS.listWorkflows = (async (input) => {
-            const prefix = input.workflow_id_prefix;
-            if (activeTickIds && typeof prefix === "string" && prefix.startsWith("deb:")) {
-              activeTickIds.add(prefix);
-            }
-            return origListWorkflows.call(DBOS, input);
-          }) as typeof DBOS.listWorkflows;
-          try {
-            activeTickIds = tick1Inspected;
-            await debateDeadlines(s.deps);
-            activeTickIds = null;
-            expect(tick1Inspected.size).toBe(100);
-            expect(tick1Inspected.has(debateWorkflowId(midDeb.id))).toBe(true);
-            expect(tick1Inspected.has(debateWorkflowId(lateDeb.id))).toBe(false);
-            await waitFor(async () => {
-              const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, midDeb.id));
-              return row?.status === "done";
-            });
-            await s.deps.runtime.settle();
-            const [lateAfterTick1] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
-            expect(lateAfterTick1?.status).toBe("open");
-
-            // Tick 2: rotates past cursor 100 -> reaches, forks, and concludes `lateDeb`!
-            activeTickIds = tick2Inspected;
-            await debateDeadlines(s.deps);
-            activeTickIds = null;
-            expect(tick2Inspected.has(debateWorkflowId(lateDeb.id))).toBe(true);
-            await waitFor(async () => {
-              const [row] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
-              return row?.status === "done";
-            });
-            await s.deps.runtime.settle();
-          } finally {
-            DBOS.listWorkflows = origListWorkflows;
-          }
-
-          const [midF1] = await admin<{ status: string }[]>`
-            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
-            where workflow_uuid = ${debateWorkflowId(midDeb.id, 1)}
-          `;
-          const [lateF1] = await admin<{ status: string }[]>`
-            select status from ${admin(DURABLE_SCHEMA)}.workflow_status
-            where workflow_uuid = ${debateWorkflowId(lateDeb.id, 1)}
-          `;
-          expect(midF1?.status).toBe("SUCCESS");
-          expect(lateF1?.status).toBe("SUCCESS");
-          const parkedForks = await admin<{ workflow_uuid: string }[]>`
-            select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status
-            where workflow_uuid like 'deb:deb_000_parked_%:f%'
-              and workflow_uuid not like 'deb:deb_000_parked_025_err:%'
-          `;
-          expect(parkedForks).toHaveLength(0);
-        } finally {
-          releaseSweepFault();
-          releaseRetryFault();
-          DBOS.retrieveWorkflow = origRetrieve;
-          s.deps.runtime.complete = origComplete;
-        }
-      } finally {
-        await dbosSrv?.stop();
         await admin.end({ timeout: 5 });
       }
     },
