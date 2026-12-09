@@ -27,6 +27,7 @@ import principalSectorsCore from "./fixtures/catalog-principal-sectors-core.json
 import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
 import secureRunnerP1 from "./fixtures/catalog-secure-runner-p1.json";
+import singletonPrincipalCutover from "./fixtures/catalog-singleton-principal-cutover.json";
 import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
 
@@ -116,6 +117,7 @@ const additions: MigrationDelta[] = [
   durableHardening,
   postBotsCore,
   principalSectorsCore,
+  singletonPrincipalCutover,
 ];
 
 const sections = [
@@ -1049,6 +1051,163 @@ describe("the migrations", () => {
       ])
         expect((await pg.query(`select 1 from ${table} where workspace_id = 'w1'`)).rows).toHaveLength(0);
       expect((await pg.query("select id from browser_log_entries")).rows).toEqual([{ id: "bl_b" }]);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0021 leaves every workspace with one active agent, its Principal Agent, whatever it had before", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+          "--> statement-breakpoint",
+        ))
+          if (st.trim()) await pg.exec(st);
+      };
+      const target = tags.find((t) => t.startsWith("0021_")) ?? "";
+      expect(target).toStartWith("0021_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      // w1: an archived agent with a stale flag and two active ones, none flagged. w2: no agent at all, with the @
+      // `principal` taken by a person and `principal-2` by an archived agent. w3: a Principal and another agent.
+      // w4: nobody in it.
+      await pg.exec(`
+        insert into users (id, name, email) values ('u1', 'Ana', 'ana@x'), ('u2', 'Bia', 'bia@x'), ('u3', 'Cai', 'cai@x');
+        insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2'), ('w3', 'W3'), ('w4', 'W4');
+        insert into members (workspace_id, user_id, role, handle, member_since) values
+          ('w1', 'u1', 'owner', 'ana', now()),
+          ('w2', 'u3', 'member', 'cai', now() - interval '2 days'),
+          ('w2', 'u2', 'owner', 'principal', now()),
+          ('w3', 'u1', 'owner', 'ana', now());
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary, archived_at, created_at) values
+          ('ag_old', 'w1', 'Old', 'old', 'm', 'u1', '{}', true, now() - interval '1 day', now() - interval '9 days'),
+          ('ag_first', 'w1', 'First', 'first', 'm', 'u1', '{}', false, null, now() - interval '5 days'),
+          ('ag_late', 'w1', 'Late', 'late', 'm', 'u1', '{}', false, null, now() - interval '2 days'),
+          ('ag_gone', 'w2', 'Gone', 'principal-2', 'm', 'u2', '{}', false, now(), now() - interval '3 days'),
+          ('ag_lead', 'w3', 'Lead', 'lead', 'm', 'u1', '{}', true, null, now()),
+          ('ag_side', 'w3', 'Side', 'side', 'm', 'u1', '{}', false, null, now() - interval '7 days');
+        insert into approvals (id, workspace_id, agent_id, tool, scope, title, expires_at) values
+          ('ap_late', 'w1', 'ag_late', 'post_message', 'channel', 'Post', now() + interval '1 day'),
+          ('ap_first', 'w1', 'ag_first', 'post_message', 'channel', 'Post', now() + interval '1 day');
+        insert into questions (id, workspace_id, agent_id, channel_id, text) values ('q_late', 'w1', 'ag_late', 'ch', 'Which?');
+        insert into reminders (id, workspace_id, agent_id, channel_id, text, at, created_by_type, created_by_id) values
+          ('rm_late', 'w1', 'ag_late', 'ch', 'Ping', now() + interval '1 day', 'agent', 'ag_late');
+        insert into runs (id, workspace_id, agent_id, model, status) values
+          ('run_late', 'w1', 'ag_late', 'm', 'running'), ('run_first', 'w1', 'ag_first', 'm', 'running');
+        insert into delegations (id, workspace_id, requester_agent_id, delegate_agent_id, question) values
+          ('del1', 'w1', 'ag_first', 'ag_late', 'Help?');
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, agent_id) values
+          ('eb1', 'w1', 'whatsapp', 'uazapi', 'B', 's', 'h', 'ag_late');
+        insert into sectors (id, workspace_id, name, slug) values ('sec_a', 'w1', 'Sales', 'sales');
+        insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id) values
+          ('sg_agent', 'w1', 'sec_a', 'agent', 'ag_first'), ('sg_conn', 'w1', 'sec_a', 'connection', 'conn1');`);
+      await run(target);
+
+      const active = await pg.query<{ workspace_id: string; id: string; is_primary: boolean }>(
+        "select workspace_id, id, is_primary from agents where archived_at is null order by workspace_id",
+      );
+      const made = active.rows.find((r) => r.workspace_id === "w2");
+      expect(active.rows).toEqual([
+        { workspace_id: "w1", id: "ag_first", is_primary: true },
+        { workspace_id: "w2", id: made?.id ?? "", is_primary: true },
+        { workspace_id: "w3", id: "ag_lead", is_primary: true },
+      ]);
+      // The archived ones keep no flag; the second active agents were archived by the migration.
+      expect(
+        (await pg.query("select id, is_primary from agents where archived_at is not null order by id")).rows,
+      ).toEqual([
+        { id: "ag_gone", is_primary: false },
+        { id: "ag_late", is_primary: false },
+        { id: "ag_old", is_primary: false },
+        { id: "ag_side", is_primary: false },
+      ]);
+      // What the archived agent waited on closed, as `archiveAgent` closes it; the survivor's stays open.
+      expect((await pg.query("select id, status from approvals order by id")).rows).toEqual([
+        { id: "ap_first", status: "pending" },
+        { id: "ap_late", status: "canceled" },
+      ]);
+      expect(
+        (
+          await pg.query<{ trail: { code: string }[] }>("select trail from approvals where id = 'ap_late'")
+        ).rows[0]?.trail.at(-1),
+      ).toMatchObject({ code: "canceled", text: "The agent was archived" });
+      expect((await pg.query("select status from questions")).rows).toEqual([{ status: "expired" }]);
+      expect((await pg.query("select status from reminders")).rows).toEqual([{ status: "canceled" }]);
+      expect((await pg.query("select id, status from runs order by id")).rows).toEqual([
+        { id: "run_first", status: "running" },
+        { id: "run_late", status: "canceled" },
+      ]);
+      // The new Principal Agent of w2: its owner, a free @, every built-in area and its first instructions.
+      expect(
+        (
+          await pg.query(
+            "select name, handle, role, owner_user_id, created_by from agents where workspace_id = 'w2' and archived_at is null",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          name: "Principal",
+          handle: "principal-3",
+          role: "assistant",
+          owner_user_id: "u2",
+          created_by: "u2",
+        },
+      ]);
+      const scopes = await pg.query<{ scope: string }>(
+        "select scope from agent_grants where agent_id = $1 and connection_id = '' order by scope",
+        [made?.id],
+      );
+      expect(scopes.rows.map((r) => r.scope)).toContain("wiki:write");
+      expect(scopes.rows.map((r) => r.scope)).not.toContain("*");
+      expect(scopes.rows).toHaveLength(17);
+      expect(
+        (
+          await pg.query(
+            "select seq, author_kind, author_id, source from instruction_versions where agent_id = $1",
+            [made?.id],
+          )
+        ).rows,
+      ).toEqual([{ seq: 1, author_kind: "person", author_id: "u2", source: "create" }]);
+      // Nobody owns an agent in a workspace without people.
+      expect((await pg.query("select 1 from agents where workspace_id = 'w4'")).rows).toHaveLength(0);
+
+      // What only several agents needed is gone.
+      expect((await pg.query("select to_regclass('delegations') as t")).rows).toEqual([{ t: null }]);
+      expect(
+        (
+          await pg.query(
+            "select table_name, column_name from information_schema.columns where (table_name, column_name) in (('external_bridges', 'agent_id'), ('external_conversations', 'assigned_agent_id'))",
+          )
+        ).rows,
+      ).toEqual([]);
+      expect((await pg.query("select id from sector_grants")).rows).toEqual([{ id: "sg_conn" }]);
+
+      // From now on the database refuses a second active agent, an unflagged one and a sector's agent grant.
+      const fails = (statement: string, constraint: string) =>
+        expect(pg.exec(statement)).rejects.toMatchObject({ constraint });
+      await fails(
+        "insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values ('ag_2nd', 'w1', 'Two', 'two', 'm', 'u1', '{}', true)",
+        "agents_workspace_singleton_uq",
+      );
+      await expect(
+        pg.exec(
+          "insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values ('ag_2nd', 'w1', 'Two', 'two', 'm', 'u1', '{}', true)",
+        ),
+      ).rejects.toMatchObject({ code: "23505" });
+      await fails(
+        "insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values ('ag_plain', 'w4', 'Plain', 'plain', 'm', 'u1', '{}')",
+        "agents_principal_chk",
+      );
+      await fails(
+        "insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id) values ('sg_again', 'w1', 'sec_a', 'agent', 'ag_first')",
+        "sector_grants_kind_chk",
+      );
+      // An archived agent is the one row without the flag: the workspace's one agent can still be replaced.
+      await pg.exec(`update agents set archived_at = now(), is_primary = false where id = 'ag_lead';
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values
+          ('ag_next', 'w3', 'Next', 'next', 'm', 'u1', '{}', true)`);
     } finally {
       await pg.close();
     }

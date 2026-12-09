@@ -67,7 +67,7 @@ export interface Agent {
   handle: string;
   harness: AgentHarnessRef;
   instructions: string;
-  /** The workspace's Principal Agent, which coordinates across sectors. */
+  /** The workspace's Principal Agent: its one active agent. */
   isPrimary?: boolean;
   model: string;
   name: string;
@@ -161,12 +161,6 @@ export interface TeamAgent {
 
 export interface Team {
   agents: TeamAgent[];
-  delegations: {
-    at: string;
-    delegateAgentId: string;
-    requesterAgentId: string;
-    status: "answered" | "expired" | "failed" | "open";
-  }[];
   people: { handle: string; image: string | null; name: string; userId: string }[];
 }
 

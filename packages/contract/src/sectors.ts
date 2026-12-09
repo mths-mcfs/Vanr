@@ -9,10 +9,9 @@ export type SectorMemberRole = "lead" | "member";
 
 /**
  * What a sector may be granted: a connector, a credential, a base, an external data source, a mailbox, a runner or
- * one of its folders, an agent.
+ * one of its folders.
  */
 export type SectorGrantKind =
-  | "agent"
   | "connection"
   | "credential"
   | "data_source"

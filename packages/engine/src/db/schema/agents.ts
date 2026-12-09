@@ -63,7 +63,10 @@ export const agents = pgTable(
     budgetPerMonthUsd: doublePrecision("budget_per_month_usd"),
     /** Last budget warning sent ("warning:2026-10"), so it is not repeated within the month. */
     budgetNotice: text("budget_notice"),
-    /** The workspace's Principal Agent, which coordinates across sectors: at most one active per workspace. */
+    /**
+     * The workspace's Principal Agent. A workspace has exactly one active agent and it is the Principal: an archived
+     * row is the only one without the flag.
+     */
     isPrimary: boolean("is_primary").notNull().default(false),
     createdBy: text("created_by"),
     archivedAt: ts("archived_at"),
@@ -74,9 +77,9 @@ export const agents = pgTable(
     uniqueIndex("agents_handle_uq").on(t.workspaceId, t.handle),
     unique("agents_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("agents_workspace_idx").on(t.workspaceId),
-    // One Principal Agent per workspace, archived rows included: archiving it keeps the flag, and handing the
-    // role over (`takePrincipal`, under the workspace's `lockPrincipal`) clears every other row's flag first.
-    uniqueIndex("agents_primary_uq").on(t.workspaceId).where(sql`is_primary`),
+    // One active agent per workspace, and it is the Principal Agent.
+    uniqueIndex("agents_workspace_singleton_uq").on(t.workspaceId).where(sql`archived_at is null`),
+    check("agents_principal_chk", sql`${t.archivedAt} is not null or ${t.isPrimary}`),
   ],
 );
 
@@ -399,25 +402,4 @@ export const reminders = pgTable(
     sentAt: ts("sent_at"),
   },
   (t) => [index("reminders_due_idx").on(t.at).where(sql`status = 'scheduled'`)],
-);
-
-/** An agent asking another agent in the middle of a run. */
-export const delegations = pgTable(
-  "delegations",
-  {
-    id: text("id").primaryKey(),
-    workspaceId: workspace(),
-    requesterAgentId: text("requester_agent_id").notNull(),
-    delegateAgentId: text("delegate_agent_id").notNull(),
-    runId: text("run_id"),
-    channelId: text("channel_id"),
-    question: text("question").notNull(),
-    answer: text("answer"),
-    status: text("status", { enum: ["open", "answered", "expired", "failed"] })
-      .notNull()
-      .default("open"),
-    createdAt: createdAt(),
-    answeredAt: ts("answered_at"),
-  },
-  (t) => [index("delegations_workspace_idx").on(t.workspaceId, t.createdAt)],
 );
