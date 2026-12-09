@@ -19,14 +19,45 @@ const openMenu = async (app: Awaited<ReturnType<typeof renderApp>>, item: string
   await app.user.click(await screen.findByRole("menuitem", { name: item }));
 };
 
+/** A server whose wiki has `count` more pages, each changed an hour after the one before it. */
+function withMorePages(count: number) {
+  const server = newServer();
+  const latest = Math.max(...server.wiki.pages.map((page) => Date.parse(page.versions.at(-1)?.at ?? "")));
+  for (let index = 1; index <= count; index += 1) {
+    const title = `Extra page ${index}`;
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      slug: `extra-page-${index}`,
+      title,
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title,
+          body: "More words.",
+          author: { type: "person", id: "usr_ana" },
+          at: new Date(latest + index * 3_600_000).toISOString(),
+          note: null,
+        },
+      ],
+    });
+  }
+  return server;
+}
+
 describe("the wiki index", () => {
-  test("shows the pages changed lately, then every page in its folder, each with its owner and marks", async () => {
+  test("shows every page in its folder, each with its owner and marks, and no recent group when all of them fit in it", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
     expect(await treePages()).toEqual(["Press checklist", "Ink suppliers", "Holidays", "Salaries"]);
-    const recent = screen.getByRole("list", { name: "Changed recently" });
-    const latest = within(recent).getAllByRole("link")[0];
-    expect(latest?.textContent).toContain("Press checklist");
-    expect(latest?.textContent).toContain("Scout");
+    expect(screen.queryByRole("list", { name: "Changed recently" }) === null).toBe(true);
+    expect(screen.queryByText("Changed recently") === null).toBe(true);
     const pages = await tree();
     const salaries = within(pages).getByRole("link", { name: /Salaries/ });
     expect(within(salaries).getByRole("img", { name: "Restricted" })).toBeDefined();
@@ -35,8 +66,22 @@ describe("the wiki index", () => {
     expect(holidays.textContent).toContain("Jonas Lind");
     const checklist = within(pages).getByRole("link", { name: /Press checklist/ });
     expect(within(checklist).getByRole("img", { name: "Pinned" })).toBeDefined();
+    expect(checklist.textContent).toContain("Scout");
     expect(screen.queryByText("4 pages") === null).toBe(true);
     expect(document.title).toBe("Wiki | Birchwood Labs | Vanr");
+  });
+
+  test("a wiki larger than the recent group opens with the five pages changed last", async () => {
+    await renderApp({ path: PATH, signedInAs: "usr_ana", server: withMorePages(2) });
+    expect((await treePages()).length).toBe(6);
+    const recent = screen.getByRole("list", { name: "Changed recently" });
+    const titles = within(recent)
+      .getAllByRole("link")
+      .map((link) => link.textContent ?? "");
+    expect(titles.length).toBe(5);
+    expect(titles[0]).toContain("Extra page 2");
+    expect(titles[1]).toContain("Extra page 1");
+    expect(titles[2]).toContain("Press checklist");
   });
 
   test("a folder closes and opens again", async () => {

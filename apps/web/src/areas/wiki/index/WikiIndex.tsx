@@ -218,7 +218,11 @@ function PageList({
   const base = needle === "" ? pages : (found.data ?? []);
   const shown = base.filter((page) => tag === null || page.tags.includes(tag));
   const tags = [...new Set(pages.flatMap((page) => page.tags))].sort((a, b) => a.localeCompare(b));
-  const recent = [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, RECENT);
+  // The recent pages are worth a group only when the full list below does not already show them all.
+  const recent =
+    pages.length > RECENT
+      ? [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, RECENT)
+      : [];
   const toggle = (path: string) =>
     setClosed((before) => {
       const after = new Set(before);
@@ -369,7 +373,7 @@ function PageList({
     const lines = treeLines(shown, closed);
     body = (
       <>
-        {!filtering && (
+        {!filtering && recent.length > 0 && (
           <Group label={t("index.recent")} list>
             {recent.map((page) => (
               <PageRow key={page.slug} workspaceId={workspaceId} page={page} owner={owner(page)} />
