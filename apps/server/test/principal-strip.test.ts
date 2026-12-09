@@ -11,6 +11,7 @@ import { channelInWorkspace } from "../src/channels";
 import { agentConnections, grantsOf, replaceGrants } from "../src/integrations/access";
 import { mailboxesOf } from "../src/integrations/mail";
 import { toolAccess, toolsFor } from "../src/integrations/tools";
+import { type CoordinatorPorts, coordinatorTools } from "../src/runtime/coordinator";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { principalIn, seedWorkspace } from "./seed";
@@ -126,9 +127,9 @@ describe("the Principal Agent's credential strip", () => {
       const after = await names(principal);
       for (const t of mailTools) expect(after).not.toContain(t);
       expect(after).toContain("list_sectors_status");
-      expect(
-        after.filter((t) => !before.includes(t) && !t.includes("sector") && !t.includes("coverage")),
-      ).toEqual([]);
+      // All it gains is the control plane: the coordinator tools, nothing that reaches outside.
+      const coordinator = new Set(coordinatorTools({} as CoordinatorPorts).map((t) => t.name));
+      expect(after.filter((t) => !before.includes(t) && !coordinator.has(t))).toEqual([]);
       expect(await mailboxesOf(db, lia.id)).toEqual([]);
       expect(await agentConnections(db, lia.id)).toEqual([]);
       const grants = await grantsOf(db, lia.id);

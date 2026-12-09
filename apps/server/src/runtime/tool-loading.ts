@@ -3,7 +3,9 @@
 // only the pinned ones go in the prompt; the rest go with `defer_loading` and the API's search finds them when needed.
 //
 // Pinned: the ones the agent used most in the last 30 days (`gate_decisions`), topped up by a default
-// list. Anthropic recommends keeping 3 to 5 pinned.
+// list. Anthropic recommends keeping 3 to 5 pinned. The Principal Agent's control plane goes ahead of its history: its
+// four core tools hold four of the `PINNED_MAX` slots however the history looks, and the history and then `search` and
+// `ask_user` fill the rest.
 import type { Db } from "@vanr/engine/db";
 import { schema } from "@vanr/engine/db";
 import { COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
@@ -20,10 +22,27 @@ export const DEFER_FROM_TOKENS = 3_000;
 export const PINNED_MAX = 6;
 /** Pinned without history: what almost every run uses (search, code_run, ask, remember, reply in another channel, skill). */
 export const DEFAULT_PINNED = ["search", CODE_RUN_TOOL, "ask_user", "remember", "post_message", "use_skill"];
+/** What the Principal Agent reaches for first: the sectors' state, the open decisions, a process draft, a summary. */
+export const PRINCIPAL_CORE = [
+  "list_sectors_status",
+  "list_decisions",
+  "create_process_draft",
+  "summarize_sector_activity",
+];
+/** Pinned for the Principal Agent without history: its core, then the conversation's search and question. */
+export const PRINCIPAL_PINNED = [...PRINCIPAL_CORE, "search", "ask_user"];
 const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** The ones the agent used most in the last 30 days, topped up by the default list. */
-export async function pinnedTools(db: Db, agentId: string, now: Date): Promise<string[]> {
+/**
+ * The ones the agent used most in the last 30 days, topped up by the default list. For the Principal Agent
+ * (`isPrimary`), its core comes first, so no history pushes it out of the pinned slots.
+ */
+export async function pinnedTools(
+  db: Db,
+  agentId: string,
+  now: Date,
+  opts: { isPrimary?: boolean } = {},
+): Promise<string[]> {
   const rows = await db
     .select({ tool: gateDecisions.tool, n: count() })
     .from(gateDecisions)
@@ -36,7 +55,9 @@ export async function pinnedTools(db: Db, agentId: string, now: Date): Promise<s
     .groupBy(gateDecisions.tool)
     .orderBy(desc(count()), gateDecisions.tool)
     .limit(PINNED_MAX);
-  return [...new Set([...rows.map((r) => r.tool), ...DEFAULT_PINNED])];
+  const used = rows.map((r) => r.tool);
+  if (opts.isPrimary) return [...new Set([...PRINCIPAL_CORE, ...used, ...PRINCIPAL_PINNED])];
+  return [...new Set([...used, ...DEFAULT_PINNED])];
 }
 
 /** Estimated tokens of the definitions as they go on the wire. */
