@@ -42,9 +42,19 @@ function DebatesView({ workspaceId }: { workspaceId: string }) {
   const search = useSearch(ListSearch, NO_SEARCH);
   const directory = useDirectory(workspaceId);
   useDocumentTitle(shell("route.debates"));
-  if (search.view === "new") return <NewDebate workspaceId={workspaceId} directory={directory} />;
-  if (search.view === "metrics") return <DebateMetrics workspaceId={workspaceId} />;
-  return <DebateList workspaceId={workspaceId} directory={directory} mine={search.mine === "1"} />;
+  // The page's name, for screen readers and the shell: no title shows, the groups say what this is.
+  return (
+    <>
+      <h1 className="vr-visually-hidden">{shell("route.debates")}</h1>
+      {search.view === "new" ? (
+        <NewDebate workspaceId={workspaceId} directory={directory} />
+      ) : search.view === "metrics" ? (
+        <DebateMetrics workspaceId={workspaceId} />
+      ) : (
+        <DebateList workspaceId={workspaceId} directory={directory} mine={search.mine === "1"} />
+      )}
+    </>
+  );
 }
 
 function DebateList({

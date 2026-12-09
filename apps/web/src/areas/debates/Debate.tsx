@@ -102,6 +102,7 @@ function DebateView({ workspaceId, debateId }: { workspaceId: string; debateId: 
   if (gone) {
     return (
       <Screen>
+        <h1 className="vr-visually-hidden">{shell("route.debate")}</h1>
         <EmptyState
           title={t("page.missing.title")}
           description={t("page.missing.body")}
@@ -114,15 +115,24 @@ function DebateView({ workspaceId, debateId }: { workspaceId: string; debateId: 
       </Screen>
     );
   }
-  if (debate.isPending) return <ScreenLoading />;
+  if (debate.isPending)
+    return (
+      <>
+        <h1 className="vr-visually-hidden">{shell("route.debate")}</h1>
+        <ScreenLoading />
+      </>
+    );
   if (debate.isError && debate.data === undefined) {
     return (
-      <ScreenError
-        title={t("page.failed")}
-        error={debate.error}
-        onRetry={() => void debate.refetch()}
-        namespace="debates"
-      />
+      <>
+        <h1 className="vr-visually-hidden">{shell("route.debate")}</h1>
+        <ScreenError
+          title={t("page.failed")}
+          error={debate.error}
+          onRetry={() => void debate.refetch()}
+          namespace="debates"
+        />
+      </>
     );
   }
   return <DebatePage workspaceId={workspaceId} debate={debate.data} directory={directory} />;
@@ -159,6 +169,7 @@ function DebatePage({
   if (view === "graph")
     return (
       <Screen width="full" className="debates debate-page">
+        <h1 className="vr-visually-hidden">{debate.title}</h1>
         <BackLink route="debate" params={params}>
           {debate.title}
         </BackLink>
@@ -170,6 +181,7 @@ function DebatePage({
   if (view === "blind" && debate.status === "done" && debate.synthesis !== null)
     return (
       <Screen width="narrow" className="debates debate-page">
+        <h1 className="vr-visually-hidden">{debate.title}</h1>
         <BackLink route="debate" params={params}>
           {debate.title}
         </BackLink>
