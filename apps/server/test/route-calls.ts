@@ -2,6 +2,7 @@
 // one agent (its Principal Agent, `swapPrincipal`) with its columns and its channel memberships only, not what the agents route also creates (`createdBy`, the first
 // instructions version, the `*` grant), so a test that needs those sets them itself. Everything else goes through
 // the real routes.
+import type { Agent } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { AgentRow } from "../src/agents";
@@ -89,4 +90,37 @@ export async function addToChannel(
     .insert(schema.channelMemberships)
     .values({ channelId, memberType: who.type, memberId: who.id })
     .onConflictDoNothing();
+}
+
+/**
+ * The workspace's Principal Agent set up through the agent routes, as an admin does it: renamed, with its
+ * instructions, budget and channels. A workspace has no other agent (`POST /agents` answers 409).
+ */
+export async function principalAgent(
+  who: Person,
+  workspaceId: string,
+  setup: {
+    name?: string;
+    instructions?: string;
+    budgetPerMonthUsd?: number | null;
+    channelIds?: string[];
+  } = {},
+): Promise<Agent> {
+  const base = `${ws(workspaceId)}/agents`;
+  const found = await call(who, "GET", `${base}/principal`);
+  if (found.status !== 200) throw new Error(`principal agent: HTTP ${found.status}`);
+  let agent = found.body as Agent;
+  const { channelIds, ...fields } = setup;
+  if (Object.keys(fields).length) {
+    const patched = await call(who, "PATCH", `${base}/${agent.id}`, fields);
+    if (patched.status !== 200) throw new Error(`principal agent edit: HTTP ${patched.status}`);
+    agent = patched.body as Agent;
+  }
+  if (channelIds) {
+    const placed = await call(who, "PUT", `${base}/${agent.id}/channels`, {
+      channels: channelIds.map((channelId) => ({ channelId, replyMode: "mention" })),
+    });
+    if (placed.status !== 200) throw new Error(`principal agent channels: HTTP ${placed.status}`);
+  }
+  return agent;
 }

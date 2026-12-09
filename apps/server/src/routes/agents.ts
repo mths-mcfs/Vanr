@@ -631,7 +631,7 @@ export function registerAgents(app: Hono<AppEnv>) {
   });
 
   // Archive: the agent leaves the lists, its runs stop and what they wait on closes; its @ stays reserved. The
-  // Principal Agent answers 409 `agent.principal` until another agent takes the role (`archiveAgent`).
+  // Principal Agent, the workspace's only agent, always answers 409 `agent.principal` (`archiveAgent`).
   app.delete(`${WORKSPACE}/agents/:agentId`, async (c) => {
     const me = requirePermission(c, "manage_agents");
     await archiveAgent(c.get("deps"), me.workspaceId, param(c, "agentId"), me.userId);

@@ -1,7 +1,6 @@
-// The connectors' OAuth (MCP spec 2026-07-28), through the connector routes and the agent runtime: the issuer is
-// checked and recorded with the credential, `iss` is validated before the code is exchanged (RFC 9207), the
-// first scope comes from the challenge, and an `insufficient_scope` gets an extra step with a card and a limit
-// of attempts. The attacks (a return from another issuer, a swapped issuer, the internal network in the new
+// The connectors' OAuth (MCP spec 2026-07-28), through the connector routes: the issuer is checked and recorded
+// with the credential, `iss` is validated before the code is exchanged (RFC 9207), and the first scope comes from
+// the challenge. The agent's own step on `insufficient_scope` left with the Principal Agent's MCP tools (S8, #287). The attacks (a return from another issuer, a swapped issuer, the internal network in the new
 // addresses) show the block.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
@@ -16,8 +15,8 @@ import { guardedFetch } from "../src/integrations/net";
 import { discoverAuthServer } from "../src/integrations/oauth";
 import type { RunningServer } from "../src/server";
 import { type FakeMcp, startFakeMcp } from "./fake-mcp";
-import { SERVER_TEST_MS, settle, signedIn, startTestServer, TestSocket } from "./harness";
-import { type Called, call, ws } from "./route-calls";
+import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { type Called, call, principalAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 const { connections, runEvents, runs } = schema;
@@ -72,16 +71,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
   const w = ws(workspaceId);
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
-  const lia = await ok(
-    call(ana, "POST", `${w}/agents`, {
-      name: "Lia",
-      handle: `lia${n}`,
-      role: "support",
-      instructions: "",
-      channelIds: [general],
-    }),
-    201,
-  );
+  const lia = await principalAgent(ana, workspaceId, { name: "Lia", channelIds: [general] });
   let seq = 0;
   const ask = async (tool: string, input: unknown) => {
     const body = `@${lia.handle} [[tool:${tool} ${JSON.stringify(input)}]]`;
@@ -143,21 +133,6 @@ const startLinear = (t: Team) =>
   ok(call(t.ana, "POST", `${t.w}/connectors/linear/oauth/start`, { nextPath: "/" }));
 const stepUp = (t: Team, who: Person, id: string) =>
   call(who, "POST", `${t.w}/connectors/${id}/scope`, { nextPath: "/" });
-/** The workspace's Linear over OAuth on the scoped fake, granted to Lia. */
-async function linear(t: Team) {
-  const { consentUrl } = await startLinear(t);
-  await callback(t.ana, scoped, consentUrl);
-  const [conn] = await list(t);
-  if (!conn) throw new Error("no connection");
-  await ok(call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/access`, { connectors: { [conn.id]: true } }));
-  return conn;
-}
-const cards = async (t: Team) =>
-  (
-    (await ok(call(t.beto, "GET", `${t.w}/channels/${t.general}/messages`))).messages as {
-      meta: { connectorScope?: { state?: string } & Record<string, unknown> };
-    }[]
-  ).filter((m) => m.meta.connectorScope);
 
 describe("iss on the authorization's return (RFC 9207)", () => {
   test(
@@ -446,94 +421,6 @@ describe("SSRF attacks on the OAuth's new paths (cloud edition)", () => {
 
 describe("the extra step on insufficient_scope", () => {
   test(
-    "an amber card, a limit of attempts, the union's authorization and the run goes on",
-    async () => {
-      const t = await team();
-      const { consentUrl } = await startLinear(t);
-      expect(new URL(consentUrl).searchParams.get("scope")).toBe("items:read");
-      expect(await callback(t.ana, scoped, consentUrl)).toContain("connected=linear");
-      const [conn] = await list(t);
-      if (!conn) throw new Error("no connection");
-      await ok(call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/access`, { connectors: { [conn.id]: true } }));
-      const registered = scoped.registrations.length;
-
-      const first = await t.ask("linear__create_item", { name: "washer" });
-      expect(first?.result).toContain("needs more permission");
-      expect(first?.result).toContain("items:write");
-      expect((await cards(t)).map((m) => m.meta.connectorScope)).toEqual([
-        {
-          connectionId: conn.id,
-          connector: "linear",
-          label: "Linear",
-          tool: "create_item",
-          scopes: ["items:write"],
-          owner: "workspace",
-          state: "pending",
-        },
-      ]);
-      expect((await list(t))[0]?.scopeRequest).toEqual({
-        scope: "items:read items:write",
-        tool: "create_item",
-      });
-
-      // Repeating posts no other card; past the limit it stops asking (no authorization loop).
-      expect((await t.ask("linear__create_item", { name: "washer" }))?.result).toContain(
-        "already in the conversation",
-      );
-      expect((await t.ask("linear__create_item", { name: "washer" }))?.result).toContain("Do not retry");
-      expect(await cards(t)).toHaveLength(1);
-      expect(scoped.toolCalls.filter((c) => c.name === "create_item")).toEqual([]);
-
-      // Who doesn't configure the workspace doesn't authorize.
-      expect((await stepUp(t, t.beto, conn.id)).status).toBe(403);
-
-      const socket = await TestSocket.open(t.ana.browser, t.workspaceId);
-      await socket.subscribe(t.general);
-      const { consentUrl: more } = await ok(stepUp(t, t.ana, conn.id));
-      // The union of what was asked and the challenge, and the same client of the same issuer (no new
-      // registration).
-      expect(new URL(more).searchParams.get("scope")).toBe("items:read items:write");
-      expect(scoped.registrations.length).toBe(registered);
-      expect(await callback(t.ana, scoped, more)).toContain("connected=linear");
-      const granted = await socket.event("connector.scope");
-      expect((granted.event.connectorScope as { state: string }).state).toBe("granted");
-      socket.close();
-      expect((await cards(t))[0]?.meta.connectorScope?.state).toBe("granted");
-      expect((await list(t))[0]?.scopeRequest).toBeNull();
-
-      expect((await t.ask("linear__create_item", { name: "washer" }))?.result).toContain("created: washer");
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "a partial consent doesn't settle the request: one card, waiting, and the limit holds",
-    async () => {
-      const t = await team();
-      const conn = await linear(t);
-      const states = async () => (await cards(t)).map((m) => m.meta.connectorScope?.state);
-      const created = () => scoped.toolCalls.filter((c) => c.name === "create_item").length;
-      const before = created();
-      const results: string[] = [];
-      for (let round = 0; round < 3; round++) {
-        results.push((await t.ask("linear__create_item", { name: "x" }))?.result ?? "");
-        // On the consent screen the person unticks items:write: the service gives only items:read.
-        const { consentUrl: more } = await ok(stepUp(t, t.ana, conn.id));
-        const partial = new URL(more);
-        partial.searchParams.set("scope", "items:read");
-        expect(await callback(t.ana, scoped, partial.toString())).toContain("connected=linear");
-        expect(await states()).toEqual(["pending"]);
-      }
-      expect(results[0]).toContain("needs more permission");
-      expect(results[1]).toContain("already in the conversation");
-      expect(results[2]).toContain("Do not retry");
-      expect((await list(t))[0]?.scopeRequest?.scope).toBe("items:read items:write");
-      expect(created()).toBe(before);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
     "two runs hitting the 403 at once: one card and both attempts counted",
     async () => {
       const t = await team();
@@ -554,25 +441,6 @@ describe("the extra step on insufficient_scope", () => {
       expect(out.filter((o) => o.kind === "exhausted")).toHaveLength(1);
       const [after] = await server.deps.db.select().from(connections).where(eq(connections.id, row.id));
       expect(after?.scopeRequest?.attempts).toBe(MAX_SCOPE_ATTEMPTS);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "a key connection without permission: asks for another key, with no card",
-    async () => {
-      const t = await team();
-      // The fake's key has no scope; with a scope required, the fake rejects only OAuth tokens. So: connect by
-      // OAuth and turn the kept credential into a key without permission.
-      const conn = await linear(t);
-      await server.deps.db
-        .update(connections)
-        .set({ authKind: "api_key" })
-        .where(eq(connections.id, conn.id));
-      const res = await t.ask("linear__create_item", { name: "x" });
-      expect(res?.result).toContain("key it was connected with lacks permission");
-      expect(await cards(t)).toEqual([]);
-      expect((await stepUp(t, t.ana, conn.id)).body.error.code).toBe("connector.no_scope_request");
     },
     SERVER_TEST_MS,
   );

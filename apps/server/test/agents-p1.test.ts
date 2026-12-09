@@ -13,7 +13,7 @@ import { createMemory } from "../src/agent-memory";
 import type { CompleteInput, CompleteResult } from "../src/context";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
-import { type Called, call, ws } from "./route-calls";
+import { type Called, call, principalAgent, ws } from "./route-calls";
 import { memberOf } from "./seed";
 
 let server: RunningServer;
@@ -60,16 +60,11 @@ async function team(on = server) {
   );
   const workspaceId = created.workspace.id;
   const beto = await memberOf(on, workspaceId, "Beto", email("beto"));
-  const lia = await ok<{ id: string }>(
-    call(ana, "POST", `${ws(workspaceId)}/agents`, {
-      name: "Lia",
-      handle: "lia",
-      role: "support",
-      instructions: "Serves customers.",
-      channelIds: [created.defaultChannelId],
-    }),
-    201,
-  );
+  const lia = await principalAgent(ana, workspaceId, {
+    name: "Lia",
+    instructions: "Serves customers.",
+    channelIds: [created.defaultChannelId],
+  });
   return { workspaceId, general: created.defaultChannelId, ana, beto, lia };
 }
 
@@ -204,7 +199,7 @@ describe("test cases before and after the proposal", () => {
   );
 
   test(
-    "attack: a member without the role, another agent's proposal and the owner's free text",
+    "attack: a member without the role, another workspace and the owner's free text",
     async () => {
       const t = await team();
       const { workspaceId, ana, beto, lia } = t;
@@ -212,35 +207,21 @@ describe("test cases before and after the proposal", () => {
       expect((await call(beto, "GET", `${liaLab}/test-cases`)).status).toBe(403);
       expect((await call(beto, "POST", `${liaLab}/test-cases`, { input: "x" })).status).toBe(403);
       expect((await call(beto, "POST", `${liaLab}/evals`, { instructions: "x" })).status).toBe(403);
-      // Beto owns another agent: he runs the proposal's run, not any text of his.
-      const rui = await ok<{ id: string }>(
-        call(ana, "POST", `${ws(workspaceId)}/agents`, {
-          name: "Rui",
-          handle: "rui",
-          role: "custom",
-          ownerUserId: beto.user.id,
-        }),
-        201,
-      );
-      const ruiLab = lab(workspaceId, rui.id);
-      await ok(call(beto, "POST", `${ruiLab}/test-cases`, { input: "hi" }), 201);
-      expect((await call(beto, "POST", `${ruiLab}/evals`, { instructions: "x" })).status).toBe(403);
-      // Lia's proposal doesn't serve Rui's run.
-      const p = await proposal(t, "Serves customers. Always mention the deadline.");
-      expect((await call(beto, "POST", `${ruiLab}/evals`, { proposalId: p.id })).status).toBe(404);
-      // Another workspace sees nothing.
+      // Beto owns the agent without the role: he adds a test case, but runs no text of his own.
+      await ok(call(ana, "PATCH", `${ws(workspaceId)}/agents/${lia.id}`, { ownerUserId: beto.user.id }));
+      await ok(call(beto, "POST", `${liaLab}/test-cases`, { input: "hi" }), 201);
+      expect((await call(beto, "POST", `${liaLab}/evals`, { instructions: "x" })).status).toBe(403);
+      // Another workspace sees nothing, and its Principal Agent's path doesn't reach Lia's test case.
       const eva = await signedIn(server, "Eva", email("eva"));
       expect((await call(eva, "GET", `${liaLab}/test-cases`)).status).toBe(404);
-      // A test case of Lia's isn't reached through Rui's path, nor its run.
       const liaCase = await ok<AgentTestCase>(
         call(ana, "POST", `${liaLab}/test-cases`, { input: "hello" }),
         201,
       );
       expect(
-        (await call(ana, "PATCH", `${ruiLab}/test-cases/${liaCase.id}`, { input: "changed" })).status,
+        (await call(eva, "PATCH", `${liaLab}/test-cases/${liaCase.id}`, { input: "changed" })).status,
       ).toBe(404);
-      expect((await call(ana, "DELETE", `${ruiLab}/test-cases/${liaCase.id}`)).status).toBe(404);
-      expect(asked.filter((a) => a.agent.id === rui.id)).toEqual([]);
+      expect((await call(eva, "DELETE", `${liaLab}/test-cases/${liaCase.id}`)).status).toBe(404);
     },
     SERVER_TEST_MS,
   );
@@ -277,14 +258,10 @@ describe("memory consolidation for review", () => {
       await settle(server);
       expect((await call(beto, "GET", consolidations)).status).toBe(403);
       expect((await call(beto, "POST", `${consolidations}/${mine.id}/apply`)).status).toBe(403);
-      // An agent's consolidation applied through another's route: not found.
-      const rui = await ok<{ id: string }>(
-        call(ana, "POST", `${ws(workspaceId)}/agents`, { name: "Rui", handle: "rui", role: "custom" }),
-        201,
-      );
-      const ruiPath = `${lab(workspaceId, rui.id)}/memory-consolidations/${mine.id}`;
-      expect((await call(ana, "POST", `${ruiPath}/apply`)).status).toBe(404);
-      expect((await call(ana, "POST", `${ruiPath}/discard`)).status).toBe(404);
+      // Another workspace's admin doesn't reach it either.
+      const eva = await signedIn(server, "Eva", email("eva"));
+      expect((await call(eva, "POST", `${consolidations}/${mine.id}/apply`)).status).toBe(404);
+      expect((await call(eva, "POST", `${consolidations}/${mine.id}/discard`)).status).toBe(404);
     },
     SERVER_TEST_MS,
   );
