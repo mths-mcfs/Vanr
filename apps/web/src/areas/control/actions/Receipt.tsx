@@ -76,29 +76,31 @@ export function ReceiptRows({ workspaceId, message, me, directory }: ReceiptProp
 
   return (
     <section className="control-receipt" aria-label={t("receipt.label")}>
-      <Row
-        kind="property"
-        title={t("receipt.count", { count: message.actions.length })}
-        trailing={
-          undoable.length > 1 ? (
-            <Button
-              size="sm"
-              variant="quiet"
-              loading={busy === "all"}
-              disabled={busy !== null}
-              onClick={() =>
-                void run("all", async () => {
-                  const result = await undoAll.mutateAsync({ workspaceId, messageId: message.id });
-                  if (result.failed.length > 0)
-                    outcome.warn(t("receipt.partial", { count: result.failed.length }));
-                })
-              }
-            >
-              {t("receipt.undoAll")}
-            </Button>
-          ) : undefined
-        }
-      />
+      {message.actions.length > 1 && (
+        <Row
+          kind="property"
+          title={t("receipt.count", { count: message.actions.length })}
+          trailing={
+            undoable.length > 1 ? (
+              <Button
+                size="sm"
+                variant="quiet"
+                loading={busy === "all"}
+                disabled={busy !== null}
+                onClick={() =>
+                  void run("all", async () => {
+                    const result = await undoAll.mutateAsync({ workspaceId, messageId: message.id });
+                    if (result.failed.length > 0)
+                      outcome.warn(t("receipt.partial", { count: result.failed.length }));
+                  })
+                }
+              >
+                {t("receipt.undoAll")}
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
       <ul className="control-receipt__list">
         {message.actions.map((action) => (
           <ActionRow

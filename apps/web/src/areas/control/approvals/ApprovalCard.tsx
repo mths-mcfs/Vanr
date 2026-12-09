@@ -247,6 +247,24 @@ export function ApprovalCard({
   const decider = directory.personName(approval.deciderUserId);
   const when = ago(approval.createdAt);
   const recipients = approval.preview?.recipients ?? [];
+  // The way back to the conversation and the trail; while it waits they come before the decision, so
+  // the decision ends the group. A trail that only says who asked repeats the identity row.
+  const tail = (
+    <>
+      {readable && approval.channelId !== null && (
+        <ConversationRow workspaceId={workspaceId} approval={approval} />
+      )}
+      {approval.trail.length > (pending ? 1 : 0) && (
+        <Trail
+          label={t("card.trail")}
+          entries={approval.trail.map((entry) => ({
+            at: entry.at,
+            text: trailText(entry, "approval", lookup),
+          }))}
+        />
+      )}
+    </>
+  );
   return (
     <Group role="article" aria-label={title} className="control-item" data-status={approval.status}>
       <IdentityRow
@@ -300,6 +318,7 @@ export function ApprovalCard({
           onCheckedChange={(next) => setRemember(next ? approval.rememberLabel : null)}
         />
       )}
+      {pending && tail}
       {pending &&
         (approval.decidable ? (
           <GroupActions>
@@ -323,13 +342,20 @@ export function ApprovalCard({
           </Line>
         ))}
       {(approval.status === "approved" || approval.status === "rejected") && (
-        <Line>
-          {approval.reason !== null && approval.reason !== ""
-            ? t("card.decidedByReason", { status, name: decider, reason: approval.reason })
-            : t("card.decidedBy", { status, name: decider })}
+        <Line tone={approval.result?.ok === false ? "danger" : undefined}>
+          <span>
+            {approval.reason !== null && approval.reason !== ""
+              ? t("card.decidedByReason", { status, name: decider, reason: approval.reason })
+              : t("card.decidedBy", { status, name: decider })}
+          </span>
+          {approval.status === "approved" && (
+            <>
+              {" "}
+              <Result approval={approval} />
+            </>
+          )}
         </Line>
       )}
-      {approval.status === "approved" && <Result approval={approval} />}
       {(approval.status === "expired" || lapsed) && <Line>{t("card.expired")}</Line>}
       {approval.status === "canceled" && <Line>{t("card.canceled")}</Line>}
       {approval.status === "approved" &&
@@ -345,18 +371,7 @@ export function ApprovalCard({
             directory={directory}
           />
         )}
-      {readable && approval.channelId !== null && (
-        <ConversationRow workspaceId={workspaceId} approval={approval} />
-      )}
-      {approval.trail.length > 0 && (
-        <Trail
-          label={t("card.trail")}
-          entries={approval.trail.map((entry) => ({
-            at: entry.at,
-            text: trailText(entry, "approval", lookup),
-          }))}
-        />
-      )}
+      {!pending && tail}
       {/* A request someone else decided, or that ran out of time, takes its open dialog with it. */}
       {deciding && rejecting && (
         <RejectDialog busy={reject.isPending} onReject={onReject} onClose={() => setRejecting(false)} />
@@ -374,17 +389,18 @@ export function ApprovalCard({
   );
 }
 
+/** What came of an approved request, after who approved it on the same line. */
 function Result({ approval }: { approval: Approval }) {
   const t = useMessages("control");
-  if (approval.result === null) return <Line>{t("result.running")}</Line>;
+  if (approval.result === null) return <span>{t("result.running")}</span>;
   // A success's text is the tool's answer to the model (English, with ids); a failure's is its reason.
-  if (approval.result.ok) return <Line>{t("result.done")}</Line>;
+  if (approval.result.ok) return <span>{t("result.done")}</span>;
   return (
-    <Line tone="danger">
+    <span>
       {approval.result.text === ""
         ? t("result.failed")
         : t("result.failedWith", { text: approval.result.text })}
-    </Line>
+    </span>
   );
 }
 

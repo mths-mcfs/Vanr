@@ -95,6 +95,14 @@ export function ProposalCard({
   };
 
   const status = t(`proposal.status.${proposal.status}`);
+  // While it waits the trail comes before the decision, so the decision ends the group; a trail that
+  // only says who proposed repeats the identity row.
+  const trail = proposal.trail.length > (pending ? 1 : 0) && (
+    <Trail
+      label={t("proposal.trail")}
+      entries={proposal.trail.map((entry) => ({ at: entry.at, text: trailText(entry, "proposal", lookup) }))}
+    />
+  );
   return (
     <Group role="article" aria-label={proposal.title} className="control-item" data-status={proposal.status}>
       <IdentityRow
@@ -145,6 +153,7 @@ export function ProposalCard({
           </Field>
         </div>
       )}
+      {pending && trail}
       {pending &&
         (proposal.decidable ? (
           <GroupActions>
@@ -186,15 +195,7 @@ export function ProposalCard({
           </Button>
         </GroupActions>
       )}
-      {proposal.trail.length > 0 && (
-        <Trail
-          label={t("proposal.trail")}
-          entries={proposal.trail.map((entry) => ({
-            at: entry.at,
-            text: trailText(entry, "proposal", lookup),
-          }))}
-        />
-      )}
+      {!pending && trail}
     </Group>
   );
 }
