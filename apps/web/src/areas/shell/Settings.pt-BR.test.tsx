@@ -23,10 +23,13 @@ describe("em português", () => {
       signedInAs: "usr_jonas",
       languages,
     });
-    expect(await screen.findByRole("heading", { level: 3, name: "4 membros" })).toBeDefined();
+    expect(await screen.findByText("4 membros")).toBeDefined();
+    expect(screen.getByRole("list", { name: "Pessoas" })).toBeDefined();
+    await app.user.click(await screen.findByRole("button", { name: /^Tomás Eriksen @/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Tomás Eriksen" });
     await chooseOption(
       app,
-      screen.getByRole("combobox", { name: "Mudar o papel de Tomás Eriksen" }),
+      within(dialog).getByRole("combobox", { name: "Mudar o papel de Tomás Eriksen" }),
       "Admin",
     );
     expect(await screen.findByText("Tomás Eriksen agora é Admin.")).toBeDefined();

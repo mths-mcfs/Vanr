@@ -3,7 +3,6 @@ import type en from "./en.ts";
 
 export default {
   "action.save": "Salvar",
-  "action.discard": "Descartar alterações",
 
   "role.member": "Membro",
   "role.admin": "Admin",
@@ -11,10 +10,13 @@ export default {
 
   "general.failed": "Não foi possível carregar as configurações do espaço de trabalho",
   "general.readOnly": "Só admins podem alterar estas configurações.",
-  "general.formLabel": "Dados do espaço de trabalho",
+  "general.you.owner": "Você é dono deste espaço de trabalho.",
+  "general.you.admin": "Você administra este espaço de trabalho.",
+  "general.you.member": "Você é membro deste espaço de trabalho.",
   "general.name": "Nome",
   "general.nameRequired": "O espaço de trabalho precisa de um nome.",
   "general.context": "Contexto para os agentes",
+  "general.contextEmpty": "Ainda não escrito",
   "general.contextHint":
     "O que os agentes devem saber deste espaço de trabalho: quem vocês são, o que fazem, como trabalham.",
   "general.contextLeft": { one: "Resta {count} caractere.", other: "Restam {count} caracteres." },
@@ -24,6 +26,7 @@ export default {
   "general.timezoneInvalid": "Este navegador não conhece esse fuso. Use um como America/Sao_Paulo.",
   "general.saved": "Configurações do espaço de trabalho salvas.",
   "general.saveFailed": "As configurações não foram salvas",
+  "general.approvals": "Aprovações",
   "general.reviewer": "Revisor de aprovações",
   "general.reviewerHint":
     "Um modelo pequeno decide os pedidos de aprovação marcados como risco baixo ou médio, lendo só o que a pessoa pediu. Pedidos de risco alto e as regras do espaço de trabalho continuam com as pessoas.",
@@ -31,7 +34,6 @@ export default {
   "general.reviewerOff": "O revisor de aprovações está desligado.",
 
   "profile.failed": "Não foi possível carregar o seu perfil",
-  "profile.formLabel": "Seu perfil",
   "profile.name": "Nome",
   "profile.nameRequired": "O nome não pode ficar vazio.",
   "profile.handle": "Identificador",
@@ -41,10 +43,12 @@ export default {
   "profile.handleTaken": "@{handle} já está em uso aqui.",
   "profile.timezone": "Seu fuso horário",
   "profile.timezoneHint": "Deixe vazio para usar o do espaço de trabalho.",
+  "profile.timezoneWorkspace": "O do espaço de trabalho",
   "profile.saved": "Seu perfil foi salvo.",
   "profile.saveFailed": "O seu perfil não foi salvo",
 
   "members.inviteHeading": "Convidar alguém",
+  "members.inviteOpen": "Convidar pessoas",
   "members.emails": "E-mails",
   "members.emailsHint": "Separe os endereços com espaços, vírgulas ou ponto e vírgula, até {max} de uma vez.",
   "members.tooMany": "São mais de {max} endereços. Envie em grupos menores.",
@@ -62,7 +66,7 @@ export default {
   "members.copied": "Link do convite copiado.",
   "members.failed": "Não foi possível carregar os membros",
   "members.count": { one: "{count} membro", other: "{count} membros" },
-  "members.list": "Membros",
+  "members.list": "Pessoas",
   "members.you": "(você)",
   "members.changeRole": "Mudar o papel de {name}",
   "members.roleChanged": "{name} agora é {role}.",
@@ -86,6 +90,7 @@ export default {
   "storage.kind.builtinHint": "Nada a configurar.",
   "storage.kind.s3": "Num bucket compatível com S3",
   "storage.kind.s3Hint": "Amazon S3, Cloudflare R2, MinIO e outros. O bucket é testado antes de ser salvo.",
+  "storage.kind.s3Short": "Num bucket",
   "storage.s3.endpoint": "Endpoint",
   "storage.s3.endpointRequired": "Informe o endpoint do bucket.",
   "storage.s3.region": "Região",
@@ -98,6 +103,8 @@ export default {
   "storage.s3.keysNeeded": "Informe as duas chaves.",
   "storage.s3.keysBoth": "Para trocar as chaves, informe as duas.",
   "storage.s3.keysSaved": "Chaves salvas: {key} e {secret}. Deixe as duas vazias para mantê-las.",
+  "storage.s3.keys": "Chaves",
+  "storage.s3.keysPreview": "{key} e {secret}",
   "storage.s3.pathAddressing": "Endereços no estilo de caminho",
   "storage.s3.pathAddressingHint":
     "Para provedores que pedem endpoint/bucket em vez de bucket.endpoint, como o MinIO.",
@@ -120,9 +127,9 @@ export default {
   "storage.copyStart": "Copiar arquivos para o bucket",
   "storage.copyAgain": "Tentar a cópia de novo",
   "storage.copyStarted": "A cópia começou.",
-  "storage.copyError": "A cópia não começou",
   "storage.copyBar": "Arquivos copiados até agora",
-  "storage.copyDetail": "O bucket respondeu:",
+  "storage.copyCount": "{copied} de {total} arquivos",
+  "storage.copyDetail": "O bucket respondeu: {error}",
   "storage.copy.running": "Copiando: {copied} de {total} arquivos.",
   "storage.copy.done": "Cópia concluída: {copied} de {total} arquivos.",
   "storage.copy.failed": "A cópia parou depois de {copied} de {total} arquivos.",
