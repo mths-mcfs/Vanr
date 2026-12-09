@@ -1,14 +1,14 @@
 // The memory review queue: who decides (the agent's editors in the agent's store, only the person in theirs), an
 // approval applies the write once even with two decisions at once, and a memory that changed since the agent asked
 // fails the review without applying anything.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
-import { swapPrincipal } from "../test/principal";
+import { reinstatePrincipal, swapPrincipal } from "../test/principal";
 import {
   changeMemory,
   createMemory,
@@ -57,6 +57,8 @@ beforeAll(async () => {
   });
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
+// A test that makes its own agent the workspace's Principal archives Lia; the next one gets her back.
+beforeEach(() => reinstatePrincipal(server.deps.db, agentId));
 
 const origin = {
   at: new Date().toISOString(),
