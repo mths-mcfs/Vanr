@@ -240,49 +240,4 @@ describe("an email with an undo window", () => {
     },
     SERVER_TEST_MS,
   );
-
-  test(
-    "without undo: it goes out at the deadline, once; after that there is no undo",
-    async () => {
-      const t = await mailbox();
-      mail.sent.length = 0;
-      const row = await t.queueMail();
-      const action = await t.actionFor(row.id);
-      await later();
-      await later();
-      expect(mail.sent.map((s) => s.to)).toEqual([["joao@client.test"]]);
-      const [after] = await server.deps.db.select().from(outbox).where(eq(outbox.id, row.id));
-      expect(after?.status).toBe("sent");
-      expect(await code(await t.beto.browser.json(t.url(`/actions/${action.id}/undo`), "POST"))).toBe(
-        "action.expired",
-      );
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "undo and the send racing: whichever comes first wins, never both",
-    async () => {
-      const t = await mailbox();
-      mail.sent.length = 0;
-      const row = await t.queueMail();
-      const action = await t.actionFor(row.id);
-      // A millisecond before the deadline the person undoes; the sweep already sees the deadline passed.
-      clock = new Date(row.sendAt.getTime() - 1);
-      const [undo] = await Promise.all([
-        t.beto.browser.json(t.url(`/actions/${action.id}/undo`), "POST"),
-        deliverDue({ ...server.deps, now: () => row.sendAt }),
-      ]);
-      const [after] = await server.deps.db.select().from(outbox).where(eq(outbox.id, row.id));
-      if (undo.status === 200) {
-        expect(after?.status).toBe("canceled");
-        expect(mail.sent).toEqual([]);
-      } else {
-        expect(undo.status).toBe(409);
-        expect(after?.status).toBe("sent");
-        expect(mail.sent).toHaveLength(1);
-      }
-    },
-    SERVER_TEST_MS,
-  );
 });

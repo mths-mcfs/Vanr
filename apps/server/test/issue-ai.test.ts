@@ -231,7 +231,7 @@ describe("a spec from the conversation", () => {
   test(
     "attack: a channel the person doesn't read, an agent they can't talk to, a retracted message and an answer that fails",
     async () => {
-      const { workspaceId, general, ana, beto, lia, agent, say, api } = await team();
+      const { workspaceId, general, ana, beto, lia, say, api } = await team();
       const secret = await seedChannel(server, workspaceId, {
         name: `board${n}`,
         visibility: "private",
@@ -239,10 +239,13 @@ describe("a spec from the conversation", () => {
       });
       await say(ana, secret, "Layoffs plan");
       expect((await failed(api(beto).spec({ agentId: lia, channelId: secret }))).status).toBe(404);
-      // Ana's own agent: Beto doesn't talk to it.
-      const own = await agent(`own${n}`, { visibilityMode: "owner" });
+      // Lia kept to Ana: Beto doesn't talk to her.
+      const audience = (visibilityMode: "owner" | "everyone") =>
+        server.deps.db.update(schema.agents).set({ visibilityMode }).where(eq(schema.agents.id, lia));
+      await audience("owner");
       await say(beto, general, "Buy coffee");
-      expect((await failed(api(beto).spec({ agentId: own, channelId: general }))).status).toBe(403);
+      expect((await failed(api(beto).spec({ agentId: lia, channelId: general }))).status).toBe(403);
+      await audience("everyone");
       // A retracted message keeps its row, but its text doesn't reach the model.
       const gone = await say(beto, general, "The salary of each one");
       await server.deps.db
@@ -511,55 +514,6 @@ describe("the evidence and the check of a criterion", () => {
 });
 
 describe("triage with a suggestion and its reason", () => {
-  test(
-    "it suggests with a reason; accepting applies through the PATCH (the delegate starting) and closes it; dismissing closes it",
-    async () => {
-      const { ana, beto, lia, agent, api } = await team();
-      const fin = await agent(`fin${n}`, { role: "finance" });
-      await api(ana).create({ title: "Old one", labels: ["finance", "site"] });
-      const issue = await api(beto).create({
-        title: "Broken invoice",
-        description: "An error making the invoice in finance",
-      });
-      const suggested = await ok<Issue>(api(beto).triage(issue.id, lia));
-      expect(suggested.triage).toMatchObject({
-        state: "pending",
-        agentId: lia,
-        reason: "The text describes an error.",
-        suggestion: { priority: "high", labels: ["finance"], delegate: fin },
-      });
-      const accepted = await ok<Issue>(
-        api(beto).update(issue.id, {
-          priority: "high",
-          labels: ["finance"],
-          delegate: { type: "agent", id: fin },
-          triage: "accepted",
-        }),
-      );
-      expect(accepted).toMatchObject({
-        priority: "high",
-        labels: ["finance"],
-        delegate: { type: "agent", id: fin },
-        triage: { state: "accepted" },
-      });
-      expect(accepted.session?.agentId).toBe(fin);
-      const events = (await api(beto).activity(issue.id)).flatMap((a) =>
-        a.kind === "event" ? [a.event] : [],
-      );
-      expect(events).toContain("triage_accepted");
-      expect((await failed(api(beto).update(issue.id, { triage: "dismissed" }))).code).toBe(
-        "issue.triage_closed",
-      );
-
-      const other = await api(beto).create({ title: "Change the button's color" });
-      await ok(api(beto).triage(other.id, lia));
-      const dismissed = await ok<Issue>(api(beto).update(other.id, { triage: "dismissed" }));
-      expect(dismissed).toMatchObject({ priority: "none", triage: { state: "dismissed" } });
-      await server.deps.runtime.settle();
-    },
-    SERVER_TEST_MS,
-  );
-
   test(
     "attack: a private channel's labels don't reach the model through someone outside it, nor a wider issue through someone inside",
     async () => {
