@@ -56,7 +56,9 @@ describe("the open tabs", () => {
     const main = within(await screen.findByRole("main"));
     await app.user.click(await main.findByRole("link", { name: "Tasks" }));
     await waitFor(() => expect(names()).toEqual(["Bases", `Tasks · ${view.name}`]));
-    await app.user.click(await main.findByRole("tab", { name: "Second look" }));
+    // The base's views are in its view switch; the menu opens outside the main region.
+    await app.user.click(await main.findByRole("button", { name: /^View: / }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Second look" }));
     await waitFor(() => expect(names()).toEqual(["Bases", `Tasks · ${view.name}`, "Tasks · Second look"]));
     // The list's link again: the base opens with its first view, which has its tab.
     await visit(app, `/bases/${tasks.id}`);
