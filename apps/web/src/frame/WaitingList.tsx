@@ -68,10 +68,13 @@ function Waiting({ notice, workspaceId }: { notice: AppNotification; workspaceId
     ],
   });
   const actor = notice.actors[0];
+  // A sector's own run has no actor: it reads as "someone", never as a missing agent.
   const name =
-    (actor?.type === "agent"
-      ? agents.data?.find((agent) => agent.id === actor.id)?.name
-      : people.data?.find((person) => person.userId === actor?.id)?.name) ?? inbox("someone");
+    (actor === undefined
+      ? undefined
+      : actor.type === "agent"
+        ? agents.data?.find((agent) => agent.id === actor.id)?.name
+        : people.data?.find((person) => person.userId === actor.id)?.name) ?? inbox("someone");
   const about = notice.latest.text ?? notice.latest.quote ?? notice.latest.title;
   // A request that leads nowhere else is answered in the inbox.
   const to = destinationOf(notice, workspaceId) ?? { route: "notifications", params: { workspaceId } };

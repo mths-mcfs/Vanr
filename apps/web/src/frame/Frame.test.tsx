@@ -594,7 +594,7 @@ describe("the home of a workspace", () => {
     ).toBeDefined();
     expect(await cards()).toEqual([
       "Waiting for your decision2 decisions2 due within a dayOpen the queue",
-      "Principal AgentScout at workMessage ScoutSee its profile",
+      "Principal AgentScout at workTalk to ScoutIts settings",
       "Running now2 runs",
       "Agent budget38% of this month's budget spentSee usage",
     ]);
@@ -802,8 +802,8 @@ describe("the home of a workspace", () => {
     expect(screen.queryByRole("link", { name: /Decisions, .* waiting/ }) === null).toBe(true);
     // Plain members cannot name a Principal Agent or create a sector.
     const principalCard = await card("Principal Agent");
-    expect(within(principalCard).queryByRole("link", { name: "Name one in Agents" }) === null).toBe(true);
-    expect(within(principalCard).getByRole("link", { name: "See agents" })).toBeDefined();
+    expect(within(principalCard).queryByRole("link", { name: "Set it up in Settings" }) === null).toBe(true);
+    expect(within(principalCard).getByText("An admin sets it up")).toBeDefined();
     expect(within(pulse()).queryByRole("link", { name: "Set up a sector" }) === null).toBe(true);
     app.unmount();
 
@@ -843,7 +843,7 @@ describe("the home of a workspace", () => {
     );
   });
 
-  test("the Principal Agent has a card with whether it works, a way to message it when reachable, and its profile", async () => {
+  test("the Principal Agent has a card with whether it works, a way to talk to it when reachable, and its settings", async () => {
     const server = newServer();
     const scout = server.agents.find((agent) => agent.id === "agt_scout");
     if (scout === undefined) throw new Error("the fake server has no Scout");
@@ -857,8 +857,8 @@ describe("the home of a workspace", () => {
         .getAllByRole("link")
         .map((link) => [link.textContent, link.getAttribute("href")]),
     ).toEqual([
-      ["Message Scout", `${HOME}/dm/agent/agt_scout`],
-      ["See its profile", `${HOME}/agents/agt_scout`],
+      ["Talk to Scout", `${HOME}/agent`],
+      ["Its settings", `${HOME}/settings/agent`],
     ]);
     app.unmount();
 
@@ -869,14 +869,14 @@ describe("the home of a workspace", () => {
       within(unreachable)
         .getAllByRole("link")
         .map((link) => [link.textContent, link.getAttribute("href")]),
-    ).toEqual([["See its profile", `${HOME}/agents/agt_scout`]]);
+    ).toEqual([["Its settings", `${HOME}/settings/agent`]]);
   });
 
-  test("with no Principal Agent, an admin's card says so and leads to naming one in Agents", async () => {
+  test("with no Principal Agent, an admin's card says so and leads to setting it up", async () => {
     const server = newServer();
     for (const agent of server.agents) agent.isPrimary = false;
     await open(HOME, { server });
-    expect((await card("Principal Agent")).textContent).toBe("Principal AgentNone yetName one in Agents");
+    expect((await card("Principal Agent")).textContent).toBe("Principal AgentNone yetSet it up in Settings");
   });
 
   test("with no sector yet, the pulse says what one is and leads to setting one up", async () => {
@@ -937,7 +937,8 @@ describe("the home of a workspace", () => {
     const hrefs = within(steps)
       .getAllByRole("link")
       .map((link) => link.getAttribute("href"));
-    expect(hrefs).toEqual([`${HOME}/agents/new`, `${HOME}/settings/members`]);
+    // Sector first: no step adds an agent.
+    expect(hrefs).toEqual([`${HOME}/sectors`, `${HOME}/settings/members`, `${HOME}/agent`]);
   });
 
   test("a failure to load says so and can be retried", async () => {

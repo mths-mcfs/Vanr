@@ -181,7 +181,13 @@ describe("where a notice leads", () => {
         ws,
       ),
     ).toEqual({ route: "dmAgent", params: { workspaceId: ws, agentId: "agt" } });
-    expect(destinationOf({ ...base, actors: [{ type: "agent", id: "agt" }] }, ws)?.route).toBe("agent");
+    // Without a conversation, an agent's request is taken up with the Principal Agent.
+    expect(destinationOf({ ...base, actors: [{ type: "agent", id: "agt" }] }, ws)).toEqual({
+      route: "principal",
+      params: { workspaceId: ws },
+    });
+    // A sector's own run has no actor, and no agent page to lead to.
+    expect(destinationOf({ ...base, actors: [] }, ws)).toBeUndefined();
     expect(destinationOf(base, ws)).toBeUndefined();
   });
 

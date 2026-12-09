@@ -41,6 +41,8 @@ export class FakeDesk {
   messages: StoredMessage[] = [];
   pageLimit = 50;
   secretsByBridge = new Map<string, StoredSecrets>();
+  /** Who is in which sector, for the drafts a bridge's sector writes: only its members and admins ask for one. */
+  sectorMembers: T.SectorMember[] = [];
 
   constructor(private readonly host: Host) {}
 
@@ -50,6 +52,7 @@ export class FakeDesk {
     this.messages = [];
     this.pageLimit = 50;
     this.secretsByBridge.clear();
+    this.sectorMembers = [];
   }
 
   seed(): void {
@@ -543,7 +546,13 @@ export class FakeDesk {
       }),
       getDeskConversation: within((s, p) => {
         const c = byC(s, p.conversationId);
-        return c ? ok(200, { conversation: strip(c) }) : fail(404, "not_found", "Conversation not found");
+        if (!c) return fail(404, "not_found", "Conversation not found");
+        // The sector the bridge answers for, as the server's single read says it; a bridge with none says nothing.
+        const sectorId = this.bridges.find((b) => b.id === c.bridgeId)?.sectorId ?? null;
+        const runtime: T.DeskConversationRuntime | undefined = sectorId
+          ? { sectorId, sectorName: null, autoReplyStop: null, handoffDecisionId: null, processRun: null }
+          : undefined;
+        return ok(200, { conversation: { ...strip(c), ...(runtime && { runtime }) } });
       }),
       updateDeskConversation: within((s, p) => {
         const c = byC(s, p.conversationId);
@@ -650,19 +659,27 @@ export class FakeDesk {
         const c = byC(s, p.conversationId);
         if (!c) return fail(404, "not_found", "Conversation not found");
         const b = this.bridges.find((each) => each.workspaceId === s.workspaceId && each.id === c.bridgeId);
-        const agentId = str(p.agentId) ?? c.assignedAgentId ?? b?.agentId ?? null;
-        if (!agentId) {
-          return fail(400, "invalid_request", "Select an agent or link one to this conversation/bridge", {
-            field: "agentId",
+        // The bridge's sector drafts, never an agent; `agentId` is not read.
+        const sectorId = b?.sectorId ?? null;
+        if (!sectorId) {
+          return fail(400, "invalid_request", "Bind this bridge to a sector before asking for a draft", {
+            field: "sectorId",
           });
         }
+        const member = this.sectorMembers.some((m) => m.sectorId === sectorId && m.userId === s.user.id);
+        if (!can(s.role, "configure") && !member)
+          return fail(403, "forbidden", "Only the sector's members and workspace admins ask for its drafts");
         return ok(200, {
           draft: {
             text: `Olá ${c.contactName ?? c.contactHandle}, já conferi seu pedido e sigo à disposição com o boleto atualizado.`,
-            agentId,
+            agentId: null,
             runId: this.host.id("run"),
           },
         });
+      }),
+      listSectorMembers: within((_s, p) => {
+        const sectorId = str(p.sectorId);
+        return ok(200, { members: this.sectorMembers.filter((m) => m.sectorId === sectorId) });
       }),
     };
   }

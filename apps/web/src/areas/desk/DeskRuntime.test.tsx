@@ -437,6 +437,37 @@ describe("Settings -> Bridges: desk runtime", () => {
     });
   });
 
+  test("the bridge picks its own reply model or leaves it to the sector, and a saved one survives other edits", async () => {
+    const { server, patches } = withDeskRuntime();
+    const wa = bridge(server, "brg_wa_uazapi");
+    wa.sectorId = "sec_sales";
+    wa.deskConfig = { model: "claude-haiku-5-5" };
+    const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
+    let dialog = await openRuntime(app, "WhatsApp Comercial");
+    const model = within(dialog).getByRole("combobox", { name: /^Reply model/ });
+    expect(model.textContent).toContain("Claude Haiku 5.5");
+    // Another setting changes: the model goes back with the rest of the config, never cleared.
+    await chooseOption(app, within(dialog).getByRole("combobox", { name: "Wait before replying" }), "3 s");
+    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await screen.findByText("Customer service settings saved.");
+    expect(patches[0]?.body.deskConfig?.model).toBe("claude-haiku-5-5");
+
+    dialog = await openRuntime(app, "WhatsApp Comercial");
+    await chooseOption(
+      app,
+      within(dialog).getByRole("combobox", { name: /^Reply model/ }),
+      "The sector's model",
+    );
+    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]?.body.deskConfig).toEqual({
+      bases: [],
+      calendarAvailability: null,
+      debounceMs: 3000,
+      tools: [],
+    });
+  });
+
   test("pt-BR: the unbound banner and the dialog speak Portuguese", async () => {
     const { server } = withDeskRuntime();
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server, languages: ["pt-BR"] });
@@ -960,6 +991,17 @@ describe("desk runtime form", () => {
       outboundPersona: { name: "Ana", signature: null, tone: null },
       deskConfig: { tools: ["catalog_search"], debounceMs: 3000 },
     }) as T.DeskBridge;
+
+  test("a reply model this admin picked survives a rebase onto newer settings", () => {
+    const opened = base();
+    const live = {
+      ...opened,
+      version: opened.version + 1,
+      deskConfig: { tools: [], debounceMs: 3000 },
+    } as T.DeskBridge;
+    const mine: DeskRuntimeForm = { ...formOf(opened), model: "claude-opus-5-5" };
+    expect(rebaseForm(opened, live, mine)).toEqual({ ...formOf(live), model: "claude-opus-5-5" });
+  });
 
   test("an untouched form saves nothing", () => {
     const b = base();

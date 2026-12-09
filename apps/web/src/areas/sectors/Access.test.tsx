@@ -108,28 +108,52 @@ describe("a sector's people", () => {
 });
 
 describe("a sector's connectors and resources", () => {
-  test("an admin grants an agent and revokes it, after a confirmation", async () => {
-    const { app, server, sectors, tab } = await openAccess("usr_ana");
+  test("an admin grants a data source and revokes it, after a confirmation, and is never offered an agent", async () => {
+    const { app, server, sectors, tab } = await openAccess("usr_ana", (_sectors, server) => {
+      server.connections.databases.push({
+        id: "dbc_orders",
+        workspaceId: WORKSPACE,
+        agents: [],
+        canWrite: false,
+        database: "orders",
+        disabledActions: [],
+        hiddenSuggestion: [],
+        host: "db.example.com",
+        label: "Orders warehouse",
+        provider: "neon",
+        status: "active",
+        username: "reader",
+        sslmode: "require",
+        port: 5432,
+      });
+    });
     const grants = within(await tab.findByRole("list", { name: "Connectors and resources" }));
+    // An agent granted before sectors ran on themselves still shows by its name.
     const scout = within(await grants.findByRole("article", { name: "Scout" }));
     expect(scout.getByText(/Agent, Use, granted/)).toBeDefined();
 
     const form = within(tab.getByRole("form", { name: "Grant" }));
-    await chooseOption(app, form.getByRole("combobox", { name: "Resource" }), "Ledger");
-    await chooseOption(app, form.getByRole("combobox", { name: "Access" }), "Write");
+    await app.user.click(form.getByRole("combobox", { name: "Kind" }));
+    expect(await screen.findByRole("option", { name: "Data source" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "Agent" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("option", { name: "Data source" }));
+    await chooseOption(app, await form.findByRole("combobox", { name: "Resource" }), "Orders warehouse");
+    await chooseOption(app, form.getByRole("combobox", { name: "Access" }), "Read");
     await app.user.click(form.getByRole("button", { name: "Grant" }));
-    const ledger = within(await grants.findByRole("article", { name: "Ledger" }));
-    expect(ledger.getByText(/Agent, Write, granted/)).toBeDefined();
+    const orders = within(await grants.findByRole("article", { name: "Orders warehouse" }));
+    expect(orders.getByText(/Data source, Read, granted/)).toBeDefined();
     expect(sectors.grants.at(-1)).toMatchObject({
-      resourceKind: "agent",
-      resourceId: "agt_ledger",
-      mode: "write",
+      resourceKind: "data_source",
+      resourceId: "dbc_orders",
+      mode: "read",
     });
 
-    await app.user.click(ledger.getByRole("button", { name: "Revoke Ledger" }));
-    const confirm = within(await screen.findByRole("alertdialog", { name: "Revoke Ledger?" }));
+    await app.user.click(orders.getByRole("button", { name: "Revoke Orders warehouse" }));
+    const confirm = within(await screen.findByRole("alertdialog", { name: "Revoke Orders warehouse?" }));
     await app.user.click(confirm.getByRole("button", { name: "Revoke" }));
-    await waitFor(() => expect(grants.queryByRole("article", { name: "Ledger" })).toBeNull());
+    await waitFor(() =>
+      expect(grants.queryByRole("article", { name: "Orders warehouse" }) === null).toBe(true),
+    );
     expect(server.calls.filter((call) => call.method === "revokeSectorGrant").length).toBe(1);
   });
 
@@ -307,8 +331,10 @@ describe("an archived sector's access", () => {
   });
 
   test("when catalog connectors fail and custom connectors are empty, Resource stays a manual ID input", async () => {
-    const { app, server, tab } = await openAccess("usr_ana", () => {});
-    server.force("listConnectors", { kind: "error", status: 500, code: "internal" }, 4);
+    // Connector is the kind the form starts on: the catalog fails from the first ask.
+    const { app, server, tab } = await openAccess("usr_ana", (_sectors, server) =>
+      server.force("listConnectors", { kind: "error", status: 500, code: "internal" }, 4),
+    );
     const grantForm = within(tab.getByRole("form", { name: "Grant" }));
     await chooseOption(app, grantForm.getByRole("combobox", { name: "Kind" }), "Connector");
     await waitFor(() =>

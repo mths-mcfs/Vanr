@@ -89,15 +89,17 @@ export function ChoiceField<T extends string>({
   value,
   options,
   onChange,
+  hint,
 }: {
   label: string;
   value: T;
   options: readonly { value: T; label: string }[];
   onChange: (value: T) => void;
+  hint?: string;
 }) {
   const id = useId();
   return (
-    <Field label={label} controlId={id}>
+    <Field label={label} controlId={id} {...(hint !== undefined && { hint })}>
       <select
         id={id}
         className="processes__select"

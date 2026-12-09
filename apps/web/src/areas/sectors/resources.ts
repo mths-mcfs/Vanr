@@ -1,15 +1,17 @@
 // What a sector can be granted, by kind, with the names the person knows them by. Each kind's list is
 // asked only while it is needed: for a grant on screen or the kind picked in the form. Only what the
 // server would grant is offered: no revoked credential or runner, the workspace's own connectors next to
-// the catalog's, and each folder a runner shares as `<runnerId>:<path>`, the id the server checks. A data source
-// grant is only named here: the sector screens don't offer one yet.
+// the catalog's, external SQL data sources, and each folder a runner shares as `<runnerId>:<path>`, the id the server
+// checks. A sector runs on itself, not on an agent: an `agent` grant is never offered, and one left from before
+// still shows by its agent's name.
 import { useApiQuery } from "@vanr/client/react";
 import type { SectorGrantKind, SectorGrantMode } from "@vanr/contract";
 
+/** The kinds the grant form offers; `agent` is left out on purpose. */
 export const GRANT_KINDS: readonly SectorGrantKind[] = [
-  "agent",
   "connection",
   "credential",
+  "data_source",
   "database",
   "mail_connection",
   "runner",

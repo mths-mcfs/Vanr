@@ -42,6 +42,8 @@ export interface DeskRuntimeForm {
   /** null: the server's default. */
   debounceMs: number | null;
   tools: DeskTool[];
+  /** The bridge's own reply model; null: the sector's fast model, then its model. */
+  model: string | null;
 }
 
 const isTool = (v: string): v is DeskTool => (DESK_TOOLS as readonly string[]).includes(v);
@@ -64,6 +66,7 @@ export function formOf(b: T.DeskBridge): DeskRuntimeForm {
     calendarIds: [...(cfg.calendarAvailability?.calendarIds ?? [])],
     debounceMs: cfg.debounceMs ?? null,
     tools: (cfg.tools ?? []).filter(isTool),
+    model: cfg.model ?? null,
   };
 }
 
@@ -79,6 +82,8 @@ export function configOf(f: DeskRuntimeForm): T.DeskConfig {
     calendarAvailability: f.calendarIds.length ? { calendarIds: f.calendarIds } : null,
     ...(f.debounceMs !== null && { debounceMs: f.debounceMs }),
     tools: DESK_TOOLS.filter((tool) => f.tools.includes(tool)),
+    // The server takes the whole config: a model left out would be cleared.
+    ...(f.model !== null && { model: f.model }),
   };
 }
 
@@ -206,6 +211,7 @@ export function rebaseFormWithConflicts(
       calendarIds: rebaseSet(was.calendarIds, f.calendarIds, now.calendarIds),
       debounceMs: pick("debounceMs"),
       tools: rebaseSet(was.tools, f.tools, now.tools),
+      model: pick("model"),
     },
     baseConflicts: bases.conflicts,
   };

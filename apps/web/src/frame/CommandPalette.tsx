@@ -290,10 +290,14 @@ function Commands({
         ];
       });
 
+    // The Principal Agent is talked to in its own place; an older agent keeps its direct message.
     const agentItems: Item[] = (agents ?? [])
       .filter((agent) => agent.archivedAt === null)
       .flatMap((agent) => {
-        const address = href("dmAgent", { workspaceId, agentId: agent.id });
+        const principal = agent.isPrimary === true;
+        const address = principal
+          ? href("principal", { workspaceId })
+          : href("dmAgent", { workspaceId, agentId: agent.id });
         if (tabAddresses.has(address)) return [];
         return [
           {
@@ -303,7 +307,9 @@ function Commands({
             icon: <AgentSigil agentId={agent.id} name="" size="sm" aria-hidden="true" />,
             focusAfter: "content" as const,
             address,
-            run: () => void go("dmAgent", { workspaceId, agentId: agent.id }),
+            run: principal
+              ? () => void go("principal", { workspaceId })
+              : () => void go("dmAgent", { workspaceId, agentId: agent.id }),
           },
         ];
       });
