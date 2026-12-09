@@ -2,7 +2,8 @@
 // emoji, attachments, structured context chips (#channel, [[wiki page]]), messages to begin with, and
 // @mentions picked from the people and agents of the conversation. Enter sends and Shift+Enter breaks
 // the line, except while a picker option is active or a character is being composed. The text and chips
-// are kept as a draft per conversation. Before it is sent, the agents that will answer are named above
+// are kept as a draft per conversation. The field sits on top of a raised box, its tools under it, the send button
+// at the end, and the messages to begin with under the box. Before it is sent, the agents that will answer are named above
 // the field, by the server's own rule (each agent's mode in the channel, the thread, the mute); when one
 // of them is already at work here, the person picks whether the message joins its run now or waits for
 // its end.
@@ -380,6 +381,7 @@ export function Composer({
   attach,
   draftId,
   placeholder,
+  label,
   starters = [],
 }: {
   quoting: Message | null;
@@ -394,6 +396,8 @@ export function Composer({
   /** Where the unsent text is kept; one per conversation or thread. */
   draftId: string;
   placeholder: string;
+  /** The field's name for assistive tech, when the placeholder says more than what the field is. */
+  label?: string;
   /** Messages offered to begin with: one press writes it, and the person sends it or changes it. */
   starters?: readonly string[];
 }) {
@@ -677,9 +681,6 @@ export function Composer({
       )}
       {answerers.length > 0 && (
         <p className="chat-composer__answer">
-          {answerers.map((agentId) => (
-            <AgentSigil key={agentId} agentId={agentId} name={directory.agentName(agentId)} size="sm" />
-          ))}
           <span>{t("composer.answering", { count: answerers.length, agents: names(answerers) })}</span>
           {answer.reason !== null && answer.reason !== "mention" && (
             <span className="chat-composer__why">· {t(`composer.why.${answer.reason}`)}</span>
@@ -725,18 +726,6 @@ export function Composer({
             <Icon icon={X} size="sm" />
           </button>
         </div>
-      )}
-      {/* Only into an empty field: one never lands in, or over, what the person wrote. */}
-      {text.trim() === "" && chips.length === 0 && starters.length > 0 && (
-        <ul className="chat-starters" aria-label={t("composer.starters")}>
-          {starters.map((starter) => (
-            <li key={starter}>
-              <button type="button" className="chat-starter" onClick={() => insert(starter)}>
-                {starter}
-              </button>
-            </li>
-          ))}
-        </ul>
       )}
       <div className="chat-composer__box">
         {open && (
@@ -857,16 +846,32 @@ export function Composer({
             ))}
           </div>
         )}
+        <textarea
+          ref={field}
+          className="chat-composer__field"
+          rows={1}
+          value={text}
+          placeholder={placeholder}
+          aria-label={label ?? placeholder}
+          aria-autocomplete="list"
+          aria-controls={open ? list : undefined}
+          aria-activedescendant={open && options.length > 0 ? `${list}-${selected}` : undefined}
+          onChange={(event) => {
+            const nextValue = event.target.value;
+            const nextCaret = event.target.selectionStart;
+            change(nextValue);
+            setCaret(nextCaret);
+            setDismissed(null);
+            setActive(0);
+            if (!wikiRequested && pickerTriggerAt(nextValue, nextCaret)?.kind === "wiki") {
+              setWikiRequested(true);
+            }
+          }}
+          onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+          onKeyDown={onKeyDown}
+          onPaste={files.onPaste}
+        />
         <div className="chat-composer__row">
-          <button
-            type="button"
-            className="chat-icon-button"
-            aria-label={t("composer.call")}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={callSomeone}
-          >
-            <Icon icon={AtSign} size="sm" />
-          </button>
           {files.enabled && (
             <>
               <button
@@ -891,31 +896,15 @@ export function Composer({
               />
             </>
           )}
-          <textarea
-            ref={field}
-            className="chat-composer__field"
-            rows={1}
-            value={text}
-            placeholder={placeholder}
-            aria-label={placeholder}
-            aria-autocomplete="list"
-            aria-controls={open ? list : undefined}
-            aria-activedescendant={open && options.length > 0 ? `${list}-${selected}` : undefined}
-            onChange={(event) => {
-              const nextValue = event.target.value;
-              const nextCaret = event.target.selectionStart;
-              change(nextValue);
-              setCaret(nextCaret);
-              setDismissed(null);
-              setActive(0);
-              if (!wikiRequested && pickerTriggerAt(nextValue, nextCaret)?.kind === "wiki") {
-                setWikiRequested(true);
-              }
-            }}
-            onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
-            onKeyDown={onKeyDown}
-            onPaste={files.onPaste}
-          />
+          <button
+            type="button"
+            className="chat-icon-button"
+            aria-label={t("composer.call")}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={callSomeone}
+          >
+            <Icon icon={AtSign} size="sm" />
+          </button>
           <button
             type="button"
             className="chat-icon-button"
@@ -954,6 +943,18 @@ export function Composer({
           </button>
         </div>
       </div>
+      {/* Only into an empty field: one never lands in, or over, what the person wrote. */}
+      {text.trim() === "" && chips.length === 0 && starters.length > 0 && (
+        <ul className="chat-starters" aria-label={t("composer.starters")}>
+          {starters.map((starter) => (
+            <li key={starter}>
+              <button type="button" className="chat-starter" onClick={() => insert(starter)}>
+                {starter}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

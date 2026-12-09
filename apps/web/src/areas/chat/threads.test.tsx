@@ -926,11 +926,11 @@ describe("the Principal Agent's threads", () => {
       within(starters)
         .getAllByRole("button")
         .map((button) => button.textContent),
-    ).toEqual([
-      "Help me set up a sector for our support team",
-      "Draft a process for handling a refund request",
-      "Summarize what each sector did this week",
-    ]);
+    ).toEqual(["Set up a purchasing sector", "Draw a refund process", "Summarize the sectors' week"]);
+    // The field says what to ask for; its name says what it does.
+    expect(screen.getByRole("textbox", { name: "Start a new thread" }).getAttribute("placeholder")).toBe(
+      "Ask Scout: set up a sector, draw a process, ask how the work is going",
+    );
     expect(await within(sidebar()).findByText("No threads yet. Start one with the + above.")).toBeDefined();
 
     await app.user.type(screen.getByRole("textbox", { name: "Start a new thread" }), "Set up support{Enter}");
@@ -938,8 +938,11 @@ describe("the Principal Agent's threads", () => {
     expect(app.address()).toMatch(new RegExp(`/workspace/${WS}/agent/msg_\\w+$`));
     expect(within(panel).getByRole("heading", { level: 2, name: "Set up support" })).toBeDefined();
     expect(within(panel).getByRole("textbox", { name: "Reply in the thread" })).toBeDefined();
-    // Who the agent is stays above the thread.
-    expect(screen.getByRole("heading", { level: 1, name: "Scout" })).toBeDefined();
+    // No header repeats who the agent is above the thread: the page's heading is the thread's, for screen readers.
+    expect(screen.queryByRole("heading", { level: 1, name: "Scout" }) === null).toBe(true);
+    expect(screen.getByRole("heading", { level: 1, name: "Set up support" }).className).toBe(
+      "vr-visually-hidden",
+    );
     await waitFor(() => expect(listed()).toEqual(["Set up support"]));
 
     await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
@@ -1013,7 +1016,7 @@ describe("the Principal Agent's threads", () => {
 
   test("a thread that isn't there says so and leads to a new one", async () => {
     await open("/agent/msg_nope");
-    expect(await screen.findByRole("heading", { level: 1, name: "There's no thread here" })).toBeDefined();
+    expect(await within(screen.getByRole("main")).findByText("There's no thread here")).toBeDefined();
     expect(screen.getByRole("link", { name: "Start a new thread" }).getAttribute("href")).toBe(
       `/workspace/${WS}/agent`,
     );
@@ -1023,9 +1026,7 @@ describe("the Principal Agent's threads", () => {
     const server = newServer();
     for (const agent of server.agents) agent.isPrimary = false;
     await open("/agent", "usr_ana", server);
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "This workspace has no Principal Agent yet" }),
-    ).toBeDefined();
+    expect(await screen.findByText("This workspace has no Principal Agent yet")).toBeDefined();
     await waitFor(() =>
       expect(server.calls.some((call) => call.method === "listPrincipalThreads")).toBe(true),
     );

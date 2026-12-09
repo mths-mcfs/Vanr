@@ -1,9 +1,10 @@
-// The top of a direct message with an agent, whichever address opened it: who it is, what it does, who
-// looks after it, what it runs on, what it remembers and what it reaches, and the way to its latest run.
-// Also the messages offered to begin with, picked by what that agent can do.
+// The top of a direct message with an agent, whichever address opened it: one group with its identity (its
+// face, its name, what it does, and the way to its latest run), then a quiet line of who looks after it,
+// what it runs on, what it remembers and what it reaches. Also the messages offered to begin with, picked
+// by what that agent can do.
 import { useApiQuery } from "@vanr/client/react";
 import type { AgentAccess } from "@vanr/contract";
-import { AgentSigil, Button } from "@vanr/ui";
+import { AgentSigil, Button, Group, IdentityRow, Tile } from "@vanr/ui";
 import { useFrameLayout } from "../../frame/hooks.ts";
 import { useLocale, useLookup, useMessages } from "../../i18n/react.tsx";
 import { useConversation } from "./context.tsx";
@@ -85,6 +86,7 @@ export function AgentDmHeader({ agentId }: { agentId: string }) {
 
   const owner = directory.agentOwner(agentId);
   const facts: string[] = [];
+  if (agent !== undefined) facts.push(agents(`role.${agent.role}`) ?? "");
   if (owner !== undefined) facts.push(t("dm.agentOwner", { name: directory.personName(owner) }));
   if (agent !== undefined) {
     // An agent on the API is described by its model alone; Claude Code and Codex by name, then model.
@@ -118,22 +120,38 @@ export function AgentDmHeader({ agentId }: { agentId: string }) {
 
   return (
     <header className="chat-agent">
-      <AgentSigil agentId={agentId} name="" size="lg" working={going !== undefined} aria-hidden="true" />
-      <div className="chat-agent__who">
-        <h1 className="chat-agent__name">{directory.agentName(agentId)}</h1>
-        {agent !== undefined && <span className="chat-agent__role">{agents(`role.${agent.role}`)}</span>}
-        <p className="chat-agent__about">{about}</p>
-      </div>
-      {runId !== undefined && (
-        <Button size="sm" onClick={() => openRunPanel(runId)}>
-          {t("dm.viewRun")}
-        </Button>
-      )}
-      <ul className="chat-agent__facts" aria-label={t("dm.agentFacts")}>
-        {facts.map((fact) => (
-          <li key={fact}>{fact}</li>
-        ))}
-      </ul>
+      <Group>
+        <IdentityRow
+          tile={
+            <Tile>
+              <AgentSigil
+                agentId={agentId}
+                name=""
+                size="lg"
+                working={going !== undefined}
+                aria-hidden="true"
+              />
+            </Tile>
+          }
+          name={directory.agentName(agentId)}
+          nameAs="h1"
+          description={about}
+          trailing={
+            runId === undefined ? null : (
+              <Button size="sm" variant="quiet" onClick={() => openRunPanel(runId)}>
+                {t("dm.viewRun")}
+              </Button>
+            )
+          }
+        />
+        <ul className="chat-agent__facts" aria-label={t("dm.agentFacts")}>
+          {facts
+            .filter((fact) => fact !== "")
+            .map((fact) => (
+              <li key={fact}>{fact}</li>
+            ))}
+        </ul>
+      </Group>
     </header>
   );
 }

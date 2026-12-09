@@ -51,9 +51,7 @@ describe("threads em português", () => {
       languages: ["pt-BR"],
     });
     const starters = await screen.findByRole("list", { name: "Mensagens para começar" });
-    expect(
-      within(starters).getByRole("button", { name: "Resuma o que cada setor fez nesta semana" }),
-    ).toBeDefined();
+    expect(within(starters).getByRole("button", { name: "Resumir a semana dos setores" })).toBeDefined();
     const sidebar = screen.getByRole("complementary", { name: "Barra do espaço de trabalho" });
     expect(
       await within(sidebar).findByText("Nenhuma thread ainda. Comece uma com o + lá em cima."),

@@ -570,10 +570,12 @@ describe("Generative UI inline cards and realtime cache patching", () => {
       server.emit(WS, { type: "run.tool_call", ...base, toolUseId: "tu_sr", tool: null });
     });
 
+    // What the tools returned shows once the run's line is opened.
+    await app.user.click(within(run).getByRole("button", { name: /^Scout/ }));
     const qbCard = await within(run).findByRole("article", { name: "Base query · Kilns" });
     expect(within(qbCard).getByRole("table")).toBeDefined();
     expect(within(qbCard).getByText("1200")).toBeDefined();
-    expect(within(qbCard).getByText("Truncated")).toBeDefined();
+    expect(within(qbCard).getByText(/Truncated/)).toBeDefined();
     // Raw output toggle expands the original text.
     await app.user.click(within(qbCard).getByRole("button", { name: "Raw output" }));
     expect(within(qbCard).getByText(/parentVersion/)).toBeDefined();
@@ -618,7 +620,7 @@ describe("Generative UI inline cards and realtime cache patching", () => {
       server.emit(WS, { type: "run.completed", ...base, status: "done", messageId: answer.id });
       server.emit(WS, { type: "message.posted", message: answer }, "ch_general");
     });
-    await app.user.click(await screen.findByRole("button", { name: "Show the step behind this answer" }));
+    await app.user.click(await screen.findByRole("button", { name: "Took one step" }));
     expect(await screen.findByText("Saved Kiln")).toBeDefined();
   });
 
@@ -784,6 +786,8 @@ describe("Generative UI inline cards and realtime cache patching", () => {
       server.emit(WS, { type: "run.tool_call", ...base, toolUseId: "tu_lr", tool: null });
     });
 
+    // What the tools returned shows once the run's line is opened.
+    await app.user.click(within(run).getByRole("button", { name: /^Scout/ }));
     // Structured card: RawToggle opens 4,000-char preview first, then expands to full raw string.
     const bigCard = await within(run).findByRole("article", { name: "Base query · Big" });
     await app.user.click(within(bigCard).getByRole("button", { name: "Raw output" }));

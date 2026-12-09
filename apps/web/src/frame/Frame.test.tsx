@@ -311,7 +311,9 @@ describe("the account menu", () => {
         name: "Caixa de entrada, 3 esperando",
       }),
     ).toBeDefined();
-    expect(screen.getByText(/2 decisões esperam por você\./)).toBeDefined();
+    expect(
+      (await screen.findByRole("textbox", { name: "Comece uma thread nova" })).getAttribute("placeholder"),
+    ).toBe("Peça a Scout: monte um setor, desenhe um processo, pergunte como o trabalho anda");
     expect(document.documentElement.lang).toBe("pt-BR");
     app.unmount();
     await open(HOME, { server: app.server, store: app.runtime.store, languages: ["en-US"] });
@@ -388,7 +390,6 @@ describe("at work", () => {
       for (const id of ["agt_scout", "agt_ledger", "agt_tally"]) app.server.setAgentBusy(id, false);
     });
     expect(await within(working()).findByText("No run is going right now.")).toBeDefined();
-    expect(screen.getByText(/No agent is at work right now\./, { selector: ".page__lead" })).toBeDefined();
   });
 
   test("a failure to load the agents says so and can be retried", async () => {
@@ -514,456 +515,47 @@ describe("the sidebar on a wide screen", () => {
 });
 
 describe("the home of a workspace", () => {
-  const cards = async () =>
-    within(await screen.findByRole("list", { name: "Where things stand" }))
-      .getAllByRole("listitem")
-      .map((card) => card.textContent);
-  const card = async (label: string) => (await screen.findByText(label)).closest("li") as HTMLElement;
-  const pulse = () => screen.getByRole("region", { name: "Sectors" });
-  /** A server whose answers to the paths ending in a key are what its function makes of them. */
-  const answering = (changes: Record<string, (body: Record<string, unknown>, url: URL) => unknown>) => {
-    const server = newServer();
-    const fetch = server.fetch.bind(server);
-    server.fetch = (jar) => {
-      const send = fetch(jar);
-      return async (url, init) => {
-        const response = await send(url, init);
-        const parsed = new URL(url, "http://vanr.test");
-        const change = Object.entries(changes).find(([end]) => parsed.pathname.endsWith(end))?.[1];
-        return change !== undefined && response.ok
-          ? Response.json(change(await response.json(), parsed))
-          : response;
-      };
-    };
-    return server;
-  };
-  const withOverview = (change: (overview: Record<string, unknown>) => Record<string, unknown>) =>
-    answering({ "/overview": change });
-  const AT = "2026-11-14T10:00:00.000Z";
-  const item = (
-    id: string,
-    kind: string,
-    dueAt: string | null = null,
-    sectorId: string | null = "sec_print",
-  ) => ({
-    id,
-    approvalId: kind === "action_approval" ? `apr_${id}` : null,
-    createdAt: AT,
-    createdBy: null,
-    dueAt,
-    effect: null,
-    kind,
-    payload: {},
-    processRunId: null,
-    resolution: null,
-    resolvedAt: null,
-    resolvedBy: null,
-    sectorId,
-    status: "pending",
-    subjectId: null,
-    subjectKind: null,
-    summary: "",
-    title: id,
-    updatedAt: AT,
-  });
-  const sector = (id: string, name: string, paused = false) => ({
-    id,
-    archivedAt: null,
-    budgetPerMonthUsd: null,
-    createdAt: AT,
-    description: "",
-    executionProfile: {},
-    name,
-    pausedAt: paused ? AT : null,
-    pausedReason: paused ? "Printer jam" : null,
-    policy: {},
-    slug: id,
-    status: paused ? "paused" : "active",
-    updatedAt: AT,
-  });
-
-  test("a budget event refreshes the share on the budget card", async () => {
-    let budgetSpentPct = 38;
-    const server = withOverview((overview) => ({ ...overview, budgetSpentPct }));
-    const app = await open(HOME, { server });
-    expect((await card("Agent budget")).textContent).toContain("38%");
-    budgetSpentPct = 112.4;
-    await act(async () =>
-      app.server.emit("workspace_birchwood", {
-        type: "budget.threshold_reached",
-        agentId: "agt_scout",
-        spentUsd: 112.4,
-        budgetUsd: 100,
-      }),
+  test("is the Principal Agent's composer and three things to ask, with nothing that counts or greets", async () => {
+    await open(HOME);
+    const field = await screen.findByRole("textbox", { name: "Start a new thread" });
+    expect(field.getAttribute("placeholder")).toBe(
+      "Ask Scout: set up a sector, draw a process, ask how the work is going",
     );
-    await waitFor(async () => expect((await card("Agent budget")).textContent).toContain("112%"));
-  });
-
-  test("says who works here and what waits, with a card for the decisions, the Principal Agent, the runs and the budget", async () => {
-    await open(HOME, { server: withOverview((overview) => ({ ...overview, budgetSpentPct: 38 })) });
+    const starters = screen.getByRole("list", { name: "Messages to begin with" });
     expect(
-      await screen.findByText(
-        "4 people and 3 agents work here. Scout and Ledger are at work. 2 decisions are waiting for you.",
-      ),
-    ).toBeDefined();
-    expect(await cards()).toEqual([
-      "Waiting for your decision2 decisions2 due within a dayOpen the queue",
-      "Principal AgentScout at workTalk to ScoutIts settings",
-      "Running now2 runs",
-      "Agent budget38% of this month's budget spentSee usage",
-    ]);
-    expect(screen.queryByRole("heading", { level: 2, name: "First steps" }) === null).toBe(true);
-  });
-
-  test("a member without the right to see usage has no budget card, whatever the server answers", async () => {
-    const server = withOverview((overview) => ({ ...overview, budgetSpentPct: 38 }));
-    const app = await open(HOME, { server, signedInAs: "usr_iris" });
+      within(starters)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Set up a purchasing sector", "Draw a refund process", "Summarize the sectors' week"]);
+    const main = screen.getByRole("main");
+    // The workspace's name heads the page for screen readers; nothing else is titled.
     expect(
-      await screen.findByText("4 people and 3 agents work here. Scout and Ledger are at work."),
-    ).toBeDefined();
-    expect((await cards()).map((each) => each?.slice(0, 7))).toEqual(["Waiting", "Princip", "Running"]);
-    expect(screen.getByRole("main").textContent).not.toContain("38%");
-    expect(calls(app, "getUsage")).toBe(0);
+      within(main)
+        .getAllByRole("heading")
+        .map((heading) => heading.textContent),
+    ).toEqual(["Birchwood Labs"]);
+    expect(within(main).queryByText(/work here|waiting for you|Running now/) === null).toBe(true);
+    expect(document.title).toContain("Home");
   });
 
-  test("a budget nobody has spent from yet has no card", async () => {
-    await open(HOME, { server: withOverview((overview) => ({ ...overview, budgetSpentPct: 0 })) });
-    expect((await cards()).map((each) => each?.slice(0, 7))).toEqual(["Waiting", "Princip", "Running"]);
+  test("a suggestion fills the field, and the first message opens a thread with the agent", async () => {
+    const app = await open(HOME);
+    const field = (await screen.findByRole("textbox", { name: "Start a new thread" })) as HTMLTextAreaElement;
+    await app.user.click(screen.getByRole("button", { name: "Draw a refund process" }));
+    expect(field.value).toBe("Draw a refund process");
+    expect(calls(app, "createPrincipalThread")).toBe(0);
+    await app.user.type(field, "{Enter}");
+    await waitFor(() => expect(app.address()).toMatch(new RegExp(`^${HOME}/agent/msg_\\w+$`)));
+    const started = app.server.calls.filter((call) => call.method === "createPrincipalThread");
+    expect(started.map((call) => call.params.body)).toEqual(["Draw a refund process"]);
   });
 
-  test("the decisions card has the amber dot while some wait, and always leads to the queue", async () => {
-    let myApprovalQueue = 1;
-    const app = await open(HOME, { server: withOverview((overview) => ({ ...overview, myApprovalQueue })) });
-    const decisions = () => card("Waiting for your decision");
-    const dot = async () => (await decisions()).querySelector(".side__decision") !== null;
-    const link = within(await decisions()).getByRole("link", { name: "Open the queue" });
-    expect([await dot(), link.getAttribute("href")]).toEqual([true, `${HOME}/decisions`]);
-    myApprovalQueue = 0;
-    await act(async () =>
-      app.server.emit("workspace_birchwood", { type: "approval.resolved", approvalId: "apr_invoices" }),
-    );
-    await within(await decisions()).findByText("Nothing to decide");
-    expect(await dot()).toBe(false);
-    expect(within(await decisions()).getByRole("link", { name: "Open the queue" })).toBeDefined();
-  });
-
-  test("the count adds the approvals the person may answer to every other open item they may resolve", async () => {
-    const soon = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    const later = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-    // The approval in the queue is one of the overview's two, or one this person may only read.
-    const decisions = [
-      item("dec_post", "action_approval", soon),
-      item("dec_gap", "knowledge_gap", soon),
-      item("dec_ask", "process_ask", later),
-      item("dec_handoff", "desk_handoff"),
-    ];
-    await open(HOME, { server: answering({ "/decisions": () => ({ decisions, nextCursor: null }) }) });
-    expect(await screen.findByText(/5 decisions are waiting for you\./)).toBeDefined();
-    expect((await card("Waiting for your decision")).textContent).toBe(
-      "Waiting for your decision5 decisions3 due within a dayOpen the queue",
-    );
-    expect(await both("Decisions, 5 waiting")).toHaveLength(2);
-  });
-
-  test("a page full of read-only approvals does not invent 99+, and paging finds later resolvable items", async () => {
-    const page1 = Array.from({ length: 100 }, (_, i) => item(`dec_ro_${i}`, "action_approval"));
-    const page2 = [item("dec_ro_100", "action_approval")];
-    const server = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": (_body, url) =>
-        url.searchParams.get("cursor") === "p2"
-          ? { decisions: page2, nextCursor: null }
-          : { decisions: page1, nextCursor: "p2" },
-    });
-    const app = await open(HOME, { server });
-    const decisionsCard = await card("Waiting for your decision");
-    await within(decisionsCard).findByText("Nothing to decide");
-    expect(decisionsCard.textContent).toBe(
-      "Waiting for your decision0 decisionsNothing to decideOpen the queue",
-    );
-    expect(screen.queryByRole("link", { name: /Decisions, .* waiting/ }) === null).toBe(true);
-    app.unmount();
-
-    const serverWithLaterGap = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": (_body, url) =>
-        url.searchParams.get("cursor") === "p2"
-          ? {
-              decisions: [
-                item(
-                  "dec_gap_1",
-                  "knowledge_gap",
-                  new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-                ),
-                item("dec_gap_2", "desk_handoff"),
-              ],
-              nextCursor: null,
-            }
-          : { decisions: page1, nextCursor: "p2" },
-    });
-    await open(HOME, { server: serverWithLaterGap });
-    expect(await screen.findByText(/2 decisions are waiting for you\./)).toBeDefined();
-    expect((await card("Waiting for your decision")).textContent).toBe(
-      "Waiting for your decision2 decisionsOpen the queue",
-    );
-    expect(await both("Decisions, 2 waiting")).toHaveLength(2);
-  });
-
-  test("100 resolvable decisions announce a lower bound when more pages remain, and exact 100 when done", async () => {
-    const page1 = Array.from({ length: 100 }, (_, i) => item(`dec_gap_${i}`, "knowledge_gap"));
-    const truncatedServer = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": () => ({ decisions: page1, nextCursor: "p2" }),
-    });
-    const app = await open(HOME, { server: truncatedServer });
-    expect(await screen.findByText(/At least 100 decisions are waiting for you\./)).toBeDefined();
-    expect((await card("Waiting for your decision")).textContent).toBe(
-      "Waiting for your decision99+ decisionsOlder items in the queue were not checked.Open the queue",
-    );
-    expect(await both("Decisions, 100 or more waiting")).toHaveLength(2);
-    app.unmount();
-
-    const exactServer = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": () => ({ decisions: page1, nextCursor: null }),
-    });
-    await open(HOME, { server: exactServer });
-    expect(await screen.findByText(/100 decisions are waiting for you\./)).toBeDefined();
-    expect((await card("Waiting for your decision")).textContent).toBe(
-      "Waiting for your decision99+ decisionsOpen the queue",
-    );
-    expect(await both("Decisions, 100 waiting")).toHaveLength(2);
-  });
-
-  test("hitting the scan limit with unread pages never claims Nothing to decide or hides the nav cue", async () => {
-    const server = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": (_body, url) => {
-        const page = Number(url.searchParams.get("cursor") ?? "1");
-        return {
-          decisions: [item(`dec_sales_p${page}`, "knowledge_gap", null, "sec_sales")],
-          nextCursor: String(page + 1),
-        };
-      },
-      "/sectors/sec_sales/members": () => ({
-        members: [{ createdAt: AT, role: "member", sectorId: "sec_sales", userId: "usr_iris" }],
-      }),
-    });
-    await open(HOME, { server, signedInAs: "usr_iris" });
-    const decisionsCard = await card("Waiting for your decision");
-    await within(decisionsCard).findByText("Older open items were not checked here.");
-    expect(within(decisionsCard).queryByText("Nothing to decide") === null).toBe(true);
-    expect(decisionsCard.querySelector(".side__decision") !== null).toBe(true);
-    expect(await screen.findByText(/Older open items could not all be checked here\./)).toBeDefined();
-    expect(await both("Decisions, older items not checked")).toHaveLength(2);
-  });
-
-  test("a 403 membership check settles as not a lead, while a 500 fails the decisions card and retries", async () => {
-    const decisions = [item("dec_print", "knowledge_gap", null, "sec_print")];
-    const forbiddenServer = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": () => ({ decisions, nextCursor: null }),
-    });
-    forbiddenServer.force("listSectorMembers", { kind: "error", status: 403, code: "forbidden" });
-    const first = await open(HOME, { server: forbiddenServer, signedInAs: "usr_iris" });
-    const firstCard = await card("Waiting for your decision");
-    await within(firstCard).findByText("Nothing to decide");
-    expect(within(firstCard).queryByRole("alert") === null).toBe(true);
-    first.unmount();
-
-    const failingServer = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": () => ({ decisions, nextCursor: null }),
-      "/sectors/sec_print/members": () => ({
-        members: [{ createdAt: AT, role: "lead", sectorId: "sec_print", userId: "usr_iris" }],
-      }),
-    });
-    failingServer.force("listSectorMembers", { kind: "error", status: 500, code: "internal" });
-    const second = await open(HOME, { server: failingServer, signedInAs: "usr_iris" });
-    expect(await card("Principal Agent")).toBeDefined();
-    const alert = await within(await card("Waiting for your decision")).findByRole("alert");
-    expect(alert.textContent).toContain("The waiting decisions could not be loaded.");
-    await second.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    await waitFor(async () =>
-      expect((await card("Waiting for your decision")).textContent).toContain("1 decision"),
-    );
-  });
-
-  test("a plain member only counts non-approval items from sectors they lead, and hides admin-only links", async () => {
-    const soon = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    const decisions = [
-      item("dec_print", "knowledge_gap", soon, "sec_print"),
-      item("dec_sales", "knowledge_gap", soon, "sec_sales"),
-      item("dec_global", "premise_challenged", soon, null),
-    ];
-    const memberServer = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": () => ({ decisions, nextCursor: null }),
-      "/sectors/sec_print/members": () => ({
-        members: [{ createdAt: AT, role: "member", sectorId: "sec_print", userId: "usr_iris" }],
-      }),
-      "/sectors/sec_sales/members": () => ({
-        members: [{ createdAt: AT, role: "member", sectorId: "sec_sales", userId: "usr_iris" }],
-      }),
-    });
-    // Without a Principal Agent yet, a plain member is not told to name one.
-    for (const agent of memberServer.agents) agent.isPrimary = false;
-    const app = await open(HOME, { server: memberServer, signedInAs: "usr_iris" });
-    const decisionsCard = await card("Waiting for your decision");
-    await within(decisionsCard).findByText("Nothing to decide");
-    expect(decisionsCard.querySelector(".side__decision") === null).toBe(true);
-    expect(screen.queryByText(/waiting for you/) === null).toBe(true);
-    expect(screen.queryByRole("link", { name: /Decisions, .* waiting/ }) === null).toBe(true);
-    // Plain members cannot name a Principal Agent or create a sector.
-    const principalCard = await card("Principal Agent");
-    expect(within(principalCard).queryByRole("link", { name: "Set it up in Settings" }) === null).toBe(true);
-    expect(within(principalCard).getByText("An admin sets it up")).toBeDefined();
-    expect(within(pulse()).queryByRole("link", { name: "Set up a sector" }) === null).toBe(true);
-    app.unmount();
-
-    const leadServer = answering({
-      "/overview": (overview) => ({ ...overview, myApprovalQueue: 0 }),
-      "/decisions": () => ({ decisions, nextCursor: null }),
-      "/sectors/sec_print/members": () => ({
-        members: [{ createdAt: AT, role: "lead", sectorId: "sec_print", userId: "usr_iris" }],
-      }),
-      "/sectors/sec_sales/members": () => ({
-        members: [{ createdAt: AT, role: "member", sectorId: "sec_sales", userId: "usr_iris" }],
-      }),
-    });
-    await open(HOME, { server: leadServer, signedInAs: "usr_iris" });
-    expect(await screen.findByText(/1 decision is waiting for you\./)).toBeDefined();
-    expect((await card("Waiting for your decision")).textContent).toBe(
-      "Waiting for your decision1 decision1 due within a dayOpen the queue",
-    );
-    expect(await both("Decisions, 1 waiting")).toHaveLength(2);
-  });
-
-  test("decisions that fail to load leave the rest of the home, and can be retried from the card", async () => {
-    const server = answering({ "/overview": (overview) => ({ ...overview, budgetSpentPct: 38 }) });
-    server.force("listDecisions", { kind: "error", status: 403, code: "forbidden" });
-    const app = await open(HOME, { server });
-    expect(await cards()).toHaveLength(4);
-    expect(await card("Principal Agent")).toBeDefined();
-    expect(await card("Running now")).toBeDefined();
-    expect(await card("Agent budget")).toBeDefined();
-    expect(await within(pulse()).findByText(/^No sectors yet\./)).toBeDefined();
-    const decisionsCard = await card("Waiting for your decision");
-    const alert = await within(decisionsCard).findByRole("alert");
-    expect(alert.textContent).toContain("The waiting decisions could not be loaded.");
-    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    await waitFor(async () =>
-      expect((await card("Waiting for your decision")).textContent).toContain("2 decisions"),
-    );
-  });
-
-  test("the Principal Agent has a card with whether it works, a way to talk to it when reachable, and its settings", async () => {
-    const server = newServer();
-    const scout = server.agents.find((agent) => agent.id === "agt_scout");
-    if (scout === undefined) throw new Error("the fake server has no Scout");
-    scout.isPrimary = true;
-    const app = await open(HOME, { server });
-    const principal = await card("Principal Agent");
-    expect(within(principal).getByText("Scout")).toBeDefined();
-    expect(within(principal).getByText("at work")).toBeDefined();
-    expect(
-      within(principal)
-        .getAllByRole("link")
-        .map((link) => [link.textContent, link.getAttribute("href")]),
-    ).toEqual([
-      ["Talk to Scout", `${HOME}/agent`],
-      ["Its settings", `${HOME}/settings/agent`],
-    ]);
-    app.unmount();
-
-    scout.reachable = false;
-    await open(HOME, { server });
-    const unreachable = await card("Principal Agent");
-    expect(
-      within(unreachable)
-        .getAllByRole("link")
-        .map((link) => [link.textContent, link.getAttribute("href")]),
-    ).toEqual([["Its settings", `${HOME}/settings/agent`]]);
-  });
-
-  test("with no Principal Agent, an admin's card says so and leads to setting it up", async () => {
+  test("with no Principal Agent it says so in one sentence", async () => {
     const server = newServer();
     for (const agent of server.agents) agent.isPrimary = false;
     await open(HOME, { server });
-    expect((await card("Principal Agent")).textContent).toBe("Principal AgentNone yetSet it up in Settings");
-  });
-
-  test("with no sector yet, the pulse says what one is and leads to setting one up", async () => {
-    await open();
-    await cards();
-    const empty = await within(pulse()).findByText(/^No sectors yet\./);
-    expect(within(empty).getByRole("link", { name: "Set up a sector" }).getAttribute("href")).toBe(
-      `${HOME}/sectors`,
-    );
-  });
-
-  test("the pulse names the live sectors, the paused ones first and said so, each a link to it", async () => {
-    const sectors = [
-      sector("sec_sales", "Sales"),
-      sector("sec_print", "Print room", true),
-      { ...sector("sec_old", "Old desk"), archivedAt: AT },
-      sector("sec_finance", "Finance"),
-    ];
-    await open(HOME, { server: answering({ "/sectors": () => ({ sectors }) }) });
-    await cards();
-    const list = await within(pulse()).findByRole("list", { name: "Sectors" });
-    expect(
-      within(list)
-        .getAllByRole("link")
-        .map((link) => [link.getAttribute("aria-label"), link.getAttribute("href")]),
-    ).toEqual([
-      ["Print room, paused by its kill switch", `${HOME}/sectors/sec_print`],
-      ["Finance, running", `${HOME}/sectors/sec_finance`],
-      ["Sales, running", `${HOME}/sectors/sec_sales`],
-    ]);
-    expect(within(pulse()).getByText(/^2 running/).textContent).toBe("2 running · 1 paused");
-    expect(within(pulse()).getByRole("link", { name: "See all sectors" }).getAttribute("href")).toBe(
-      `${HOME}/sectors`,
-    );
-  });
-
-  test("sectors that fail to load leave the rest of the home, and can be retried", async () => {
-    const server = newServer();
-    server.force("listSectors", { kind: "error", status: 403, code: "forbidden" });
-    const app = await open(HOME, { server });
-    expect(await cards()).toHaveLength(4);
-    const alert = await within(pulse()).findByRole("alert");
-    expect(alert.textContent).toContain("The sectors could not be loaded.");
-    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    expect(await within(pulse()).findByText(/^No sectors yet\./)).toBeDefined();
-  });
-
-  test.each([
-    ["one person", { people: 1 }, true],
-    ["no agent", { agents: 0 }, true],
-    ["people and agents", {}, false],
-  ])("a workspace with %s: the first steps show only while someone is missing", async (_, change, shown) => {
-    await open(HOME, { server: withOverview((overview) => ({ ...overview, ...change })) });
-    await cards();
-    const steps = screen.queryByRole("region", { name: "First steps" });
-    expect(steps !== null).toBe(shown);
-    if (steps === null) return;
-    const hrefs = within(steps)
-      .getAllByRole("link")
-      .map((link) => link.getAttribute("href"));
-    // Sector first: no step adds an agent.
-    expect(hrefs).toEqual([`${HOME}/sectors`, `${HOME}/settings/members`, `${HOME}/agent`]);
-  });
-
-  test("a failure to load says so and can be retried", async () => {
-    const server = newServer();
-    server.force("getOverview", { kind: "error", status: 403, code: "forbidden" });
-    const app = await open(HOME, { server });
-    const alert = await within(screen.getByRole("main")).findByRole("alert");
-    expect(alert.textContent).toContain("This could not be loaded");
-    expect(alert.textContent).toContain("You don't have permission to do that.");
-    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    await screen.findByText(/4 people and 3 agents work here\./);
+    expect(await screen.findByText("This workspace has no Principal Agent yet")).toBeDefined();
+    expect(screen.queryByRole("textbox", { name: "Start a new thread" }) === null).toBe(true);
   });
 });
 

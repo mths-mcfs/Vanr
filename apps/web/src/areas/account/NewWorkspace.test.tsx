@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import { type App, renderApp } from "../../../test/app.tsx";
 
 const create = (app: App) => app.user.click(screen.getByRole("button", { name: "Create workspace" }));
@@ -45,7 +45,7 @@ describe("first workspace", () => {
     expect(app.server.calls.filter((call) => call.method === "createWorkspace")).toEqual([]);
   });
 
-  test("sending, then the new workspace opens with its first steps", async () => {
+  test("sending, then the new workspace opens on its home", async () => {
     const app = await renderApp({ path: "/onboarding", signedInAs: "usr_noor" });
     await app.user.type(await screen.findByLabelText("Workspace name"), "  Elsewhere Press ");
     await app.user.type(screen.getByLabelText("What does this team do?"), "We print zines.");
@@ -53,26 +53,16 @@ describe("first workspace", () => {
     await create(app);
     expect(screen.getByRole("button", { name: "Create workspace" }).getAttribute("aria-busy")).toBe("true");
     held.release();
-    await screen.findByRole("heading", { level: 1, name: "Elsewhere Press" });
+    await waitFor(() => expect(app.address()).toMatch(/^\/workspace\/workspace_\w+$/));
     expect(app.server.calls.find((call) => call.method === "createWorkspace")?.params).toMatchObject({
       name: "Elsewhere Press",
       context: "We print zines.",
     });
-    expect(screen.getByText("1 person and 0 agents work here. No agent is at work right now.")).toBeDefined();
-    expect(screen.getByRole("heading", { level: 2, name: "First steps" })).toBeDefined();
-    // Nobody is there to ask for anything yet, or to have run.
+    // The home is the Principal Agent's composer; this fake workspace has none yet, and says so.
+    expect(await screen.findByText("This workspace has no Principal Agent yet")).toBeDefined();
+    // Nobody is there to ask for anything yet, and nothing asks the creator to add an agent.
     expect(screen.queryByRole("region", { name: "Pending approvals" }) === null).toBe(true);
-    expect(screen.queryByRole("region", { name: "Recent activity" }) === null).toBe(true);
-    // Sector first: the creator sets up a sector, and nothing asks them to add an agent.
     expect(screen.queryByRole("link", { name: "Add an agent" }) === null).toBe(true);
-    const steps = within(screen.getByRole("region", { name: "First steps" }));
-    expect(steps.getByRole("link", { name: "Set up a sector" }).getAttribute("href")).toMatch(/\/sectors$/);
-    expect(steps.getByRole("link", { name: "Talk to the Principal Agent" }).getAttribute("href")).toMatch(
-      /\/agent$/,
-    );
-    expect(screen.getByRole("link", { name: "Bring people in" }).getAttribute("href")).toMatch(
-      /\/settings\/members$/,
-    );
   });
 
   test("server error keeps the form and what was typed", async () => {

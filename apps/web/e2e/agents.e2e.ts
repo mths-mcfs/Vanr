@@ -239,9 +239,4 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
   // The cover above the tabs draws the same face.
   await draws(page.locator(".agent-cover .vr-sigil"), look);
   await ownDefs();
-
-  // The same face at the top of the Principal Agent's own place.
-  await page.goto(`/workspace/${workspaceId}/agent`);
-  await draws(page.getByRole("main").locator(".chat-agent .vr-sigil"), look);
-  await ownDefs();
 });

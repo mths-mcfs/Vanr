@@ -218,12 +218,9 @@ test.describe("the Principal Agent's control plane", () => {
     };
     await say(`Draft the welcome process ${draftCall}`, /Used create_process_draft/);
     const card: Locator = main.getByRole("region", { name: PROCESS, exact: true });
-    await expect(card.getByText(t("chat", "processDraft.label"), { exact: true })).toBeVisible();
-    await expect(
-      card
-        .getByRole("list", { name: t("chat", "processDraft.stepList", { name: PROCESS }), exact: true })
-        .getByRole("listitem"),
-    ).toHaveText([...STEPS]);
+    // One group about the process: its identity first, its steps as rows.
+    await expect(card.getByRole("heading", { level: 3, name: PROCESS, exact: true })).toBeVisible();
+    for (const step of STEPS) await expect(card.getByText(step, { exact: true })).toBeVisible();
     const { processes } = await json<{ processes: { id: string; name: string; version: number | null }[] }>(
       await api.get(`${base}/processes?sectorId=${sector.id}`),
       "processes",
