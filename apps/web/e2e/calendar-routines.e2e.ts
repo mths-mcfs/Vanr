@@ -289,18 +289,7 @@ test.describe("the routines", () => {
       channels: { id: string; isGeneral: boolean }[];
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
-    // An agent of the owner's: a routine's run has no requester, and the Principal Agent posts in a channel only for
-    // the person who asked it, so its `post_message` would find no #general.
-    const agent = await api.post(`${base}/agents`, {
-      data: {
-        name: "Tally",
-        handle: `tally${Date.now().toString(36)}`,
-        role: "assistant",
-        channelIds: [general],
-      },
-    });
-    expect(agent.ok()).toBe(true);
-    const agentId = ((await agent.json()) as { id: string }).id;
+    const { id: agentId } = await principalAgent(api, owner, { channelIds: [general] });
     const created = await api.post(`${base}/routines`, {
       data: {
         name: "Paper count",
@@ -330,11 +319,10 @@ test.describe("the routines", () => {
       };
       return routines.find((routine) => routine.id === routineId);
     };
-    const posted = async () => {
-      const { messages } = (await (await api.get(`${base}/channels/${general}/messages`)).json()) as {
-        messages: { body: string }[];
-      };
-      return messages.filter((message) => message.body.includes("Paper is low.")).length;
+    // A routine's run has no requester, so the Principal Agent's write is one that needs nobody: an issue.
+    const filed = async () => {
+      const { issues } = (await (await api.get(`${base}/issues`)).json()) as { issues: { title: string }[] };
+      return issues.filter((issue) => issue.title === "Paper is low.").length;
     };
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/routines`);
@@ -348,15 +336,15 @@ test.describe("the routines", () => {
 
     // The edit is kept as a draft: what's published stays as it was.
     let dialog = await edit();
-    const post = JSON.stringify({ channel: "#general", text: "Paper is low." });
-    await instruction(dialog).fill(`Tell the team. [[tool:post_message ${post}]]`);
+    const issue = JSON.stringify({ title: "Paper is low." });
+    await instruction(dialog).fill(`Tell the team. [[tool:create_issue ${issue}]]`);
     await dialog.getByRole("button", { name: t("work", "recur.form.saveDraft") }).click();
     await expect(
       page.getByText(t("work", "recur.form.draftSaved", { name: "Paper count" }), { exact: true }),
     ).toBeVisible();
     await expect(routine.getByText(t("work", "recur.draft"), { exact: true })).toBeVisible();
 
-    // The draft is tested: the agent runs, the post is only recorded as what it would do.
+    // The draft is tested: the agent runs, the issue is only recorded as what it would do.
     await routine.getByRole("button", { name: t("work", "recur.test") }).click();
     const testing = page.getByRole("dialog", { name: t("work", "recur.testTitle", { name: "Paper count" }) });
     await expect(testing.getByRole("radio", { name: t("work", "recur.testDraft") })).toBeChecked();
@@ -367,7 +355,7 @@ test.describe("the routines", () => {
       timeout: 60_000,
     });
     await expect(testRun.getByText(t("work", "recur.run.wouldDo"), { exact: true })).toBeVisible();
-    expect(await posted()).toBe(0);
+    expect(await filed()).toBe(0);
     expect(await published()).toMatchObject({ version: 1, prompt: "Count the paper left." });
 
     // Published, the draft becomes version 2.
@@ -391,8 +379,21 @@ test.describe("the routines", () => {
     await expect(failed.getByText(t("work", "recur.status.failed"), { exact: true })).toBeVisible({
       timeout: 60_000,
     });
-    await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agentId}`);
-    const alert = t("chat", "template.routine.failed", { name: "Paper count", summary: "" }).trim();
-    await expect(page.getByText(alert).first()).toBeVisible({ timeout: 30_000 });
+    // The alert is the agent's message in the owner's direct conversation with it. The Principal Agent's place
+    // shows its threads only (its DM address redirects there), so the alert is read where it is written.
+    const { dms } = (await (await api.get(`${base}/dms`)).json()) as {
+      dms: { channelId: string; with: { type: string; id: string } }[];
+    };
+    const dm = dms.find((d) => d.with.type === "agent" && d.with.id === agentId)?.channelId ?? "";
+    const alerts = async () => {
+      const { messages } = (await (await api.get(`${base}/channels/${dm}/messages`)).json()) as {
+        messages: { author: { type: string; id: string }; meta: { bodyTemplate?: string } }[];
+      };
+      return messages
+        .filter((m) => m.author.type === "agent" && m.author.id === agentId)
+        .map((m) => m.meta.bodyTemplate)
+        .filter((template) => template?.startsWith("routine."));
+    };
+    await expect.poll(alerts, { timeout: 30_000 }).toEqual(["routine.failed"]);
   });
 });

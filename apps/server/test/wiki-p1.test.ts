@@ -31,6 +31,7 @@ import { summaryLine } from "../src/wiki-changes";
 import { CHECK_NOW_GAP_MS, checkWorkspace, parseCheck } from "../src/wiki-checks";
 import { apiError as baseError, basesApi } from "./bases-api";
 import { Browser, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "./seed";
 import { ApiError, apiError, wikiApi } from "./wiki-api";
 import { connect, until } from "./wiki-live";
@@ -47,20 +48,18 @@ const email = (who: string) => `${who}${++n}@wiki-p1.test`;
 const withApi = (p: Person) => ({ ...p, api: { wiki: wikiApi(p.browser) } });
 const db = () => server.deps.db;
 
-/** An agent of the workspace, with the columns the agent route writes (the agents routes come later). */
+/** The workspace's Principal Agent, taking over from the one before (the agents routes come later). */
 async function seedAgent(workspaceId: string, owner: Person, name: string, channelIds: string[] = []) {
   const id = newId("agt");
-  await db()
-    .insert(schema.agents)
-    .values({
-      id,
-      workspaceId,
-      name,
-      handle: `${name.toLowerCase()}${++n}`,
-      model: "claude-haiku-5-5",
-      ownerUserId: owner.user.id,
-      appearance: { color: "blue", eyes: "round", adornment: "none" },
-    });
+  await swapPrincipal(db(), {
+    id,
+    workspaceId,
+    name,
+    handle: `${name.toLowerCase()}${++n}`,
+    model: "claude-haiku-5-5",
+    ownerUserId: owner.user.id,
+    appearance: { color: "blue", eyes: "round", adornment: "none" },
+  });
   if (channelIds.length)
     await db()
       .insert(schema.channelMemberships)

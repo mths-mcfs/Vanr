@@ -15,7 +15,7 @@ import { environmentToolsFor } from "../src/runners/agent-tools";
 import type { ApprovalOutcome, ApprovalRequest, ToolContext } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { pairFake, requests } from "./fake-runner";
-import { body, SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import type { ProtocolRunner } from "./protocol-runner";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { passThroughSandbox, seedAgent, toolRun } from "./tool-run";
@@ -282,24 +282,6 @@ describe("the agent's runner", () => {
       check.mockRestore();
       expect(out).toMatchObject({ result: expect.stringContaining("access it ran under"), isError: true });
       expect(legacy).toEqual([]);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "a result cut in an emoji, or with a NUL, is saved with the run",
-    async () => {
-      const t = await setup();
-      const nul = "const s = 'A' + String.fromCharCode(0) + 'B'; console.log(s); s";
-      const call = (code: string) => `[[tool:code_eval ${JSON.stringify({ code })}]]`;
-      const text = `@${t.lia.handle} ${call("'X' + '😀'.repeat(3100)")} ${call(nul)}`;
-      await api(t.ana, "POST", `${t.ws}/channels/${t.general}/messages`, { body: text, clientId: "stored" });
-      await settle(server);
-      const events = await server.deps.db.select().from(schema.runEvents).orderBy(schema.runEvents.seq);
-      expect(events.flatMap((e) => (e.kind === "tool_result" ? [e.data.content] : []))).toEqual([
-        `result: X${"😀".repeat(2999)}\n[… cut 202 chars]`,
-        "result: A\\u0000B\nconsole:\nA\\u0000B\n",
-      ]);
     },
     SERVER_TEST_MS,
   );

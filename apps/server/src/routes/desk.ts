@@ -34,7 +34,6 @@ const bridgeBase = {
   clientToken: s(500, 0),
   webhookSecret: s(500, 16),
   verifyToken: s(500, 16),
-  agentId: s(80).nullable(),
   allowlist: z.array(s(160)).max(desk.MAX_ALLOWLIST_ENTRIES),
   autoReplyEnabled: z.boolean(),
   enabled: z.boolean(),
@@ -68,7 +67,6 @@ const updateConvBody = z
   .object({
     status: z.enum(DESK_CONVERSATION_STATUSES),
     assignedUserId: s(80).nullable(),
-    assignedAgentId: s(80).nullable(),
     autoReplyOverride: z.enum(DESK_AUTO_REPLY_OVERRIDES),
     markRead: z.boolean(),
   })

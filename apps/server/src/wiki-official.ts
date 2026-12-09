@@ -64,7 +64,7 @@ import {
   type PromotionReport,
 } from "./wiki-checks";
 
-const { sectors, sectorGrants, agents, knowledgePages, pageAnnotations, decisionItems } = schema;
+const { sectors, agents, knowledgePages, pageAnnotations, decisionItems } = schema;
 
 /** The largest policy spec a page keeps (it is read on every Business CI check). */
 export const MAX_POLICY_SPEC_BYTES = 32 * 1024;
@@ -101,25 +101,6 @@ async function requireInSector(tx: Tx, workspaceId: string, who: ActorRef, secto
     throw new HttpError(403, "wiki.sector.member", "Only who is in the sector can put a page in it");
 }
 
-/** Whether the sector was granted the agent (`use` or `write`, not revoked). */
-async function sectorGrantsAgent(tx: Tx, workspaceId: string, agentId: string, sectorId: string) {
-  const [grant] = await tx
-    .select({ id: sectorGrants.id })
-    .from(sectorGrants)
-    .where(
-      and(
-        eq(sectorGrants.workspaceId, workspaceId),
-        eq(sectorGrants.sectorId, sectorId),
-        eq(sectorGrants.resourceKind, "agent"),
-        eq(sectorGrants.resourceId, agentId),
-        inArray(sectorGrants.mode, ["use", "write"]),
-        isNull(sectorGrants.revokedAt),
-      ),
-    )
-    .limit(1);
-  return !!grant;
-}
-
 function checkPolicySpec(spec: DocFields["policySpec"]) {
   if (spec === undefined || spec === null) return;
   if (typeof spec !== "object" || Array.isArray(spec))
@@ -133,7 +114,8 @@ function checkPolicySpec(spec: DocFields["policySpec"]) {
 /**
  * The checks of a change of document fields on `page` (null: a new page), by `who`, in `tx`. A draft's kind
  * and limits are free; anything that touches an official or archived page, or makes one, is the governor's,
- * for the sector the page leaves and the one it goes to.
+ * for the sector the page leaves and the one it goes to. An agent changes them only for the person who asked it
+ * (`requesterUserId`), on that person's authority; with nobody asking, it changes none.
  */
 async function checkDocChange(
   tx: Tx,
@@ -141,6 +123,7 @@ async function checkDocChange(
   page: WikiRow | null,
   doc: DocFields,
   who: ActorRef,
+  requesterUserId: string | null = null,
 ) {
   rejectNul(doc);
   checkPolicySpec(doc.policySpec);
@@ -155,21 +138,30 @@ async function checkDocChange(
     after.sectorId !== before.sectorId ||
     after.status !== before.status;
   if (!touched) return;
+  const authority = who.type === "agent" ? requesterOf(requesterUserId) : who;
+  // The requester an agent stands on must still be a member of the workspace (S7).
+  if (who.type === "agent") await requireWriter(tx, workspaceId, authority);
   if (after.sectorId !== before.sectorId) {
     if (after.sectorId) await requireSector(tx, workspaceId, after.sectorId);
-    // An agent the sector was granted may start a new draft in it; moving a page stays a person's.
-    const grantedDraft =
-      page === null &&
-      after.status === "draft" &&
-      who.type === "agent" &&
-      !!after.sectorId &&
-      (await sectorGrantsAgent(tx, workspaceId, who.id, after.sectorId));
-    if (!grantedDraft)
-      for (const id of [before.sectorId, after.sectorId])
-        if (id) await requireInSector(tx, workspaceId, who, id);
+    for (const id of [before.sectorId, after.sectorId])
+      if (id) await requireInSector(tx, workspaceId, authority, id);
+  } else if (after.sectorId && who.type === "agent") {
+    // A sector page's kind or limits change for a requester in that sector only, as a move would.
+    await requireInSector(tx, workspaceId, authority, after.sectorId);
   }
-  if (before.status !== "draft") await requireGovernor(tx, workspaceId, who, before.sectorId);
-  if (after.status !== "draft") await requireGovernor(tx, workspaceId, who, after.sectorId);
+  if (before.status !== "draft") await requireGovernor(tx, workspaceId, authority, before.sectorId);
+  if (after.status !== "draft") await requireGovernor(tx, workspaceId, authority, after.sectorId);
+}
+
+/** The person an agent's document change stands on; an agent nobody asked has none. */
+function requesterOf(requesterUserId: string | null): ActorRef {
+  if (requesterUserId === null)
+    throw new HttpError(
+      403,
+      "wiki.requester",
+      "An agent writes a page, or changes its kind, sector or status, only for the person who asked it",
+    );
+  return { type: "person", id: requesterUserId };
 }
 
 /** The checks of a new page's document fields, in the creation's transaction. */
@@ -606,6 +598,16 @@ async function requireAgentWriter(tx: Tx, workspaceId: string, agentId: string, 
 }
 
 /**
+ * The person an agent's page write stands on (S7): someone asked it, and they are still a member of the workspace,
+ * whatever the write touches (a plain page, a body edit or document fields).
+ */
+async function requireRequester(tx: Tx, workspaceId: string, requesterUserId: string | null | undefined) {
+  const requester = requesterOf(requesterUserId ?? null);
+  await requireWriter(tx, workspaceId, requester);
+  return requester;
+}
+
+/**
  * The wiki's writer inside a caller's transaction (`WikiTxWriterPort`): the same checks as the routes (member,
  * reader, lock, sector, governor), and the version and `wiki.page_updated` written in `tx`. The search and the
  * live session go to `afterCommit`, which the caller runs once it committed. It runs no promotion check: the
@@ -630,9 +632,11 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
       if (input.pageId === null) {
         checkVersion({ ...version, title: input.title }, { title: "" });
         await requireWriter(tx, input.workspaceId, input.actor);
-        if (input.actor.type === "agent")
+        if (input.actor.type === "agent") {
           await requireAgentWriter(tx, input.workspaceId, input.actor.id, null);
-        await checkDocChange(tx, input.workspaceId, null, doc, input.actor);
+          await requireRequester(tx, input.workspaceId, input.requesterUserId);
+        }
+        await checkDocChange(tx, input.workspaceId, null, doc, input.actor, input.requesterUserId ?? null);
         row = await insertPage(
           tx,
           { workspaceId: input.workspaceId, title: input.title, body: input.body, author: input.actor, doc },
@@ -641,9 +645,13 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
       } else {
         const current = await livePage(tx, input.pageId);
         if (current.workspaceId !== input.workspaceId) throw notFound("Page not found");
-        // Before the lock and the version: an agent that doesn't read the page learns nothing about it.
-        if (input.actor.type === "agent")
+        // Before the lock and the version: an agent that doesn't read the page learns nothing about it, and
+        // neither does the person it writes for (a restricted page answers as missing).
+        if (input.actor.type === "agent") {
           await requireAgentWriter(tx, input.workspaceId, input.actor.id, current);
+          const requester = await requireRequester(tx, input.workspaceId, input.requesterUserId);
+          await requireReader(tx, current, requester);
+        }
         checkVersion({ ...version, title: input.title }, current);
         const saved = await writeVersion(
           tx,
@@ -653,7 +661,8 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
             ...version,
             title: input.title,
             doc,
-            inTx: (t, page) => checkDocChange(t, page.workspaceId, page, doc, input.actor),
+            inTx: (t, page) =>
+              checkDocChange(t, page.workspaceId, page, doc, input.actor, input.requesterUserId ?? null),
           },
           at,
         );

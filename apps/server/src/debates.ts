@@ -3018,7 +3018,7 @@ export function verificationPrompt(sectorName: string, material: HeadlessVerific
   return `You speak for the sector "${escapeData(sectorName.trim())}".\n\n${blocks.join("\n\n")}`;
 }
 
-/** The sector's name when the seat may speak (its sector in the workspace, its agent granted there), else why not. */
+/** The sector's name when the seat may speak (its sector in the workspace, with no agent in it), else why not. */
 async function seatCheck(
   db: Db,
   workspaceId: string,
@@ -3029,22 +3029,10 @@ async function seatCheck(
     .from(schema.sectors)
     .where(and(eq(schema.sectors.workspaceId, workspaceId), eq(schema.sectors.id, seat.sectorId)));
   if (!sector) return { refusal: `Sector ${seat.sectorId} is not in this workspace` };
-  if (seat.agentId === undefined || seat.agentId === null) return sector;
-  const [granted] = await db
-    .select({ id: agents.id })
-    .from(agents)
-    .innerJoin(
-      schema.sectorGrants,
-      and(
-        eq(schema.sectorGrants.workspaceId, agents.workspaceId),
-        eq(schema.sectorGrants.resourceKind, "agent"),
-        eq(schema.sectorGrants.resourceId, agents.id),
-        eq(schema.sectorGrants.sectorId, seat.sectorId),
-        isNull(schema.sectorGrants.revokedAt),
-      ),
-    )
-    .where(and(eq(agents.id, seat.agentId), eq(agents.workspaceId, workspaceId), isNull(agents.archivedAt)));
-  return granted ? sector : { refusal: `Agent ${seat.agentId} may not speak for sector ${seat.sectorId}` };
+  // A sector speaks for itself: no agent sits in its seat.
+  if (seat.agentId !== undefined && seat.agentId !== null)
+    return { refusal: `Agent ${seat.agentId} may not speak for sector ${seat.sectorId}` };
+  return sector;
 }
 
 const refusedVerification = (
@@ -3059,8 +3047,8 @@ const refusedVerification = (
 });
 
 /**
- * Runs the verification. Every seat is checked before any call: a sector outside the workspace, an agent not
- * granted to its sector, or a sector paused or out of budget refuses the whole verification as `blocked`, with no
+ * Runs the verification. Every seat is checked before any call: a sector outside the workspace, a seat with an
+ * agent in it, or a sector paused or out of budget refuses the whole verification as `blocked`, with no
  * model call. Then material that can't be shown whole is `gap_evidence` with no call (no `positions`). Each seat then answers once,
  * blind to the others; an answer off format, citing a policy it was not shown, approving without citing one, or
  * a failed call counts as `blocked`. The outcome is the worst position.

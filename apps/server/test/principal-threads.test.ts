@@ -129,7 +129,7 @@ describe("threads with the Principal Agent", () => {
       expect((await mine.start("   ")).status).toBe(400);
       await server.deps.db
         .update(schema.agents)
-        .set({ isPrimary: false })
+        .set({ isPrimary: false, archivedAt: new Date() })
         .where(eq(schema.agents.id, principal.id));
       expect((await mine.start("Hello")).status).toBe(404);
       expect(

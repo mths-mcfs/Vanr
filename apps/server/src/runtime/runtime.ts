@@ -189,7 +189,6 @@ const {
   workspaces,
   users,
   reminders,
-  delegations,
   approvals,
   questions,
   reversibleActions,
@@ -206,14 +205,13 @@ const ACTIVE_STATUSES = ["queued", "running", "paused_for_input", "paused_for_ap
 const MAX_TURNS = 12;
 const MAX_TOKENS = 16_000;
 const HEARTBEAT_MS = 15_000;
-/** The server gives up on a delegation after 15 min (the client shows up to 20). */
+/** The server gives up on a one-shot completion (`complete`, `completeForSector`) after 15 min. */
 const CONSULT_TIMEOUT_MS = 15 * 60_000;
 /**
  * The reservation of one image in a request, in tokens. The API scales the image down to fit ~1.15 megapixels
  * (~1,600 tokens); the reservation leaves 3x of room, as the rest of the worst case does.
  */
 const IMAGE_PROMPT_TOKENS = 5000;
-const CONSULT_MAX_TOKENS = 4000;
 const BUDGET_WARNING_RATIO = 0.8;
 /** The channel cap's warnings: one of each per month, plus the "ran out" one. */
 const CHANNEL_WARNINGS = [0.75, 0.9] as const;
@@ -2630,7 +2628,6 @@ export class AgentRuntime implements RuntimePort {
     let partial = "";
     let posted = 0;
     let postSeq = 0;
-    let delegatedTo: string | null = null;
     let usageModel = live.agent.model;
     let toolSteps = 0;
     // Without a key the provider is the test one: the answer says so, so the screen doesn't show the agent's model.
@@ -2700,7 +2697,6 @@ export class AgentRuntime implements RuntimePort {
       const fullMeta: MessageMeta = {
         ...live.replyMeta,
         ...meta,
-        ...(delegatedTo ? { delegation: { agentId: delegatedTo } } : {}),
         ...(toolSteps > 0 ? { toolSteps } : {}),
         ...(testModel ? { testModel: true } : {}),
       };
@@ -3110,10 +3106,6 @@ export class AgentRuntime implements RuntimePort {
         ...(runDeadlineMs !== undefined ? { runDeadlineMs } : {}),
         ...(live.limits?.effectKey ? { effectKey: live.limits.effectKey } : {}),
         ...(routineMode ? { routineMode } : {}),
-        delegate: async (target, question) => {
-          delegatedTo = target.id;
-          return this.delegate(live, target, question);
-        },
         postCard,
         toolTerminal: (chunk) => {
           const call = currentCall;
@@ -4615,145 +4607,6 @@ export class AgentRuntime implements RuntimePort {
       await assignmentPrompt(this.deps, agent.id, live.threadId),
     ];
     return parts.filter(Boolean).join("\n\n");
-  }
-
-  // ---- delegation between agents ----
-
-  private async delegate(live: Live, target: AgentRow, question: string): Promise<string> {
-    const { db } = this.deps;
-    const id = newId("cons");
-    const at = this.deps.now();
-    await db.insert(delegations).values({
-      id,
-      workspaceId: live.workspaceId,
-      requesterAgentId: live.agent.id,
-      delegateAgentId: target.id,
-      runId: live.runId,
-      channelId: live.channel.id,
-      question,
-      createdAt: at,
-    });
-    this.emit(live, {
-      type: "delegation.started",
-      delegationId: id,
-      delegateAgentId: target.id,
-      question,
-      startedAt: at.toISOString(),
-    });
-    const finish = async (status: "answered" | "expired" | "failed", answer: string | null) => {
-      await db
-        .update(delegations)
-        .set({ status, answer, answeredAt: this.deps.now() })
-        .where(eq(delegations.id, id));
-      this.emit(live, {
-        type: "delegation.completed",
-        delegationId: id,
-        delegateAgentId: target.id,
-        status,
-        answer,
-      });
-    };
-    // An agent that thinks on someone's runner: the delegation (asked by another agent) doesn't use that
-    // person's plan; it goes through the API if the fallback allows, and only when whoever asked for the run paired it.
-    const planOwner = (await withPlanOwner(db, target)).planOwnerUserId;
-    if (
-      target.harnessKind !== "model" &&
-      (!target.harnessFallback || (planOwner !== null && planOwner !== personOf(live.trigger)))
-    ) {
-      await finish("failed", null);
-      return `@${target.handle} thinks with ${EXECUTOR_NAME[target.harnessKind]} on a runner and can't take a delegation now.`;
-    }
-    const system =
-      `You are ${target.name} (@${target.handle}), an AI agent on ${PRODUCT.name}. ` +
-      `Another agent, ${live.agent.name} (@${live.agent.handle}), is asking you for help. Answer briefly.\n\n` +
-      `# Your instructions\n${target.instructions.trim() || "-"}`;
-    const provider = await this.opts.providerFor(target);
-    if ("error" in provider) {
-      await finish("failed", null);
-      return `@${target.handle} could not be reached.`;
-    }
-    // The delegation spends from the delegate: without room on its cap, the model isn't even called. The spend
-    // is the asking channel's, and the cap of the asking run (a routine's execution) pays too.
-    const held = await this.reserveCall({
-      agent: target,
-      channelId: live.channel.id,
-      scopes: await this.scopesOf(live),
-      promptBytes: utf8Bytes(system) + utf8Bytes(question),
-      maxTokens: CONSULT_MAX_TOKENS,
-    });
-    if (!held.ok) {
-      await finish("failed", null);
-      if (held.scope.kind === "channel") {
-        await this.channelBudgetCheck(live.channel.id, personOf(live.trigger), true);
-        return `This channel is out of budget this month: @${target.handle} can't take a delegation.`;
-      }
-      if (held.scope.kind === "routine_run")
-        return `@${target.handle} can't take a delegation: this routine run's spending cap doesn't fit the question.`;
-      if (held.scope.kind === "assignment")
-        return `@${target.handle} can't take a delegation: this assignment's spending cap doesn't fit the question.`;
-      if (held.scope.kind === "issue_session")
-        return `@${target.handle} can't take a delegation: this issue session's spending cap doesn't fit the question.`;
-      await this.budgetCheck(target, true);
-      return `@${target.handle} is out of budget this month and can't take a delegation.`;
-    }
-    const reserved = held.reservation;
-    const runId = newId("run");
-    await this.releasing(reserved, () =>
-      db.insert(runs).values({
-        id: runId,
-        workspaceId: live.workspaceId,
-        agentId: target.id,
-        // The run isn't a channel's, but the question came from this one: whoever doesn't read the channel doesn't see it.
-        sourceChannelId: live.channel.id,
-        // Asked from a private draft's run: the question stays the asker's too.
-        draftForUserId: live.draftFor,
-        status: "running",
-        what: whatOf(`@${live.agent.handle}: ${question}`),
-        model: target.model,
-        startedAt: at,
-      }),
-    );
-    const timeout = AbortSignal.timeout(CONSULT_TIMEOUT_MS);
-    const signal = AbortSignal.any([live.controller.signal, timeout]);
-    try {
-      const { text, usage, failed } = await ask(provider, {
-        model: target.model,
-        system,
-        messages: [{ role: "user", content: [{ type: "text", text: question }] }],
-        tools: [],
-        maxTokens: CONSULT_MAX_TOKENS,
-        signal,
-      });
-      const cost = await this.settleCall(reserved, {
-        agent: target,
-        userId: personOf(live.trigger),
-        runId,
-        channelId: live.channel.id,
-        source: "delegation",
-        usage,
-        keySource: provider.keySource,
-        assignmentId: live.assignment?.assignmentId ?? null,
-      });
-      const end = failed ? {} : { status: "done" as const, finishedAt: this.deps.now() };
-      await db
-        .update(runs)
-        .set({ ...runCost(usage, cost), ...end })
-        .where(eq(runs.id, runId));
-      if (failed) throw failed;
-      await finish("answered", text);
-      await this.budgetNotices(target, live.channel.id, personOf(live.trigger));
-      return text || "(no answer)";
-    } catch (err) {
-      await this.deps.ledger.release(reserved);
-      const expired = timeout.aborted && !live.controller.signal.aborted;
-      await db
-        .update(runs)
-        .set({ status: "failed", finishedAt: this.deps.now(), errorCode: expired ? "timeout" : "failed" })
-        .where(eq(runs.id, runId));
-      await finish(expired ? "expired" : "failed", null);
-      if (live.controller.signal.aborted) throw err;
-      return `@${target.handle} did not answer.`;
-    }
   }
 
   // ---- cost ----

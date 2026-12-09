@@ -188,7 +188,8 @@ async function drafted(
     ...(input.language ? { language: input.language } : {}),
     context: await builderContext(ctx.deps.db, me, sector.id),
     completer: ports.completer ?? null,
-    caller: { workspaceId: ctx.workspaceId, sectorId: sector.id, actor: { type: "agent", id: ctx.agent.id } },
+    // The draft's spend is the requester's, as the route's draft is the caller's: the sector pays, on their behalf.
+    caller: { workspaceId: ctx.workspaceId, sectorId: sector.id, actor: { type: "person", id: me.userId } },
   });
 }
 

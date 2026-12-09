@@ -9,12 +9,10 @@ import { newId } from "@vanr/engine/ids";
 import { injectionNotice, injectionSignals } from "@vanr/engine/injection";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
-import { agentInWorkspace, requireActiveAgent } from "../agents";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { seesSector } from "../decisions/service";
 import { badRequest, conflict, forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
-import { personalPlanError, requireCanTalk, withPlanOwner } from "../runners/plans";
 import { sectorStopped } from "../sectors";
 import {
   autoReplyOn,
@@ -433,14 +431,6 @@ export function toDeskMessage(row: MsgRow): T.DeskMessage {
   };
 }
 
-async function checkAgent(db: Db, wsId: string, actorId: string, agentId: string, forAuto: boolean) {
-  const agent = await agentInWorkspace(db, wsId, agentId);
-  requireActiveAgent(agent);
-  if (forAuto && (await withPlanOwner(db, agent)).planOwnerUserId !== null) throw personalPlanError();
-  await requireCanTalk(db, agent, actorId);
-  return agent;
-}
-
 /**
  * Why the bridge's creator no longer vouches for its auto-replies, or null while they do: the bridge answers
  * customers on the authority of whoever set it up, so it stops once they leave the workspace or lose `configure` (S6).
@@ -554,7 +544,6 @@ export async function createDeskBridge(
   opts?: RuntimeOpts,
 ): Promise<T.DeskBridgeCreated> {
   assertProvider(input.platform, input.provider);
-  if (input.agentId) await checkAgent(deps.db, me.workspaceId, me.userId, input.agentId, true);
   const binding = await resolveDeskBinding(deps.db, me.workspaceId, null, input);
   const isEmail = input.provider === "email_imap";
   let mailConnectionId: string | null = null;
@@ -609,7 +598,6 @@ export async function createDeskBridge(
       sealedSecrets: sealSec(deps, secrets),
       webhookSecretHash: webhookSecret ? sha256Hex(webhookSecret) : "",
       verifyTokenHash: verifyToken ? sha256Hex(verifyToken) : null,
-      agentId: input.agentId ?? null,
       autoReplyEnabled: input.autoReplyEnabled ?? false,
       allowlistJson: normAllowlist(input.allowlist),
       enabled: input.enabled ?? true,
@@ -648,12 +636,10 @@ export async function updateDeskBridge(
     if (input.expectedVersion !== undefined && curRow.version !== input.expectedVersion)
       throw conflict("version.stale", "Someone else changed this bridge since you read it");
     const isEmail = curRow.provider === "email_imap";
-    const nextAgent = input.agentId !== undefined ? input.agentId : curRow.agentId;
     const traffic =
       input.enabled === true ||
       input.autoReplyEnabled === true ||
       [
-        "agentId",
         "baseUrl",
         "accountRef",
         "mailConnectionId",
@@ -667,8 +653,6 @@ export async function updateDeskBridge(
         "outboundPersona",
         "deskConfig",
       ].some((k) => input[k as keyof T.UpdateDeskBridgeInput] !== undefined);
-    if (traffic && nextAgent)
-      await checkAgent(tx as unknown as Db, me.workspaceId, me.userId, nextAgent, true);
     const cur = openSec(deps, curRow.sealedSecrets);
     const nextUrl = isEmail ? null : urlCand !== undefined ? urlCand : curRow.baseUrl;
     const nextRef =
@@ -712,7 +696,6 @@ export async function updateDeskBridge(
       if (v !== undefined) patch[k] = v;
     };
     set("label", input.label?.trim());
-    set("agentId", input.agentId !== undefined ? nextAgent : undefined);
     set("baseUrl", !isEmail && input.baseUrl !== undefined ? nextUrl : undefined);
     set("accountRef", input.accountRef !== undefined ? nextRef : undefined);
     set("mailConnectionId", isEmail && input.mailConnectionId !== undefined ? nextMail : undefined);
@@ -2052,15 +2035,12 @@ export async function updateDeskConversation(
       .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, input.assignedUserId)));
     if (!m[0]) throw notFound("Assignee not found in this workspace");
   }
-  if (input.assignedAgentId)
-    await checkAgent(deps.db, me.workspaceId, me.userId, input.assignedAgentId, false);
   const [updated] = await deps.db
     .update(convs)
     .set({
       updatedAt: deps.now(),
       ...(input.status !== undefined ? { status: input.status } : {}),
       ...(input.assignedUserId !== undefined ? { assignedUserId: input.assignedUserId } : {}),
-      ...(input.assignedAgentId !== undefined ? { assignedAgentId: input.assignedAgentId } : {}),
       ...(input.autoReplyOverride !== undefined ? { autoReplyOverride: input.autoReplyOverride } : {}),
       ...(input.markRead ? { unreadCount: 0 } : {}),
     })

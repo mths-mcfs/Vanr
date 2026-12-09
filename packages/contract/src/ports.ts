@@ -185,6 +185,11 @@ export interface TxWrite<T> {
 
 export interface WikiTxPageWrite {
   actor: ActorRef;
+  /**
+   * The person an agent `actor` writes for: a change of kind, sector or status takes that person's authority (in
+   * the sector, or its governor). An agent with none changes none of them.
+   */
+  requesterUserId?: string | null;
   body: string;
   docKind?: WikiDocKind;
   docStatus?: WikiDocStatus;
@@ -205,6 +210,11 @@ export interface WikiTxWriterPort<Tx> {
 
 export interface PrecedentWrite {
   actor: ActorRef;
+  /**
+   * The person an agent `actor` writes for: the precedent takes that person's authority (the sector's lead or an
+   * admin). An agent with none writes nothing.
+   */
+  requesterUserId?: string | null;
   kind: MemoryKind;
   path: string | null;
   /** Null keeps the precedent at the sector. */

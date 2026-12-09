@@ -49,9 +49,6 @@ export function toolRun(
     trigger: null,
     signal: new AbortController().signal,
     risk: new RiskTracker(),
-    async delegate() {
-      throw new Error("no delegation in these tests");
-    },
     async requestApproval(req) {
       approvals.push(req);
       return {

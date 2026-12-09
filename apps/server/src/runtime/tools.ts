@@ -129,8 +129,6 @@ export interface ToolContext {
    */
   effectKey?: string;
   routineMode?: RoutineMode;
-  /** Delegates to another agent (the runtime injects it, because it needs to call the model). */
-  delegate(target: AgentRow, question: string): Promise<string>;
   /** Creates the approval with the effect's preview and hash, posts the card and waits for the decision (`paused_for_approval`). */
   requestApproval(req: ApprovalRequest): Promise<ApprovalOutcome>;
   /** Records the result of the approved execution (`appliedAt`, `result`, `trail`). */
@@ -392,7 +390,7 @@ export const DRAFT_REFUSAL =
   "This reply is a private draft: only reading, and what reaches no one but the person who asked, runs now. Anything others could see (a post, a card, a file, an issue, a page, a memory, a reaction, a reminder, a message out, the browser) needs a request outside draft mode.";
 
 /**
- * What a draft run may do: reads, its own plan, and a helper agent (whose run is private too). Everything else
+ * What a draft run may do: reads and its own plan. Everything else
  * reaches someone besides the requester, so it is refused, and a new tool is refused until it is listed here.
  * Assignment tools never run in a draft (an assignment's thread doesn't run draft-first).
  */
@@ -403,7 +401,6 @@ export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
   "use_skill",
   "open_skill_file",
   "update_plan",
-  "delegate_to_agent",
   "list_reminders",
   // the workspace, read
   "list_issues",
@@ -1001,29 +998,6 @@ const readSkillFile = define({
     if (!file || file.text === undefined)
       throw new ToolInputError(`File ${input.path} not found in ${input.skill}`);
     return file.text;
-  },
-});
-
-const askAgent = define({
-  name: "delegate_to_agent",
-  description:
-    "Ask another agent of the team a question and wait for the answer. Use their @handle without the @.",
-  effect: "K0",
-  input: z.object({ handle: z.string().trim().min(2).max(32), question: z.string().trim().min(1).max(4000) }),
-  async run(ctx, input) {
-    const [target] = await ctx.deps.db
-      .select()
-      .from(agents)
-      .where(
-        and(
-          eq(agents.workspaceId, ctx.workspaceId),
-          eq(agents.handle, input.handle.replace(/^@/, "").toLowerCase()),
-          isNull(agents.archivedAt),
-        ),
-      );
-    if (!target) throw new ToolInputError(`No agent @${input.handle}`);
-    if (target.id === ctx.agent.id) throw new ToolInputError("You cannot delegate to yourself");
-    return ctx.delegate(target, input.question);
   },
 });
 
@@ -2041,7 +2015,6 @@ export const BUILTIN_TOOLS: readonly ToolDef<unknown>[] = [
   cancelReminder,
   loadSkill,
   readSkillFile,
-  askAgent,
   postMessageTool,
   askUser,
   proposeInstructions,

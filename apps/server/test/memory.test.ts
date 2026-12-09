@@ -10,6 +10,7 @@ import { and, eq } from "drizzle-orm";
 import { createMemory } from "../src/agent-memory";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -27,7 +28,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Memory");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const lia = { id: newId("agt") };
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: lia.id,
     workspaceId,
     name: "Lia",
@@ -253,11 +254,18 @@ describe("the three stores", () => {
 });
 
 describe("instruction versions", () => {
-  /** Lia made through the agents route, so her first version is the one the route writes. */
+  /**
+   * Lia made through the agents route, so her first version is the one the route writes. The route makes the
+   * Principal Agent only in a workspace with no active agent, so the one the workspace started with is archived first.
+   */
   async function withLia() {
     const ana = await signedIn(server, "Ana", email("ana"));
     const { workspaceId, general } = await seedWorkspace(server, ana, "Memory");
     const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
+    await server.deps.db
+      .update(schema.agents)
+      .set({ archivedAt: new Date(), isPrimary: false })
+      .where(eq(schema.agents.workspaceId, workspaceId));
     const lia = await call<{ id: string }>(ana, workspaceId, "POST", "/agents", {
       name: "Lia",
       handle: "lia",

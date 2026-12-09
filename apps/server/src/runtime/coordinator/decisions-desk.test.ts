@@ -10,7 +10,6 @@ import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/harness";
 import { memberOf, type Person, seedWorkspace } from "../../../test/seed";
 import { seedAgent, toolRun } from "../../../test/tool-run";
-import { type AgentRow, lockPrincipal, takePrincipal } from "../../agents";
 import { createDatabase } from "../../bases/write";
 import { openDm } from "../../channels";
 import type { WorkspaceMember } from "../../context";
@@ -27,7 +26,7 @@ import {
   listDeskBridgesTool,
 } from "./decisions-desk";
 
-const { agents, externalBridges, members, processes, sectors, sectorMembers } = schema;
+const { externalBridges, members, processes, sectors, sectorMembers } = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -44,16 +43,6 @@ const tools: ToolDef<unknown>[] = [
   listDeskBridgesTool(),
   configureDeskBridgeTool(),
 ];
-
-async function makePrimary(agent: AgentRow): Promise<AgentRow> {
-  return server.deps.db.transaction(async (tx) => {
-    await lockPrincipal(tx, agent.workspaceId);
-    await takePrincipal(tx, agent.workspaceId, agent.id);
-    const [row] = await tx.select().from(agents).where(eq(agents.id, agent.id));
-    if (!row) throw new Error("agent gone");
-    return row;
-  });
-}
 
 async function seedSector(workspaceId: string, name: string) {
   const id = newId("sec");
@@ -133,7 +122,7 @@ async function world() {
     support: await handoff(support, "conv-support"),
     none: await handoff(null, "conv-none"),
   };
-  const lia = await makePrimary(await seedAgent(server, workspaceId, ana, { channels: [general] }));
+  const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
   const session = async (asker: Person) => {
     const dm = await openDm(server.deps.db, {
       workspaceId,
@@ -297,6 +286,42 @@ describe("desk tools: admin-only, asked every time, never a secret", () => {
         ["configure_desk_bridge", "policy", null],
       ]);
       expect(asked[0]?.preview.title).toBe('Configure Desk channel "Front desk"');
+      expect((await w.bridgeRow()).version).toBe(before.version);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "the channel's model: set to a known one, cleared back to the sector's, and an unknown one refused at plan",
+    async () => {
+      const w = await world();
+      const owner = await w.session(w.ana);
+      const approve = {
+        async requestApproval() {
+          return { id: "apr_ok", decision: "approved" as const, reason: null, byName: "Ana" };
+        },
+      };
+      const set = await owner.call(
+        "configure_desk_bridge",
+        { bridge: w.bridgeId, model: "claude-haiku-5-5" },
+        approve,
+      );
+      expect(set.isError).toBe(false);
+      expect(set.content).toContain("model claude-haiku-5-5");
+      expect((await w.bridgeRow()).deskConfig).toMatchObject({ model: "claude-haiku-5-5" });
+
+      const cleared = await owner.call("configure_desk_bridge", { bridge: w.bridgeId, model: null }, approve);
+      expect(cleared.isError).toBe(false);
+      expect(cleared.content).toContain("the sector's model");
+      expect((await w.bridgeRow()).deskConfig?.model).toBeUndefined();
+
+      const before = await w.bridgeRow();
+      const unknown = await owner.call(
+        "configure_desk_bridge",
+        { bridge: w.bridgeId, model: "not-a-model" },
+        approve,
+      );
+      expect(unknown.isError).toBe(true);
       expect((await w.bridgeRow()).version).toBe(before.version);
     },
     SERVER_TEST_MS,

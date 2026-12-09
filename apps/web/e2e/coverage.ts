@@ -150,7 +150,7 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 13,
     name: "Pair a runner and run a command on it",
-    status: "covered",
+    status: "partial",
     by: [
       {
         file: "runners.e2e.ts",
@@ -160,22 +160,17 @@ export const COVERAGE: readonly Journey[] = [
         file: "integrated.e2e.ts",
         test: "from sign-up to a paired runner: an owner and a member work across the areas with an agent",
       },
-      {
-        file: "runners.e2e.ts",
-        test: "running a command on the paired runner: a live terminal, and a wrapped delete that waits for a person",
-      },
     ],
+    missing:
+      "Running a command: an agent's terminal left with the multi-bot agents, and a sector's `validate.run` has no journey yet.",
+    rest: "#287",
   },
   {
     journey: 14,
     name: "Live view of an agent's browser, and taking it over",
-    status: "covered",
-    by: [
-      {
-        file: "live-browser.e2e.ts",
-        test: "the agent's browser: a page giving it orders waits for a person, who watches, takes over and hands it back",
-      },
-    ],
+    // An agent's own browser left with the multi-bot agents; a sector's browser has no journey yet.
+    status: "pending",
+    rest: "#287",
   },
   {
     journey: 15,
@@ -293,10 +288,6 @@ export const COVERAGE: readonly Journey[] = [
         file: "control.e2e.ts",
         test: "approve an agent's post, then undo it from the receipt before it goes out",
       },
-      {
-        file: "control.e2e.ts",
-        test: "always allow: the rule shows in the panel and the next post does not ask",
-      },
       { file: "control.e2e.ts", test: "a member sees the request and who decides it, without the decision" },
       {
         file: "chat.e2e.ts",
@@ -309,7 +300,7 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 25,
     name: "An MCP server an agent uses",
-    status: "covered",
+    status: "partial",
     by: [
       {
         file: "connectors.e2e.ts",
@@ -317,13 +308,12 @@ export const COVERAGE: readonly Journey[] = [
       },
       {
         file: "connectors.e2e.ts",
-        test: "an agent calls a tool of a modern MCP server that asks first, and the person who asked answers on the card",
-      },
-      {
-        file: "connectors.e2e.ts",
         test: "an outside agent with a member's token reads what the member reads, and never another's private channel",
       },
     ],
+    missing:
+      "A tool call: an agent's MCP call left with the multi-bot agents, and a sector process's `connector_action` has no journey yet.",
+    rest: "#287",
   },
   {
     journey: 26,

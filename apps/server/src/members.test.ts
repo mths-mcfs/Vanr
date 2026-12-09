@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
+import { swapPrincipal } from "../test/principal";
 import {
   avatarUrl,
   createWorkspace,
@@ -66,7 +67,7 @@ describe("members", () => {
       context: "",
       user: owner,
     });
-    await opened.db.insert(schema.agents).values({
+    await swapPrincipal(opened.db, {
       id: "ag_lia",
       workspaceId,
       name: "Lia",

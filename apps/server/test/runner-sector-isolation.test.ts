@@ -13,6 +13,7 @@ import { policyFor, recordStep } from "../src/runners/browser-guard";
 import { networkPolicyFor, recordBlocked } from "../src/runners/network";
 import type { RunningServer } from "../src/server";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { connectProtocolRunner, mintSession, type ProtocolRunner } from "./protocol-runner";
 
 let server: RunningServer;
@@ -84,7 +85,7 @@ async function setup() {
   open.push(runner);
 
   const agentId = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "lia",
@@ -102,13 +103,14 @@ async function setup() {
     [B, "sector-b"],
   ] as const) {
     await server.deps.db.insert(schema.sectors).values({ id, workspaceId, name: slug, slug });
-    for (const [resourceKind, resourceId] of [
-      ["agent", agentId],
-      ["runner", runnerId],
-    ] as const)
-      await server.deps.db
-        .insert(schema.sectorGrants)
-        .values({ id: newId("sgr"), workspaceId, sectorId: id, resourceKind, resourceId, mode: "use" });
+    await server.deps.db.insert(schema.sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId,
+      sectorId: id,
+      resourceKind: "runner",
+      resourceId: runnerId,
+      mode: "use",
+    });
   }
   await server.deps.db.insert(schema.sectorMembers).values([
     { workspaceId, sectorId: A, userId: carla.user.id, role: "member" },

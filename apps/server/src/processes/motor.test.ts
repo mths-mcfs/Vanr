@@ -9,6 +9,7 @@ import { insertDomainEvent, type OpenDb, openDb, schema } from "@vanr/engine/db"
 import { newId } from "@vanr/engine/ids";
 import type { ProcessSpec } from "@vanr/engine/process-spec";
 import { and, eq, inArray } from "drizzle-orm";
+import { swapPrincipal } from "../../test/principal";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { resolveDecision } from "../decisions/service";
 import { createWorkspace } from "../members";
@@ -114,7 +115,7 @@ beforeAll(async () => {
   await db.insert(schema.sectors).values({ id: sector, workspaceId: ws, name: "Ops", slug: "ops" });
   me = { workspaceId: ws, userId: ana.id, role: "owner", handle: "ana" };
   agentId = newId("agt");
-  await db.insert(schema.agents).values({
+  await swapPrincipal(db, {
     id: agentId,
     workspaceId: ws,
     name: "Lia",

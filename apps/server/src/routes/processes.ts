@@ -4,7 +4,7 @@
 // the caller may not see answers 404, like one that doesn't exist.
 import type { ProcessLaunchResult } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
@@ -363,11 +363,12 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
 
 /**
  * What the drafter may use from the sector: its Bases, the official policy pages of the sector and of the workspace
- * the caller can read (a restricted page's title never reaches the model), its granted agents and connections.
+ * the caller can read (a restricted page's title never reaches the model), and its granted connections. A sector runs
+ * on itself: no agent is offered.
  */
 export async function builderContext(db: Db, me: WorkspaceMember, sectorId: string): Promise<BuilderContext> {
-  const { dbDatabases, knowledgePages, sectorGrants, connections, agents } = schema;
-  const [bases, pages, grants, granted] = await Promise.all([
+  const { dbDatabases, knowledgePages, sectorGrants, connections } = schema;
+  const [bases, pages, grants] = await Promise.all([
     db
       .select({ id: dbDatabases.id, name: dbDatabases.title })
       .from(dbDatabases)
@@ -399,19 +400,6 @@ export async function builderContext(db: Db, me: WorkspaceMember, sectorId: stri
         ),
       )
       .limit(50),
-    db
-      .select({ id: agents.id, name: agents.name })
-      .from(sectorGrants)
-      .innerJoin(agents, and(eq(agents.id, sectorGrants.resourceId), eq(agents.workspaceId, me.workspaceId)))
-      .where(
-        and(
-          eq(sectorGrants.workspaceId, me.workspaceId),
-          eq(sectorGrants.sectorId, sectorId),
-          eq(sectorGrants.resourceKind, "agent"),
-          isNull(sectorGrants.revokedAt),
-        ),
-      )
-      .limit(50),
   ]);
   const viewer = { workspaceId: me.workspaceId, userId: me.userId };
   const policies: { id: string; title: string }[] = [];
@@ -421,7 +409,45 @@ export async function builderContext(db: Db, me: WorkspaceMember, sectorId: stri
   return {
     bases,
     policies: policies.slice(0, 50),
-    agents: granted,
     connectors: [...new Set(grants.map((g) => g.connector))],
+    runners: await sectorRunners(db, me.workspaceId, sectorId),
   };
+}
+
+/** The runners the sector holds a live `use`/`write` grant of, each with its live `runner_folder` grants there. */
+async function sectorRunners(db: Db, workspaceId: string, sectorId: string) {
+  const { sectorGrants, runners } = schema;
+  const grants = await db
+    .select({ kind: sectorGrants.resourceKind, resourceId: sectorGrants.resourceId })
+    .from(sectorGrants)
+    .where(
+      and(
+        eq(sectorGrants.workspaceId, workspaceId),
+        eq(sectorGrants.sectorId, sectorId),
+        inArray(sectorGrants.resourceKind, ["runner", "runner_folder"]),
+        inArray(sectorGrants.mode, ["use", "write"]),
+        isNull(sectorGrants.revokedAt),
+      ),
+    );
+  const ids = grants.filter((g) => g.kind === "runner").map((g) => g.resourceId);
+  if (ids.length === 0) return [];
+  const rows = await db
+    .select({ id: runners.id, name: runners.name })
+    .from(runners)
+    .where(
+      and(
+        eq(runners.workspaceId, workspaceId),
+        inArray(runners.id, ids),
+        isNull(runners.revokedAt),
+        isNull(runners.removedAt),
+      ),
+    )
+    .limit(20);
+  return rows.map((r) => ({
+    ...r,
+    folders: grants
+      .filter((g) => g.kind === "runner_folder" && g.resourceId.startsWith(`${r.id}:`))
+      .map((g) => g.resourceId.slice(r.id.length + 1))
+      .slice(0, 50),
+  }));
 }

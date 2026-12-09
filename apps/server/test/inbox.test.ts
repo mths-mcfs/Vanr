@@ -13,6 +13,7 @@ import { notificationTick, notify } from "../src/notifications";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { Browser, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { checkVapid, fakeBrowser, type Browser as PushBrowser } from "./push-receiver";
 
 // Many HTTP calls per test against a real server: a loaded host needs more than the default 5 s.
@@ -118,7 +119,7 @@ async function mention(t: Team, to: { id: string }, from: { id: string }, text: 
 /** A pending approval of the agent Lia, notified to whoever decides, as control does. */
 async function approval(t: Team, to: { id: string }, title: string) {
   const agentId = newId("ag");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId: t.workspaceId,
     name: "Lia",

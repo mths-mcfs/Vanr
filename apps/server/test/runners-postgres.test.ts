@@ -16,6 +16,7 @@ import { applyJobEvent, finishJob } from "../src/runners/jobs";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 import { connectProtocolRunner, mintSession } from "./protocol-runner";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -77,7 +78,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("runner decisions at once on Post
         closers.push(() => runner.close());
 
         const agentId = newId("agt");
-        await server.deps.db.insert(schema.agents).values({
+        await swapPrincipal(server.deps.db, {
           id: agentId,
           workspaceId,
           name: "Ivy",
@@ -229,7 +230,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("forced: runner locks on Postgres
     const minted = await mintSession(server.url, token.token);
     runner = await connectProtocolRunner(server.url, minted.body.session, { browser: true });
     agentId = newId("agt");
-    await server.deps.db.insert(schema.agents).values({
+    await swapPrincipal(server.deps.db, {
       id: agentId,
       workspaceId,
       name: "Ivy",

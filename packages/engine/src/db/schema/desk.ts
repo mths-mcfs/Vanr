@@ -12,7 +12,6 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import { agents } from "./agents";
 import { users } from "./auth";
 import { createdAt, ts, updatedAt } from "./columns";
 import { mailConnections } from "./integrations";
@@ -65,7 +64,6 @@ export const externalBridges = pgTable(
     verifyTokenHash: text("verify_token_hash"),
     destinationEpoch: integer("destination_epoch").notNull().default(1),
     version: integer("version").notNull().default(1),
-    agentId: text("agent_id"),
     autoReplyEnabled: boolean("auto_reply_enabled").notNull().default(false),
     allowlistJson: jsonb("allowlist_json").$type<string[]>().notNull().default([]),
     mailCursorJson: jsonb("mail_cursor_json").$type<Record<string, unknown> | null>(),
@@ -117,11 +115,6 @@ export const externalBridges = pgTable(
       columns: [t.workspaceId, t.mailConnectionId],
       foreignColumns: [mailConnections.workspaceId, mailConnections.id],
     }).onDelete("set null"),
-    foreignKey({
-      name: "external_bridges_agent_tenant_fk",
-      columns: [t.workspaceId, t.agentId],
-      foreignColumns: [agents.workspaceId, agents.id],
-    }),
     index("external_bridges_workspace_idx").on(t.workspaceId),
   ],
 );
@@ -141,7 +134,6 @@ export const externalConversations = pgTable(
     subject: text("subject"),
     status: text("status", { enum: STAT }).$type<T.DeskConversationStatus>().notNull().default("open"),
     assignedUserId: text("assigned_user_id").references(() => users.id, { onDelete: "set null" }),
-    assignedAgentId: text("assigned_agent_id"),
     autoReplyOverride: text("auto_reply_override", { enum: OVER })
       .$type<T.DeskAutoReplyOverride>()
       .notNull()
@@ -174,11 +166,6 @@ export const externalConversations = pgTable(
       columns: [t.workspaceId, t.bridgeId],
       foreignColumns: [externalBridges.workspaceId, externalBridges.id],
     }).onDelete("cascade"),
-    foreignKey({
-      name: "external_conversations_agent_tenant_fk",
-      columns: [t.workspaceId, t.assignedAgentId],
-      foreignColumns: [agents.workspaceId, agents.id],
-    }),
     uniqueIndex("external_conversations_bridge_epoch_key_uq").on(
       t.bridgeId,
       t.destinationEpoch,

@@ -24,6 +24,7 @@ import {
 } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { seedChannel, seedWorkspace } from "./seed";
 
 setDefaultTimeout(30_000);
@@ -42,7 +43,7 @@ let n = 0;
 async function seedAgent(workspaceId: string, ownerUserId: string, name = "Lia") {
   const id = newId("agent");
   n++;
-  await server.deps.db.insert(agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId,
     name,
@@ -77,7 +78,6 @@ async function setup(label: string) {
   const channel = await channelRow(general);
   const actions: Recorded[] = [];
   const cards: { body: string; meta: unknown }[] = [];
-  const delegated: { handle: string; question: string }[] = [];
   const ctx = (over: Partial<ToolContext> = {}): ToolContext => ({
     deps: server.deps,
     workspaceId,
@@ -88,10 +88,6 @@ async function setup(label: string) {
     trigger: null,
     signal: new AbortController().signal,
     risk: new RiskTracker(),
-    async delegate(target, question) {
-      delegated.push({ handle: target.handle, question });
-      return `answer from @${target.handle}`;
-    },
     async requestApproval() {
       throw new Error("should not ask");
     },
@@ -124,7 +120,7 @@ async function setup(label: string) {
     toolTerminal() {},
     ...over,
   });
-  return { ana, workspaceId, general, agent, channel, actions, cards, delegated, ctx };
+  return { ana, workspaceId, general, agent, channel, actions, cards, ctx };
 }
 
 const run = (ctx: ToolContext, name: string, input: unknown) => runTool(ctx, BUILTIN_TOOLS, name, input);
@@ -143,7 +139,6 @@ describe("the tool registry", () => {
       "delete_reminder",
       "use_skill",
       "open_skill_file",
-      "delegate_to_agent",
       "post_message",
       "ask_user",
       "propose_instruction_change",
@@ -167,7 +162,6 @@ describe("the tool registry", () => {
     const conversation = [
       "react",
       "update_plan",
-      "delegate_to_agent",
       "post_message",
       "ask_user",
       "propose_instruction_change",
@@ -188,7 +182,6 @@ describe("the tool registry", () => {
       "update_plan",
       "use_skill",
       "open_skill_file",
-      "delegate_to_agent",
       "ask_user",
       "propose_instruction_change",
       "propose_context_change",
@@ -417,39 +410,15 @@ describe("conversation tools", () => {
     }
   });
 
-  test("delegate_to_agent reaches only active agents of the same workspace, never itself", async () => {
-    const t = await setup("delegate");
-    const bob = await seedAgent(t.workspaceId, t.ana.user.id, "Bob");
-    const gone = await seedAgent(t.workspaceId, t.ana.user.id, "Gone");
-    await server.deps.db.update(agents).set({ archivedAt: new Date() }).where(eq(agents.id, gone.id));
-    const other = await setup("delegate-other");
-    const far = await seedAgent(other.workspaceId, other.ana.user.id, "Far");
-
-    expect(await run(t.ctx(), "delegate_to_agent", { handle: `@${bob.handle}`, question: "Price?" })).toEqual(
-      {
-        content: `answer from @${bob.handle}`,
-        isError: false,
-      },
-    );
-    for (const handle of [gone.handle, far.handle]) {
-      expect(await run(t.ctx(), "delegate_to_agent", { handle, question: "Hi" })).toEqual({
-        content: `No agent @${handle}`,
-        isError: true,
-      });
-    }
-    expect(
-      (await run(t.ctx(), "delegate_to_agent", { handle: t.agent.handle, question: "Hi" })).content,
-    ).toBe("You cannot delegate to yourself");
-    expect(t.delegated).toEqual([{ handle: bob.handle, question: "Price?" }]);
-  });
-
   test("post_message asks a person with the whole text, and posts only in a channel the agent can write in", async () => {
     const t = await setup("post");
     const sales = await seedChannel(server, t.workspaceId, { name: "sales", members: [t.ana] });
     await seedChannel(server, t.workspaceId, { name: "secret", visibility: "private", members: [t.ana] });
     const text = "x".repeat(300);
     const asked: { tool: string; card: unknown; preview: unknown }[] = [];
+    // The Principal Agent posts for the person who asked it, where that person reads.
     const ctx = t.ctx({
+      personId: t.ana.user.id,
       async requestApproval(req) {
         asked.push({ tool: req.tool, card: req.card, preview: req.preview });
         return {

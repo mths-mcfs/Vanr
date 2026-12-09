@@ -6,6 +6,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import { HttpError } from "./http";
 import { syncSessions } from "./issue-sessions";
@@ -52,7 +53,7 @@ async function freshWorkspace(name: string) {
 
 async function newAgent(ws: string, handle: string, archived = false): Promise<string> {
   const id = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId: ws,
     name: handle,

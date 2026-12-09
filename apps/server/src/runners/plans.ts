@@ -191,7 +191,8 @@ export async function runHarnessFor(
   agent: AgentRow,
   userId: string | null,
 ): Promise<RunHarness> {
-  if (agent.harnessKind === "model") return { kind: "model" };
+  // The Principal Agent is the workspace's: it never thinks on someone's personal plan, whatever its row says.
+  if (agent.harnessKind === "model" || agent.isPrimary) return { kind: "model" };
   const executor = agent.harnessKind;
   const runner = await liveRunner(deps.db, agent.environmentId);
   const out = (code: UnavailableCode): RunHarness => ({ kind: "unavailable", executor, code, runner });

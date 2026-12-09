@@ -13,7 +13,7 @@ import {
 import { type Db, schema } from "@vanr/engine/db";
 import { findModel } from "@vanr/engine/models/catalog";
 import type { BudgetScope } from "@vanr/engine/usage";
-import { and, count, eq, gte, inArray, isNotNull, isNull, ne, notInArray, or, sql, sum } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql, sum } from "drizzle-orm";
 import type { Hono } from "hono";
 import { readableChannelsSql } from "./channels";
 import type { AppEnv, WorkspaceMember } from "./context";
@@ -183,37 +183,11 @@ export function requireAgentEditor(me: WorkspaceMember, agent: AgentRow) {
 }
 
 /**
- * Who names the workspace's Principal Agent or takes the role away: whoever configures the workspace and manages its
- * agents. The Principal Agent reads every sector its requester may see and starts their processes, so the role is a
- * workspace setting, not an agent edit its owner may make.
- */
-export const namesPrincipal = (me: Pick<WorkspaceMember, "role">) =>
-  can(me.role, "configure") && can(me.role, "manage_agents");
-
-/**
- * Serializes the moves of the workspace's Principal Agent role. Taken first in the transaction, before any agent row
- * is written: a move that locked a row first and then waited here could deadlock with one clearing that row.
+ * Serializes the writes that create or archive the workspace's one agent, its Principal Agent. Taken first in the
+ * transaction, before any agent row is written, so two writers never deadlock on rows they locked in another order.
  */
 export async function lockPrincipal(tx: Db, workspaceId: string) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`agents-primary:${workspaceId}`}))`);
-}
-
-/**
- * Hands the Principal Agent role to `agentId`, inside a transaction that holds `lockPrincipal`. The flag comes off
- * every other agent first, archived ones too: the unique index covers archived rows, so a stale flag on one would
- * fail the hand-over. An agent archived in the meantime doesn't take the role (409 agent.archived).
- */
-export async function takePrincipal(tx: Db, workspaceId: string, agentId: string) {
-  await tx
-    .update(agents)
-    .set({ isPrimary: false })
-    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.isPrimary, true), ne(agents.id, agentId)));
-  const [taken] = await tx
-    .update(agents)
-    .set({ isPrimary: true })
-    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), isNull(agents.archivedAt)))
-    .returning({ id: agents.id });
-  if (!taken) throw conflict("agent.archived", "This agent was archived");
 }
 
 /** The workspace's Principal Agent, or null while it has none (a workspace made before every one had it). */

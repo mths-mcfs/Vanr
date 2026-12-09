@@ -1005,6 +1005,148 @@ describe("review round 2", () => {
     ).rejects.toMatchObject({ status: 404 });
   });
 
+  test("S7: the agent puts a page in a sector or makes it official only on the authority of the person who asked it", async () => {
+    const { workspaceId, ana, beto, caio } = await team();
+    const sales = await sector(workspaceId, "Sales", [
+      { who: beto, role: "lead" },
+      { who: caio, role: "member" },
+    ]);
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    const write = (title: string, requester: Person | null, more: { docStatus?: "official" } = {}) =>
+      db().transaction(async (tx) => {
+        const out = await wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          requesterUserId: requester?.user.id ?? null,
+          pageId: null,
+          title,
+          body: "Notes",
+          sectorId: sales,
+          ...more,
+        });
+        return out.value.pageId;
+      });
+    // Nobody asked (a routine, a run nobody started): no page goes into the sector.
+    await expect(write("For nobody", null)).rejects.toMatchObject({ status: 403, code: "wiki.requester" });
+    // Ana is an admin, outside the sector but over it; Caio is in it; Beto leads it.
+    expect(await write("For Caio", caio)).toStartWith("wiki_");
+    expect(await write("For Ana", ana)).toStartWith("wiki_");
+    const outsider = await memberOf(server, workspaceId, "Dora", email("dora"));
+    await expect(write("For Dora", outsider)).rejects.toMatchObject({ status: 403 });
+    // Official takes the sector's governor: its lead or an admin, never a member.
+    await expect(write("Rule for Caio", caio, { docStatus: "official" })).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(await write("Rule for Beto", beto, { docStatus: "official" })).toStartWith("wiki_");
+    const pages = await db()
+      .select({ title: schema.knowledgePages.title, sectorId: schema.knowledgePages.sectorId })
+      .from(schema.knowledgePages)
+      .where(eq(schema.knowledgePages.workspaceId, workspaceId));
+    expect(pages.map((p) => p.title).sort()).toEqual(["For Ana", "For Caio", "Rule for Beto"]);
+    expect(pages.every((p) => p.sectorId === sales)).toBe(true);
+  });
+
+  test("S7: a requester outside the workspace, or outside the page's sector, changes no document field through the agent", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: beto, role: "lead" }]);
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    const write = (
+      requester: Person,
+      input: Partial<Parameters<ReturnType<typeof wikiTxWriter>["writePage"]>[1]>,
+    ) =>
+      db().transaction(async (tx) => {
+        const out = await wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          requesterUserId: requester.user.id,
+          pageId: null,
+          title: "Page",
+          body: "Notes",
+          ...input,
+        });
+        return out.value;
+      });
+    // Someone signed in but not a member of the workspace makes no workspace policy draft.
+    const stranger = await signedIn(server, "Uri", email("uri"));
+    await expect(
+      write(stranger, { title: "Stranger policy", docKind: "policy", policySpec: { rule: "x" } }),
+    ).rejects.toMatchObject({ status: 403 });
+    // A member outside Sales turns no Sales draft into a policy, though the sector stays the same.
+    const draft = await write(beto, { title: "Sales notes", sectorId: sales });
+    const outsider = await memberOf(server, workspaceId, "Dora", email("dora"));
+    await expect(
+      write(outsider, {
+        pageId: draft.pageId,
+        version: draft.version,
+        title: "Sales notes",
+        docKind: "policy",
+        policySpec: { rule: "x" },
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    const pages = await db()
+      .select({ title: schema.knowledgePages.title, docKind: schema.knowledgePages.docKind })
+      .from(schema.knowledgePages)
+      .where(eq(schema.knowledgePages.workspaceId, workspaceId));
+    expect(pages.map((p) => p.title)).toEqual(["Sales notes"]);
+    expect(pages[0]?.docKind).not.toBe("policy");
+  });
+
+  test("S7: through the agent, a restricted page answers 404 to a requester who can't read it and takes a reader's edit", async () => {
+    const { workspaceId, ana, beto, caio } = await team();
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    const wiki = wikiApi(ana.browser);
+    const page = await wiki.createWikiPage(workspaceId, { title: "Payroll notes", body: "v1" });
+    await wiki.setWikiPageAccess(workspaceId, page.slug, {
+      kind: "private",
+      userIds: [beto.user.id],
+      agentIds: [agent.id],
+    });
+    const slug = (await wiki.listWikiPages(workspaceId)).find((p) => p.title === "Payroll notes")?.slug ?? "";
+    const before = await rowOf(workspaceId, slug);
+    const edit = (requester: Person) =>
+      db().transaction(async (tx) => {
+        const out = await wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          requesterUserId: requester.user.id,
+          pageId: before?.id ?? "",
+          version: before?.version,
+          title: "Payroll notes",
+          body: "v2",
+        });
+        return out.value;
+      });
+    await expect(edit(caio)).rejects.toMatchObject({ status: 404 });
+    expect(await edit(beto)).toMatchObject({ version: (before?.version ?? 0) + 1 });
+    expect((await rowOf(workspaceId, slug))?.body).toBe("v2");
+  });
+
+  test("S7: a requester outside the workspace gets no plain page and no body edit through the agent", async () => {
+    const { workspaceId, ana } = await team();
+    const agent = await seedAgent(server, workspaceId, ana, `lia${++n}`);
+    const stranger = await signedIn(server, "Uri", email("uri"));
+    const write = (pageId: string | null, version?: number) =>
+      db().transaction((tx) =>
+        wikiTxWriter(server.deps).writePage(tx, {
+          workspaceId,
+          actor: { type: "agent", id: agent.id },
+          requesterUserId: stranger.user.id,
+          pageId,
+          ...(version !== undefined ? { version } : {}),
+          title: "Open notes",
+          body: "From outside",
+        }),
+      );
+    await expect(write(null)).rejects.toMatchObject({ status: 403 });
+    const open = await wikiApi(ana.browser).createWikiPage(workspaceId, {
+      title: "Open notes",
+      body: "Inside",
+    });
+    const row = await rowOf(workspaceId, open.slug);
+    await expect(write(row?.id ?? "", row?.version)).rejects.toMatchObject({ status: 403 });
+    expect((await rowOf(workspaceId, open.slug))?.body).toBe("Inside");
+  });
+
   test("setting an active watcher active again keeps its break: no new event", async () => {
     const { workspaceId, ana } = await team();
     const base = await basesApi(ana.browser).create(workspaceId, { title: "Empty" });

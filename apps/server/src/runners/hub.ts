@@ -16,6 +16,8 @@ import {
   type OpArgs,
   type RunnerErrorCode,
   type RunnerOp,
+  SECTOR_PRINCIPAL_FEATURE,
+  SECTOR_PRINCIPAL_OPS,
   SECTOR_SCOPE_FEATURE,
   type ServerFrame,
   sectorScope,
@@ -195,10 +197,15 @@ interface CallOptions {
 
 /**
  * The capabilities a request needs from the runner. A runner without them would drop the sector (it does not know
- * the field) or the op, so the request never goes out: it fails closed until the runner updates itself.
+ * the field), the op, or refuse the sector acting with no agent, so the request never goes out: it fails closed
+ * until the runner updates itself.
  */
 function missingFeature(has: (feature: string) => boolean, op: RunnerOp, opts: CallOptions): string | null {
-  const needed = [featureFor(op), opts.sector ? SECTOR_SCOPE_FEATURE : null];
+  const needed = [
+    featureFor(op),
+    opts.sector ? SECTOR_SCOPE_FEATURE : null,
+    opts.sector && opts.sector.agentId === null ? SECTOR_PRINCIPAL_FEATURE : null,
+  ];
   return needed.find((f): f is string => f !== null && !has(f)) ?? null;
 }
 
@@ -213,10 +220,14 @@ export function defaultDeadlineMs(op: RunnerOp, args: Record<string, unknown>): 
 }
 
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
+const SECTOR_SELF: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
+/** The ops a `removalSectorScope` goes with: they only take something out of the sector's partition. */
+const REMOVAL_OPS: ReadonlySet<string> = new Set(["secret.remove", "staging.discard"]);
 
 /**
  * Why the runner would drop the request's frame (it parses it whole, so the call would just time out), or why
- * the scope does not belong to this call: it was authorized for one agent on one runner.
+ * the scope does not belong to this call: it was authorized for one agent on one runner, or for the sector itself
+ * (no agent on the call, and only a validation or a staging).
  */
 function invalidRequest(runnerId: string, op: RunnerOp, opts: CallOptions): string | null {
   const key = opts.idempotencyKey;
@@ -224,9 +235,13 @@ function invalidRequest(runnerId: string, op: RunnerOp, opts: CallOptions): stri
     return `${op} cannot take the idempotency key ${JSON.stringify(key)}`;
   const sector = opts.sector;
   if (!sector) return null;
-  if (!opts.agent) return "A sector request needs an agent";
-  if (sector.agentId !== opts.agent.id || sector.runnerId !== runnerId)
-    return "This sector scope was authorized for another agent or runner";
+  if (sector.runnerId !== runnerId) return "This sector scope was authorized for another runner";
+  if (sector.removalOnly && !REMOVAL_OPS.has(op)) return `This sector scope only removes, and ${op} does not`;
+  if (sector.agentId === null) {
+    if (opts.agent) return "This sector scope was authorized for the sector itself, not an agent";
+    if (!SECTOR_SELF.has(op)) return `${op} does not run for a sector without an agent`;
+  } else if (!opts.agent) return "A sector request needs an agent";
+  else if (sector.agentId !== opts.agent.id) return "This sector scope was authorized for another agent";
   if (!sectorScope.safeParse(sector.frame).success) return "This sector scope does not fit a runner request";
   return null;
 }

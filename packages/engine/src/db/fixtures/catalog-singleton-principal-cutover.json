@@ -1,0 +1,140 @@
+{
+  "constraints": [
+    {
+      "table": "agents",
+      "name": "agents_principal_chk",
+      "type": "c",
+      "definition": "CHECK (((archived_at IS NOT NULL) OR is_primary))"
+    },
+    {
+      "table": "sector_grants",
+      "name": "sector_grants_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((resource_kind = ANY (ARRAY['connection'::text, 'credential'::text, 'data_source'::text, 'database'::text, 'mail_connection'::text, 'runner'::text, 'runner_folder'::text])))"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "agents",
+      "name": "agents_workspace_singleton_uq",
+      "definition": "CREATE UNIQUE INDEX agents_workspace_singleton_uq ON public.agents USING btree (workspace_id) WHERE (archived_at IS NULL)"
+    }
+  ],
+  "removed": {
+    "tables": ["delegations"],
+    "columns": [
+      {
+        "table": "delegations",
+        "name": "answer"
+      },
+      {
+        "table": "delegations",
+        "name": "answered_at"
+      },
+      {
+        "table": "delegations",
+        "name": "channel_id"
+      },
+      {
+        "table": "delegations",
+        "name": "created_at"
+      },
+      {
+        "table": "delegations",
+        "name": "delegate_agent_id"
+      },
+      {
+        "table": "delegations",
+        "name": "id"
+      },
+      {
+        "table": "delegations",
+        "name": "question"
+      },
+      {
+        "table": "delegations",
+        "name": "requester_agent_id"
+      },
+      {
+        "table": "delegations",
+        "name": "run_id"
+      },
+      {
+        "table": "delegations",
+        "name": "status"
+      },
+      {
+        "table": "delegations",
+        "name": "workspace_id"
+      },
+      {
+        "table": "external_bridges",
+        "name": "agent_id"
+      },
+      {
+        "table": "external_conversations",
+        "name": "assigned_agent_id"
+      }
+    ],
+    "constraints": [
+      {
+        "table": "delegations",
+        "name": "delegations_created_at_not_null"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_delegate_agent_id_not_null"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_id_not_null"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_pkey"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_question_not_null"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_requester_agent_id_not_null"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_status_not_null"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_workspace_id_not_null"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_workspace_id_workspaces_id_fk"
+      },
+      {
+        "table": "external_bridges",
+        "name": "external_bridges_agent_tenant_fk"
+      },
+      {
+        "table": "external_conversations",
+        "name": "external_conversations_agent_tenant_fk"
+      }
+    ],
+    "indexes": [
+      {
+        "table": "agents",
+        "name": "agents_primary_uq"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_pkey"
+      },
+      {
+        "table": "delegations",
+        "name": "delegations_workspace_idx"
+      }
+    ]
+  }
+}

@@ -476,15 +476,6 @@ async function grantable(
 ): Promise<boolean> {
   const one = async (rows: Promise<unknown[]>) => (await rows).length > 0;
   switch (kind) {
-    case "agent": {
-      const t = schema.agents;
-      return one(
-        db
-          .select({ id: t.id })
-          .from(t)
-          .where(and(eq(t.workspaceId, workspaceId), eq(t.id, id), isNull(t.archivedAt))),
-      );
-    }
     case "connection": {
       const t = schema.connections;
       return one(
@@ -726,7 +717,7 @@ export function sectorBudget(db: Db): SectorBudgetPort {
  * agent, only a sector's account can act.
  *
  * Strict: a sector of another workspace, a paused or archived one, an agent of another workspace or archived, and an
- * agent the sector was not granted all get none, so a continuation queued before any of those changes fails its
+ * agent asking with a sector all get none, so a continuation queued before any of those changes fails its
  * revalidation, which runs the same lookup.
  */
 export function sectorCredentials(db: Db): SectorCredentialPort {
@@ -739,27 +730,22 @@ export function sectorCredentials(db: Db): SectorCredentialPort {
     const { workspaceId, sectorId, agentId } = input;
     let granted = new Map<string, SectorGrantMode>();
     if (sectorId !== null) {
+      // A sector runs on itself: no agent works with its accounts.
+      if (agentId !== null) return [];
       const sector = await sectorIn(db, workspaceId, sectorId);
       if (!sector || sectorStopped(sector)) return [];
       const grants = await db
-        .select({ kind: sectorGrants.resourceKind, id: sectorGrants.resourceId, mode: sectorGrants.mode })
+        .select({ id: sectorGrants.resourceId, mode: sectorGrants.mode })
         .from(sectorGrants)
         .where(
           and(
             eq(sectorGrants.workspaceId, workspaceId),
             eq(sectorGrants.sectorId, sectorId),
             isNull(sectorGrants.revokedAt),
-            inArray(sectorGrants.resourceKind, ["agent", "connection"]),
+            eq(sectorGrants.resourceKind, "connection"),
           ),
         );
-      if (
-        agentId !== null &&
-        !grants.some(
-          (g) => g.kind === "agent" && g.id === agentId && (g.mode === "use" || g.mode === "write"),
-        )
-      )
-        return [];
-      granted = new Map(grants.filter((g) => g.kind === "connection").map((g) => [g.id, g.mode]));
+      granted = new Map(grants.map((g) => [g.id, g.mode]));
     }
     let allow: ReturnType<typeof allowance> | null = null;
     if (agentId !== null) {

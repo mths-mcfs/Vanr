@@ -22,11 +22,12 @@ import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 import { memberOf, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 const N = 10;
-const { agents, reversibleActions, messages, outbox } = schema;
+const { reversibleActions, messages, outbox } = schema;
 
 interface Ctx {
   workspaceId: string;
@@ -51,7 +52,7 @@ async function withServer(
     const beto = await memberOf(server, workspaceId, "Beto", `beto@${tag}.test`);
     const carla = await memberOf(server, workspaceId, "Carla", `carla@${tag}.test`);
     const agentId = newId("agt");
-    await server.deps.db.insert(agents).values({
+    await swapPrincipal(server.deps.db, {
       id: agentId,
       workspaceId,
       name: "Lia",

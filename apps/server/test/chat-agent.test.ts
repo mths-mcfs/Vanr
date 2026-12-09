@@ -1,57 +1,31 @@
-// A conversation with an agent through the chat routes and the agent runtime (the engine's fake model): a message
-// calls a connector tool through integrations/tools and the reply streams back; a channel rule takes the connector
-// away in that channel; another workspace's ids answer as missing ones; a double submit routes once; the live runs
+// A conversation with an agent through the chat routes and the agent runtime (the engine's fake model): another
+// workspace's ids answer as missing ones; a double submit routes once; the live runs
 // follow the run detail's reveal rule; and the reply rule decides who answers, with a notice to the author when the
 // agent they mentioned can't.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import type { AgentRow } from "../src/agents";
 import { channelInWorkspace } from "../src/channels";
-import { replaceGrants } from "../src/integrations/access";
-import { connectCustom, saveCustomTools } from "../src/integrations/connectors";
 import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";
 import { type ChatRuntime, chatRuntime } from "./chat-runtime";
-import { type FakeMcp, startFakeMcp } from "./fake-mcp";
-import {
-  isEvent,
-  type RealtimeFrame,
-  SERVER_TEST_MS,
-  settle,
-  signedIn,
-  startTestServer,
-  TestSocket,
-} from "./harness";
+import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
 import { gate, wrapQuery } from "./lock-double";
 import { addToChannel, call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let server: RunningServer;
 let runtime: ChatRuntime;
-let mcp: FakeMcp;
 beforeAll(async () => {
-  mcp = startFakeMcp({ keyOnly: true });
   runtime = chatRuntime();
-  try {
-    server = await startTestServer({
-      env: { ALLOW_PRIVATE_NETWORKS: "true" },
-      fetchExternal: fetch,
-      runtime: (port) => runtime.port(port),
-    });
-  } catch (err) {
-    mcp.stop();
-    throw err;
-  }
+  server = await startTestServer({
+    env: { ALLOW_PRIVATE_NETWORKS: "true" },
+    fetchExternal: fetch,
+    runtime: (port) => runtime.port(port),
+  });
 }, SERVER_TEST_MS);
-afterAll(async () => {
-  try {
-    await server?.stop();
-  } finally {
-    mcp.stop();
-  }
-}, SERVER_TEST_MS);
+afterAll(() => server?.stop(), SERVER_TEST_MS);
 
 let n = 0;
 const email = (who: string) => `${who}${++n}@chat-agent.test`;
@@ -65,110 +39,10 @@ async function team() {
   return { workspaceId, w: ws(workspaceId), general, ana, beto, lia };
 }
 
-/** The fake MCP server connected to the workspace (its "Stock" tools on), and every scope granted to the agent. */
-async function stockFor(workspaceId: string, owner: Person, agent: AgentRow) {
-  const me = { workspaceId, userId: owner.user.id, role: "owner" as const, handle: "ana", sessionId: "s" };
-  const start = await connectCustom(server.deps, me, {
-    serverUrl: mcp.url,
-    apiKey: mcp.apiKey,
-    label: "Stock",
-    nextPath: "/back",
-  });
-  if (start.status !== "server") throw new Error(`expected a connected server, got ${start.status}`);
-  const [row] = await server.deps.db
-    .select()
-    .from(schema.connections)
-    .where(eq(schema.connections.id, start.server.id));
-  if (!row) throw new Error("no connection");
-  await saveCustomTools(server.deps, row, {
-    label: "Stock",
-    tools: [
-      { name: "list_items", access: "read", label: "List items" },
-      { name: "create_item", access: "write", label: "Create item" },
-    ],
-  });
-  await replaceGrants(server.deps.db, workspaceId, agent.id, [{ connectionId: "", scope: "*" }]);
-  return row.id;
-}
-
 const post = (who: Person, w: string, channelId: string, body: string, clientId: string) =>
   call(who, "POST", `${w}/channels/${channelId}/messages`, { body, clientId });
 
 describe("a conversation with an agent", () => {
-  test(
-    "a message to the agent calls a connector tool and the reply streams back to the channel",
-    async () => {
-      const { workspaceId, w, general, ana, beto, lia } = await team();
-      await stockFor(workspaceId, ana, lia);
-      const socket = await TestSocket.open(beto.browser, workspaceId);
-      expect((await socket.subscribe(general)).type).toBe("subscribed");
-      const calledBefore = mcp.toolCalls.length;
-
-      const sent = await post(ana, w, general, `@${lia.handle} [[tool:mcp_stock__list_items]]`, "live-1");
-      expect(sent.status).toBe(201);
-      await settle(server);
-
-      const toolCall = await socket.event("run.tool_call");
-      expect(toolCall.event).toMatchObject({ tool: "mcp_stock__list_items" });
-      const result = await socket.event("run.tool_result");
-      expect(result.event).toMatchObject({
-        tool: "mcp_stock__list_items",
-        isError: false,
-        runId: toolCall.event.runId,
-      });
-      expect(mcp.toolCalls.slice(calledBefore).map((c) => c.name)).toEqual(["list_items"]);
-      // The text arrives in pieces before the reply is posted, and the run ends.
-      const delta = await socket.next(
-        (f) => isEvent(f, "run.text_delta") && f.event.runId === toolCall.event.runId,
-      );
-      expect(delta.type).toBe("event");
-      const authorOf = (f: RealtimeFrame) =>
-        isEvent(f, "message.posted")
-          ? (f.event.message as { author: { type: string; id: string } }).author
-          : null;
-      const reply = await socket.next((f) => authorOf(f)?.type === "agent");
-      expect(authorOf(reply)?.id).toBe(lia.id);
-      expect((await socket.event("run.completed")).event).toMatchObject({ runId: toolCall.event.runId });
-      socket.close();
-
-      const { messages } = (await call(beto, "GET", `${w}/channels/${general}/messages`)).body;
-      expect(messages.map((m: { author: { type: string } }) => m.author.type)).toEqual(["person", "agent"]);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "a channel rule that turns the connector off takes its tools away from the agent in that channel only",
-    async () => {
-      const { workspaceId, w, general, ana, beto, lia } = await team();
-      const connectionId = await stockFor(workspaceId, ana, lia);
-      const quiet = await seedChannel(server, workspaceId, { name: "quiet", members: [ana, beto] });
-      await addToChannel(server, quiet, { type: "agent", id: lia.id });
-      await server.deps.db
-        .insert(schema.agentChannelAccess)
-        .values({ agentId: lia.id, workspaceId, channelId: quiet, connectionId, level: "off" });
-      const socket = await TestSocket.open(ana.browser, workspaceId);
-      await socket.subscribe(quiet);
-      const calledBefore = mcp.toolCalls.length;
-
-      expect(
-        (await post(ana, w, quiet, `@${lia.handle} [[tool:mcp_stock__list_items]]`, "rule-1")).status,
-      ).toBe(201);
-      await settle(server);
-      expect((await socket.event("run.tool_result")).event).toMatchObject({ isError: true });
-      expect(mcp.toolCalls.length).toBe(calledBefore);
-
-      // In #general the same agent still has it.
-      expect(
-        (await post(ana, w, general, `@${lia.handle} [[tool:mcp_stock__list_items]]`, "rule-2")).status,
-      ).toBe(201);
-      await settle(server);
-      expect(mcp.toolCalls.slice(calledBefore).map((c) => c.name)).toEqual(["list_items"]);
-      socket.close();
-    },
-    SERVER_TEST_MS,
-  );
-
   test(
     "a member of another workspace gets 404 on the conversation, as for an id that doesn't exist",
     async () => {

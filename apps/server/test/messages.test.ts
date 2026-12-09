@@ -10,6 +10,7 @@ import { hydrate, listMessages, postMessage } from "../src/messages";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -31,7 +32,7 @@ async function team() {
 
 async function seedAgent(workspaceId: string, owner: Person, handle: string) {
   const id = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId,
     name: handle,
@@ -130,12 +131,9 @@ describe("posting", () => {
     "@handles become mentions of the workspace's agents and members, never of the author or of an archived agent",
     async () => {
       const { workspaceId, general, ana, beto } = await team();
+      // Old was the workspace's agent before Lia took over: archived.
+      await seedAgent(workspaceId, ana, `old${n}`);
       const lia = await seedAgent(workspaceId, ana, `lia${n}`);
-      const old = await seedAgent(workspaceId, ana, `old${n}`);
-      await server.deps.db
-        .update(schema.agents)
-        .set({ archivedAt: new Date() })
-        .where(eq(schema.agents.id, old));
       const [handles] = await server.deps.db
         .select({ handle: schema.members.handle })
         .from(schema.members)

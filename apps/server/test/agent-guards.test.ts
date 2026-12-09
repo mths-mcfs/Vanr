@@ -232,7 +232,7 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "POST /proposals/:proposalId/reject": { checked: "agent-archive: rejecting a proposal ... refuses" },
   "POST /questions/:questionId/answer": { checked: "agent-archive: archiving closes its open questions" },
   "POST /connector-tasks/:taskId/input": {
-    checked: "connector-tasks: an archived agent's task takes no answer",
+    none: "only an agent's MCP call opens a task, and the Principal Agent has no MCP tools (S8)",
   },
   "POST /actions/:actionId/undo": { checked: "agent-archive: undoing what it wrote is refused" },
   "POST /actions/:actionId/redo": { checked: "agent-archive: undoing what it wrote is refused" },

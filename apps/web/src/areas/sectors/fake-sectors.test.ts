@@ -125,10 +125,10 @@ export class FakeSectors {
   ];
   grants: T.SectorGrant[] = [
     {
-      id: "grt_scout",
+      id: "grt_ledger",
       sectorId: "sec_print",
-      resourceKind: "agent",
-      resourceId: "agt_scout",
+      resourceKind: "data_source",
+      resourceId: "dbc_ledger",
       mode: "use",
       createdAt: AT,
       createdBy: "usr_ana",

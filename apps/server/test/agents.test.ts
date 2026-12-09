@@ -11,7 +11,6 @@ import {
   type AgentChannel,
   type AgentDetail,
   type AgentInbox,
-  type Member,
   OFFERED_AGENT_BODIES,
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -22,7 +21,7 @@ import { createProviderLookup, testModelCheck } from "../src/models";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { wrapQuery } from "./lock-double";
-import { call, ws } from "./route-calls";
+import { call, principalAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel } from "./seed";
 
 // A fake GitHub: only the URLs the tests use answer.
@@ -67,17 +66,12 @@ async function team(opts: { budget?: number } = {}) {
   const workspaceId = created.workspace.id;
   const general = created.defaultChannelId;
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
-  const lia = await ok<Agent>(
-    call(ana, "POST", `${ws(workspaceId)}/agents`, {
-      name: "Lia",
-      handle: "lia",
-      role: "support",
-      instructions: "Serves the workshop's customers. Answers briefly.",
-      channelIds: [general],
-      ...(opts.budget !== undefined ? { budgetPerMonthUsd: opts.budget } : {}),
-    }),
-    201,
-  );
+  const lia = await principalAgent(ana, workspaceId, {
+    name: "Lia",
+    instructions: "Serves the workshop's customers. Answers briefly.",
+    channelIds: [general],
+    ...(opts.budget !== undefined ? { budgetPerMonthUsd: opts.budget } : {}),
+  });
   return { workspaceId, general, ana, beto, lia };
 }
 
@@ -153,12 +147,13 @@ const agentPath = (workspaceId: string, agentId: string) => `${ws(workspaceId)}/
 
 describe("agent registry", () => {
   test(
-    "create, @ taken, edit, permissions and archive",
+    "no second agent, edit, permissions, and the Principal Agent isn't archived",
     async () => {
       const { workspaceId, general, ana, beto, lia } = await team();
       expect(lia).toMatchObject({
-        handle: "lia",
-        role: "support",
+        name: "Lia",
+        handle: "principal",
+        role: "assistant",
         model: "claude-haiku-5-5",
         ownerUserId: ana.user.id,
         audience: { mode: "everyone", userIds: [] },
@@ -166,14 +161,11 @@ describe("agent registry", () => {
         busy: false,
         archivedAt: null,
       });
-      // The @ is one space for people and agents.
-      const { members } = await ok<{ members: Member[] }>(call(ana, "GET", `${ws(workspaceId)}/members`));
-      const anaHandle = members.find((m) => m.userId === ana.user.id)?.handle ?? "";
+      // The workspace has its Principal Agent, so it takes no other; a bad body is still a 400 first.
       const create = (who: Person, body: Record<string, unknown>) =>
         call(who, "POST", `${ws(workspaceId)}/agents`, body);
-      const taken = await create(ana, { name: "X", handle: anaHandle, role: "custom" });
-      expect([taken.status, taken.body.error.code]).toEqual([409, "agent.handle_taken"]);
-      expect((await create(ana, { name: "Y", handle: "lia", role: "custom" })).status).toBe(409);
+      const second = await create(ana, { name: "X", handle: "xavier", role: "custom" });
+      expect([second.status, second.body.error.code]).toEqual([409, "agent.singleton"]);
       expect((await create(ana, { name: "Z", handle: "a", role: "custom" })).status).toBe(400);
       expect((await create(ana, { name: "Z", handle: "zeca", role: "custom", model: "gpt-9" })).status).toBe(
         400,
@@ -181,8 +173,7 @@ describe("agent registry", () => {
       expect((await create(beto, { name: "B", handle: "bia", role: "custom" })).status).toBe(403);
 
       const list = await ok<{ agents: Agent[] }>(call(beto, "GET", `${ws(workspaceId)}/agents`));
-      // Lia and the workspace's own Principal Agent, by name.
-      expect(list.agents.map((a) => a.handle)).toEqual(["lia", "principal"]);
+      expect(list.agents.map((a) => a.handle)).toEqual(["principal"]);
       // Spend and budget follow GET /usage: a member without view_usage gets nulls.
       expect(await ok<AgentDetail>(call(beto, "GET", agentPath(workspaceId, lia.id)))).toMatchObject({
         budgetPerMonthUsd: null,
@@ -225,30 +216,25 @@ describe("agent registry", () => {
         (await ok<{ agents: Agent[] }>(call(beto, "GET", `${ws(workspaceId)}/agents`))).agents[0]?.reachable,
       ).toBe(true);
 
-      // An owner without the admin role: appearance and audience yes; name, model and budget no.
+      // An owner without the admin role: the appearance yes; the Principal Agent's audience, name, model and
+      // budget no.
       await ok(update(ana, { ownerUserId: beto.user.id }));
       const look = { color: "teal", eyes: "sleepy", adornment: "none" };
-      expect(
-        await ok<Agent>(update(beto, { appearance: look, audience: { mode: "owner", userIds: [] } })),
-      ).toMatchObject({ appearance: look, audience: { mode: "owner" } });
-      for (const patch of [{ name: "Lia 3" }, { budgetPerMonthUsd: 50 }, { instructions: "x" }]) {
+      expect(await ok<Agent>(update(beto, { appearance: look }))).toMatchObject({ appearance: look });
+      for (const patch of [
+        { audience: { mode: "owner", userIds: [] } },
+        { name: "Lia 3" },
+        { budgetPerMonthUsd: 50 },
+        { instructions: "x" },
+      ]) {
         expect((await update(beto, patch)).status).toBe(403);
       }
       await ok(update(ana, { ownerUserId: ana.user.id, audience: { mode: "everyone", userIds: [] } }));
 
       expect((await call(beto, "DELETE", agentPath(workspaceId, lia.id))).status).toBe(403);
-      expect((await call(ana, "DELETE", agentPath(workspaceId, lia.id))).status).toBe(204);
-      // Only the workspace's Principal Agent is left in the list.
-      expect(
-        (await ok<{ agents: Agent[] }>(call(ana, "GET", `${ws(workspaceId)}/agents`))).agents.map(
-          (a) => a.handle,
-        ),
-      ).toEqual(["principal"]);
-      expect(
-        (await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).archivedAt,
-      ).not.toBeNull();
-      // An archived agent's @ stays reserved.
-      expect((await create(ana, { name: "L", handle: "lia", role: "custom" })).status).toBe(409);
+      const archive = await call(ana, "DELETE", agentPath(workspaceId, lia.id));
+      expect([archive.status, archive.body.error.code]).toEqual([409, "agent.principal"]);
+      expect((await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).archivedAt).toBeNull();
     },
     SERVER_TEST_MS,
   );
@@ -292,7 +278,7 @@ describe("agent registry", () => {
   );
 
   test(
-    "an owner without the role adds only private channels they belong to; an admin adds any",
+    "the Principal Agent's channels take the admin role: its owner without it changes none; an admin adds any",
     async () => {
       const { workspaceId, general, ana, beto, lia } = await team();
       const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
@@ -317,23 +303,17 @@ describe("agent registry", () => {
         visibility: "private",
         members: [ana, beto],
       });
-      // Beto owns Lia but isn't in #board: 403, and nothing changes.
-      const denied = await put(beto, [
-        { channelId: general, replyMode: "mention" },
-        { channelId: outside, replyMode: "auto" },
-      ]);
-      expect([denied.status, denied.body.error.code]).toEqual([403, "forbidden"]);
-      expect(await ids()).toEqual([general]);
-      // A private channel he is in: 200.
-      await ok(
-        put(beto, [
+      // Beto owns Lia without the role: not even a private channel he is in, nor a removal.
+      for (const channels of [
+        [
           { channelId: general, replyMode: "mention" },
           { channelId: inside, replyMode: "auto" },
-        ]),
-      );
-      expect(await ids()).toEqual([general, inside].sort());
-      // Removing one stays open to the owner.
-      await ok(put(beto, [{ channelId: general, replyMode: "mention" }]));
+        ],
+        [],
+      ]) {
+        const denied = await put(beto, channels);
+        expect([denied.status, denied.body.error.code]).toEqual([403, "forbidden"]);
+      }
       expect(await ids()).toEqual([general]);
       // An admin adds any channel of the workspace, #board included.
       await ok(
@@ -343,10 +323,6 @@ describe("agent registry", () => {
         ]),
       );
       expect(await ids()).toEqual([general, outside].sort());
-      // Beto doesn't see #board: touching it is an addition (403), and a save of what he sees keeps it.
-      expect((await put(beto, [{ channelId: outside, replyMode: "auto" }])).status).toBe(403);
-      await ok(put(beto, [{ channelId: general, replyMode: "auto" }]));
-      expect(await ids()).toEqual([general, outside].sort());
     },
     SERVER_TEST_MS,
   );
@@ -354,12 +330,12 @@ describe("agent registry", () => {
   test(
     "a link removed between the save's read and its write is not brought back",
     async () => {
-      const { workspaceId, general, ana, beto, lia } = await team();
-      await ok(call(ana, "PATCH", agentPath(workspaceId, lia.id), { ownerUserId: beto.user.id }));
+      const { workspaceId, general, ana, lia } = await team();
+      const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
       const support = await seedChannel(server, workspaceId, {
         name: "support",
         visibility: "private",
-        members: [ana, beto],
+        members: [ana, carla],
       });
       await ok(
         call(ana, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
@@ -369,7 +345,7 @@ describe("agent registry", () => {
           ],
         }),
       );
-      // The admin removes Lia from #support right after Beto's save read the links, before it writes.
+      // Ana removes Lia from #support right after Carla's save read the links, before it writes.
       const db = server.deps.db;
       server.deps.db = afterLinksRead(db, (tx) =>
         tx
@@ -383,7 +359,7 @@ describe("agent registry", () => {
           ),
       );
       try {
-        const saved = await call(beto, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
+        const saved = await call(carla, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
           channels: [
             { channelId: general, replyMode: "auto" },
             { channelId: support, replyMode: "auto" },
@@ -408,7 +384,7 @@ describe("agent registry", () => {
   );
 
   test(
-    "a private channel the viewer doesn't read is left out of the agent's channels, and a save keeps it",
+    "a private channel the viewer doesn't read is left out of the agent's channels",
     async () => {
       const { workspaceId, general, ana, beto, lia } = await team();
       const board = await seedChannel(server, workspaceId, {
@@ -439,15 +415,6 @@ describe("agent registry", () => {
       expect(await seen(beto)).toEqual({ list: [general], detail: [general] });
       // Whoever manages agents sees every link.
       expect(await seen(ana)).toEqual({ list: [general, board].sort(), detail: [general, board].sort() });
-      // Beto, now the owner, saves the list he sees: #board stays.
-      await ok(call(ana, "PATCH", agentPath(workspaceId, lia.id), { ownerUserId: beto.user.id }));
-      const saved = await ok<{ channels: AgentChannel[] }>(
-        call(beto, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
-          channels: [{ channelId: general, replyMode: "auto" }],
-        }),
-      );
-      expect(saved.channels).toEqual([{ id: general, replyMode: "auto", draftFirst: false }]);
-      expect((await seen(ana)).list).toEqual([general, board].sort());
     },
     SERVER_TEST_MS,
   );
@@ -825,35 +792,27 @@ describe("advisor", () => {
 
 describe("appearance", () => {
   test(
-    "body, ink, mouth and extra take only the contract's lists on create and edit; nothing is saved on a 400",
+    "body, ink, mouth and extra take only the contract's lists on edit; nothing is saved on a 400",
     async () => {
       const { workspaceId, ana, lia } = await team();
       const base = { color: "teal", eyes: "dots", adornment: "none" };
-      const create = (appearance: unknown, handle: string) =>
-        call(ana, "POST", `${ws(workspaceId)}/agents`, { name: "Rui", handle, role: "custom", appearance });
-      for (const [i, bad] of [
+      const patch = (appearance: unknown) =>
+        call(ana, "PATCH", agentPath(workspaceId, lia.id), { appearance });
+      for (const bad of [
         { ...base, body: "triangle" },
         { ...base, ink: "blue" },
         { ...base, mouth: "fangs" },
         { ...base, extra: "crown" },
         { ...base, body: null },
         { ...base, accessory: "cap" },
-      ].entries()) {
-        const res = await create(bad, `rui${i}`);
+      ]) {
+        const res = await patch(bad);
         expect([res.status, res.body.error.code]).toEqual([400, "invalid_request"]);
       }
-      // None of the rejected ones was created: Lia and the workspace's Principal Agent only.
-      expect(
-        (await ok<{ agents: Agent[] }>(call(ana, "GET", `${ws(workspaceId)}/agents`))).agents,
-      ).toHaveLength(2);
-      const full: AgentAppearance = { ...base, body: "cloud", mouth: "grin", extra: "scarf" };
-      expect((await ok<Agent>(create(full, "rui"), 201)).appearance).toEqual(full);
-
-      const patch = (appearance: unknown) =>
-        call(ana, "PATCH", agentPath(workspaceId, lia.id), { appearance });
-      expect((await patch({ ...base, mouth: "fangs" })).status).toBe(400);
+      // None of the rejected ones was saved.
       expect((await ok<Agent>(call(ana, "GET", agentPath(workspaceId, lia.id)))).appearance).toEqual(base);
-      expect((await ok<Agent>(patch({ ...base, body: "box" }))).appearance).toEqual({ ...base, body: "box" });
+      const full: AgentAppearance = { ...base, body: "cloud", mouth: "grin", extra: "scarf" };
+      expect((await ok<Agent>(patch(full))).appearance).toEqual(full);
     },
     SERVER_TEST_MS,
   );

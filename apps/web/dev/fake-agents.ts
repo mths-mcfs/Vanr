@@ -89,7 +89,6 @@ export class FakeAgents {
   readonly labRuns = new Map<string, LabRun>();
   /** Finished runs, by agent, newest first. */
   runs: (T.Run & { workspaceId: string })[] = [];
-  delegations: (T.Team["delegations"][number] & { workspaceId: string })[] = [];
   /** The run the next skill draft says it came from a private channel. */
   privateRuns = new Set<string>();
   /** Someone else's private drafts each agent is writing, by agent id: only how many. */
@@ -104,7 +103,6 @@ export class FakeAgents {
     this.labRuns.clear();
     this.skills = [];
     this.runs = [];
-    this.delegations = [];
     this.privateRuns = new Set();
     this.privateDrafts.clear();
     this.withoutKey.clear();
@@ -132,15 +130,6 @@ export class FakeAgents {
     this.runs = [
       this.run("run_scout_1", "agt_scout", "Summarized the print queue", "done", at),
       this.run("run_scout_0", "agt_scout", "Checked the paper stock", "failed", at),
-    ];
-    this.delegations = [
-      {
-        workspaceId: "workspace_birchwood",
-        requesterAgentId: "agt_scout",
-        delegateAgentId: "agt_ledger",
-        status: "answered",
-        at,
-      },
     ];
   }
 
@@ -406,9 +395,6 @@ export class FakeAgents {
             handle: person.handle,
             image: null,
           })),
-          delegations: this.delegations
-            .filter((delegation) => delegation.workspaceId === scope.workspaceId)
-            .map(({ workspaceId: _workspace, ...rest }) => rest),
         };
         return reply(200, team);
       }),

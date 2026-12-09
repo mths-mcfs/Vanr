@@ -114,7 +114,7 @@ beforeEach(() => {
 
 describe("Atendimento bridges, RBAC, secrets & SSRF", () => {
   test(
-    "admin CRUD, strict platform/provider pairing, archived agent refusal, zero secret leaks, and SSRF guard",
+    "admin CRUD, strict platform/provider pairing, no agent on a bridge, zero secret leaks, and SSRF guard",
     async () => {
       const t = await team();
       const apiTok = synth("wa", "api", "tok", "001");
@@ -156,7 +156,6 @@ describe("Atendimento bridges, RBAC, secrets & SSRF", () => {
         apiToken: apiTok,
         webhookSecret: whSec,
         verifyToken: verTok,
-        agentId: t.agent.id,
       });
       expect([
         created.status,
@@ -196,19 +195,16 @@ describe("Atendimento bridges, RBAC, secrets & SSRF", () => {
         204,
       );
 
-      await server.deps.db
-        .update(schema.agents)
-        .set({ archivedAt: new Date() })
-        .where(eq(schema.agents.id, t.agent.id));
-      const arch = await t.mkBridge({
+      // A bridge names no agent: the field is refused (a sector answers, #287).
+      const named = await t.mkBridge({
         platform: "whatsapp",
         provider: "uazapi",
-        label: "Arch",
+        label: "Named",
         baseUrl: "https://uaz.example",
         apiToken: apiTok,
         agentId: t.agent.id,
       });
-      expect([arch.status, arch.body.error?.code]).toEqual([409, "agent.archived"]);
+      expect(named.status).toBe(400);
       expect(redactDeskWebhookPath("/api/v1/webhooks/bridges/ebr_1/tok")).toBe(
         "/api/v1/webhooks/bridges/ebr_1/[redacted]",
       );
@@ -253,7 +249,6 @@ describe("WhatsApp Cloud webhooks, realtime events, internal notes & drafts", ()
         apiToken: apiTok,
         webhookSecret: whSec,
         verifyToken: verTok,
-        agentId: t.agent.id,
         // Drafts come from the bridge's sector (P4); auto-reply stays off.
         sectorId: t.bound.sectorId,
       });
@@ -431,7 +426,6 @@ describe("UAZAPI/Z-API, destination_epoch isolation, auto-reply & outbox crash s
         label: "UAZ",
         baseUrl: "https://uaz.example",
         apiToken: synth("uaz", "tok", "003"),
-        agentId: t.agent.id,
         autoReplyEnabled: true,
         allowlist: ["5511911112222"],
         ...t.bound,
@@ -562,7 +556,6 @@ describe("Round 8 regression coverage", () => {
         label: "R8",
         baseUrl: "https://uaz.example",
         apiToken: synth("uaz", "r8", "tok", "01"),
-        agentId: t.agent.id,
         autoReplyEnabled: true,
         allowlist: ["5511977770000"],
       });
@@ -824,7 +817,6 @@ describe("Round 8 regression coverage", () => {
         label: "PageEsc",
         baseUrl: "https://uaz.example",
         apiToken: synth("uaz", "r8", "tok", "02"),
-        agentId: t.agent.id,
         autoReplyEnabled: true,
         allowlist: ["5511966660000"],
         ...t.bound,

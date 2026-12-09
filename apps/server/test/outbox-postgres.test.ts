@@ -14,6 +14,7 @@ import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { DROP_LOCKS, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 const N = 12;
@@ -41,7 +42,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the send queue at once on Postgr
           user: ana.user,
         });
         const agentId = newId("agt");
-        await db.insert(schema.agents).values({
+        await swapPrincipal(db, {
           id: agentId,
           workspaceId,
           name: "Lia",
@@ -172,7 +173,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("forced: the send queue's claim o
           user: ana.user,
         });
         const agentId = newId("agt");
-        await db.insert(schema.agents).values({
+        await swapPrincipal(db, {
           id: agentId,
           workspaceId,
           name: "Lia",

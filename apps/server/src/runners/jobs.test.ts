@@ -9,6 +9,7 @@ import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { wrapQuery } from "../../test/lock-double";
+import { swapPrincipal } from "../../test/principal";
 import { mintSession } from "../../test/protocol-runner";
 import { createWorkspace } from "../members";
 import type { RunningServer } from "../server";
@@ -30,7 +31,7 @@ beforeAll(async () => {
     user: ana.user,
   }));
   agentId = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "Lia",

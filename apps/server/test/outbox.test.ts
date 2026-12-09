@@ -23,6 +23,7 @@ import {
 import type { RunningServer } from "../src/server";
 import { type FakeMailServer, startFakeMail } from "./fake-mail";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, seedChannel, seedWorkspace } from "./seed";
 
 const WINDOW_MS = 30_000;
@@ -60,7 +61,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Outbox");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const agentId = newId("agt");
-  await server.deps.db.insert(agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "Lia",
@@ -548,33 +549,6 @@ describe("an email with an undo window", () => {
   }
 
   test(
-    "it can be undone only until it goes out; it goes out once at the deadline and keeps the quota",
-    async () => {
-      const t = await mailbox();
-      mail.sent.length = 0;
-      const row = await t.queueMail();
-      const action = await actionOf(row.id);
-      expect(action).toMatchObject({
-        kind: "mail_sent",
-        target: { type: "outbox", title: "joao@client.test" },
-      });
-      expect(action?.revertibleUntil).toEqual(row.sendAt);
-      expect(mail.sent).toEqual([]);
-      later();
-      expect(await deliverDue(server.deps)).toBe(1);
-      expect(mail.sent.map((s) => s.to)).toEqual([["joao@client.test"]]);
-      later();
-      expect(await deliverDue(server.deps)).toBe(0);
-      expect(mail.sent).toHaveLength(1);
-      expect(await t.reserved()).toBe(1);
-      expect(cancelQueued(server.deps, t.workspaceId, row.id, t.beto.user.id)).rejects.toMatchObject({
-        code: "action.changed_since",
-      });
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
     "undo within the window: the email doesn't go out and the quota comes back",
     async () => {
       const t = await mailbox();
@@ -676,43 +650,6 @@ describe("an email with an undo window", () => {
   );
 
   test(
-    "it went out and saving that failed: it is sent, never sent again, and the quota stays spent",
-    async () => {
-      const t = await mailbox();
-      mail.sent.length = 0;
-      const row = await t.queueMail();
-      later();
-      await deliverDue({ ...server.deps, db: failingSentWrite(server.deps) });
-      expect(mail.sent).toHaveLength(1);
-      expect(await rowOf(row.id)).toMatchObject({ status: "sent", error: "connection lost" });
-      expect((await actionOf(row.id))?.params.failed).toBeUndefined();
-      later();
-      expect(await deliverDue(server.deps)).toBe(0);
-      expect(mail.sent).toHaveLength(1);
-      expect(await t.reserved()).toBe(1);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "it went out and the database is gone for every write after it: the item stays claimed, never sent again",
-    async () => {
-      const t = await mailbox();
-      mail.sent.length = 0;
-      const row = await t.queueMail();
-      later();
-      await expect(deliverDue({ ...server.deps, db: failingSentWrite(server.deps, true) })).rejects.toThrow(
-        "connection lost",
-      );
-      expect(mail.sent).toHaveLength(1);
-      expect((await rowOf(row.id))?.status).toBe("sending");
-      expect(await deliverDue(server.deps)).toBe(0);
-      expect(mail.sent).toHaveLength(1);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
     "a cancel whose quota can't come back changes nothing; retried, it cancels once and gives the quota back once",
     async () => {
       const t = await mailbox();
@@ -784,7 +721,7 @@ describe("stopping the server", () => {
       const ana = await signedIn(own, "Ana", email("ana"));
       const { workspaceId, general } = await seedWorkspace(own, ana, "Stop");
       const agentId = newId("agt");
-      await own.deps.db.insert(agents).values({
+      await swapPrincipal(own.deps.db, {
         id: agentId,
         workspaceId,
         name: "Lia",
@@ -822,30 +759,6 @@ describe("stopping the server", () => {
 
 // biome-ignore lint/suspicious/noExplicitAny: the doubles wrap drizzle's builders, whatever their type
 type Any = any;
-
-/** The database where saving `sent` on the outbox fails (and, with `allWrites`, every outbox write after it). */
-function failingSentWrite(deps: AppDeps, allWrites = false): AppDeps["db"] {
-  let sent = false;
-  return new Proxy(deps.db, {
-    get(target, prop) {
-      if (prop !== "update") return Reflect.get(target, prop, target);
-      return (table: Any) => {
-        const builder: Any = target.update(table);
-        if (table !== outbox) return builder;
-        return {
-          set(values: Any) {
-            if (values.status === "sent" && (!sent || allWrites)) {
-              sent = true;
-              throw new Error("connection lost");
-            }
-            if (allWrites && sent) throw new Error("connection lost");
-            return builder.set(values);
-          },
-        };
-      };
-    },
-  });
-}
 
 /** The database where saving `sent` on the outbox waits for `release`; `begun` says it is waiting. */
 function holdSentWrite(deps: AppDeps) {

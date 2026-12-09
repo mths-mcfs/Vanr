@@ -36,6 +36,7 @@ test("queue one includes a null trigger and excludes retries", async () => {
       model: "test",
       ownerUserId: "u",
       appearance: { color: "blue", eyes: "round", adornment: "none" },
+      isPrimary: true,
     });
     await db.insert(schema.routines).values({
       id: "r",

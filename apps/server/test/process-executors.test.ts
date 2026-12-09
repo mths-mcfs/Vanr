@@ -13,7 +13,7 @@ import { DEFAULT_POLICY, insertRoutine } from "../src/routines";
 import type { RunningServer } from "../src/server";
 import { wikiTxWriter } from "../src/wiki-official";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
-import { type Person, seedWorkspace } from "./seed";
+import { memberOf, type Person, seedWorkspace } from "./seed";
 import { seedAgent } from "./tool-run";
 
 const {
@@ -156,26 +156,40 @@ describe("wiki writes (S3, A3)", () => {
     });
   });
 
-  test("an agent the sector was granted creates a draft page in the sector", async () => {
+  test("a run the agent started, with nobody asking, puts no page in the sector (S7)", async () => {
     const agent = await seedAgent(server, workspaceId, ana);
-    await server.deps.db.insert(sectorGrants).values({
-      id: newId("sgr"),
-      workspaceId,
-      sectorId,
-      resourceKind: "agent",
-      resourceId: agent.id,
-      mode: "use",
-    });
     const { run } = await runStep(wikiStep("create", { title: "Lead notes", body: "Notes" }), {
       type: "agent",
       id: agent.id,
     });
-    expect(run?.status).toBe("succeeded");
-    const [page] = await server.deps.db
+    expect(run?.status).toBe("failed");
+    const pages = await server.deps.db
       .select()
       .from(knowledgePages)
       .where(and(eq(knowledgePages.workspaceId, workspaceId), eq(knowledgePages.title, "Lead notes")));
-    expect(page).toMatchObject({ sectorId, docStatus: "draft" });
+    expect(pages).toEqual([]);
+  });
+});
+
+describe("a run the Principal Agent starts for its requester (S7)", () => {
+  test("writes a precedent on the requester's authority: an admin's run does, a plain member's is refused", async () => {
+    // `trigger_sector_process` starts the run as the person who asked (status.ts), so its writes stand on them.
+    const mia = await memberOf(server, workspaceId, "Mia", `mia${++n}@process-executors.test`);
+    await server.deps.db
+      .insert(schema.sectorMembers)
+      .values({ workspaceId, sectorId, userId: mia.user.id, role: "member" });
+    const step = (text: string) => ({
+      kind: "mutate_workspace",
+      config: { target: "memory", operation: "create", input: { kind: "decision", text, scope: "sector" } },
+    });
+    const precedents = async (text: string) =>
+      (await server.deps.db.select().from(schema.memories).where(eq(schema.memories.text, text))).length;
+    const admin = await runStep(step("Admin precedent"), by());
+    expect(admin.run?.status).toBe("succeeded");
+    expect(await precedents("Admin precedent")).toBe(1);
+    const member = await runStep(step("Member precedent"), { type: "person", id: mia.user.id });
+    expect(member.run?.status).toBe("failed");
+    expect(await precedents("Member precedent")).toBe(0);
   });
 });
 

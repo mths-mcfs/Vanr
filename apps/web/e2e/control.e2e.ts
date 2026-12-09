@@ -1,7 +1,6 @@
-// The control center end to end, against the real server and its runtime with the fake model: an agent
-// asks to post in another channel, the person approves it on the approvals page, undoes the queued post
-// from the approval's receipt, and allows the agent to post there always, so the next post runs
-// without asking.
+// The control center end to end, against the real server and its runtime with the fake model: the Principal
+// Agent asks to post in another channel, the person who asked approves it on the approvals page and undoes the
+// queued post from the approval's receipt.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
@@ -14,15 +13,8 @@ type Setup = {
   post: (text: string) => Promise<void>;
 };
 
-/**
- * A workspace with #general and #announce, and an agent in both: the workspace's Principal Agent, or with `own` an
- * agent of the owner's. Remembered rules never apply to the Principal Agent, which acts for whoever asked it.
- */
-async function agentAsking(
-  api: APIRequestContext,
-  owner: SeededMember,
-  agent: "principal" | "own" = "principal",
-): Promise<Setup> {
+/** A workspace with #general and #announce, and the workspace's Principal Agent in both. */
+async function agentAsking(api: APIRequestContext, owner: SeededMember): Promise<Setup> {
   const workspaceId = owner.workspace.id;
   const base = `/api/v1/workspaces/${workspaceId}`;
   const listed = await api.get(`${base}/channels`);
@@ -33,15 +25,7 @@ async function agentAsking(
   const created = await api.post(`${base}/channels`, { data: { name: "announce", visibility: "public" } });
   expect(created.ok()).toBe(true);
   const announce = ((await created.json()) as { id: string }).id;
-  const channelIds = [general, announce];
-  let handle = `herald${Date.now().toString(36)}`;
-  if (agent === "principal") ({ handle } = await principalAgent(api, owner, { channelIds }));
-  else {
-    const made = await api.post(`${base}/agents`, {
-      data: { name: "Herald", handle, role: "assistant", channelIds },
-    });
-    expect(made.ok()).toBe(true);
-  }
+  const { handle } = await principalAgent(api, owner, { channelIds: [general, announce] });
   let sent = 0;
   const post = async (text: string) => {
     sent += 1;
@@ -115,66 +99,6 @@ test.describe("the control center", () => {
         .getByRole("region", { name: t("control", "receipt.label") })
         .getByText(t("control", "receipt.canceled", { name: owner.name })),
     ).toBeVisible();
-  });
-
-  test("always allow: the rule shows in the panel and the next post does not ask", async ({
-    page,
-    t,
-    seedUser,
-    signIn,
-    apiAs,
-  }) => {
-    const owner = await seedUser({ workspace: "Always Allow Journey" });
-    const { api, workspaceId, general, post } = await agentAsking(await apiAs(owner), owner, "own");
-    await post("Proofs are on the table.");
-
-    await signIn(owner);
-    await page.goto(`/workspace/${workspaceId}/approvals`);
-    const rules = page.getByRole("region", { name: t("control", "rules.title") });
-    await expect(rules.getByText(t("control", "rules.empty"))).toBeVisible();
-    const card = page.getByRole("article", {
-      name: t("control", "title.post_message", { channel: "#announce" }),
-    });
-    await expect(card).toBeVisible({ timeout: 30_000 });
-    await card.getByRole("checkbox", { name: new RegExp(t("control", "remember.label")) }).click();
-    await card.getByRole("button", { name: t("control", "allow.send") }).click();
-    await expect(page.getByText(t("control", "toast.remembered"), { exact: true })).toBeVisible();
-    const list = page.getByRole("list", { name: t("control", "rules.list") });
-    await expect(list.getByText(t("control", "rule.post_message", { label: "#announce" }))).toBeVisible();
-    await expect(list.getByText("Herald")).toBeVisible();
-
-    // The next post in #announce runs without asking: no new request, and the rule counts a use.
-    await post("Second batch is ready.");
-    await expect
-      .poll(
-        async () => {
-          const answer = await api.get(`/api/v1/workspaces/${workspaceId}/approval-rules`);
-          const { rules: live } = (await answer.json()) as { rules: { uses: number }[] };
-          return live[0]?.uses ?? 0;
-        },
-        { timeout: 30_000 },
-      )
-      .toBe(1);
-    const pending = await api.get(`/api/v1/workspaces/${workspaceId}/approvals?status=pending`);
-    expect(((await pending.json()) as { approvals: unknown[] }).approvals).toEqual([]);
-    // And the post went to the send queue: the run's answer carries its receipt, like the approved one.
-    await expect
-      .poll(
-        async () => {
-          const answer = await api.get(`/api/v1/workspaces/${workspaceId}/channels/${general}/messages`);
-          const { messages } = (await answer.json()) as {
-            messages: { actions: { kind: string; target: { type: string } }[] }[];
-          };
-          return messages
-            .flatMap((message) => message.actions)
-            .filter((action) => action.target.type === "outbox").length;
-        },
-        { timeout: 30_000 },
-      )
-      .toBe(2);
-    await page.reload();
-    await expect(page.getByText(t("control", "approvals.nonePending"))).toBeVisible();
-    await expect(list.getByText(t("control", "rules.uses", { count: 1 }))).toBeVisible();
   });
 
   test("a member sees the request and who decides it, without the decision", async ({

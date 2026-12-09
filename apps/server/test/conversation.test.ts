@@ -1411,41 +1411,6 @@ describe("the queue and send now", () => {
   );
 
   test(
-    "send now joins the run of every agent the message waits on",
-    async () => {
-      const { workspaceId, w, general, ana, lia } = await team();
-      const rui = await seedAgent(server, workspaceId, ana, `rui${n}`, [general]);
-      const socket = await TestSocket.open(ana.browser, workspaceId);
-      await socket.subscribe(general);
-      const first = await post(ana, w, general, {
-        body: `@${lia.handle} @${rui.handle} [[slow:300]] tell a long story about gearboxes`,
-        clientId: "m1",
-      });
-      const liaRun = await started(socket, first.id, lia.id);
-      const ruiRun = await started(socket, first.id, rui.id);
-      const later = await post(ana, w, general, {
-        body: `@${lia.handle} @${rui.handle} and about tyres`,
-        clientId: "m2",
-        delivery: "queue",
-      });
-      await eventFor(socket, "message.queued", (e) => e.messageId === later.id && e.agentId === lia.id);
-      await eventFor(socket, "message.queued", (e) => e.messageId === later.id && e.agentId === rui.id);
-      expect(await ok(call(ana, "POST", `${w}/messages/${later.id}/steer`))).toEqual({ steered: true });
-      await eventFor(socket, "run.steered", (e) => e.messageId === later.id && e.runId === liaRun.runId);
-      await eventFor(socket, "run.steered", (e) => e.messageId === later.id && e.runId === ruiRun.runId);
-      await done();
-      expect((await list(ana, w, general)).find((m) => m.id === later.id)?.receipts.queuedBy ?? []).toEqual(
-        [],
-      );
-      // Neither opened a new run for it.
-      expect(await runsOf(ana, w, lia.id)).toHaveLength(1);
-      expect(await runsOf(ana, w, rui.id)).toHaveLength(1);
-      socket.close();
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
     "queued without send now: it becomes the next request after the end",
     async () => {
       const { workspaceId, w, general, ana, lia } = await team();
@@ -2261,7 +2226,7 @@ describe("the agent's private draft", () => {
   test(
     "a stop typed by the agent's owner stops someone else's private draft",
     async () => {
-      const { workspaceId, w, general, ana, beto, lia } = await team();
+      const { w, general, ana, beto, lia } = await team();
       await draftFirst(ana, w, lia.id, [general]);
       const model = holdModel();
       const asked = await post(beto, w, general, { body: `@${lia.handle} write my notice`, clientId: "ps2" });
@@ -2379,7 +2344,6 @@ describe("the agent's private draft", () => {
     "a proposal or a debate opened from a draft run writes nothing others can list",
     async () => {
       const { workspaceId, w, general, ana, lia } = await team();
-      const rui = await seedAgent(server, workspaceId, ana, `rui${n}`, [general]);
       await draftFirst(ana, w, lia.id, [general]);
       await post(ana, w, general, {
         body: `@${lia.handle} [[tool:propose_context_change {"context":"Client X gets 40% off, keep it quiet","title":"Discount","why":"asked"}]]`,
@@ -2387,7 +2351,7 @@ describe("the agent's private draft", () => {
       });
       await done();
       await post(ana, w, general, {
-        body: `@${lia.handle} [[tool:open_debate {"title":"Price","goal":"Agree a price","agents":["${rui.handle}"],"open":true}]]`,
+        body: `@${lia.handle} [[tool:open_debate {"title":"Price","goal":"Agree a price","open":true}]]`,
         clientId: "pr2",
       });
       await done();
@@ -3001,25 +2965,6 @@ describe("the agent's private draft", () => {
       expect([late.status, late.body?.error?.code]).toEqual([409, "draft.gone"]);
       expect(await agentLines(ana, w, general)).toEqual([]);
       expect(await status()).toBe("discarded");
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "a delegation from a draft's run stays the asker's until the draft is posted",
-    async () => {
-      const { workspaceId, w, general, ana, beto, lia } = await team();
-      const rui = await seedAgent(server, workspaceId, ana, `rui${n}`, [general]);
-      await draftFirst(ana, w, lia.id, [general]);
-      await post(ana, w, general, {
-        body: `@${lia.handle} [[tool:delegate_to_agent {"handle":"${rui.handle}","question":"the secret price list?"}]]`,
-        clientId: "dl1",
-      });
-      await done();
-      const [asked] = await runsOf(ana, w, rui.id);
-      expect(asked?.what).toContain("secret price list");
-      expect(await runsOf(beto, w, rui.id)).toEqual([]);
-      expect((await call(beto, "GET", `${w}/runs/${asked?.id}`)).status).toBe(404);
     },
     SERVER_TEST_MS,
   );

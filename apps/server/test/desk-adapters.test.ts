@@ -313,7 +313,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
           ...baseIn,
           webhookSecret: whSec,
           verifyToken: verTok,
-          agentId: t.agent.id,
           autoReplyEnabled: true,
           allowlist: ["user-42"],
           ...t.bound,
@@ -465,7 +464,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       const mail = await startMail();
       const acct = await connectMail(t.me, mail);
       const cr = await t.mkMail(acct.id, {
-        agentId: t.agent.id,
         accountRef: "mx.test",
         autoReplyEnabled: true,
         allowlist: ["joao@client.test"],
@@ -526,7 +524,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       ];
       expect(badMk.map((r) => r.status)).toEqual([400, 404, 400, 400]);
 
-      const cr = await t.mkMail(acct.id, { agentId: t.agent.id });
+      const cr = await t.mkMail(acct.id);
       const bid: string = cr.body.bridge.id;
       expect(cr.status).toBe(201);
       expect(cr.body).toMatchObject({ tokenizedWebhookUrl: null, verifyToken: null });
@@ -614,7 +612,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       const smtpPort = await smtpFaultProxy(mail1.smtpPort, () => smtpMode);
       const acct1 = await connectMail(t.me, mail1, mail1.user, imapPort, smtpPort);
       const { body: cr } = await t.mkMail(acct1.id, {
-        agentId: t.agent.id,
         accountRef: "mx.test",
         autoReplyEnabled: true,
         allowlist: ["joao@client.test"],
@@ -839,7 +836,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       // 1. Custom IMAP (preset: "other") WITHOUT accountRef MUST fail closed:
       // even with a top-level Authentication-Results, it neither joins an existing conversation nor auto-replies.
       const crUnconf = await t.mkMail(acct.id, {
-        agentId: t.agent.id,
         autoReplyEnabled: true,
         allowlist: ["joao@client.test"],
         ...t.bound,
@@ -1721,7 +1717,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           .set({ preset: tc.preset })
           .where(eq(schema.mailConnections.id, acct.id));
         const cr = await t.mkMail(acct.id, {
-          agentId: t.agent.id,
           autoReplyEnabled: true,
           allowlist: [tc.sender],
           ...t.bound,

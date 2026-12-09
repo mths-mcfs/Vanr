@@ -1,7 +1,6 @@
 // What the sector may use: connectors, credentials, external data sources, bases, mailboxes, runners and their
-// folders, each to read, use or write. An agent grant left from before still lists and can be revoked. Only an
-// admin grants or revokes, a revoke after a confirmation; members see the list. An archived sector takes no new
-// grant, but its grants can still be revoked.
+// folders, each to read, use or write. Only an admin grants or revokes, a revoke after a confirmation; members see
+// the list. An archived sector takes no new grant, but its grants can still be revoked.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorGrant, SectorGrantKind, SectorGrantMode } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, EmptyState, Field, Input, Select, SelectItem } from "@vanr/ui";

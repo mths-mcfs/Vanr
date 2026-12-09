@@ -29,17 +29,32 @@ export const LIMITS = { folders: 100, agentsPerFolder: 100, path: 1024 } as cons
 /**
  * Who a request runs as: the agent and, for a sector request, the sector the server authorized. The runner sets
  * `scope` from the request frame's own field (the agent on the wire has none), so every partition below keys on
- * both.
+ * both. A sector request with no agent is the sector itself (`sector: true`, made only by `sectorPrincipal`).
  */
-export type Principal = AgentRef & { scope?: SectorScope };
+export type Principal = AgentRef & { scope?: SectorScope; sector?: true };
+
+/** The sector acting as itself, from the request's server-authorized scope: no agent, no agent grant. */
+export const sectorPrincipal = (scope: SectorScope): Principal => ({
+  id: `sector:${scope.sectorId}`,
+  handle: "sector",
+  scope,
+  sector: true,
+});
+
+/** The folder of a sector acting as itself: `sector` has no `-`, so no agent folder (`<handle>-<id>`) is it. */
+const SECTOR_OWN = "sector";
 
 /**
  * The agent's own folder name under each tree the runner keeps per agent: its work folder, its secrets, its
  * browser profile and its CLI state. A sector request gets one per `(workspaceId, sectorId)` under `.sectors`,
  * a name no agent folder (`<handle>-<id>`) can take, so sectors share nothing with each other or with the
- * agent's requests outside a sector.
+ * agent's requests outside a sector. The sector acting as itself gets `SECTOR_OWN` there, apart from its agents.
  */
 export function agentDir(agent: Principal): string {
+  if (agent.sector) {
+    if (!agent.scope) throw new RunnerError("bad_request", "A sector acts only inside its scope");
+    return join(".sectors", agent.scope.workspaceId, agent.scope.sectorId, SECTOR_OWN);
+  }
   if ([agent.handle, agent.id].some((v) => !/^[a-zA-Z0-9_-]+$/.test(v)))
     throw new RunnerError("bad_request", "Invalid agent identity");
   const own = `${agent.handle}-${agent.id.slice(-8)}`;
@@ -404,11 +419,14 @@ export class Access {
 
   /**
    * Folders allowed for the agent, already by their real path. A folder that became a symlink to the system
-   * after it was allowed stops counting. In a sector, only those the server also granted to the sector.
+   * after it was allowed stops counting. In a sector, only those the server also granted to the sector. The
+   * sector acting as itself is no agent: it gets only the folders the person opened to every agent.
    */
   foldersFor(agent: Principal | null): string[] {
     return this.access.folders
-      .filter((f) => f.agents.length === 0 || (agent !== null && f.agents.includes(agent.id)))
+      .filter(
+        (f) => f.agents.length === 0 || (agent !== null && !agent.sector && f.agents.includes(agent.id)),
+      )
       .filter((f) => !agent?.scope || agent.scope.folders.includes(f.path))
       .map((f) => real(f.path))
       .filter((f) => !systemFolder(f));

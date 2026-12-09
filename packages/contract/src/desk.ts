@@ -87,7 +87,6 @@ export interface DeskBridge {
   mailConnectionId: string | null;
   baseUrl: string | null;
   accountRef: string | null;
-  agentId: string | null;
   allowlist: string[];
   autoReplyEnabled: boolean;
   enabled: boolean;
@@ -130,7 +129,6 @@ export interface DeskBridgeInputFields {
   apiToken?: string;
   webhookSecret?: string;
   verifyToken?: string;
-  agentId?: string | null;
   allowlist?: string[];
   autoReplyEnabled?: boolean;
   enabled?: boolean;
@@ -172,7 +170,6 @@ export interface DeskConversation {
   subject: string | null;
   status: DeskConversationStatus;
   assignedUserId: string | null;
-  assignedAgentId: string | null;
   autoReplyOverride: DeskAutoReplyOverride;
   unreadCount: number;
   lastMessageAt: string | null;
@@ -228,7 +225,6 @@ export interface DeskSectorResources {
 export interface UpdateDeskConversationInput {
   status?: DeskConversationStatus;
   assignedUserId?: string | null;
-  assignedAgentId?: string | null;
   autoReplyOverride?: DeskAutoReplyOverride;
   markRead?: boolean;
 }
