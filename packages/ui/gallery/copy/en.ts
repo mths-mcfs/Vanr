@@ -69,7 +69,11 @@ export const en: Copy = {
     },
     surfaces: {
       title: "Surfaces",
-      note: "The four planes with their grain, then cards, panels and list rows.",
+      note: "The four planes, grain only on the desk and the chrome, then cards, panels and list rows.",
+    },
+    blocks: {
+      title: "Blocks",
+      note: "The block language every screen is built with: groups of rows, an identity row, switches, a meter and a group's actions, on the light and the dark sheet.",
     },
     loading: {
       title: "Loading",
@@ -298,6 +302,61 @@ export const en: Copy = {
       paused: "Paused: nothing runs until you resume it",
       lockedLabel: "Purchasing",
     },
+  },
+  blockSamples: {
+    sheetNames: { light: "Light sheet", dark: "Dark sheet" },
+    sector: {
+      name: "Finance",
+      mandate: "Bills to pay, invoicing and the month's close.",
+      running: "Running",
+      budgetTitle: "December budget",
+      budgetSpent: "US$ 38",
+      budgetOf: "of US$ 120",
+      budgetSpoken: "US$ 38 of US$ 120",
+      peopleTitle: "People",
+    },
+    processes: {
+      label: "Processes",
+      rows: [
+        { title: "Monthly close", detail: "Every first of the month", status: "ran yesterday" },
+        {
+          title: "Sending invoices",
+          detail: "When an invoice is approved",
+          status: "waits for you",
+          waits: true,
+        },
+        { title: "Bank reconciliation", detail: "Every Monday", status: "ran 2 days ago" },
+        { title: "Expense refunds", detail: "Not published yet", status: "draft" },
+      ],
+    },
+    decision: {
+      title: "Pay R$ 4,280.00 to Aurora Print",
+      context: "Finance, in the Sending invoices process",
+      due: "due today",
+      facts: [
+        { key: "Invoice", value: "No. 1182, December 2" },
+        { key: "Why it stopped", value: "Above the process limit of R$ 3,000" },
+      ],
+      decline: "Decline",
+      approve: "Approve payment",
+    },
+    agent: {
+      name: "Scout",
+      description: "Principal agent. Talks with you, builds the sectors and dispatches the work.",
+      facts: [
+        { key: "Model", value: "Claude Opus 5.5" },
+        { key: "Instructions", value: "Edited 3 days ago" },
+      ],
+    },
+    settings: {
+      label: "Scout can, without asking you",
+      rows: [
+        { title: "Create and reorganize sectors", on: true },
+        { title: "Publish new processes", on: false },
+        { title: "Go over a sector's budget", on: false },
+      ],
+    },
+    composer: { label: "Reply to Scout", placeholder: "Reply to Scout" },
   },
   loadingSample: {
     threadsLoading: "Loading threads",

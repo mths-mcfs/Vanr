@@ -19,6 +19,7 @@ export type SectionId =
   | "status"
   | "sectors"
   | "surfaces"
+  | "blocks"
   | "loading"
   | "empty";
 
@@ -169,6 +170,35 @@ export type Copy = {
     drawerLinks: string[];
     themeTrigger: string;
     themeChoices: { system: string; light: string; dark: string };
+  };
+  /** Blocks section: the main blocks of the approved screens, on the light and the dark sheet. */
+  blockSamples: {
+    sheetNames: { light: string; dark: string };
+    sector: {
+      name: string;
+      mandate: string;
+      running: string;
+      budgetTitle: string;
+      budgetSpent: string;
+      budgetOf: string;
+      budgetSpoken: string;
+      peopleTitle: string;
+    };
+    processes: {
+      label: string;
+      rows: Array<{ title: string; detail: string; status: string; waits?: boolean }>;
+    };
+    decision: {
+      title: string;
+      context: string;
+      due: string;
+      facts: Array<{ key: string; value: string }>;
+      decline: string;
+      approve: string;
+    };
+    agent: { name: string; description: string; facts: Array<{ key: string; value: string }> };
+    settings: { label: string; rows: Array<{ title: string; on: boolean }> };
+    composer: { label: string; placeholder: string };
   };
   /** Loading section. */
   loadingSample: { threadsLoading: string };

@@ -73,7 +73,11 @@ export const ptBR: Copy = {
     },
     surfaces: {
       title: "Superfícies",
-      note: "Os quatro planos com a textura de cada um, depois cartões, painéis e linhas de lista.",
+      note: "Os quatro planos, com textura só na mesa e no cromo, depois cartões, painéis e linhas de lista.",
+    },
+    blocks: {
+      title: "Blocos",
+      note: "A linguagem de blocos com que toda tela é feita: grupos de linhas, a linha de identidade, chaves, o medidor e as ações de um grupo, na folha clara e na escura.",
     },
     loading: {
       title: "Carregando",
@@ -311,6 +315,61 @@ export const ptBR: Copy = {
       paused: "Pausado: nada roda até você retomar",
       lockedLabel: "Compras",
     },
+  },
+  blockSamples: {
+    sheetNames: { light: "Folha clara", dark: "Folha escura" },
+    sector: {
+      name: "Financeiro",
+      mandate: "Contas a pagar, faturamento e fechamento do mês.",
+      running: "Em operação",
+      budgetTitle: "Orçamento de dezembro",
+      budgetSpent: "US$ 38",
+      budgetOf: "de US$ 120",
+      budgetSpoken: "US$ 38 de US$ 120",
+      peopleTitle: "Pessoas",
+    },
+    processes: {
+      label: "Processos",
+      rows: [
+        { title: "Fechamento mensal", detail: "Todo dia 1º", status: "rodou ontem" },
+        {
+          title: "Envio de faturas",
+          detail: "Quando uma fatura é aprovada",
+          status: "espera você",
+          waits: true,
+        },
+        { title: "Conciliação bancária", detail: "Toda segunda-feira", status: "rodou há 2 dias" },
+        { title: "Reembolso de despesas", detail: "Ainda não publicado", status: "rascunho" },
+      ],
+    },
+    decision: {
+      title: "Pagar R$ 4.280,00 à Gráfica Aurora",
+      context: "Financeiro, no processo Envio de faturas",
+      due: "vence hoje",
+      facts: [
+        { key: "Fatura", value: "Nº 1182, de 2 de dezembro" },
+        { key: "Por que parou", value: "Acima do limite de R$ 3.000 do processo" },
+      ],
+      decline: "Recusar",
+      approve: "Aprovar pagamento",
+    },
+    agent: {
+      name: "Scout",
+      description: "Agente principal. Conversa com você, monta os setores e despacha o trabalho.",
+      facts: [
+        { key: "Modelo", value: "Claude Opus 5.5" },
+        { key: "Instruções", value: "Editadas há 3 dias" },
+      ],
+    },
+    settings: {
+      label: "O Scout pode, sem pedir sua decisão",
+      rows: [
+        { title: "Criar e reorganizar setores", on: true },
+        { title: "Publicar processos novos", on: false },
+        { title: "Passar do orçamento de um setor", on: false },
+      ],
+    },
+    composer: { label: "Responder ao Scout", placeholder: "Responder ao Scout" },
   },
   loadingSample: {
     threadsLoading: "Carregando conversas",

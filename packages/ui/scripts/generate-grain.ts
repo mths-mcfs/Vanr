@@ -1,6 +1,7 @@
-// Draws the surface grain: one 128x128 RGBA tile per plane and theme, into src/styles/grain. Each
-// pixel either darkens or lightens the plane under it by a few percent, so the color of the plane
-// stays what tokens.css says. Run `bun run grain` after changing a tile; the output is committed and
+// Draws the surface grain: one 128x128 RGBA tile per grained plane and theme, into src/styles/grain.
+// Only the frame is grained (the desk and the chrome); the sheet and the floating planes are smooth
+// and have no tile. Each pixel either darkens or lightens the plane under it by a few percent, so the
+// color of the plane stays what tokens.css says. Run `bun run grain` after changing a tile; the output is committed and
 // test/grain.test.ts checks it against this file.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,12 +17,8 @@ type Tile = { name: string; seed: number; shade: Rgba; light: Rgba };
 const TILES: Tile[] = [
   { name: "desk-light", seed: 31, shade: [42, 43, 33, 28], light: [255, 254, 246, 18] },
   { name: "chrome-light", seed: 37, shade: [42, 43, 33, 22], light: [255, 254, 246, 15] },
-  { name: "sheet-light", seed: 41, shade: [42, 43, 33, 15], light: [255, 254, 246, 11] },
-  { name: "float-light", seed: 43, shade: [42, 43, 33, 18], light: [255, 254, 246, 13] },
   { name: "desk-dark", seed: 11, shade: [0, 0, 0, 22], light: [255, 255, 255, 17] },
   { name: "chrome-dark", seed: 17, shade: [0, 0, 0, 17], light: [255, 255, 255, 13] },
-  { name: "sheet-dark", seed: 23, shade: [0, 0, 0, 12], light: [255, 255, 255, 9] },
-  { name: "float-dark", seed: 29, shade: [0, 0, 0, 15], light: [255, 255, 255, 11] },
 ];
 
 function mulberry32(seed: number): () => number {

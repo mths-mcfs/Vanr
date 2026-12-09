@@ -69,19 +69,32 @@ describe("surface finish", () => {
     );
   };
   const PLANES = ["desk", "chrome", "sheet", "float"];
+  const GRAINED = ["desk", "chrome"];
 
   test("grain is a plain background image: nothing blends", () => {
     expect(packageCss().filter(({ css }) => /blend-mode/.test(css))).toEqual([]);
   });
 
-  test.each([
-    [":where(:root)", "light"],
-    [':where(:root:not([data-theme="light"]))', "dark"],
-    [':where(:root[data-theme="dark"])', "dark"],
-  ])("%s picks the %s tiles", (selector, theme) => {
-    expect(Object.fromEntries(block(selector))).toEqual(
-      Object.fromEntries(PLANES.map((p) => [`--vr-grain-${p}`, `url("./grain/${p}-${theme}.png")`])),
-    );
+  test("only the frame is grained: the sheet and the floating planes are smooth in every theme", () => {
+    expect(Object.fromEntries(block(":where(:root)"))).toEqual({
+      ...Object.fromEntries(GRAINED.map((p) => [`--vr-grain-${p}`, `url("./grain/${p}-light.png")`])),
+      "--vr-grain-sheet": "none",
+      "--vr-grain-float": "none",
+    });
+  });
+
+  test.each([[':where(:root:not([data-theme="light"]))'], [':where(:root[data-theme="dark"])']])(
+    "%s swaps in the dark tiles of the grained planes and nothing else",
+    (selector) => {
+      expect(Object.fromEntries(block(selector))).toEqual(
+        Object.fromEntries(GRAINED.map((p) => [`--vr-grain-${p}`, `url("./grain/${p}-dark.png")`])),
+      );
+    },
+  );
+
+  test("the page root paints the sheet without grain", () => {
+    const base = packageCss().find(({ file }) => file === "base.css")?.css ?? "";
+    expect(base).not.toMatch(/--vr-grain-/);
   });
 
   test("data-grain=off clears every plane", () => {
