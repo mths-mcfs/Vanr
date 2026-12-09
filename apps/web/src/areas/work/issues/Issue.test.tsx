@@ -63,9 +63,9 @@ describe("an issue's page", () => {
     const session = server.work.extras.sessions.find((each) => each.issueNumber === 2);
     if (session !== undefined) Object.assign(session, { state: "error", reason: "E_SOCKET_HUP_42" });
     await renderApp({ path: issuePage("2"), signedInAs: "usr_ana", server });
-    const session = await screen.findByRole("region", { name: "Agent session" });
-    expect(await within(session).findByText("Stopped")).toBeDefined();
-    expect(within(session).getByText("something went wrong on the way.")).toBeDefined();
+    const region = await screen.findByRole("region", { name: "Agent session" });
+    expect(await within(region).findByText("Stopped")).toBeDefined();
+    expect(within(region).getByText("something went wrong on the way.")).toBeDefined();
     expect(screen.queryByText(/E_SOCKET_HUP_42/) === null).toBe(true);
   });
 
