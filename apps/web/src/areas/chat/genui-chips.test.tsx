@@ -272,7 +272,7 @@ describe("Composer #channel and [[wiki]] pickers", () => {
 
     // Remove #print-queue chip, then add #design via pointer click.
     await app.user.click(within(chipList).getByRole("button", { name: "Remove #print-queue" }));
-    expect(within(chipList).queryByText("#print-queue")).toBeNull();
+    expect(within(chipList).queryByText("#print-queue") === null).toBe(true);
     await app.user.type(field, "#des");
     const listAgain = await screen.findByRole("listbox", { name: "Channels to reference" });
     await app.user.click(within(listAgain).getByRole("option", { name: /#design/ }));
@@ -289,7 +289,7 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     const sent = server.calls.find((call) => call.method === "createChannelMessage");
     expect(sent?.params.body).toBe("Compare @scout check this\n\n[[Press checklist]] #design");
     expect(field.value).toBe("");
-    expect(screen.queryByRole("list", { name: "Attached context" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "Attached context" }) === null).toBe(true);
   });
 
   test("shows graceful loading and empty states for [[ and # without trapping Enter on unmatched #tokens", async () => {
@@ -305,7 +305,7 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     held.release();
     expect(await within(wikiList).findByRole("option", { name: /Press checklist/ })).toBeDefined();
     await app.user.keyboard("{Escape}");
-    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.queryByRole("listbox") === null).toBe(true);
 
     // Typing an unmatched #token shows empty hint, and Enter still sends the message cleanly.
     await app.user.clear(field);
@@ -409,7 +409,7 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     const wikiList2 = await screen.findByRole("listbox", { name: "Wiki pages to reference" });
     await app.user.click(await within(wikiList2).findByRole("option", { name: /Release notes @scout/ }));
     expect(within(chipList).getByText("Release notes @scout")).toBeDefined();
-    expect(screen.queryByText("Scout will answer")).toBeNull();
+    expect(screen.queryByText("Scout will answer") === null).toBe(true);
 
     await app.user.keyboard("{Enter}");
     await waitFor(() =>
@@ -695,7 +695,7 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     expect(await within(thread).findByText("Requested approval earlier")).toBeDefined();
     expect(await within(thread).findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
     const liveRun = await within(thread).findByRole("region", { name: "Scout at work" });
-    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" })).toBeNull();
+    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" }) === null).toBe(true);
 
     // A 101st live reply pushes msg_trep_000 out of rendered `replies` while keeping it in useHistory's `messages`.
     const overflowReply = message({
@@ -709,7 +709,7 @@ describe("Generative UI inline cards and realtime cache patching", () => {
       server.emit(WS, { type: "message.posted", message: overflowReply }, "ch_general");
     });
     expect(await within(thread).findByText("Reply 100 pushes oldest out")).toBeDefined();
-    expect(within(thread).queryByText("Requested approval earlier")).toBeNull();
+    expect(within(thread).queryByText("Requested approval earlier") === null).toBe(true);
     // LiveRunApprovals now surfaces apr_post since msg_trep_000 is no longer rendered.
     expect(await within(liveRun).findByRole("article", { name: "Post in #print-queue" })).toBeDefined();
   });
@@ -791,15 +791,15 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     // Structured card: RawToggle opens 4,000-char preview first, then expands to full raw string.
     const bigCard = await within(run).findByRole("article", { name: "Base query · Big" });
     await app.user.click(within(bigCard).getByRole("button", { name: "Raw output" }));
-    expect(within(bigCard).queryByText(/END_STRUCTURED/)).toBeNull();
+    expect(within(bigCard).queryByText(/END_STRUCTURED/) === null).toBe(true);
     await app.user.click(within(bigCard).getByRole("button", { name: "Show full raw output" }));
     expect(within(bigCard).getByText(/END_STRUCTURED/)).toBeDefined();
     await app.user.click(within(bigCard).getByRole("button", { name: "Show less" }));
-    expect(within(bigCard).queryByText(/END_STRUCTURED/)).toBeNull();
+    expect(within(bigCard).queryByText(/END_STRUCTURED/) === null).toBe(true);
 
     // RawToolCard: shows 4,000-char preview initially, then expands to full raw string.
     const rawCard = within(run).getByRole("article", { name: "Base query · Err" });
-    expect(within(rawCard).queryByText(/END_PLAIN_RAW/)).toBeNull();
+    expect(within(rawCard).queryByText(/END_PLAIN_RAW/) === null).toBe(true);
     await app.user.click(within(rawCard).getByRole("button", { name: "Show full raw output" }));
     expect(within(rawCard).getByText(/END_PLAIN_RAW/)).toBeDefined();
   });
@@ -838,7 +838,7 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     // Initially the reply renders apr_post and LiveRunApprovals deduplicates it.
     expect(await within(thread).findByText("Waiting on approval")).toBeDefined();
     expect(await within(thread).findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
-    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" })).toBeNull();
+    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" }) === null).toBe(true);
 
     // Now fail thread history refreshes: ThreadPanel switches to its error branch and hides the log,
     // so LiveRunApprovals must surface the Approve card instead of leaving zero approval controls.
@@ -853,7 +853,7 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     });
 
     expect(await within(thread).findByRole("alert")).toBeDefined();
-    expect(within(thread).queryByText("Waiting on approval")).toBeNull();
+    expect(within(thread).queryByText("Waiting on approval") === null).toBe(true);
     const fallbackCard = await within(liveRun).findByRole("article", { name: "Post in #print-queue" });
     expect(within(fallbackCard).getByRole("button", { name: "Let it send" })).toBeDefined();
   });
@@ -884,7 +884,7 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     // Initially the channel message renders apr_post and LiveRuns deduplicates it.
     expect(await screen.findByText("Channel approval message")).toBeDefined();
     expect(await screen.findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
-    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" })).toBeNull();
+    expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" }) === null).toBe(true);
 
     // Force channel history refresh to fail: History shows ScreenError (hiding MessageLog) while
     // keeping LiveRuns rendered with EMPTY_APPROVAL_IDS so the Approve button stays actionable.
@@ -898,7 +898,7 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     });
 
     expect(await screen.findByText("The messages didn't load")).toBeDefined();
-    expect(screen.queryByText("Channel approval message")).toBeNull();
+    expect(screen.queryByText("Channel approval message") === null).toBe(true);
     const liveAfterError = await screen.findByRole("region", { name: "Scout at work" });
     const fallbackCard = await within(liveAfterError).findByRole("article", {
       name: "Post in #print-queue",

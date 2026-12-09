@@ -79,7 +79,7 @@ describe("a protected address without a session", () => {
     await renderApp({ path: "/workspace/workspace_birchwood/wiki", signedInAs: "usr_noor" });
     await screen.findByRole("heading", { level: 1, name: "You are not a member of this workspace" });
     expect(screen.getByRole("link", { name: "Go to your workspaces" }).getAttribute("href")).toBe("/");
-    expect(screen.queryByText("Birchwood Labs")).toBeNull();
+    expect(screen.queryByText("Birchwood Labs") === null).toBe(true);
   });
 
   test("a membership gained after the session was cached is found without a reload", async () => {
@@ -109,7 +109,7 @@ describe("a session that ends in the middle", () => {
     app.server.blockConnections(false);
     await signIn(app, "ana@birchwood.example");
     await waitFor(() => expect(app.address()).toMatch(/^\/workspace\/workspace_birchwood(\/wiki)?$/));
-    expect(screen.queryByRole("heading", { level: 1, name: "Sign in" })).toBeNull();
+    expect(screen.queryByRole("heading", { level: 1, name: "Sign in" }) === null).toBe(true);
   });
 
   test("the real-time connection closing with 4401 does the same", async () => {
@@ -181,12 +181,12 @@ describe("a session that ends in the middle", () => {
 
   test("what the last person had on screen is not shown to the next one", async () => {
     const app = await renderApp({ path: "/workspace/workspace_birchwood", signedInAs: "usr_ana" });
-    await screen.findByText(/2 decisions are waiting for you/);
+    await screen.findAllByRole("link", { name: "Decisions, 2 waiting" });
     await app.user.click(screen.getByRole("button", { name: "Ana Beatriz Souza, account menu" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Sign out" }));
     await signIn(app, "jonas@birchwood.example");
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
     await screen.findByRole("button", { name: "Jonas Lind, account menu" });
-    expect(screen.queryByText(/decisions are waiting for you/)).toBeNull();
+    expect(screen.queryAllByRole("link", { name: /^Decisions, / }).length).toBe(0);
   });
 });

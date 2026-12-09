@@ -36,7 +36,7 @@ describe("signing out ends the generation", () => {
     app.server.force("signOut", { kind: "error", status: 503, code: "unavailable" });
     await app.user.click(await screen.findByRole(role, { name: action }));
     await screen.findByRole("alert");
-    expect(screen.queryByText("You signed out.")).toBeNull();
+    expect(screen.queryByText("You signed out.") === null).toBe(true);
     expect(app.address()).toBe(path);
     expect(app.server.userOf(app.jar.session)?.id).toBe(userId);
     await app.advance(2000);
@@ -64,7 +64,7 @@ describe("signing out ends the generation", () => {
     // A protected address still asks her to sign in.
     await act(() => app.runtime.router.navigate({ to: "/onboarding" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
-    expect(screen.queryByLabelText("Workspace name")).toBeNull();
+    expect(screen.queryByLabelText("Workspace name") === null).toBe(true);
     expect(app.address()).toBe("/login?redirect=%2Fonboarding");
   });
 
@@ -101,7 +101,7 @@ describe("signing out ends the generation", () => {
 
   test("after signing out nothing is left in the cache, and no call of the workspace leaves", async () => {
     const app = await renderApp({ path: HOME, signedInAs: "usr_ana" });
-    await screen.findByText(/2 decisions are waiting for you/);
+    await screen.findAllByRole("link", { name: "Decisions, 2 waiting" });
     await app.user.click(screen.getByRole("button", { name: "Ana Beatriz Souza, account menu" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Sign out" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
@@ -144,6 +144,8 @@ describe("two tabs of one browser", () => {
   test("signing out in one tab: the other goes to sign-in at its next call, and back to where it was", async () => {
     const app = await renderApp({ path: HOME, signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
+    // The home has loaded what it asks for: its composer to the Principal Agent is there.
+    await screen.findByRole("textbox", { name: "Start a new thread" });
     await otherTab(app).runtime.api.auth.signOut();
     expect(app.jar.session).toBeUndefined();
     // Nothing tells this tab until it asks the server for something.
@@ -157,7 +159,7 @@ describe("two tabs of one browser", () => {
 
   test("someone else signing in from the other tab: this one drops the first person's data and drafts", async () => {
     const app = await renderApp({ path: HOME, signedInAs: "usr_ana" });
-    await screen.findByText(/2 decisions are waiting for you/);
+    await screen.findAllByRole("link", { name: "Decisions, 2 waiting" });
     app.runtime.drafts.write("note", "Ana's half sentence");
     await act(() => app.runtime.router.navigate({ to: "/onboarding" }));
     await app.user.type(await screen.findByLabelText("Workspace name"), "Private workspace");
@@ -178,7 +180,7 @@ describe("two tabs of one browser", () => {
     expect(screen.getByLabelText<HTMLTextAreaElement>("What does this team do?").value).toBe("");
     await act(() => app.runtime.router.navigate({ to: HOME }));
     await screen.findByRole("button", { name: "Jonas Lind, account menu" });
-    await waitFor(() => expect(screen.queryByText(/decisions are waiting for you/)).toBeNull());
+    await waitFor(() => expect(screen.queryAllByRole("link", { name: /^Decisions, / }).length).toBe(0));
   });
 });
 

@@ -123,7 +123,7 @@ test.describe("chat", () => {
     expect(Math.abs(((await row.boundingBox())?.y ?? 0) - place)).toBeLessThan(40);
 
     await page.setViewportSize({ width: 390, height: 430 });
-    const clock = run.locator(".chat-message__time");
+    const clock = run.locator(".chat-live__time");
     const right = async (part: typeof row) =>
       ((box) => (box?.x ?? 0) + (box?.width ?? 0))(await part.boundingBox());
     expect(await right(row.locator("svg").last())).toBeLessThanOrEqual((await clock.boundingBox())?.x ?? 0);
