@@ -132,8 +132,8 @@ describe("navigation", () => {
         .filter((link) => link.hasAttribute("aria-current"))
         .map((link) => link.getAttribute("aria-label"));
     expect(current()).toEqual(["Agents"]);
-    await act(() => app.runtime.router.navigate({ to: `${HOME}/agents` }));
-    await screen.findByRole("heading", { level: 1, name: "Agents" });
+    await act(() => app.runtime.router.navigate({ to: `${HOME}/agents/agt_tally` }));
+    await screen.findByRole("heading", { level: 1, name: "Tally" });
     expect(current()).toEqual(["Agents"]);
     expect(within(sidebar()).getByRole("region", { name: "Channels" })).toBeDefined();
   });
@@ -425,8 +425,8 @@ describe("a lost connection", () => {
   });
 
   test("one connection serves the frame and the screen in it", async () => {
-    const app = await open(`${HOME}/agents`);
-    await screen.findByRole("list", { name: "Delegations today" });
+    const app = await open(`${HOME}/skills`);
+    await screen.findByRole("heading", { level: 1, name: "Skills" });
     expect(app.server.openSockets()).toHaveLength(1);
     await app.user.click(within(sidebar()).getByRole("link", { name: "Wiki" }));
     await screen.findByRole("heading", { level: 1, name: "Wiki" });

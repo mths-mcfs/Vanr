@@ -1,4 +1,4 @@
-// The Access section of the settings and the agent's own "What it reaches", against the fake server.
+// The Access section of the settings, against the fake server.
 // Birchwood has Scout, Ledger and Tally, and one workspace connection, "Team Linear". Jonas is an admin,
 // Íris a member.
 import { describe, expect, test } from "bun:test";
@@ -9,7 +9,6 @@ import { blurOnDisable } from "../../../../test/focus.ts";
 const WS = "workspace_birchwood";
 const PATH = `/workspace/${WS}/settings/access`;
 const LINEAR = "con_github";
-const tab = (agentId: string) => `/workspace/${WS}/agents/${agentId}?tab=access`;
 
 describe("the access matrix", () => {
   const grid = () => screen.findByRole("table", { name: "Agents and connections" });
@@ -20,6 +19,15 @@ describe("the access matrix", () => {
     if (found === undefined) throw new Error(`no row for ${agent}`);
     return found;
   };
+
+  test("an agent's name leads to its settings: the Principal Agent's own section, another agent's page", async () => {
+    await renderApp({ path: PATH, signedInAs: "usr_jonas" });
+    const table = await grid();
+    const href = (agent: string) =>
+      within(rowOf(table, agent)).getByRole("link", { name: agent }).getAttribute("href");
+    expect(href("Scout")).toBe(`/workspace/${WS}/settings/agent`);
+    expect(href("Tally")).toBe(`/workspace/${WS}/agents/agt_tally`);
+  });
 
   test("a member is kept out of the section", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_iris" });
@@ -362,153 +370,6 @@ describe("the access matrix", () => {
         (call) => call.method === "getAgentAccess" && call.params.agentId === "agt_ledger",
       ).length,
     ).toBeGreaterThan(1);
-  });
-});
-
-describe("what an agent reaches, on its Access tab", () => {
-  const reach = () => screen.findByRole("region", { name: "What it reaches" });
-
-  test("a member reads it and changes nothing", async () => {
-    const server = newServer();
-    server.connections.grants.set("agt_scout", [
-      { connectionId: "", scope: "drive:read" },
-      { connectionId: LINEAR, scope: "linear:read" },
-    ]);
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
-    const part = await reach();
-    expect(await within(part).findByText("Only someone who manages agents changes this.")).toBeDefined();
-    const files = within(part).getByRole("checkbox", { name: "Read in Files" });
-    expect(files.getAttribute("aria-checked")).toBe("true");
-    expect(files.hasAttribute("disabled")).toBe(true);
-    const linear = within(within(part).getByRole("list", { name: "Connections" })).getByRole("listitem");
-    expect(linear.textContent).toContain("Team Linear");
-    expect(linear.textContent).toContain("Read");
-    expect(within(part).queryByRole("combobox") === null).toBe(true);
-  });
-
-  test("an admin turns an area on and sets a connection's level", async () => {
-    const server = newServer();
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_jonas", server });
-    const part = await reach();
-    await app.user.click(await within(part).findByRole("checkbox", { name: "Change in Issues" }));
-    await act(async () => {});
-    expect(server.connections.grants.get("agt_scout")).toEqual([{ connectionId: "", scope: "issues:write" }]);
-    await chooseOption(
-      app,
-      within(part).getByRole("combobox", { name: "What it may do in Team Linear" }),
-      "Read",
-    );
-    await act(async () => {});
-    expect(server.connections.grants.get("agt_scout")).toEqual([
-      { connectionId: "", scope: "issues:write" },
-      { connectionId: LINEAR, scope: "linear:read" },
-    ]);
-  });
-
-  test("everything turned off from a stale tab writes nothing when someone already did it", async () => {
-    const server = newServer();
-    server.connections.grants.set("agt_scout", [{ connectionId: "", scope: "*" }]);
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_jonas", server });
-    const part = await reach();
-    const all = await within(part).findByRole("switch", { name: /Everything/ });
-    expect(all.getAttribute("aria-checked")).toBe("true");
-    server.connections.grants.set("agt_scout", [{ connectionId: "", scope: "drive:read" }]);
-    await app.user.click(all);
-    await act(async () => {});
-    expect(server.connections.grants.get("agt_scout")).toEqual([{ connectionId: "", scope: "drive:read" }]);
-    await waitFor(() =>
-      expect(within(part).getByRole("checkbox", { name: "Read in Files" }).getAttribute("aria-checked")).toBe(
-        "true",
-      ),
-    );
-    expect(
-      within(part)
-        .getByRole("switch", { name: /Everything/ })
-        .getAttribute("aria-checked"),
-    ).toBe("false");
-  });
-
-  test("an area the agent may change shows reading as part of it", async () => {
-    const server = newServer();
-    server.connections.grants.set("agt_scout", [{ connectionId: "", scope: "issues:write" }]);
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_jonas", server });
-    const part = await reach();
-    const read = await within(part).findByRole("checkbox", { name: "Read in Issues" });
-    expect(read.getAttribute("aria-checked")).toBe("true");
-    expect(read.hasAttribute("disabled")).toBe(true);
-    expect(within(part).getByRole("checkbox", { name: "Read in Files" }).hasAttribute("disabled")).toBe(
-      false,
-    );
-  });
-
-  test("what it reaches failing to load offers a retry", async () => {
-    const server = newServer();
-    server.force("getAgentAccess", { kind: "error", status: 500, code: "internal" }, 4);
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_jonas", server });
-    expect(await screen.findByText("What this agent reaches could not be loaded")).toBeDefined();
-    server.unforce("getAgentAccess");
-    await app.user.click(within(await reach()).getByRole("button", { name: "Retry" }));
-    expect(await within(await reach()).findByRole("switch", { name: /Everything/ })).toBeDefined();
-  });
-
-  test("without workspace connections it says so", async () => {
-    const server = newServer();
-    server.agentAccess.shared.length = 0;
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_jonas", server });
-    const part = await reach();
-    expect(await within(part).findByText("The workspace has no connections yet.")).toBeDefined();
-    expect(within(part).queryByRole("combobox") === null).toBe(true);
-  });
-
-  test("an agent archived meanwhile is refused, and its tab turns read-only", async () => {
-    const server = newServer();
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_jonas", server });
-    const files = await within(await reach()).findByRole("checkbox", { name: "Read in Files" });
-    const scout = server.agents.find((agent) => agent.id === "agt_scout");
-    if (scout === undefined) throw new Error("no Scout");
-    scout.archivedAt = new Date().toISOString();
-    await app.user.click(files);
-    expect(await screen.findByText("This agent is archived, so its access can't change.")).toBeDefined();
-    await waitFor(() =>
-      expect(
-        within(screen.getByRole("region", { name: "What it reaches" }))
-          .getByRole("switch", { name: /Everything/ })
-          .hasAttribute("disabled"),
-      ).toBe(true),
-    );
-  });
-
-  test("while a change is on its way, the tab's controls wait and say so", async () => {
-    const server = newServer();
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_jonas", server });
-    const part = await reach();
-    const files = await within(part).findByRole("checkbox", { name: "Read in Files" });
-    const held = server.hold("listAgentScopes");
-    await app.user.click(files);
-    expect(part.querySelector("[aria-busy]")?.getAttribute("aria-busy")).toBe("true");
-    expect(
-      within(part)
-        .getByRole("switch", { name: /Everything/ })
-        .hasAttribute("disabled"),
-    ).toBe(true);
-    expect(files.hasAttribute("disabled")).toBe(true);
-    held.release();
-    await waitFor(() => expect(part.querySelector("[aria-busy]")?.getAttribute("aria-busy")).toBe("false"));
-    expect(server.connections.grants.get("agt_scout")).toEqual([{ connectionId: "", scope: "drive:read" }]);
-  });
-
-  test("the box keeps the focus once the change is saved", async () => {
-    const stop = blurOnDisable();
-    try {
-      const server = newServer();
-      const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_jonas", server });
-      const files = await within(await reach()).findByRole("checkbox", { name: "Read in Files" });
-      await app.user.click(files);
-      await waitFor(() => expect(files.getAttribute("aria-checked")).toBe("true"));
-      await waitFor(() => expect(document.activeElement === files).toBe(true));
-    } finally {
-      stop();
-    }
   });
 });
 

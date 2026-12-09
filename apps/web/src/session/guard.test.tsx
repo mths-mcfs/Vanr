@@ -104,14 +104,14 @@ describe("a session that ends in the middle", () => {
 
   test("the real-time connection closing with 4401 does the same", async () => {
     const app = await renderApp({
-      path: "/workspace/workspace_birchwood/agents",
+      path: "/workspace/workspace_birchwood/skills",
       signedInAs: "usr_ana",
     });
-    await screen.findByRole("heading", { level: 1, name: "Agents" });
+    await screen.findByRole("heading", { level: 1, name: "Skills" });
     await waitFor(() => expect(app.server.openSockets()).toHaveLength(1));
     await act(async () => app.server.expireSessions());
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
-    expect(app.address()).toBe("/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fagents&reason=ended");
+    expect(app.address()).toBe("/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fskills&reason=ended");
   });
 
   test("an open form keeps what was typed and gives it back to the same person", async () => {

@@ -1,18 +1,18 @@
-// The agents area: the team, the creation of an agent, its profile and memory, the workspace's skills,
-// the runners (a settings section and a page each) and the pairing of a runner by code.
+// The agents area: the workspace's Principal Agent in its settings section, an agent's page and memory,
+// the workspace's skills, the runners (a settings section and a page each) and the pairing of a runner by
+// code. The team and the creation of an agent are gone: their addresses lead to the Principal Agent's settings.
 import "../../styles/agents.css";
 import type { AreaModule } from "../../app/areas.ts";
 import { MemoryScreen } from "./Memory.tsx";
-import { NewAgentScreen } from "./NewAgent.tsx";
 import { PairingScreen } from "./Pairing.tsx";
-import { ProfileScreen } from "./Profile.tsx";
+import { PrincipalSection, ProfileScreen } from "./Profile.tsx";
 import { RunnerScreen, RunnersSection } from "./Runners.tsx";
 import { SkillsScreen } from "./Skills.tsx";
-import { TeamScreen } from "./Team.tsx";
+import { ToPrincipalSettings } from "./ToPrincipalSettings.tsx";
 
 export const screens: AreaModule<"agents">["screens"] = {
-  agents: TeamScreen,
-  agentNew: NewAgentScreen,
+  agents: ToPrincipalSettings,
+  agentNew: ToPrincipalSettings,
   agent: ProfileScreen,
   skills: SkillsScreen,
   agentMemory: MemoryScreen,
@@ -21,5 +21,6 @@ export const screens: AreaModule<"agents">["screens"] = {
 };
 
 export const settings: AreaModule<"agents">["settings"] = {
+  agent: PrincipalSection,
   runners: RunnersSection,
 };

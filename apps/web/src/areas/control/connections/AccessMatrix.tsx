@@ -1,8 +1,8 @@
 // The Access section of the settings: every active agent in a row, every workspace connection in a
 // column, and in each cell how far that agent reaches into it (nothing, reading, or reading and
 // changing). "Everything" gives an agent all there is, present and future; turning it off spells out
-// what it gave, so nothing changes until the person narrows a cell. Each agent's channel rules and its
-// mailboxes and databases are on its own Access tab. Only someone who manages agents opens this section.
+// what it gave, so nothing changes until the person narrows a cell. An agent's name leads to its settings:
+// the Principal Agent's own section, any other agent's page. Only someone who manages agents opens this section.
 import { useApiQuery } from "@vanr/client/react";
 import type { Agent, AgentAccess } from "@vanr/contract";
 import { EmptyState, Select, SelectItem, Switch } from "@vanr/ui";
@@ -96,14 +96,15 @@ function AgentRow({
   const change = useAccessChange(workspaceId, agent.id);
   const name = (
     <th scope="row">
-      <AppLink
-        className="app-link"
-        route="agent"
-        params={{ workspaceId, agentId: agent.id }}
-        search={{ tab: "access" }}
-      >
-        {agent.name}
-      </AppLink>
+      {agent.isPrimary === true ? (
+        <AppLink className="app-link" route="settings" params={{ workspaceId, section: "agent" }}>
+          {agent.name}
+        </AppLink>
+      ) : (
+        <AppLink className="app-link" route="agent" params={{ workspaceId, agentId: agent.id }}>
+          {agent.name}
+        </AppLink>
+      )}
     </th>
   );
   if (access.isPending || access.isError)

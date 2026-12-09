@@ -1,7 +1,7 @@
 // The Usage section of the settings, against the fake server. Birchwood has Scout, Ledger and Tally, each
 // on the workspace's default of $20 a month. Jonas is an admin there, Íris a member.
 import { describe, expect, test } from "bun:test";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const WS = "workspace_birchwood";
@@ -60,11 +60,14 @@ describe("usage", () => {
         .getByRole("meter", { name: "Share of Scout's budget spent" })
         .getAttribute("value"),
     ).toBe("63");
-    expect(
-      within(scout as HTMLElement)
-        .getByRole("link", { name: "Scout" })
-        .getAttribute("href"),
-    ).toBe(`/workspace/${WS}/agents/agt_scout`);
+    // Scout is the Principal Agent: its name leads to its settings section.
+    await waitFor(() =>
+      expect(
+        within(scout as HTMLElement)
+          .getByRole("link", { name: "Scout" })
+          .getAttribute("href"),
+      ).toBe(`/workspace/${WS}/settings/agent`),
+    );
   });
 
   test("an agent's own budget reads as its own, and a spent budget says what stops", async () => {
