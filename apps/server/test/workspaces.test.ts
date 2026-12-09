@@ -13,7 +13,7 @@ import { createWorkspace, memberRows } from "../src/members";
 import { registerInvitations } from "../src/routes/invitations";
 import type { RunningServer } from "../src/server";
 import { Browser, body as read, signedIn, startTestServer } from "./harness";
-import { swapPrincipal } from "./principal";
+import { reinstatePrincipal, swapPrincipal } from "./principal";
 
 // Many HTTP calls per test against a real server: a loaded host needs more than the default 5 s.
 setDefaultTimeout(30_000);
@@ -933,28 +933,25 @@ describe("workspace route rules", () => {
         .where(and(eq(schema.agents.workspaceId, id), eq(schema.agents.isPrimary, true)))
         .returning({ id: schema.agents.id });
       const cleo = cleoRow?.id ?? "";
-      const dino = await agent(id, "Dino", null);
-      const gone = await agent(id, "Gone", 10);
-      await server.deps.db
-        .update(schema.agents)
-        .set({ archivedAt: frozen })
-        .where(eq(schema.agents.id, gone));
+      // Gone held the workspace for a while and is archived now: Cleo is the only active agent again.
+      await agent(id, "Gone", 10);
+      await reinstatePrincipal(server.deps.db, cleo);
       const far = await agent(other, "Far", 10);
       await run(id, cleo, 3, new Date("2026-11-05T00:00:00Z"));
-      await run(id, dino, 2, new Date("2026-11-19T00:00:00Z"));
+      await run(id, cleo, 2, new Date("2026-11-19T00:00:00Z"));
       await run(id, cleo, 100, new Date("2026-10-31T23:59:59Z"));
       await run(other, far, 50, new Date("2026-11-10T00:00:00Z"));
 
-      // Budget 10 + 20 (the default) = 30; spent this month 3 + 2 = 5.
+      // Budget 10 (Cleo's own); spent this month 3 + 2 = 5.
       expect((await call(bento.browser, "GET", `${ws(id)}/overview`)).body).toEqual({
         myApprovalQueue: 0,
-        budgetSpentPct: 16.7,
+        budgetSpentPct: 50,
         people: 1,
-        agents: 2,
+        agents: 1,
       });
       const report = (await call(bento.browser, "GET", `${ws(id)}/usage/report`)).body;
       expect(report).toEqual({
-        budget: { capUsd: 30, countedUsd: 5, exhausted: false },
+        budget: { capUsd: 10, countedUsd: 5, exhausted: false },
         spendUsd: 5,
         since: "2026-11-01T00:00:00.000Z",
         perKind: [{ kind: "model", calls: 2, costUsd: 5 }],
@@ -962,18 +959,10 @@ describe("workspace route rules", () => {
           {
             agentId: cleo,
             name: "Cleo",
-            costUsd: 3,
+            costUsd: 5,
             budgetPerMonthUsd: 10,
             budgetInherited: false,
-            budgetSpentPct: 30,
-          },
-          {
-            agentId: dino,
-            name: "Dino",
-            costUsd: 2,
-            budgetPerMonthUsd: 20,
-            budgetInherited: true,
-            budgetSpentPct: 10,
+            budgetSpentPct: 50,
           },
         ],
       });

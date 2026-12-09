@@ -66,7 +66,7 @@ describe("the workspace's month budget", () => {
   test(
     "a search answer and a new agent's draft are charged to it, and stop when it is spent",
     async () => {
-      const { ana, me, workspaceId } = await team(20);
+      const { me, workspaceId } = await team(20);
       const asked = await askSources(paid, me, "where is the onboarding checklist?");
       expect(asked.blocks.length).toBeGreaterThan(0);
       const draft = await draftNewAgent(paid, me, `A sales helper [[reply:${DRAFT}]]`);
