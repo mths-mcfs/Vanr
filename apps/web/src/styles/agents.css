@@ -461,7 +461,17 @@
     align-self: flex-start;
   }
 
-  /* The agent's place: one column of groups; a sub-view opens under a quiet way back. */
+  /* The agent's place: one column of groups; a sub-view opens under a quiet way back. In the
+     settings it is the section's body, so it starts at the section's heading. */
+  .agent-place--section {
+    max-width: 42.5rem;
+  }
+
+  .agent-place--section > .vr-group:first-child,
+  .agent-place--section > .vr-group-label:first-child {
+    margin-top: 0;
+  }
+
   .agent-place > .agent-back {
     margin-inline-start: 4px;
     font-size: var(--vr-text-md);

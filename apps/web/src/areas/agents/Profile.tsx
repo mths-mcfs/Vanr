@@ -180,17 +180,17 @@ function AgentPlace({
   if (agent.isPending) return fullScreen ? <ScreenLoading /> : <PartLoading />;
   if (agent.isError)
     return (
-      <Screen width="narrow">
+      <Column fullScreen={fullScreen}>
         {title}
         <PartError title={t("profile.failed")} error={agent.error} onRetry={() => void agent.refetch()} />
-      </Screen>
+      </Column>
     );
   const props = { agent: agent.data, workspaceId, rights };
   if (view === undefined)
     return (
       <>
         {title}
-        <Overview {...props} linkTo={linkTo} nameAs={nameAs} />
+        <Overview {...props} linkTo={linkTo} nameAs={nameAs} fullScreen={fullScreen} />
       </>
     );
   const back = (
@@ -199,13 +199,31 @@ function AgentPlace({
     </>
   );
   return (
-    <Screen width={WIDE.has(view) ? "default" : "narrow"} className="agent-place">
+    <Column fullScreen={fullScreen} wide={WIDE.has(view)}>
       {title}
       {cloneElement(linkTo() as ReactElement<{ className?: string; children?: ReactNode }>, {
         className: "agent-back",
         children: back,
       })}
       <ViewBody view={view} {...props} />
+    </Column>
+  );
+}
+
+/** The column the place sits in: a screen of its own, or the body of a settings section. */
+function Column({
+  fullScreen,
+  wide = false,
+  children,
+}: {
+  fullScreen: boolean;
+  wide?: boolean;
+  children: ReactNode;
+}) {
+  if (!fullScreen) return <div className="agent-place agent-place--section">{children}</div>;
+  return (
+    <Screen width={wide ? "default" : "narrow"} className="agent-place">
+      {children}
     </Screen>
   );
 }
@@ -243,12 +261,13 @@ function Overview({
   rights,
   linkTo,
   nameAs,
-}: Props & { linkTo: LinkTo; nameAs: "h1" | "h3" }) {
+  fullScreen,
+}: Props & { linkTo: LinkTo; nameAs: "h1" | "h3"; fullScreen: boolean }) {
   const t = useMessages("agents");
   const archived = agent.archivedAt !== null;
   const props = { agent, workspaceId, rights };
   return (
-    <Screen width="narrow" className="agent-place">
+    <Column fullScreen={fullScreen}>
       {archived && <Callout tone="warning">{t("profile.archived")}</Callout>}
       {rights.editor && !archived && <PrivateDrafts workspaceId={workspaceId} agentId={agent.id} />}
       <Group>
@@ -297,7 +316,7 @@ function Overview({
         {rights.editor && !archived && <Row kind="property" title={t("lab.title")} link={linkTo("lab")} />}
       </Group>
       <AgentSkills {...props} />
-    </Screen>
+    </Column>
   );
 }
 
