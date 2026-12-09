@@ -26,6 +26,7 @@ import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { toneOf } from "../../sectors/shared.ts";
 import { type Actors, useConfigures, useMyId, useOutcome, useSeesUsage } from "../issues/shared.tsx";
 import { PartLoading } from "../parts.tsx";
+import { browserTimezone } from "../time.ts";
 import { onDomainEvent, startsProcess, useRoutineProcesses } from "./processes.ts";
 import { RoutineEditor } from "./RoutineEditor.tsx";
 import { RecentRuns, RunView } from "./RoutineRuns.tsx";
@@ -445,6 +446,11 @@ function Schedule({
     hour: "2-digit",
     minute: "2-digit",
   });
+  // The next run reads in the viewer's zone; when a rule names another zone, this one names the viewer's.
+  const zone = browserTimezone();
+  const otherZone = routine.triggers.some((each) => each.kind === "schedule" && each.rule.timezone !== zone);
+  const nextText = (at: Date) =>
+    otherZone ? t("recur.when.zone", { when: when.format(at), zone }) : when.format(at);
   return (
     <Group label={t("recur.schedule")} list={false}>
       {!whenInLine(routine, filterOf) &&
@@ -463,7 +469,7 @@ function Schedule({
       <Row
         kind="property"
         title={t("recur.nextRun")}
-        value={routine.nextFireAt === null ? t("recur.noNext") : when.format(new Date(routine.nextFireAt))}
+        value={routine.nextFireAt === null ? t("recur.noNext") : nextText(new Date(routine.nextFireAt))}
       />
       {routine.triggers.some((trigger) => trigger.kind === "webhook") && (
         <Webhook routine={routine} mayEdit={mayEdit} webhook={webhook} />

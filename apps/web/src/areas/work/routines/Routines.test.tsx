@@ -103,7 +103,7 @@ describe("the routines", () => {
     if (watcher !== undefined) watcher.target = { kind: "channel", channelId: "ch_hidden" };
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const opened = await openRoutine(app, "Invoice watcher");
-    expect(opened.getByText("In a channel you can't open")).toBeDefined();
+    expect(opened.getByText(/In a channel you can't open\./)).toBeDefined();
     await app.user.click(opened.getByRole("button", { name: "More" }));
     expect(await screen.findByRole("menuitem", { name: "Delete" })).toBeDefined();
     expect(screen.queryByRole("menuitem", { name: "Duplicate" }) === null).toBe(true);
@@ -253,29 +253,43 @@ describe("the routines", () => {
   test("the limits keep what is typed until the routine is sent", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
     const form = await newRoutine(app);
-    expect(
-      form.getByText("Dollars, with up to two decimals after a point: 1.50. No thousands separator."),
-    ).toBeDefined();
     await app.user.type(form.getByRole("textbox", { name: "Name" }), "Limits");
     await app.user.type(form.getByRole("textbox", { name: "Instruction" }), "Do it.");
     await app.user.click(form.getByRole("combobox", { name: "Runs" }));
     await app.user.click(await screen.findByRole("option", { name: "When a web address is called" }));
+    const cost = "Most it may spend per run (USD)";
+    expect(form.queryByRole("textbox", { name: cost }) === null).toBe(true);
     await app.user.click(form.getByText("Limits"));
+    expect(
+      form.getByText("Dollars, with up to two decimals after a point: 1.50. No thousands separator."),
+    ).toBeDefined();
     const field = (name: string) => form.getByRole("textbox", { name });
     for (const [name, value] of [
-      ["Most it may spend per run (USD)", "1.5"],
+      [cost, "1.5"],
       ["Most minutes per run", "45"],
     ] as const) {
       await app.user.clear(field(name));
       await app.user.type(field(name), value);
       expect((field(name) as HTMLInputElement).value).toBe(value);
     }
+    // Closing the row and opening it again keeps what was typed.
+    await app.user.click(form.getByText("Limits"));
+    expect(form.queryByRole("textbox", { name: cost }) === null).toBe(true);
+    await app.user.click(form.getByText("Limits"));
+    expect((field(cost) as HTMLInputElement).value).toBe("1.5");
+    expect((field("Most minutes per run") as HTMLInputElement).value).toBe("45");
+    // A limit that can't be sent keeps the row open, so its reason stays in sight.
     await app.user.clear(field("Most steps per run"));
     await app.user.type(field("Most steps per run"), "0.25");
     expect(form.getByText("A number from 1 to 50.")).toBeDefined();
     expect(form.getByRole("button", { name: "Create routine" }).hasAttribute("disabled")).toBe(true);
+    await app.user.click(form.getByText("Limits"));
+    expect(form.getByText("A number from 1 to 50.")).toBeDefined();
     await app.user.clear(field("Most steps per run"));
     await app.user.type(field("Most steps per run"), "20");
+    // Sent with the row closed: the values are the ones typed.
+    await app.user.click(form.getByText("Limits"));
+    expect(form.queryByRole("textbox", { name: cost }) === null).toBe(true);
     await app.user.click(form.getByRole("button", { name: "Create routine" }));
     expect(await screen.findByText("Limits created")).toBeDefined();
     const made = app.server.work.routines.find((routine) => routine.name === "Limits");

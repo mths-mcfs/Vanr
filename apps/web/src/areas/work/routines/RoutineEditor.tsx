@@ -325,7 +325,8 @@ export function RoutineEditor({
   ) as Record<NumberKey, number | undefined>;
   const limitsValid = NUMBERS.every((each) => limits[each.key] !== undefined);
   const [active, setActive] = useState(false);
-  // The limits are a row that opens: most routines keep the defaults.
+  // The limits are a row that opens, as most routines keep the defaults. What is typed lives above the row, so
+  // closing it loses nothing; a limit that can't be sent keeps it open.
   const [limitsOpen, setLimitsOpen] = useState(false);
   // The inbox is read as the agent the routine answers through.
   const mailAgent = agentId ?? principalId ?? "";
@@ -876,7 +877,7 @@ export function RoutineEditor({
           kind="property"
           title={t("recur.form.limits")}
           trailing={limitsOpen ? <ChevronUp size={15} aria-hidden /> : <ChevronDown size={15} aria-hidden />}
-          onClick={() => setLimitsOpen(!limitsOpen)}
+          onClick={() => setLimitsOpen(!limitsValid || !limitsOpen)}
         />
         {limitsOpen && (
           <div className="work-routine-field">
