@@ -149,7 +149,8 @@ test.describe("the Principal Agent's control plane", () => {
 
     // 3. Creating the sector asks the person who asked, on a card in the thread; approved, the sector exists.
     const main = page.getByRole("main");
-    // The thread's messages: a run's streamed words can show the same text until its answer takes its place.
+    // The thread's messages: while a run is still open, its streamed words can show the same text beside
+    // the answer it already posted, so "anywhere in main" matches twice.
     const messages = main.getByRole("log", { name: t("chat", "thread.log"), exact: true });
     await main.getByRole("button", { name: t("control", "allow.anything"), exact: true }).click();
     await expect(
