@@ -19,7 +19,7 @@ import {
   useToast,
 } from "@vanr/ui";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { useGo } from "../../app/navigation.tsx";
+import { AppLink, useGo } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
@@ -68,7 +68,16 @@ export const optionsFit = (options: readonly string[]) =>
 const toggle = (list: readonly string[], id: string, on: boolean) =>
   on ? (list.includes(id) ? [...list] : [...list, id]) : list.filter((each) => each !== id);
 
-export function NewDebate({ workspaceId, directory }: { workspaceId: string; directory: Directory }) {
+export function NewDebate({
+  workspaceId,
+  directory,
+  runs,
+}: {
+  workspaceId: string;
+  directory: Directory;
+  /** Shows the settings of how it runs (`&runs=1`) instead of the question and the table. */
+  runs: boolean;
+}) {
   const t = useMessages("debates");
   const common = useMessages("common");
   const describe = useErrorMessage("debates");
@@ -204,6 +213,16 @@ export function NewDebate({ workspaceId, directory }: { workspaceId: string; dir
             ? t("start.estimate.calls", { count: estimate.data.calls })
             : t("start.estimate.money", { count: estimate.data.calls, money: shown });
         })();
+  const runsBad = optionsBad || capBad || deadlineBad;
+  const runsSummary = t("start.runs.summary", {
+    format: t(`start.format.${format}`),
+    rounds:
+      rounds === DEFAULT_ROUNDS
+        ? t("start.runs.rounds.default")
+        : rounds === "0"
+          ? t("start.runs.rounds.vote")
+          : t("start.runs.rounds.count", { count: Number(rounds) }),
+  });
   const seatRows = [
     ...sectorIds.map((id) => ({ key: `sector:${id}`, id })),
     ...userIds.map((id) => ({ key: `person:${id}`, id })),
@@ -211,9 +230,15 @@ export function NewDebate({ workspaceId, directory }: { workspaceId: string; dir
 
   return (
     <Screen width="narrow" className="debates">
-      <BackLink route="debates" params={{ workspaceId }}>
-        {shell("route.debates")}
-      </BackLink>
+      {runs ? (
+        <BackLink route="debates" params={{ workspaceId }} search={{ view: "new" }}>
+          {t("start.title")}
+        </BackLink>
+      ) : (
+        <BackLink route="debates" params={{ workspaceId }}>
+          {shell("route.debates")}
+        </BackLink>
+      )}
       <form
         id="debate-new"
         className="debate-new"
@@ -223,194 +248,215 @@ export function NewDebate({ workspaceId, directory }: { workspaceId: string; dir
           submit();
         }}
       >
-        <Group label={t("start.title")}>
-          <div className="debate-field">
-            <Field label={t("start.question")} hint={t("start.question.hint")} required>
-              <Input
-                value={question}
-                maxLength={QUESTION_MAX}
-                autoFocus
-                onChange={(event) => setQuestion(event.target.value)}
-              />
-            </Field>
-          </div>
-          <div className="debate-field">
-            <Field label={t("start.goal")} hint={t("start.goal.hint")}>
-              <Textarea
-                rows={3}
-                value={goal}
-                maxLength={GOAL_MAX}
-                onChange={(event) => setGoal(event.target.value)}
-              />
-            </Field>
-          </div>
-        </Group>
+        {runs ? (
+          <Group label={t("start.runs")}>
+            <Row
+              kind="property"
+              title={t("start.format")}
+              value={
+                <Select
+                  aria-label={t("start.format")}
+                  value={format}
+                  onValueChange={(value) => setFormat(FORMATS.find((each) => each === value) ?? "decision")}
+                >
+                  {FORMATS.map((each) => (
+                    <SelectItem key={each} value={each}>
+                      {t(`start.format.${each}`)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              }
+            />
+            <Row
+              kind="property"
+              title={t("start.rounds")}
+              value={
+                <Select aria-label={t("start.rounds")} value={rounds} onValueChange={setRounds}>
+                  <SelectItem value={DEFAULT_ROUNDS}>{t("start.rounds.default")}</SelectItem>
+                  <SelectItem value="0">{t("start.rounds.vote")}</SelectItem>
+                  {ROUND_CHOICES.map((count) => (
+                    <SelectItem key={count} value={String(count)}>
+                      {t("start.rounds.count", { count })}
+                    </SelectItem>
+                  ))}
+                </Select>
+              }
+            />
+            <Row
+              kind="property"
+              title={t("start.style")}
+              detail={t("start.style.hint")}
+              value={
+                <Select
+                  aria-label={t("start.style")}
+                  value={style}
+                  onValueChange={(value) => setStyle(STYLES.find((each) => each === value) ?? "standard")}
+                >
+                  {STYLES.map((each) => (
+                    <SelectItem key={each} value={each}>
+                      {t(`start.style.${each}`)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              }
+            />
+            <div className="debate-field">
+              <Field label={t("start.deadline")} error={deadlineBad ? t("start.deadline.past") : undefined}>
+                <Input
+                  type="datetime-local"
+                  value={deadline}
+                  onChange={(event) => setDeadline(event.target.value)}
+                />
+              </Field>
+            </div>
+            <div className="debate-field">
+              <Field
+                label={t("start.options")}
+                hint={t("start.options.hint")}
+                error={optionsBad ? t("start.options.bad") : undefined}
+              >
+                <Textarea
+                  rows={3}
+                  value={optionText}
+                  onChange={(event) => setOptionText(event.target.value)}
+                />
+              </Field>
+            </div>
+            <div className="debate-field">
+              <Field
+                label={t("start.cap")}
+                hint={t("start.cap.hint")}
+                error={capBad ? t("start.cap.bad") : undefined}
+              >
+                <Input
+                  inputMode="decimal"
+                  value={cap}
+                  maxLength={6}
+                  onChange={(event) => setCap(event.target.value)}
+                />
+              </Field>
+            </div>
+          </Group>
+        ) : (
+          <>
+            <Group label={t("start.title")}>
+              <div className="debate-field">
+                <Field label={t("start.question")} hint={t("start.question.hint")} required>
+                  <Input
+                    value={question}
+                    maxLength={QUESTION_MAX}
+                    autoFocus
+                    onChange={(event) => setQuestion(event.target.value)}
+                  />
+                </Field>
+              </div>
+              <div className="debate-field">
+                <Field label={t("start.goal")} hint={t("start.goal.hint")}>
+                  <Textarea
+                    rows={3}
+                    value={goal}
+                    maxLength={GOAL_MAX}
+                    onChange={(event) => setGoal(event.target.value)}
+                  />
+                </Field>
+              </div>
+            </Group>
 
-        <SeatPicker
-          legend={t("start.sectors")}
-          hint={t("start.sectors.hint")}
-          state={directory.sectorsState}
-          failed={t("start.sectors.failed")}
-          onRetry={directory.retry}
-          empty={directory.sectors.length === 0 ? t("start.sectors.none") : null}
-        >
-          {directory.sectors.map((sector) => {
-            const picked = sectorIds.includes(sector.id);
-            return (
-              <SwitchRow
-                key={sector.id}
-                title={seatName(sector.name, order(sectorIds, sector.id, 0))}
-                checked={picked}
-                disabled={!picked && (sectorIds.length >= SECTORS_MAX || seats >= SEATS_MAX)}
-                onCheckedChange={(on) => setSectorIds(toggle(sectorIds, sector.id, on))}
-              />
-            );
-          })}
-        </SeatPicker>
-        <SeatPicker
-          legend={t("start.people")}
-          hint={t("start.people.hint")}
-          state={directory.peopleState}
-          failed={t("start.people.failed")}
-          onRetry={directory.retry}
-          empty={null}
-        >
-          {directory.people.map((person) => {
-            const picked = userIds.includes(person.id);
-            const name = person.id === me.id ? t("start.you", { name: person.name }) : person.name;
-            return (
-              <SwitchRow
-                key={person.id}
-                title={seatName(name, order(userIds, person.id, sectorIds.length))}
-                checked={picked}
-                disabled={!picked && seats >= SEATS_MAX}
-                onCheckedChange={(on) => setUserIds(toggle(userIds, person.id, on))}
-              />
-            );
-          })}
-        </SeatPicker>
+            <SeatPicker
+              legend={t("start.sectors")}
+              hint={t("start.sectors.hint")}
+              state={directory.sectorsState}
+              failed={t("start.sectors.failed")}
+              onRetry={directory.retry}
+              empty={directory.sectors.length === 0 ? t("start.sectors.none") : null}
+            >
+              {directory.sectors.map((sector) => {
+                const picked = sectorIds.includes(sector.id);
+                return (
+                  <SwitchRow
+                    key={sector.id}
+                    title={seatName(sector.name, order(sectorIds, sector.id, 0))}
+                    checked={picked}
+                    disabled={!picked && (sectorIds.length >= SECTORS_MAX || seats >= SEATS_MAX)}
+                    onCheckedChange={(on) => setSectorIds(toggle(sectorIds, sector.id, on))}
+                  />
+                );
+              })}
+            </SeatPicker>
+            <SeatPicker
+              legend={t("start.people")}
+              hint={t("start.people.hint")}
+              state={directory.peopleState}
+              failed={t("start.people.failed")}
+              onRetry={directory.retry}
+              empty={null}
+            >
+              {directory.people.map((person) => {
+                const picked = userIds.includes(person.id);
+                const name = person.id === me.id ? t("start.you", { name: person.name }) : person.name;
+                return (
+                  <SwitchRow
+                    key={person.id}
+                    title={seatName(name, order(userIds, person.id, sectorIds.length))}
+                    checked={picked}
+                    disabled={!picked && seats >= SEATS_MAX}
+                    onCheckedChange={(on) => setUserIds(toggle(userIds, person.id, on))}
+                  />
+                );
+              })}
+            </SeatPicker>
 
-        <Group label={t("start.roles")}>
-          <TextRow tone="muted">{seats === 0 ? t("start.roles.none") : t("start.roles.hint")}</TextRow>
-          {seatRows.map(({ key, id }) => {
-            const name = names.current.get(id) ?? t("someone");
-            return (
+            {seats > 0 && (
+              <Group label={t("start.roles")}>
+                <TextRow tone="muted">{t("start.roles.hint")}</TextRow>
+                {seatRows.map(({ key, id }) => {
+                  const name = names.current.get(id) ?? t("someone");
+                  return (
+                    <Row
+                      key={key}
+                      kind="property"
+                      title={name}
+                      value={
+                        <Select
+                          aria-label={t("start.roleOf", { name })}
+                          value={roleOf(key)}
+                          onValueChange={(value) =>
+                            setRoles((all) => ({
+                              ...all,
+                              [key]: SEAT_ROLES.find((each) => each === value) ?? "debater",
+                            }))
+                          }
+                        >
+                          {SEAT_ROLES.map((each) => (
+                            <SelectItem key={each} value={each}>
+                              {t(`role.${each}`)}
+                            </SelectItem>
+                          ))}
+                        </Select>
+                      }
+                    />
+                  );
+                })}
+                {noDebater && (
+                  <TextRow tone="danger" role="alert">
+                    {t("start.roles.noDebater")}
+                  </TextRow>
+                )}
+              </Group>
+            )}
+
+            <Group>
               <Row
-                key={key}
-                kind="property"
-                title={name}
-                value={
-                  <Select
-                    aria-label={t("start.roleOf", { name })}
-                    value={roleOf(key)}
-                    onValueChange={(value) =>
-                      setRoles((all) => ({
-                        ...all,
-                        [key]: SEAT_ROLES.find((each) => each === value) ?? "debater",
-                      }))
-                    }
-                  >
-                    {SEAT_ROLES.map((each) => (
-                      <SelectItem key={each} value={each}>
-                        {t(`role.${each}`)}
-                      </SelectItem>
-                    ))}
-                  </Select>
+                title={t("start.runs")}
+                value={runsBad ? t("start.runs.fix") : runsSummary}
+                valueTone={runsBad ? "decision" : "muted"}
+                link={
+                  <AppLink route="debates" params={{ workspaceId }} search={{ view: "new", runs: "1" }} />
                 }
               />
-            );
-          })}
-          {noDebater && (
-            <TextRow tone="danger" role="alert">
-              {t("start.roles.noDebater")}
-            </TextRow>
-          )}
-        </Group>
-
-        <Group label={t("start.runs")}>
-          <Row
-            kind="property"
-            title={t("start.format")}
-            value={
-              <Select
-                aria-label={t("start.format")}
-                value={format}
-                onValueChange={(value) => setFormat(FORMATS.find((each) => each === value) ?? "decision")}
-              >
-                {FORMATS.map((each) => (
-                  <SelectItem key={each} value={each}>
-                    {t(`start.format.${each}`)}
-                  </SelectItem>
-                ))}
-              </Select>
-            }
-          />
-          <Row
-            kind="property"
-            title={t("start.rounds")}
-            value={
-              <Select aria-label={t("start.rounds")} value={rounds} onValueChange={setRounds}>
-                <SelectItem value={DEFAULT_ROUNDS}>{t("start.rounds.default")}</SelectItem>
-                <SelectItem value="0">{t("start.rounds.vote")}</SelectItem>
-                {ROUND_CHOICES.map((count) => (
-                  <SelectItem key={count} value={String(count)}>
-                    {t("start.rounds.count", { count })}
-                  </SelectItem>
-                ))}
-              </Select>
-            }
-          />
-          <Row
-            kind="property"
-            title={t("start.style")}
-            detail={t("start.style.hint")}
-            value={
-              <Select
-                aria-label={t("start.style")}
-                value={style}
-                onValueChange={(value) => setStyle(STYLES.find((each) => each === value) ?? "standard")}
-              >
-                {STYLES.map((each) => (
-                  <SelectItem key={each} value={each}>
-                    {t(`start.style.${each}`)}
-                  </SelectItem>
-                ))}
-              </Select>
-            }
-          />
-          <div className="debate-field">
-            <Field label={t("start.deadline")} error={deadlineBad ? t("start.deadline.past") : undefined}>
-              <Input
-                type="datetime-local"
-                value={deadline}
-                onChange={(event) => setDeadline(event.target.value)}
-              />
-            </Field>
-          </div>
-          <div className="debate-field">
-            <Field
-              label={t("start.options")}
-              hint={t("start.options.hint")}
-              error={optionsBad ? t("start.options.bad") : undefined}
-            >
-              <Textarea rows={3} value={optionText} onChange={(event) => setOptionText(event.target.value)} />
-            </Field>
-          </div>
-          <div className="debate-field">
-            <Field
-              label={t("start.cap")}
-              hint={t("start.cap.hint")}
-              error={capBad ? t("start.cap.bad") : undefined}
-            >
-              <Input
-                inputMode="decimal"
-                value={cap}
-                maxLength={6}
-                onChange={(event) => setCap(event.target.value)}
-              />
-            </Field>
-          </div>
-        </Group>
+            </Group>
+          </>
+        )}
 
         {dropped.length > 0 && (
           <p className="debates__note" role="status">

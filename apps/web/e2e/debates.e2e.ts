@@ -128,12 +128,14 @@ test.describe("the debates", () => {
     await form
       .getByRole("textbox", { name: t("debates", "start.question") })
       .fill("Do we open a second shop?");
-    await form.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
-    await form.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
-    await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
     await form.getByRole("switch", { name: "Sales" }).click();
     await form.getByRole("switch", { name: "Finance" }).click();
     await form.getByRole("switch", { name: member.name }).click();
+    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
+    await form.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
+    await form.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
+    await form.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
+    await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
     await form.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Do we open a second shop?" })).toBeVisible();
     const address = page.url();
@@ -259,14 +261,16 @@ test.describe("the debates", () => {
       .click();
     const form = page.getByRole("form", { name: t("debates", "start.title") });
     await form.getByRole("textbox", { name: t("debates", "start.question") }).fill("Do we close on Mondays?");
-    await form.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
-    await form.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
-    await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
     await form.getByRole("switch", { name: "Sales" }).click();
     await form.getByRole("switch", { name: "Finance" }).click();
     await form.getByRole("switch", { name: member.name }).click();
     await form.getByRole("combobox", { name: t("debates", "start.roleOf", { name: "Finance" }) }).click();
     await page.getByRole("option", { name: t("debates", "role.devil") }).click();
+    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
+    await form.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
+    await form.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
+    await form.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
+    await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
     await form.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Do we close on Mondays?" })).toBeVisible();
     const vetoed = page.url();

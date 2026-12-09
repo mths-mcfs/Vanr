@@ -29,6 +29,8 @@ import {
 const ListSearch = z.object({
   view: z.enum(["new", "metrics"]).optional(),
   mine: z.literal("1").optional(),
+  /** On the new debate: its settings of how it runs, open as a sub-view of the form. */
+  runs: z.literal("1").optional(),
 });
 const NO_SEARCH: z.infer<typeof ListSearch> = {};
 
@@ -47,7 +49,8 @@ function DebatesView({ workspaceId }: { workspaceId: string }) {
     <>
       <h1 className="vr-visually-hidden">{shell("route.debates")}</h1>
       {search.view === "new" ? (
-        <NewDebate workspaceId={workspaceId} directory={directory} />
+        // The same element with or without `runs`, so what was typed survives the settings and back.
+        <NewDebate workspaceId={workspaceId} directory={directory} runs={search.runs === "1"} />
       ) : search.view === "metrics" ? (
         <DebateMetrics workspaceId={workspaceId} />
       ) : (

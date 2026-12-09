@@ -85,14 +85,17 @@ export function TextRow({
 export function BackLink<Id extends RouteId>({
   route,
   params,
+  search = {},
   children,
 }: {
   route: Id;
   params: ParamsOf<Id>;
+  /** The query string of the screen to go back to; none by default. */
+  search?: Record<string, string>;
   children: ReactNode;
 }) {
   return (
-    <AppLink className="debate-back" route={route} params={params} search={{}} exact>
+    <AppLink className="debate-back" route={route} params={params} search={search} exact>
       <Icon icon={ArrowLeft} size="sm" />
       {children}
     </AppLink>

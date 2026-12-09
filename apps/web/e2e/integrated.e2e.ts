@@ -241,11 +241,13 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       .click();
     const table = page.getByRole("form", { name: t("debates", "start.title") });
     await table.getByRole("textbox", { name: t("debates", "start.question") }).fill(question);
+    await table.getByRole("switch", { name: "Kilns" }).click();
+    await table.getByRole("switch", { name: member.name }).click();
+    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
+    await table.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
     await table.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await table.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
     await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
-    await table.getByRole("switch", { name: "Kilns" }).click();
-    await table.getByRole("switch", { name: member.name }).click();
     await table.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: question })).toBeVisible();
     const debate = new URL(page.url()).pathname;

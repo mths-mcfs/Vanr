@@ -39,7 +39,10 @@ describe("the debates, in Portuguese", () => {
     await app.user.click(form.getByRole("switch", { name: "Ana Beatriz Souza (você)" }));
     expect(form.getByRole("switch", { name: "2. Ana Beatriz Souza (você)" })).toBeDefined();
     expect(await form.findByText("No máximo 3 chamadas ao modelo, até US$ 0,1275")).toBeDefined();
-    await app.user.type(form.getByRole("textbox", { name: "Teto de gasto (%)" }), "0,05");
+    const runs = form.getByRole("link", { name: /^Como funciona/ });
+    expect(runs.textContent).toContain("Uma decisão, rodadas padrão");
+    await app.user.click(runs);
+    await app.user.type(await form.findByRole("textbox", { name: "Teto de gasto (%)" }), "0,05");
     expect(form.getByText("Use um número de 0,1 a 100.")).toBeDefined();
   });
 

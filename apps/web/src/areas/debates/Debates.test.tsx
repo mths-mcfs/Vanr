@@ -208,7 +208,17 @@ describe("starting a debate", () => {
     expect(form.getByRole("switch", { name: "2. Print" })).toBeDefined();
     await app.user.click(form.getByRole("switch", { name: "Íris Valença" }));
     expect(form.getByRole("switch", { name: "3. Íris Valença" })).toBeDefined();
-    await chooseOption(app, form.getByRole("combobox", { name: "Rounds of challenge" }), "2 rounds");
+    // How it runs is one row: its settings open as a sub-view of the form, and what was typed stays.
+    const runs = form.getByRole("link", { name: /^How it runs/ });
+    expect(runs.textContent).toContain("A decision, default rounds");
+    await app.user.click(runs);
+    await chooseOption(app, await form.findByRole("combobox", { name: "Rounds of challenge" }), "2 rounds");
+    await app.user.click(screen.getByRole("link", { name: "Start a debate" }));
+    expect(((await form.findByRole("textbox", { name: /^Question/ })) as HTMLInputElement).value).toBe(
+      "Do we print on recycled paper?",
+    );
+    expect(form.getByRole("switch", { name: "1. Shipping" }).getAttribute("aria-checked")).toBe("true");
+    expect(form.getByRole("link", { name: /^How it runs/ }).textContent).toContain("A decision, 2 rounds");
     // The owner sees the ceiling in dollars: 2 sectors × 3 rounds + the synthesis.
     expect(await form.findByText("At most 7 model calls, up to $0.2975")).toBeDefined();
     await app.user.click(form.getByRole("button", { name: "Start" }));
@@ -339,7 +349,8 @@ describe("starting a debate", () => {
     await app.user.click(await form.findByRole("switch", { name: "Print" }));
     expect(start.hasAttribute("disabled")).toBe(false);
 
-    await app.user.type(form.getByRole("textbox", { name: "Possible answers" }), "Laser\n Laser \n");
+    await app.user.click(form.getByRole("link", { name: /^How it runs/ }));
+    await app.user.type(await form.findByRole("textbox", { name: "Possible answers" }), "Laser\n Laser \n");
     expect(
       form.getByText("Give 2 to 8 different answers of up to 200 characters each, or none."),
     ).toBeDefined();
@@ -356,6 +367,11 @@ describe("starting a debate", () => {
     await app.user.type(deadline, "2020-01-01T10:00");
     expect(form.getByText("Pick a moment in the future.")).toBeDefined();
     expect(start.hasAttribute("disabled")).toBe(true);
+    // Back on the form, the row says something in it holds the start.
+    await app.user.click(screen.getByRole("link", { name: "Start a debate" }));
+    expect((await form.findByRole("link", { name: /^How it runs/ })).textContent).toContain(
+      "Something here needs fixing",
+    );
   });
 
   test("a refused start stays in the form with the server's reason", async () => {
@@ -453,7 +469,8 @@ describe("starting a debate", () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const form = within(await screen.findByRole("form", { name: "Start a debate" }));
-    expect(form.getByText("Pick who sits at the table first.")).toBeDefined();
+    // Nobody sits yet: there is no one to give a role to, so no roles group.
+    expect(form.queryAllByRole("heading", { name: "Roles" }).length).toBe(0);
     await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
     await app.user.click(await form.findByRole("switch", { name: "Print" }));
     await app.user.click(form.getByRole("switch", { name: "Shipping" }));
@@ -466,7 +483,8 @@ describe("starting a debate", () => {
 
     await chooseOption(app, form.getByRole("combobox", { name: "Role of Shipping" }), "Debater");
     expect(form.queryByText("Keep at least one sector as a debater.") === null).toBe(true);
-    await chooseOption(app, form.getByRole("combobox", { name: "How they argue" }), "Calibrated");
+    await app.user.click(form.getByRole("link", { name: /^How it runs/ }));
+    await chooseOption(app, await form.findByRole("combobox", { name: "How they argue" }), "Calibrated");
     await app.user.click(start);
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
     const call = app.server.calls.filter((each) => each.method === "createDebate").at(-1);
