@@ -324,7 +324,9 @@ export const triggerSectorProcess = (ports: CoordinatorPorts) =>
       const payload = (planned?.payload as PlannedStart | undefined) ?? (await planStart(ctx, input)).payload;
       if ("refused" in payload) throw new ToolInputError(payload.refused);
       const { sector, process, requester } = await recheckStart(ctx, payload);
-      const startedBy: ActorRef = { type: "agent", id: ctx.agent.id };
+      // The run is the requester's, as a launch from the route or a routine is: its workspace writes stand on that
+      // person (S7). `trigger: "coordinator"` keeps that the Principal Agent started it.
+      const startedBy: ActorRef = { type: "person", id: requester.userId };
       let result: ProcessLaunchResult;
       try {
         result = await ports.launch.launch({

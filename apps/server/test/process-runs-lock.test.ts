@@ -39,6 +39,7 @@ import type { RunningServer } from "../src/server";
 import { startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 const { processes, processRuns, processRunSteps, processVersions, decisionItems, domainEvents, effectKeys } =
@@ -540,7 +541,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
     try {
       const w = await seed(d.server.deps.db, "links");
       agentId = newId("agt");
-      await w.db.insert(schema.agents).values({
+      await swapPrincipal(w.db, {
         id: agentId,
         workspaceId: w.ws,
         name: "Lia",

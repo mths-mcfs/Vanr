@@ -26,6 +26,7 @@ import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, gate, instrumented, outcome, sqlText, WAIT_MS } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 import { seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -63,18 +64,15 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
   test("a merge and a create review replacing its source finish without deadlock", async () => {
     await withServer("mcn_replace", async (server, admin, { workspaceId, userId }) => {
       const { db } = server.deps;
-      const [agent] = await db
-        .insert(schema.agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "Lia",
-          handle: "lia",
-          model: "claude-haiku-5-5",
-          ownerUserId: userId,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const agent = await swapPrincipal(db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "Lia",
+        handle: "lia",
+        model: "claude-haiku-5-5",
+        ownerUserId: userId,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
       if (!agent) throw new Error("no agent");
       const author = { type: "person" as const, id: userId };
       const origin = { by: author, name: null, channel: null, at: server.deps.now().toISOString() };
@@ -195,18 +193,15 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
   test("a merge and restoration of an archived source finish without deadlock", async () => {
     await withServer("mcn_restore", async (server, admin, { workspaceId, userId }) => {
       const { db } = server.deps;
-      const [agent] = await db
-        .insert(schema.agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "Lia",
-          handle: "lia",
-          model: "claude-haiku-5-5",
-          ownerUserId: userId,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const agent = await swapPrincipal(db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "Lia",
+        handle: "lia",
+        model: "claude-haiku-5-5",
+        ownerUserId: userId,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
       if (!agent) throw new Error("no agent");
       const author = { type: "person" as const, id: userId };
       const origin = { by: author, name: null, channel: null, at: server.deps.now().toISOString() };
@@ -471,20 +466,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
   test("forced: the second apply of one consolidation waits on its lock and finds it applied", async () => {
     await withServer("mcn_apply", async (server, admin, { workspaceId, userId }) => {
       const { db } = server.deps;
-      const [agent] = await db
-        .insert(schema.agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "Lia",
-          handle: "lia",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: userId,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const agent = await swapPrincipal(db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "Lia",
+        handle: "lia",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: userId,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
       if (!agent) throw new Error("no agent");
       const author = { type: "person" as const, id: userId };
       const remember = (text: string) =>

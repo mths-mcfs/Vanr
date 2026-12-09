@@ -99,7 +99,6 @@ describe(`a real Postgres as the customer's database (${TEST_POSTGRES_URL ? "pos
       const ana = await signedIn(server, "Ana", "ana-cased@databases-postgres.test");
       const { workspaceId, general } = await seedWorkspace(server, ana, "Cased");
       const lia = await seedAgent(server, workspaceId, ana, "lia", [general]);
-      const kai = await seedAgent(server, workspaceId, ana, "kai", [general]);
       const channel = await channelInWorkspace(server.deps.db, workspaceId, general);
       if (!channel) throw new Error("no channel");
       const created = await call(ana, "POST", `${ws(workspaceId)}/databases`, {
@@ -129,14 +128,14 @@ describe(`a real Postgres as the customer's database (${TEST_POSTGRES_URL ? "pos
       expect(await ask(lia, "select ssn from customers")).toContain("is hidden");
 
       // Allowed only customers: "Customers" stays closed.
-      await putSetting(ana, `${ws(workspaceId)}/agents/${kai.id}/databases/${conn.id}`, {
+      await putSetting(ana, `${ws(workspaceId)}/agents/${lia.id}/databases/${conn.id}`, {
         level: "read",
         policy: { tables: ["customers"], maskedColumns: [] },
       });
-      expect(await ask(kai, 'select * from "Customers"')).toContain(
+      expect(await ask(lia, 'select * from "Customers"')).toContain(
         `public."Customers" is not in this agent's policy`,
       );
-      expect(await ask(kai, "select id from customers order by id")).toBe("2 row(s)\nid\n1\n2");
+      expect(await ask(lia, "select id from customers order by id")).toBe("2 row(s)\nid\n1\n2");
     },
     SERVER_TEST_MS,
   );

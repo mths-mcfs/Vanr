@@ -11,6 +11,7 @@ import { ROUTINE_TIMES_MAX } from "../src/calendar-agenda";
 import { MAX_RANGE_DAYS } from "../src/routes/calendar";
 import type { RunningServer } from "../src/server";
 import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -82,7 +83,7 @@ const remove = (
 
 async function seedAgent(workspaceId: string, owner: Person, handle: string) {
   const id = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId,
     name: handle,

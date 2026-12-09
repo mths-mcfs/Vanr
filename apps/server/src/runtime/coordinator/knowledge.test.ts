@@ -12,7 +12,6 @@ import { call as route } from "../../../test/route-calls";
 import { memberOf, type Person, seedWorkspace } from "../../../test/seed";
 import { racing, seedAgent, toolRun } from "../../../test/tool-run";
 import { wikiApi } from "../../../test/wiki-api";
-import { type AgentRow, lockPrincipal, takePrincipal } from "../../agents";
 import { createDatabase } from "../../bases/write";
 import { openDm } from "../../channels";
 import { HttpError } from "../../http";
@@ -20,8 +19,7 @@ import type { RunningServer } from "../../server";
 import { type ApprovalRequest, planOf, type ToolContext, type ToolDef } from "../tools";
 import { knowledgeTools } from "./knowledge";
 
-const { agents, dbDatabases, dbTables, dbViews, knowledgePages, knowledgeWatchers, sectors, sectorMembers } =
-  schema;
+const { dbDatabases, dbTables, dbViews, knowledgePages, knowledgeWatchers, sectors, sectorMembers } = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -33,16 +31,6 @@ let n = 0;
 const email = (who: string) => `${who}${++n}@knowledge-tools.test`;
 const db = () => server.deps.db;
 const W = (ws: string) => `/api/v1/workspaces/${ws}/wiki`;
-
-async function makePrimary(agent: AgentRow): Promise<AgentRow> {
-  return db().transaction(async (tx) => {
-    await lockPrincipal(tx, agent.workspaceId);
-    await takePrincipal(tx, agent.workspaceId, agent.id);
-    const [row] = await tx.select().from(agents).where(eq(agents.id, agent.id));
-    if (!row) throw new Error("agent gone");
-    return row;
-  });
-}
 
 /** Ana owns the workspace; Beto leads Sales; Carla is in no sector. Lia is the Principal Agent. */
 async function world() {
@@ -58,7 +46,7 @@ async function world() {
     .insert(sectorMembers)
     .values({ workspaceId, sectorId: sales, userId: beto.user.id, role: "lead" });
   const [salesRow] = await db().select().from(sectors).where(eq(sectors.id, sales));
-  const lia = await makePrimary(await seedAgent(server, workspaceId, ana, { channels: [general] }));
+  const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
   const tools = knowledgeTools();
   const session = async (asker: Person) => {
     const dm = await openDm(db(), {

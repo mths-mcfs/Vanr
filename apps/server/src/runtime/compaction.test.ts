@@ -1,11 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { contextWindowOf, DEFAULT_CONTEXT_WINDOW, MODELS } from "@vanr/engine/models/catalog";
 import type { ModelMessage } from "@vanr/engine/models/types";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
+import { reinstatePrincipal, swapPrincipal } from "../../test/principal";
 import { createWorkspace, joinWorkspace } from "../members";
 import { deleteMessage, forgetMessageText, postMessage } from "../messages";
 import type { RunningServer } from "../server";
@@ -680,18 +681,15 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       context: "",
       user: ana.user,
     }));
-    const [ag] = await server.deps.db
-      .insert(schema.agents)
-      .values({
-        id: newId("agt"),
-        workspaceId: workspaceA,
-        name: "Archivist",
-        handle: "archivist",
-        model: "claude-haiku-5-5",
-        ownerUserId: anaId,
-        appearance: { color: "blue", eyes: "dot", adornment: "none" },
-      })
-      .returning();
+    const ag = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId: workspaceA,
+      name: "Archivist",
+      handle: "archivist",
+      model: "claude-haiku-5-5",
+      ownerUserId: anaId,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
     if (!ag) throw new Error("missing agent");
     agentA = ag;
     const [cA, cB, cSrc] = await server.deps.db
@@ -715,6 +713,8 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
   }, SERVER_TEST_MS);
 
   afterAll(() => server.stop(), SERVER_TEST_MS);
+  // A test that makes its own agent the workspace's Principal archives Archivist; the next one gets it back.
+  beforeEach(() => reinstatePrincipal(server.deps.db, agentA.id));
 
   const ctxFor = (opts: {
     workspaceId?: string;
@@ -737,7 +737,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     sourceChannelId: opts.sourceChannelId ?? null,
     signal: new AbortController().signal,
     risk: new RiskTracker(),
-    delegate: async () => "",
     requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
     settleApproval: async () => {},
     recordDecision: async () => {},
@@ -1971,30 +1970,15 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!chan) throw new Error("missing tool-scope-recall channel");
 
-    const [agentOwner, agentOther] = await server.deps.db
-      .insert(schema.agents)
-      .values([
-        {
-          id: newId("agt"),
-          workspaceId: workspaceA,
-          name: "MailAgent",
-          handle: "mail-agent",
-          model: "claude-haiku-5-5",
-          ownerUserId: anaId,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        },
-        {
-          id: newId("agt"),
-          workspaceId: workspaceA,
-          name: "PeerAgent",
-          handle: "peer-agent",
-          model: "claude-haiku-5-5",
-          ownerUserId: anaId,
-          appearance: { color: "green", eyes: "dot", adornment: "none" },
-        },
-      ])
-      .returning();
-    if (!agentOwner || !agentOther) throw new Error("missing agents");
+    const agentOwner = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId: workspaceA,
+      name: "MailAgent",
+      handle: "mail-agent",
+      model: "claude-haiku-5-5",
+      ownerUserId: anaId,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
 
     const defaultMailPolicy: schema.MailPolicyRow = {
       folders: [],
@@ -2155,7 +2139,8 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // 1. Authorized owner agent in a later run sees all of its granted tool results and gets toolScopes back.
+    // 1. In a later run the agent sees the tool results it still reaches and gets their toolScopes back. It is the
+    //    Principal Agent, which holds no mailbox (S8): the mail result stays omitted even with the mailbox row.
     const ownerRecall = await runTool(
       ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2163,31 +2148,12 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       {},
     );
     expect(ownerRecall.content).toContain("Public question in shared thread.");
-    expect(ownerRecall.content).toContain(execMailExcerpt);
+    expect(ownerRecall.content).not.toContain(execMailExcerpt);
+    expect(ownerRecall.content).not.toContain(internalSummary);
+    expect(ownerRecall.content).toContain("omitted (tool access restricted)");
     expect(ownerRecall.content).toContain(wikiExcerpt);
-    expect(ownerRecall.content).toContain(internalSummary);
-    expect(ownerRecall.toolScopes).toContainEqual(execScope);
+    expect(ownerRecall.toolScopes).not.toContainEqual(execScope);
     expect(ownerRecall.toolScopes).toContainEqual(wikiScope);
-
-    // 2. Peer agent in the SAME shared thread sees ONLY the public channel message (zero cross-agent leakage),
-    //    even if peer agent is also given access to the same mailbox!
-    await server.deps.db.insert(schema.agentMailboxes).values({
-      agentId: agentOther.id,
-      accountId: execMail.id,
-      workspaceId: workspaceA,
-      level: "read",
-      policy: defaultMailPolicy,
-    });
-    const peerRecall = await runTool(
-      ctxFor({ agent: agentOther, channel: chan, threadId: "thr_scope", runId: newId("run") }),
-      [recallCompactedHistory],
-      "recall_compacted_history",
-      {},
-    );
-    expect(peerRecall.content).toContain("Public question in shared thread.");
-    expect(peerRecall.content).not.toContain(execMailExcerpt);
-    expect(peerRecall.content).not.toContain(wikiExcerpt);
-    expect(peerRecall.content).not.toContain(internalSummary);
 
     // 3. Re-compact the authorized ownerRecall output into a second archive (multi-pass recall re-compaction),
     //    preserving toolScopes across both pruning and omission!
@@ -2233,7 +2199,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(reCompacted.compacted).toBe(true);
     // Survives pruning into the placeholder block as well!
     const prunedRecBlock = reCompacted.entries[2]?.message.content[0] as Record<string, unknown> | undefined;
-    expect(prunedRecBlock?.toolScopes).toContainEqual(execScope);
+    expect(prunedRecBlock?.toolScopes).toContainEqual(wikiScope);
 
     await archiveCompactedSpan(
       server.deps.db,
@@ -2250,35 +2216,15 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // 4. Revoke exec@acme-example.test from agentOwner (while keeping ops@acme-example.test active):
-    //    both Archive #1 AND multi-pass Archive #2 now omit execMailExcerpt, while wikiExcerpt stays visible!
-    await server.deps.db
-      .delete(schema.agentMailboxes)
-      .where(
-        and(
-          eq(schema.agentMailboxes.agentId, agentOwner.id),
-          eq(schema.agentMailboxes.accountId, execMail.id),
-        ),
-      );
-    const afterMailboxRevoke = await runTool(
-      ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope", runId: newId("run") }),
-      [recallCompactedHistory],
-      "recall_compacted_history",
-      {},
-    );
-    expect(afterMailboxRevoke.content).not.toContain(execMailExcerpt);
-    expect(afterMailboxRevoke.content).not.toContain(internalSummary);
-    expect(afterMailboxRevoke.content).toContain("omitted (tool access restricted)");
-    expect(afterMailboxRevoke.content).toContain(wikiExcerpt);
-
-    const pass2AfterRevoke = await runTool(
+    // 4. The multi-pass Archive #2 carries no mail either.
+    const pass2 = await runTool(
       ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope_pass2", runId: newId("run") }),
       [recallCompactedHistory],
       "recall_compacted_history",
       {},
     );
-    expect(pass2AfterRevoke.content).not.toContain(execMailExcerpt);
-    expect(pass2AfterRevoke.content).toContain("omitted (tool access restricted)");
+    expect(pass2.content).not.toContain(execMailExcerpt);
+    expect(pass2.content).toContain(wikiExcerpt);
 
     // 5. Revoke open_wiki_page grant -> wikiExcerpt is now omitted too!
     await server.deps.db.insert(schema.agentGrants).values({
@@ -2563,18 +2509,15 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!chan) throw new Error("missing r2-f1-scopes channel");
 
-    const [agent] = await server.deps.db
-      .insert(schema.agents)
-      .values({
-        id: newId("agt"),
-        workspaceId: workspaceA,
-        name: "BriefAgent",
-        handle: "brief-agent",
-        model: "claude-haiku-5-5",
-        ownerUserId: anaId,
-        appearance: { color: "blue", eyes: "dot", adornment: "none" },
-      })
-      .returning();
+    const agent = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId: workspaceA,
+      name: "BriefAgent",
+      handle: "brief-agent",
+      model: "claude-haiku-5-5",
+      ownerUserId: anaId,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
     if (!agent) throw new Error("missing agent");
 
     const policy: schema.MailPolicyRow = {
@@ -2682,36 +2625,18 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // While board@acme-example.test is granted, the same agent can recall all three frames.
-    const beforeRevoke = await runTool(
+    // The agent is the Principal Agent, which holds no mailbox (S8), so board@acme-example.test doesn't count:
+    // ALL three board-derived text frames are omitted, while the independent open_wiki_page call stays readable!
+    const recalled = await runTool(
       ctxFor({ agent, channel: chan, threadId: "thr_private_frames", runId: newId("run") }),
       [recallCompactedHistory],
       "recall_compacted_history",
       {},
     );
-    expect(beforeRevoke.content).toContain(pauseNote);
-    expect(beforeRevoke.content).toContain(privateTurnNote);
-    expect(beforeRevoke.content).toContain(commentaryNote);
-    expect(beforeRevoke.content).toContain("open_wiki_page");
-    expect(beforeRevoke.toolScopes).toContainEqual(boardScope);
-
-    // Revoke board@acme-example.test (keeping team@acme-example.test + wiki:read active):
-    // ALL three board-derived text frames MUST be omitted, while the independent open_wiki_page call stays readable!
-    await server.deps.db
-      .delete(schema.agentMailboxes)
-      .where(
-        and(eq(schema.agentMailboxes.agentId, agent.id), eq(schema.agentMailboxes.accountId, boardMail.id)),
-      );
-    const afterRevoke = await runTool(
-      ctxFor({ agent, channel: chan, threadId: "thr_private_frames", runId: newId("run") }),
-      [recallCompactedHistory],
-      "recall_compacted_history",
-      {},
-    );
-    expect(afterRevoke.content).not.toContain(pauseNote);
-    expect(afterRevoke.content).not.toContain(privateTurnNote);
-    expect(afterRevoke.content).not.toContain(commentaryNote);
-    expect(afterRevoke.content).toContain("open_wiki_page");
+    expect(recalled.content).not.toContain(pauseNote);
+    expect(recalled.content).not.toContain(privateTurnNote);
+    expect(recalled.content).not.toContain(commentaryNote);
+    expect(recalled.content).toContain("open_wiki_page");
 
     // Archive 2: legacy cross-run archive whose `runs` row STILL exists for the SAME agent, containing:
     // (a) an orphan tool_result with NO paired tool_use / toolName, and
@@ -3159,18 +3084,15 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!chan) throw new Error("missing r3-f1-tooluse-args channel");
 
-    const [agent] = await server.deps.db
-      .insert(schema.agents)
-      .values({
-        id: newId("agt"),
-        workspaceId: workspaceA,
-        name: "ArgsAgent",
-        handle: "args-agent",
-        model: "claude-haiku-5-5",
-        ownerUserId: anaId,
-        appearance: { color: "blue", eyes: "dot", adornment: "none" },
-      })
-      .returning();
+    const agent = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId: workspaceA,
+      name: "ArgsAgent",
+      handle: "args-agent",
+      model: "claude-haiku-5-5",
+      ownerUserId: anaId,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
     if (!agent) throw new Error("missing agent");
 
     const policy: schema.MailPolicyRow = {
@@ -3257,34 +3179,17 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // While legal@acme-example.test is still granted, arguments are serialized AND inherited legalScope is carried!
-    const whileGranted = await runTool(
-      ctxFor({ agent, channel: chan, threadId: "thr_r3_args", runId: newId("run") }),
-      [recallCompactedHistory],
-      "recall_compacted_history",
-      {},
-    );
-    expect(whileGranted.content).toContain(copiedMailArg);
-    expect(whileGranted.toolScopes).toContainEqual(legalScope);
-    expect(whileGranted.toolScopes).toContainEqual(wikiScope);
-
-    // Revoke legal@acme-example.test (keeping wiki:read / open_wiki_page granted!):
+    // The agent is the Principal Agent, which holds no mailbox (S8), so legal@acme-example.test doesn't count:
     // `tool_use.input` MUST NOT leak copiedMailArg!
-    await server.deps.db
-      .delete(schema.agentMailboxes)
-      .where(
-        and(eq(schema.agentMailboxes.agentId, agent.id), eq(schema.agentMailboxes.accountId, privMail.id)),
-      );
-
-    const afterRevoke = await runTool(
+    const recalled = await runTool(
       ctxFor({ agent, channel: chan, threadId: "thr_r3_args", runId: newId("run") }),
       [recallCompactedHistory],
       "recall_compacted_history",
       {},
     );
-    expect(afterRevoke.content).not.toContain(copiedMailArg);
-    expect(afterRevoke.content).toContain("open_wiki_page");
-    expect(afterRevoke.content).toContain("arguments omitted (inherited tool access restricted)");
+    expect(recalled.content).not.toContain(copiedMailArg);
+    expect(recalled.content).toContain("open_wiki_page");
+    expect(recalled.content).toContain("arguments omitted (inherited tool access restricted)");
   });
 
   test("Round 3 Finding 2: propagates requesterScoped onto later private assistant/pause/tool frames in separate spans", async () => {

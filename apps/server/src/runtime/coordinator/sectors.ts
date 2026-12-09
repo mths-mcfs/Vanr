@@ -340,7 +340,6 @@ export const listSectorGrants = () =>
 // ---- manage_sector_grant ----
 
 const GRANT_KINDS = [
-  "agent",
   "connection",
   "credential",
   "data_source",

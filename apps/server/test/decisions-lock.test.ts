@@ -29,11 +29,12 @@ import {
   settleApprovalItem,
 } from "../src/decisions/service";
 import { conflict, HttpError } from "../src/http";
-import { changeRole, joinWorkspace } from "../src/members";
+import { removeMember } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { swapPrincipal } from "./principal";
 import { memberOf, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -168,10 +169,10 @@ const settled = (side: string, p: Promise<unknown>) =>
   );
 
 /** A pending approval of an agent `me` owns, with its queue item. */
-async function approvalOf(server: RunningServer, me: WorkspaceMember) {
+async function approvalOf(server: RunningServer, me: WorkspaceMember, requesterUserId = me.userId) {
   const { db } = server.deps;
   const agentId = newId("agt");
-  await db.insert(schema.agents).values({
+  await swapPrincipal(db, {
     id: agentId,
     workspaceId: me.workspaceId,
     name: "Lia",
@@ -186,6 +187,8 @@ async function approvalOf(server: RunningServer, me: WorkspaceMember) {
       id: newId("apr"),
       workspaceId: me.workspaceId,
       agentId,
+      // The agent is the Principal: the person who asked decides its approval.
+      requesterUserId,
       tool: "mail_send",
       scope: "mail",
       title: "Send",
@@ -285,76 +288,35 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
     });
   }, 60_000);
 
-  test("forced: an approval's decision waits on the agent's row lock, so an owner change committed first refuses the old owner", async () => {
-    await withServer("dec_owner", async (server, admin, { me }) => {
-      const bia = await memberOf(server, me.workspaceId, "Bia", "bia@dec-owner.test");
-      const { approval, item } = await approvalOf(server, me);
-      const { ports } = recordingPorts();
-      // A holds right after giving the agent to Bia. With the lock B waits for A, then reads Bia as the owner
-      // and refuses Ana; without it, B reads Ana from before A and approves.
-      const run = await forcedPair(
-        admin,
-        "decision-owner",
-        "update",
-        (side, hooks) => {
-          const db = instrumented(server.deps.db, hooks);
-          if (side === "B")
-            return settled(side, resolveDecision({ ...server.deps, db }, ports, me, item.id, approve));
-          const move = db.transaction(async (tx) => {
-            await tx
-              .update(schema.agents)
-              .set({ ownerUserId: bia.user.id })
-              .where(eq(schema.agents.id, approval.agentId));
-          });
-          return move.then(() => "A:moved");
-        },
-        { match: '"agents"', bKind: "select", bMatch: '"agents"' },
-      );
-      expect(run.aPids[0]).not.toBe(run.bPids[0]);
-      const [row] = await server.deps.db
-        .select()
-        .from(schema.approvals)
-        .where(eq(schema.approvals.id, approval.id));
-      const got = { results: [run.a, run.b], approval: String(row?.status) };
-      const want = { results: ["A:moved", "B:403"], approval: "pending" };
-      outcome("decision-owner", got, want);
-      expect(got).toEqual(want);
-    });
-  }, 60_000);
-
-  test("forced: an approval's decision waits on the workspace's row lock, so a demotion committed first refuses the old admin", async () => {
-    await withServer("dec_role", async (server, admin, { me }) => {
-      // The agent's owner left: only a member with manage_agents decides for it.
-      const gone = await signedIn(server, "Zed", "zed@dec-role.test");
-      const dani = await memberOf(server, me.workspaceId, "Dani", "dani@dec-role.test", "admin");
-      const daniMember: WorkspaceMember = {
+  test("forced: a Principal's decision waits on the workspace's row lock, so a requester removed first can't approve", async () => {
+    await withServer("dec_requester", async (server, admin, { me }) => {
+      // The Principal Agent's approval is its requester's to decide (S3); Bia asked, and is removed as she decides.
+      const bia = await memberOf(server, me.workspaceId, "Bia", "bia@dec-requester.test");
+      const biaMember: WorkspaceMember = {
         workspaceId: me.workspaceId,
-        userId: dani.user.id,
-        role: "admin",
-        handle: "dani",
+        userId: bia.user.id,
+        role: "member",
+        handle: "bia",
       };
-      const { approval, item } = await approvalOf(server, { ...me, userId: gone.user.id });
+      const { approval, item } = await approvalOf(server, me, bia.user.id);
       const { ports } = recordingPorts();
-      // A holds right after locking the workspace to demote Dani. With the lock B waits for A, then reads Dani as
-      // a member and refuses her; without it, B reads her admin role from before A and approves.
+      // A holds right after locking the workspace to remove Bia. With the lock B waits for A, then finds Bia no
+      // longer a member and refuses her; without it, B reads her membership from before A and approves.
       const run = await forcedPair(
         admin,
-        "decision-role",
+        "decision-requester",
         "select",
         (side, hooks) => {
           const db = instrumented(server.deps.db, hooks);
           if (side === "B")
-            return settled(
-              side,
-              resolveDecision({ ...server.deps, db }, ports, daniMember, item.id, approve),
-            );
+            return settled(side, resolveDecision({ ...server.deps, db }, ports, biaMember, item.id, approve));
           const input = {
             workspaceId: me.workspaceId,
             actorId: me.userId,
-            target: dani.user.id,
-            role: "member" as const,
+            target: bia.user.id,
+            at: new Date(),
           };
-          return changeRole(db, input).then(() => "A:demoted");
+          return removeMember(db, input).then(() => "A:removed");
         },
         { match: '"workspaces"' },
       );
@@ -364,56 +326,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
         .from(schema.approvals)
         .where(eq(schema.approvals.id, approval.id));
       const got = { results: [run.a, run.b], approval: String(row?.status) };
-      const want = { results: ["A:demoted", "B:403"], approval: "pending" };
-      outcome("decision-role", got, want);
-      expect(got).toEqual(want);
-    });
-  }, 60_000);
-
-  test("forced: an approval's decision waits on the workspace's row lock, so the owner rejoining first refuses the fallback admin", async () => {
-    await withServer("dec_rejoin", async (server, admin, { me }) => {
-      // The agent's owner left, so the admin Dani decides for it until Zed comes back.
-      const zed = await signedIn(server, "Zed", "zed@dec-rejoin.test");
-      const dani = await memberOf(server, me.workspaceId, "Dani", "dani@dec-rejoin.test", "admin");
-      const daniMember: WorkspaceMember = {
-        workspaceId: me.workspaceId,
-        userId: dani.user.id,
-        role: "admin",
-        handle: "dani",
-      };
-      const { approval, item } = await approvalOf(server, { ...me, userId: zed.user.id });
-      const { ports } = recordingPorts();
-      // A holds right after locking the workspace to admit Zed. With the lock B waits for A, then reads Zed as a
-      // member and refuses Dani; without it, B reads the members from before A and approves.
-      const run = await forcedPair(
-        admin,
-        "decision-rejoin",
-        "select",
-        (side, hooks) => {
-          const db = instrumented(server.deps.db, hooks);
-          if (side === "B")
-            return settled(
-              side,
-              resolveDecision({ ...server.deps, db }, ports, daniMember, item.id, approve),
-            );
-          const input = {
-            workspaceId: me.workspaceId,
-            userId: zed.user.id,
-            name: "Zed",
-            role: "member" as const,
-          };
-          return joinWorkspace(db, input).then(() => "A:joined");
-        },
-        { match: '"workspaces"' },
-      );
-      expect(run.aPids[0]).not.toBe(run.bPids[0]);
-      const [row] = await server.deps.db
-        .select()
-        .from(schema.approvals)
-        .where(eq(schema.approvals.id, approval.id));
-      const got = { results: [run.a, run.b], approval: String(row?.status) };
-      const want = { results: ["A:joined", "B:403"], approval: "pending" };
-      outcome("decision-rejoin", got, want);
+      const want = { results: ["A:removed", "B:403"], approval: "pending" };
+      outcome("decision-requester", got, want);
       expect(got).toEqual(want);
     });
   }, 60_000);

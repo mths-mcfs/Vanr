@@ -108,25 +108,29 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("a cap with an atomic reservation
   );
 
   test(
-    "6 agents at once in the same channel: the channel's cap holds, the spend doesn't pass it",
+    "6 conversations at once in the same channel: the channel's cap holds, the spend doesn't pass it",
     async () => {
+      // One workspace keeps one active agent: the six runs at once are its own, one per thread, under the channel's cap.
       const ana = await signedIn(server, "Ana", "ana@channel-cap.test");
       const { workspaceId, general } = await seedWorkspace(server, ana, "Channel");
-      const crew = [];
-      for (let i = 0; i < 6; i++) {
-        const agent = await seedAgent(server, workspaceId, ana, `ag${i}`, [general]);
-        await server.deps.db.update(agents).set({ budgetPerMonthUsd: 100 }).where(eq(agents.id, agent.id));
-        crew.push(agent);
-      }
-      const [lead] = crew;
-      if (!lead) throw new Error("no agent");
+      const lead = await seedAgent(server, workspaceId, ana, "ag0", [general]);
+      await server.deps.db.update(agents).set({ budgetPerMonthUsd: 100 }).where(eq(agents.id, lead.id));
       const first = await measure(workspaceId, general, ana, lead.handle);
       const limit = first.spent + first.estimate * 2.5;
       await server.deps.db.update(channels).set({ budgetPerMonthUsd: limit }).where(eq(channels.id, general));
 
+      const roots = await Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          call(ana, "POST", first.path, { body: `request ${i}`, clientId: `cr${i}` }),
+        ),
+      );
       await Promise.all(
-        crew.map((a, i) =>
-          call(ana, "POST", first.path, { body: `@${a.handle} answer [[slow:400]]`, clientId: `c${i}` }),
+        roots.map((root, i) =>
+          call(ana, "POST", first.path, {
+            body: `@${lead.handle} answer [[slow:400]]`,
+            clientId: `c${i}`,
+            threadId: root.body.id,
+          }),
         ),
       );
       await settle(server);

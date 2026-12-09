@@ -63,7 +63,7 @@ describe("approvals asked by a run", () => {
       const anaWs = await TestSocket.open(ana.browser, workspaceId);
       const betoWs = await TestSocket.open(beto.browser, workspaceId);
       await betoWs.subscribe(general);
-      expect((await post(beto, general, postToSales(lia.handle), "a1")).status).toBe(201);
+      expect((await post(ana, general, postToSales(lia.handle), "a1")).status).toBe(201);
 
       // The channel gets the card (not decidable); Ana, the owner, gets her own version through the user scope.
       const inChannel = ev(await betoWs.event("approval.requested")).approval as Record<string, unknown>;
@@ -129,9 +129,9 @@ describe("approvals asked by a run", () => {
   test(
     "a rejection with a reason becomes the tool's error; the agent goes on and answers",
     async () => {
-      const { workspaceId, w, general, sales, ana, beto, lia, post, messagesIn } = await team();
+      const { workspaceId, w, general, sales, ana, lia, post, messagesIn } = await team();
       const anaWs = await TestSocket.open(ana.browser, workspaceId);
-      await post(beto, general, postToSales(lia.handle), "r1");
+      await post(ana, general, postToSales(lia.handle), "r1");
       const id = String((ev(await anaWs.event("approval.requested")).approval as { id: string }).id);
       const rejected = (await call(ana, "POST", `${w}/approvals/${id}/reject`, { reason: "not now" })).body;
       expect(rejected).toMatchObject({ status: "rejected", reason: "not now" });
@@ -148,9 +148,9 @@ describe("approvals asked by a run", () => {
   test(
     "no decision in 24 h expires it; stopping the run cancels it; the list filters by state",
     async () => {
-      const { workspaceId, w, general, ana, beto, lia, post, messagesIn } = await team();
+      const { workspaceId, w, general, ana, lia, post, messagesIn } = await team();
       const anaWs = await TestSocket.open(ana.browser, workspaceId);
-      await post(beto, general, postToSales(lia.handle), "e1");
+      await post(ana, general, postToSales(lia.handle), "e1");
       const first = String((ev(await anaWs.event("approval.requested")).approval as { id: string }).id);
       skew += 25 * HOUR;
       try {
@@ -162,7 +162,7 @@ describe("approvals asked by a run", () => {
       expect((await call(ana, "GET", `${w}/approvals/${first}`)).body.status).toBe("expired");
       expect((await messagesIn(ana, general)).at(-1)?.body).toContain("nobody decided within 24 hours");
 
-      await post(beto, general, postToSales(lia.handle), "e2");
+      await post(ana, general, postToSales(lia.handle), "e2");
       const second = ev(await anaWs.event("approval.requested")).approval as { id: string; runId: string };
       expect((await call(ana, "POST", `${w}/runs/${second.runId}/cancel`)).status).toBe(204);
       await settle(server);
@@ -258,10 +258,10 @@ describe("a card that can't be posted", () => {
   test(
     "an approval or a question whose card fails leaves no wait behind; the run fails",
     async () => {
-      const { general, beto, lia, post } = await team();
+      const { general, ana, beto, lia, post } = await team();
       const before = waits();
       await cardsFail(async () => {
-        await post(beto, general, postToSales(lia.handle), "cf1");
+        await post(ana, general, postToSales(lia.handle), "cf1");
         await post(
           beto,
           general,

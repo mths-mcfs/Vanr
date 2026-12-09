@@ -6,7 +6,6 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import { lockPrincipal, takePrincipal } from "../src/agents";
 import { channelInWorkspace } from "../src/channels";
 import { agentConnections, grantsOf, replaceGrants } from "../src/integrations/access";
 import { deliverAgentMail } from "../src/integrations/agent-mail-inbox";
@@ -123,7 +122,7 @@ describe("the Principal Agent's review gaps", () => {
   );
 
   test(
-    "R5, R6: once an agent becomes the Principal, its queued email fails; its access saves and its identity revoke still work",
+    "R5, R6: the Principal Agent's queued email fails; its access saves and its identity revoke still work",
     async () => {
       const w = await world();
       const lia = await seedAgent(server, w.workspaceId, w.ana, { name: "Lia" });
@@ -137,10 +136,6 @@ describe("the Principal Agent's review gaps", () => {
         agentId: lia.id,
       });
       await replaceGrants(server.deps.db, w.workspaceId, lia.id, [{ connectionId: "", scope: "*" }]);
-      await server.deps.db.transaction(async (tx) => {
-        await lockPrincipal(tx, w.workspaceId);
-        await takePrincipal(tx, w.workspaceId, lia.id);
-      });
       const item = { inboxId: "inb_x" } as AgentMailItem;
       await expect(
         deliverAgentMail(server.deps, { workspaceId: w.workspaceId, agentId: lia.id }, item),

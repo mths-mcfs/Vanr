@@ -231,7 +231,6 @@ export function registerSectors(app: Hono<AppEnv>) {
       z
         .object({
           resourceKind: z.enum([
-            "agent",
             "connection",
             "credential",
             "data_source",

@@ -28,6 +28,7 @@ import {
   TestSocket,
   waitFor,
 } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -72,7 +73,7 @@ const notices = async (who: Person, workspaceId: string) =>
 
 async function seedAgent(workspaceId: string, owner: Person, handle: string) {
   const id = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId,
     name: handle,
@@ -735,11 +736,10 @@ describe("asking an agent", () => {
   );
 
   test(
-    "asked work: a message mid-run, the request asked again of another agent and a server that fell",
+    "asked work: a message mid-run and a server that fell",
     async () => {
       const { workspaceId, ana } = await team();
       const lia = await seedAgent(workspaceId, ana, `lia${n}`);
-      const leo = await seedAgent(workspaceId, ana, `leo${n}`);
       const workOf = async (number: number) => (await issueOf(ana, workspaceId, number)).work;
       const ask = (id: string, agentId: string) =>
         ok<Issue>(call(ana, workspaceId, "POST", `/issues/${id}/ask-agent`, { agentId }));
@@ -761,23 +761,6 @@ describe("asking an agent", () => {
       );
       await settle(server);
       expect(await workOf(a.number)).toMatchObject({ state: "idle", reason: null });
-
-      // Asked again of Leo while Lia still runs: the end of Lia's run doesn't close Leo's work.
-      const b = await ok<Issue>(
-        call(ana, workspaceId, "POST", "/issues", { title: "[[slow:400]] Check the prices" }),
-        201,
-      );
-      await ask(b.id, lia);
-      await running(workspaceId, ana, lia);
-      await ok(
-        call(ana, workspaceId, "PATCH", `/issues/${b.id}`, { title: "[[slow:600]] Check the prices" }),
-      );
-      await ask(b.id, leo);
-      await waitFor(async () => !server.deps.runtime.isBusy(lia));
-      expect(await workOf(b.number)).toMatchObject({ state: "working" });
-      await settle(server);
-      const [leoRun] = await server.deps.db.select().from(schema.runs).where(eq(schema.runs.agentId, leo));
-      expect(await workOf(b.number)).toEqual({ state: "idle", reason: null, runId: leoRun?.id ?? "" });
 
       // The server comes back with the run in the middle: the issue is blocked, not working forever.
       const c = await ok<Issue>(
@@ -882,7 +865,7 @@ describe("asking an agent", () => {
         const ana = await signedIn(own, "Ana", email("ana"));
         const { workspaceId } = await seedWorkspace(own, ana, "Board");
         const lia = newId("agt");
-        await own.deps.db.insert(schema.agents).values({
+        await swapPrincipal(own.deps.db, {
           id: lia,
           workspaceId,
           name: "Lia",
@@ -926,7 +909,7 @@ describe("asking an agent", () => {
         const ana = await signedIn(own, "Ana", email("ana"));
         const { workspaceId } = await seedWorkspace(own, ana, "Board");
         const lia = newId("agt");
-        await own.deps.db.insert(schema.agents).values({
+        await swapPrincipal(own.deps.db, {
           id: lia,
           workspaceId,
           name: "Lia",
@@ -962,7 +945,7 @@ describe("asking an agent", () => {
         const ana = await signedIn(own, "Ana", email("ana"));
         const { workspaceId } = await seedWorkspace(own, ana, "Board");
         const lia = newId("agt");
-        await own.deps.db.insert(schema.agents).values({
+        await swapPrincipal(own.deps.db, {
           id: lia,
           workspaceId,
           name: "Lia",

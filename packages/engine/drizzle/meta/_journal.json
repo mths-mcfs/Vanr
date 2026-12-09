@@ -148,6 +148,13 @@
       "when": 1796754517099,
       "tag": "0020_principal_sectors_core",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796800824755,
+      "tag": "0021_singleton_principal_cutover",
+      "breakpoints": true
     }
   ]
 }

@@ -56,7 +56,6 @@ const {
   instructionVersions,
   members,
   processes,
-  sectorGrants,
   sectorMembers,
   sectors,
   workspaces,
@@ -747,6 +746,11 @@ interface VersionMeta {
   author: Author;
   reason?: string;
   approvedByUserId?: string | null;
+  /**
+   * The person an agent's precedent write stands on (S7): checked as the writer, never recorded as an approval.
+   * Without it, an agent's change stands on `approvedByUserId`.
+   */
+  requesterUserId?: string | null;
   restoredFromSeq?: number | null;
 }
 
@@ -1006,10 +1010,14 @@ export async function changeMemory(
           (candidateStore.scope === "sector" || candidateStore.scope === "process") &&
           meta.author.type !== "system"
         )
-          await requirePrecedentWriter(tx, candidateStore.workspaceId, candidateStore.sectorId, {
-            type: meta.author.type,
-            id: meta.author.id,
-          });
+          await requirePrecedentWriter(
+            tx,
+            candidateStore.workspaceId,
+            candidateStore.sectorId,
+            { type: meta.author.type, id: meta.author.id },
+            // An agent's change stands on the person who asked for it, or else on the one who approved it.
+            meta.requesterUserId ?? meta.approvedByUserId ?? null,
+          );
         await lockStore(tx, candidateStore);
         lockedStore = candidateStore;
       }
@@ -1493,50 +1501,22 @@ const precedentWriterOnly = () =>
   new HttpError(
     403,
     "memory.precedent_writer",
-    "Only the sector's lead, an admin or an agent granted write on the sector can write its precedents",
+    "Only the sector's lead or an admin, or an agent asked by one of them, can write its precedents",
   );
 
 /**
  * Whether `actor` may write the sector's precedents, read in `tx` with the rows locked (FOR SHARE) so a demotion,
- * revoke or archive waits for the write: a person who is a workspace admin or the sector's lead; an active agent
- * of the workspace with a live `write` grant on the sector.
+ * removal or archive waits for the write: a person who is a workspace admin or the sector's lead; an active agent of
+ * the workspace only for the person who asked it (`requesterUserId`), with that person's authority. An agent with
+ * no requester (a routine, a run nobody asked for) writes none.
  */
 async function requirePrecedentWriter(
   tx: Db | Tx,
   workspaceId: string,
   sectorId: string,
   actor: ActorRef,
+  requesterUserId: string | null,
 ): Promise<void> {
-  if (actor.type === "person") {
-    // Lock the workspace row before `members` in the same order as `members.ts#lockedRoles` (`workspaces -> members`):
-    // inserting `memory_versions` takes a FK KEY SHARE on `workspaces`, so taking `members` first deadlocks with
-    // role changes and removals; `no key update` keeps a stream of writes from starving `for("update")`.
-    await tx
-      .select({ id: workspaces.id })
-      .from(workspaces)
-      .where(eq(workspaces.id, workspaceId))
-      .for("no key update");
-    const [member] = await tx
-      .select({ role: members.role })
-      .from(members)
-      .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, actor.id)))
-      .for("share");
-    if (!member) throw forbidden("You are not a member of this workspace any more");
-    if (can(member.role, MANAGE_PRECEDENTS)) return;
-    const [lead] = await tx
-      .select({ role: sectorMembers.role })
-      .from(sectorMembers)
-      .where(
-        and(
-          eq(sectorMembers.workspaceId, workspaceId),
-          eq(sectorMembers.sectorId, sectorId),
-          eq(sectorMembers.userId, actor.id),
-        ),
-      )
-      .for("share");
-    if (lead?.role !== "lead") throw precedentWriterOnly();
-    return;
-  }
   if (actor.type === "agent") {
     const [agent] = await tx
       .select({ archivedAt: agents.archivedAt })
@@ -1545,24 +1525,46 @@ async function requirePrecedentWriter(
       .for("share");
     if (!agent) throw precedentWriterOnly();
     if (agent.archivedAt) throw conflict("agent.archived", "This agent was archived");
-    const [grant] = await tx
-      .select({ id: sectorGrants.id })
-      .from(sectorGrants)
-      .where(
-        and(
-          eq(sectorGrants.workspaceId, workspaceId),
-          eq(sectorGrants.sectorId, sectorId),
-          eq(sectorGrants.resourceKind, "agent"),
-          eq(sectorGrants.resourceId, actor.id),
-          eq(sectorGrants.mode, "write"),
-          isNull(sectorGrants.revokedAt),
-        ),
-      )
-      .for("share");
-    if (!grant) throw precedentWriterOnly();
-    return;
+    if (requesterUserId === null) throw precedentWriterOnly();
+    return requirePersonPrecedentWriter(tx, workspaceId, sectorId, requesterUserId);
   }
+  if (actor.type === "person") return requirePersonPrecedentWriter(tx, workspaceId, sectorId, actor.id);
   throw precedentWriterOnly();
+}
+
+async function requirePersonPrecedentWriter(
+  tx: Db | Tx,
+  workspaceId: string,
+  sectorId: string,
+  userId: string,
+): Promise<void> {
+  // Lock the workspace row before `members` in the same order as `members.ts#lockedRoles` (`workspaces -> members`):
+  // inserting `memory_versions` takes a FK KEY SHARE on `workspaces`, so taking `members` first deadlocks with
+  // role changes and removals; `no key update` keeps a stream of writes from starving `for("update")`.
+  await tx
+    .select({ id: workspaces.id })
+    .from(workspaces)
+    .where(eq(workspaces.id, workspaceId))
+    .for("no key update");
+  const [member] = await tx
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, userId)))
+    .for("share");
+  if (!member) throw forbidden("You are not a member of this workspace any more");
+  if (can(member.role, MANAGE_PRECEDENTS)) return;
+  const [lead] = await tx
+    .select({ role: sectorMembers.role })
+    .from(sectorMembers)
+    .where(
+      and(
+        eq(sectorMembers.workspaceId, workspaceId),
+        eq(sectorMembers.sectorId, sectorId),
+        eq(sectorMembers.userId, userId),
+      ),
+    )
+    .for("share");
+  if (lead?.role !== "lead") throw precedentWriterOnly();
 }
 
 const MEMORY_KINDS: readonly MemoryKind[] = ["decision", "fact", "lesson", "preference"];
@@ -1723,7 +1725,13 @@ export function memoryTxWriter(deps: { now: () => Date }): MemoryTxWriterPort<Tx
       const store = precedentStore(input);
       // Owner first (it proves the sector is the workspace's and the process the sector's), then the writer.
       await lockStoreOwner(tx, store);
-      await requirePrecedentWriter(tx, input.workspaceId, input.sectorId, input.actor);
+      await requirePrecedentWriter(
+        tx,
+        input.workspaceId,
+        input.sectorId,
+        input.actor,
+        input.requesterUserId ?? null,
+      );
       const values: NewMemory = {
         workspaceId: input.workspaceId,
         agentId: null,
@@ -1744,7 +1752,11 @@ export function memoryTxWriter(deps: { now: () => Date }): MemoryTxWriterPort<Tx
           at: at.toISOString(),
         },
       };
-      const meta = { author: authorOf(input.actor), reason: "precedent" };
+      const meta = {
+        author: authorOf(input.actor),
+        reason: "precedent",
+        requesterUserId: input.requesterUserId ?? null,
+      };
       const row = input.supersedes
         ? (await supersedeMemory(tx, at, input.supersedes, values, { ...meta, store, endsAt: validFrom }))
             .created

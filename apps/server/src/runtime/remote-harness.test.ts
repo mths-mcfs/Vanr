@@ -9,6 +9,7 @@ import { newId } from "@vanr/engine/ids";
 import type { ModelEvent, ModelMessage, ModelRequest } from "@vanr/engine/models/types";
 import { HARNESS_PROMPT_MAX, opArgs } from "@vanr/engine/runner-protocol";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
+import { swapPrincipal } from "../../test/principal";
 import { seedWorkspace } from "../../test/seed";
 import { RunnerCallError, RunnerHub, type RunnerSocket, type RunnerSocketData } from "../runners/hub";
 import type { RunHarness } from "../runners/plans";
@@ -28,20 +29,17 @@ beforeAll(async () => {
   const ana = await signedIn(server, "Ana", "ana@harness.test");
   userId = ana.user.id;
   ({ workspaceId } = await seedWorkspace(server, ana, "Harness"));
-  const [agent] = await server.deps.db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: "Lia",
-      handle: "lia",
-      role: "support",
-      instructions: "",
-      model: "claude-haiku-5-5",
-      ownerUserId: userId,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
+  const agent = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: "Lia",
+    handle: "lia",
+    role: "support",
+    instructions: "",
+    model: "claude-haiku-5-5",
+    ownerUserId: userId,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   agentId = agent?.id ?? "";
   ws = Bun.serve<RunnerSocketData>({
     port: 0,

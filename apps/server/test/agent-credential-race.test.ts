@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import type { CredentialProvider } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { seedWorkspace } from "./seed";
@@ -41,8 +41,12 @@ async function team() {
     return id;
   };
   const revoke = (credentialId: string) => client.deleteCredential({ workspaceId, credentialId });
-  const create = (handle: string, more: { model?: string; credentialId?: string } = {}) =>
-    client.createAgent({ workspaceId, body: { name: handle, handle, role: "support", ...more } });
+  /** The workspace's one agent, its Principal Agent, set on `more` (Claude's model and no key unless given). */
+  const create = async (name: string, more: { model?: string; credentialId?: string } = {}) => {
+    const { id: agentId } = await client.getPrincipalAgent({ workspaceId });
+    const body = { name, model: more.model ?? "claude-haiku-5-5", credentialId: more.credentialId ?? null };
+    return client.updateAgent({ workspaceId, agentId, body });
+  };
   return { client, workspaceId, key, primary, revoke, create };
 }
 
@@ -99,46 +103,8 @@ const agentRow = async (agentId: string) => {
   const [row] = await server.deps.db.select().from(agents).where(eq(agents.id, agentId));
   return row;
 };
-const byHandle = async (workspaceId: string, handle: string) =>
-  server.deps.db
-    .select()
-    .from(agents)
-    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.handle, handle)));
 
 describe("a key revoked right before the agent's write", () => {
-  test(
-    "creating an agent on that key is refused, and no agent is left on it",
-    async () => {
-      const { workspaceId, key, revoke, create } = await team();
-      const { id } = await key("openai");
-      const ran = revokedFirst(() => revoke(id));
-      expect(await refusal(create("sol", { credentialId: id, model: "gpt-6.2-sol" }))).toEqual([
-        400,
-        "credentialId",
-      ]);
-      expect(ran.yes).toBe(true);
-      expect(await byHandle(workspaceId, "sol")).toEqual([]);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "creating an agent on the primary key's model is refused once it was the provider's last key",
-    async () => {
-      const { workspaceId, primary, revoke, create } = await team();
-      const id = await primary("openai");
-      const ran = revokedFirst(() => revoke(id));
-      expect(await refusal(create("sol", { model: "gpt-6.2-sol" }))).toEqual([400, "model"]);
-      expect(ran.yes).toBe(true);
-      expect(await byHandle(workspaceId, "sol")).toEqual([]);
-      // With no model asked, the default is the provider's that still answers.
-      const again = await primary("openai");
-      revokedFirst(() => revoke(again));
-      expect((await create("luna")).model).toBe("claude-haiku-5-5");
-    },
-    SERVER_TEST_MS,
-  );
-
   test(
     "switching an agent to that key is refused, and the agent stays as it was",
     async () => {
@@ -230,8 +196,8 @@ describe("back to the model, and an installation with no key of its own", () => 
       config.model = { provider: "workspace_only" };
       try {
         const { client, workspaceId, primary, revoke, create } = await team();
-        // Nothing answers yet: a new agent starts on the model it always starts on.
-        expect((await create("bea")).model).toBe("claude-haiku-5-5");
+        // Nothing answers yet: the Principal Agent is on the model it always starts on.
+        expect((await client.getPrincipalAgent({ workspaceId })).model).toBe("claude-haiku-5-5");
         const id = await primary("openai");
         const { id: agentId } = await create("lia", { model: "gpt-6-luna" });
 

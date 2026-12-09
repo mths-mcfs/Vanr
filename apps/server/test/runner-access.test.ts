@@ -22,6 +22,7 @@ import { publishIntervention, publishSecret, waitIntervention } from "../src/run
 import type { RunningServer } from "../src/server";
 import { Browser, body, isEvent, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { wrapQuery } from "./lock-double";
+import { swapPrincipal } from "./principal";
 import { connectProtocolRunner, mintSession, type ProtocolRunner } from "./protocol-runner";
 
 let server: RunningServer;
@@ -81,7 +82,7 @@ async function agent(
   visibilityMode: "everyone" | "owner" = "everyone",
 ) {
   const id = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id,
     workspaceId: t.workspaceId,
     name: handle,
@@ -370,7 +371,7 @@ describe("credentials and connections", () => {
         ).body.error.code,
       ).toBe("runner.not_found");
 
-      // Beto lends his own runner to his agent, not Ana's; Ana (who manages agents) lends either.
+      // Beto lends his own runner to his agent, not Ana's; Ana (who manages agents) lends hers.
       const target = (a: { id: string }) => `${t.ws}/agents/${a.id}/environment/target`;
       expect((await api(t.beto.browser, "PUT", target(max), { runnerId: anas.runnerId })).status).toBe(403);
       expect(
@@ -379,10 +380,7 @@ describe("credentials and connections", () => {
         kind: "runner",
         runnerId: betos.runnerId,
       });
-      expect((await api(t.beto.browser, "PUT", target(t.lia), { runnerId: betos.runnerId })).status).toBe(
-        403,
-      );
-      expect((await api(t.ana.browser, "PUT", target(t.lia), { runnerId: betos.runnerId })).status).toBe(200);
+      expect((await api(t.ana.browser, "PUT", target(max), { runnerId: anas.runnerId })).status).toBe(200);
       // Beto manages his runner (he paired it); Ana does too (she configures the workspace).
       const runners = (await api(t.beto.browser, "GET", `${t.ws}/runners`)).body.runners;
       expect(
@@ -3185,7 +3183,7 @@ describe("stopping the server", () => {
         });
         const socket = await TestSocket.open(ana.browser, workspaceId);
         const agentId = newId("agt");
-        await local.deps.db.insert(schema.agents).values({
+        await swapPrincipal(local.deps.db, {
           id: agentId,
           workspaceId,
           name: "Ivy",

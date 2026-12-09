@@ -124,6 +124,14 @@ const clientOf = (who: Person): Api =>
   }).api;
 
 let n = 0;
+/** The model an agent of each provider's key starts on. */
+const KEY_DEFAULT: Record<CredentialProvider, string> = {
+  anthropic: "claude-haiku-5-5",
+  openai: "gpt-6-luna",
+  google: "gemini-3.8-flash",
+  openrouter: "openai/gpt-6-luna",
+};
+
 async function team() {
   const ana = await signedIn(server, "Ana", `ana${++n}@providers.test`);
   const { workspaceId, general } = await seedWorkspace(server, ana, "Bakery");
@@ -140,11 +148,25 @@ async function team() {
     const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, message.id));
     return run;
   };
-  const support = (handle: string, more: { model?: string; credentialId?: string }) =>
-    client.createAgent({
+  /**
+   * The workspace's one agent, its Principal Agent (@principal), set up as a new agent's form would: its model, or
+   * the key's own default model, or Claude's, and in #general.
+   */
+  const support = async (name: string, more: { model?: string; credentialId?: string }) => {
+    const { id: agentId } = await client.getPrincipalAgent({ workspaceId });
+    const provider = more.credentialId
+      ? (await client.listCredentials({ workspaceId })).find((c) => c.id === more.credentialId)?.provider
+      : undefined;
+    const model = more.model ?? (provider ? KEY_DEFAULT[provider] : "claude-haiku-5-5");
+    const body = { name, model, credentialId: more.credentialId ?? null };
+    const agent = await client.updateAgent({ workspaceId, agentId, body });
+    await client.setAgentChannels({
       workspaceId,
-      body: { name: handle, handle, role: "support", channelIds: [general], ...more },
+      agentId,
+      body: { channels: [{ channelId: general, replyMode: "mention" }] },
     });
+    return agent;
+  };
   return { ana, client, workspaceId, general, key, post, support };
 }
 
@@ -187,19 +209,15 @@ describe("credentials and models", () => {
         keys.set(provider, credential.id);
         expect(credential).toMatchObject({ provider, revokedAt: null });
         expect((await models()).filter((m) => m.provider === provider).map((m) => m.id)).toContain(model);
-        const create = (handle: string, model?: string) =>
-          client.createAgent({
-            workspaceId,
-            body: { name: provider, handle, role: "support", credentialId: credential.id, model },
-          });
-        const agent = await create(`${provider}-a`);
-        expect(agent.model).toBe(fallback);
+        const { id: agentId } = await client.getPrincipalAgent({ workspaceId });
         const update = (body: { model?: string; credentialId?: string | null }) =>
-          client.updateAgent({ workspaceId, agentId: agent.id, body });
+          client.updateAgent({ workspaceId, agentId, body });
+        // The key alone, with the Principal Agent still on Claude: refused.
+        expect(await refusal(update({ credentialId: credential.id }))).toEqual([400, "model"]);
+        expect((await update({ credentialId: credential.id, model: fallback })).model).toBe(fallback);
         expect((await update({ model })).model).toBe(model);
-        // Another provider's model: refused on create, on the edit and when only the key changes.
+        // Another provider's model: refused on the edit and when only the key changes.
         const claude = "claude-haiku-5-5";
-        expect(await refusal(create(`${provider}-b`, claude))).toEqual([400, "model"]);
         expect(await refusal(update({ model: claude }))).toEqual([400, "model"]);
         expect(await refusal(update({ credentialId: null }))).toEqual([400, "model"]);
         expect((await update({ credentialId: null, model: claude })).model).toBe(claude);
@@ -208,7 +226,7 @@ describe("credentials and models", () => {
       await support("gem", { model: "gemini-4-neon", credentialId: keys.get("google") });
       sent.length = 0;
       script = [gemini];
-      const run = await post("@gem hi");
+      const run = await post("@principal hi");
       expect([run?.status, run?.outputTokens]).toEqual(["done", 100]);
       expect(sent.map((s) => [s.key, s.googleKey, Array.isArray(s.body.contents)])).toEqual([
         [null, "sk-workspace-google", true],
@@ -349,22 +367,12 @@ describe("an agent on an OpenAI key", () => {
   test(
     "a turn with a tool: the workspace's key, the exact cost in the ledger and the cap it decides",
     async () => {
-      const { client, workspaceId, general, key, post } = await team();
+      const { client, workspaceId, key, post, support } = await team();
       const credential = await key("openai");
-      const agent = await client.createAgent({
-        workspaceId,
-        body: {
-          name: "Sol",
-          handle: "sol",
-          role: "support",
-          model: "gpt-6.2-sol",
-          credentialId: credential.id,
-          budgetPerMonthUsd: 5,
-          channelIds: [general],
-        },
-      });
+      const agent = await support("Sol", { model: "gpt-6.2-sol", credentialId: credential.id });
+      await client.updateAgent({ workspaceId, agentId: agent.id, body: { budgetPerMonthUsd: 5 } });
       script = [calls("react", { emoji: "👍" }), says("Noted.")];
-      const run = await post("@sol got the flour?");
+      const run = await post("@principal got the flour?");
       expect([run?.status, run?.errorCode, run?.model]).toEqual(["done", null, "gpt-6.2-sol"]);
       const { db } = server.deps;
       const [reply] = await db
@@ -410,13 +418,13 @@ describe("an agent on an OpenAI key", () => {
       // Room for the answer alone, not for the prompt: the run starts and its reservation is refused. At Haiku's
       // price (0.008 for the same output) it would go out.
       await cap(0.0021 + 0.161);
-      expect((await post("@sol again?"))?.errorCode).toBe("budget_exhausted");
+      expect((await post("@principal again?"))?.errorCode).toBe("budget_exhausted");
       // Not even the answer fits: no run starts.
       await cap(0.0021 + 0.159);
-      expect(await post("@sol and now?")).toBeUndefined();
+      expect(await post("@principal and now?")).toBeUndefined();
       expect(sent).toEqual([]);
       await cap(0.0021 + worst * 1.1);
-      expect((await post("@sol now it fits"))?.status).toBe("done");
+      expect((await post("@principal now it fits"))?.status).toBe("done");
       expect(sent).toHaveLength(1);
     },
     SERVER_TEST_MS,
@@ -425,30 +433,21 @@ describe("an agent on an OpenAI key", () => {
   test(
     "a model nobody priced, another provider's model and a blank key: no call, no charge, no other key",
     async () => {
-      const { client, workspaceId, general, key, post } = await team();
+      const { workspaceId, key, post, support } = await team();
       const credential = await key("openai");
-      const agent = await client.createAgent({
-        workspaceId,
-        body: {
-          name: "Sol",
-          handle: "sol",
-          role: "support",
-          credentialId: credential.id,
-          channelIds: [general],
-        },
-      });
+      const agent = await support("Sol", { credentialId: credential.id });
       const { db } = server.deps;
       const set = (model: string) => db.update(agents).set({ model }).where(eq(agents.id, agent.id));
       await set("gpt-unpriced");
-      expect((await post("@sol hi"))?.error).toBe("unsupported_provider");
+      expect((await post("@principal hi"))?.error).toBe("unsupported_provider");
       await set("claude-haiku-5-5");
-      expect((await post("@sol hi"))?.error).toBe("unsupported_provider");
+      expect((await post("@principal hi"))?.error).toBe("unsupported_provider");
       await set("gpt-6-luna");
       await db
         .update(credentials)
         .set({ secret: server.deps.sealer.seal("  ") })
         .where(eq(credentials.id, credential.id));
-      expect((await post("@sol hi"))?.error).toBe("no_credential");
+      expect((await post("@principal hi"))?.error).toBe("no_credential");
       expect(sent).toEqual([]);
       expect(await db.select().from(usageLines).where(eq(usageLines.workspaceId, workspaceId))).toEqual([]);
     },
@@ -467,7 +466,7 @@ test(
       ["content_filter", "failed"],
     ] as const) {
       script = [routed(finish)];
-      const run = await post("@grok hi");
+      const run = await post("@principal hi");
       expect([run?.status, run?.costUsd, run?.outputTokens]).toEqual([status, 0.0013, 100]);
       const lines = await db
         .select()
@@ -487,7 +486,7 @@ test(
     await support("sol", { model: "gpt-6.2-sol", credentialId: (await key("openai")).id });
     const error = { code: "server_error", message: "boom" };
     script = [[{ type: "response.failed", response: { ...ended.response, status: "failed", error } }]];
-    const run = await post("@sol hi");
+    const run = await post("@principal hi");
     expect([run?.status, run?.costUsd, run?.outputTokens]).toEqual(["failed", 0.00105, 50]);
     expect(sent).toHaveLength(1);
     const lines = await db.select().from(usageLines).where(eq(usageLines.workspaceId, workspaceId));
@@ -602,9 +601,8 @@ describe("the product's own calls", () => {
       const agent = await support("lia", { model: (await client.listModels()).defaultModel });
       expect(agent.model).toBe("claude-haiku-5-5");
       await client.updateSettings({ workspaceId, body: { primaryCredentialId: (await key("openai")).id } });
-      // As the new agent's form does: the list's default goes in the request.
-      const { defaultModel: model } = await client.listModels();
-      expect((await support("bea", { model })).model).toBe("gpt-6-luna");
+      // A new agent's form would take the list's default: the workspace's OpenAI model now.
+      expect((await client.listModels()).defaultModel).toBe("gpt-6-luna");
       const { db } = server.deps;
       /** The models asked while `work` ran, and the sources it left in the ledger. */
       const during = async (work: () => Promise<unknown>) => {
@@ -781,7 +779,7 @@ describe("the product's own calls", () => {
       expect(
         await during(async () => {
           script = [says("Hi.")];
-          expect((await post("@sol hi"))?.status).toBe("done");
+          expect((await post("@principal hi"))?.status).toBe("done");
         }),
       ).toEqual([own]);
     },

@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarRange, FileDetail, Issue, IssueActivity, IssueSession } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { createIssue } from "../src/issues";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -667,94 +667,6 @@ describe("content tools", () => {
       expect(
         (await call("list_events", { from: `${after}T00:00:00.000Z`, to: `${after}T23:00:00.000Z` })).content,
       ).toMatch(/^No events\. \(Times are in [\w/]+\.\)$/);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "Debates: a suggestion in the chat; opening at once runs the turns; reading what both see",
-    async () => {
-      const { workspaceId: ws, general, ana, lia, call, cards } = await team();
-      const rui = await seedAgent(server, ws, ana, { name: "Rui", channels: [general] });
-      await call("open_debate", {
-        title: "Price",
-        goal: "Set the price",
-        agents: [`@${lia.handle}`, rui.handle],
-      });
-      expect(cards.at(-1)?.meta).toMatchObject({
-        debateSuggestion: { title: "Price", state: "pending", agentIds: [lia.id, rui.id] },
-      });
-      const card = await server.deps.db
-        .select()
-        .from(schema.messages)
-        .where(and(eq(schema.messages.workspaceId, ws), eq(schema.messages.channelId, general)));
-      expect(card.map((m) => m.meta.debateSuggestion)).toContainEqual(
-        expect.objectContaining({ title: "Price" }),
-      );
-      const debates = () =>
-        server.deps.db.select().from(schema.debates).where(eq(schema.debates.workspaceId, ws));
-      expect(await debates()).toEqual([]);
-
-      // Opening at once: the debate opens, and the agents' turns run on the runtime.
-      const opened = await call("open_debate", {
-        title: "Deadline",
-        goal: "Set it",
-        agents: [rui.handle],
-        open: true,
-      });
-      expect(opened.isError).toBe(false);
-      await server.deps.runtime.settle();
-      const [deadline] = await debates();
-      expect(deadline).toMatchObject({ title: "Deadline", agentIds: [rui.id] });
-      const turns = await server.deps.db
-        .select()
-        .from(schema.debatePosts)
-        .where(and(eq(schema.debatePosts.debateId, deadline?.id ?? ""), eq(schema.debatePosts.kind, "turn")));
-      expect(turns.map((p) => p.author.id)).toContain(rui.id);
-      await server.deps.db.delete(schema.debates).where(eq(schema.debates.id, deadline?.id ?? ""));
-      expect((await call("open_debate", { title: "x", goal: "y", agents: ["@ghost"] })).content).toBe(
-        "No agent @ghost",
-      );
-
-      // a closed debate of #general, and one of a private channel without Beto
-      const seedDebate = async (title: string, channelId: string | null) => {
-        const id = newId("deb");
-        await server.deps.db.insert(schema.debates).values({
-          id,
-          workspaceId: ws,
-          title,
-          goal: `Decide ${title}`,
-          status: "done",
-          channelId,
-          agentIds: [lia.id],
-          createdBy: { type: "person", id: ana.user.id },
-        });
-        await server.deps.db.insert(schema.debatePosts).values({
-          id: newId("dp"),
-          debateId: id,
-          author: { type: "agent", id: lia.id },
-          kind: "free",
-          round: 0,
-          body: `About ${title}`,
-        });
-        return id;
-      };
-      const open = await seedDebate("the color", general);
-      const read = (await call("read_debate", { debateId: open })).content;
-      expect(read).toContain("Decide the color");
-      expect(read).toContain(`agent:${lia.id}: About the color`);
-      const post = await call("post_in_debate", { debateId: open, body: "Late note" });
-      expect(post.content).toBe("This debate is closed");
-      const board = await seedChannel(server, ws, { name: "board", visibility: "private", members: [ana] });
-      await server.deps.db
-        .insert(schema.channelMemberships)
-        .values({ channelId: board, memberType: "agent", memberId: lia.id });
-      const hidden = await seedDebate("the salaries", board);
-      const out = await call("read_debate", { debateId: hidden });
-      expect(out.isError).toBe(true);
-      expect(out.content).toBe("Debate not found");
-      expect(out.content).not.toContain("salaries");
-      expect((await call("read_debate", { debateId: "deb_none" })).content).toBe("Debate not found");
     },
     SERVER_TEST_MS,
   );

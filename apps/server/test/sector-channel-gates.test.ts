@@ -8,7 +8,6 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { CompleteInput } from "../src/context";
-import { toolAccess } from "../src/integrations/tools";
 import { define } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
@@ -19,7 +18,6 @@ import { seedAgent, toolRun } from "./tool-run";
 
 const {
   channels,
-  connections,
   dbDatabases,
   dbRows,
   dbTables,
@@ -28,7 +26,6 @@ const {
   issues,
   knowledgePages,
   runs,
-  sectorGrants,
   sectors,
 } = schema;
 const { sectorMembers, usageLines } = schema;
@@ -619,81 +616,6 @@ for (const target of TARGETS) {
         expect(activeRes.debateRuns.every((r) => r.sectorId === active.sectorId)).toBe(true);
         expect(activeRes.lines.length).toBeGreaterThan(0);
         expect(activeRes.lines.every((l) => l.sectorId === active.sectorId)).toBe(true);
-      },
-      SERVER_TEST_MS,
-    );
-
-    test(
-      "a read-only sector connection grant allows read tools and refuses write tools, while use allows writes (C0-D3)",
-      async () => {
-        const w = await sectorWorld();
-        const { db } = server.deps;
-        const connId = newId("conn");
-        const grantId = newId("sgr");
-        await db.insert(connections).values({
-          id: connId,
-          workspaceId,
-          connector: "linear",
-          label: "Sector Linear",
-          authKind: "none",
-          status: "active",
-          serverUrl: "https://mcp.linear.test/mcp",
-          secret: server.deps.sealer.seal(JSON.stringify({ token: "tok" })),
-          tools: [
-            {
-              name: "list_items",
-              description: "List",
-              label: "",
-              access: "read",
-              proposedAccess: "read",
-              readOnlyHint: true,
-              inputSchema: {},
-              confirmed: true,
-            },
-            {
-              name: "create_item",
-              description: "Create",
-              label: "",
-              access: "write",
-              proposedAccess: "write",
-              readOnlyHint: false,
-              inputSchema: {},
-              confirmed: true,
-            },
-          ],
-        });
-        await db.insert(sectorGrants).values([
-          {
-            id: newId("sgr"),
-            workspaceId,
-            sectorId: w.sectorId,
-            resourceKind: "agent",
-            resourceId: w.agent.id,
-            mode: "use",
-          },
-          {
-            id: grantId,
-            workspaceId,
-            sectorId: w.sectorId,
-            resourceKind: "connection",
-            resourceId: connId,
-            mode: "read",
-          },
-        ]);
-        const check = (tool: string, access: "read" | "write") =>
-          toolAccess(server.deps, {
-            agentId: w.agent.id,
-            channelId: w.channelId,
-            connectionId: connId,
-            tool,
-            access,
-            asks: false,
-          });
-        expect((await check("list_items", "read")).ok).toBe(true);
-        expect(await check("create_item", "write")).toEqual({ ok: false, why: "off" });
-
-        await db.update(sectorGrants).set({ mode: "use" }).where(eq(sectorGrants.id, grantId));
-        expect((await check("create_item", "write")).ok).toBe(true);
       },
       SERVER_TEST_MS,
     );

@@ -9,3 +9,15 @@ export function pgCode(err: unknown): string | null {
 }
 
 export const isUniqueViolation = (err: unknown) => pgCode(err) === "23505";
+
+/** The constraint a violation names (PGlite's `constraint`, postgres.js's `constraint_name`), through `cause`. */
+export function pgConstraint(err: unknown): string | null {
+  let cur: unknown = err;
+  for (let i = 0; i < 5 && typeof cur === "object" && cur !== null; i++) {
+    for (const key of ["constraint_name", "constraint"] as const)
+      if (key in cur && typeof (cur as Record<string, unknown>)[key] === "string")
+        return (cur as Record<string, string>)[key] ?? null;
+    cur = "cause" in cur ? cur.cause : null;
+  }
+  return null;
+}

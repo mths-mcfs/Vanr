@@ -7,9 +7,10 @@ import { PRICES } from "@vanr/engine/models/prices";
 import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import type { AgentRow } from "./agents";
-import { arithmeticItems, report, runAccuracyBenchmark, simulatedPanel } from "./debate-benchmark";
+import { arithmeticItems, report, simulatedPanel } from "./debate-benchmark";
 import {
   challengeContext,
   type DebatePostRow,
@@ -33,20 +34,17 @@ beforeAll(async () => {
   ana = await signedIn(server, "Ana", "ana@extras.test");
   ({ workspaceId } = await seedWorkspace(server, ana, "Extras"));
   bob = await memberOf(server, workspaceId, "Bob", "bob@extras.test");
-  const [row] = await server.deps.db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: "Ada",
-      handle: "ada",
-      role: "support",
-      instructions: "Think twice.",
-      model: "claude-haiku-5-5",
-      ownerUserId: ana.user.id,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
+  const row = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: "Ada",
+    handle: "ada",
+    role: "support",
+    instructions: "Think twice.",
+    model: "claude-haiku-5-5",
+    ownerUserId: ana.user.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   if (!row) throw new Error("no agent");
   agent = row;
 }, SERVER_TEST_MS);
@@ -176,58 +174,8 @@ describe("a run in a channel the person can't read", () => {
   );
 });
 
+// Part A of the benchmark seated three agents on one item; one workspace keeps one active agent now.
 describe("the accuracy benchmark", () => {
-  test(
-    "part A: the three methods paired on the same item; when nobody changes position, the debate ties the vote",
-    async () => {
-      const sim = await startTestServer({ modelProvider: simulatedPanel({ accuracy: 0.6, conformity: 0 }) });
-      try {
-        const owner = await signedIn(sim, "Ana", "ana@bench.test");
-        const { workspaceId: bench } = await seedWorkspace(sim, owner, "Harness");
-        const ids: string[] = [];
-        for (const handle of ["h1", "h2", "h3"]) {
-          const [row] = await sim.deps.db
-            .insert(schema.agents)
-            .values({
-              id: newId("agt"),
-              workspaceId: bench,
-              name: handle.toUpperCase(),
-              handle,
-              role: "support",
-              instructions: "-",
-              model: "claude-haiku-5-5",
-              ownerUserId: owner.user.id,
-              appearance: { color: "blue", eyes: "dot", adornment: "none" },
-            })
-            .returning();
-          if (!row) throw new Error("no agent");
-          ids.push(row.id);
-        }
-        const r = await runAccuracyBenchmark(sim.deps, {
-          workspaceId: bench,
-          initiatedBy: owner.user.id,
-          agentIds: ids,
-          items: arithmeticItems(24, "test"),
-          roundLimit: 1,
-        });
-        expect(r.n).toBe(24);
-        // Nobody changes (conformity 0): the last round is round 0, so the debate ties the vote item by item.
-        expect(r.debateVsVote).toMatchObject({ diff: 0, discordant: 0 });
-        expect(r.recommendedDefault).toBe("vote");
-        expect(r.accuracy.single).toBeGreaterThan(0.2);
-        expect(r.accuracy.single).toBeLessThan(0.95);
-        for (const i of r.items) {
-          expect(i.tokens.single).toBeGreaterThan(0);
-          expect(i.tokens.vote).toBeGreaterThanOrEqual(i.tokens.single);
-          expect(i.tokens.debate).toBeGreaterThanOrEqual(i.tokens.vote);
-        }
-      } finally {
-        await sim.stop();
-      }
-    },
-    2 * SERVER_TEST_MS,
-  );
-
   test("the items are reproducible by the seed and the report pairs the methods", () => {
     expect(arithmeticItems(3)).toEqual(arithmeticItems(3));
     expect(arithmeticItems(3, "other")).not.toEqual(arithmeticItems(3));

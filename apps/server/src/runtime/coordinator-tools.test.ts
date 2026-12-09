@@ -18,9 +18,10 @@ import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
+import { swapPrincipal } from "../../test/principal";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "../../test/seed";
 import { channelRow, seedAgent, toolRun } from "../../test/tool-run";
-import { type AgentRow, lockPrincipal, takePrincipal } from "../agents";
+import type { AgentRow } from "../agents";
 import { openDm } from "../channels";
 import { postMessage } from "../messages";
 import type { RunningServer } from "../server";
@@ -158,17 +159,6 @@ async function seedProcess(
 const join = (workspaceId: string, sectorId: string, who: Person, role: "lead" | "member" = "member") =>
   server.deps.db.insert(sectorMembers).values({ workspaceId, sectorId, userId: who.user.id, role });
 
-/** Hands the workspace's Principal Agent role to `agent`, as `takePrincipal` does (the workspace was made with one). */
-async function makePrimary(agent: AgentRow): Promise<AgentRow> {
-  return server.deps.db.transaction(async (tx) => {
-    await lockPrincipal(tx, agent.workspaceId);
-    await takePrincipal(tx, agent.workspaceId, agent.id);
-    const [row] = await tx.select().from(agents).where(eq(agents.id, agent.id));
-    if (!row) throw new Error("agent gone");
-    return row;
-  });
-}
-
 /**
  * Ana owns the workspace. Beto belongs to Sales only; Carla to no sector. Sales has an active process with a run in
  * progress, a draft and a paused one; Support has one; Ops is paused; Old is archived. Lia is the Principal Agent.
@@ -201,7 +191,7 @@ async function world() {
     status: "running",
     trigger: "manual",
   });
-  const lia = await makePrimary(await seedAgent(server, workspaceId, ana, { channels: [general] }));
+  const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
   const tools = coordinatorTools(fake.ports);
   /** A run of `agent` in the asker's own DM with it (no asker: Ana's DM, as a routine posts). */
   const session = async (asker: Person | null, agent: AgentRow = lia, channelId?: string) => {
@@ -306,7 +296,7 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
           input: { leadId: "L-1" },
           mode: "live",
           dedupeKey: `coordinator:${w.beto.user.id}:live:lead-L-1`,
-          startedBy: { type: "agent", id: w.lia.id },
+          startedBy: { type: "person", id: w.beto.user.id },
           trigger: "coordinator",
           authorize: { userId: w.beto.user.id },
         },
@@ -388,15 +378,28 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
     "attack: only the Principal Agent, and only for a person who asked",
     async () => {
       const w = await world();
-      const max = await seedAgent(server, w.workspaceId, w.ana, { name: "Max" });
+      // An agent that isn't the Principal Agent is an archived one now (one active agent per workspace).
+      const max = await swapPrincipal(server.deps.db, {
+        id: newId("agt"),
+        workspaceId: w.workspaceId,
+        name: "Max",
+        handle: "max",
+        model: "claude-haiku-5-5",
+        ownerUserId: w.ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        archivedAt: new Date(),
+      });
       const notPrimary = await (await w.as(w.ana, max))("list_sectors_status", {});
-      expect(notPrimary.content).toBe("Only the workspace's Principal Agent coordinates sectors.");
+      expect([notPrimary.isError, notPrimary.content]).toEqual([true, "Not done: this agent was archived."]);
       // A routine: nobody asked, so no one's authority to read sectors with.
       const routine = await (await w.as(null))("list_sectors_status", {});
       expect(routine.content).toBe("Sectors are read only for a person who asked in this conversation.");
       // The role handed over mid-run stops the tools at once.
       const call = await w.as(w.ana);
-      await server.deps.db.update(agents).set({ isPrimary: false }).where(eq(agents.id, w.lia.id));
+      await server.deps.db
+        .update(agents)
+        .set({ isPrimary: false, archivedAt: new Date() })
+        .where(eq(agents.id, w.lia.id));
       expect((await call("trigger_sector_process", { sector: "sales", process: "Follow up" })).isError).toBe(
         true,
       );

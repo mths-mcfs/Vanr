@@ -21,6 +21,7 @@ import { assignmentToolsFor } from "../assignments/tools";
 import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
 import { coverageFor } from "../decisions/coverage";
+import { builderCompleter } from "../processes/completer";
 import { environmentToolsFor } from "../runners/agent-tools";
 import { cloudToolsFor } from "../runners/cloud-tools";
 import { AGENT_TOOLS } from "../runtime/content-tools";
@@ -780,6 +781,8 @@ export async function toolsFor(
       budget: sectorBudget(deps.db),
       coverage: (viewer) => coverageFor(deps.db, viewer),
       launch: motor,
+      // `create_process_draft` drafts with the sector's own model, as the processes route does.
+      completer: builderCompleter(() => deps),
     };
     out.push(...coordinatorTools(ports).filter((t) => !allow.denied(t.name)));
   }

@@ -12,7 +12,6 @@ import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/harness";
 import { memberOf, type Person, seedWorkspace } from "../../../test/seed";
 import { seedAgent, toolRun } from "../../../test/tool-run";
-import { type AgentRow, lockPrincipal, takePrincipal } from "../../agents";
 import { openDm } from "../../channels";
 import { HttpError } from "../../http";
 import { summarizeSectorActivity } from "../../sectors-summary";
@@ -22,7 +21,6 @@ import type { CoordinatorPorts } from "./index";
 import { sectorCoordinatorTools } from "./sectors";
 
 const {
-  agents,
   members,
   sectors,
   sectorMembers,
@@ -72,16 +70,6 @@ const ports: CoordinatorPorts = {
     },
   },
 };
-
-async function makePrimary(agent: AgentRow): Promise<AgentRow> {
-  return server.deps.db.transaction(async (tx) => {
-    await lockPrincipal(tx, agent.workspaceId);
-    await takePrincipal(tx, agent.workspaceId, agent.id);
-    const [row] = await tx.select().from(agents).where(eq(agents.id, agent.id));
-    if (!row) throw new Error("agent gone");
-    return row;
-  });
-}
 
 /**
  * Ana owns the workspace and Eva is an admin. Beto leads Sales; Carla is a plain member of Sales; Dani belongs to no
@@ -155,7 +143,7 @@ async function world() {
       .then((rows) => rows[0]?.id ?? "");
   const credentialGrant = await grant(sales, "credential", credential);
   await grant(sales, "runner", runner);
-  const lia = await makePrimary(await seedAgent(server, workspaceId, ana, { channels: [general] }));
+  const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
   const tools = sectorCoordinatorTools(ports);
   const session = async (asker: Person) => {
     const dm = await openDm(server.deps.db, {

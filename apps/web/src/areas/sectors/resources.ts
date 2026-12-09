@@ -2,12 +2,11 @@
 // asked only while it is needed: for a grant on screen or the kind picked in the form. Only what the
 // server would grant is offered: no revoked credential or runner, the workspace's own connectors next to
 // the catalog's, external SQL data sources, and each folder a runner shares as `<runnerId>:<path>`, the id the server
-// checks. A sector runs on itself, not on an agent: an `agent` grant is never offered, and one left from before
-// still shows by its agent's name.
+// checks. A sector runs on itself, not on an agent.
 import { useApiQuery } from "@vanr/client/react";
 import type { SectorGrantKind, SectorGrantMode } from "@vanr/contract";
 
-/** The kinds the grant form offers; `agent` is left out on purpose. */
+/** The kinds the grant form offers. */
 export const GRANT_KINDS: readonly SectorGrantKind[] = [
   "connection",
   "credential",
@@ -41,7 +40,6 @@ export type Resources = {
 export function useResources(workspaceId: string, wanted: ReadonlySet<SectorGrantKind>): Resources {
   const args = { workspaceId };
   const on = (...kinds: SectorGrantKind[]) => ({ enabled: kinds.some((kind) => wanted.has(kind)) });
-  const agents = useApiQuery("listAgents", args, on("agent"));
   const connections = useApiQuery("listConnectors", args, on("connection"));
   const custom = useApiQuery("getConnectorCustom", args, on("connection"));
   const credentials = useApiQuery("listCredentials", args, on("credential"));
@@ -67,7 +65,6 @@ export function useResources(workspaceId: string, wanted: ReadonlySet<SectorGran
       combinedConnectors.length > 0);
 
   const lists: Record<SectorGrantKind, Known[] | undefined> = {
-    agent: agents.data?.map((agent) => ({ id: agent.id, name: agent.name, live: agent.archivedAt === null })),
     connection: connectorsReady ? combinedConnectors : undefined,
     credential: credentials.data?.map((each) => ({
       id: each.id,

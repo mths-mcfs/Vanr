@@ -26,7 +26,6 @@ export type SectorScopeRefusal =
   | "not_found"
   | "archived"
   | "paused"
-  | "no_agent_grant"
   | "no_runner_grant"
   | "runner_gone"
   | "no_folder_grant"
@@ -37,7 +36,8 @@ export const runnerFolderResource = (runnerId: string, path: string) => `${runne
 
 /**
  * The agent may work for the sector on the runner: the sector belongs to the workspace, is neither archived nor
- * paused, and has live `use` or `write` grants for the agent and for this runner (a `read` grant runs nothing).
+ * paused, and has a live `use` or `write` grant for this runner (a `read` grant runs nothing). No agent is granted to
+ * a sector (0021): the scope is bound to the asking agent, and the sector's grants decide what it opens.
  * Its folders are its live `use`/`write` `runner_folder` grants on this runner, and its secrets the ones its
  * policy's `secretAllowlist` names (none when the list is missing). A sector past the wire's caps gets no scope.
  */
@@ -50,7 +50,7 @@ export function authorizeSectorScope(
 
 /**
  * The sector itself may work on the runner, with no agent (a process's `validate.run` and stagings, G11): the same
- * checks as `authorizeSectorScope` without the agent grant, and the runner must still be one of the workspace's
+ * checks as `authorizeSectorScope`, and the runner must still be one of the workspace's
  * (neither revoked nor removed). With `folder`, that folder must be one of the sector's live `runner_folder` grants
  * on the runner. Read again before every call: a revoked grant, a paused or archived sector refuses the next one.
  */
@@ -97,13 +97,11 @@ async function authorize(
       and(
         eq(sectorGrants.workspaceId, input.workspaceId),
         eq(sectorGrants.sectorId, input.sectorId),
-        inArray(sectorGrants.resourceKind, ["agent", "runner", "runner_folder"]),
+        inArray(sectorGrants.resourceKind, ["runner", "runner_folder"]),
         inArray(sectorGrants.mode, ["use", "write"]),
         isNull(sectorGrants.revokedAt),
       ),
     );
-  if (input.agentId !== null && !grants.some((g) => g.kind === "agent" && g.resourceId === input.agentId))
-    return { ok: false, reason: "no_agent_grant" };
   if (!grants.some((g) => g.kind === "runner" && g.resourceId === input.runnerId))
     return { ok: false, reason: "no_runner_grant" };
   const prefix = runnerFolderResource(input.runnerId, "");

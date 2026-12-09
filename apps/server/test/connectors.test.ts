@@ -1,24 +1,24 @@
-// The catalog connectors (key and OAuth), the own MCP server, the agent's repositories and each agent's access, end
-// to end through the connector routes and the agent runtime: the server talks to a real fake MCP server (local
-// HTTP). The catalog's addresses answer from the fake, rewritten to the catalog's origin both ways.
+// The catalog connectors (key and OAuth), the own MCP server and the agent's repositories, end to end through the
+// connector routes: the server talks to a real fake MCP server (local HTTP). The catalog's addresses answer from
+// the fake, rewritten to the catalog's origin both ways. The Principal Agent calls no MCP tool (S8, #287).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
-import { asc, desc, eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { integrationSealer, mcpFor, secretsSentBy } from "../src/integrations/connectors";
 import { argsValidator } from "../src/integrations/tools";
 import type { RunningServer } from "../src/server";
 import { startFakeMcp } from "./fake-mcp";
-import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
-import { type Called, call, putScopes, ws } from "./route-calls";
+import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { type Called, call, principalAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
-const { connections, gateDecisions, runEvents, runs } = schema;
+const { connections, runEvents, runs } = schema;
 
 const mcp = startFakeMcp();
 const keyOnly = startFakeMcp({ keyOnly: true });
 /** An MCP server that answers a tool call with an error quoting the Authorization and the query string it got. */
 const QUOTED = "quoted-credential-value";
-let echoInitFails = false;
+const echoInitFails = false;
 const echo = Bun.serve({
   port: 0,
   async fetch(req) {
@@ -161,16 +161,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
   const w = ws(workspaceId);
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
-  const lia = await ok(
-    call(ana, "POST", `${w}/agents`, {
-      name: "Lia",
-      handle: `lia${n}`,
-      role: "support",
-      instructions: "",
-      channelIds: [general],
-    }),
-    201,
-  );
+  const lia = await principalAgent(ana, workspaceId, { name: "Lia", channelIds: [general] });
   let seq = 0;
   /** Someone (Beto by default) asks Lia for a tool and waits for the run: what the tool gave back. */
   const ask = async (tool: string, input: unknown, opts: { wait?: boolean; who?: Person } = {}) => {
@@ -236,16 +227,6 @@ const connectCustom = (t: Team, who: Person, input: unknown) =>
   call(who, "POST", `${t.w}/connectors/custom`, input);
 const saveTools = (t: Team, id: string, input: unknown) =>
   call(t.ana, "PUT", `${t.w}/connectors/custom/${id}/tools`, input);
-const setAccess = (t: Team, input: unknown, who: Person = t.ana) =>
-  call(who, "PUT", `${t.w}/agents/${t.lia.id}/access`, input);
-const setScopes = (t: Team, scopes: unknown) => putScopes(t.ana, `${t.w}/agents/${t.lia.id}/scopes`, scopes);
-const openApprovals = async (t: Team) =>
-  (await ok(call(t.ana, "GET", `${t.w}/approvals?status=pending`))).approvals as {
-    id: string;
-    tool: string;
-    title: string;
-    payloadHash: string;
-  }[];
 
 /** An own MCP server on the fake with the key, its two tools decided as given. */
 async function stock(t: Team, label: string, createAccess: "approval" | "write" = "approval") {
@@ -282,19 +263,6 @@ describe("catalog connectors", () => {
       const conn = await ok(connectKey(t, t.ana, { connector: "linear", apiKey: mcp.apiKey }), 201);
       expect(conn).toMatchObject({ connector: "linear", label: "Linear", status: "active", revokedAt: null });
       expect((await list(t)).map((c) => c.connector)).toEqual(["linear"]);
-
-      // The service revokes the key later: the agent's next call gets a 401 and the list says so, so the screen
-      // doesn't say "Connected".
-      await ok(setAccess(t, { connectors: { [conn.id]: true } }));
-      expect((await t.ask("linear__list_items", {}))?.result).toContain("bolt, nut");
-      await server.deps.db
-        .update(connections)
-        .set({
-          secret: integrationSealer(server.deps).seal(JSON.stringify({ kind: "api_key", apiKey: "revoked" })),
-        })
-        .where(eq(connections.id, conn.id));
-      expect((await t.ask("linear__list_items", {}))?.result).toContain("requires authorization");
-      expect((await list(t)).map((c) => c.status)).toEqual(["reauth_required"]);
 
       expect(await code(connectKey(t, t.ana, { connector: "linear", apiKey: "wrong-key" }))).toBe(
         "connector.invalid_key",
@@ -437,87 +405,9 @@ describe("own MCP server", () => {
     },
     SERVER_TEST_MS,
   );
-
-  test(
-    "live: the call carries the credential of who connected; another member can't act as that person",
-    async () => {
-      const t = await team();
-      // Ana connects the fake MCP server with her key and lists its tools.
-      const id = await stock(t, "Stock", "write");
-      const [listed] = await servers(t);
-      expect(listed?.tools.map((x) => x.name)).toEqual(["list_items", "create_item"]);
-      await ok(setAccess(t, { connectors: { [id]: true } }));
-
-      // Ana asks Lia: the server sees the key Ana connected with, and the audit names Ana.
-      const before = mcp.calls.length;
-      expect((await t.ask("mcp_stock__create_item", { name: "gasket" }, { who: t.ana }))?.result).toContain(
-        "created: gasket",
-      );
-      const first = mcp.calls.slice(before).filter((c) => c.method === "tools/call");
-      expect(first.map((c) => c.auth)).toEqual([`Bearer ${mcp.apiKey}`]);
-      const decision = async () =>
-        (
-          await server.deps.db
-            .select()
-            .from(gateDecisions)
-            .where(eq(gateDecisions.agentId, t.lia.id))
-            .orderBy(desc(gateDecisions.createdAt))
-            .limit(1)
-        )[0];
-      expect(await decision()).toMatchObject({
-        initiatedBy: t.ana.user.id,
-        credential: { kind: "connection", id, owner: "workspace", label: "Stock" },
-      });
-
-      // Beto asks Lia: the call still carries the connection's credential (never one of Beto's), and the audit
-      // names Beto as who asked: he doesn't act as Ana.
-      const mid = mcp.calls.length;
-      expect((await t.ask("mcp_stock__list_items", {}))?.result).toContain("bolt, nut");
-      expect(
-        mcp.calls
-          .slice(mid)
-          .filter((c) => c.method === "tools/call")
-          .map((c) => c.auth),
-      ).toEqual([`Bearer ${mcp.apiKey}`]);
-      expect(await decision()).toMatchObject({ initiatedBy: t.beto.user.id, credential: { id } });
-
-      // Nor can Beto take Ana's connection over: not its tools, not its credential, not its round trip.
-      expect(await status(call(t.beto, "POST", `${t.w}/connectors/custom/${id}/refresh`))).toBe(403);
-      expect(await status(saveToolsAs(t, t.beto, id))).toBe(403);
-      expect(await status(call(t.beto, "DELETE", `${t.w}/connectors/custom/${id}`))).toBe(403);
-      expect(await status(connectCustom(t, t.beto, { serverUrl: mcp.url, nextPath: "/" }))).toBe(403);
-      expect(await status(setAccess(t, { all: true }, t.beto))).toBe(403);
-      const started = await ok(connectCustom(t, t.ana, { serverUrl: mcp.url, label: "Mine", nextPath: "/" }));
-      expect((await completeOAuth(t.beto, started.consentUrl)).location).toContain("connector_error=state");
-      expect((await servers(t)).map((s) => s.label)).toEqual(["Stock"]);
-    },
-    SERVER_TEST_MS,
-  );
 });
 
-const saveToolsAs = (t: Team, who: Person, id: string) =>
-  call(who, "PUT", `${t.w}/connectors/custom/${id}/tools`, { label: "x", tools: [] });
-
 describe("the agent's access", () => {
-  test(
-    "arguments outside the inputSchema are rejected before asking for approval or calling the server",
-    async () => {
-      const t = await team();
-      const conn = await stock(t, "Store");
-      await ok(setAccess(t, { connectors: { [conn]: true } }));
-      const before = mcp.toolCalls.length;
-      // create_item requires a text `name`: missing, of another type, or SQL in place of the object.
-      for (const args of [{}, { name: 42 }, { name: ["a"] }, { nome: "washer" }]) {
-        const res = await t.ask("mcp_store__create_item", args);
-        expect(res?.failed).toBe(true);
-        expect(res?.result).toContain("Invalid input");
-      }
-      expect(mcp.toolCalls.slice(before)).toEqual([]);
-      expect(await openApprovals(t)).toEqual([]);
-    },
-    SERVER_TEST_MS,
-  );
-
   test("argsValidator: a strict schema, and plan B when the schema doesn't convert", () => {
     const strict = argsValidator({
       type: "object",
@@ -565,102 +455,6 @@ describe("the agent's access", () => {
   });
 
   test(
-    "built-in scopes, a granted connection, a tool with approval and one denied by name",
-    async () => {
-      const t = await team();
-      const access = await ok(call(t.beto, "GET", `${t.w}/agents/${t.lia.id}/access`));
-      expect(access.all).toBe(true);
-      expect(access.builtins.every((b: { enabled: boolean }) => b.enabled)).toBe(true);
-      expect((await ok(call(t.ana, "GET", `${t.w}/agents/${t.lia.id}/scopes`))).scopes).toEqual([
-        { connectionId: "", scope: "*" },
-      ]);
-
-      // With nothing granted, the memory tool goes; with context:write, it comes back.
-      const none = await ok(setAccess(t, { all: false }));
-      expect(none.builtins.some((b: { enabled: boolean }) => b.enabled)).toBe(false);
-      expect((await t.ask("remember", { text: "Part X" }))?.result).toContain("Unknown tool remember");
-      expect(await status(setAccess(t, { all: true }, t.beto))).toBe(403);
-      expect((await ok(setScopes(t, [{ connectionId: "", scope: "context:write" }]))).scopes).toEqual([
-        { connectionId: "", scope: "context:write" },
-      ]);
-      expect((await t.ask("remember", { text: "Part X" }))?.result).toContain("Saved memory");
-      // Writing in an area includes reading in it.
-      const found = await t.ask("search", { query: "Part" });
-      expect(found?.failed).toBe(false);
-      expect(found?.result).toContain("Part X");
-      expect(await code(setScopes(t, [{ connectionId: "", scope: "drive:everything" }]))).toBe(
-        "access.unknown_scope",
-      );
-
-      // An own MCP server granted read only: create_item stays out.
-      const conn = await stock(t, "Stock");
-      await ok(
-        setScopes(t, [
-          { connectionId: "", scope: "context:write" },
-          { connectionId: conn, scope: `custom:${conn}:read` },
-        ]),
-      );
-      expect((await ok(call(t.ana, "GET", `${t.w}/agents/${t.lia.id}/access`))).connectors).toEqual([
-        expect.objectContaining({ connectionId: conn, custom: true, state: "read" }),
-      ]);
-      expect((await t.ask("mcp_stock__list_items", {}))?.result).toContain("bolt, nut");
-      expect((await t.ask("mcp_stock__create_item", { name: "washer" }))?.result).toContain("Unknown tool");
-
-      // The whole connection: create_item asks for approval; approved, it reaches the server.
-      const full = await ok(setAccess(t, { connectors: { [conn]: true } }));
-      expect(full.connectors[0]?.state).toBe("write");
-      await t.ask("mcp_stock__create_item", { name: "washer" }, { wait: false });
-      let pending: Awaited<ReturnType<typeof openApprovals>>[number] | undefined;
-      await waitFor(async () => {
-        [pending] = await openApprovals(t);
-        return pending !== undefined;
-      });
-      expect(pending).toMatchObject({ tool: "mcp_stock__create_item", title: "Stock: create_item" });
-      const reached = () =>
-        mcp.toolCalls.some((c) => c.name === "create_item" && JSON.stringify(c.args).includes("washer"));
-      expect(reached()).toBe(false);
-      await ok(
-        call(t.ana, "POST", `${t.w}/approvals/${pending?.id}/approve`, { payloadHash: pending?.payloadHash }),
-      );
-      await settle(server);
-      expect(reached()).toBe(true);
-
-      // Denying by name takes the tool away even with the connection granted.
-      const denied = await ok(setAccess(t, { tools: { allow: [], deny: ["mcp_stock__list_items"] } }));
-      expect(denied.tools.deny).toEqual(["mcp_stock__list_items"]);
-      expect((await t.ask("mcp_stock__list_items", {}))?.result).toContain("Unknown tool");
-
-      // Disconnecting takes the connection out of the access.
-      expect(await status(call(t.ana, "DELETE", `${t.w}/connectors/custom/${conn}`))).toBe(204);
-      expect((await ok(call(t.ana, "GET", `${t.w}/agents/${t.lia.id}/access`))).connectors).toEqual([]);
-      expect(
-        (await ok(call(t.ana, "GET", `${t.w}/agents/${t.lia.id}/scopes`))).scopes.some(
-          (g: { connectionId: string }) => g.connectionId === conn,
-        ),
-      ).toBe(false);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "two partial access saves at once both land: neither loses the other's change",
-    async () => {
-      const t = await team();
-      const conn = await stock(t, "Stock");
-      await ok(setAccess(t, { all: false }));
-      const saved = await Promise.all([
-        setAccess(t, { connectors: { [conn]: true } }),
-        setAccess(t, { tools: { allow: [], deny: ["mcp_stock__list_items"] } }),
-      ]);
-      expect(saved.map((r) => r.status)).toEqual([200, 200]);
-      const after = await ok(call(t.ana, "GET", `${t.w}/agents/${t.lia.id}/access`));
-      expect(after.connectors).toEqual([expect.objectContaining({ connectionId: conn, state: "write" })]);
-      expect(after.tools.deny).toEqual(["mcp_stock__list_items"]);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
     "the whole list written over a stale read: 409, nothing changes; a fresh one passes",
     async () => {
       const t = await team();
@@ -690,61 +484,6 @@ describe("the agent's access", () => {
 
 describe("GitHub", () => {
   test(
-    "repositories per agent: the GitHub connector rejects a repository outside the list before calling the server",
-    async () => {
-      const t = await team();
-      const conn = await ok(connectKey(t, t.ana, { connector: "github", apiKey: mcp.apiKey }), 201);
-      await ok(setAccess(t, { connectors: { [conn.id]: true } }));
-      const create = (args: Record<string, unknown>) =>
-        t.ask("github__create_item", { name: "issue", ...args });
-      const reached = (owner: string) =>
-        mcp.toolCalls.some((c) => c.name === "create_item" && JSON.stringify(c.args).includes(owner));
-      const setRepos = (who: Person, repositories: unknown) =>
-        call(who, "PUT", `${t.w}/agents/${t.lia.id}/repositories`, { repositories });
-
-      // Without a list, everything goes (as the screen says).
-      expect((await create({ owner: "free", repo: "x" }))?.failed).toBe(false);
-      expect(reached("free")).toBe(true);
-
-      await ok(setRepos(t.ana, ["acme/site", "docs/*"]));
-      // With a list, a tool that isn't one of GitHub's known repository tools can't name a repository the list
-      // checks, so it is rejected even on an allowed one (the allowed calls of the known tools are in
-      // github-app.test.ts, against the real tool names).
-      for (const args of [
-        { owner: "acme", repo: "site" },
-        { owner: "docs", repo: "manual" },
-      ]) {
-        const res = await create(args);
-        expect(res?.failed).toBe(true);
-        expect(res?.result).toContain("This agent can only use these GitHub repositories");
-      }
-      // Attacks: another repository of the same owner, the full name, a loose search, a whole GitHub account, no repository.
-      for (const [args, mark] of [
-        [{ owner: "acme", repo: "vault" }, "vault"],
-        [{ repository: "evil/secrets" }, "secrets"],
-        [{ q: "password repo:acme/vault" }, "repo:acme/vault"],
-        [{ query: "password org:acme" }, "org:acme"],
-        [{ owner: "acme" }, '"owner":"acme"}'],
-        [{}, '"name":"issue"}'],
-        [{ owner: "acme", repo: "site", repository: "acme/vault" }, "acme/vault"],
-        // Adversarial review: a negated search (looks in all the others) and an owner with a slash in the path.
-        [{ q: "password -repo:acme/site" }, "-repo:acme/site"],
-        [{ query: "password NOT repo:acme/site" }, "NOT repo:acme/site"],
-        [{ q: "password repo:acme/site OR is:public" }, "OR is:public"],
-        [{ q: "(repo:acme/site)" }, "(repo:acme/site)"],
-        [{ owner: "acme/vault/contents/README.md?", repo: "acme/site" }, "README.md"],
-      ] as const) {
-        const res = await create(args);
-        expect(res?.failed).toBe(true);
-        expect(res?.result).toContain("GitHub");
-        expect(mcp.toolCalls.some((c) => JSON.stringify(c.args).includes(mark))).toBe(false);
-      }
-      expect(reached("acme")).toBe(false);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
     "the agent's repositories and the GitHub App screens: who reads, who changes",
     async () => {
       const t = await team();
@@ -773,38 +512,8 @@ describe("GitHub", () => {
   );
 });
 
-describe("a connector's error text", () => {
-  test(
-    "a server that quotes the key in its error doesn't get it into the run, its events or its error",
-    async () => {
-      const t = await team();
-      const started = await ok(
-        connectCustom(t, t.ana, {
-          serverUrl: `http://localhost:${echo.port}/mcp`,
-          apiKey: QUOTED,
-          label: "Echo",
-          nextPath: "/",
-        }),
-      );
-      const id: string = started.server.id;
-      await ok(saveTools(t, id, { label: "Echo", tools: [{ name: "ping", access: "read", label: "" }] }));
-      await ok(setAccess(t, { connectors: { [id]: true } }));
-      // The failure may have reached the service, so the run fails with the service's words, redacted.
-      await t.ask("mcp_echo__ping", {});
-      const [run] = await server.deps.db.select().from(runs).orderBy(desc(runs.createdAt)).limit(1);
-      expect(run?.error).toContain("Echo failed: call rejected for Bearer [redacted]");
-      const events = await server.deps.db
-        .select()
-        .from(runEvents)
-        .where(eq(runEvents.runId, run?.id ?? ""));
-      expect(JSON.stringify({ run, events })).not.toContain(QUOTED);
-    },
-    SERVER_TEST_MS,
-  );
-});
-
 test(
-  "an own server's address keeps its query string to itself: members read it without, and errors redact it",
+  "an own server's address keeps its query string to itself: members read it without it",
   async () => {
     const t = await team();
     const KEY = "address-key-12345";
@@ -826,16 +535,6 @@ test(
     );
     const refreshed = await ok(call(t.ana, "POST", `${t.w}/connectors/custom/${id}/refresh`));
     expect(JSON.stringify({ started, listed, saved, refreshed })).not.toContain(KEY);
-    await ok(setAccess(t, { connectors: { [id]: true } }));
-    // The service quotes the address it was called at: the run's error keeps its words, without the key.
-    await t.ask("mcp_echo__ping", {});
-    const [run] = await server.deps.db.select().from(runs).orderBy(desc(runs.createdAt)).limit(1);
-    expect(run?.error).toContain("Echo failed: call rejected for Bearer [redacted] at ?[redacted]");
-    const events = await server.deps.db
-      .select()
-      .from(runEvents)
-      .where(eq(runEvents.runId, run?.id ?? ""));
-    expect(JSON.stringify({ run, events })).not.toContain(KEY);
   },
   SERVER_TEST_MS,
 );
@@ -930,55 +629,6 @@ test(
       })
       .where(eq(connections.id, id));
     expect(secretsSentBy(await mcpFor(server.deps, stale))).toEqual(["sent-later"]);
-  },
-  SERVER_TEST_MS,
-);
-
-test(
-  "a session that fails to open while the kept credential can't be read: the tool fails plainly, without the service's text",
-  async () => {
-    const t = await team();
-    const started = await ok(
-      connectCustom(t, t.ana, {
-        serverUrl: `http://localhost:${echo.port}/mcp`,
-        apiKey: QUOTED,
-        label: "Echo",
-        nextPath: "/",
-      }),
-    );
-    const id: string = started.server.id;
-    await ok(saveTools(t, id, { label: "Echo", tools: [{ name: "ping", access: "read", label: "" }] }));
-    await ok(setAccess(t, { connectors: { [id]: true } }));
-    const { deps } = server;
-    const real = deps.db;
-    let armed = false;
-    // The read of the kept credential (a select of `secret` alone) fails once, after the session failed to open.
-    deps.db = new Proxy(real, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target);
-        if (prop !== "select") return typeof value === "function" ? value.bind(target) : value;
-        return (fields?: Record<string, unknown>) => {
-          if (armed && fields && Object.keys(fields).join() === "secret") {
-            armed = false;
-            throw new Error("the database is down");
-          }
-          return value.call(target, fields);
-        };
-      },
-    });
-    echoInitFails = true;
-    try {
-      armed = true;
-      const res = await t.ask("mcp_echo__ping", {});
-      expect(armed).toBe(false);
-      // An input error (the call never left): the run goes on with the plain message, no database text.
-      expect(res?.failed).toBe(true);
-      expect(res?.result).toContain("Echo failed: the server did not answer");
-      expect(res?.result).not.toContain("database");
-    } finally {
-      echoInitFails = false;
-      deps.db = real;
-    }
   },
   SERVER_TEST_MS,
 );

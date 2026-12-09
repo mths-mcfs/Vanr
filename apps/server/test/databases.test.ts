@@ -573,13 +573,12 @@ describe("the guard and the network rule on a connected database", () => {
         database: "Ruled",
       });
       expect(there.content).toContain("public.customers");
-      // The run's tool list says the same: no database tool where the rule turns them off.
+      // The run's tool list never carries a database tool: the Principal Agent has no external database (S8).
       const dbTools = async (where: ChannelRow) =>
         (await toolsFor(server.deps, lia, { channel: where, threadId: null }))
           .map((t) => t.name)
           .filter((t) => t.startsWith("db_"));
-      expect(await dbTools(channel)).toEqual([]);
-      expect(await dbTools(elsewhere)).toEqual(["db_list_tables", "db_describe_table", "db_query"]);
+      expect([await dbTools(channel), await dbTools(elsewhere)]).toEqual([[], []]);
     },
     SERVER_TEST_MS,
   );

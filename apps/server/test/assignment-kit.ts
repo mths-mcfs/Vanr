@@ -8,6 +8,7 @@ import type { RuntimePort } from "../src/context";
 import type { RunEnd } from "../src/runtime/runtime";
 import type { RunningServer } from "../src/server";
 import { body } from "./harness";
+import { swapPrincipal } from "./principal";
 import { connectProtocolRunner, mintSession, type ProtocolRunner } from "./protocol-runner";
 import type { Person } from "./seed";
 
@@ -75,10 +76,10 @@ export function passing() {
   return { verifier, seen };
 }
 
-/** An agent of the workspace, in its #general, on the runner (or none). */
+/** The workspace's agent (its Principal Agent), in its #general, on the runner (or none). */
 export async function seedAgent(db: Db, workspaceId: string, owner: Person, runnerId: string | null) {
   const id = newId("agt");
-  await db.insert(schema.agents).values({
+  await swapPrincipal(db, {
     id,
     workspaceId,
     name: "Lia",

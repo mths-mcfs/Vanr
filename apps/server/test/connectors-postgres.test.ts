@@ -222,13 +222,14 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the connection's row lock on Pos
     "forced: two partial saves of one agent's access keep both changes",
     async () => {
       const agent = await seedAgent(server, me.workspaceId, ana, "lia");
+      // The agent is the Principal: a save of its list keeps scopes as they are, and drops `*` (principalGrants).
       const deny = { connectionId: "", scope: "deny:list_items" };
-      const all = { connectionId: "", scope: "*" };
+      const wiki = { connectionId: "", scope: "wiki:read" };
       await heldPair("access", '"agent_grants"', (side, db) =>
-        replaceGrants(db, me.workspaceId, agent.id, (current) => [...current, side === "A" ? all : deny]),
+        replaceGrants(db, me.workspaceId, agent.id, (current) => [...current, side === "A" ? wiki : deny]),
       );
       const scopes = (await grantsOf(server.deps.db, agent.id)).map((g) => g.scope).sort();
-      outcome("access", scopes, [all.scope, deny.scope].sort());
+      outcome("access", scopes, [wiki.scope, deny.scope].sort());
     },
     SERVER_TEST_MS,
   );

@@ -1,13 +1,14 @@
 // The memory review queue: who decides (the agent's editors in the agent's store, only the person in theirs), an
 // approval applies the write once even with two decisions at once, and a memory that changed since the agent asked
 // fails the review without applying anything.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { reinstatePrincipal, swapPrincipal } from "../test/principal";
 import {
   changeMemory,
   createMemory,
@@ -44,7 +45,7 @@ beforeAll(async () => {
   ana = { workspaceId, userId: a.user.id, role: "owner", handle: "ana" };
   beto = { workspaceId, userId: b.user.id, role: "member", handle: "beto" };
   agentId = newId("agt");
-  await server.deps.db.insert(schema.agents).values({
+  await swapPrincipal(server.deps.db, {
     id: agentId,
     workspaceId,
     name: "Lia",
@@ -56,6 +57,8 @@ beforeAll(async () => {
   });
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
+// A test that makes its own agent the workspace's Principal archives Lia; the next one gets her back.
+beforeEach(() => reinstatePrincipal(server.deps.db, agentId));
 
 const origin = {
   at: new Date().toISOString(),
@@ -284,7 +287,6 @@ describe("memory reviews", () => {
       personId: ana.userId,
       signal: new AbortController().signal,
       risk: new RiskTracker(),
-      delegate: async () => "",
       requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
       settleApproval: async () => {},
       recordDecision: async () => {},
@@ -670,7 +672,7 @@ describe("memory reviews", () => {
 
   test("findConflictingMemory paginates past 250 rows and concurrent conflicting creates queue a contradiction review", async () => {
     const bulkAgentId = newId("agt");
-    await server.deps.db.insert(schema.agents).values({
+    await swapPrincipal(server.deps.db, {
       id: bulkAgentId,
       workspaceId,
       name: "Bulk",
@@ -747,7 +749,6 @@ describe("memory reviews", () => {
       personId: ana.userId,
       signal: new AbortController().signal,
       risk: new RiskTracker(),
-      delegate: async () => "",
       requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
       settleApproval: async () => {},
       recordDecision: async () => {},
@@ -1186,7 +1187,6 @@ describe("memory reviews", () => {
       personId: ana.userId,
       signal: new AbortController().signal,
       risk: new RiskTracker(),
-      delegate: async () => "",
       requestApproval: async () => ({ id: "", decision: "rejected", reason: null, byName: null }),
       settleApproval: async () => {},
       recordDecision: async () => {},

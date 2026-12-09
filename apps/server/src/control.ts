@@ -522,7 +522,7 @@ export function toQuestion(row: QuestionRow): AgentQuestion {
 export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: string, actorUserId: string) {
   const at = deps.now();
   const closed = await deps.db.transaction(async (tx) => {
-    // The Principal Agent role first, then the row: the order of a hand-over (`takePrincipal`), so they never deadlock.
+    // The Principal Agent's lock first, then the row: the order every agent write takes, so they never deadlock.
     await lockPrincipal(tx, workspaceId);
     const [row] = await tx
       .select({ archivedAt: agents.archivedAt, isPrimary: agents.isPrimary })
@@ -530,13 +530,10 @@ export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: 
       .where(and(eq(agents.id, agentId), eq(agents.workspaceId, workspaceId)))
       .for("update");
     if (!row) throw notFound("Agent not found");
-    // The Principal Agent stays: every workspace has one. Handing the role to another agent first frees this one to
-    // be archived. A stale flag on an already archived agent still comes off (again on a repeated archive).
+    // The Principal Agent stays: every workspace has exactly one active agent and it is that one. A stale flag on an
+    // already archived agent still comes off (again on a repeated archive).
     if (!row.archivedAt && row.isPrimary)
-      throw conflict(
-        "agent.principal",
-        "The Principal Agent can't be archived; make another agent the Principal first",
-      );
+      throw conflict("agent.principal", "The Principal Agent can't be archived");
     if (!row.archivedAt) await tx.update(agents).set({ archivedAt: at }).where(eq(agents.id, agentId));
     else if (row.isPrimary) await tx.update(agents).set({ isPrimary: false }).where(eq(agents.id, agentId));
     const entry = trailEntry(at, "canceled", "The agent was archived");

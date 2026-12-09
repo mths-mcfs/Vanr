@@ -8,6 +8,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { wrapQuery } from "../test/lock-double";
+import { swapPrincipal } from "../test/principal";
 import { addToChannel } from "../test/route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import type { AgentRow } from "./agents";
@@ -53,20 +54,17 @@ beforeAll(async () => {
   ana = await signedIn(server, "Ana", "ana@routines.test");
   ({ workspaceId } = await seedWorkspace(server, ana, "Routines"));
   bob = await memberOf(server, workspaceId, "Bob", "bob@routines.test");
-  const [row] = await server.deps.db
-    .insert(schema.agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name: "Rita",
-      handle: "rita",
-      role: "support",
-      instructions: "",
-      model: "claude-haiku-5-5",
-      ownerUserId: ana.user.id,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-    })
-    .returning();
+  const row = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name: "Rita",
+    handle: "rita",
+    role: "support",
+    instructions: "",
+    model: "claude-haiku-5-5",
+    ownerUserId: ana.user.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+  });
   if (!row) throw new Error("no agent");
   agent = row;
 }, SERVER_TEST_MS);
@@ -446,9 +444,7 @@ describe("a fall in the middle", () => {
     async () => {
       const at = new Date();
       const archivedId = newId("agt");
-      await server.deps.db
-        .insert(schema.agents)
-        .values({ ...agent, id: archivedId, handle: archivedId, archivedAt: at });
+      await swapPrincipal(server.deps.db, { ...agent, id: archivedId, handle: archivedId, archivedAt: at });
       const routine = await newRoutine({
         target: { kind: "debate", agentIds: [archivedId], roundLimit: 1 },
       });

@@ -12,7 +12,6 @@ import { PRINCIPAL_CORE } from "../src/runtime/tool-loading";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
 import { type Person, principalIn, seedWorkspace } from "./seed";
-import { seedAgent } from "./tool-run";
 
 const { approvals, messages, processes, runEvents, runs, sectors } = schema;
 
@@ -71,12 +70,11 @@ afterAll(() => server?.stop(), SERVER_TEST_MS);
 
 let people = 0;
 
-/** Ana owns the workspace and talks to its Principal Agent; Lia is an ordinary agent in #general. */
+/** Ana owns the workspace and talks to its Principal Agent, its one agent. */
 async function team() {
   const ana = await signedIn(server, "Ana", `ana${++people}@principal-wiring.test`);
   const { workspaceId, general } = await seedWorkspace(server, ana, "Bakery");
   const principal = await principalIn(server, workspaceId);
-  const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
   const ws = `/api/v1/workspaces/${workspaceId}`;
   let n = 0;
   /** Ana starts a thread with the Principal Agent; the thread's id. */
@@ -102,30 +100,22 @@ async function team() {
     if (!step) throw new Error(`no result of ${tool}: ${JSON.stringify(events.map((e) => e.kind))}`);
     return { content: String(step.data.content ?? ""), isError: step.data.isError === true };
   };
-  return { ana, workspaceId, general, principal, lia, ws, start, resultOf };
+  return { ana, workspaceId, general, principal, ws, start, resultOf };
 }
 
 describe("the Principal Agent's control plane", () => {
   test(
-    "every coordinator tool is offered once with an object schema, the core stays loaded, and only the Principal reads the control plane",
+    "every coordinator tool is offered once with an object schema, the core stays loaded, and the Principal reads the control plane",
     async () => {
-      const { ana, ws, general, principal, lia, start } = await team();
+      const { principal, start } = await team();
       requests.length = 0;
       await start("Which sectors do we have?");
-      await settle(server);
-      const said = await ana.browser.json(`${ws}/channels/${general}/messages`, "POST", {
-        body: `@${lia.handle} hello`,
-        clientId: "wiring-lia",
-      });
-      expect(said.status).toBe(201);
       await settle(server);
 
       const principals = requests.filter((r) =>
         r.system.startsWith(`You are ${principal.name} (@${principal.handle})`),
       );
-      const lias = requests.filter((r) => r.system.startsWith(`You are ${lia.name} (@${lia.handle})`));
       expect(principals.length).toBeGreaterThan(0);
-      expect(lias.length).toBeGreaterThan(0);
 
       const req = principals[0];
       if (!req) throw new Error("no request");
@@ -146,10 +136,6 @@ describe("the Principal Agent's control plane", () => {
       for (const r of principals) {
         expect(r.system).toContain("# Control plane");
         expect(r.system).toContain("Sectors own operational work.");
-      }
-      for (const r of lias) {
-        expect(r.system).not.toContain("# Control plane");
-        expect(r.tools.map((t) => t.name)).not.toContain("list_sectors_status");
       }
     },
     SERVER_TEST_MS,

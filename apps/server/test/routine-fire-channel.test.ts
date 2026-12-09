@@ -7,10 +7,11 @@ import { and, eq } from "drizzle-orm";
 import { dueRoutines, registerFire, startRoutineRun } from "../src/routines";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
-const { routines, routineExecutions, agents, channels } = schema;
+const { routines, routineExecutions, channels } = schema;
 
 let server: RunningServer;
 let workspaceId: string;
@@ -20,21 +21,18 @@ let agentId: string;
 let priv: string;
 
 const newAgent = async (name: string, archivedAt: Date | null = null) => {
-  const [row] = await server.deps.db
-    .insert(agents)
-    .values({
-      id: newId("agt"),
-      workspaceId,
-      name,
-      handle: `${name.toLowerCase()}${newId("h").slice(-6)}`,
-      role: "support",
-      instructions: "",
-      model: "claude-haiku-5-5",
-      ownerUserId: ana.user.id,
-      appearance: { color: "blue", eyes: "dot", adornment: "none" },
-      archivedAt,
-    })
-    .returning();
+  const row = await swapPrincipal(server.deps.db, {
+    id: newId("agt"),
+    workspaceId,
+    name,
+    handle: `${name.toLowerCase()}${newId("h").slice(-6)}`,
+    role: "support",
+    instructions: "",
+    model: "claude-haiku-5-5",
+    ownerUserId: ana.user.id,
+    appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    archivedAt,
+  });
   if (!row) throw new Error("no agent");
   return row.id;
 };

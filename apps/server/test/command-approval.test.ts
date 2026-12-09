@@ -11,12 +11,12 @@ import { RunnerClient } from "@vanr/runner/client";
 import { executorCommand } from "@vanr/runner/jobs";
 import { type DeviceStart, pair } from "@vanr/runner/pair";
 import { type CommandSandbox, sandboxOff } from "@vanr/runner/sandbox";
-import { asc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
 import { startJob } from "../src/runners/jobs";
 import type { ApprovalOutcome, ApprovalRequest } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
-import { body, SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
+import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { seedAgent, toolRun } from "./tool-run";
 
@@ -299,58 +299,6 @@ describe("the agent's command approval", () => {
 
       await t.ask("import_file", { fileId: "file_none", path: "secrets/k" });
       expect(t.asked).toHaveLength(2);
-    },
-    SERVER_TEST_MS,
-  );
-
-  test(
-    "the live terminal: a PTY on the runner, raw output to the screen in order and clean text to the model, kept on the step",
-    async () => {
-      const t = await setup(sandboxOn());
-      // Here only the terminal matters.
-      await t.policy("auto");
-      const sent = spyOn(server.deps.hub, "toChannel");
-      try {
-        const command =
-          "[ -t 1 ] && printf '\\033[32mgreen\\033[0m\\n'; printf 'loading 10%%\\rloading 100%%\\n'; stty size <&1; read x; echo \"input=[$x]\"";
-        const posted = await api(t.ana, "POST", `${t.ws}/channels/${t.general}/messages`, {
-          body: `@${t.lia.handle} [[tool:execute_code ${JSON.stringify({ command })}]]`,
-          clientId: "terminal",
-        });
-        await settle(server);
-        const [run] = await server.deps.db
-          .select()
-          .from(schema.runs)
-          .where(eq(schema.runs.sourceMessageId, posted.body.id));
-        const events = await server.deps.db
-          .select()
-          .from(schema.runEvents)
-          .where(eq(schema.runEvents.runId, run?.id ?? ""))
-          .orderBy(asc(schema.runEvents.seq));
-        const result = events.find((e) => e.kind === "tool_result")?.data ?? {};
-        // The model reads clean text: no escapes, the `\r` applied, and the input closed (it doesn't wait).
-        expect(result.isError).toBe(false);
-        expect(String(result.content)).toContain("green\nloading 100%\n30 120\ninput=[]");
-        expect(String(result.content)).not.toContain("\x1b");
-        expect(String(result.content)).not.toContain("loading 10%");
-        // The screen gets the raw output, in pieces, each with its position.
-        const chunks = sent.mock.calls
-          .map(([, e]) => e as { type: string; chunk?: string; offset?: number })
-          .filter((e) => e.type === "run.tool_terminal");
-        expect(chunks.length).toBeGreaterThan(0);
-        let at = 0;
-        for (const c of chunks) {
-          expect(c.offset).toBe(at);
-          at += c.chunk?.length ?? 0;
-        }
-        const raw = chunks.map((c) => c.chunk).join("");
-        expect(raw).toContain("\x1b[32mgreen\x1b[0m\r\n");
-        // And it stays on the step, for the run's steps later.
-        expect(result.terminal).toBe(raw);
-        expect(result.terminalCut).toBe(false);
-      } finally {
-        sent.mockRestore();
-      }
     },
     SERVER_TEST_MS,
   );

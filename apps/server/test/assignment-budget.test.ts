@@ -10,8 +10,8 @@ test("uncapped assignment spending counts toward a new cap; queued jobs contribu
     const at = new Date("2026-11-14T12:00:00Z");
     await db.execute(sql`insert into workspaces (id, name) values ('w1', 'Scratch')`);
     await db.execute(sql`
-      insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance)
-        values ('a1', 'w1', 'Agent', 'agent', 'm', 'u1', '{"color":"blue","eyes":"dots","adornment":"none"}');
+      insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary)
+        values ('a1', 'w1', 'Agent', 'agent', 'm', 'u1', '{"color":"blue","eyes":"dots","adornment":"none"}', true);
     `);
     const row = { id: "as1", limits: { dollars: null as number | null, minutes: null, steps: null } };
     const ledger = postgresLedger(db, {

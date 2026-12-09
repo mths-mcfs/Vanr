@@ -50,6 +50,7 @@ import { HarnessError } from "../src/runtime/remote-harness";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer, TestSocket, waitFor } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { reinstatePrincipal, swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -65,6 +66,36 @@ const {
   routines,
   runs,
 } = schema;
+
+/**
+ * The fake provider, except that the agent `@handle` fails as a Codex agent with no runner did before the Principal
+ * always ran on the model (`runHarnessFor`): the same `HarnessError`, thrown on the model path, so the run ends
+ * `harness.no_environment` with its notice exactly as before.
+ */
+function noRunnerFor(
+  inner: ReturnType<typeof fakeProvider>,
+  handle: string,
+): ReturnType<typeof fakeProvider> {
+  return {
+    ...inner,
+    stream: (req) =>
+      req.system.includes(`(@${handle})`)
+        ? (noEnvironment() as ReturnType<typeof inner.stream>)
+        : inner.stream(req),
+  };
+}
+
+function noEnvironment(): AsyncIterable<never> {
+  return {
+    [Symbol.asyncIterator]() {
+      return {
+        async next(): Promise<IteratorResult<never>> {
+          throw new HarnessError("no_environment", "Codex is not available (no_environment)", "codex", null);
+        },
+      };
+    },
+  };
+}
 
 describe("Wave 2E live WebSocket resumable stream", () => {
   let server: RunningServer;
@@ -763,20 +794,17 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       try {
         const ana = await signedIn(srv, "Ana", "ana@atomic-reply.test");
         const { workspaceId, general } = await seedWorkspace(srv, ana, "Atomic Reply");
-        const [agt] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "AtomBot",
-            handle: "atombot",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "AtomBot",
+          handle: "atombot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await srv.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -1117,20 +1145,17 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       try {
         const ana = await signedIn(srv, "Ana", "ana@deadline-at.test");
         const { workspaceId, general } = await seedWorkspace(srv, ana, "DeadlineAt");
-        const [agt] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "ClockBot",
-            handle: "clockbot",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "ClockBot",
+          handle: "clockbot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await srv.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -1270,20 +1295,17 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       try {
         const ana = await signedIn(srv, "Ana", "ana@lost-ack.test");
         const { workspaceId, general } = await seedWorkspace(srv, ana, "Lost Ack");
-        const [agt] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "AckBot",
-            handle: "ackbot",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "AckBot",
+          handle: "ackbot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await srv.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -1453,34 +1475,28 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       try {
         const ana = await signedIn(srv, "Ana", "ana@lost-ack-reads.test");
         const { workspaceId, general } = await seedWorkspace(srv, ana, "Lost Ack Reads");
-        const [pubBot] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "PubAck",
-            handle: "puback",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
-        const [draftBot] = await srv.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "DraftAck",
-            handle: "draftack",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "green", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const pubBot = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "PubAck",
+          handle: "puback",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
+        const draftBot = await swapPrincipal(srv.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "DraftAck",
+          handle: "draftack",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "green", eyes: "dot", adornment: "none" },
+        });
         if (!pubBot || !draftBot) throw new Error("agent insert failed");
         await srv.deps.db.insert(channelMemberships).values([
           { channelId: general, memberType: "agent", memberId: pubBot.id, draftFirst: false },
@@ -1493,6 +1509,8 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           failReceiptReads: number;
           isDraft: boolean;
         }) => {
+          // One agent per workspace: the scenario's bot is the Principal Agent while it runs.
+          await reinstatePrincipal(srv.deps.db, opts.agent.id);
           const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
           const off = srv.deps.hub.onPublish((_target, ev) => {
             if (ev.type === "run.completed") {
@@ -1662,40 +1680,31 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     let codexBot: typeof agents.$inferSelect;
 
     beforeAll(async () => {
-      srv = await startTestServer({ modelProvider: fakeProvider() });
+      srv = await startTestServer({ modelProvider: noRunnerFor(fakeProvider(), "codexnoenv") });
       ana = await signedIn(srv, "Ana", "ana@r3-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 3 Regressions"));
-      const [b] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R3Bot",
-          handle: "r3bot",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [cb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "CodexNoEnv",
-          handle: "codexnoenv",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          harnessKind: "codex",
-          harnessFallback: false,
-          environmentId: null,
-          ownerUserId: ana.user.id,
-          appearance: { color: "purple", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const b = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R3Bot",
+        handle: "r3bot",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      const cb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "CodexNoEnv",
+        handle: "codexnoenv",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "purple", eyes: "dot", adornment: "none" },
+      });
       if (!b || !cb) throw new Error("agent insert failed");
       bot = b;
       codexBot = cb;
@@ -1731,6 +1740,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "zero-row finish with unavailable receipt reads never emits failed completion or marks dispatch failed",
       async () => {
+        await reinstatePrincipal(srv.deps.db, bot.id);
         const origDb = srv.deps.db;
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
         const off = srv.deps.hub.onPublish((_t, ev) => {
@@ -1846,6 +1856,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "readable runs receipt with failed message lookup preserves finalMessageId on run.completed",
       async () => {
+        await reinstatePrincipal(srv.deps.db, bot.id);
         const origDb = srv.deps.db;
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
         const off = srv.deps.hub.onPublish((_t, ev) => {
@@ -1941,6 +1952,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "normal public harness failure emits saved notice messageId on run.completed",
       async () => {
+        await reinstatePrincipal(srv.deps.db, codexBot.id);
         const origDb = srv.deps.db;
         const completedEvents: Array<{
           runId?: string;
@@ -2004,34 +2016,28 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       srv = await startTestServer({ modelProvider: fakeProvider() });
       ana = await signedIn(srv, "Ana", "ana@r4-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 4 Regressions"));
-      const [pb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R4Pub",
-          handle: "r4pub",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [dbot] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R4Draft",
-          handle: "r4draft",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "green", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const pb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R4Pub",
+        handle: "r4pub",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      const dbot = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R4Draft",
+        handle: "r4draft",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "green", eyes: "dot", adornment: "none" },
+      });
       if (!pb || !dbot) throw new Error("agent insert failed");
       pubBot = pb;
       draftBot = dbot;
@@ -2067,6 +2073,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "unresolved zero-row finish defers onRunEnd until reads recover, then tick() finalizes dispatch/reaction/session/onRunEnd once, and boot cleanupInterruptedRuns() reconciles claimed dispatches of terminal runs",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
@@ -2336,6 +2343,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "overlapping boot cleanup before reply or draft commit rolls back the insert and reconciles against failed/interrupted instead of emitting done/answered",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{
@@ -2359,6 +2367,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         });
 
         const runOverlapScenario = async (agent: typeof pubBot, clientId: string, isDraft: boolean) => {
+          await reinstatePrincipal(srv.deps.db, agent.id);
           let injectedCleanup = false;
           let capturedRunId: string | null = null;
           srv.deps.db = new Proxy(origDb, {
@@ -2487,40 +2496,31 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     let codexDraftBot: typeof agents.$inferSelect;
 
     beforeAll(async () => {
-      srv = await startTestServer({ modelProvider: fakeProvider() });
+      srv = await startTestServer({ modelProvider: noRunnerFor(fakeProvider(), "r5codexdraft") });
       ana = await signedIn(srv, "Ana", "ana@r5-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 5 Regressions"));
-      const [pb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R5Pub",
-          handle: "r5pub",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [cd] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R5CodexDraft",
-          handle: "r5codexdraft",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          harnessKind: "codex",
-          harnessFallback: false,
-          environmentId: null,
-          ownerUserId: ana.user.id,
-          appearance: { color: "purple", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const pb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R5Pub",
+        handle: "r5pub",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      const cd = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R5CodexDraft",
+        handle: "r5codexdraft",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "purple", eyes: "dot", adornment: "none" },
+      });
       if (!pb || !cd) throw new Error("agent insert failed");
       pubBot = pb;
       codexDraftBot = cd;
@@ -2559,6 +2559,8 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       isDraft: boolean;
       clientId?: string;
     }) => {
+      // One agent per workspace: the scenario's bot is the Principal Agent while it runs.
+      await reinstatePrincipal(srv.deps.db, opts.agent.id);
       const origDb = srv.deps.db;
       let issueId: string | null = null;
       if (opts.issueTitle) {
@@ -2671,6 +2673,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P2: failed top-level finish() after acknowledged reply commit defers onRunEnd and recovers dispatch, reaction, session, and run.completed on tick without duplicating message.posted",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
@@ -2805,6 +2808,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: recovery emits draft.created once for a committed private failed draft after lost ACK and unreadable zero-row finish",
       async () => {
+        await reinstatePrincipal(srv.deps.db, codexDraftBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{
@@ -2894,6 +2898,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: failed 👀 reaction delete during finalization keeps cleanup retryable on both the next tick and boot cleanupInterruptedRuns()",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
@@ -3053,6 +3058,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: failed effectsPending=false write after message.posted finishes remaining effects on retry without emitting a second message.posted",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
@@ -3166,61 +3172,51 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     let streamHandler: ((req: ModelRequest) => AsyncIterable<unknown>) | null = null;
 
     beforeAll(async () => {
-      const fake = fakeProvider();
+      const fake = noRunnerFor(fakeProvider(), "r6codexpub");
       srv = await startTestServer({
         modelProvider: {
           kind: "fake",
           stream: (req) =>
-            (streamHandler ? streamHandler(req) : fake.stream(req)) as ReturnType<typeof fake.stream>,
+            (streamHandler && !req.system.includes("(@r6codexpub)")
+              ? streamHandler(req)
+              : fake.stream(req)) as ReturnType<typeof fake.stream>,
         },
       });
       ana = await signedIn(srv, "Ana", "ana@r6-regressions.test");
       ({ workspaceId, general } = await seedWorkspace(srv, ana, "Round 6 Regressions"));
-      const [pb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R6Pub",
-          handle: "r6pub",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "blue", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [dbot] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R6Draft",
-          handle: "r6draft",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          ownerUserId: ana.user.id,
-          appearance: { color: "green", eyes: "dot", adornment: "none" },
-        })
-        .returning();
-      const [cpb] = await srv.deps.db
-        .insert(agents)
-        .values({
-          id: newId("agt"),
-          workspaceId,
-          name: "R6CodexPub",
-          handle: "r6codexpub",
-          role: "support",
-          instructions: "",
-          model: "claude-haiku-5-5",
-          harnessKind: "codex",
-          harnessFallback: false,
-          environmentId: null,
-          ownerUserId: ana.user.id,
-          appearance: { color: "purple", eyes: "dot", adornment: "none" },
-        })
-        .returning();
+      const pb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R6Pub",
+        handle: "r6pub",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      const dbot = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R6Draft",
+        handle: "r6draft",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "green", eyes: "dot", adornment: "none" },
+      });
+      const cpb = await swapPrincipal(srv.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "R6CodexPub",
+        handle: "r6codexpub",
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "purple", eyes: "dot", adornment: "none" },
+      });
       if (!pb || !dbot || !cpb) throw new Error("agent insert failed");
       pubBot = pb;
       draftBot = dbot;
@@ -3259,6 +3255,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P2: failed terminal UPDATE runs in error and cancel handlers defers onRunEnd and recovers on tick()",
       async () => {
+        await reinstatePrincipal(srv.deps.db, codexPubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{
@@ -3500,6 +3497,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             },
           });
 
+          await reinstatePrincipal(origDb, pubBot.id);
           let runIdB = "";
           let triggerMessageIdB = "";
           try {
@@ -3586,6 +3584,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: canceling a multi-turn private draft run after turn 1 saves its draft emits draft.created only once with zero DB faults",
       async () => {
+        await reinstatePrincipal(srv.deps.db, draftBot.id);
         const origDb = srv.deps.db;
         const draftEvents: Array<{ draft?: { id?: string; runId?: string } }> = [];
         const stoppedEvents: Array<{ runId?: string }> = [];
@@ -3689,6 +3688,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "P3: rolled-back turn-2 public harness notice never attaches turn-1 ordinary reply ID to run.completed",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const completedEvents: Array<{
           runId?: string;
@@ -3828,6 +3828,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "Round 7 P2: overlapping tick() retry write rejecting while original closeWaits()/ended() finishes preserves explicit canceled outcome",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const completedEvents: Array<{ runId?: string; status?: string; errorCode?: string }> = [];
@@ -4081,6 +4082,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
     test(
       "Round 8 P3: rejected retry on a generic fallback preserves generic marker so a subsequent resolved canceled outcome upgrades it cleanly",
       async () => {
+        await reinstatePrincipal(srv.deps.db, pubBot.id);
         const origDb = srv.deps.db;
         const runEnds: Array<{ runId: string; status: string; errorCode: string | null }> = [];
         const stoppedEvents: Array<{ runId?: string }> = [];
@@ -4380,20 +4382,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         const ana = await signedIn(s1, "Ana", "ana@w2e-deb.test");
         const { workspaceId } = await seedWorkspace(s1, ana, "W2E Debate");
         const mkAgent = async (handle: string) => {
-          const [a] = await s1.deps.db
-            .insert(agents)
-            .values({
-              id: newId("agt"),
-              workspaceId,
-              name: handle,
-              handle,
-              role: "support",
-              instructions: "",
-              model: "claude-haiku-5-5",
-              ownerUserId: ana.user.id,
-              appearance: { color: "blue", eyes: "dot", adornment: "none" },
-            })
-            .returning();
+          const a = await swapPrincipal(s1.deps.db, {
+            id: newId("agt"),
+            workspaceId,
+            name: handle,
+            handle,
+            role: "support",
+            instructions: "",
+            model: "claude-haiku-5-5",
+            ownerUserId: ana.user.id,
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+          });
           if (!a) throw new Error("agent insert failed");
           return a;
         };
@@ -4585,20 +4584,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
 
         const ana = await signedIn(server1, "Ana", "ana@w2e-rtn.test");
         const { workspaceId, general } = await seedWorkspace(server1, ana, "W2E Routine");
-        const [agt] = await server1.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "Rita",
-            handle: "rita",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(server1.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "Rita",
+          handle: "rita",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await server1.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -4942,20 +4938,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           visibility: "private",
           members: [ana, bob],
         });
-        const [agt] = await s1.deps.db
-          .insert(agents)
-          .values({
-            id: newId("agt"),
-            workspaceId,
-            name: "EdgeBot",
-            handle: "edgebot",
-            role: "support",
-            instructions: "",
-            model: "claude-haiku-5-5",
-            ownerUserId: ana.user.id,
-            appearance: { color: "blue", eyes: "dot", adornment: "none" },
-          })
-          .returning();
+        const agt = await swapPrincipal(s1.deps.db, {
+          id: newId("agt"),
+          workspaceId,
+          name: "EdgeBot",
+          handle: "edgebot",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        });
         if (!agt) throw new Error("agent insert failed");
         await s1.deps.db.insert(channelMemberships).values({
           channelId: general,
@@ -6001,181 +5994,39 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
   );
 
   test(
-    "S4 expired debate-target routine enforces deadline & S5 rejected PENDING debate workflow recovers via retry and debateDeadlines sweep",
+    "S5 rejected PENDING debate workflow recovers via retry and the debateDeadlines sweep, with cursor rotation past parked debates",
     async () => {
-      const url = await testDatabaseUrl("vanr_w2e_s4_s5");
+      const url = await testDatabaseUrl("vanr_w2e_s5");
       const admin = postgres(url, { max: 2, onnotice: () => {} });
       let dbosSrv: RunningServer | null = null;
-      let modelCalls = 0;
 
       try {
         dbosSrv = await startTestServer({
           env: { DATABASE_URL: url },
           engine: "dbos",
-          modelProvider: makeDebateProvider((_agent, synth) => {
-            modelCalls++;
-            return synth
+          modelProvider: makeDebateProvider((_agent, synth) =>
+            synth
               ? JSON.stringify({ summary: "Recovered debate synthesis", decision: "Ship" })
-              : debatePosition("Ship");
-          }),
+              : debatePosition("Ship"),
+          ),
         });
         const s = dbosSrv;
-        const ana = await signedIn(s, "Ana", "ana@w2e-s4s5.test");
-        const { workspaceId } = await seedWorkspace(s, ana, "W2E S4 S5");
-        const [agtA, agtB] = await s.deps.db
-          .insert(agents)
-          .values([
-            {
-              id: newId("agt"),
-              workspaceId,
-              name: "Ada",
-              handle: "ada",
-              role: "support",
-              instructions: "",
-              model: "claude-haiku-5-5",
-              ownerUserId: ana.user.id,
-              appearance: { color: "blue", eyes: "dot", adornment: "none" },
-            },
-            {
-              id: newId("agt"),
-              workspaceId,
-              name: "Beto",
-              handle: "beto",
-              role: "support",
-              instructions: "",
-              model: "claude-haiku-5-5",
-              ownerUserId: ana.user.id,
-              appearance: { color: "green", eyes: "dot", adornment: "none" },
-            },
-          ])
-          .returning();
-        if (!agtA || !agtB) throw new Error("agent insert failed");
-
-        // S4a: Expired old-version debate-target routine with NO committed debate -> MUST fail `time_limit`,
-        // creating ZERO debates and making ZERO model calls!
-        const debateRtn = await insertRoutine(s.deps, {
+        const ana = await signedIn(s, "Ana", "ana@w2e-s5.test");
+        const { workspaceId } = await seedWorkspace(s, ana, "W2E S5");
+        // One seat is enough: S5 is the durable recovery of a debate's workflow, not who sits at it. (The S4 half,
+        // a debate routine's deadline with two agents, left with the multi-agent cutover.)
+        const agtA = await swapPrincipal(s.deps.db, {
+          id: newId("agt"),
           workspaceId,
-          active: true,
-          createdBy: ana.user.id,
-          author: { type: "person", id: ana.user.id },
-          content: {
-            name: "S4 Debate Routine",
-            prompt: "Decide whether to ship",
-            agentId: agtA.id,
-            target: { kind: "debate", agentIds: [agtA.id, agtB.id], roundLimit: 1 },
-            triggers: [{ kind: "webhook" }],
-            policy: {
-              missed: "once",
-              missedWindowMin: 60,
-              overlap: "skip",
-              maxCostUsd: 2,
-              maxSteps: 12,
-              maxMinutes: 30,
-              retries: 0,
-              pauseAfterFailures: 3,
-              alert: "dm",
-              review: false,
-            },
-          },
+          name: "Ada",
+          handle: "ada",
+          role: "support",
+          instructions: "",
+          model: "claude-haiku-5-5",
+          ownerUserId: ana.user.id,
+          appearance: { color: "blue", eyes: "dot", adornment: "none" },
         });
-        const regExpired = await registerFire(s.deps, debateRtn.id, {
-          trigger: "webhook",
-          key: "s4-expired-1",
-        });
-        if (regExpired.duplicate) throw new Error("unexpected duplicate");
-        const expiredStart = new Date(Date.now() - 50 * 60_000);
-        const expiredDeadline = new Date(Date.now() - 20 * 60_000);
-        await s.deps.db
-          .update(routineExecutions)
-          .set({ status: "running", startedAt: expiredStart, deadlineAt: expiredDeadline })
-          .where(eq(routineExecutions.id, regExpired.run.id));
-        await s.deps.db
-          .update(routines)
-          .set({ runningSince: expiredStart, runningUntil: expiredDeadline })
-          .where(eq(routines.id, debateRtn.id));
-        await admin`
-          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
-            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
-          values
-            (${routineWorkflowId(regExpired.run.id)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expiredStart.getTime()}, ${expiredStart.getTime()}, 'v0-old', 'vanr-durable')
-          on conflict (workflow_uuid) do nothing
-        `;
-
-        const callsBeforeS4a = modelCalls;
-        await drainQueues(s.deps);
-        await waitFor(async () => {
-          const [exec] = await s.deps.db
-            .select()
-            .from(routineExecutions)
-            .where(eq(routineExecutions.id, regExpired.run.id));
-          return exec?.status === "failed";
-        });
-        await s.deps.runtime.settle();
-
-        const [s4aExec] = await s.deps.db
-          .select()
-          .from(routineExecutions)
-          .where(eq(routineExecutions.id, regExpired.run.id));
-        expect(s4aExec?.status).toBe("failed");
-        expect(s4aExec?.reason).toBe("time_limit");
-        expect(s4aExec?.summaryKey).toBe("routines.run.time_limit");
-        const s4aDebates = await s.deps.db
-          .select()
-          .from(debates)
-          .where(eq(debates.id, `deb_${regExpired.run.id}`));
-        expect(s4aDebates).toHaveLength(0);
-        expect(modelCalls).toBe(callsBeforeS4a);
-
-        // S4b: Expired old-version debate-target routine whose deterministic debate ALREADY committed ->
-        // MUST recover `ok` with the existing debate instead of failing `time_limit` or duplicating!
-        const regCommitted = await registerFire(s.deps, debateRtn.id, {
-          trigger: "webhook",
-          key: "s4-committed-1",
-        });
-        if (regCommitted.duplicate) throw new Error("unexpected duplicate");
-        const preDebate = await openDebate(s.deps, {
-          id: `deb_${regCommitted.run.id}`,
-          workspaceId,
-          title: "S4 Debate Routine",
-          goal: "Decide whether to ship",
-          agentIds: [agtA.id, agtB.id],
-          roundLimit: 0,
-          createdBy: { type: "agent", id: agtA.id },
-          requesterUserId: ana.user.id,
-          origin: { kind: "routine", agentId: agtA.id, routineId: debateRtn.id },
-          deferAdvance: true,
-        });
-        await s.deps.db
-          .update(routineExecutions)
-          .set({ status: "running", startedAt: expiredStart, deadlineAt: expiredDeadline })
-          .where(eq(routineExecutions.id, regCommitted.run.id));
-        await s.deps.db
-          .update(routines)
-          .set({ runningSince: expiredStart, runningUntil: expiredDeadline })
-          .where(eq(routines.id, debateRtn.id));
-        await admin`
-          insert into ${admin(DURABLE_SCHEMA)}.workflow_status
-            (workflow_uuid, status, name, class_name, config_name, authenticated_user, assumed_role, authenticated_roles, request, output, error, executor_id, created_at, updated_at, application_version, application_id)
-          values
-            (${routineWorkflowId(regCommitted.run.id)}, 'PENDING', 'routine', '', '', '', '', '[]', '{}', null, null, 'test', ${expiredStart.getTime()}, ${expiredStart.getTime()}, 'v0-old', 'vanr-durable')
-          on conflict (workflow_uuid) do nothing
-        `;
-        await drainQueues(s.deps);
-        await waitFor(async () => {
-          const [exec] = await s.deps.db
-            .select()
-            .from(routineExecutions)
-            .where(eq(routineExecutions.id, regCommitted.run.id));
-          const [deb] = await s.deps.db.select().from(debates).where(eq(debates.id, preDebate.id));
-          return exec?.status === "ok" && deb?.status === "done";
-        });
-        await s.deps.runtime.settle();
-        const [s4bExec] = await s.deps.db
-          .select()
-          .from(routineExecutions)
-          .where(eq(routineExecutions.id, regCommitted.run.id));
-        expect(s4bExec?.status).toBe("ok");
-        expect(s4bExec?.summaryVars?.debateId).toBe(preDebate.id);
+        if (!agtA) throw new Error("agent insert failed");
 
         // S5a: Open debate WITHOUT a deadline whose real `PENDING` workflow rejects while an advance is queued,
         // and stays in `ERROR` after `advanceDurable`'s bounded retry -> the VERY NEXT `debateDeadlines` sweep
@@ -6184,7 +6035,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           workspaceId,
           title: "S5 Sweep No-Deadline Debate",
           goal: "Should we enable S5 sweep recovery?",
-          agentIds: [agtA.id, agtB.id],
+          agentIds: [agtA.id],
           roundLimit: 0,
           createdBy: { type: "person", id: ana.user.id },
           requesterUserId: ana.user.id,
@@ -6352,7 +6203,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             workspaceId,
             title: "S5 Immediate Retry Debate",
             goal: "Should advanceDurable retry once after rejected wait?",
-            agentIds: [agtA.id, agtB.id],
+            agentIds: [agtA.id],
             roundLimit: 0,
             createdBy: { type: "person", id: ana.user.id },
             requesterUserId: ana.user.id,

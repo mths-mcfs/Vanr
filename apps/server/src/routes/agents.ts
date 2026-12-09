@@ -47,23 +47,22 @@ import {
   channelViewer,
   lockPrincipal,
   monthStart,
-  namesPrincipal,
   outsideAnonymousDebate,
   principalOf,
   requireActiveAgent,
   requireAgentEditor,
   requireCredential,
   seesSpend,
-  takePrincipal,
   toAgent,
   toAgentDetail,
 } from "../agents";
 import { readableChannel } from "../channels";
 import { type AppDeps, type AppEnv, requireUser, type WorkspaceMember } from "../context";
 import { archiveAgent, waitingForMe } from "../control";
-import { isUniqueViolation } from "../db-errors";
+import { isUniqueViolation, pgConstraint } from "../db-errors";
 import { importInstructions, parseGithubUrl } from "../github";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
+import { BUILTIN_SCOPES } from "../integrations/catalog";
 import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
@@ -83,7 +82,7 @@ import { toSkill } from "./skills";
 
 const { agents, credentials, channels, channelMemberships, members, users, runs, runEvents, workspaces } =
   schema;
-const { skills, skillGrants, delegations, messages, agentGrants, instructionVersions } = schema;
+const { skills, skillGrants, messages, agentGrants, instructionVersions } = schema;
 
 function toInstructionVersion(v: InstructionVersionRow): InstructionVersion {
   return {
@@ -207,6 +206,9 @@ const samePair = (row: AgentRow) =>
     sql`${agents.advisorModel} is not distinct from ${row.advisorModel}`,
   );
 const pairChanged = () => conflict("agent.changed", "Someone else just changed this agent. Try again.");
+/** A workspace has exactly one active agent, its Principal Agent: another one is never created. */
+const singleton = () =>
+  conflict("agent.singleton", "This workspace already has its Principal Agent; it has no other agents");
 
 const agentFields = {
   name: z.string().trim().min(1).max(60),
@@ -234,7 +236,6 @@ const createInput = z
     appearance: appearance.optional(),
     channelIds: z.array(z.string().min(1).max(64)).max(100).optional(),
     advisor: advisor.optional(),
-    isPrimary: z.boolean().optional(),
   })
   .strict();
 
@@ -250,7 +251,6 @@ const updateInput = z
     budgetPerMonthUsd: agentFields.budgetPerMonthUsd,
     appearance: agentFields.appearance,
     advisor: agentFields.advisor,
-    isPrimary: z.boolean(),
     instructionsReason: z.string().trim().max(500),
   })
   .partial()
@@ -431,7 +431,8 @@ export function registerAgents(app: Hono<AppEnv>) {
     const me = requirePermission(c, "manage_agents");
     const { db, now } = c.get("deps");
     const input = await readJson(c, createInput);
-    if (input.isPrimary && !namesPrincipal(me)) throw forbidden();
+    // A workspace has one agent, its Principal Agent: a second one is refused before anything else is checked.
+    if (await principalOf(db, me.workspaceId)) throw singleton();
     if ((await takenHandles(db, me.workspaceId)).has(input.handle)) {
       throw conflict("agent.handle_taken", "That @ is already in use", { handle: input.handle });
     }
@@ -444,7 +445,8 @@ export function registerAgents(app: Hono<AppEnv>) {
     try {
       row = await withKeysHeld(c.get("deps"), me.workspaceId, async (held) => {
         const { tx } = held;
-        if (input.isPrimary) await lockPrincipal(tx, me.workspaceId);
+        await lockPrincipal(tx, me.workspaceId);
+        if (await principalOf(tx, me.workspaceId)) throw singleton();
         await requireCredential(tx, me.workspaceId, input.credentialId);
         const model =
           input.model ??
@@ -468,6 +470,7 @@ export function registerAgents(app: Hono<AppEnv>) {
             credentialId: input.credentialId ?? null,
             budgetPerMonthUsd: input.budgetPerMonthUsd ?? null,
             ...advised,
+            isPrimary: true,
             createdBy: me.userId,
           })
           .returning();
@@ -484,10 +487,15 @@ export function registerAgents(app: Hono<AppEnv>) {
           { id, workspaceId: me.workspaceId, instructions: input.instructions ?? "" },
           { type: "person", id: me.userId },
         );
-        // A new agent starts with everything granted; the access tab narrows it.
-        await tx
-          .insert(agentGrants)
-          .values({ agentId: id, workspaceId: me.workspaceId, connectionId: "", scope: "*" });
+        // The Principal Agent's grants: every built-in area, no connector and no `*` (as `ensurePrincipal`).
+        await tx.insert(agentGrants).values(
+          BUILTIN_SCOPES.map((scope) => ({
+            agentId: id,
+            workspaceId: me.workspaceId,
+            connectionId: "",
+            scope: scope.id,
+          })),
+        );
         const autoGranted = await tx
           .select({ id: skills.id })
           .from(skills)
@@ -497,14 +505,15 @@ export function registerAgents(app: Hono<AppEnv>) {
             .insert(skillGrants)
             .values(autoGranted.map((s) => ({ agentId: id, skillId: s.id, enabled: true })));
         }
-        if (!created || !input.isPrimary) return created;
-        await takePrincipal(tx, me.workspaceId, id);
-        return { ...created, isPrimary: true };
+        return created;
       });
     } catch (err) {
-      // Two creations with the same @ at once: the unique index decides.
-      if (isUniqueViolation(err))
+      if (isUniqueViolation(err)) {
+        // A Principal created past the lock (a write that doesn't take it): the singleton index still decides.
+        if (pgConstraint(err) === "agents_workspace_singleton_uq") throw singleton();
+        // Two creations with the same @ at once: the unique index decides.
         throw conflict("agent.handle_taken", "That @ is already in use", { handle: input.handle });
+      }
       throw err;
     }
     if (!row) throw new Error("agent insert returned nothing");
@@ -564,7 +573,6 @@ export function registerAgents(app: Hono<AppEnv>) {
       );
       if (restricted.length > 0) throw forbidden();
     }
-    if (input.isPrimary !== undefined && !namesPrincipal(me)) throw forbidden();
     await requireMemberIds(db, me.workspaceId, [
       ...(input.ownerUserId ? [input.ownerUserId] : []),
       ...(input.audience?.userIds ?? []),
@@ -577,7 +585,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     // All or nothing: no run starts on the new model with the old budget, and a refused edit leaves nothing behind.
     const updated = await withKeysHeld(deps, me.workspaceId, async (held) => {
       const { tx } = held;
-      if (input.isPrimary !== undefined) await lockPrincipal(tx, me.workspaceId);
       await requireCredential(tx, me.workspaceId, input.credentialId);
       if (model !== row.model || credentialId !== row.credentialId)
         await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model, held);
@@ -604,15 +611,12 @@ export function registerAgents(app: Hono<AppEnv>) {
             ? { budgetPerMonthUsd: input.budgetPerMonthUsd, budgetNotice: null }
             : {}),
           ...(input.appearance !== undefined ? { appearance: input.appearance } : {}),
-          ...(input.isPrimary === false ? { isPrimary: false } : {}),
           updatedAt: now(),
         })
         .where(binds ? samePair(row) : eq(agents.id, row.id))
         .returning();
       if (!saved) throw binds ? pairChanged() : notFound("Agent not found");
-      if (!input.isPrimary) return saved;
-      await takePrincipal(tx, me.workspaceId, saved.id);
-      return { ...saved, isPrimary: true };
+      return saved;
     });
     // Who may talk to the agent changed: whoever no longer may stops watching its browser now.
     if (input.audience !== undefined || input.ownerUserId !== undefined) await recheckLiveViews(deps);
@@ -630,7 +634,7 @@ export function registerAgents(app: Hono<AppEnv>) {
   });
 
   // Archive: the agent leaves the lists, its runs stop and what they wait on closes; its @ stays reserved. The
-  // Principal Agent answers 409 `agent.principal` until another agent takes the role (`archiveAgent`).
+  // Principal Agent, the workspace's only agent, always answers 409 `agent.principal` (`archiveAgent`).
   app.delete(`${WORKSPACE}/agents/:agentId`, async (c) => {
     const me = requirePermission(c, "manage_agents");
     await archiveAgent(c.get("deps"), me.workspaceId, param(c, "agentId"), me.userId);
@@ -1165,7 +1169,7 @@ export function registerAgents(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/team`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const { db, now } = deps;
+    const { db } = deps;
     const agentRows = await db
       .select()
       .from(agents)
@@ -1177,21 +1181,6 @@ export function registerAgents(app: Hono<AppEnv>) {
       .innerJoin(users, eq(users.id, members.userId))
       .where(eq(members.workspaceId, me.workspaceId))
       .orderBy(asc(users.name));
-    const since = new Date(now().getTime() - 24 * 60 * 60 * 1000);
-    // A delegation shows under the rule of the run that asked it, so one asked from a channel the person doesn't
-    // read doesn't say it happened.
-    const recent = await db
-      .select()
-      .from(delegations)
-      .where(
-        and(
-          eq(delegations.workspaceId, me.workspaceId),
-          gte(delegations.createdAt, since),
-          inArray(delegations.runId, db.select({ id: runs.id }).from(runs).where(readableRuns(db, me))),
-        ),
-      )
-      .orderBy(desc(delegations.createdAt))
-      .limit(100);
     const busy = await busyFor(deps, me);
     const testModel = await deps.testModelFor(me.workspaceId);
     const team: Team = {
@@ -1211,12 +1200,6 @@ export function registerAgents(app: Hono<AppEnv>) {
         };
       }),
       people,
-      delegations: recent.map((x) => ({
-        requesterAgentId: x.requesterAgentId,
-        delegateAgentId: x.delegateAgentId,
-        status: x.status,
-        at: x.createdAt.toISOString(),
-      })),
     };
     return c.json(team);
   });

@@ -363,11 +363,12 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
 
 /**
  * What the drafter may use from the sector: its Bases, the official policy pages of the sector and of the workspace
- * the caller can read (a restricted page's title never reaches the model), its granted agents and connections.
+ * the caller can read (a restricted page's title never reaches the model), and its granted connections. A sector runs
+ * on itself: no agent is offered.
  */
 export async function builderContext(db: Db, me: WorkspaceMember, sectorId: string): Promise<BuilderContext> {
-  const { dbDatabases, knowledgePages, sectorGrants, connections, agents } = schema;
-  const [bases, pages, grants, granted] = await Promise.all([
+  const { dbDatabases, knowledgePages, sectorGrants, connections } = schema;
+  const [bases, pages, grants] = await Promise.all([
     db
       .select({ id: dbDatabases.id, name: dbDatabases.title })
       .from(dbDatabases)
@@ -399,19 +400,6 @@ export async function builderContext(db: Db, me: WorkspaceMember, sectorId: stri
         ),
       )
       .limit(50),
-    db
-      .select({ id: agents.id, name: agents.name })
-      .from(sectorGrants)
-      .innerJoin(agents, and(eq(agents.id, sectorGrants.resourceId), eq(agents.workspaceId, me.workspaceId)))
-      .where(
-        and(
-          eq(sectorGrants.workspaceId, me.workspaceId),
-          eq(sectorGrants.sectorId, sectorId),
-          eq(sectorGrants.resourceKind, "agent"),
-          isNull(sectorGrants.revokedAt),
-        ),
-      )
-      .limit(50),
   ]);
   const viewer = { workspaceId: me.workspaceId, userId: me.userId };
   const policies: { id: string; title: string }[] = [];
@@ -421,7 +409,6 @@ export async function builderContext(db: Db, me: WorkspaceMember, sectorId: stri
   return {
     bases,
     policies: policies.slice(0, 50),
-    agents: granted,
     connectors: [...new Set(grants.map((g) => g.connector))],
     runners: await sectorRunners(db, me.workspaceId, sectorId),
   };
