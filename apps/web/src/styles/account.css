@@ -1,0 +1,184 @@
+/*
+ * The account screens: everything before the workspace (sign in, sign up, password, email,
+ * invitation, the first workspace). They live outside the frame's card: the page is the frame,
+ * with its grain, and the one raised thing on it is a group under the product's mark.
+ */
+@layer vanr.app {
+  .account {
+    position: relative;
+    min-height: 100%;
+    background-color: var(--vr-bg-desk);
+    background-image: var(--vr-grain-desk);
+  }
+
+  /* Each control is as wide as its own text, so a choice is never cut. */
+  .account__controls {
+    position: absolute;
+    top: var(--vr-space-3);
+    right: var(--vr-space-4);
+    display: grid;
+    grid-auto-columns: max-content;
+    grid-auto-flow: column;
+    gap: var(--vr-space-2);
+  }
+
+  .account__column {
+    display: flex;
+    flex-direction: column;
+    width: min(25rem, calc(100% - 2 * var(--vr-space-4)));
+    margin-inline: auto;
+    padding-block: max(var(--vr-space-12), 14vh) var(--vr-space-12);
+  }
+
+  .account__mark {
+    align-self: center;
+    margin-bottom: var(--vr-space-6);
+  }
+
+  .account__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-5);
+    padding: var(--vr-space-6);
+  }
+
+  .account__head {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+  }
+
+  .account__step {
+    color: var(--vr-fg-subtle);
+  }
+
+  .account__title {
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+    text-wrap: balance;
+    overflow-wrap: break-word;
+  }
+
+  .account__title:focus-visible {
+    outline: none;
+  }
+
+  .account__why {
+    color: var(--vr-fg-muted);
+    overflow-wrap: break-word;
+  }
+
+  .account__form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+  }
+
+  /* A field the step's sentence names, with its hint under it. */
+  .account__field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .account__hint {
+    color: var(--vr-fg-muted);
+  }
+
+  .account__body > .vr-spinner {
+    align-self: center;
+  }
+
+  /* On the raised group a field takes the sheet's color, so it still reads as a field. */
+  .account__group .vr-control:not(:disabled) {
+    background-color: var(--vr-bg-canvas);
+    box-shadow: var(--vr-shadow-well);
+  }
+
+  .account__primary {
+    width: 100%;
+    margin-top: var(--vr-space-1);
+  }
+
+  /* A failed submit: one calm sentence under the fields, not a box. */
+  .account__problem {
+    color: var(--vr-danger-fg);
+    overflow-wrap: break-word;
+  }
+
+  .account__problem--busy {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2) var(--vr-space-3);
+    color: var(--vr-fg-muted);
+  }
+
+  /* A link that sits inside the group, under the primary action. */
+  .account__aside {
+    align-self: center;
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .account__aside:hover {
+    color: var(--vr-fg);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+
+  /* The quiet line under the group: the way to the other path. */
+  .account__after {
+    margin-top: var(--vr-space-5);
+    text-align: center;
+    color: var(--vr-fg-muted);
+  }
+
+  .account__link {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+    text-decoration: none;
+  }
+
+  .account__link:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+
+  .account__link-button {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+    cursor: pointer;
+  }
+
+  .account__link-button:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+
+  .account__data {
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+  }
+
+  @media (max-width: 480px) {
+    .account__controls {
+      position: static;
+      justify-content: end;
+      padding: var(--vr-space-3) var(--vr-space-4) 0;
+    }
+
+    .account__column {
+      padding-top: var(--vr-space-8);
+    }
+
+    .account__body {
+      padding: var(--vr-space-5);
+    }
+  }
+}

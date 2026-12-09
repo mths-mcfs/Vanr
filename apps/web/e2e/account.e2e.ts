@@ -29,6 +29,8 @@ test("new workspace: a signed-in person names a workspace and lands in it", asyn
 
   const name = "Birchwood Studio";
   await page.getByLabel(t("account", "workspace.name")).fill(name);
+  // One question per step: the name, then what the team does.
+  await page.getByRole("button", { name: t("account", "workspace.next") }).click();
   await page.getByLabel(t("account", "workspace.context")).fill("A small design studio.");
   await page.getByRole("button", { name: t("account", "workspace.submit") }).click();
 

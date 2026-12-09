@@ -1,15 +1,14 @@
 import { isApiError } from "@vanr/client";
 import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { InvitationPreview, Me } from "@vanr/contract";
-import { Button, Callout, Spinner } from "@vanr/ui";
+import { Row, Spinner } from "@vanr/ui";
 import { useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
-import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { href } from "../../routes.ts";
 import { useCompleteSignIn, useSession, useSignOut } from "../../session/react.tsx";
 import { linkToken } from "../../session/redirect.ts";
-import { AccountPage, LoadFailed, ServerProblem, useSubmit } from "./shared.tsx";
+import { AccountPage, LoadFailed, PrimaryAction, ServerProblem, useSubmit } from "./shared.tsx";
 
 /** A date for a person; the raw text when it is not a date. */
 function useDay() {
@@ -26,7 +25,6 @@ function useDay() {
 export function InvitationScreen() {
   const t = useMessages("account");
   const common = useMessages("common");
-  const describe = useErrorMessage();
   // What stands in the address may not be a token at all: then there is no invitation to ask for.
   const token = linkToken(useRouteParams("invitation").token);
   const invitation = useApiQuery("getInvitation", token === undefined ? undefined : { invitationId: token }, {
@@ -57,12 +55,7 @@ export function InvitationScreen() {
     }
     return (
       <AccountPage title={t("invite.failed.title")}>
-        <p role="alert">{describe(invitation.error)}</p>
-        <div className="acct__actions">
-          <Button size="lg" onClick={() => void invitation.refetch()}>
-            {common("action.retry")}
-          </Button>
-        </div>
+        <LoadFailed error={invitation.error} onRetry={() => void invitation.refetch()} />
       </AccountPage>
     );
   }
@@ -71,32 +64,21 @@ export function InvitationScreen() {
   return <Open token={token} invitation={invitation.data} me={me} />;
 }
 
+/** What the invitation is, as rows of the group: the role, who sent it, for whom, until when. */
 function Facts({ invitation }: { invitation: InvitationPreview }) {
   const t = useMessages("account");
   const day = useDay();
   return (
-    <dl className="acct__facts">
-      <div>
-        <dt>{t("invite.detail.role")}</dt>
-        <dd>{t(`invite.role.${invitation.role}`)}</dd>
-      </div>
+    <>
+      <Row kind="property" title={t("invite.detail.role")} value={t(`invite.role.${invitation.role}`)} />
       {invitation.invitedByName !== null && (
-        <div>
-          <dt>{t("invite.detail.invitedBy")}</dt>
-          <dd>{invitation.invitedByName}</dd>
-        </div>
+        <Row kind="property" title={t("invite.detail.invitedBy")} value={invitation.invitedByName} />
       )}
       {invitation.email !== null && (
-        <div>
-          <dt>{t("invite.detail.email")}</dt>
-          <dd className="acct__data">{invitation.email}</dd>
-        </div>
+        <Row kind="property" title={t("invite.detail.email")} value={invitation.email} />
       )}
-      <div>
-        <dt>{t("invite.detail.expires")}</dt>
-        <dd>{day(invitation.expiresAt)}</dd>
-      </div>
-    </dl>
+      <Row kind="property" title={t("invite.detail.expires")} value={day(invitation.expiresAt)} />
+    </>
   );
 }
 
@@ -141,73 +123,69 @@ function Open({
     ((invitation.email !== null && invitation.email !== me.user.email.toLowerCase()) ||
       (isApiError(accept.error) && accept.error.rawCode === "invitation.wrong_email"));
 
+  const signedIn = me !== null && me !== undefined;
   return (
-    <AccountPage title={t("invite.title", { workspace: invitation.workspaceName })}>
-      <Facts invitation={invitation} />
+    <AccountPage
+      title={t("invite.title", { workspace: invitation.workspaceName })}
+      rows={<Facts invitation={invitation} />}
+      // Signed out, the other path is creating an account with the invitation carried along.
+      {...(me === null && {
+        after: (
+          <AppLink className="account__link" route="signup" params={{}} search={carried}>
+            {t("invite.guest.signUp")}
+          </AppLink>
+        ),
+      })}
+    >
       {me === null && (
         <>
-          <p className="acct__why">
+          <p className="account__why">
             {invitation.email === null
               ? t("invite.guest.why")
               : t("invite.guest.whyEmail", { email: invitation.email })}
           </p>
-          <div className="acct__actions">
-            <Button variant="primary" size="lg" onClick={() => void go("login", {}, { search: carried })}>
-              {t("invite.guest.signIn")}
-            </Button>
-            <AppLink className="app-link" route="signup" params={{}} search={carried}>
-              {t("invite.guest.signUp")}
-            </AppLink>
-          </div>
+          <PrimaryAction onClick={() => void go("login", {}, { search: carried })}>
+            {t("invite.guest.signIn")}
+          </PrimaryAction>
         </>
       )}
-      {me !== null && me !== undefined && member && (
+      {signedIn && member && (
         <>
-          <p className="acct__why">{t("invite.member.body", { workspace: invitation.workspaceName })}</p>
-          <div className="acct__actions">
-            <Button
-              variant="primary"
-              size="lg"
-              onClick={() => void go("home", { workspaceId: invitation.workspaceId })}
-            >
-              {t("invite.member.action", { workspace: invitation.workspaceName })}
-            </Button>
-          </div>
+          <p className="account__why">{t("invite.member.body", { workspace: invitation.workspaceName })}</p>
+          <PrimaryAction onClick={() => void go("home", { workspaceId: invitation.workspaceId })}>
+            {t("invite.member.action", { workspace: invitation.workspaceName })}
+          </PrimaryAction>
         </>
       )}
-      {me !== null && me !== undefined && wrongEmail && (
+      {signedIn && wrongEmail && (
         <>
-          <Callout tone="warning">
+          <p className="account__why">
             {t("invite.wrongEmail.body", {
               invited: invitation.email ?? invitation.workspaceName,
               current: me.user.email,
             })}
-          </Callout>
+          </p>
           <ServerProblem
             error={switchAccount.error}
             waitUntil={switchAccount.waitUntil}
             onRetry={() => void switchAccount.run()}
           />
-          <div className="acct__actions">
-            <Button size="lg" loading={switchAccount.busy} onClick={() => void switchAccount.run()}>
-              {t("invite.wrongEmail.action")}
-            </Button>
-          </div>
+          <PrimaryAction loading={switchAccount.busy} onClick={() => void switchAccount.run()}>
+            {t("invite.wrongEmail.action")}
+          </PrimaryAction>
         </>
       )}
-      {me !== null && me !== undefined && !member && !wrongEmail && (
+      {signedIn && !member && !wrongEmail && (
         <>
-          <p className="acct__why">{t("invite.accept.why", { email: me.user.email })}</p>
+          <p className="account__why">{t("invite.accept.why", { email: me.user.email })}</p>
           <ServerProblem
             error={accept.error}
             waitUntil={accept.waitUntil}
             onRetry={() => void accept.run()}
           />
-          <div className="acct__actions">
-            <Button variant="primary" size="lg" loading={accept.busy} onClick={() => void accept.run()}>
-              {t("invite.accept.submit")}
-            </Button>
-          </div>
+          <PrimaryAction loading={accept.busy} onClick={() => void accept.run()}>
+            {t("invite.accept.submit")}
+          </PrimaryAction>
         </>
       )}
     </AccountPage>
@@ -233,11 +211,9 @@ function Gone({ token }: { token: string | undefined }) {
         token !== undefined && (
           <>
             <ServerProblem error={ask.error} waitUntil={ask.waitUntil} onRetry={() => void ask.run()} />
-            <div className="acct__actions">
-              <Button variant="primary" size="lg" loading={ask.busy} onClick={() => void ask.run()}>
-                {t("invite.gone.action")}
-              </Button>
-            </div>
+            <PrimaryAction loading={ask.busy} onClick={() => void ask.run()}>
+              {t("invite.gone.action")}
+            </PrimaryAction>
           </>
         )
       )}
@@ -249,14 +225,16 @@ function Gone({ token }: { token: string | undefined }) {
 function Used({ hasSession }: { hasSession: boolean }) {
   const t = useMessages("account");
   return (
-    <AccountPage title={t("invite.used.title")} why={hasSession ? undefined : t("invite.used.body")}>
-      {!hasSession && (
-        <p>
-          <AppLink className="app-link" route="login" params={{}}>
+    <AccountPage
+      title={t("invite.used.title")}
+      why={hasSession ? undefined : t("invite.used.body")}
+      {...(!hasSession && {
+        after: (
+          <AppLink className="account__link" route="login" params={{}}>
             {t("invite.used.action")}
           </AppLink>
-        </p>
-      )}
-    </AccountPage>
+        ),
+      })}
+    />
   );
 }
