@@ -92,19 +92,6 @@ function formatObservedPremise(payload: Record<string, unknown>, columnName: str
   return `${metric} = ${value} (expected ${ASSERTION_SYMBOL[op] ?? op} ${expected})`;
 }
 
-/** The name the watched column has now in the table the check read (null: no column, or it was removed). */
-async function columnName(deps: AppDeps, workspaceId: string, payload: Record<string, unknown>) {
-  const tableId = str(payload.tableId);
-  const prop = str(payload.prop);
-  if (!tableId || !prop) return null;
-  const [table] = await deps.db
-    .select({ defs: dbTables.defs })
-    .from(dbTables)
-    .where(and(eq(dbTables.workspaceId, workspaceId), eq(dbTables.id, tableId)))
-    .limit(1);
-  return table?.defs.find((d) => d.id === prop)?.name ?? null;
-}
-
 /** Opens one `premise_challenged` Decision item per `knowledge.premise_challenged` domain event. */
 export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
   return {
@@ -158,12 +145,41 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
       const hostPage = base.pageId !== null ? await livePage(base.pageId) : null;
       if (base.pageId !== null && !hostPage) return;
 
-      const subjectPage = watchedPage ?? hostPage;
-      const hostPageId = hostPage && subjectPage && hostPage.id !== subjectPage.id ? hostPage.id : null;
+      // The table the check read, and on a linked view the Base it belongs to: its host page is read too, so a
+      // restricted source never shows its column or its number to someone who doesn't read it.
+      const tableId = str(event.payload.tableId);
+      const [table] = tableId
+        ? await deps.db
+            .select({ databaseId: dbTables.databaseId, defs: dbTables.defs })
+            .from(dbTables)
+            .where(and(eq(dbTables.workspaceId, event.workspaceId), eq(dbTables.id, tableId)))
+            .limit(1)
+        : [];
+      if (tableId && !table) return;
+      let sourceHostPage: { id: string; title: string } | null = null;
+      if (table && table.databaseId !== watcher.databaseId) {
+        const [source] = await deps.db
+          .select({ pageId: dbDatabases.pageId })
+          .from(dbDatabases)
+          .where(and(eq(dbDatabases.workspaceId, event.workspaceId), eq(dbDatabases.id, table.databaseId)))
+          .limit(1);
+        if (!source) return;
+        if (source.pageId !== null) {
+          sourceHostPage = await livePage(source.pageId);
+          if (!sourceHostPage) return;
+        }
+      }
+
+      // Every page a reader must read, once each: the first is the item's subject, the others its payload's.
+      const pages = [watchedPage, hostPage, sourceHostPage]
+        .filter((p): p is { id: string; title: string } => p !== null)
+        .filter((p, i, all) => all.findIndex((q) => q.id === p.id) === i);
+      const [subjectPage = null, host = null, sourceHost = null] = pages;
       const title = watcher.name.trim() || subjectPage?.title || "Premise challenged";
+      const prop = str(event.payload.prop);
       const observed = formatObservedPremise(
         event.payload,
-        await columnName(deps, event.workspaceId, event.payload),
+        (prop && table?.defs.find((d) => d.id === prop)?.name) || null,
       );
       const input =
         subjectPage !== null
@@ -172,7 +188,8 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
               sectorId: watcher.sectorId,
               watcherId: watcher.id,
               pageId: subjectPage.id,
-              hostPageId,
+              hostPageId: host?.id ?? null,
+              sourceHostPageId: sourceHost?.id ?? null,
               title,
               observed,
               eventId: event.id,

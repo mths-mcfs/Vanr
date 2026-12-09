@@ -41,6 +41,7 @@ import {
   MAX_BODY,
   memberLock,
   pageBySlug,
+  pageLock,
   pageLocked,
   rejectNul,
   requireReader,
@@ -52,7 +53,7 @@ import {
   writeTx,
   writeVersion,
 } from "./wiki";
-import { canReadPage, viewerOfActor } from "./wiki-access";
+import { canReadPage, readablePagesSql, viewerOfActor } from "./wiki-access";
 import { MAX_HUNKS } from "./wiki-annotations";
 import { logChange } from "./wiki-changes";
 import { blocksPromotion, checkWikiPromotion, officialSnapshot, type PromotionReport } from "./wiki-checks";
@@ -380,42 +381,64 @@ async function signalDecision(deps: AppDeps, item: DecisionRow) {
 /**
  * A promotion blocked by official pages that contradict it waits in Decisions for the page's governor: one item
  * per checked version, the same one when the check runs again. The item names the conflicting pages by id, and
- * the queue shows each only to whoever reads it (`withoutUnreadPages`).
+ * the queue shows each only to whoever reads it (`withoutUnreadPages`). It is queued under the promotions' lock
+ * and only while the page is still the one the check read: a promotion, edit, move, trash or lost access that
+ * landed during the model's answers queues nothing.
  */
 async function queueConflicts(deps: AppDeps, row: WikiRow, me: WorkspaceMember, report: PromotionReport) {
   if (!report.contradictions.length) return;
-  const slugs = [...new Set(report.contradictions.map((c) => c.page.slug))];
-  const ids = new Map(
-    (
-      await deps.db
-        .select({ id: knowledgePages.id, slug: knowledgePages.slug })
-        .from(knowledgePages)
-        .where(
-          and(
-            eq(knowledgePages.workspaceId, row.workspaceId),
-            inArray(knowledgePages.slug, slugs),
-            isNull(knowledgePages.deletedAt),
-          ),
-        )
-    ).map((p) => [p.slug, p.id]),
-  );
-  const conflicts = report.contradictions.flatMap((c) => {
-    const pageId = ids.get(c.page.slug);
-    return pageId ? [{ pageId, title: c.page.title, reason: c.summary }] : [];
-  });
-  if (!conflicts.length) return;
-  const queued = await enqueueDecision(
-    deps.db,
-    fromWikiPromoteConflict({
-      workspaceId: row.workspaceId,
-      sectorId: row.sectorId,
-      pageId: row.id,
-      pageTitle: row.title,
-      version: row.version,
-      conflicts,
-      createdBy: { type: "person", id: me.userId },
-    }),
-  ).catch((err) => {
+  const who: ActorRef = { type: "person", id: me.userId };
+  const queued = await writeTx(deps.db, async (tx) => {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`wiki-promote:${row.workspaceId}`}, 0))`,
+    );
+    const page = await pageLock.row(tx, row.id);
+    if (
+      !page ||
+      page.workspaceId !== row.workspaceId ||
+      page.deletedAt ||
+      page.docStatus === "official" ||
+      page.version !== row.version ||
+      (page.sectorId ?? null) !== (row.sectorId ?? null)
+    )
+      return null;
+    if (!(await memberLock.role(tx, page.workspaceId, me.userId))) return null;
+    if (!(await canReadPage(tx, viewerOf(me), page))) return null;
+    if (!(await governs(tx, page.workspaceId, who, page.sectorId))) return null;
+    const slugs = [...new Set(report.contradictions.map((c) => c.page.slug))];
+    const ids = new Map(
+      (
+        await tx
+          .select({ id: knowledgePages.id, slug: knowledgePages.slug })
+          .from(knowledgePages)
+          .where(
+            and(
+              eq(knowledgePages.workspaceId, page.workspaceId),
+              inArray(knowledgePages.slug, slugs),
+              isNull(knowledgePages.deletedAt),
+              readablePagesSql(viewerOf(me)),
+            ),
+          )
+      ).map((p) => [p.slug, p.id]),
+    );
+    const conflicts = report.contradictions.flatMap((c) => {
+      const pageId = ids.get(c.page.slug);
+      return pageId ? [{ pageId, title: c.page.title, reason: c.summary }] : [];
+    });
+    if (!conflicts.length) return null;
+    return enqueueDecision(
+      tx,
+      fromWikiPromoteConflict({
+        workspaceId: page.workspaceId,
+        sectorId: page.sectorId,
+        pageId: page.id,
+        pageTitle: page.title,
+        version: page.version,
+        conflicts,
+        createdBy: who,
+      }),
+    );
+  }).catch((err) => {
     // Resolved between the insert and the read: the report still answers, and the next check queues again.
     if (err instanceof HttpError && err.code === "decision.changed") return null;
     throw err;

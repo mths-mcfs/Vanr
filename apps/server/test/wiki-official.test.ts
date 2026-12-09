@@ -413,6 +413,107 @@ describe("promotion", () => {
     expect((await call(ana, "GET", D)).body.decisions).toEqual([]);
   });
 
+  /**
+   * Runs `during` while the first promotion check of `workspaceId` waits for its model: whatever lands there
+   * lands between the check and the conflict it queues.
+   */
+  async function whileChecking<T>(workspaceId: string, slow: () => Promise<T>, during: () => Promise<void>) {
+    const runtime = server.deps.runtime as unknown as Record<string, unknown>;
+    const original = runtime.providerForWorkspace as (ws: string) => Promise<unknown>;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let entered!: () => void;
+    const paused = new Promise<void>((r) => {
+      entered = r;
+    });
+    let first = true;
+    runtime.providerForWorkspace = async (ws: string) => {
+      if (ws === workspaceId && first) {
+        first = false;
+        entered();
+        await gate;
+      }
+      return original(ws);
+    };
+    try {
+      const pending = slow();
+      await paused;
+      await during();
+      release();
+      return await pending;
+    } finally {
+      runtime.providerForWorkspace = original;
+    }
+  }
+
+  async function contradictedDraft(title: string) {
+    const t = await team();
+    const wiki = wikiApi(t.ana.browser);
+    await wiki.createWikiPage(t.workspaceId, {
+      title: "Refund rule",
+      body: "Refunds are accepted within 30 days of purchase. [[reply:Refund rule says 30 days; the draft says 7 days]]",
+    });
+    await official(t.workspaceId, "refund-rule");
+    const draft = await wiki.createWikiPage(t.workspaceId, {
+      title,
+      body: "Refunds within 7 days of purchase.",
+    });
+    const pending = async () =>
+      (
+        await db()
+          .select()
+          .from(schema.decisionItems)
+          .where(
+            and(
+              eq(schema.decisionItems.workspaceId, t.workspaceId),
+              eq(schema.decisionItems.kind, "wiki_promote_conflict"),
+              eq(schema.decisionItems.status, "pending"),
+            ),
+          )
+      ).map((d) => ({ subjectId: d.subjectId, sectorId: d.sectorId }));
+    return { ...t, P: `${W(t.workspaceId)}/pages/${draft.slug}`, pending };
+  }
+
+  test("R1: an override that commits while another check waits on its model leaves no conflict pending", async () => {
+    const { workspaceId, ana, P, pending } = await contradictedDraft("Return window");
+    const slow = await whileChecking(
+      workspaceId,
+      () => call(ana, "POST", `${P}/promote`, { parentVersion: 1 }),
+      async () => {
+        const forced = await call(ana, "POST", `${P}/promote`, {
+          parentVersion: 1,
+          resolution: "override",
+          reason: "Approved",
+        });
+        expect(forced.body.outcome).toBe("promoted");
+      },
+    );
+    // The late check still answers its report, and queues nothing over the page that went official.
+    expect(slow.body.outcome).toBe("conflicts");
+    expect(await pending()).toEqual([]);
+  });
+
+  test("R1: a page moved to a sector while its check waits queues no conflict under the old sector", async () => {
+    const { workspaceId, ana, P, pending } = await contradictedDraft("Return exceptions");
+    const finance = await sector(workspaceId, "Finance");
+    const slow = await whileChecking(
+      workspaceId,
+      () => call(ana, "POST", `${P}/promote`, { parentVersion: 1 }),
+      async () => {
+        const moved = await call(ana, "PATCH", `${P}/meta`, { parentVersion: 1, sectorId: finance });
+        expect(moved.status).toBe(200);
+      },
+    );
+    expect(slow.body.outcome).toBe("conflicts");
+    expect(await pending()).toEqual([]);
+    // Checked again at its new version and sector, it queues in that sector.
+    const again = await call(ana, "POST", `${P}/promote`, { parentVersion: 2 });
+    expect(again.body.outcome).toBe("conflicts");
+    expect((await pending()).map((d) => d.sectorId)).toEqual([finance]);
+  });
+
   test("two owners override blocked promotions of pages that link each other at the same time: both commit", async () => {
     const { workspaceId, ana, beto } = await team();
     const ops = await sector(workspaceId, "Ops", [{ who: beto, role: "lead" }]);
