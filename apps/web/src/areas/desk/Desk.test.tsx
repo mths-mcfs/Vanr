@@ -131,7 +131,9 @@ describe("Desk queue and conversation", () => {
 
     await app.user.click(await within(timeline).findByRole("button", { name: "Load earlier messages" }));
     expect(await within(timeline).findByText(/Conferi o cronograma da gráfica/)).toBeDefined();
-    expect(within(timeline).getByText("Internal note · visible only to team and agents")).toBeDefined();
+    expect(
+      within(timeline).getByText("Internal note · visible only to the team and the agent"),
+    ).toBeDefined();
 
     await app.user.click(await within(timeline).findByRole("button", { name: "Load earlier messages" }));
     expect(await within(timeline).findByText(/pedido #4812 de 500 catálogos/)).toBeDefined();
@@ -352,7 +354,7 @@ describe("Desk queue and conversation", () => {
     expect(within(timeline).getByText("Mensagem histórica 04")).toBeDefined();
     expect(within(timeline).getByText("Mensagem histórica 05")).toBeDefined();
 
-    // Retry failed message on older page (msg_hist_02) immediately removes Retry and marks Sent.
+    // Retry failed message on older page (msg_hist_02) immediately removes Retry and leaves it delivered.
     await within(timeline).findByText("Older gateway timeout", { exact: false });
     await app.user.click(within(timeline).getByRole("button", { name: "Retry" }));
     await waitFor(() =>
@@ -360,7 +362,7 @@ describe("Desk queue and conversation", () => {
     );
     expect(within(timeline).queryByText("Older gateway timeout", { exact: false }) === null).toBe(true);
 
-    // Realtime conversation_updated reconciles older pending row (msg_hist_03) to Sent.
+    // Realtime conversation_updated reconciles older pending row (msg_hist_03) to delivered.
     const msg3Article = within(timeline).getByText("Mensagem histórica 03").closest("article") as HTMLElement;
     expect(within(msg3Article).getByText("Sending")).toBeDefined();
     await act(async () => {
@@ -374,7 +376,8 @@ describe("Desk queue and conversation", () => {
         bridgeId: "brg_wa_uazapi",
       });
     });
-    await waitFor(() => expect(within(msg3Article).getByText("Sent")).toBeDefined());
+    // A delivered message says no more than who and when.
+    await waitFor(() => expect(within(msg3Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
 
     // Round 2 P2: failed row at the start of the latest page (msg_hist_06) evicted by an inbound message
     // while a separate retry emits desk.conversation_updated during the in-flight latest-page refresh.
@@ -441,7 +444,8 @@ describe("Desk queue and conversation", () => {
     await waitFor(() =>
       expect(within(msg6Article).queryByRole("button", { name: "Retry" }) === null).toBe(true),
     );
-    await waitFor(() => expect(within(msg6Article).getByText("Sent")).toBeDefined());
+    // A delivered message says no more than who and when.
+    await waitFor(() => expect(within(msg6Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
   });
 
   test("reconciling an evicted row does not inject unseen older history ahead of the pagination cursor", async () => {
@@ -531,7 +535,8 @@ describe("Desk queue and conversation", () => {
     await waitFor(() =>
       expect(within(msg4Article).queryByRole("button", { name: "Retry" }) === null).toBe(true),
     );
-    await waitFor(() => expect(within(msg4Article).getByText("Sent")).toBeDefined());
+    // A delivered message says no more than who and when.
+    await waitFor(() => expect(within(msg4Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
 
     // Unseen history (01..03) must NOT have been injected ahead of the cursor (31 visible, not 34).
     expect(within(timeline).getAllByRole("article")).toHaveLength(31);
@@ -591,7 +596,9 @@ describe("Desk queue and conversation", () => {
       await app.user.click(screen.getByRole("button", { name: "Details" }));
       const drawer = await screen.findByRole("dialog", { name: "Conversation details" });
       expect(within(drawer).getByText("+55 11 98412-3310")).toBeDefined();
-      expect(within(drawer).getByText("WhatsApp")).toBeDefined();
+      expect(within(drawer).getByText("WhatsApp Comercial · Active")).toBeDefined();
+      // The name is the page's, and the bridge already says the platform.
+      expect(within(drawer).queryByText("Platform") === null).toBe(true);
       expect(within(drawer).getByRole("combobox", { name: "Status" })).toBeDefined();
     } finally {
       await setViewportWidth(1280);

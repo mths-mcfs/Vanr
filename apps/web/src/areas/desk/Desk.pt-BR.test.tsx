@@ -17,7 +17,7 @@ describe("Atendimento (pt-BR)", () => {
 
     expect(await screen.findByRole("heading", { level: 1, name: "Atendimento" })).toBeDefined();
     expect(await screen.findByRole("region", { name: "Fila de atendimento" })).toBeDefined();
-    expect(await screen.findByText("Nota interna · visível só para o time e agentes")).toBeDefined();
+    expect(await screen.findByText("Nota interna · visível só para o time e o agente")).toBeDefined();
     expect(screen.getByRole("button", { name: "Carregar anteriores" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Tentar novamente" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Sugerir rascunho" })).toBeDefined();

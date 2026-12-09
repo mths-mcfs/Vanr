@@ -664,29 +664,30 @@ export function StreamPane({
                       <span>{m.senderName ?? contactTitle}</span>
                       {m.senderType === "agent" && <span>{t("stream.automatic")}</span>}
                       <time dateTime={m.createdAt}>{ago(m.createdAt)}</time>
-                      {dKey && (
-                        <span data-tone={m.deliveryStatus === "failed" ? "danger" : undefined}>
-                          {t(dKey)}
-                        </span>
-                      )}
-                      {m.direction === "outbound" && m.deliveryStatus === "failed" && m.deliveryError && (
-                        <span data-tone="danger">{m.deliveryError}</span>
-                      )}
-                      {m.direction === "outbound" && m.deliveryStatus === "ambiguous" && (
-                        <span>{t("stream.delivery.ambiguousHint")}</span>
-                      )}
-                      {m.direction === "outbound" && m.deliveryStatus === "failed" && (
-                        <UI.Button
-                          size="sm"
-                          variant="quiet"
-                          icon={<UI.Icon icon={RotateCcw} size="sm" />}
-                          loading={retryMsg.isPending && retryMsg.variables?.messageId === m.id}
-                          onClick={() => onRetry(m.id)}
-                        >
-                          {t("stream.retry")}
-                        </UI.Button>
-                      )}
                     </p>
+                    {dKey && m.deliveryStatus !== "sent" && (
+                      <div
+                        className="desk-msg__state"
+                        data-tone={m.deliveryStatus === "failed" ? "danger" : undefined}
+                      >
+                        <span>{t(dKey)}</span>
+                        {m.deliveryStatus === "failed" && m.deliveryError && <span>{m.deliveryError}</span>}
+                        {m.deliveryStatus === "ambiguous" && (
+                          <span>{t("stream.delivery.ambiguousHint")}</span>
+                        )}
+                        {m.deliveryStatus === "failed" && (
+                          <UI.Button
+                            size="sm"
+                            variant="quiet"
+                            icon={<UI.Icon icon={RotateCcw} size="sm" />}
+                            loading={retryMsg.isPending && retryMsg.variables?.messageId === m.id}
+                            onClick={() => onRetry(m.id)}
+                          >
+                            {t("stream.retry")}
+                          </UI.Button>
+                        )}
+                      </div>
+                    )}
                   </article>
                 );
               })
@@ -793,28 +794,34 @@ export function StreamPane({
             <SectorIdentity workspaceId={workspaceId} conversation={conv} />
           </UI.Group>
           <UI.Group label={t("details.contact")}>
-            <UI.Row kind="property" title={t("context.contact")} value={contactTitle} />
             {conv.contactName && (
               <UI.Row kind="property" title={t("context.handle")} value={conv.contactHandle} />
             )}
-            <UI.Row
-              kind="property"
-              title={t("context.platform")}
-              value={
-                <span className="desk-details__channel">
-                  <PlatformIcon platform={conv.platform} />
-                  {t(`platform.${conv.platform}`)}
-                </span>
-              }
-            />
-            {conv.subject && <UI.Row kind="property" title={t("context.subject")} value={conv.subject} />}
-            {bridge && (
+            {bridge ? (
               <UI.Row
                 kind="property"
                 title={t("context.bridge")}
-                value={`${bridge.label} · ${t(bridge.enabled ? "bridges.state.active" : "bridges.state.paused")}`}
+                value={
+                  <span className="desk-details__channel">
+                    <PlatformIcon platform={conv.platform} />
+                    <span className="vr-visually-hidden">{t(`platform.${conv.platform}`)}</span>
+                    {`${bridge.label} · ${t(bridge.enabled ? "bridges.state.active" : "bridges.state.paused")}`}
+                  </span>
+                }
+              />
+            ) : (
+              <UI.Row
+                kind="property"
+                title={t("context.platform")}
+                value={
+                  <span className="desk-details__channel">
+                    <PlatformIcon platform={conv.platform} />
+                    {t(`platform.${conv.platform}`)}
+                  </span>
+                }
               />
             )}
+            {conv.subject && <UI.Row kind="property" title={t("context.subject")} value={conv.subject} />}
           </UI.Group>
           <UI.Group label={t("details.handling")}>
             {selects.map(([lbl, val, onChange, opts]) => (

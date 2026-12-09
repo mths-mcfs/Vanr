@@ -283,6 +283,7 @@
 
   .desk-msg__note,
   .desk-msg__meta,
+  .desk-msg__state,
   .desk-convo__notice,
   .desk-composer__hint {
     margin: 0;
@@ -309,7 +310,19 @@
     margin-inline-end: 6px;
   }
 
-  .desk-msg__meta [data-tone="danger"] {
+  /* A delivery that is not a plain success: each note on its own line, the way out after them. */
+  .desk-msg__state {
+    display: grid;
+    justify-items: start;
+    gap: 2px;
+  }
+
+  .desk-msg[data-direction="outbound"] .desk-msg__state {
+    justify-items: end;
+    text-align: end;
+  }
+
+  .desk-msg__state[data-tone="danger"] {
     color: var(--vr-danger-fg);
   }
 
@@ -398,12 +411,19 @@
     gap: var(--vr-space-2);
   }
 
-  .desk-details .vr-row__title {
-    flex: 1 0 auto;
+  /* A select sits under its label, as wide as the row, so no option is ever cut. */
+  .desk-details .vr-row:has(.desk-details__select) {
+    flex-wrap: wrap;
+    row-gap: var(--vr-space-2);
+    padding-block: var(--vr-space-3);
+  }
+
+  .desk-details .vr-row:has(.desk-details__select) > .vr-row__title {
+    flex-basis: 100%;
   }
 
   .desk-details .vr-row__value:has(.desk-details__select) {
-    flex: 0 1 9.5rem;
+    flex: 1 1 100%;
     min-width: 0;
   }
 
