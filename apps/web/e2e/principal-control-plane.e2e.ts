@@ -126,16 +126,16 @@ test.describe("the Principal Agent's control plane", () => {
     await expect(page).toHaveURL(new RegExp(`${home}/agent$`));
 
     // 2. Its threads are in the sidebar, and each new one is a conversation of its own.
-    const threads = page.getByRole("region", { name: t("shell", "threads.title") });
+    const threads = page.getByRole("region", { name: t("shell", "threads.title"), exact: true });
     await expect(threads.getByText(t("chat", "principal.threadsEmpty"))).toBeVisible();
-    const start = page.getByRole("textbox", { name: t("chat", "principal.hint") });
+    const start = page.getByRole("textbox", { name: t("chat", "principal.hint"), exact: true });
     await start.fill("Hello from the first thread");
     await start.press("Enter");
     await expect(page).toHaveURL(new RegExp(`${home}/agent/[^/]+$`));
     const first = new URL(page.url()).pathname;
     await expect(threads.getByRole("link", { name: /Hello from the first thread/ })).toBeVisible();
 
-    await page.getByRole("button", { name: t("shell", "threads.new") }).click();
+    await page.getByRole("button", { name: t("shell", "threads.new"), exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`${home}/agent$`));
     await start.fill(
       `Set up the front desk ${directive("create_sector", { name: SECTOR, slug: SLUG, executionProfile: { effort: "low" } })}`,
@@ -143,13 +143,13 @@ test.describe("the Principal Agent's control plane", () => {
     await start.press("Enter");
     await expect(page).toHaveURL(new RegExp(`${home}/agent/[^/]+$`));
     expect(new URL(page.url()).pathname).not.toBe(first);
-    const thread = page.getByRole("region", { name: t("chat", "thread.label") });
+    const thread = page.getByRole("region", { name: t("chat", "thread.label"), exact: true });
     await expect(thread.getByText("Hello from the first thread")).toHaveCount(0);
     await expect(threads.getByRole("link")).toHaveCount(2);
 
     // 3. Creating the sector asks the person who asked, on a card in the thread; approved, the sector exists.
     const main = page.getByRole("main");
-    await main.getByRole("button", { name: t("control", "allow.anything") }).click();
+    await main.getByRole("button", { name: t("control", "allow.anything"), exact: true }).click();
     await expect(
       main.getByText(
         t("control", "card.decidedBy", { status: t("control", "status.approved"), name: owner.name }),
@@ -210,18 +210,18 @@ test.describe("the Principal Agent's control plane", () => {
       inJson.replace("]]", "\\u005d\\u005d"),
     );
     expect(draftCall.indexOf("}]]")).toBe(draftCall.length - 3);
-    const reply = thread.getByRole("textbox", { name: t("chat", "thread.hint") });
+    const reply = thread.getByRole("textbox", { name: t("chat", "thread.hint"), exact: true });
     const say = async (text: string, done: RegExp) => {
       await reply.fill(text);
       await reply.press("Enter");
       await expect(main.getByText(done)).toBeVisible({ timeout: 30_000 });
     };
     await say(`Draft the welcome process ${draftCall}`, /Used create_process_draft/);
-    const card: Locator = main.getByRole("region", { name: PROCESS });
-    await expect(card.getByText(t("chat", "processDraft.label"))).toBeVisible();
+    const card: Locator = main.getByRole("region", { name: PROCESS, exact: true });
+    await expect(card.getByText(t("chat", "processDraft.label"), { exact: true })).toBeVisible();
     await expect(
       card
-        .getByRole("list", { name: t("chat", "processDraft.stepList", { name: PROCESS }) })
+        .getByRole("list", { name: t("chat", "processDraft.stepList", { name: PROCESS }), exact: true })
         .getByRole("listitem"),
     ).toHaveText([...STEPS]);
     const { processes } = await json<{ processes: { id: string; name: string; version: number | null }[] }>(
@@ -245,7 +245,7 @@ test.describe("the Principal Agent's control plane", () => {
     // Publishing asks again, on its own card.
     await reply.fill(`Publish it ${directive("publish_process", { sector: SLUG, process: PROCESS })}`);
     await reply.press("Enter");
-    await main.getByRole("button", { name: t("control", "allow.release") }).click();
+    await main.getByRole("button", { name: t("control", "allow.release"), exact: true }).click();
     await expect
       .poll(
         async () =>
@@ -286,7 +286,7 @@ test.describe("the Principal Agent's control plane", () => {
     expect(grants.filter((grant) => grant.resourceKind === "agent")).toEqual([]);
     // The run's page lists each step by its id, with its kind and how it ended.
     await page.goto(`${home}/processes/${processId}/runs/${started.run.id}`);
-    const timeline = page.getByRole("list", { name: t("processes", "run.steps") });
+    const timeline = page.getByRole("list", { name: t("processes", "run.steps"), exact: true });
     for (const [stepId, kind] of [
       ["write", "agent_task"],
       ["check", "business_ci"],
@@ -350,9 +350,11 @@ test.describe("the Principal Agent's control plane", () => {
         )
         .toEqual({ sectorId: sector.id, createdBy: null });
       await page.goto(`${home}/decisions`);
-      await page.getByRole("link", { name: QUESTION }).click();
-      await expect(page.getByRole("heading", { level: 1, name: QUESTION })).toBeVisible();
-      await expect(page.getByText(t("decisions", "kind.knowledge_gap")).first()).toBeVisible();
+      await page.getByRole("link", { name: QUESTION, exact: true }).click();
+      await expect(page.getByRole("heading", { level: 1, name: QUESTION, exact: true })).toBeVisible();
+      await expect(
+        page.getByText(t("decisions", "kind.knowledge_gap"), { exact: true }).first(),
+      ).toBeVisible();
     } finally {
       await graph.close();
     }

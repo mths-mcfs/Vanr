@@ -69,7 +69,7 @@ describe("the open tabs", () => {
     await waitFor(() => expect(names()).toEqual(["Home"]));
     const base = app.server.bases.bases[0];
     if (base === undefined) throw new Error("the fake server has no base");
-    const places = ["issues", "wiki", "files", "calendar", "agent", "bases", "channel/ch_general"];
+    const places = ["issues", "wiki", "files", "calendar", "sectors", "bases", "channel/ch_general"];
     for (const place of [...places, "channel/ch_print", "settings/members", "settings", `bases/${base.id}`])
       await visit(app, `/${place}`);
     await waitFor(() => expect(app.address()).toContain("view="));
@@ -90,7 +90,7 @@ describe("the open tabs", () => {
     await waitFor(() => expect(names()).toEqual(["Home"]));
     const tasks = app.server.bases.bases.find((base) => base.title === "Tasks");
     if (tasks === undefined) throw new Error("the fake server has no Tasks base");
-    const places = ["issues", "wiki", "files", "calendar", "agent", "bases", "channel/ch_general"];
+    const places = ["issues", "wiki", "files", "calendar", "sectors", "bases", "channel/ch_general"];
     for (const place of [...places, "channel/ch_print", "settings/members", "settings", `bases/${tasks.id}`])
       await visit(app, `/${place}`);
     await waitFor(() => expect(app.address()).toContain("view="));
@@ -140,7 +140,7 @@ describe("the open tabs", () => {
 
   test("with every tab taken, an address of the settings that leads to another section closes none", async () => {
     const app = await open();
-    const places = ["issues", "wiki", "files", "calendar", "agent", "bases", "channel/ch_general"];
+    const places = ["issues", "wiki", "files", "calendar", "sectors", "bases", "channel/ch_general"];
     for (const place of [...places, "channel/ch_print", "settings/data-sources", "settings", "approvals"])
       await visit(app, `/${place}`);
     await waitFor(() => expect(tabs()).toHaveLength(12));

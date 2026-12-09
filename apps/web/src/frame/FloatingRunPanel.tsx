@@ -159,7 +159,7 @@ function Details({
     );
 
   // A sector's own run has no agent to switch to: the switcher lists the agents' runs.
-  const agentRuns = working.filter((each) => each.agentId !== null);
+  const agentRuns = working.filter((each): each is WorkingRun & { agentId: string } => each.agentId !== null);
   const name = directory.agentName(agentId);
   const what = listed?.what || run?.what || name;
   const badge =
