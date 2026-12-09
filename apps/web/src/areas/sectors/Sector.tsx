@@ -39,13 +39,17 @@ function SectorView({ workspaceId, sectorId }: { workspaceId: string; sectorId: 
 
   if (query.isPending) return <ScreenLoading />;
   if (query.isError && query.data === undefined) {
+    // Without the sector there is no identity row to carry the page's heading.
     return (
-      <ScreenError
-        title={t("sector.failed")}
-        error={query.error}
-        namespace="sectors"
-        onRetry={() => void query.refetch()}
-      />
+      <>
+        <h1 className="vr-visually-hidden">{shell("route.sector")}</h1>
+        <ScreenError
+          title={t("sector.failed")}
+          error={query.error}
+          namespace="sectors"
+          onRetry={() => void query.refetch()}
+        />
+      </>
     );
   }
   const props: SectorTabProps = { workspaceId, sector: query.data, access };

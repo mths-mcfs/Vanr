@@ -170,6 +170,7 @@ describe("a sector's page", () => {
     const { server } = setup();
     await renderApp({ path: `${LIST}/sec_nope`, signedInAs: "usr_ana", server });
     expect(await screen.findByText("This sector could not be loaded")).toBeDefined();
+    expect(screen.getByRole("heading", { level: 1, name: "Sector" })).toBeDefined();
   });
 });
 
