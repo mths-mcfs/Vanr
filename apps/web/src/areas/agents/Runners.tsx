@@ -21,7 +21,6 @@ import {
   Screen,
   Select,
   SelectItem,
-  Switch,
   SwitchRow,
   Tile,
 } from "@vanr/ui";
@@ -185,24 +184,7 @@ function RunnerDetails({
   return (
     <>
       <Group>
-        <IdentityRow
-          tile={machine()}
-          name={runner.name}
-          nameAs="h1"
-          description={sentence}
-          trailing={
-            // In use until it is revoked; only pairing the machine again brings it back.
-            <Switch
-              label={t("runner.inUse")}
-              labelPosition="start"
-              checked={inUse}
-              disabled={!manage || !inUse || revoke.isPending}
-              onCheckedChange={(on) => {
-                if (!on) setAsking("revoke");
-              }}
-            />
-          }
-        />
+        <IdentityRow tile={machine()} name={runner.name} nameAs="h1" description={sentence} />
         <Row
           kind="property"
           title={t("pair.system")}
@@ -240,7 +222,7 @@ function RunnerDetails({
             title={t(`runner.tool.${tool}`)}
             checked={runner.access.tools[tool]}
             // Turned off here, a tool comes back only from the machine itself.
-            disabled={!manage || !runner.access.tools[tool] || reduce.isPending}
+            disabled={!manage || !inUse || !runner.access.tools[tool] || reduce.isPending}
             onCheckedChange={(on) => {
               if (on) return;
               reduce.mutate(
@@ -299,12 +281,14 @@ function RunnerDetails({
       </Group>
 
       {manage && (
+        // One way out, and only the one that can work: a machine in use stops being used (revoked, it
+        // comes back only when paired again); one no longer in use leaves the workspace.
         <Group>
           <Row
             className="runner-remove"
-            title={t("runner.delete")}
-            disabled={remove.isPending}
-            onClick={() => setAsking("delete")}
+            title={t(inUse ? "runner.revokeRow" : "runner.deleteRow")}
+            disabled={revoke.isPending || remove.isPending}
+            onClick={() => setAsking(inUse ? "revoke" : "delete")}
           />
         </Group>
       )}

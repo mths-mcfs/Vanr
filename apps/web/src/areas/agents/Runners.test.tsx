@@ -59,7 +59,6 @@ describe("a runner's page", () => {
     expect(name.parentElement?.textContent).toContain(
       "rnr_studio.local, paired by Ana Beatriz Souza. Online.",
     );
-    expect(screen.getByRole("switch", { name: "In use" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.getByText("darwin arm64")).toBeDefined();
     const tools = screen.getByRole("list", { name: "What it may run" });
     expect(within(tools).getByRole("switch", { name: "Codex" }).getAttribute("aria-checked")).toBe("false");
@@ -67,7 +66,7 @@ describe("a runner's page", () => {
     // Someone who may not manage it only reads it.
     expect(within(tools).getByRole("switch", { name: "Commands" }).hasAttribute("disabled")).toBe(true);
     expect(screen.queryByRole("button", { name: "Rename" }) === null).toBe(true);
-    expect(screen.queryByRole("button", { name: "Remove" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Stop using this machine" }) === null).toBe(true);
   });
 
   test("whoever may manage it renames it, turns a tool off and moves the work", async () => {
@@ -89,22 +88,29 @@ describe("a runner's page", () => {
     expect(app.server.runnerWork.targets.get("agt_scout")).toBe("rnr_shed");
   });
 
-  test("turning it off takes it out of use after asking", async () => {
+  test("whoever may manage it stops using it after asking, and then it can be removed", async () => {
     const app = await renderApp({ path: page("rnr_shed"), signedInAs: "usr_jonas" });
-    await app.user.click(await screen.findByRole("switch", { name: "In use" }));
-    const dialog = await screen.findByRole("alertdialog", { name: "Take Shed box out of use?" });
-    await app.user.click(within(dialog).getByRole("button", { name: "Take out of use" }));
-    expect(await screen.findByText("Shed box is out of use")).toBeDefined();
-    await waitFor(() => {
-      const toggle = screen.getByRole("switch", { name: "In use" });
-      expect(toggle.getAttribute("aria-checked")).toBe("false");
-      expect(toggle.hasAttribute("disabled")).toBe(true);
-    });
+    await screen.findByRole("heading", { level: 1, name: "Shed box" });
+    // A machine in use offers only to stop using it: removing comes after.
+    expect(screen.queryByRole("button", { name: "Remove this machine" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Stop using this machine" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Stop using Shed box?" });
+    await app.user.click(within(dialog).getByRole("button", { name: "Stop using it" }));
+    expect(await screen.findByText("Shed box is no longer in use")).toBeDefined();
+    const name = await screen.findByRole("heading", { level: 1, name: "Shed box" });
+    await waitFor(() => expect(name.parentElement?.textContent).toContain("No longer in use."));
+    expect(screen.queryByRole("button", { name: "Stop using this machine" }) === null).toBe(true);
+    // The tools of a machine no longer in use cannot be changed.
+    expect(screen.getByRole("switch", { name: "Commands" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Remove this machine" })).toBeDefined();
   });
 
-  test("removing it asks first and goes back to the list", async () => {
-    const app = await renderApp({ path: page("rnr_shed"), signedInAs: "usr_jonas" });
-    await app.user.click(await screen.findByRole("button", { name: "Remove" }));
+  test("removing a machine no longer in use asks first and goes back to the list", async () => {
+    const server = newServer();
+    const shed = server.runnerWork.runners.find((runner) => runner.id === "rnr_shed");
+    if (shed !== undefined) shed.revokedAt = TEST_NOW.toISOString();
+    const app = await renderApp({ path: page("rnr_shed"), signedInAs: "usr_jonas", server });
+    await app.user.click(await screen.findByRole("button", { name: "Remove this machine" }));
     const dialog = await screen.findByRole("alertdialog", { name: "Remove Shed box?" });
     await app.user.click(within(dialog).getByRole("button", { name: "Remove" }));
     await screen.findByRole("list", { name: "Runners" });
@@ -143,13 +149,13 @@ describe("a runner's page", () => {
     await act(() =>
       app.runtime.router.navigate({ to: "/workspace/workspace_birchwood/settings/runners/rnr_studio" }),
     );
-    await app.user.click(await screen.findByRole("button", { name: "Remove" }));
-    await screen.findByRole("alertdialog", { name: "Remove Studio Mac?" });
+    await app.user.click(await screen.findByRole("button", { name: "Stop using this machine" }));
+    await screen.findByRole("alertdialog", { name: "Stop using Studio Mac?" });
     // Ana is only a member of Night Shift, where another runner has the same name.
     await act(() => app.runtime.router.navigate({ to: night }));
     await screen.findByRole("heading", { level: 1, name: "Studio Mac" });
     await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
-    expect(screen.queryByRole("button", { name: "Remove" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Stop using this machine" }) === null).toBe(true);
   });
 
   test("a runner that is not there says so", async () => {
