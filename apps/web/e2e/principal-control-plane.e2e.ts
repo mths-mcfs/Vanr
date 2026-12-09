@@ -3,7 +3,7 @@
 // own place, `/agent`, with its threads in the sidebar. Each new thread is a conversation of its own. In one of
 // them the owner has the agent create a sector (approved on the card in the thread), draft a process for it (its
 // card in the thread), dry run the draft and publish it (approved on its card). The published process runs an
-// `agent_task` and a `business_ci` step on the sector itself, with no agent granted to it: the reviewer, on the
+// `agent_task` and a `business_ci` step on the sector itself: the reviewer, on the
 // sector's model, finds no policy that decides the action, and the spec routes that gap on. Last, a customer asks
 // the sector's WhatsApp desk, bound to no agent, what its FAQ does not answer: a knowledge gap waits in the
 // Decision Queue, raised by no one.
@@ -259,7 +259,7 @@ test.describe("the Principal Agent's control plane", () => {
       )
       .toBe(1);
 
-    // 4. The sector runs it on its own: the agent task and Business CI, with no agent granted to the sector.
+    // 4. The sector runs it on its own: the agent task and Business CI, on the sector's model.
     const started = await json<{ run: { id: string } }>(
       await api.post(`${base}/processes/${processId}/runs`, { data: {} }),
       "start run",
@@ -279,11 +279,6 @@ test.describe("the Principal Agent's control plane", () => {
       ["log", "deterministic_code", "succeeded"],
     ]);
     expect(steps.find((step) => step.stepId === "check")?.output?.outcome).toBe("gap_criterion");
-    const { grants } = await json<{ grants: { resourceKind: string }[] }>(
-      await api.get(`${base}/sectors/${sector.id}/grants`),
-      "grants",
-    );
-    expect(grants.filter((grant) => grant.resourceKind === "agent")).toEqual([]);
     // The run's page lists each step by its id, with its kind and how it ended.
     await page.goto(`${home}/processes/${processId}/runs/${started.run.id}`);
     const timeline = page.getByRole("list", { name: t("processes", "run.steps"), exact: true });
@@ -307,7 +302,7 @@ test.describe("the Principal Agent's control plane", () => {
         docKind: "faq_external",
         sectorId: sector.id,
       });
-      const { bridge } = await json<{ bridge: { webhookUrl: string; agentId: string | null } }>(
+      const { bridge } = await json<{ bridge: { webhookUrl: string } }>(
         await api.post(`${base}/desk/bridges`, {
           data: {
             platform: "whatsapp",
@@ -325,7 +320,7 @@ test.describe("the Principal Agent's control plane", () => {
         }),
         "bridge",
       );
-      expect(bridge.agentId).toBeNull();
+      expect(bridge).not.toHaveProperty("agentId");
       // The fake model plays the desk: the customer's words carry its handoff.
       const handoff = directive("handoff_human", {
         reason: "knowledge_gap",
