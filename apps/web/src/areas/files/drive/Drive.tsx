@@ -1,12 +1,37 @@
-// The Drive: every file of the workspace, uploaded or written in the app, in a grid or a list, with a
-// search by name, filters by kind and by who made it, the files whose text matches, the upload queue
-// and the trash. Files of a channel only announce themselves to the channel's subscribers, so the list
-// is also asked again on open and once a minute.
+// The Drive: every file of the workspace, uploaded or written in the app, as one group of rows (or as
+// thumbnails), with a search by name, filters by kind and by who made it, the files whose text matches,
+// the upload queue and the trash. Files of a channel only announce themselves to the channel's
+// subscribers, so the list is also asked again on open and once a minute.
 import { useApiQuery } from "@vanr/client/react";
 import type { File as DriveFile, FileKind } from "@vanr/contract";
-import { Button, Callout, Chip, EmptyState, Icon, Input } from "@vanr/ui";
-import { FilePlus, LayoutGrid, List, Trash2, Upload } from "lucide-react";
-import { type DragEvent, useCallback, useDeferredValue, useEffect, useRef, useState } from "react";
+import {
+  Button,
+  Callout,
+  EmptyState,
+  Group,
+  Icon,
+  Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuSeparator,
+  MenuTrigger,
+  Row,
+  Screen,
+} from "@vanr/ui";
+import { FilePlus, LayoutGrid, ListFilter, MoreHorizontal, Trash2, Upload } from "lucide-react";
+import {
+  type DragEvent,
+  type ReactNode,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { z } from "zod";
 import { useRuntime } from "../../../app/context.tsx";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
@@ -16,6 +41,7 @@ import { readStored, STORAGE_KEYS, writeStored } from "../../../platform/storage
 import {
   FILE_KINDS,
   KIND_ICON,
+  KindTile,
   Marked,
   TITLE_MAX,
   useActorName,
@@ -82,57 +108,75 @@ function Drive({ workspaceId }: { workspaceId: string }) {
     uploads.add([...event.dataTransfer.files]);
   };
 
+  // The screen's one primary action, and the rest of what it does in the "more" menu.
+  const actions = (
+    <>
+      <Menu>
+        <MenuTrigger asChild>
+          <Button variant="quiet" icon={<Icon icon={MoreHorizontal} />} aria-label={t("drive.more")} />
+        </MenuTrigger>
+        <MenuContent align="end">
+          <MenuItem icon={<Icon icon={FilePlus} />} onSelect={() => setCreating(true)}>
+            {t("drive.newDocument")}
+          </MenuItem>
+          <MenuItem icon={<Icon icon={Trash2} />} onSelect={() => open({ trash: "1" })}>
+            {t("trash.open")}
+          </MenuItem>
+        </MenuContent>
+      </Menu>
+      <Button variant="primary" icon={<Icon icon={Upload} />} onClick={() => picker.current?.click()}>
+        {t("drive.upload")}
+      </Button>
+      <input
+        ref={picker}
+        type="file"
+        multiple
+        hidden
+        aria-label={t("drive.upload")}
+        data-testid="files-upload"
+        onChange={(event) => {
+          const files = [...(event.target.files ?? [])];
+          event.target.value = "";
+          uploads.add(files);
+        }}
+      />
+    </>
+  );
+
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: a drop target for files; the Upload button is the keyboard's way in.
     <div
-      className="page files"
+      className="drive"
       onDragOver={(event) => {
         if (!inTrash) event.preventDefault();
       }}
       onDrop={drop}
     >
-      <header className="files__head">
-        <div>
-          <h1 className="page__title">{inTrash ? t("trash.title") : t("drive.title")}</h1>
-          <p className="page__muted">{inTrash ? t("trash.lead") : t("drive.lead")}</p>
-        </div>
-        <div className="files__actions">
-          {inTrash ? (
-            <Button onClick={() => open({})}>{t("trash.back")}</Button>
-          ) : (
-            <>
-              <Button icon={<Icon icon={Trash2} />} variant="ghost" onClick={() => open({ trash: "1" })}>
-                {t("trash.open")}
-              </Button>
-              <Button icon={<Icon icon={FilePlus} />} onClick={() => setCreating(true)}>
-                {t("drive.newDocument")}
-              </Button>
-              <Button variant="primary" icon={<Icon icon={Upload} />} onClick={() => picker.current?.click()}>
-                {t("drive.upload")}
-              </Button>
-              <input
-                ref={picker}
-                type="file"
-                multiple
-                hidden
-                aria-label={t("drive.upload")}
-                data-testid="files-upload"
-                onChange={(event) => {
-                  const files = [...(event.target.files ?? [])];
-                  event.target.value = "";
-                  uploads.add(files);
-                }}
-              />
-            </>
-          )}
-        </div>
-      </header>
-      <UploadTray queue={uploads} />
-      {inTrash ? (
-        <Trash workspaceId={workspaceId} />
-      ) : (
-        <FileList workspaceId={workspaceId} address={address} open={open} />
-      )}
+      <Screen>
+        {/* Screens carry no visible title; the outline still has one. */}
+        <h1 className="vr-visually-hidden">{inTrash ? t("trash.title") : t("drive.title")}</h1>
+        {inTrash ? (
+          <>
+            <nav className="drive__path" aria-label={t("path.label")}>
+              <button type="button" className="drive__crumb" onClick={() => open({})}>
+                {t("drive.title")}
+              </button>
+              <span aria-hidden="true">/</span>
+              <span aria-current="page">{t("trash.title")}</span>
+            </nav>
+            <Trash workspaceId={workspaceId} />
+          </>
+        ) : (
+          <FileList
+            workspaceId={workspaceId}
+            address={address}
+            open={open}
+            actions={actions}
+            onUpload={() => picker.current?.click()}
+          />
+        )}
+        <UploadTray queue={uploads} />
+      </Screen>
       {creating && (
         <NewDocumentDialog
           workspaceId={workspaceId}
@@ -161,17 +205,21 @@ function FileList({
   workspaceId,
   address,
   open,
+  actions,
+  onUpload,
 }: {
   workspaceId: string;
   address: DriveAddress;
   open: (next: DriveAddress) => void;
+  actions: ReactNode;
+  onUpload: () => void;
 }) {
   const t = useMessages("files");
   const { store } = useRuntime();
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<FileKind | null>(null);
   const [who, setWho] = useState<Who>("all");
-  const [view, setView] = useState(() => readStored(store, STORAGE_KEYS.filesView, View) ?? "grid");
+  const [view, setView] = useState(() => readStored(store, STORAGE_KEYS.filesView, View) ?? "list");
   const q = useDeferredValue(query.trim());
   const list = useApiQuery(
     "listFiles",
@@ -225,146 +273,236 @@ function FileList({
     return () => window.removeEventListener("keydown", onKey);
   }, [address.file, shown, open]);
 
+  const empty = !list.isPending && !list.isError && all.length === 0 && !filtered;
+  const bar = (
+    <div className="drive__bar">
+      {!empty && list.data !== undefined && (
+        <>
+          <Input
+            type="search"
+            className="drive__search"
+            value={query}
+            maxLength={TITLE_MAX}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={t("drive.search")}
+            aria-label={t("drive.search")}
+          />
+          <Filters
+            who={who}
+            kind={kind}
+            kinds={kinds}
+            onWho={setWho}
+            onKind={setKind}
+            onClear={filtered ? clear : undefined}
+          />
+          <Button
+            variant="quiet"
+            icon={<Icon icon={LayoutGrid} />}
+            aria-label={t("drive.view.grid")}
+            title={t("drive.view.grid")}
+            aria-pressed={view === "grid"}
+            onClick={() => {
+              const next = view === "grid" ? "list" : "grid";
+              setView(next);
+              writeStored(store, STORAGE_KEYS.filesView, next);
+            }}
+          />
+        </>
+      )}
+      <span className="drive__actions">{actions}</span>
+    </div>
+  );
+
   if (list.isError && list.data === undefined) {
     return (
-      <ScreenError
-        title={t("drive.failed")}
-        error={list.error}
-        onRetry={() => void list.refetch()}
-        namespace="files"
-      />
+      <>
+        {bar}
+        <ScreenError
+          title={t("drive.failed")}
+          error={list.error}
+          onRetry={() => void list.refetch()}
+          namespace="files"
+        />
+      </>
     );
   }
-  if (list.isPending) return <ScreenLoading />;
-  if (all.length === 0 && !filtered) {
+  if (list.isPending) {
     return (
-      <EmptyState
-        className="page__narrow"
-        title={t("drive.empty.title")}
-        description={t("drive.empty.body")}
-      />
+      <>
+        {bar}
+        <ScreenLoading />
+      </>
+    );
+  }
+  if (empty) {
+    return (
+      <>
+        {bar}
+        <EmptyState
+          title={t("drive.empty.title")}
+          action={
+            <Button variant="primary" icon={<Icon icon={Upload} />} onClick={onUpload}>
+              {t("drive.upload")}
+            </Button>
+          }
+        />
+      </>
     );
   }
 
   return (
     <>
-      <div className="files__toolbar">
-        <Input
-          type="search"
-          value={query}
-          maxLength={TITLE_MAX}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder={t("drive.search")}
-          aria-label={t("drive.search")}
-        />
-        <fieldset className="files__toggle">
-          <legend className="vr-visually-hidden">{t("drive.view")}</legend>
-          {(["grid", "list"] as const).map((choice) => (
-            <Button
-              key={choice}
-              size="sm"
-              variant={view === choice ? "secondary" : "ghost"}
-              aria-pressed={view === choice}
-              icon={<Icon icon={choice === "grid" ? LayoutGrid : List} />}
-              onClick={() => {
-                setView(choice);
-                writeStored(store, STORAGE_KEYS.filesView, choice);
-              }}
-            >
-              {t(`drive.view.${choice}`)}
-            </Button>
-          ))}
-        </fieldset>
-      </div>
-      <fieldset className="files__filters">
-        <legend className="vr-visually-hidden">{t("drive.filters")}</legend>
-        {(["all", "person", "agent"] as const).map((choice) => (
-          <Chip key={choice} selected={who === choice} onSelectedChange={() => setWho(choice)}>
-            {t(`drive.who.${choice}`)}
-          </Chip>
-        ))}
-        {kinds.map((choice) => (
-          <Chip
-            key={choice}
-            selected={kind === choice}
-            onSelectedChange={(selected) => setKind(selected ? choice : null)}
-          >
-            {t(`kind.${choice}`)}
-          </Chip>
-        ))}
-      </fieldset>
+      {bar}
       {shown.length === 0 ? (
         <EmptyState
-          className="page__narrow"
           title={t("drive.none.title")}
-          action={<Button onClick={clear}>{t("drive.none.clear")}</Button>}
+          action={
+            <Button variant="quiet" onClick={clear}>
+              {t("drive.none.clear")}
+            </Button>
+          }
         />
-      ) : (
-        <ul className={view === "grid" ? "files__grid" : "files__rows"} aria-label={t("drive.list")}>
+      ) : view === "grid" ? (
+        <ul className="drive-grid" aria-label={t("drive.list")}>
           {shown.map((file) => (
-            <FileItem
+            <ThumbItem
               key={file.id}
               workspaceId={workspaceId}
               file={file}
-              view={view}
               onOpen={() => open({ file: file.id })}
             />
           ))}
         </ul>
+      ) : (
+        <Group list aria-label={t("drive.list")}>
+          {shown.map((file) => (
+            <FileRow
+              key={file.id}
+              workspaceId={workspaceId}
+              file={file}
+              onOpen={() => open({ file: file.id })}
+            />
+          ))}
+        </Group>
       )}
       {q.length >= 2 && <ContentHits workspaceId={workspaceId} q={q} open={open} />}
     </>
   );
 }
 
-function FileItem({
+/** Who made a file and what kind it is, both in one menu: the button says what is on. */
+function Filters({
+  who,
+  kind,
+  kinds,
+  onWho,
+  onKind,
+  onClear,
+}: {
+  who: Who;
+  kind: FileKind | null;
+  kinds: readonly FileKind[];
+  onWho: (who: Who) => void;
+  onKind: (kind: FileKind | null) => void;
+  onClear: (() => void) | undefined;
+}) {
+  const t = useMessages("files");
+  const on = [who === "all" ? null : t(`drive.who.${who}`), kind === null ? null : t(`kind.${kind}`)].filter(
+    (part): part is string => part !== null,
+  );
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button variant="quiet" icon={<Icon icon={ListFilter} />} title={t("drive.filters")}>
+          {on.length === 0 ? t("drive.filter") : on.join(", ")}
+        </Button>
+      </MenuTrigger>
+      <MenuContent align="end">
+        <MenuLabel>{t("drive.filterWho")}</MenuLabel>
+        <MenuRadioGroup value={who} onValueChange={(value) => onWho(value as Who)}>
+          {(["all", "person", "agent"] as const).map((choice) => (
+            <MenuRadioItem key={choice} value={choice}>
+              {t(`drive.who.${choice}`)}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+        <MenuSeparator />
+        <MenuLabel>{t("drive.filterKind")}</MenuLabel>
+        <MenuRadioGroup
+          value={kind ?? "all"}
+          onValueChange={(value) => onKind(value === "all" ? null : (value as FileKind))}
+        >
+          <MenuRadioItem value="all">{t("drive.kind.all")}</MenuRadioItem>
+          {kinds.map((choice) => (
+            <MenuRadioItem key={choice} value={choice}>
+              {t(`kind.${choice}`)}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+        {onClear !== undefined && (
+          <>
+            <MenuSeparator />
+            <MenuItem onSelect={onClear}>{t("drive.none.clear")}</MenuItem>
+          </>
+        )}
+      </MenuContent>
+    </Menu>
+  );
+}
+
+/** One file as a row: its kind, its name, who changed it last and when, and its kind and version. */
+function FileRow({
   workspaceId,
   file,
-  view,
   onOpen,
 }: {
   workspaceId: string;
   file: DriveFile;
-  view: "grid" | "list";
   onOpen: () => void;
 }) {
   const t = useMessages("files");
   const name = useActorName(workspaceId);
   const when = useRelativeTime();
-  const origin = useOrigin(workspaceId);
   return (
-    <li className={view === "grid" ? "files__card" : "files__row"}>
-      <button type="button" className="files__open" onClick={onOpen}>
-        {view === "grid" && file.hasThumb === true ? (
-          <Thumb workspaceId={workspaceId} file={file} />
-        ) : (
-          <span className="files__glyph" aria-hidden="true">
-            <Icon icon={KIND_ICON[file.kind]} size={view === "grid" ? "lg" : "md"} />
-          </span>
-        )}
-        <span className="files__name">{file.title}</span>
-      </button>
-      <span className="files__ear">
-        {t("drive.kindVersion", { kind: t(`kind.${file.kind}`), version: file.version })}
-      </span>
-      <span className="files__meta">{name(file.createdBy)}</span>
-      <span className="files__meta">{origin(file)}</span>
-      <time className="files__meta" dateTime={file.updatedAt}>
-        {when(file.updatedAt)}
-      </time>
-    </li>
+    <Row
+      className="drive-row"
+      leading={<KindTile kind={file.kind} />}
+      title={file.title}
+      detail={t("drive.changed", { name: name(file.updatedBy), when: when(file.updatedAt) })}
+      value={t("drive.kindVersion", { kind: t(`kind.${file.kind}`), version: file.version })}
+      onClick={onOpen}
+    />
   );
 }
 
-/** Where a file came from: its channel when the person sees it, a conversation, or only the Drive. */
-function useOrigin(workspaceId: string): (file: DriveFile) => string {
+/** One file in the thumbnail view: its picture (or its kind's glyph) and its name. */
+function ThumbItem({
+  workspaceId,
+  file,
+  onOpen,
+}: {
+  workspaceId: string;
+  file: DriveFile;
+  onOpen: () => void;
+}) {
   const t = useMessages("files");
-  const channels = useApiQuery("listChannels", { workspaceId });
-  return (file) => {
-    if (file.channelId === null) return file.threadId === null ? t("origin.drive") : t("origin.conversation");
-    const channel = channels.data?.find((candidate) => candidate.id === file.channelId);
-    return channel === undefined ? t("origin.conversation") : t("origin.channel", { channel: channel.name });
-  };
+  return (
+    <li className="drive-grid__item">
+      <button type="button" className="drive-grid__open" onClick={onOpen}>
+        {file.hasThumb === true ? (
+          <Thumb workspaceId={workspaceId} file={file} />
+        ) : (
+          <span className="drive-grid__glyph" aria-hidden="true">
+            <Icon icon={KIND_ICON[file.kind]} size="lg" />
+          </span>
+        )}
+        <span className="drive-grid__name">{file.title}</span>
+        <span className="drive-grid__meta">
+          {t("drive.kindVersion", { kind: t(`kind.${file.kind}`), version: file.version })}
+        </span>
+      </button>
+    </li>
+  );
 }
 
 function Thumb({ workspaceId, file }: { workspaceId: string; file: DriveFile }) {
@@ -375,12 +513,12 @@ function Thumb({ workspaceId, file }: { workspaceId: string; file: DriveFile }) 
   });
   if (url === undefined) {
     return (
-      <span className="files__glyph" aria-hidden="true">
+      <span className="drive-grid__glyph" aria-hidden="true">
         <Icon icon={KIND_ICON[file.kind]} size="lg" />
       </span>
     );
   }
-  return <img className="files__thumb" src={url} alt="" />;
+  return <img className="drive-grid__glyph" src={url} alt="" />;
 }
 
 /** Files whose text (a PDF, a document, slides) has the words: the snippet marked, and the page. */
@@ -400,6 +538,7 @@ function ContentHits({
   if (hits.isError) {
     return (
       <Callout
+        className="drive__hits-failed"
         tone="danger"
         role="alert"
         title={t("drive.inContentFailed")}
@@ -416,27 +555,17 @@ function ContentHits({
   const list = hits.data ?? [];
   if (list.length === 0) return null;
   return (
-    <section className="files__hits" aria-labelledby="files-hits-title">
-      <h2 className="page__heading" id="files-hits-title">
-        {t("drive.inContent")}
-      </h2>
-      <ul>
-        {list.map((hit) => (
-          <li key={`${hit.sourceId}:${hit.page ?? 0}`}>
-            <button
-              type="button"
-              className="app-link-button"
-              onClick={() => open({ file: hit.sourceId, ...(hit.page != null && { p: hit.page }) })}
-            >
-              {hit.title ?? hit.sourceId}
-            </button>
-            {hit.page != null && <span className="files__meta">{t("page", { page: hit.page })}</span>}
-            <p className="files__snippet">
-              <Marked text={hit.snippet} query={q} />
-            </p>
-          </li>
-        ))}
-      </ul>
-    </section>
+    <Group label={t("drive.inContent")}>
+      {list.map((hit) => (
+        <Row
+          key={`${hit.sourceId}:${hit.page ?? 0}`}
+          className="drive-row"
+          title={hit.title ?? hit.sourceId}
+          detail={<Marked text={hit.snippet} query={q} />}
+          {...(hit.page != null && { value: t("page", { page: hit.page }) })}
+          onClick={() => open({ file: hit.sourceId, ...(hit.page != null && { p: hit.page }) })}
+        />
+      ))}
+    </Group>
   );
 }

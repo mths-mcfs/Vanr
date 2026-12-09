@@ -3,8 +3,7 @@
  * Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file too).
  *
  * What can be opened is a card or a row raised off the sheet, told apart by tone and never by a rule.
- * One mark of its own: the version ear, a tab on the corner of each file that says what the file is and
- * how many times it was saved. Everything around it stays quiet.
+ * Everything around it stays quiet.
  */
 @layer vanr.app {
   .files {
@@ -54,59 +53,238 @@
     min-width: 0;
   }
 
-  /* The grid: each file a sheet with its glyph or thumbnail on top. */
-  .files__grid {
+  /* The Drive: a line of controls over one group of rows, a quiet path in the trash. */
+  .drive__bar {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin-bottom: var(--vr-space-5);
+  }
+
+  .drive__search {
+    flex: 1 1 14rem;
+    min-width: 0;
+  }
+
+  .drive__actions {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin-inline-start: auto;
+  }
+
+  .drive__path {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0 4px var(--vr-space-3);
+    color: var(--vr-fg-subtle);
+  }
+
+  .drive__crumb {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--vr-fg-muted);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .drive__crumb:hover {
+    color: var(--vr-fg);
+  }
+
+  .drive__crumb:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: var(--vr-ring);
+    border-radius: var(--vr-radius-1);
+  }
+
+  .drive__note {
+    margin: var(--vr-space-3) 4px 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .drive__callout {
+    margin-block: var(--vr-space-4);
+  }
+
+  /* An empty Drive or trash is one sentence and one action on the sheet, not an outlined box. */
+  .drive .vr-empty {
+    border-color: transparent;
+    padding-inline: 4px;
+  }
+
+  .drive__hits-failed {
+    margin-top: var(--vr-space-6);
+  }
+
+  /* A file's kind leads its row: a small well with the kind's glyph. */
+  .files-kind {
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg-muted);
+  }
+
+  /* The kind and version are wider than a status: the details still line up. */
+  .drive-row .vr-row__detail ~ .vr-row__value {
+    flex-basis: 10rem;
+  }
+
+  /* The thumbnail view, the one other way of looking at the same files. */
+  .drive-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr));
     gap: var(--vr-space-4);
     margin: 0;
     padding: 0;
     list-style: none;
   }
 
-  .files__card {
-    position: relative;
+  .drive-grid__open {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-1);
-    padding: var(--vr-space-3);
-    background: var(--vr-bg-raised);
-    border: var(--vr-border) solid transparent;
-    border-radius: var(--vr-radius-3);
+    width: 100%;
+    padding: var(--vr-space-2) var(--vr-space-2) var(--vr-space-3);
+    border: 0;
+    border-radius: 14px;
+    background-color: var(--vr-bg-raised);
     box-shadow: var(--vr-shadow-card);
     color: var(--vr-fg);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
   }
 
-  .files__card:hover {
-    background: var(--vr-bg-hover);
+  .drive-grid__open:hover {
+    background-color: var(--vr-bg-hover);
   }
 
-  .files__card:focus-within {
-    border-color: var(--vr-focus);
+  .drive-grid__open:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: var(--vr-ring);
   }
 
-  .files__card .files__glyph,
-  .files__thumb {
+  .drive-grid__glyph {
     display: grid;
     place-items: center;
-    aspect-ratio: 4 / 3;
     width: 100%;
-    background: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-2);
+    aspect-ratio: 4 / 3;
+    margin-bottom: var(--vr-space-2);
+    border-radius: 10px;
+    background-color: var(--vr-bg-sunken);
     color: var(--vr-fg-muted);
     object-fit: cover;
   }
 
-  .files__card .files__ear {
-    position: absolute;
-    top: 0;
-    right: var(--vr-space-3);
-    padding: var(--vr-space-1) var(--vr-space-2);
-    background: var(--vr-bg-canvas);
-    border-radius: 0 0 var(--vr-radius-2) var(--vr-radius-2);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+  .drive-grid__name,
+  .drive-grid__meta {
+    padding-inline: var(--vr-space-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .drive-grid__name {
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .drive-grid__meta {
     color: var(--vr-fg-muted);
+  }
+
+  /* Uploads on their way: a small raised group that stays at the bottom of the screen. */
+  .drive-tray {
+    position: sticky;
+    bottom: var(--vr-space-4);
+    z-index: 1;
+    margin-top: var(--vr-space-6);
+  }
+
+  .drive-tray > .vr-group {
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .drive-upload .vr-row__detail {
+    flex-basis: 18rem;
+  }
+
+  .drive-upload .vr-row__detail ~ .vr-row__value {
+    flex-basis: auto;
+  }
+
+  .drive-upload__state {
+    display: inline-flex;
+    gap: var(--vr-space-2);
+    max-width: 100%;
+  }
+
+  .drive-upload__state[data-state="failed"],
+  .drive-upload__state[data-state="tooBig"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .drive-upload__why {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .drive-upload__progress {
+    width: 4.5rem;
+    accent-color: var(--vr-accent);
+  }
+
+  .drive-upload__controls {
+    display: flex;
+    gap: var(--vr-space-1);
+  }
+
+  /* The preview: a drawer that is a sheet, with the file on it and its facts and history as groups. */
+  .drive-preview {
+    width: min(52rem, calc(100vw - 2 * var(--vr-space-3)));
+    background-color: var(--vr-bg-canvas);
+    background-image: none;
+    border-color: transparent;
+  }
+
+  .drive-preview__bar {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+    min-height: 3rem;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    background-color: var(--vr-bg-canvas);
+  }
+
+  .drive-preview__body {
+    flex: 1 0 auto;
+    padding: var(--vr-space-2) var(--vr-space-8) var(--vr-space-10);
+  }
+
+  .drive-preview__sheet {
+    margin-top: var(--vr-space-8);
+  }
+
+  .drive-preview__edit-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .drive-version .vr-row__detail ~ .vr-row__value {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 14rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .drive-version__shown {
+    color: var(--vr-fg-subtle);
   }
 
   /* The list: one line per file, the name first. */
@@ -135,35 +313,6 @@
     background: var(--vr-bg-hover);
   }
 
-  .files__open {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    min-width: 0;
-    padding: 0;
-    background: none;
-    border: 0;
-    color: var(--vr-fg);
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .files__open--static {
-    cursor: default;
-  }
-
-  .files__open:focus-visible {
-    outline: var(--vr-ring) solid var(--vr-focus);
-    outline-offset: var(--vr-ring);
-    border-radius: var(--vr-radius-2);
-  }
-
-  .files__card .files__open {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
   .files__name {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -171,8 +320,7 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  .files__meta,
-  .files__row .files__ear {
+  .files__meta {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -188,11 +336,6 @@
     font-size: var(--vr-text-xs);
   }
 
-  .files__meta--soon {
-    color: var(--vr-warning-fg);
-    font-weight: var(--vr-weight-medium);
-  }
-
   .files__mark,
   .files-mark {
     background: var(--vr-accent-wash);
@@ -200,11 +343,8 @@
     border-radius: var(--vr-radius-1);
   }
 
-  .files__hits ul,
   .files__results,
   .files__sources,
-  .files__versions,
-  .files__uploads,
   .files__operators ul {
     display: flex;
     flex-direction: column;
@@ -214,37 +354,12 @@
     list-style: none;
   }
 
-  .files__hits {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
-
   .files__snippet {
     margin: var(--vr-space-1) 0 0;
     color: var(--vr-fg-muted);
     overflow-wrap: anywhere;
   }
 
-  /* Uploads on their way: a strip above the files. */
-  .files__tray {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-4);
-    background: var(--vr-bg-raised);
-    border-radius: var(--vr-radius-3);
-    box-shadow: var(--vr-shadow-card);
-    color: var(--vr-fg);
-  }
-
-  .files__tray-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .files__tray-title,
   .files__aside-title {
     margin: 0;
     font-size: var(--vr-text-md);
@@ -252,57 +367,6 @@
     font-weight: var(--vr-weight-strong);
   }
 
-  .files__upload {
-    display: grid;
-    grid-template-columns: minmax(8rem, 2fr) minmax(5rem, auto) minmax(6rem, 1fr) auto auto;
-    align-items: center;
-    gap: var(--vr-space-3);
-  }
-
-  .files__upload-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .files__upload-state {
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .files__upload[data-state="failed"] .files__upload-state,
-  .files__upload[data-state="tooBig"] .files__upload-state,
-  .files__upload-error {
-    color: var(--vr-danger-fg);
-  }
-
-  .files__upload-error {
-    grid-column: 1 / -1;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .files__upload-controls {
-    display: flex;
-    gap: var(--vr-space-1);
-    justify-content: flex-end;
-  }
-
-  .files__progress {
-    width: 100%;
-    accent-color: var(--vr-accent);
-  }
-
-  /* The preview: the content, and beside it who made it and the history. */
-  .files__opened {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 15rem;
-    align-items: start;
-    gap: var(--vr-space-6);
-  }
-
-  .files__main,
   .files__stack {
     display: flex;
     flex-direction: column;
@@ -310,64 +374,9 @@
     min-width: 0;
   }
 
-  .files__bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-  }
-
-  .files__spacer {
-    flex: 1;
-  }
-
-  .files__aside {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-3);
-    background: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-3);
-    color: var(--vr-fg);
-  }
-
-  .files__version {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    width: 100%;
-    padding: var(--vr-space-2);
-    background: none;
-    border: 0;
-    border-radius: var(--vr-radius-2);
-    color: var(--vr-fg);
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .files__version:hover {
-    background: var(--vr-bg-hover);
-  }
-
-  .files__version[aria-current="true"] {
-    background: var(--vr-bg-active);
-  }
-
-  .files__version:focus-visible {
-    outline: var(--vr-ring) solid var(--vr-focus);
-  }
-
-  .files__note {
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
   .files__document,
   .files__text {
     margin: 0;
-    max-height: 60vh;
     overflow: auto;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -397,13 +406,12 @@
 
   .files__frame {
     width: 100%;
-    height: 60vh;
+    height: 70vh;
     border: 0;
     border-radius: var(--vr-radius-2);
   }
 
   .files__table {
-    max-height: 60vh;
     overflow: auto;
   }
 
@@ -435,11 +443,6 @@
     vertical-align: middle;
   }
 
-  /* Inside the preview the panel is already the lightest surface: its rows are wells. */
-  .files__table td {
-    background: var(--vr-bg-sunken);
-  }
-
   .files__table td:first-child,
   .bases__grid td:first-child {
     border-radius: var(--vr-radius-2) 0 0 var(--vr-radius-2);
@@ -459,8 +462,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-4);
-    max-height: 60vh;
-    overflow: auto;
   }
 
   .files__page--cited {
@@ -473,10 +474,6 @@
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     font-weight: var(--vr-weight-strong);
-  }
-
-  .files__chip--failed {
-    color: var(--vr-danger-fg);
   }
 
   /* Search. */
