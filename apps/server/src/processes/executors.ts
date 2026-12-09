@@ -13,6 +13,10 @@
 // - debate_check is the headless verification debate (debates.ts), one seat per sector named, paid by the caller.
 // - connector_action calls a tool of the connection the sector holds for the service, reads included. A tool the
 //   workspace turned off, a missing connection or a session that never opened throws `EffectNotSent`: nothing left.
+//   Two services name a resource granted to the sector instead, used with no agent and on the sector's own daily
+//   quota: `mail:<connectionId>` (folders, search and read are K0; reply is K2 and send K3 by the gate's name rule,
+//   and both always ask a person) and `data_source:<sourceId>` (tables and a read-only SQL query, K0). Any other
+//   action on them is K3 and refused.
 // - mutate_workspace writes a wiki page, a precedent, an issue or a row of a Base the sector may write, inside the
 //   motor's transaction; other targets fail.
 // The effect policy narrows the gate with the same connection: its tool's class, an `approval` tool asks a person,
@@ -46,6 +50,8 @@ import { HttpError } from "../http";
 import type { ConnectionRow } from "../integrations/access";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { mcpFor, secretsSentBy } from "../integrations/connectors";
+import { queryWithPolicy, SECTOR_DB_ACTIONS, sectorDataSource } from "../integrations/databases";
+import { runSectorMail, sectorMailAction, sectorMailbox, sectorMailSends } from "../integrations/mail-tools";
 import { redactToolOutput } from "../integrations/tools";
 import { createIssueTx } from "../issues";
 import { createIssueBody } from "../routes/issues";
@@ -64,6 +70,7 @@ import {
   type QueryBasePort,
   type StepContext,
   StepError,
+  type StepResult,
   type WorkspaceMutationPort,
 } from "./motor";
 import type { Tx } from "./service";
@@ -118,9 +125,83 @@ function splitTool(tool: string): { service: string; action: string } | null {
   return { service: tool.slice(0, dot), action: tool.slice(dot + 1) };
 }
 
+// ---- the sector's mailboxes and data sources ----
+
+/** A service that names a resource granted to the sector, `mail:<connectionId>` or `data_source:<sourceId>`. */
+type SectorResource = { kind: "mail" | "data_source"; id: string };
+
+function sectorResourceOf(service: string): SectorResource | null {
+  const at = service.indexOf(":");
+  const kind = service.slice(0, at);
+  const id = service.slice(at + 1);
+  if (at <= 0 || !id || (kind !== "mail" && kind !== "data_source")) return null;
+  return { kind, id };
+}
+
+/** The class by the action's name alone; a name that is none of the resource's actions is K3 (and refused). */
+function sectorResourceClass(resource: SectorResource, action: string): EffectClass {
+  if (resource.kind === "data_source")
+    return (SECTOR_DB_ACTIONS as readonly string[]).includes(action) ? "K0" : "K3";
+  const mail = sectorMailAction(action);
+  if (!mail) return "K3";
+  return sectorMailSends(mail) ? "K2" : "K0";
+}
+
+/** Values a step output can hold: a database's int8 comes as a bigint, which JSON can't write. */
+const jsonRows = (rows: Record<string, unknown>[]): Record<string, unknown>[] =>
+  JSON.parse(JSON.stringify(rows, (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
+
+/**
+ * One step on a resource granted to the sector, with no agent: the sector running, its live grant, the grant's
+ * limits and the sector's daily quota. Every refusal, and every failure that sent nothing, is `EffectNotSent`.
+ */
+async function sectorResourceAction(
+  deps: AppDeps,
+  ctx: StepContext & { action: string; input: Record<string, unknown> },
+  resource: SectorResource,
+): Promise<StepResult> {
+  if (!(await liveSector(deps, ctx.workspaceId, ctx.sectorId)))
+    throw new EffectNotSent("The sector is paused or archived");
+  const where = { workspaceId: ctx.workspaceId, sectorId: ctx.sectorId };
+  if (resource.kind === "data_source") {
+    const action = SECTOR_DB_ACTIONS.find((a) => a === ctx.action);
+    if (!action)
+      throw new EffectNotSent(`A data source only reads: "${ctx.action}" is not one of its actions`);
+    const source = await sectorDataSource(deps.db, where, resource.id);
+    if ("refused" in source) throw new EffectNotSent(source.refused);
+    const { row, policy } = source;
+    if (row.disabledActions.includes(action))
+      throw new EffectNotSent(`${row.label}: "${action}" is off for this workspace`);
+    if (action === "tables") return { output: { source: row.label, tables: policy.tables } };
+    const input = sectorQueryInput.safeParse(ctx.input);
+    if (!input.success) throw new EffectNotSent(z.prettifyError(input.error));
+    const outcome = await queryWithPolicy(deps, row, policy, input.data.sql, where);
+    if (!outcome.ok) throw new EffectNotSent(`${row.label}: ${outcome.error}`);
+    return {
+      output: {
+        source: row.label,
+        fields: outcome.fields,
+        rows: jsonRows(outcome.rows.slice(0, QUERY_ROWS_MAX)),
+        truncated: outcome.truncated || outcome.rows.length > QUERY_ROWS_MAX,
+      },
+    };
+  }
+  const action = sectorMailAction(ctx.action);
+  if (!action) throw new EffectNotSent(`"${ctx.action}" is not an action a process takes on a mailbox`);
+  const box = await sectorMailbox(deps.db, where, resource.id);
+  if ("refused" in box) throw new EffectNotSent(box.refused);
+  const res = await runSectorMail(deps, where, box, action, ctx.input);
+  if (!res.ok) throw new EffectNotSent(res.error);
+  return { output: { ...res.output, mailbox: box.account.address } };
+}
+
+const sectorQueryInput = z.object({ sql: z.string().min(1).max(20_000) }).strict();
+
 export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
   return {
     async classify({ workspaceId, sectorId, service, action }): Promise<EffectClass | null> {
+      const resource = sectorResourceOf(service);
+      if (resource) return sectorResourceClass(resource, action);
       const picked = await sectorConnection(getDeps().db, { workspaceId, sectorId }, service);
       const tool = picked ? toolOf(picked.row, action) : null;
       if (!tool) return null;
@@ -128,12 +209,23 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
       return tool.access === "read" ? "K0" : "K2";
     },
     async destinationAllowed({ workspaceId, sectorId, service }) {
+      // A sector mailbox's send always asks a person; its recipients are checked against the grant when it runs.
+      if (sectorResourceOf(service)) return false;
       return (await sectorConnection(getDeps().db, { workspaceId, sectorId }, service)) !== null;
     },
     async approval({ workspaceId, sectorId, tool }) {
       if (tool.startsWith("workspace.")) return null;
       const parts = splitTool(tool);
       if (!parts) return null;
+      const resource = sectorResourceOf(parts.service);
+      if (resource?.kind === "data_source") return null;
+      if (resource) {
+        // A send leaves the workspace: a person approves each one. A read asks when the account asks for it.
+        const mail = sectorMailAction(parts.action);
+        if (!mail || sectorMailSends(mail)) return "ask";
+        const box = await sectorMailbox(getDeps().db, { workspaceId, sectorId }, resource.id);
+        return "refused" in box || !box.account.confirmActions.includes(mail) ? null : "ask";
+      }
       const picked = await sectorConnection(getDeps().db, { workspaceId, sectorId }, parts.service);
       return picked && toolOf(picked.row, parts.action)?.access === "approval" ? "ask" : null;
     },
@@ -144,6 +236,8 @@ function connectorPort(getDeps: () => AppDeps): ConnectorActionPort {
   return {
     async execute(ctx) {
       const deps = getDeps();
+      const resource = sectorResourceOf(ctx.service);
+      if (resource) return sectorResourceAction(deps, ctx, resource);
       const picked = await sectorConnection(deps.db, ctx, ctx.service);
       const row = picked?.row;
       if (!picked || row?.status !== "active")
