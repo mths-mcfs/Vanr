@@ -18,6 +18,7 @@ import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
+import { swapPrincipal } from "../../test/principal";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "../../test/seed";
 import { channelRow, seedAgent, toolRun } from "../../test/tool-run";
 import type { AgentRow } from "../agents";
@@ -377,15 +378,28 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
     "attack: only the Principal Agent, and only for a person who asked",
     async () => {
       const w = await world();
-      const max = await seedAgent(server, w.workspaceId, w.ana, { name: "Max" });
+      // An agent that isn't the Principal Agent is an archived one now (one active agent per workspace).
+      const max = await swapPrincipal(server.deps.db, {
+        id: newId("agt"),
+        workspaceId: w.workspaceId,
+        name: "Max",
+        handle: "max",
+        model: "claude-haiku-5-5",
+        ownerUserId: w.ana.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+        archivedAt: new Date(),
+      });
       const notPrimary = await (await w.as(w.ana, max))("list_sectors_status", {});
-      expect(notPrimary.content).toBe("Only the workspace's Principal Agent coordinates sectors.");
+      expect([notPrimary.isError, notPrimary.content]).toEqual([true, "Not done: this agent was archived."]);
       // A routine: nobody asked, so no one's authority to read sectors with.
       const routine = await (await w.as(null))("list_sectors_status", {});
       expect(routine.content).toBe("Sectors are read only for a person who asked in this conversation.");
       // The role handed over mid-run stops the tools at once.
       const call = await w.as(w.ana);
-      await server.deps.db.update(agents).set({ isPrimary: false }).where(eq(agents.id, w.lia.id));
+      await server.deps.db
+        .update(agents)
+        .set({ isPrimary: false, archivedAt: new Date() })
+        .where(eq(agents.id, w.lia.id));
       expect((await call("trigger_sector_process", { sector: "sales", process: "Follow up" })).isError).toBe(
         true,
       );

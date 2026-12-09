@@ -371,7 +371,7 @@ describe("credentials and connections", () => {
         ).body.error.code,
       ).toBe("runner.not_found");
 
-      // Beto lends his own runner to his agent, not Ana's; Ana (who manages agents) lends either.
+      // Beto lends his own runner to his agent, not Ana's; Ana (who manages agents) lends hers.
       const target = (a: { id: string }) => `${t.ws}/agents/${a.id}/environment/target`;
       expect((await api(t.beto.browser, "PUT", target(max), { runnerId: anas.runnerId })).status).toBe(403);
       expect(
@@ -380,10 +380,7 @@ describe("credentials and connections", () => {
         kind: "runner",
         runnerId: betos.runnerId,
       });
-      expect((await api(t.beto.browser, "PUT", target(t.lia), { runnerId: betos.runnerId })).status).toBe(
-        403,
-      );
-      expect((await api(t.ana.browser, "PUT", target(t.lia), { runnerId: betos.runnerId })).status).toBe(200);
+      expect((await api(t.ana.browser, "PUT", target(max), { runnerId: anas.runnerId })).status).toBe(200);
       // Beto manages his runner (he paired it); Ana does too (she configures the workspace).
       const runners = (await api(t.beto.browser, "GET", `${t.ws}/runners`)).body.runners;
       expect(

@@ -291,23 +291,10 @@ describe("assignment tools", () => {
   );
 
   test(
-    "another agent's, another workspace's, a paused or a closed assignment gets an error, not a write",
+    "another workspace's, a paused or a closed assignment gets an error, not a write",
     async () => {
       const t = await team();
       const row = await assignmentOf(t);
-      const other = await seedAgent(server, t.workspaceId, t.ana, { name: "Rui", channels: [t.general] });
-      const rui = await toolRun(server, {
-        workspaceId: t.workspaceId,
-        agent: other,
-        channelId: t.general,
-        asker: t.ana,
-        tools: await assignmentToolsFor(server.deps, other, row.threadId),
-      });
-      // Without the assignment's tools, `update_plan` is the run's own short plan: the deliverables don't fit it.
-      expect(
-        (await rui.call("update_plan", { items: [{ title: "x" }] }, { threadId: row.threadId })).content,
-      ).toContain("Invalid input");
-
       const r = await run(t, row.threadId);
       // The same agent's run in another workspace, aimed at this thread.
       const eve = await signedIn(server, "Eve", email("eve"));
