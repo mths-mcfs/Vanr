@@ -15,6 +15,9 @@ export type ProcessDraft = NonNullable<MessageMeta["processDraft"]>;
 /** Steps named on the card; the rest are counted. */
 const STEPS_SHOWN = 5;
 
+/** An id that makes an address of its own: not blank, and not a dot segment the browser would resolve away. */
+const addressable = (id: string) => id.trim() !== "" && id !== "." && id !== "..";
+
 export function ProcessDraftCard({ workspaceId, draft }: { workspaceId: string; draft: ProcessDraft }) {
   const t = useMessages("chat");
   const title = useId();
@@ -52,13 +55,15 @@ export function ProcessDraftCard({ workspaceId, draft }: { workspaceId: string; 
       {draft.dryRunSummary != null && draft.dryRunSummary !== "" && (
         <p className="chat-process__dry">{t("processDraft.dryRun", { summary: draft.dryRunSummary })}</p>
       )}
-      <AppLink
-        className="chat-process__open"
-        route="process"
-        params={{ workspaceId, processId: draft.processId }}
-      >
-        {t("processDraft.open")}
-      </AppLink>
+      {addressable(draft.processId) && (
+        <AppLink
+          className="chat-process__open"
+          route="process"
+          params={{ workspaceId, processId: draft.processId }}
+        >
+          {t("processDraft.open")}
+        </AppLink>
+      )}
     </section>
   );
 }

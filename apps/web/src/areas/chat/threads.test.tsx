@@ -1019,12 +1019,91 @@ describe("the Principal Agent's threads", () => {
     );
   });
 
-  test("a workspace with no Principal Agent says so", async () => {
+  test("a workspace with no Principal Agent says so, and its sidebar offers no retry of a list there isn't", async () => {
     const server = newServer();
     for (const agent of server.agents) agent.isPrimary = false;
     await open("/agent", "usr_ana", server);
     expect(
       await screen.findByRole("heading", { level: 1, name: "This workspace has no Principal Agent yet" }),
     ).toBeDefined();
+    await waitFor(() =>
+      expect(server.calls.some((call) => call.method === "listPrincipalThreads")).toBe(true),
+    );
+    const band = within(sidebar()).getByRole("region", { name: "Threads" });
+    await waitFor(() => expect(within(band).queryByText("Threads didn't load.") === null).toBe(true));
+    expect(within(band).queryByRole("button", { name: "Retry" }) === null).toBe(true);
+  });
+
+  /** Ana's DM with Scout, with one thread in it opened from "Draft a refund process". */
+  function seedPrincipalThread(server: FakeServer) {
+    server.state.channels.push({
+      id: "dm_scout",
+      workspaceId: WS,
+      name: "dm-scout",
+      topic: "",
+      isGeneral: false,
+      visibility: "private",
+      budgetPerMonthUsd: null,
+      createdAt: at(-60),
+      memberIds: ["usr_ana"],
+    });
+    server.dms.set(WS, [
+      { channelId: "dm_scout", unread: 0, with: { id: "agt_scout", name: "Scout", type: "agent" } },
+    ]);
+    server.state.messages.push(
+      message({
+        id: "msg_refund",
+        channelId: "dm_scout",
+        author: { type: "person", id: "usr_ana" },
+        body: "Draft a refund process",
+        meta: { spawnsThread: true },
+      }),
+    );
+    return server.chat.thread("msg_refund", "usr_ana", { venue: "dm" });
+  }
+
+  const run = {
+    runId: "run_refund",
+    agentId: "agt_scout",
+    channelId: "dm_scout",
+    threadId: "msg_refund",
+  };
+
+  test("a thread whose run ends without a word goes dark at once, not at the next read", async () => {
+    const server = newServer();
+    const thread = seedPrincipalThread(server);
+    // The server says the thread works, though no run of it was listed yet: it ended before that.
+    thread.working = true;
+    await open("/agent", "usr_ana", server);
+    const link = await within(sidebar()).findByRole("link", { name: /^Draft a refund process/ });
+    expect(link.getAttribute("data-working")).toBe("true");
+    thread.working = false;
+    await act(async () => {
+      server.emit(WS, { type: "run.stopped", ...run }, "dm_scout");
+      server.emit(WS, { type: "run.idle", ...run }, "dm_scout");
+    });
+    await waitFor(() => expect(link.getAttribute("data-working")).toBe(null));
+    expect(link.textContent).toBe("Draft a refund process");
+  });
+
+  test("the start page follows the runs of the threads already there", async () => {
+    const server = newServer();
+    seedPrincipalThread(server);
+    await open("/agent", "usr_ana", server);
+    await screen.findByRole("textbox", { name: "Start a new thread" });
+    const link = await within(sidebar()).findByRole("link", { name: /^Draft a refund process/ });
+    expect(link.getAttribute("data-working")).toBe(null);
+    // The run's events go to the conversation's subscribers alone.
+    await act(async () => {
+      server.chat.startRun({ workspaceId: WS, initiatedBy: "usr_ana", ...run });
+      server.emit(WS, { type: "run.status_changed", ...run, status: "running" }, "dm_scout");
+    });
+    await waitFor(() => expect(link.getAttribute("data-working")).toBe("true"));
+  });
+
+  test("a thread address that is a dot segment is not followed", async () => {
+    const app = await open("/dm/agent/agt_scout?thread=..");
+    await screen.findByRole("textbox", { name: "Start a new thread" });
+    expect(app.address()).toBe(`/workspace/${WS}/agent`);
   });
 });

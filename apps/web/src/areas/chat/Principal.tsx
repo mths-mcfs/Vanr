@@ -60,6 +60,8 @@ export function PrincipalScreen() {
 function PrincipalStart({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("chat");
   const { principal, dm } = usePrincipalDm(workspaceId);
+  // Every thread with the agent lives in this conversation: its run events light the sidebar's list.
+  useChannelSubscription(dm.data?.channelId);
   useDocumentTitle(principal.data?.name ?? (principal.isError ? t("principal.failed") : undefined));
   if (principal.isError)
     return <Unavailable error={principal.error} onRetry={() => void principal.refetch()} />;
@@ -95,7 +97,10 @@ function StartThread({ agentId, name }: { agentId: string; name: string }) {
   const { workspaceId, channelId } = useConversation();
   const go = useGo();
   const start = useApiMutation("createPrincipalThread", {
-    invalidates: () => [{ method: "listPrincipalThreads", args: { workspaceId } }],
+    invalidates: () => [
+      { method: "listPrincipalThreads", args: { workspaceId } },
+      { method: "listActiveRuns", args: { workspaceId } },
+    ],
   });
   // What was sent last, to send again as is: the same clientId answers the same thread.
   const [last, setLast] = useState<Start | null>(null);
@@ -171,18 +176,19 @@ function PrincipalThread({ workspaceId, threadId }: { workspaceId: string; threa
   const [lost, setLost] = useState(false);
   const onLost = useCallback(() => setLost(true), []);
   const gone = lost || (info.isError && (info.error.status === 404 || info.error.status === 403));
-  // A thread of a channel, or of someone else's conversation, is not one with the Principal Agent.
+  // A thread of a channel, or of someone else's conversation, is not one with the Principal Agent: nothing
+  // of it (its channel, its title) is used before that is known.
+  const mine = info.data !== undefined && dm.data !== undefined && info.data.channelId === dm.data.channelId;
   const elsewhere =
     info.data !== undefined && dm.data !== undefined && info.data.channelId !== dm.data.channelId;
   useEffect(() => {
     if (elsewhere) void go("thread", { workspaceId, threadId }, { replace: true });
   }, [elsewhere, go, workspaceId, threadId]);
-  const channelId = gone || elsewhere ? undefined : info.data?.channelId;
-  useChannelSubscription(channelId);
+  useChannelSubscription(mine && !gone ? info.data.channelId : undefined);
   useDocumentTitle(
     gone
       ? t("thread.gone")
-      : info.data !== undefined
+      : mine
         ? info.data.title || info.data.openingText || t("thread.untitled")
         : undefined,
   );
@@ -212,8 +218,7 @@ function PrincipalThread({ workspaceId, threadId }: { workspaceId: string; threa
         />
       </div>
     );
-  if (principal.data === undefined || info.data === undefined || dm.data === undefined || elsewhere)
-    return <ScreenLoading />;
+  if (principal.data === undefined || !mine) return <ScreenLoading />;
   return (
     <ConversationProvider workspaceId={workspaceId} channelId={info.data.channelId} member>
       <div className="chat chat--principal">
@@ -265,6 +270,15 @@ function PrincipalThreads({ workspaceId }: { workspaceId: string }) {
   useRealtimeEvent("thread.info_changed", (event) => {
     if (listed.has(event.payload.threadId)) readAgain();
   });
+  // A run that ends without a word (stopped early, or answered as a private draft) changes nothing else
+  // here, and the list's own `working` would stay lit until the next read.
+  const ended = (event: { payload: { threadId?: string | null } }) => {
+    const { threadId } = event.payload;
+    if (threadId != null && listed.has(threadId)) readAgain();
+  };
+  useRealtimeEvent("run.stopped", ended);
+  useRealtimeEvent("run.completed", ended);
+  useRealtimeEvent("run.idle", ended);
 
   if (threads.isPending)
     return (
@@ -272,6 +286,8 @@ function PrincipalThreads({ workspaceId }: { workspaceId: string }) {
         <Skeleton />
       </div>
     );
+  // No Principal Agent: the page says so, and there is nothing to list or retry.
+  if (threads.isError && threads.error.status === 404) return null;
   if (threads.isError)
     return (
       <p className="side__quiet" role="alert">

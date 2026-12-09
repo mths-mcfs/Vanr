@@ -2426,6 +2426,7 @@
     background-color: var(--vr-bg-raised);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
+    overflow-wrap: anywhere;
   }
 
   .chat-process__head,

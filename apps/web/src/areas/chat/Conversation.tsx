@@ -40,7 +40,15 @@ import { RecapButton } from "./Recap.tsx";
 import { SectorCue } from "./sector.tsx";
 import { ThreadPanel } from "./Thread.tsx";
 
-const ThreadAddress = z.object({ thread: z.string().min(1).max(64).optional() });
+// A thread id makes an address of its own: not blank, and not a dot segment the browser would resolve away.
+const ThreadAddress = z.object({
+  thread: z
+    .string()
+    .min(1)
+    .max(64)
+    .refine((id) => id.trim() !== "" && id !== "." && id !== "..")
+    .optional(),
+});
 const NO_THREAD: z.infer<typeof ThreadAddress> = {};
 const EMPTY_APPROVAL_IDS: ReadonlySet<string> = new Set();
 

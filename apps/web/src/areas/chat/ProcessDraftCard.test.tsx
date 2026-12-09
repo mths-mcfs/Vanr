@@ -143,6 +143,15 @@ describe("a process draft in a thread with the Principal Agent", () => {
     expect(within(card).queryByText(/^Dry run/) === null).toBe(true);
   });
 
+  test("a draft with no process id to address has no way into the editor", async () => {
+    for (const processId of ["", "..", "."]) {
+      const app = await open(serverWithDraft({ ...DRAFT, processId }));
+      const card = await screen.findByRole("region", { name: "Refund request" });
+      expect(within(card).queryByRole("link", { name: "Open in the process editor" }) === null).toBe(true);
+      app.unmount();
+    }
+  });
+
   test("em português", async () => {
     await open(serverWithDraft({ ...DRAFT, version: 2 }), ["pt-BR"]);
     const card = await screen.findByRole("region", { name: "Refund request" });
