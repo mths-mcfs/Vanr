@@ -68,6 +68,7 @@ describe("the wiki index", () => {
     expect(within(checklist).getByRole("img", { name: "Pinned" })).toBeDefined();
     expect(checklist.textContent).toContain("Scout");
     expect(screen.queryByText("4 pages") === null).toBe(true);
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
     expect(document.title).toBe("Wiki | Birchwood Labs | Vanr");
   });
 
@@ -255,6 +256,7 @@ describe("the wiki index", () => {
     const list = await screen.findByRole("list", { name: "Wiki trash" });
     expect(within(list).getByText("Old price list")).toBeDefined();
     expect(document.title).toBe("Wiki trash | Birchwood Labs | Vanr");
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki trash" })).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Wiki" }));
     await waitFor(() => expect(app.address()).toBe(PATH));
     expect(await tree()).toBeDefined();
@@ -285,6 +287,9 @@ describe("the wiki index", () => {
     await openMenu(app, "Git sync…");
     await waitFor(() => expect(app.address()).toBe(`${PATH}?view=git`));
     const connected = await screen.findByRole("switch", { name: "Connected" });
+    expect(screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent)).toEqual([
+      "Git sync",
+    ]);
     expect(connected.getAttribute("aria-checked")).toBe("false");
     await app.user.click(connected);
     await app.user.type(screen.getByLabelText("Repository URL"), "https://git.example/wiki.git");
@@ -378,6 +383,7 @@ describe("the wiki index", () => {
     server.wiki.pages = [];
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("No pages yet")).toBeDefined();
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Write the first page" })).toBeDefined();
   });
 });

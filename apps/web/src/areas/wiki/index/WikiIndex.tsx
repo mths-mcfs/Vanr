@@ -157,6 +157,7 @@ function WikiIndex({ workspaceId }: { workspaceId: string }) {
   if (view === "trash")
     return (
       <Screen className="wiki-index">
+        <h1 className="vr-visually-hidden">{t("trash.title")}</h1>
         {back}
         <TrashView workspaceId={workspaceId} />
       </Screen>
@@ -418,6 +419,7 @@ function PageList({
 
   return (
     <Screen className="wiki-index">
+      <h1 className="vr-visually-hidden">{t("index.title")}</h1>
       {bar}
       {transfer.notice !== null && (
         <Callout

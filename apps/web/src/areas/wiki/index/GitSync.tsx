@@ -98,16 +98,27 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
     },
   });
 
-  if (configQuery.isPending) return <ScreenLoading />;
+  // The identity row names the screen once it loads; until then a hidden heading does.
+  const heading = <h1 className="vr-visually-hidden">{t("git.title")}</h1>;
+  if (configQuery.isPending)
+    return (
+      <>
+        {heading}
+        <ScreenLoading />
+      </>
+    );
   const cfg = configQuery.data;
   if (configQuery.isError || cfg === undefined)
     return (
-      <ScreenError
-        title={t("git.loadFailed")}
-        error={configQuery.error}
-        onRetry={() => void configQuery.refetch()}
-        namespace="wiki"
-      />
+      <>
+        {heading}
+        <ScreenError
+          title={t("git.loadFailed")}
+          error={configQuery.error}
+          onRetry={() => void configQuery.refetch()}
+          namespace="wiki"
+        />
+      </>
     );
 
   const submit = (event: React.FormEvent) => {
@@ -143,6 +154,7 @@ export function GitSyncView({ workspaceId }: { workspaceId: string }) {
         <IdentityRow
           tile={<Tile icon={GitBranch} className="wiki-git__tile" />}
           name={t("git.title")}
+          nameAs="h1"
           description={
             cfg.configured && cfg.remoteUrl !== null
               ? t("git.connectedTo", { remote: cfg.remoteUrl, branch: cfg.branch || "main" })
