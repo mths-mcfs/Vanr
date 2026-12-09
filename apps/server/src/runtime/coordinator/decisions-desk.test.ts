@@ -11,13 +11,15 @@ import { SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/harness
 import { memberOf, type Person, seedWorkspace } from "../../../test/seed";
 import { seedAgent, toolRun } from "../../../test/tool-run";
 import { type AgentRow, lockPrincipal, takePrincipal } from "../../agents";
+import { createDatabase } from "../../bases/write";
 import { openDm } from "../../channels";
 import type { WorkspaceMember } from "../../context";
 import { fromDeskHandoff } from "../../decisions/projectors";
 import { enqueueDecision } from "../../decisions/service";
 import { createDeskBridge } from "../../integrations/desk-bridges";
+import { deskToolsetFor } from "../../integrations/desk-compiler";
 import type { RunningServer } from "../../server";
-import type { ApprovalRequest, ToolDef } from "../tools";
+import { type ApprovalRequest, type ToolDef, toolSpecs } from "../tools";
 import {
   configureDeskBridgeTool,
   getDecisionTool,
@@ -351,15 +353,43 @@ describe("desk tools: admin-only, asked every time, never a secret", () => {
       await owner.call("configure_desk_bridge", { bridge: w.bridgeId, sector: "sales" }, approve);
       expect(await w.bridgeRow()).toMatchObject({ sectorId: w.sector.sales, intakeProcessId: null });
 
-      // The service's own checks come back as the tool's refusal, and nothing changes.
+      // The service's own checks refuse at plan: nobody is asked and nothing changes.
       const version = (await w.bridgeRow()).version;
+      const prompts: string[] = [];
+      const counting = {
+        async requestApproval(req: ApprovalRequest) {
+          prompts.push(req.tool);
+          return { id: "apr_no", decision: "approved" as const, reason: null, byName: "Ana" };
+        },
+      };
       const badCalendar = await owner.call(
         "configure_desk_bridge",
         { bridge: w.bridgeId, calendarAvailability: { calendarIds: [newId("ocal")] } },
-        approve,
+        counting,
       );
       expect(badCalendar.isError).toBe(true);
       expect(badCalendar.content).toBe("A granted calendar does not exist in this workspace");
+      // Another workspace's Base reads as one that doesn't exist.
+      const stranger = await signedIn(server, "Zed", email("zed"));
+      const theirs = await seedWorkspace(server, stranger, "Other");
+      const foreign = await createDatabase(server.deps, {
+        workspaceId: theirs.workspaceId,
+        title: "Theirs",
+        actor: { type: "person", id: stranger.user.id },
+      });
+      const foreignBase = {
+        bridge: w.bridgeId,
+        bases: [{ databaseId: foreign.id, viewIds: [newId("dbv")], columns: ["p_name"] }],
+      };
+      const badBase = await owner.call("configure_desk_bridge", foreignBase, counting);
+      expect(badBase.isError).toBe(true);
+      expect(badBase.content).toBe("A granted Base does not exist in this workspace");
+      const tool = tools.find((t) => t.name === "configure_desk_bridge");
+      if (!tool?.plan) throw new Error("no plan");
+      const refusedPlan = await tool.plan(owner.ctx(), tool.input.parse(foreignBase));
+      expect(refusedPlan).toMatchObject({ effect: "K0", destination: { kind: "none" } });
+      expect(refusedPlan.policy).toBeUndefined();
+      expect(prompts).toEqual([]);
       expect((await w.bridgeRow()).version).toBe(version);
     },
     SERVER_TEST_MS,
@@ -389,6 +419,12 @@ describe("desk tools: admin-only, asked every time, never a secret", () => {
         .update(members)
         .set({ role: "member" })
         .where(and(eq(members.workspaceId, w.workspaceId), eq(members.userId, admin.user.id)));
+      // A plan run without an approval (any path around the gate) changes nothing.
+      const unapproved = await tool.run(dora.ctx(), input, { payload: planned.payload, approved: false });
+      expect(typeof unapproved === "string" ? unapproved : unapproved.content).toBe(
+        "Configuring a Desk channel requires approval.",
+      );
+      expect((await w.bridgeRow()).version).toBe(before.version);
       const late = await tool.run(dora.ctx(), input, { payload: planned.payload, approved: true });
       expect(typeof late === "string" ? null : late.isError).toBe(true);
       expect(typeof late === "string" ? late : late.content).toBe(
@@ -398,4 +434,64 @@ describe("desk tools: admin-only, asked every time, never a secret", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "Desk tools turn on only when named: the preview and the list show them, and the channel's toolset uses them",
+    async () => {
+      const w = await world();
+      const owner = await w.session(w.ana);
+      const previews: string[] = [];
+      const approve = {
+        async requestApproval(req: ApprovalRequest) {
+          previews.push(req.preview.body ?? "");
+          return { id: "apr_ok", decision: "approved" as const, reason: null, byName: "Ana" };
+        },
+      };
+      const snap = {
+        workspaceId: w.workspaceId,
+        bridgeId: w.bridgeId,
+        version: 0,
+        epoch: 0,
+        sectorId: w.sector.sales,
+        conversationId: "conv",
+        agentId: "agent",
+      };
+      const deskTools = async () =>
+        (await deskToolsetFor(server.deps, await w.bridgeRow(), snap)).toolset.specs.map((t) => t.name);
+
+      // Naming the intake process alone turns no Desk tool on.
+      const intake = await owner.call(
+        "configure_desk_bridge",
+        { bridge: w.bridgeId, intakeProcess: "Trial signup" },
+        approve,
+      );
+      expect(intake.isError).toBe(false);
+      expect((await w.bridgeRow()).deskConfig.tools).toBeUndefined();
+      expect(previews.at(-1)).not.toContain("trigger_sector_process");
+      expect(await deskTools()).not.toContain("trigger_sector_process");
+
+      const on = await owner.call(
+        "configure_desk_bridge",
+        { bridge: w.bridgeId, tools: ["trigger_sector_process", "save_lead_field"] },
+        approve,
+      );
+      expect(on.isError).toBe(false);
+      expect(previews.at(-1)).toContain("Desk tools trigger_sector_process, save_lead_field");
+      expect((await w.bridgeRow()).deskConfig).toMatchObject({
+        tools: ["trigger_sector_process", "save_lead_field"],
+      });
+      expect(await deskTools()).toContain("trigger_sector_process");
+      const list = (await owner.call("list_desk_bridges", {})).content;
+      expect(list).toContain("Desk tools trigger_sector_process, save_lead_field");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("every tool's input schema is a plain object at the top", () => {
+    for (const spec of toolSpecs(tools)) {
+      expect([spec.name, spec.inputSchema.type]).toEqual([spec.name, "object"]);
+      expect(spec.inputSchema.oneOf).toBeUndefined();
+      expect(spec.inputSchema.anyOf).toBeUndefined();
+    }
+  });
 });

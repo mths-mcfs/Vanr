@@ -21,7 +21,7 @@ import type { WorkspaceMember } from "../../context";
 import { getDecision, listDecisions } from "../../decisions/service";
 import { HttpError } from "../../http";
 import { updateDeskBridge } from "../../integrations/desk-bridges";
-import { deskConfigBody, deskPersonaBody } from "../../integrations/desk-compiler";
+import { deskConfigBody, deskPersonaBody, resolveDeskBinding } from "../../integrations/desk-compiler";
 import { type ToolContext, ToolInputError } from "../tools";
 import {
   coordinatorRequester,
@@ -226,6 +226,7 @@ function grantsOf(cfg: DeskConfig): string[] {
     );
   if (cfg.calendarAvailability?.calendarIds.length)
     out.push(`calendars ${cfg.calendarAvailability.calendarIds.join(", ")}`);
+  out.push(cfg.tools?.length ? `Desk tools ${cfg.tools.join(", ")}` : "no Desk tools");
   return out;
 }
 
@@ -260,7 +261,7 @@ export const listDeskBridgesTool = () =>
   scoped({
     name: "list_desk_bridges",
     description:
-      "List the workspace's Desk channels (WhatsApp, Instagram, Messenger, email) with the sector each answers for, its intake process, outbound persona, debounce and the Bases and calendars it may read. Only for workspace admins. Never shows tokens or secrets.",
+      "List the workspace's Desk channels (WhatsApp, Instagram, Messenger, email) with the sector each answers for, its intake process, outbound persona, debounce, the Desk tools its replies may call and the Bases and calendars it may read. Only for workspace admins. Never shows tokens or secrets.",
     effect: "K0",
     input: z.object({}).strict(),
     async run(ctx) {
@@ -290,11 +291,13 @@ const configureInput = z
     debounceMs: deskConfigBody.shape.debounceMs,
     bases: deskConfigBody.shape.bases,
     calendarAvailability: deskConfigBody.shape.calendarAvailability,
+    /** The Desk tools the channel's replies may call; the whole list, replacing the one before. Never implied. */
+    tools: deskConfigBody.shape.tools,
   })
   .strict()
   .refine(
     (v) =>
-      [v.sector, v.intakeProcess, v.persona, v.debounceMs, v.bases, v.calendarAvailability].some(
+      [v.sector, v.intakeProcess, v.persona, v.debounceMs, v.bases, v.calendarAvailability, v.tools].some(
         (x) => x !== undefined,
       ),
     { message: "Name at least one thing to change" },
@@ -373,15 +376,19 @@ async function planChange(
     if (
       input.debounceMs !== undefined ||
       input.bases !== undefined ||
-      input.calendarAvailability !== undefined
+      input.calendarAvailability !== undefined ||
+      input.tools !== undefined
     ) {
       const next: DeskConfig = { ...bridge.deskConfig };
       if (input.debounceMs !== undefined) next.debounceMs = input.debounceMs;
       if (input.bases !== undefined) next.bases = input.bases;
       if (input.calendarAvailability !== undefined) next.calendarAvailability = input.calendarAvailability;
+      if (input.tools !== undefined) next.tools = input.tools;
       change.deskConfig = next;
       lines.push(...grantsOf(next));
     }
+    // The service's own checks (the Bases, views, columns and calendars are the workspace's), before anyone is asked.
+    await refusing(() => resolveDeskBinding(ctx.deps.db, ctx.workspaceId, bridge, change));
     return {
       payload: { bridgeId: bridge.id, expectedVersion: bridge.version, change },
       bridge,
@@ -397,7 +404,7 @@ export const configureDeskBridgeTool = () =>
   scoped<ConfigureInput>({
     name: "configure_desk_bridge",
     description:
-      "Change a Desk channel (by id or exact label): the sector it answers for (null unbinds it), the intake process a new conversation may start, its outbound persona, its debounce, and the Bases and calendars it may read. Only for workspace admins; the person approves every change first. It never touches the channel's tokens, secrets or destination.",
+      "Change a Desk channel (by id or exact label): the sector it answers for (null unbinds it), the intake process a new conversation may start, its outbound persona, its debounce, the Desk tools its replies may call (the whole list; none is turned on unless named) and the Bases and calendars it may read. Only for workspace admins; the person approves every change first. It never touches the channel's tokens, secrets or destination.",
     effect: "K1",
     input: configureInput,
     async plan(ctx, input) {
@@ -416,6 +423,8 @@ export const configureDeskBridgeTool = () =>
       const payload =
         (planned?.payload as PlannedChange | undefined) ?? (await planChange(ctx, input)).payload;
       if ("refused" in payload) throw new ToolInputError(payload.refused);
+      // Only a change a person approved runs: no path around the gate configures a channel.
+      if (!planned?.approved) throw new ToolInputError("Configuring a Desk channel requires approval.");
       // The role read again right before it runs: one handed over since the approval stops here.
       const r = await requireAdmin(ctx);
       const me = await asMember(ctx, r);
