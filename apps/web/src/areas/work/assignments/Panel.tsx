@@ -1,46 +1,67 @@
-// One assignment, as a panel the assignment page shows and the chat can mount beside a conversation: its
-// state, the person's role, the plan's progress, the jobs running and what waits on the person, with
-// start, pause, resume, stop and close for whoever may act. Below it, the summary, the plan, the trail,
-// what waits on the person, the people on it and the files the agent wrote. The assignment's channel is
-// followed, so its events refetch what they change.
+// One assignment, as the assignment page shows it (and as the chat can mount it beside a conversation). It
+// opens with its identity: a tile in the tone of where it lives, what was asked, who asked and when, and its
+// state, with start, pause, resume, stop and close for whoever may act. Below: what was asked in full, what
+// waits on people, what it produced, and its steps. The trail, the people, the files, how it runs and the map
+// of its steps are sub-views, opened from rows. The assignment's channel is followed, so its events refetch
+// what they change.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Assignment } from "@vanr/contract";
 import {
   Button,
   Callout,
-  Checkbox,
-  Chip,
   Dialog,
   DialogContent,
   Field,
+  Group,
+  GroupActions,
+  IdentityRow,
   Radio,
   RadioGroup,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
+  Row,
+  Switch,
   Textarea,
+  Tile,
 } from "@vanr/ui";
-import { useState } from "react";
+import { ArrowLeft, ClipboardList } from "lucide-react";
+import { lazy, Suspense, useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
+import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useChannelSubscription } from "../../../realtime/react.tsx";
 import { type Actors, useActors, useOutcome } from "../issues/shared.tsx";
-import { PartError, PartLoading, Standing } from "../parts.tsx";
-import { Files, People, Plan, Settings, Summary, Trail, Waiting } from "./PanelParts.tsx";
+import { PartError, PartLoading } from "../parts.tsx";
+import { RichText } from "../RichText.tsx";
+import { Files, People, Settings, Steps, Trail, Waiting } from "./PanelParts.tsx";
 import {
-  ASSIGNMENT_BADGE,
   assignmentKeys,
   CLOSE_NOTE_MAX,
   isClosedAssignment,
   pendingOf,
+  useStateValue,
+  useWhere,
 } from "./shared.tsx";
+
+const AssignmentGraph = lazy(() => import("./AssignmentGraph.tsx"));
+
+/** The sub-views of an assignment, each opened from a row of its page. */
+export const PANEL_VIEWS = ["trail", "people", "files", "settings", "map"] as const;
+export type PanelView = (typeof PANEL_VIEWS)[number];
+
+type ViewControl = {
+  /** The open sub-view; none is the assignment itself. Left out, the panel keeps it itself. */
+  view?: PanelView | undefined;
+  onView?: (view: PanelView | undefined) => void;
+};
 
 export function AssignmentPanel({
   workspaceId,
   assignmentId,
-}: {
+  nameAs = "h2",
+  ...control
+}: ViewControl & {
   workspaceId: string;
   assignmentId: string;
+  /** The heading level of the assignment's name: h1 when the panel is the page. */
+  nameAs?: "h1" | "h2";
 }) {
   const t = useMessages("work");
   const actors = useActors(workspaceId);
@@ -56,13 +77,15 @@ export function AssignmentPanel({
       />
     );
   }
-  // A body per assignment: what was typed, the trail read so far and an open dialog stay with theirs.
+  // A body per assignment: what was typed, the trail read so far, the open sub-view and dialog stay with theirs.
   return (
     <PanelBody
       key={`${workspaceId}/${assignmentId}`}
       workspaceId={workspaceId}
       assignment={assignment.data}
       actors={actors}
+      nameAs={nameAs}
+      {...control}
     />
   );
 }
@@ -71,15 +94,119 @@ function PanelBody({
   workspaceId,
   assignment,
   actors,
+  nameAs,
+  view: shownView,
+  onView,
+}: ViewControl & {
+  workspaceId: string;
+  assignment: Assignment;
+  actors: Actors;
+  nameAs: "h1" | "h2";
+}) {
+  const t = useMessages("work");
+  const [ownView, setOwnView] = useState<PanelView | undefined>(undefined);
+  const view = onView === undefined ? ownView : shownView;
+  const open = onView ?? setOwnView;
+  const [closing, setClosing] = useState(false);
+  const rights = {
+    act: assignment.actionable,
+    comment: assignment.role !== null && assignment.role !== "view",
+  };
+  const part = { workspaceId, assignment };
+  const back = (
+    <button type="button" className="work-asg__back" onClick={() => open(undefined)}>
+      <ArrowLeft size={14} aria-hidden="true" />
+      {assignment.title}
+    </button>
+  );
+
+  return (
+    <section className="work-asg-page" aria-label={t("asg.panel")}>
+      {view === undefined ? (
+        <>
+          <Identity {...part} actors={actors} nameAs={nameAs} onClose={() => setClosing(true)} />
+          {assignment.goal.trim() !== assignment.title.trim() && (
+            <Text label={t("asg.section.asked")} paragraphs={[assignment.goal]} />
+          )}
+          <Waiting {...part} rights={rights} />
+          {assignment.findings.length > 0 && (
+            <Text label={t("asg.section.produced")} paragraphs={assignment.findings} />
+          )}
+          <Steps {...part} />
+          <Group list label={t("asg.section.more")}>
+            <Row
+              title={t("asg.view.trail")}
+              {...(assignment.unseen > 0 && {
+                value: t("asg.trail.new", { count: assignment.unseen }),
+                valueTone: "strong" as const,
+              })}
+              trailing="chevron"
+              onClick={() => open("trail")}
+            />
+            <Row title={t("asg.view.people")} trailing="chevron" onClick={() => open("people")} />
+            <Row title={t("asg.view.files")} trailing="chevron" onClick={() => open("files")} />
+            <Row title={t("asg.view.settings")} trailing="chevron" onClick={() => open("settings")} />
+            <Row title={t("asg.view.map")} trailing="chevron" onClick={() => open("map")} />
+          </Group>
+        </>
+      ) : (
+        <>
+          {back}
+          {view === "trail" && <Trail {...part} actors={actors} />}
+          {view === "people" && <People {...part} />}
+          {view === "files" && <Files {...part} />}
+          {view === "settings" && <Settings {...part} />}
+          {view === "map" && (
+            <Suspense fallback={<PartLoading />}>
+              <AssignmentGraph workspaceId={workspaceId} assignment={assignment} />
+            </Suspense>
+          )}
+        </>
+      )}
+      {closing && (
+        <CloseDialog workspaceId={workspaceId} assignment={assignment} onClose={() => setClosing(false)} />
+      )}
+    </section>
+  );
+}
+
+/** A labelled piece of text at reading width: what was asked, what it produced. */
+function Text({ label, paragraphs }: { label: string; paragraphs: readonly string[] }) {
+  return (
+    <section className="work-asg__text" aria-label={label}>
+      <h2 className="vr-group-label">{label}</h2>
+      {paragraphs.map((paragraph, at) => (
+        // The findings are a list the agent only appends to: their place is their identity.
+        // biome-ignore lint/suspicious/noArrayIndexKey: see above
+        <RichText key={at} text={paragraph} />
+      ))}
+    </section>
+  );
+}
+
+/**
+ * The first group: the tile, what was asked, who asked and when (and where it lives), its state; then the
+ * facts that matter right now, and the actions of whoever may act.
+ */
+function Identity({
+  workspaceId,
+  assignment,
+  actors,
+  nameAs,
+  onClose,
 }: {
   workspaceId: string;
   assignment: Assignment;
   actors: Actors;
+  nameAs: "h1" | "h2";
+  onClose: () => void;
 }) {
   const t = useMessages("work");
   const { locale } = useLocale();
+  const ago = useRelativeTime();
   const outcome = useOutcome();
-  const [closing, setClosing] = useState(false);
+  const where = useWhere(workspaceId)(assignment.channelId);
+  const state = useStateValue();
   const act = useApiMutation("runActionOnAssignment", {
     invalidates: () => assignmentKeys(workspaceId, assignment.id),
     onError: (error) => outcome.failed(error),
@@ -99,56 +226,69 @@ function PanelBody({
     );
   const closed = isClosedAssignment(assignment);
   const { open, waiting } = pendingOf(assignment);
-  const rights = {
-    act: assignment.actionable,
-    comment: assignment.role !== null && assignment.role !== "view",
-  };
   const due = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
 
   return (
-    <section className="work-panel" aria-label={t("asg.panel")}>
-      <header className="work-panel__head">
-        <div className="work-panel__chips">
-          <Standing
-            badge={ASSIGNMENT_BADGE[assignment.status]}
-            label={t(`asg.status.${assignment.status}`)}
-          />
-          {assignment.role !== null && <Chip>{t(`asg.role.${assignment.role}`)}</Chip>}
-          {assignment.overdue && <Chip>{t("asg.overdue")}</Chip>}
-          {assignment.stale && <Chip>{t("asg.stale")}</Chip>}
-          {assignment.ceiling !== null && (
-            <Chip>{t("asg.ceiling", { limit: t(`asg.limit.${assignment.ceiling}`) })}</Chip>
-          )}
-        </div>
-        <p className="work-panel__facts">
-          <span>{actors.name({ type: "agent", id: assignment.agentId })}</span>
-          {assignment.plan.total > 0 && (
-            <span>{t("asg.progress", { done: assignment.plan.done, count: assignment.plan.total })}</span>
-          )}
-          {assignment.runningJobs > 0 && <span>{t("asg.jobs", { count: assignment.runningJobs })}</span>}
-          {waiting > 0 ? (
-            <strong>{t("asg.waiting", { count: waiting })}</strong>
-          ) : (
-            open > 0 && <span>{t("asg.open", { count: open })}</span>
-          )}
-          {assignment.dueAt !== null && (
-            <span>{t("asg.due", { when: due.format(new Date(assignment.dueAt)) })}</span>
-          )}
-        </p>
-        {assignment.pendingQuestion !== null && (
-          <p className="work-note">{t("asg.question", { question: assignment.pendingQuestion })}</p>
+    <>
+      <Group>
+        <IdentityRow
+          tile={<Tile tone={where.tone} icon={ClipboardList} />}
+          name={assignment.title}
+          nameAs={nameAs}
+          description={t("asg.asked", {
+            who: actors.name({ type: "person", id: assignment.ownerId }),
+            when: ago(assignment.createdAt),
+            where: where.label,
+          })}
+          {...state(assignment, waiting > 0)}
+        />
+        {assignment.role !== null && (
+          <Row kind="property" title={t("asg.role")} value={t(`asg.role.${assignment.role}`)} />
         )}
-        {!assignment.actionable && <p className="work-note">{t("asg.readOnly")}</p>}
+        {/* Who may answer sees "waits for you" above; anyone else sees how much is open. */}
+        {waiting === 0 && open > 0 && <Row kind="property" title={t("asg.openItems")} value={open} />}
+        {assignment.runningJobs > 0 && (
+          <Row
+            kind="property"
+            title={t("asg.running")}
+            value={t("asg.jobs", { count: assignment.runningJobs })}
+          />
+        )}
+        {assignment.dueAt !== null && (
+          <Row
+            kind="property"
+            title={t("asg.dueAt")}
+            value={
+              assignment.overdue
+                ? t("asg.overdue", { when: due.format(new Date(assignment.dueAt)) })
+                : due.format(new Date(assignment.dueAt))
+            }
+          />
+        )}
+        {assignment.ceiling !== null && (
+          <Row kind="property" title={t("asg.ceiling")} value={t(`asg.limit.${assignment.ceiling}`)} />
+        )}
+        {assignment.stale && assignment.lastTouchedAt !== null && (
+          <Row kind="property" title={t("asg.stale")} value={ago(assignment.lastTouchedAt)} />
+        )}
         {assignment.actionable && !closed && (
-          <div className="work-panel__actions">
-            {assignment.status === "proposed" && (
-              <Button variant="primary" loading={act.isPending} onClick={() => run("start")}>
-                {t("asg.start")}
+          <GroupActions>
+            {assignment.runningJobs > 0 && (
+              <Button variant="quiet" disabled={act.isPending} onClick={() => run("stop")}>
+                {t("asg.stop")}
               </Button>
             )}
             {assignment.status === "active" && (
-              <Button loading={act.isPending} onClick={() => run("pause")}>
+              <Button variant="quiet" loading={act.isPending} onClick={() => run("pause")}>
                 {t("asg.pause")}
+              </Button>
+            )}
+            <Button variant="quiet" onClick={onClose}>
+              {t("asg.close")}
+            </Button>
+            {assignment.status === "proposed" && (
+              <Button variant="primary" loading={act.isPending} onClick={() => run("start")}>
+                {t("asg.start")}
               </Button>
             )}
             {assignment.status === "paused" && (
@@ -156,58 +296,14 @@ function PanelBody({
                 {t("asg.resume")}
               </Button>
             )}
-            {assignment.runningJobs > 0 && (
-              <Button variant="ghost" disabled={act.isPending} onClick={() => run("stop")}>
-                {t("asg.stop")}
-              </Button>
-            )}
-            <Button variant="ghost" onClick={() => setClosing(true)}>
-              {t("asg.close")}
-            </Button>
-          </div>
+          </GroupActions>
         )}
-      </header>
-      <Tabs defaultValue="summary">
-        <TabsList aria-label={t("asg.panel")}>
-          <TabsTrigger value="summary">{t("asg.tab.summary")}</TabsTrigger>
-          <TabsTrigger value="plan">{t("asg.tab.plan")}</TabsTrigger>
-          <TabsTrigger value="trail">
-            {t("asg.tab.trail")}
-            {assignment.unseen > 0 && (
-              <span className="work-badge">{t("asg.trail.new", { count: assignment.unseen })}</span>
-            )}
-          </TabsTrigger>
-          <TabsTrigger value="waiting">{t("asg.tab.waiting")}</TabsTrigger>
-          <TabsTrigger value="people">{t("asg.tab.people")}</TabsTrigger>
-          <TabsTrigger value="files">{t("asg.tab.files")}</TabsTrigger>
-          <TabsTrigger value="settings">{t("asg.tab.settings")}</TabsTrigger>
-        </TabsList>
-        <TabsContent value="summary">
-          <Summary workspaceId={workspaceId} assignment={assignment} />
-        </TabsContent>
-        <TabsContent value="plan">
-          <Plan workspaceId={workspaceId} assignment={assignment} actors={actors} />
-        </TabsContent>
-        <TabsContent value="trail">
-          <Trail workspaceId={workspaceId} assignment={assignment} actors={actors} />
-        </TabsContent>
-        <TabsContent value="waiting">
-          <Waiting workspaceId={workspaceId} assignment={assignment} rights={rights} />
-        </TabsContent>
-        <TabsContent value="people">
-          <People workspaceId={workspaceId} assignment={assignment} />
-        </TabsContent>
-        <TabsContent value="files">
-          <Files workspaceId={workspaceId} assignment={assignment} />
-        </TabsContent>
-        <TabsContent value="settings">
-          <Settings workspaceId={workspaceId} assignment={assignment} />
-        </TabsContent>
-      </Tabs>
-      {closing && (
-        <CloseDialog workspaceId={workspaceId} assignment={assignment} onClose={() => setClosing(false)} />
+      </Group>
+      {assignment.pendingQuestion !== null && (
+        <p className="work-asg__aside">{t("asg.question", { question: assignment.pendingQuestion })}</p>
       )}
-    </section>
+      {!assignment.actionable && <p className="work-asg__aside">{t("asg.readOnly")}</p>}
+    </>
   );
 }
 
@@ -237,7 +333,7 @@ function CloseDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="quiet" onClick={onClose}>
               {common("action.cancel")}
             </Button>
             <Button
@@ -291,11 +387,7 @@ function CloseDialog({
               onChange={(event) => setNote(event.target.value)}
             />
           </Field>
-          <Checkbox
-            label={t("asg.close.wiki")}
-            checked={toWiki}
-            onCheckedChange={(checked) => setToWiki(checked === true)}
-          />
+          <Switch label={t("asg.close.wiki")} checked={toWiki} onCheckedChange={setToWiki} />
         </div>
       </DialogContent>
     </Dialog>

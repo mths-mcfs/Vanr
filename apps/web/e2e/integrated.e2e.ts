@@ -310,8 +310,12 @@ test("from sign-up to a paired runner: an owner and a member work across the are
 
     // The member finds the closed assignment, and the agent's approved post has gone out in #announce.
     await openArea(theirs, t, "assignments");
-    await theirs.getByRole("tab", { name: t("work", "asg.tab.closed", { count: 1 }) }).click();
-    await expect(theirs.getByRole("article", { name: "Label the glazes" })).toBeVisible();
+    await theirs.getByRole("button", { name: t("work", "asg.closed.show", { count: 1 }) }).click();
+    await expect(
+      theirs
+        .getByRole("list", { name: t("work", "asg.group.closed") })
+        .getByRole("link", { name: /Label the glazes/ }),
+    ).toBeVisible();
     await theirs.goto(`${home}/channel/${announce}`);
     await expect(
       theirs.getByRole("log", { name: t("chat", "history.label") }).getByText(post, { exact: true }),

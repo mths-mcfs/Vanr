@@ -1,18 +1,17 @@
-// One assignment's page: its title, a way back to the list, and its panel. One the person can't see (a
+// One assignment's page: its panel at reading width, with the open sub-view (trail, people, files, how it
+// runs, the map of its steps) in the address, so the browser's back closes it. One the person can't see (a
 // private channel they don't read, or none at all) reads as an assignment that isn't here.
 import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
-import { EmptyState } from "@vanr/ui";
-import { ArrowLeft } from "lucide-react";
-import { lazy, Suspense, useState } from "react";
-import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
+import { Screen } from "@vanr/ui";
+import { z } from "zod";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { useChannelSubscription } from "../../../realtime/react.tsx";
-import { PartLoading } from "../parts.tsx";
-import { AssignmentPanel } from "./Panel.tsx";
+import { AssignmentPanel, PANEL_VIEWS, type PanelView } from "./Panel.tsx";
 
-const AssignmentGraph = lazy(() => import("./AssignmentGraph.tsx"));
+const SEARCH = z.object({ view: z.enum(PANEL_VIEWS).optional() });
+const NO_VIEW: z.infer<typeof SEARCH> = {};
 
 export function AssignmentScreen() {
   const { workspaceId, assignmentId } = useRouteParams("assignment");
@@ -28,28 +27,20 @@ export function AssignmentScreen() {
 function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; assignmentId: string }) {
   const t = useMessages("work");
   const shell = useMessages("shell");
-  const [view, setView] = useState<"list" | "graph">("list");
+  const go = useGo();
+  const { view } = useSearch(SEARCH, NO_VIEW);
   const assignment = useApiQuery("getAssignment", { workspaceId, assignmentId });
-  useChannelSubscription(assignment.data?.channelId);
   useDocumentTitle(assignment.data?.title ?? shell("route.assignment"));
-  const back = (
-    <AppLink className="app-link work-issue__back" route="assignments" params={{ workspaceId }}>
-      <ArrowLeft size={14} aria-hidden="true" />
-      {t("asg.page.back")}
-    </AppLink>
-  );
   if (assignment.isPending) return <ScreenLoading />;
   if (assignment.isError && isApiError(assignment.error) && assignment.error.status === 404) {
     return (
-      <div className="page">
-        <h1 className="page__title">{shell("route.assignment")}</h1>
-        <EmptyState
-          className="page__narrow"
-          title={t("asg.page.missing.title")}
-          description={t("asg.page.missing.body")}
-          action={back}
-        />
-      </div>
+      <Screen width="narrow" className="work-asg">
+        <h1 className="vr-visually-hidden">{shell("route.assignment")}</h1>
+        <p className="work-asg__note">{t("asg.page.missing")}</p>
+        <AppLink className="app-link" route="assignments" params={{ workspaceId }}>
+          {t("asg.page.back")}
+        </AppLink>
+      </Screen>
     );
   }
   if (assignment.isError && assignment.data === undefined) {
@@ -62,41 +53,21 @@ function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; as
       />
     );
   }
+  const open = (next: PanelView | undefined) =>
+    void go(
+      "assignment",
+      { workspaceId, assignmentId },
+      { search: next === undefined ? {} : { view: next } },
+    );
   return (
-    <div className="page page--wide work work-issue">
-      {back}
-      <header className="work-issue__head">
-        <div className="work-issue__head-bar">
-          <h1 className="page__title">{assignment.data.title}</h1>
-          <fieldset className="work-choice" aria-label={t("view.mode")}>
-            <button
-              type="button"
-              className="work-choice__option"
-              aria-pressed={view === "list"}
-              onClick={() => setView("list")}
-            >
-              {t("view.list")}
-            </button>
-            <button
-              type="button"
-              className="work-choice__option"
-              aria-pressed={view === "graph"}
-              onClick={() => setView("graph")}
-            >
-              {t("view.graph")}
-            </button>
-          </fieldset>
-        </div>
-        <p className="page__muted">{assignment.data.goal}</p>
-      </header>
-      {view === "graph" && (
-        <Suspense fallback={<PartLoading />}>
-          <AssignmentGraph workspaceId={workspaceId} assignment={assignment.data} />
-        </Suspense>
-      )}
-      <div className="work-assignment__list" hidden={view !== "list"}>
-        <AssignmentPanel workspaceId={workspaceId} assignmentId={assignmentId} />
-      </div>
-    </div>
+    <Screen width={view === "map" ? "wide" : "narrow"} className="work-asg">
+      <AssignmentPanel
+        workspaceId={workspaceId}
+        assignmentId={assignmentId}
+        nameAs="h1"
+        view={view}
+        onView={open}
+      />
+    </Screen>
   );
 }

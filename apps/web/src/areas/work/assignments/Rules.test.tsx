@@ -139,7 +139,7 @@ describe("who sees an assignment and what waits on them", () => {
       }),
     );
     await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    expect(await screen.findByRole("article", { name: "Vault job" })).toBeDefined();
+    expect(await screen.findByRole("link", { name: /Vault job/ })).toBeDefined();
   });
 
   test("an admin who only reads the assignment is waited on for requests, and lists and answers them", async () => {
@@ -164,16 +164,18 @@ describe("who sees an assignment and what waits on them", () => {
       },
     ];
     const app = await renderApp({ path: LIST, signedInAs: "usr_jonas", server });
-    const row = within(await screen.findByRole("article", { name: "Restock the paper room" }));
     // They let people in (configure), as the server's waitingFor: the request waits on them, and the assignment is
-    // under their "Waiting on you" tab.
-    expect(row.getByText("1 thing waits on you")).toBeDefined();
-    await app.user.click(screen.getByRole("tab", { name: "Waiting on you (1)" }));
-    const waiting = within(await screen.findByRole("article", { name: "Restock the paper room" }));
-    await app.user.click(waiting.getByRole("link", { name: "Restock the paper room" }));
+    // in their "Waiting for you" group.
+    const waiting = within(await screen.findByRole("list", { name: "Waiting for you" }));
+    const row = waiting.getByRole("link", { name: /Restock the paper room/ });
+    expect(within(row).getByText("waits for you")).toBeDefined();
+    await app.user.click(row);
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: "People" }));
-    await panel.findByText(/Ana Beatriz Souza owns it/);
+    await app.user.click(panel.getByRole("button", { name: "People" }));
+    const people = within(await panel.findByRole("list", { name: "People" }));
+    expect(
+      within(people.getByText("Ana Beatriz Souza").closest("li") as HTMLElement).getByText("Owner"),
+    ).toBeDefined();
     // They manage it (configure), as the server's managesAssignment: the request is theirs to answer.
     expect(await panel.findByText("Íris Valença")).toBeDefined();
     expect(panel.queryByText("The requests to take part could not be loaded") === null).toBe(true);
@@ -191,9 +193,9 @@ describe("who sees an assignment and what waits on them", () => {
       submissions: 0,
     };
     await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    const row = within(await screen.findByRole("article", { name: "Restock the paper room" }));
-    expect(row.getByText("2 open items")).toBeDefined();
-    expect(row.queryByText(/wait on you|waits on you/) === null).toBe(true);
+    const running = within(await screen.findByRole("list", { name: "Running" }));
+    expect(running.getByRole("link", { name: /Restock the paper room/ })).toBeDefined();
+    expect(screen.queryByText("waits for you") === null).toBe(true);
   });
 
   test("the waiting list follows the server: not a provisional decision, requests for who decides and manages, a cost pause for the owner, a stuck step for whoever decides", async () => {
@@ -248,7 +250,7 @@ describe("what an assignment cost", () => {
   test("a member who may not view usage sees no amount, even if one came", async () => {
     const server = newServer();
     // The server sends the amount today: the page still keeps it to who may view usage.
-    await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_iris", server });
+    await renderApp({ path: `${PAGE("asg_paper")}?view=settings`, signedInAs: "usr_iris", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
     expect(await panel.findByText("Steps")).toBeDefined();
     expect(panel.queryByText("$0.42") === null).toBe(true);
@@ -280,7 +282,7 @@ describe("what an assignment cost", () => {
   });
 
   test("an admin sees what it cost", async () => {
-    await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana" });
+    await renderApp({ path: `${PAGE("asg_paper")}?view=settings`, signedInAs: "usr_ana" });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
     expect(await panel.findByText("Spent")).toBeDefined();
   });
@@ -292,7 +294,7 @@ describe("the trail of an assignment", () => {
     paperOf(server).events = Array.from({ length: 13 }, (_, at) => event(400 + at));
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: /^Trail/ }));
+    await app.user.click(panel.getByRole("button", { name: /^Activity/ }));
     await waitFor(() => expect(panel.getAllByRole("listitem").length).toBeGreaterThanOrEqual(13));
     expect(panel.queryByRole("button", { name: "Show older" }) === null).toBe(true);
   });
@@ -302,12 +304,12 @@ describe("the trail of an assignment", () => {
     paperOf(server).events = Array.from({ length: 55 }, (_, at) => event(1 + at));
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: /^Trail/ }));
-    const timeline = () =>
-      panel.getAllByRole("list").find((list) => list.classList.contains("work-timeline"));
+    await app.user.click(panel.getByRole("button", { name: /^Activity/ }));
+    const timeline = () => panel.queryByRole("list", { name: "Activity" });
     await waitFor(() => expect(timeline()?.children.length).toBe(50));
     // Pausing adds an event: the latest page now starts one later, and the one it left stays.
-    await app.user.click(panel.getByRole("button", { name: "Pause" }));
+    expect((await call(server, "usr_ana", "POST", "/assignments/asg_paper/pause")).status).toBe(200);
+    await act(async () => app.runtime.queryClient.invalidateQueries());
     await waitFor(() => expect(timeline()?.children.length).toBe(51));
     await app.user.click(panel.getByRole("button", { name: "Show older" }));
     await waitFor(() => expect(timeline()?.children.length).toBe(56));
@@ -318,9 +320,8 @@ describe("the trail of an assignment", () => {
     paperOf(server).events = Array.from({ length: 55 }, (_, at) => event(1 + at));
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: /^Trail/ }));
-    const timeline = () =>
-      panel.getAllByRole("list").find((list) => list.classList.contains("work-timeline"));
+    await app.user.click(panel.getByRole("button", { name: /^Activity/ }));
+    const timeline = () => panel.queryByRole("list", { name: "Activity" });
     await waitFor(() => expect(timeline()?.children.length).toBe(50));
     // As after a reconnect: everything is read again, and 60 came in the meantime.
     paperOf(server).events.push(...Array.from({ length: 60 }, (_, at) => event(56 + at)));
@@ -337,9 +338,8 @@ describe("the trail of an assignment", () => {
     paperOf(server).events = Array.from({ length: 30 }, (_, at) => event(1 + at));
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: /^Trail/ }));
-    const timeline = () =>
-      panel.getAllByRole("list").find((list) => list.classList.contains("work-timeline"));
+    await app.user.click(panel.getByRole("button", { name: /^Activity/ }));
+    const timeline = () => panel.queryByRole("list", { name: "Activity" });
     await waitFor(() => expect(timeline()?.children.length).toBe(30));
     paperOf(server).events.push(...Array.from({ length: 25 }, (_, at) => event(31 + at)));
     await act(async () => app.runtime.queryClient.invalidateQueries());
@@ -352,9 +352,8 @@ describe("the trail of an assignment", () => {
     paperOf(server).events = Array.from({ length: 60 }, (_, at) => event(1001 + at));
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: /^Trail/ }));
-    const timeline = () =>
-      panel.getAllByRole("list").find((list) => list.classList.contains("work-timeline"));
+    await app.user.click(panel.getByRole("button", { name: /^Activity/ }));
+    const timeline = () => panel.queryByRole("list", { name: "Activity" });
     await waitFor(() => expect(timeline()?.children.length).toBe(50));
     await app.user.click(panel.getByRole("button", { name: "Show older" }));
     await waitFor(() => expect(timeline()?.children.length).toBe(60));
@@ -366,7 +365,6 @@ describe("the cards and the people of an assignment", () => {
   test("a decision someone else took first loads again, without its choices", async () => {
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana" });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: /^Waiting on you/ }));
     const choose = await panel.findByRole("button", { name: "Choose Northpaper" });
     const decision = app.server.assignments.assignments[0]?.decisions[0];
     if (decision !== undefined) {
@@ -395,7 +393,6 @@ describe("the cards and the people of an assignment", () => {
     ];
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: /^Waiting on you/ }));
     const review = within(await panel.findByRole("article", { name: "Review: Count sheet" }));
     const changes = review.getByRole("button", { name: "Ask for changes" }) as HTMLButtonElement;
     expect(changes.disabled).toBe(true);
@@ -424,7 +421,7 @@ describe("the cards and the people of an assignment", () => {
     ];
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: "People" }));
+    await app.user.click(panel.getByRole("button", { name: "People" }));
     const accept = (await panel.findByRole("button", { name: "Let Íris Valença in" })) as HTMLButtonElement;
     await app.user.click(accept);
     expect(accept.disabled).toBe(true);
@@ -434,7 +431,8 @@ describe("the cards and the people of an assignment", () => {
     const remove = panel.getByRole("button", { name: /^Remove / }) as HTMLButtonElement;
     await app.user.click(remove);
     expect(remove.disabled).toBe(true);
-    await app.user.click(panel.getByRole("tab", { name: "Settings" }));
+    await app.user.click(panel.getByRole("button", { name: "Restock the paper room" }));
+    await app.user.click(await panel.findByRole("button", { name: "How it runs" }));
     const drop = (await panel.findByRole("button", { name: "Stop allowing" })) as HTMLButtonElement;
     await app.user.click(drop);
     expect(drop.disabled).toBe(true);
@@ -447,7 +445,7 @@ describe("the cards and the people of an assignment", () => {
   test("the people on an assignment change on the page as they change", async () => {
     const app = await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana" });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
-    await app.user.click(panel.getByRole("tab", { name: "People" }));
+    await app.user.click(panel.getByRole("button", { name: "People" }));
     await panel.findByText("Jonas Lind");
     app.server.assignments.assignments[0]?.people.push({ userId: "usr_iris", role: "comment" });
     await act(async () =>
@@ -472,19 +470,20 @@ describe("the pieces the chat mounts", () => {
     );
     // The other assignment is already loaded, as in a chat that showed it before: no loading in between.
     const view = await act(async () => render(tree("asg_old")));
-    await screen.findByRole("tab", { name: "Settings" });
+    await screen.findByRole("button", { name: "How it runs" });
     await act(async () => view.rerender(tree("asg_paper")));
     await waitFor(() =>
-      expect(screen.getByRole("region", { name: "Assignment" }).textContent).toContain("1 job running"),
+      expect(screen.getByRole("region", { name: "Assignment" }).textContent).toContain(
+        "Restock the paper room",
+      ),
     );
     const panel = () => within(screen.getByRole("region", { name: "Assignment" }));
-    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: "How it runs" }));
     await user.type(await panel().findByRole("textbox", { name: "Step limit" }), "7");
     await act(async () => view.rerender(tree("asg_old")));
-    await waitFor(() =>
-      expect(screen.queryByRole("tab", { name: "Settings", selected: true }) === null).toBe(true),
-    );
-    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    // The other assignment opens on itself, not on the view the one before had open.
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Step limit" }) === null).toBe(true));
+    await user.click(await screen.findByRole("button", { name: "How it runs" }));
     expect(((await panel().findByRole("textbox", { name: "Step limit" })) as HTMLInputElement).value).toBe(
       "",
     );

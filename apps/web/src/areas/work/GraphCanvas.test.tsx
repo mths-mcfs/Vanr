@@ -616,19 +616,17 @@ describe("buildDebateGraph", () => {
 });
 
 describe("List/Graph screen toggles", () => {
-  test("assignment page toggles between List and Graph views", async () => {
+  test("assignment page opens its map as a sub-view, and its back button returns", async () => {
     const app = await renderApp({
       path: "/workspace/workspace_birchwood/assignments/asg_paper",
       signedInAs: "usr_ana",
     });
     await screen.findByRole("heading", { level: 1, name: "Restock the paper room" });
-    const mode = screen.getByRole("group", { name: "View mode" });
-    expect(within(mode).getByRole("button", { name: "List" }).getAttribute("aria-pressed")).toBe("true");
-    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
-    expect(within(mode).getByRole("button", { name: "Graph" }).getAttribute("aria-pressed")).toBe("true");
+    await app.user.click(screen.getByRole("button", { name: "See it as a map" }));
     expect(await screen.findByRole("region", { name: "Assignment graph" })).toBeDefined();
-    await app.user.click(within(mode).getByRole("button", { name: "List" }));
-    expect(await screen.findByRole("region", { name: "Assignment" })).toBeDefined();
+    expect(app.address()).toBe("/workspace/workspace_birchwood/assignments/asg_paper?view=map");
+    await app.user.click(screen.getByRole("button", { name: "Restock the paper room" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Restock the paper room" })).toBeDefined();
   });
 
   test("routine details toggles between List and Graph views", async () => {
@@ -672,11 +670,10 @@ describe("List/Graph screen toggles", () => {
     await waitFor(() => expect(server.openSockets().length).toBe(1));
     const socket = server.openSockets()[0];
     expect(socket).toBeDefined();
-    const mode = screen.getByRole("group", { name: "View mode" });
-    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
+    await app.user.click(screen.getByRole("button", { name: "See it as a map" }));
     await screen.findByRole("region", { name: "Assignment graph" });
 
-    // Switching to Graph view must NOT unsubscribe from the assignment's channel.
+    // Opening the map must NOT unsubscribe from the assignment's channel.
     const paper = server.assignments.assignments.find((each) => each.id === "asg_paper");
     expect(paper).toBeDefined();
     const unsubs = (socket?.sent ?? []).filter((entry) => {
@@ -704,9 +701,8 @@ describe("List/Graph screen toggles", () => {
         beforeCalls,
       ),
     );
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "Restock the paper room (live)" }),
-    ).toBeDefined();
+    // The map's way back carries the assignment's name, read again.
+    expect(await screen.findByRole("button", { name: "Restock the paper room (live)" })).toBeDefined();
   });
 
   test("assignment Graph view surfaces decision/command fetch errors with a working retry", async () => {

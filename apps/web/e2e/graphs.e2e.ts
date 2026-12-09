@@ -350,11 +350,10 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await page.goto(`/workspace/${owner.workspace.id}/assignments/${assignmentId}`);
     const panel = page.getByRole("region", { name: t("work", "asg.panel") });
     await panel.getByRole("button", { name: t("work", "asg.start") }).click();
-    await panel.getByRole("tab", { name: new RegExp(`^${t("work", "asg.tab.waiting")}`) }).click();
     await expect(panel.getByText("Proceed with cutover?", { exact: true })).toBeVisible({ timeout: 60_000 });
 
-    const asgToggle = page.getByRole("group", { name: t("work", "view.mode") });
-    await asgToggle.getByRole("button", { name: t("work", "view.graph") }).click();
+    // The map is a sub-view of the assignment, opened from its row and closed by its back button.
+    await panel.getByRole("button", { name: t("work", "asg.view.map") }).click();
     const asgGraph = page.getByRole("region", { name: t("work", "asg.graph.label") });
     await expect(asgGraph).toBeVisible();
     const decisionNode = asgGraph.locator('.work-graph__node[data-decision="true"]').filter({
@@ -368,8 +367,8 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await asgInspector.getByRole("button", { name: t("work", "graph.inspector.close") }).focus();
     await page.keyboard.press("Escape");
     await expect(asgInspector).toHaveCount(0);
-    await asgToggle.getByRole("button", { name: t("work", "view.list") }).click();
-    await expect(page.getByRole("region", { name: t("work", "asg.panel") })).toBeVisible();
+    await panel.getByRole("button", { name: "Verify graph assignment" }).click();
+    await expect(panel.getByText("Proceed with cutover?", { exact: true })).toBeVisible();
 
     // 2. Routine triggers -> agent -> target graph toggle.
     const rtnRes = await api.post(`${base}/routines`, {
