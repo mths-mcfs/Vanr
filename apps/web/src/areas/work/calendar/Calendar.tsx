@@ -1,26 +1,37 @@
-// The calendar shared by people and their agents: a day by the hour, a week of day columns, a month, or a
-// two-week agenda. Each
-// day shows people's things first (events, busy time from their other calendars, due issues) and then, under an
-// "Agents" rule, one lane per agent in its own color, what the agents will do: routine runs with their cost and
-// "skip this run", open sessions, the issues an agent carries. The agents' proposals wait above. In the day view an
-// empty hour opens a new event at that hour. An event moves to another day, or in the day view to another hour, by
-// dragging it (with an Undo); its dialog sets the exact time and keeps its history. The calendar is read on opening, on every
-// change pushed to the page, and every minute.
+// The calendar people share with the Principal Agent: a day by the hour, a week of day columns, a month, or a
+// two-week agenda, switched by one compact control beside previous, today and next. Each day lists events, busy
+// time from the person's other calendars, issues due, routine runs and the agent's open sessions; a marker says
+// who does an entry (a sector's tone, or the agent's face). The agent's proposals wait above as decisions. In the
+// day view an empty hour opens a new event at that hour. An event moves to another day, or in the day view to
+// another hour, by dragging it (with an Undo); its dialog sets the exact time and keeps its history. Connecting
+// other calendars is a sub-view with its own address. The calendar is read on opening, on every change pushed to
+// the page, and every minute.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarRange, CalendarRoutineRun } from "@vanr/contract";
-import { type AgentLook, Button, normalizeLook, useToast } from "@vanr/ui";
-import { CalendarPlus, ChevronLeft, ChevronRight, Plus } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Button,
+  Group,
+  GroupLabel,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
+  Row,
+  Screen,
+  useToast,
+} from "@vanr/ui";
+import { CalendarPlus, ChevronLeft, ChevronRight, Ellipsis, Plus, Repeat } from "lucide-react";
+import { type DragEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { z } from "zod";
-import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { useDocumentTitle } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useClock } from "../../../platform/clock.tsx";
 import { type Actors, useActors, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
-import { addDays, dayKey, startOfDay } from "../time.ts";
-import { ConnectDialog } from "./Connect.tsx";
-import { DayEntry, type Tones } from "./Entry.tsx";
+import { addDays, dayKey } from "../time.ts";
+import { ConnectView } from "./Connect.tsx";
+import { DayEntry, EntryMark, markOf, type SectorOf, useSectorOf } from "./Entry.tsx";
 import { EventDialog } from "./EventDialog.tsx";
 import {
   type Day,
@@ -28,14 +39,11 @@ import {
   draggable,
   type Entry,
   hoursOf,
-  lanesOf,
   movedTo,
   rangeOf,
   stepOf,
   VIEWS,
   type View,
-  WHO,
-  type Who,
 } from "./layout.ts";
 import { EventFormDialog } from "./NewEvent.tsx";
 import { ProposalCard } from "./Proposal.tsx";
@@ -46,7 +54,12 @@ const CALENDAR_REFRESH_MS = 60_000;
 /** Lines a month's cell shows before "more". */
 const CELL_LINES = 3;
 
-const BACK = z.object({ google: z.enum(["connected", "denied", "failed"]).optional() });
+/** `connect=1` opens the sub-view that connects other calendars; `google` is the mark Google's consent sends back. */
+const SEARCH = z.object({
+  connect: z.literal("1").optional(),
+  google: z.enum(["connected", "denied", "failed"]).optional(),
+});
+const NO_SEARCH = {};
 
 export function CalendarScreen() {
   const { workspaceId } = useRouteParams("calendar");
@@ -58,22 +71,21 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
   const shell = useMessages("shell");
   const { locale } = useLocale();
   const clock = useClock();
+  const go = useGo();
   const actors = useActors(workspaceId);
-  const tones = useTones(workspaceId);
+  const { connect } = useSearch(SEARCH, NO_SEARCH);
   const [view, setView] = useState<View>("week");
-  const [who, setWho] = useState<Who>("all");
   const [anchor, setAnchor] = useState(() => new Date(clock.now()));
   const [creating, setCreating] = useState<{ day: Date; at?: Date } | null>(null);
   const [open, setOpen] = useState<CalendarEvent | null>(null);
   const [run, setRun] = useState<CalendarRoutineRun | null>(null);
-  const [connecting, setConnecting] = useState(false);
   // The button that opened the new-event form gets the focus back when it closes.
   const opener = useRef<HTMLElement | null>(null);
   const create = (day: Date, at?: Date) => {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setCreating(at === undefined ? { day } : { day, at });
   };
-  useDocumentTitle(shell("route.calendar"));
+  useDocumentTitle(connect === undefined ? shell("route.calendar") : t("connect.title"));
   useGoogleReturn(workspaceId);
 
   const { from, to, days } = rangeOf(view, anchor);
@@ -82,7 +94,10 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
     { workspaceId, query: { from: from.toISOString(), to: to.toISOString() } },
     { refetchInterval: CALENDAR_REFRESH_MS, placeholderData: (previous) => previous },
   );
+  const sectorOf = useSectorOf(workspaceId, range.data?.routines ?? []);
   const move = useMove(workspaceId);
+
+  if (connect !== undefined) return <ConnectView workspaceId={workspaceId} />;
 
   const short = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" });
   const shortWithYear = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric" });
@@ -93,14 +108,8 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
         ? new Intl.DateTimeFormat(locale, { dateStyle: "full" }).format(from)
         : t("week.range", { from: short.format(from), to: shortWithYear.format(addDays(to, -1)) });
 
-  const header = (
-    <header className="work__head work-cal__head">
-      <div>
-        <h1 className="page__title">{shell("route.calendar")}</h1>
-        <p className="page__muted" aria-live="polite">
-          {title}
-        </p>
-      </div>
+  const bar = (
+    <div className="work-cal__bar">
       <div className="work-cal__nav">
         <Button
           variant="ghost"
@@ -108,39 +117,38 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
           aria-label={t(`cal.previous.${view}`)}
           onClick={() => setAnchor(stepOf(view, anchor, -1))}
         />
-        <Button onClick={() => setAnchor(new Date(clock.now()))}>{t("cal.today")}</Button>
+        <Button variant="quiet" onClick={() => setAnchor(new Date(clock.now()))}>
+          {t("cal.today")}
+        </Button>
         <Button
           variant="ghost"
           icon={<ChevronRight size={16} />}
           aria-label={t(`cal.next.${view}`)}
           onClick={() => setAnchor(stepOf(view, anchor, 1))}
         />
-        <Button icon={<CalendarPlus size={16} />} onClick={() => setConnecting(true)}>
-          {t("cal.connect")}
-        </Button>
+        <h1 className="work-cal__range" aria-live="polite">
+          {title}
+        </h1>
+      </div>
+      <div className="work-cal__actions">
+        <ViewSwitch label={t("cal.view")} value={view} onChange={setView} name={(v) => t(`cal.view.${v}`)} />
+        <Menu>
+          <MenuTrigger asChild>
+            <Button variant="ghost" icon={<Ellipsis size={16} />} aria-label={t("cal.moreActions")} />
+          </MenuTrigger>
+          <MenuContent align="end">
+            <MenuItem
+              icon={<CalendarPlus size={16} />}
+              onSelect={() => void go("calendar", { workspaceId }, { search: { connect: "1" } })}
+            >
+              {t("cal.connect")}
+            </MenuItem>
+          </MenuContent>
+        </Menu>
         <Button variant="primary" icon={<Plus size={16} />} onClick={() => create(new Date(clock.now()))}>
           {t("week.new")}
         </Button>
       </div>
-    </header>
-  );
-
-  const toolbar = (
-    <div className="work-cal__bar">
-      <Choice
-        label={t("cal.view")}
-        options={VIEWS}
-        value={view}
-        onChange={setView}
-        name={(v) => t(`cal.view.${v}`)}
-      />
-      <Choice
-        label={t("cal.who")}
-        options={WHO}
-        value={who}
-        onChange={setWho}
-        name={(w) => t(`cal.who.${w}`)}
-      />
     </div>
   );
 
@@ -149,13 +157,13 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
   else if (range.isError && range.data === undefined) {
     body = <PartError title={t("week.failed")} error={range.error} onRetry={() => void range.refetch()} />;
   } else {
-    const parts = dayParts(range.data, days, who);
-    const nothing = [...parts.values()].every((day) => day.people.length + day.agents.length === 0);
+    const parts = dayParts(range.data, days);
+    const nothing = [...parts.values()].every((day) => day.length === 0);
     const props = {
       workspaceId,
       days,
       parts,
-      tones,
+      sectorOf,
       today: dayKey(new Date(clock.now())),
       onOpen: setOpen,
       onRun: setRun,
@@ -170,7 +178,6 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
           actors={actors}
           onStale={() => void range.refetch()}
         />
-        {who !== "people" && <OnEvent range={range.data} tones={tones} />}
         {nothing && <p className="work-cal__empty">{t("cal.empty")}</p>}
         {view === "day" ? (
           <DayView {...props} />
@@ -188,14 +195,14 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
         ) : (
           <Agenda {...props} />
         )}
+        <OnEvent workspaceId={workspaceId} range={range.data} />
       </>
     );
   }
 
   return (
-    <div className="page page--wide work">
-      {header}
-      {toolbar}
+    <Screen width="full" className="work-cal">
+      {bar}
       {body}
       {creating !== null && (
         <EventFormDialog
@@ -210,34 +217,37 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
         <EventDialog workspaceId={workspaceId} event={open} actors={actors} onClose={() => setOpen(null)} />
       )}
       {run !== null && (
-        <RunDialog workspaceId={workspaceId} run={run} actors={actors} onClose={() => setRun(null)} />
+        <RunDialog
+          workspaceId={workspaceId}
+          run={run}
+          sectorOf={sectorOf}
+          actors={actors}
+          onClose={() => setRun(null)}
+        />
       )}
-      {connecting && <ConnectDialog workspaceId={workspaceId} onClose={() => setConnecting(false)} />}
-    </div>
+    </Screen>
   );
 }
 
-/** A row of pressed/unpressed buttons: one choice among a few, each always visible. */
-function Choice<T extends string>({
+/** The one switch between the views of the calendar: each always visible, the open one pressed. */
+function ViewSwitch({
   label,
-  options,
   value,
   onChange,
   name,
 }: {
   label: string;
-  options: readonly T[];
-  value: T;
-  onChange: (next: T) => void;
-  name: (option: T) => string;
+  value: View;
+  onChange: (next: View) => void;
+  name: (option: View) => string;
 }) {
   return (
-    <fieldset className="work-choice" aria-label={label}>
-      {options.map((option) => (
+    <fieldset className="work-cal-switch" aria-label={label}>
+      {VIEWS.map((option) => (
         <button
           key={option}
           type="button"
-          className="work-choice__option"
+          className="work-cal-switch__option"
           aria-pressed={option === value}
           onClick={() => onChange(option)}
         >
@@ -248,38 +258,12 @@ function Choice<T extends string>({
   );
 }
 
-/** The calendar's tone for each tile color: the tiles of one hue share it. */
-const TONES: Record<AgentLook["color"], string> = {
-  lavanda: "violet",
-  violeta: "violet",
-  rosa: "rose",
-  coral: "clay",
-  ambar: "amber",
-  lima: "moss",
-  menta: "teal",
-  ceu: "cobalt",
-  pessego: "clay",
-  neve: "ink",
-  noite: "ink",
-};
-
-/** Each agent's color, as its face has it. */
-function useTones(workspaceId: string): Tones {
-  const agents = useApiQuery("listAgents", { workspaceId });
-  return useMemo(() => {
-    const byId = new Map(
-      (agents.data ?? []).map((agent) => [agent.id, TONES[normalizeLook(agent.appearance).color]]),
-    );
-    return (agentId) => (agentId === null ? undefined : byId.get(agentId));
-  }, [agents.data]);
-}
-
 /** Back from Google's consent screen: say how it went once, and drop the mark from the address. */
 function useGoogleReturn(workspaceId: string) {
   const t = useMessages("work");
   const toast = useToast();
   const go = useGo();
-  const { google } = useSearch(BACK, {});
+  const { google } = useSearch(SEARCH, NO_SEARCH);
   useEffect(() => {
     if (google === undefined) return;
     toast.push({ tone: google === "connected" ? "success" : "danger", title: t(`google.back.${google}`) });
@@ -346,7 +330,7 @@ interface ViewProps {
   workspaceId: string;
   days: Date[];
   parts: Map<string, Day>;
-  tones: Tones;
+  sectorOf: SectorOf;
   today: string;
   onOpen: (event: CalendarEvent) => void;
   onRun: (run: CalendarRoutineRun) => void;
@@ -354,6 +338,12 @@ interface ViewProps {
   onCreate: (day: Date, at?: Date) => void;
   onMove: (event: CalendarEvent, day: Date, hour?: number) => void;
 }
+
+type Drag = {
+  can: (event: CalendarEvent) => boolean;
+  start: (event: CalendarEvent) => void;
+  end: () => void;
+};
 
 /** Whether the person may move this event: who added it, who takes part, or whoever sets the workspace up. */
 function useMayEdit(workspaceId: string) {
@@ -365,18 +355,14 @@ function useMayEdit(workspaceId: string) {
     event.participants.some((each) => each.type === "person" && each.id === me);
 }
 
-function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate, onMove }: ViewProps) {
-  const t = useMessages("work");
-  const { locale } = useLocale();
+/** What is being dragged and where it would land: the same moves in every view, for whoever may change it. */
+function useDrag<Over>(workspaceId: string) {
   const mayEdit = useMayEdit(workspaceId);
   const dragged = useRef<CalendarEvent | null>(null);
-  const [over, setOver] = useState<string | null>(null);
-  const dayName = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" });
-  const weekday = new Intl.DateTimeFormat(locale, { weekday: "short" });
-  // The same moves in both parts: an event an agent made moves too, for whoever may change it.
-  const drag = {
-    can: (event: CalendarEvent) => draggable(event) && mayEdit(event),
-    start: (event: CalendarEvent) => {
+  const [over, setOver] = useState<Over | null>(null);
+  const drag: Drag = {
+    can: (event) => draggable(event) && mayEdit(event),
+    start: (event) => {
       dragged.current = event;
     },
     end: () => {
@@ -384,43 +370,57 @@ function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate,
       setOver(null);
     },
   };
+  /** The handlers of a place an event lands on. */
+  const target = (place: Over, land: (event: CalendarEvent) => void) => ({
+    onDragOver: (event: DragEvent) => {
+      if (dragged.current === null) return;
+      event.preventDefault();
+      setOver(place);
+    },
+    onDragLeave: () => setOver((now) => (now === place ? null : now)),
+    onDrop: (event: DragEvent) => {
+      event.preventDefault();
+      setOver(null);
+      const moving = dragged.current;
+      dragged.current = null;
+      if (moving !== null) land(moving);
+    },
+  });
+  return { drag, over, target };
+}
+
+function Week({ workspaceId, days, parts, sectorOf, today, onOpen, onRun, onCreate, onMove }: ViewProps) {
+  const t = useMessages("work");
+  const { locale } = useLocale();
+  const { drag, over, target } = useDrag<string>(workspaceId);
+  const dayName = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" });
+  const weekday = new Intl.DateTimeFormat(locale, { weekday: "short" });
   return (
-    <div className="work-week">
+    <div className="work-cal-week">
       {days.map((day) => {
         const key = dayKey(day);
         const label = dayName.format(day);
-        const { people, agents } = parts.get(key) ?? { people: [], agents: [] };
         return (
           <section
             key={key}
-            className="work-day"
+            className="work-cal-col"
             data-today={key === today || undefined}
             data-drop={over === key || undefined}
             aria-label={label}
             aria-current={key === today ? "date" : undefined}
-            onDragOver={(event) => {
-              if (dragged.current === null) return;
-              event.preventDefault();
-              setOver(key);
-            }}
-            onDragLeave={() => setOver((now) => (now === key ? null : now))}
-            onDrop={(event) => {
-              event.preventDefault();
-              setOver(null);
-              const moving = dragged.current;
-              dragged.current = null;
-              if (moving !== null) onMove(moving, day);
-            }}
+            {...target(key, (event) => onMove(event, day))}
           >
-            <header className="work-day__head">
-              <h2 className="work-day__name">
-                <span className="work-day__weekday">{weekday.format(day)}</span>
-                <span className="work-day__date">{day.getDate()}</span>
-              </h2>
-              {key === today && <span className="work-day__today">{t("week.todayMark")}</span>}
+            <header className="work-cal-col__head">
+              <span className="work-cal-col__weekday" aria-hidden="true">
+                {weekday.format(day)}
+              </span>
+              <span className="work-cal-date" aria-hidden="true">
+                {day.getDate()}
+              </span>
               <Button
                 variant="ghost"
                 size="sm"
+                className="work-cal-add"
                 icon={<Plus size={14} />}
                 aria-label={t("week.addOn", { day: label })}
                 onClick={() => onCreate(day)}
@@ -428,16 +428,8 @@ function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate,
             </header>
             <Entries
               workspaceId={workspaceId}
-              entries={people}
-              tones={tones}
-              onOpen={onOpen}
-              onRun={onRun}
-              drag={drag}
-            />
-            <AgentLanes
-              workspaceId={workspaceId}
-              entries={agents}
-              tones={tones}
+              entries={parts.get(key) ?? []}
+              sectorOf={sectorOf}
               onOpen={onOpen}
               onRun={onRun}
               drag={drag}
@@ -452,49 +444,36 @@ function Week({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate,
 const HOURS = Array.from({ length: 24 }, (_, hour) => hour);
 
 /** One day by the hour: an event dropped on an hour starts on it, keeping its length. */
-function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCreate, onMove }: ViewProps) {
+function DayView({ workspaceId, days, parts, sectorOf, today, onOpen, onRun, onCreate, onMove }: ViewProps) {
   const t = useMessages("work");
   const { locale } = useLocale();
-  const mayEdit = useMayEdit(workspaceId);
-  const dragged = useRef<CalendarEvent | null>(null);
-  const [over, setOver] = useState<number | null>(null);
+  const { drag, over, target } = useDrag<number>(workspaceId);
   const day = days[0] ?? new Date();
   const key = dayKey(day);
   const label = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" }).format(
     day,
   );
   const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
-  const { people, agents } = parts.get(key) ?? { people: [], agents: [] };
-  // People's things by the hour; the agents' in their lanes below.
-  const { whole, hours } = hoursOf({ people, agents: [] });
-  const drag = {
-    can: (event: CalendarEvent) => draggable(event) && mayEdit(event),
-    start: (event: CalendarEvent) => {
-      dragged.current = event;
-    },
-    end: () => {
-      dragged.current = null;
-      setOver(null);
-    },
-  };
+  const { whole, hours } = hoursOf(parts.get(key) ?? []);
   return (
     <section
-      className="work-dayview"
+      className="work-cal-dayview"
       aria-label={label}
       data-today={key === today || undefined}
       aria-current={key === today ? "date" : undefined}
     >
-      <header className="work-day__head">
-        <Button
-          variant="ghost"
-          size="sm"
-          icon={<Plus size={14} />}
-          aria-label={t("week.addOn", { day: label })}
-          onClick={() => onCreate(day)}
-        />
-      </header>
-      <Entries workspaceId={workspaceId} entries={whole} tones={tones} onOpen={onOpen} onRun={onRun} />
-      <div className="work-dayview__hours">
+      {whole.length > 0 && (
+        <div className="work-cal-dayview__head">
+          <Entries
+            workspaceId={workspaceId}
+            entries={whole}
+            sectorOf={sectorOf}
+            onOpen={onOpen}
+            onRun={onRun}
+          />
+        </div>
+      )}
+      <div className="work-cal-hours">
         {HOURS.map((hour) => {
           const slot = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour);
           const at = time.format(slot);
@@ -504,25 +483,13 @@ function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCrea
               key={hour}
               role="group"
               aria-label={at}
-              className="work-dayview__hour"
+              className="work-cal-hour"
               data-drop={over === hour || undefined}
-              onDragOver={(event) => {
-                if (dragged.current === null) return;
-                event.preventDefault();
-                setOver(hour);
-              }}
-              onDragLeave={() => setOver((now) => (now === hour ? null : now))}
-              onDrop={(event) => {
-                event.preventDefault();
-                setOver(null);
-                const moving = dragged.current;
-                dragged.current = null;
-                if (moving !== null) onMove(moving, day, hour);
-              }}
+              {...target(hour, (event) => onMove(event, day, hour))}
             >
               <button
                 type="button"
-                className="work-dayview__time"
+                className="work-cal-hour__time"
                 aria-label={t("cal.addAt", { time: at })}
                 onClick={() => onCreate(day, slot)}
               >
@@ -531,7 +498,7 @@ function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCrea
               <Entries
                 workspaceId={workspaceId}
                 entries={hours.get(hour) ?? []}
-                tones={tones}
+                sectorOf={sectorOf}
                 onOpen={onOpen}
                 onRun={onRun}
                 drag={drag}
@@ -540,91 +507,39 @@ function DayView({ workspaceId, days, parts, tones, today, onOpen, onRun, onCrea
           );
         })}
       </div>
-      <AgentLanes
-        workspaceId={workspaceId}
-        entries={agents}
-        tones={tones}
-        onOpen={onOpen}
-        onRun={onRun}
-        drag={drag}
-      />
     </section>
-  );
-}
-
-/** The agents' part of a day: one lane per agent, under its name and in its color. */
-function AgentLanes({
-  workspaceId,
-  entries,
-  tones,
-  onOpen,
-  onRun,
-  drag,
-}: {
-  workspaceId: string;
-  entries: Entry[];
-  tones: Tones;
-  onOpen: (event: CalendarEvent) => void;
-  onRun: (run: CalendarRoutineRun) => void;
-  drag?: { can: (event: CalendarEvent) => boolean; start: (event: CalendarEvent) => void; end: () => void };
-}) {
-  const t = useMessages("work");
-  const actors = useActors(workspaceId);
-  if (entries.length === 0) return null;
-  return (
-    <div className="work-day__agents">
-      <h3 className="work-day__rule">{t("cal.agents")}</h3>
-      {lanesOf(entries).map((lane) => {
-        const name = lane.doer === null ? "" : actors.name(lane.doer);
-        return (
-          <section
-            key={lane.key}
-            className="work-doer"
-            aria-label={name}
-            data-tone={lane.doer?.type === "agent" ? tones(lane.doer.id) : undefined}
-          >
-            <h4 className="work-doer__name">{name}</h4>
-            <Entries
-              workspaceId={workspaceId}
-              entries={lane.entries}
-              tones={tones}
-              onOpen={onOpen}
-              onRun={onRun}
-              {...(drag !== undefined && { drag })}
-            />
-          </section>
-        );
-      })}
-    </div>
   );
 }
 
 function Entries({
   workspaceId,
   entries,
-  tones,
+  sectorOf,
   onOpen,
   onRun,
   drag,
+  compact = false,
 }: {
   workspaceId: string;
   entries: Entry[];
-  tones: Tones;
+  sectorOf: SectorOf;
   onOpen: (event: CalendarEvent) => void;
   onRun: (run: CalendarRoutineRun) => void;
-  drag?: { can: (event: CalendarEvent) => boolean; start: (event: CalendarEvent) => void; end: () => void };
+  drag?: Drag;
+  compact?: boolean;
 }) {
   if (entries.length === 0) return null;
   return (
-    <ul className="work-day__entries">
+    <ul className="work-cal-entries">
       {entries.map((entry) => (
         <li key={entry.key}>
           <DayEntry
             workspaceId={workspaceId}
             entry={entry}
-            tones={tones}
+            sectorOf={sectorOf}
             onOpen={onOpen}
             onRun={onRun}
+            compact={compact}
             {...(drag !== undefined && { drag })}
           />
         </li>
@@ -637,7 +552,7 @@ function Month({
   workspaceId,
   days,
   parts,
-  tones,
+  sectorOf,
   today,
   month,
   onOpen,
@@ -649,48 +564,37 @@ function Month({
   const dayName = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" });
   const weekday = new Intl.DateTimeFormat(locale, { weekday: "short" });
   return (
-    <div className="work-month">
+    <div className="work-cal-month">
       {days.slice(0, 7).map((day) => (
-        <span key={`head:${dayKey(day)}`} className="work-month__weekday" aria-hidden="true">
+        <span key={`head:${dayKey(day)}`} className="work-cal-month__weekday" aria-hidden="true">
           {weekday.format(day)}
         </span>
       ))}
       {days.map((day) => {
         const key = dayKey(day);
-        const { people, agents } = parts.get(key) ?? { people: [], agents: [] };
-        const all = [...people, ...agents];
-        const shown = all.slice(0, CELL_LINES);
+        const all = parts.get(key) ?? [];
         return (
           <section
             key={key}
-            className="work-month__cell"
+            className="work-cal-cell"
             data-today={key === today || undefined}
             data-outside={day.getMonth() !== month || undefined}
             aria-label={dayName.format(day)}
             aria-current={key === today ? "date" : undefined}
           >
-            <button type="button" className="work-month__date" onClick={() => onDay(day)}>
+            <button type="button" className="work-cal-date" onClick={() => onDay(day)}>
               {day.getDate()}
             </button>
-            {shown.length > 0 && (
-              <ul className="work-day__entries">
-                {shown.map((entry) => (
-                  <li key={entry.key}>
-                    <DayEntry
-                      workspaceId={workspaceId}
-                      entry={entry}
-                      tones={tones}
-                      onOpen={onOpen}
-                      onRun={onRun}
-                      compact
-                    />
-                  </li>
-                ))}
-              </ul>
-            )}
-            {all.length > 0 && <span className="work-month__count" aria-hidden="true" />}
+            <Entries
+              workspaceId={workspaceId}
+              entries={all.slice(0, CELL_LINES)}
+              sectorOf={sectorOf}
+              onOpen={onOpen}
+              onRun={onRun}
+              compact
+            />
             {all.length > CELL_LINES && (
-              <button type="button" className="work-month__more" onClick={() => onDay(day)}>
+              <button type="button" className="work-cal-cell__more" onClick={() => onDay(day)}>
                 {t("cal.more", { count: all.length - CELL_LINES })}
               </button>
             )}
@@ -701,35 +605,31 @@ function Month({
   );
 }
 
-function Agenda({ workspaceId, days, parts, tones, today, onOpen, onRun }: ViewProps) {
-  const t = useMessages("work");
+/** Two weeks as a list: each day with something in it is a group of rows under its name. */
+function Agenda({ workspaceId, days, parts, sectorOf, today, onOpen, onRun }: ViewProps) {
   const { locale } = useLocale();
   const dayName = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" });
-  const filled = days.filter((day) => {
-    const p = parts.get(dayKey(day));
-    return p !== undefined && p.people.length + p.agents.length > 0;
-  });
+  const filled = days.filter((day) => (parts.get(dayKey(day)) ?? []).length > 0);
   return (
-    <div className="work-agenda">
+    <div className="work-cal-agenda">
       {filled.map((day) => {
         const key = dayKey(day);
-        const { people, agents } = parts.get(key) ?? { people: [], agents: [] };
+        const label = dayName.format(day);
         return (
-          <section
-            key={key}
-            className="work-agenda__day"
-            aria-label={dayName.format(day)}
-            data-today={key === today || undefined}
-          >
-            <h2 className="work-agenda__name">{dayName.format(startOfDay(day))}</h2>
-            <Entries workspaceId={workspaceId} entries={people} tones={tones} onOpen={onOpen} onRun={onRun} />
-            <AgentLanes
-              workspaceId={workspaceId}
-              entries={agents}
-              tones={tones}
-              onOpen={onOpen}
-              onRun={onRun}
-            />
+          <section key={key} aria-label={label} data-today={key === today || undefined}>
+            <GroupLabel>{label}</GroupLabel>
+            <Group list>
+              {(parts.get(key) ?? []).map((entry) => (
+                <AgendaRow
+                  key={entry.key}
+                  workspaceId={workspaceId}
+                  entry={entry}
+                  sectorOf={sectorOf}
+                  onOpen={onOpen}
+                  onRun={onRun}
+                />
+              ))}
+            </Group>
           </section>
         );
       })}
@@ -737,25 +637,120 @@ function Agenda({ workspaceId, days, parts, tones, today, onOpen, onRun }: ViewP
   );
 }
 
-/** The routines with no time: they run when an email, a workspace event or a webhook call comes. */
-function OnEvent({ range, tones }: { range: CalendarRange; tones: Tones }) {
+/** One entry of the agenda as a row: what it is, and its time on the right. */
+function AgendaRow({
+  workspaceId,
+  entry,
+  sectorOf,
+  onOpen,
+  onRun,
+}: {
+  workspaceId: string;
+  entry: Entry;
+  sectorOf: SectorOf;
+  onOpen: (event: CalendarEvent) => void;
+  onRun: (run: CalendarRoutineRun) => void;
+}) {
   const t = useMessages("work");
+  const { locale } = useLocale();
+  const actors = useActors(workspaceId);
+  const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
+  const leading =
+    markOf(entry, sectorOf) === null ? undefined : (
+      <EntryMark workspaceId={workspaceId} entry={entry} sectorOf={sectorOf} />
+    );
+  switch (entry.kind) {
+    case "due": {
+      const { due } = entry;
+      const agent = due.delegate?.type === "agent" ? due.delegate.id : undefined;
+      return (
+        <Row
+          {...(leading !== undefined && { leading })}
+          title={
+            agent === undefined
+              ? t("week.dueOn", { number: due.number, title: due.title })
+              : t("cal.dueBy", {
+                  number: due.number,
+                  title: due.title,
+                  agent: actors.name({ type: "agent", id: agent }),
+                })
+          }
+          link={<AppLink route="issue" params={{ workspaceId, issueSeq: String(due.number) }} />}
+        />
+      );
+    }
+    case "busy":
+      return <Row kind="property" title={t("cal.busy")} value={time.formatRange(entry.at, entry.end)} />;
+    case "run": {
+      const { run } = entry;
+      const skipped = run.skipped === true;
+      return (
+        <Row
+          className={skipped ? "work-cal-row--skipped" : undefined}
+          {...(leading !== undefined && { leading })}
+          title={skipped ? t("cal.runSkipped", { name: run.name }) : t("week.routineAt", { name: run.name })}
+          value={time.format(entry.at)}
+          onClick={() => onRun(run)}
+        />
+      );
+    }
+    case "session": {
+      const { session } = entry;
+      const state = session.state;
+      return (
+        <Row
+          {...(leading !== undefined && { leading })}
+          title={t("cal.session", {
+            agent: actors.name({ type: "agent", id: session.agentId }),
+            number: session.number,
+            title: session.title,
+          })}
+          {...((state === "active" || state === "pending" || state === "awaiting_input") && {
+            value: t(`cal.session.${state}`),
+          })}
+          link={<AppLink route="issue" params={{ workspaceId, issueSeq: String(session.number) }} />}
+        />
+      );
+    }
+    case "event": {
+      const { event } = entry;
+      return (
+        <Row
+          {...(leading !== undefined && { leading })}
+          title={event.title}
+          value={
+            <>
+              {event.rule !== null && <Repeat size={14} aria-hidden="true" />}
+              {entry.allDay ? t("week.allDay") : time.format(entry.at)}
+            </>
+          }
+          onClick={() => onOpen(event)}
+        />
+      );
+    }
+  }
+}
+
+/** The routines with no time: they run when an email, a workspace event or a webhook call comes. */
+function OnEvent({ workspaceId, range }: { workspaceId: string; range: CalendarRange }) {
+  const t = useMessages("work");
+  const actors = useActors(workspaceId);
   if (range.eventRoutines.length === 0) return null;
   return (
-    <section className="work-onevent" aria-label={t("cal.onEvent")}>
-      <h2 className="work-subhead">{t("cal.onEvent")}</h2>
-      <ul>
+    <div className="work-cal-onevent">
+      <Group label={t("cal.onEvent")}>
         {range.eventRoutines.map((each) => (
-          <li
+          <Row
             key={`${each.routineId}:${each.kind}`}
-            className="work-agent-chip"
-            data-tone={tones(each.agentId)}
-          >
-            {t(`cal.onEvent.${each.kind}`, { name: each.name })}
-          </li>
+            kind="property"
+            title={t(`cal.onEvent.${each.kind}`, { name: each.name })}
+            {...(each.agentId !== null && {
+              value: actors.name({ type: "agent", id: each.agentId }),
+            })}
+          />
         ))}
-      </ul>
-    </section>
+      </Group>
+    </div>
   );
 }
 
@@ -774,15 +769,17 @@ function Proposals({
   const pending = range.proposals.filter((proposal) => proposal.status === "pending");
   if (pending.length === 0) return null;
   return (
-    <section className="work-proposals" aria-label={t("week.proposals")}>
-      <h2 className="page__heading">{t("week.proposals")}</h2>
-      <ul>
-        {pending.map((proposal) => (
-          <li key={proposal.id}>
-            <ProposalCard workspaceId={workspaceId} proposal={proposal} actors={actors} onStale={onStale} />
-          </li>
-        ))}
-      </ul>
+    <section className="work-cal-proposals" aria-labelledby="work-cal-proposals">
+      <GroupLabel id="work-cal-proposals">{t("week.proposals")}</GroupLabel>
+      {pending.map((proposal) => (
+        <ProposalCard
+          key={proposal.id}
+          workspaceId={workspaceId}
+          proposal={proposal}
+          actors={actors}
+          onStale={onStale}
+        />
+      ))}
     </section>
   );
 }

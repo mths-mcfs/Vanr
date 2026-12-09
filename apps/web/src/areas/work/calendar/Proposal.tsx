@@ -1,14 +1,16 @@
-// An agent's proposal: up to three times, each a button that books that one. The same card sits above the
-// calendar and in the conversation the agent posted it to. Whoever only reads the conversation sees the state
-// without the buttons; once someone picks, everyone sees which time won.
+// The agent's proposal, as a decision group: the agent's face, what it proposes and why, then up to three times,
+// each with a button that books that one. The same group sits above the calendar and in the conversation the
+// agent posted it to. Whoever only reads the conversation sees the times without the buttons; once someone picks,
+// everyone sees which time won.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarProposal } from "@vanr/contract";
-import { Button } from "@vanr/ui";
+import { AgentSigil, Button, Group, GroupActions, IdentityRow, Row, Tile } from "@vanr/ui";
 import { useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { type Actors, useActors, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
+import { FreeRow } from "./GroupDialog.tsx";
 
 export function ProposalCard({
   workspaceId,
@@ -66,67 +68,81 @@ export function ProposalCard({
   // One confirmed before options existed has no `chosen`: its own time is the one booked.
   const chosen = (proposal.chosen === null ? undefined : options[proposal.chosen]) ?? options[0];
 
+  const agent = { type: "agent" as const, id: proposal.agentId };
+  const pick = (index: number) => {
+    setBusy(true);
+    confirm.mutate({ workspaceId, proposalId: proposal.id, body: { option: index } });
+  };
+  const pending = proposal.status === "pending";
   return (
-    <article
-      className="work-proposal"
-      data-open={proposal.status === "pending" || undefined}
-      aria-label={proposal.title}
-    >
-      <p className="work-proposal__by">
-        {t("prop.card", { name: actors.name({ type: "agent", id: proposal.agentId }) })}
-      </p>
-      <p className="work-proposal__title">{proposal.title}</p>
-      {proposal.note !== null && proposal.note !== "" && <p>{proposal.note}</p>}
-      {proposal.status === "pending" ? (
-        decides ? (
-          <>
-            {options.length === 1 && options[0] !== undefined && <p>{span(options[0])}</p>}
-            <div className="work-proposal__actions">
-              {options.map((option, index) => (
-                <Button
-                  key={option.start}
-                  variant={index === 0 ? "primary" : "secondary"}
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => {
-                    setBusy(true);
-                    confirm.mutate({ workspaceId, proposalId: proposal.id, body: { option: index } });
-                  }}
-                >
-                  {options.length === 1 ? t("week.confirm") : t("prop.pick", { time: span(option) })}
-                </Button>
-              ))}
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busy}
-                onClick={() => {
-                  setBusy(true);
-                  dismiss.mutate({ workspaceId, proposalId: proposal.id });
-                }}
-              >
-                {t("week.dismiss")}
-              </Button>
-            </div>
-          </>
-        ) : (
-          <>
-            <ul className="work-proposal__times">
-              {options.map((option) => (
-                <li key={option.start}>{span(option)}</li>
-              ))}
-            </ul>
-            <p className="page__muted">{t("prop.readOnly")}</p>
-          </>
-        )
-      ) : (
-        <p className="work-proposal__state" data-state={proposal.status}>
-          {proposal.status === "confirmed" && chosen !== undefined
-            ? t("prop.state.confirmed", { time: span(chosen) })
-            : t("prop.state.dismissed")}
-        </p>
+    <Group role="article" aria-label={proposal.title} className="work-cal-proposal">
+      <IdentityRow
+        tile={
+          <Tile>
+            <AgentSigil agentId={proposal.agentId} name={actors.name(agent)} />
+          </Tile>
+        }
+        name={proposal.title}
+        nameAs="h3"
+        description={t("prop.card", { name: actors.name(agent) })}
+        {...(!pending && {
+          value:
+            proposal.status === "confirmed" && chosen !== undefined
+              ? t("prop.state.confirmed", { time: span(chosen) })
+              : t("prop.state.dismissed"),
+        })}
+      />
+      {proposal.note !== null && proposal.note !== "" && (
+        <Row kind="property" title={t("prop.why")} value={proposal.note} />
       )}
-    </article>
+      {pending &&
+        (decides && options.length > 1
+          ? options.map((option, index) => (
+              <Row
+                key={option.start}
+                kind="property"
+                title={span(option)}
+                trailing={
+                  <Button
+                    size="sm"
+                    variant={index === 0 ? "primary" : "quiet"}
+                    disabled={busy}
+                    aria-label={t("prop.pick", { time: span(option) })}
+                    onClick={() => pick(index)}
+                  >
+                    {t("prop.choose")}
+                  </Button>
+                }
+              />
+            ))
+          : options.map((option) =>
+              options.length === 1 ? (
+                <Row key={option.start} kind="property" title={t("cal.when")} value={span(option)} />
+              ) : (
+                <Row key={option.start} kind="property" title={span(option)} />
+              ),
+            ))}
+      {pending && !decides && <FreeRow tone="muted">{t("prop.readOnly")}</FreeRow>}
+      {pending && decides && (
+        <GroupActions>
+          <Button
+            variant="quiet"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              dismiss.mutate({ workspaceId, proposalId: proposal.id });
+            }}
+          >
+            {t("week.dismiss")}
+          </Button>
+          {options.length === 1 && (
+            <Button variant="primary" disabled={busy} onClick={() => pick(0)}>
+              {t("week.confirm")}
+            </Button>
+          )}
+        </GroupActions>
+      )}
+    </Group>
   );
 }
 

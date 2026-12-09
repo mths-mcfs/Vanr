@@ -9,31 +9,39 @@ import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 const CALENDAR = "/workspace/workspace_birchwood/calendar";
 const day = (name: RegExp) => screen.getByRole("region", { name });
 
+/** Connecting calendars is a sub-view, opened from the screen's "more" menu. */
+async function openConnect(app: Awaited<ReturnType<typeof renderApp>>) {
+  await screen.findByRole("region", { name: /^Thursday/ });
+  await app.user.click(screen.getByRole("button", { name: "More" }));
+  await app.user.click(await screen.findByRole("menuitem", { name: "Connect calendars" }));
+  return within(await screen.findByRole("region", { name: "Connect calendars" }));
+}
+
 describe("the week", () => {
   test("each day holds its events, due issues and routine runs; proposals wait above", async () => {
     await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { level: 1, name: "Calendar" });
-    expect(screen.getByText("Nov 9 – Nov 15, 2026")).toBeDefined();
+    // No page title: the range shown is the screen's heading, beside previous, today and next.
+    await screen.findByRole("heading", { level: 1, name: "Nov 9 – Nov 15, 2026" });
     expect(within(day(/^Thursday/)).getByRole("button", { name: /Print run review/ })).toBeDefined();
     expect(
       within(day(/^Wednesday/)).getByRole("link", { name: "Due: #1 Reprint the spring catalogue" }),
     ).toBeDefined();
     expect(within(day(/^Sunday/)).getByRole("button", { name: /Routine: Morning digest/ })).toBeDefined();
     expect(day(/^Saturday/).getAttribute("aria-current")).toBe("date");
-    const proposals = screen.getByRole("region", { name: "Proposed by agents" });
+    const proposals = screen.getByRole("region", { name: "Proposed times" });
     expect(within(proposals).getByText("Scout proposes a time")).toBeDefined();
     expect(within(proposals).getByText("They answer before noon on Fridays.")).toBeDefined();
   });
 
   test("a proposal added to the calendar becomes an event on its day", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
-    const proposal = within(await screen.findByRole("region", { name: "Proposed by agents" }));
+    const proposal = within(await screen.findByRole("region", { name: "Proposed times" }));
     await app.user.click(proposal.getByRole("button", { name: "Add to calendar" }));
     expect(await screen.findByText("“Paper supplier call” is on the calendar")).toBeDefined();
     await waitFor(() =>
       expect(within(day(/^Friday/)).getByRole("button", { name: /Paper supplier call/ })).toBeDefined(),
     );
-    expect(screen.queryByRole("region", { name: "Proposed by agents" }) === null).toBe(true);
+    expect(screen.queryByRole("region", { name: "Proposed times" }) === null).toBe(true);
   });
 
   test("answering one proposal keeps another's buttons waiting while its answer is on its way", async () => {
@@ -43,7 +51,7 @@ describe("the week", () => {
       server.work.proposals.push({ ...first, id: "prp_proof", title: "Proof sign-off", note: null });
     const held = server.hold("confirmCalendarProposal");
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
-    const proposals = within(await screen.findByRole("region", { name: "Proposed by agents" }));
+    const proposals = within(await screen.findByRole("region", { name: "Proposed times" }));
     const confirmOf = (title: string) =>
       within(proposals.getByRole("article", { name: title })).getByRole("button", {
         name: "Add to calendar",
@@ -64,7 +72,7 @@ describe("the week", () => {
       await app.user.click(await screen.findByRole("button", { name: /^Add an event on Tuesday/ }));
       const dialog = within(await screen.findByRole("dialog", { name: "New event" }));
       await app.user.type(dialog.getByRole("textbox", { name: "Title" }), "Stock count");
-      await app.user.click(dialog.getByRole("checkbox", { name: "All day" }));
+      await app.user.click(dialog.getByRole("switch", { name: "All day" }));
       await app.user.click(dialog.getByRole("button", { name: "Create event" }));
       expect(await screen.findByText("“Stock count” added")).toBeDefined();
       const made = app.server.work.events.find((event) => event.title === "Stock count");
@@ -78,13 +86,11 @@ describe("the week", () => {
 
   test("a proposal answered elsewhere leaves the list when this page tries to answer it", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
-    const proposals = within(await screen.findByRole("region", { name: "Proposed by agents" }));
+    const proposals = within(await screen.findByRole("region", { name: "Proposed times" }));
     const proposal = app.server.work.proposals.find((each) => each.id === "prp_sync");
     if (proposal !== undefined) proposal.status = "confirmed";
     await app.user.click(proposals.getByRole("button", { name: "Add to calendar" }));
-    await waitFor(() =>
-      expect(screen.queryByRole("region", { name: "Proposed by agents" }) === null).toBe(true),
-    );
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Proposed times" }) === null).toBe(true));
   });
 
   test("another week, and back to this one", async () => {
@@ -215,21 +221,23 @@ describe("the week", () => {
   });
 });
 
-describe("views, who, and moving things", () => {
-  test("an agent's run sits in the day's agents part; the filter shows people or agents only", async () => {
-    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
+describe("views and moving things", () => {
+  test("the agent's run sits in its day with everything else, and nothing filters people from agents", async () => {
+    await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
     const sunday = within(await screen.findByRole("region", { name: /^Sunday/ }));
-    expect(sunday.getByRole("heading", { level: 3, name: "Agents" })).toBeDefined();
-    const show = within(screen.getByRole("group", { name: "Show" }));
-    await app.user.click(show.getByRole("button", { name: "People" }));
-    expect(show.getByRole("button", { name: "People" }).getAttribute("aria-pressed")).toBe("true");
-    await waitFor(() =>
-      expect(within(day(/^Sunday/)).queryByRole("button", { name: /Morning digest/ }) === null).toBe(true),
-    );
+    expect(sunday.getByRole("button", { name: /Routine: Morning digest/ })).toBeDefined();
+    expect(sunday.queryByRole("heading", { name: "Agents" }) === null).toBe(true);
     expect(within(day(/^Thursday/)).getByRole("button", { name: /Print run review/ })).toBeDefined();
-    await app.user.click(show.getByRole("button", { name: "Agents" }));
-    expect(await within(day(/^Sunday/)).findByRole("button", { name: /Morning digest/ })).toBeDefined();
-    expect(within(day(/^Thursday/)).queryByRole("button", { name: /Print run review/ }) === null).toBe(true);
+    expect(screen.queryByRole("group", { name: "Show" }) === null).toBe(true);
+    // The views are one switch.
+    const views = within(screen.getByRole("group", { name: "View" }));
+    expect(views.getAllByRole("button").map((button) => button.textContent)).toEqual([
+      "Day",
+      "Week",
+      "Month",
+      "Agenda",
+    ]);
+    expect(views.getByRole("button", { name: "Week" }).getAttribute("aria-pressed")).toBe("true");
   });
 
   test("the month shows its weeks, and a day's date opens that day by the hour", async () => {
@@ -308,16 +316,11 @@ describe("views, who, and moving things", () => {
     expect([saved?.start, saved?.end]).toEqual(["2026-11-14T16:00:00.000Z", "2026-11-14T17:00:00.000Z"]);
   });
 
-  test("each agent has its own lane in the day, under its name", async () => {
+  test("what the agent made sits in the day's one list, in time order with people's events", async () => {
     const server = newServer();
-    const colors = { agt_scout: "lavanda", agt_ledger: "moss" };
-    for (const agent of server.agents)
-      if (agent.id === "agt_scout" || agent.id === "agt_ledger")
-        agent.appearance = { ...agent.appearance, color: colors[agent.id] };
-    for (const [id, title, agent, hour] of [
-      ["evt_scout", "Supplier sync", "agt_scout", 16],
-      ["evt_ledger", "Invoice run", "agt_ledger", 17],
-      ["evt_scout2", "Stock count", "agt_scout", 18],
+    for (const [id, title, hour] of [
+      ["evt_scout", "Supplier sync", 16],
+      ["evt_scout2", "Stock count", 18],
     ] as const)
       server.work.events.push(
         server.work.event("workspace_birchwood", {
@@ -325,27 +328,24 @@ describe("views, who, and moving things", () => {
           title,
           start: `2026-11-12T${hour}:00:00.000Z`,
           end: `2026-11-12T${hour}:30:00.000Z`,
-          createdBy: { type: "agent", id: agent },
+          createdBy: { type: "agent", id: "agt_scout" },
           participants: [{ type: "person", id: "usr_ana" }],
         }),
       );
     await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     const thursday = within(await screen.findByRole("region", { name: /^Thursday/ }));
-    const scout = within(await thursday.findByRole("region", { name: "Scout" }));
-    const ledger = within(thursday.getByRole("region", { name: "Ledger" }));
-    expect(scout.getAllByRole("button").map((button) => button.textContent)).toEqual([
+    await thursday.findByRole("button", { name: /Supplier sync/ });
+    expect(
+      thursday
+        .getAllByRole("button")
+        .map((button) => button.textContent)
+        .filter((text) => text !== ""),
+    ).toEqual([
+      expect.stringContaining("Print run review"),
       expect.stringContaining("Supplier sync"),
       expect.stringContaining("Stock count"),
     ]);
-    expect(ledger.getAllByRole("button").map((button) => button.textContent)).toEqual([
-      expect.stringContaining("Invoice run"),
-    ]);
-    // Each lane is in its agent's hue, whether its tile color is one of today's or an earlier one.
-    await waitFor(() =>
-      expect(
-        ["Scout", "Ledger"].map((name) => thursday.getByRole("region", { name }).getAttribute("data-tone")),
-      ).toEqual(["violet", "moss"]),
-    );
+    expect(thursday.queryByRole("region", { name: "Scout" }) === null).toBe(true);
   });
 
   test("a run is skipped from its dialog and shows struck through; who can't change the routine can't skip", async () => {
@@ -527,7 +527,7 @@ describe("views, who, and moving things", () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await screen.findByRole("region", { name: /^Thursday/ });
     await app.user.click(await within(day(/^Thursday/)).findByRole("button", { name: /Print run review/ }));
-    const history = within(await screen.findByRole("region", { name: "History" }));
+    const history = within(await screen.findByRole("list", { name: "History" }));
     expect(history.getByText("Scout changed it")).toBeDefined();
     await app.user.click(history.getByRole("button", { name: "Undo" }));
     await waitFor(() =>
@@ -559,14 +559,22 @@ describe("views, who, and moving things", () => {
 });
 
 describe("connecting calendars", () => {
+  test("is a sub-view with its own address, and the calendar is one step back", async () => {
+    const app = await renderApp({ path: `${CALENDAR}?connect=1`, signedInAs: "usr_ana" });
+    const view = within(await screen.findByRole("region", { name: "Connect calendars" }));
+    expect(view.getByRole("heading", { name: "Busy time from your other calendars" })).toBeDefined();
+    expect(screen.queryByRole("region", { name: /^Thursday/ }) === null).toBe(true);
+    await app.user.click(view.getByRole("link", { name: "Calendar" }));
+    expect(await screen.findByRole("region", { name: /^Thursday/ })).toBeDefined();
+  });
+
   test("the address shows once when made; another calendar is added; Google hides when the server lacks it", async () => {
     const server = newServer();
     server.work.googleConfigured = false;
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await screen.findByRole("region", { name: /^Thursday/ });
-    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
-    await app.user.click(dialog.getByRole("button", { name: "Create address" }));
+    const dialog = await openConnect(app);
+    await app.user.click(dialog.getByRole("switch", { name: "See this calendar in another app" }));
     const address = (await dialog.findByRole("textbox", { name: "Calendar address" })) as HTMLInputElement;
     expect(address.value.startsWith("https://vanr.test/api/v1/calendar-feeds/")).toBe(true);
     expect(dialog.getByRole("button", { name: "Replace address" })).toBeDefined();
@@ -602,8 +610,7 @@ describe("connecting calendars", () => {
     server.work.googleConfigured = false;
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await screen.findByRole("region", { name: /^Thursday/ });
-    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+    const dialog = await openConnect(app);
 
     expect(dialog.getByRole("radio", { name: "iCal (.ics)" }).getAttribute("aria-checked")).toBe("true");
     expect(dialog.queryByRole("textbox", { name: "Username" }) === null).toBe(true);
@@ -654,8 +661,7 @@ describe("connecting calendars", () => {
     const held = server.hold("addOutsideCalendar");
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await screen.findByRole("region", { name: /^Thursday/ });
-    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+    const dialog = await openConnect(app);
 
     await app.user.click(dialog.getByRole("radio", { name: "CalDAV" }));
     await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Nextcloud");
@@ -681,9 +687,9 @@ describe("connecting calendars", () => {
     await app.user.click(dialog.getByRole("radio", { name: "iCal (.ics)" }));
     expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
 
-    await app.user.click(dialog.getByRole("button", { name: "Close" }));
+    await app.user.click(dialog.getByRole("link", { name: "Calendar" }));
     await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: "Connect calendars" }) === null).toBe(true),
+      expect(screen.queryByRole("region", { name: "Connect calendars" }) === null).toBe(true),
     );
     expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
   });
@@ -695,8 +701,7 @@ describe("connecting calendars", () => {
     const held = server.hold("addOutsideCalendar");
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await screen.findByRole("region", { name: /^Thursday/ });
-    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+    const dialog = await openConnect(app);
 
     await app.user.click(dialog.getByRole("radio", { name: "CalDAV" }));
     await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Nextcloud");
@@ -763,8 +768,7 @@ describe("connecting calendars", () => {
     });
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await screen.findByRole("region", { name: /^Thursday/ });
-    await app.user.click(await screen.findByRole("button", { name: "Connect calendars" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Connect calendars" }));
+    const dialog = await openConnect(app);
     expect(await dialog.findByText("Connected as ana@birchwood.example")).toBeDefined();
     // What goes to Google, and that disconnecting takes it off.
     expect(dialog.getByText(/including workspace events other people made/)).toBeDefined();
