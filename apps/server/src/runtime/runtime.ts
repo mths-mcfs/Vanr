@@ -995,9 +995,11 @@ export class AgentRuntime implements RuntimePort {
     if (!sector || sector.archivedAt)
       return { ok: false, code: "failed", error: "This sector is gone or archived" };
     const profile = sector.executionProfile;
-    const model = input.model ?? profile.model ?? DEFAULT_MODEL;
-    const provider = await this.sectorProvider(sector, model);
+    // A named model goes out as is (the provider must run it); with none named, the provider's own fast model.
+    const requested = input.model ?? profile.model ?? null;
+    const provider = await this.sectorProvider(sector, requested);
     if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
+    const model = requested ?? utilityModel(provider.kind, DEFAULT_MODEL);
     const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
     const held = await this.reserveCall({
       agent: null,

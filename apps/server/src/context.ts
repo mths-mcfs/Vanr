@@ -131,7 +131,7 @@ export interface SectorCompleteInput {
   prompt: string;
   images?: { mediaType: ImageMediaType; data: string }[];
   what: string;
-  /** The step's own model; without it, the sector's profile model, then the default. */
+  /** The step's own model; without it, the sector's profile model, then the fast model of the provider that answers. */
   model?: string | null;
   /** Without it, the sector's profile cap, then 4000. */
   maxTokens?: number;

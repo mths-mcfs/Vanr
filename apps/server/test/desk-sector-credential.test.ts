@@ -85,9 +85,10 @@ beforeEach(() => {
 
 /**
  * A desk world whose workspace's primary key and its sector's own key are both OpenAI keys, the sector's granted to
- * it and named by its execution profile.
+ * it and named by its execution profile. Unpinned, the sector names no key and holds no grant: the workspace's answers.
  */
-async function world(profile: Record<string, string> = {}) {
+async function world(profile: Record<string, string> = {}, opts: { pinned?: boolean } = {}) {
+  const pinned = opts.pinned ?? true;
   const w = await deskWorld(server, scriptedDesk());
   const key = async (label: string, apiKey: string) => {
     const res = await call(w.admin, "POST", `${w.w}/credentials`, { label, provider: "openai", apiKey });
@@ -101,26 +102,36 @@ async function world(profile: Record<string, string> = {}) {
     .set({ primaryCredentialId: workspaceKey })
     .where(eq(workspaces.id, w.workspaceId));
   const grantId = newId("sgr");
-  await server.deps.db.insert(sectorGrants).values({
-    id: grantId,
-    workspaceId: w.workspaceId,
-    sectorId: w.sectorId,
-    resourceKind: "credential",
-    resourceId: sectorKey,
-    mode: "use",
-    createdBy: w.admin.user.id,
-  });
+  if (pinned)
+    await server.deps.db.insert(sectorGrants).values({
+      id: grantId,
+      workspaceId: w.workspaceId,
+      sectorId: w.sectorId,
+      resourceKind: "credential",
+      resourceId: sectorKey,
+      mode: "use",
+      createdBy: w.admin.user.id,
+    });
   await server.deps.db
     .update(sectors)
-    .set({ executionProfile: { credentialId: sectorKey, ...profile } })
+    .set({ executionProfile: { ...(pinned ? { credentialId: sectorKey } : {}), ...profile } })
     .where(eq(sectors.id, w.sectorId));
   const turn = async (text: string) => {
     await w.post(text);
     await settle(server);
   };
+  /** An operator's draft on a conversation the customer opened, and the calls only the draft made. */
+  const draft = async () => {
+    const res = await w.post("Hello");
+    await settle(server);
+    sent.length = 0;
+    const conv = `${w.w}/desk/conversations/${res.body.conversationId as string}`;
+    const drafted = await call(w.member, "POST", `${conv}/draft`, { instruction: "Be brief" });
+    return { status: drafted.status, text: drafted.body.draft?.text, calls: [...sent] };
+  };
   const revoke = () =>
     server.deps.db.update(sectorGrants).set({ revokedAt: new Date() }).where(eq(sectorGrants.id, grantId));
-  return { ...w, turn, revoke };
+  return { ...w, turn, draft, revoke };
 }
 
 describe("a desk turn pays with its sector's credential", () => {
@@ -145,6 +156,25 @@ describe("a desk turn pays with its sector's credential", () => {
       const unnamed = await world();
       await unnamed.turn("Hello");
       expect(sent).toEqual([{ key: "Bearer sk-sector-openai", model: "gpt-6-luna" }]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "with no model named anywhere, an operator's draft runs on the answering key's own fast model, never a Claude default",
+    async () => {
+      const pinned = await world();
+      expect(await pinned.draft()).toEqual({
+        status: 200,
+        text: "Answered by the sector",
+        calls: [{ key: "Bearer sk-sector-openai", model: "gpt-6-luna" }],
+      });
+      const primary = await world({}, { pinned: false });
+      expect(await primary.draft()).toEqual({
+        status: 200,
+        text: "Answered by the sector",
+        calls: [{ key: "Bearer sk-workspace-openai", model: "gpt-6-luna" }],
+      });
     },
     SERVER_TEST_MS,
   );
