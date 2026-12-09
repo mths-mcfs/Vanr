@@ -64,23 +64,6 @@
     white-space: nowrap;
   }
 
-  /* List or board: one pair of icon buttons on a soft fill, the open one raised. */
-  .work-switch {
-    display: inline-flex;
-    gap: 2px;
-    margin: 0;
-    padding: 2px;
-    border: 0;
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .work-switch .vr-button[aria-pressed="true"] {
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-    color: var(--vr-fg);
-  }
-
   /* An issue's number before its title, in the subtle color. */
   .work-row__number {
     margin-inline-end: var(--vr-space-1);
@@ -231,6 +214,7 @@
     background-color: transparent;
     color: var(--vr-fg-subtle);
     cursor: grab;
+    opacity: 0;
   }
 
   /* The peek button sits right after the grip, both at the head's end. */
@@ -251,6 +235,20 @@
   .work-card__grab[aria-pressed="true"] {
     background-color: var(--vr-accent);
     color: var(--vr-on-accent);
+  }
+
+  /* The grip and the peek show on the card's hover and while focus is in it; a carried card keeps them.
+     The whole card stays draggable and its title opens it. */
+  .work-card:hover .work-card__grab,
+  .work-card:focus-within .work-card__grab,
+  .work-card.is-lifted .work-card__grab {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .work-card__grab {
+      opacity: 1;
+    }
   }
 
   .work-card__title {
@@ -2344,6 +2342,23 @@
   .work-lane__agent--button:focus-visible {
     outline: 2px solid var(--vr-focus);
     outline-offset: 1px;
+  }
+
+  /* A column with no agent offers the action only on its header's hover and on focus. */
+  .work-lane__agent--button.is-idle {
+    opacity: 0;
+  }
+
+  .work-lane__head:hover .work-lane__agent--button.is-idle,
+  .work-lane__agent--button.is-idle:focus-visible,
+  .work-lane__agent--button.is-idle[data-state="open"] {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .work-lane__agent--button.is-idle {
+      opacity: 1;
+    }
   }
 
   .work-split {

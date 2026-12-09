@@ -70,16 +70,17 @@ describe("the list", () => {
   test("list and board are two views of the same issues, kept in the address", async () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     await screen.findByRole("list", { name: "In progress" });
-    const views = screen.getByRole("group", { name: "View" });
-    expect(within(views).getByRole("button", { name: "List" }).getAttribute("aria-pressed")).toBe("true");
-    await app.user.click(within(views).getByRole("button", { name: "Board" }));
+    // The other view is one item of the "more" menu, named after the view it opens.
+    const viewAs = async (item: string) => {
+      await app.user.click(screen.getByRole("button", { name: "More" }));
+      await app.user.click(await screen.findByRole("menuitem", { name: item }));
+    };
+    await viewAs("View as board");
     expect(cardTitles(await screen.findByRole("region", { name: /^To do/ }))).toEqual([
       "Reprint the spring catalogue",
     ]);
     expect(app.address()).toBe(`${ISSUES}?view=board`);
-    await app.user.click(
-      within(screen.getByRole("group", { name: "View" })).getByRole("button", { name: "List" }),
-    );
+    await viewAs("View as list");
     expect(await screen.findByRole("list", { name: "To do" })).toBeDefined();
     expect(app.address()).toBe(ISSUES);
   });
@@ -188,6 +189,8 @@ describe("a new issue", () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: "New issue" }));
     const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    // The title's count shows only near its limit.
+    expect(within(dialog).queryByText(/of 300 characters/) === null).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Fix the guillotine");
     await app.user.click(within(dialog).getByRole("textbox", { name: "Description" }));
     await app.user.paste("The blade drifts.\n- Blade aligned\n- [ ] Test cut done\n- ");

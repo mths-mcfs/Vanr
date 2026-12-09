@@ -20,9 +20,9 @@ test("the board and an issue, in Portuguese", async () => {
   fireEvent.keyDown(within(todo).getByRole("button", { name: "Mover #1" }), { key: " " });
   expect(screen.getByRole("status").textContent).toBe("#1 pega em A fazer, posição 1 de 1.");
   fireEvent.keyDown(screen.getByRole("button", { name: "Mover #1" }), { key: "Escape" });
-  expect(
-    within(screen.getByRole("group", { name: "Visualização" })).getByRole("button", { name: "Lista" }),
-  ).toBeDefined();
+  await app.user.click(screen.getByRole("button", { name: "Mais" }));
+  expect(await screen.findByRole("menuitem", { name: "Ver como lista" })).toBeDefined();
+  await app.user.keyboard("{Escape}");
   await app.user.click(screen.getByRole("button", { name: "Todas as tarefas" }));
   expect(await screen.findByRole("menuitem", { name: "Mostrar canceladas" })).toBeDefined();
   await app.user.keyboard("{Escape}");

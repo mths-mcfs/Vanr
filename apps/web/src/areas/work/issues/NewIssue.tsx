@@ -198,7 +198,10 @@ export function NewIssueDialog({
           <Field
             label={t("new.issueTitle")}
             required
-            hint={t("new.chars", { count: title.length, max: TITLE_MAX })}
+            // The count shows only near the limit, where it helps.
+            {...(title.length >= TITLE_MAX * 0.8 && {
+              hint: t("new.chars", { count: title.length, max: TITLE_MAX }),
+            })}
           >
             <Input
               value={title}

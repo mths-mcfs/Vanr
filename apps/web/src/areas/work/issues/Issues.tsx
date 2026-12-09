@@ -362,40 +362,32 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
             )}
             <div className="work-bar__end">
               {!nothingYet && (
-                <>
-                  <ViewMenu
-                    workspaceId={workspaceId}
-                    viewId={viewId}
-                    onView={setViewId}
-                    filter={filter}
-                    onFilter={setFilter}
-                    owner={owner}
-                    onOwner={setOwner}
-                    showCanceled={showCanceled}
-                    onShowCanceled={setShowCanceled}
-                    ctx={{ fields: fields.data ?? [], columns: allColumns, actors }}
-                  />
-                  <fieldset className="work-switch">
-                    <legend className="vr-visually-hidden">{t("tracker.views")}</legend>
-                    {(["list", "board"] as const).map((each) => (
-                      <Button
-                        key={each}
-                        variant="ghost"
-                        size="sm"
-                        icon={each === "list" ? <List size={16} /> : <Columns3 size={16} />}
-                        aria-label={t(`tracker.view.${each}`)}
-                        aria-pressed={view === each}
-                        onClick={() => show({ view: each })}
-                      />
-                    ))}
-                  </fieldset>
-                </>
+                <ViewMenu
+                  workspaceId={workspaceId}
+                  viewId={viewId}
+                  onView={setViewId}
+                  filter={filter}
+                  onFilter={setFilter}
+                  owner={owner}
+                  onOwner={setOwner}
+                  showCanceled={showCanceled}
+                  onShowCanceled={setShowCanceled}
+                  ctx={{ fields: fields.data ?? [], columns: allColumns, actors }}
+                />
               )}
               <Menu>
                 <MenuTrigger asChild>
                   <Button variant="ghost" icon={<Ellipsis size={16} />} aria-label={t("tracker.more")} />
                 </MenuTrigger>
                 <MenuContent align="end">
+                  {!nothingYet && (
+                    <MenuItem
+                      icon={view === "board" ? <List size={16} /> : <Columns3 size={16} />}
+                      onSelect={() => show({ view: view === "board" ? "list" : "board" })}
+                    >
+                      {view === "board" ? t("tracker.viewAsList") : t("tracker.viewAsBoard")}
+                    </MenuItem>
+                  )}
                   <MenuItem icon={<History size={16} />} onSelect={() => show({ show: "sessions" })}>
                     {t("tracker.view.sessions")}
                   </MenuItem>
@@ -441,11 +433,22 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
                   <EmptyState title={t("tracker.none.title")} description={t("tracker.none.body")} />
                 ) : (
                   groups.map((group) => (
-                    <Group key={group.stage} label={t(`stage.${group.stage}`)} list>
+                    <Group
+                      key={group.stage}
+                      label={
+                        group.stage === "done"
+                          ? t("list.done")
+                          : group.stage === "canceled"
+                            ? t("list.canceled")
+                            : t(`stage.${group.stage}`)
+                      }
+                      list
+                    >
                       {group.folded ? (
                         <Row
                           kind="property"
                           title={t("list.unfold", { count: group.issues.length })}
+                          trailing="chevron"
                           onClick={() => fold(group.stage, true)}
                         />
                       ) : (

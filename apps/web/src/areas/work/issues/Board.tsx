@@ -59,7 +59,12 @@ function ColumnAgent({
       <MenuTrigger asChild>
         <button
           type="button"
-          className="work-lane__agent work-lane__agent--button"
+          // With no agent set it is only an action: it shows on the column's hover and on focus.
+          className={
+            name === null
+              ? "work-lane__agent work-lane__agent--button is-idle"
+              : "work-lane__agent work-lane__agent--button"
+          }
           aria-label={t("board.columnAgentOf", { column: columnName(column) })}
         >
           <Bot size={14} aria-hidden="true" /> {name ?? ""}
