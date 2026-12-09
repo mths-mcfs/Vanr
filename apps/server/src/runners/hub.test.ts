@@ -1039,6 +1039,32 @@ describe("the sector itself, with no agent", () => {
     }
   });
 
+  test("a cleanup scope goes only with an op that removes", async () => {
+    const r = await runner("cleanup-runner", ALL);
+    const cleanup = {
+      frame: { ...frame, folders: [] },
+      agentId: null,
+      runnerId: "cleanup-runner",
+      removalOnly: true,
+    } as unknown as AuthorizedSectorScope;
+    try {
+      const refused = [
+        hub.call("cleanup-runner", "staging.promote", promote, { sector: cleanup }),
+        hub.call("cleanup-runner", "validate.run", { argv: ["true"], path: "/srv/app" }, { sector: cleanup }),
+        hub.call("cleanup-runner", "staging.create", { path: "/srv/app" }, { sector: cleanup }),
+      ];
+      for (const out of await Promise.all(refused.map(failure))) expect(out.code).toBe("bad_request");
+      const call = hub.call("cleanup-runner", "staging.discard", promote, { sector: cleanup });
+      const [request] = await r.until(1);
+      expect(request).toMatchObject({ op: "staging.discard", agent: null, args: promote });
+      hub.onResult(socketOf("cleanup-runner"), { id: request?.id as string, ok: true, data: {} });
+      expect(await call).toEqual({});
+      expect(r.frames).toHaveLength(1);
+    } finally {
+      r.ws.close();
+    }
+  });
+
   test("dispatch follows the live grants: revoked, paused or archived, the next call has no scope to go with", async () => {
     const opened = await openDb({ kind: "pglite", dataDir: null });
     const r = await runner("granted-runner", ALL);

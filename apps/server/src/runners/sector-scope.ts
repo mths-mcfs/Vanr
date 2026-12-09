@@ -17,6 +17,8 @@ export interface AuthorizedSectorScope {
   readonly frame: SectorScope;
   readonly agentId: string | null;
   readonly runnerId: string;
+  /** Made by `removalSectorScope`: the hub sends it only with an op that takes something out (`REMOVAL_OPS`). */
+  readonly removalOnly?: true;
   readonly [checked]: true;
 }
 
@@ -148,17 +150,27 @@ export async function removalSectorScope(
   db: Db,
   input: { workspaceId: string; sectorId: string; agentId: string | null; runnerId: string },
 ): Promise<AuthorizedSectorScope | null> {
-  const { sectors } = schema;
+  const { sectors, runners } = schema;
   const [sector] = await db
     .select({ id: sectors.id })
     .from(sectors)
     .where(and(eq(sectors.id, input.sectorId), eq(sectors.workspaceId, input.workspaceId)));
   if (!sector) return null;
+  const [runner] = await db
+    .select({ id: runners.id })
+    .from(runners)
+    .where(and(eq(runners.id, input.runnerId), eq(runners.workspaceId, input.workspaceId)));
+  if (!runner) return null;
   const frame: SectorScope = {
     workspaceId: input.workspaceId,
     sectorId: input.sectorId,
     secretAllowlist: [],
     folders: [],
   };
-  return { frame, agentId: input.agentId, runnerId: input.runnerId } as AuthorizedSectorScope;
+  return {
+    frame,
+    agentId: input.agentId,
+    runnerId: input.runnerId,
+    removalOnly: true,
+  } as AuthorizedSectorScope;
 }

@@ -2121,6 +2121,15 @@ async function discardStaging(
   }
 }
 
+/**
+ * The errors of a step whose promote may have gone out (a lost answer, a replay that could not ask again, a partial
+ * rollback): its staging stays on the runner, since it may hold what could not be put back.
+ */
+const PROMOTE_UNCERTAIN: ReadonlySet<string> = new Set([
+  "process.effect_unknown",
+  "process.runner_unanswered",
+]);
+
 /** The stagings an ended run's steps still name (none succeeded with them): each goes, best effort. */
 async function releaseStagings(deps: AppDeps, cfg: MotorConfig, run: RunRow): Promise<void> {
   if (!cfg.executors.runner) return;
@@ -2130,7 +2139,9 @@ async function releaseStagings(deps: AppDeps, cfg: MotorConfig, run: RunRow): Pr
     .where(and(eq(processRunSteps.runId, run.id), ne(processRunSteps.status, "succeeded")));
   for (const row of rows) {
     const pin = pinOf(row.output);
-    if (pin) await discardStaging(deps, cfg, run, row.id, pin);
+    const code = (row.output as { errorCode?: unknown } | null)?.errorCode;
+    if (pin && !(typeof code === "string" && PROMOTE_UNCERTAIN.has(code)))
+      await discardStaging(deps, cfg, run, row.id, pin);
   }
 }
 
@@ -2164,7 +2175,7 @@ async function stagedEffect(
     const pin = prior?.status === "pending" ? pinOf(fromKey(prior.output)) : null;
     if (!pin) throw effectUnknown();
     effect.claimed = true;
-    return promoteStaged(deps, cfg, port, run, row, ctx, pin, key);
+    return promoteStaged(deps, cfg, port, run, row, ctx, pin, key, true);
   };
   const [prior] = await db.select({ key: effectKeys.key }).from(effectKeys).where(eq(effectKeys.key, key));
   if (prior) return claimedBefore();
@@ -2183,7 +2194,7 @@ async function stagedEffect(
       throw new StepError("process.staging_changed", "The staged files are no longer the ones approved");
     if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
   } catch (err) {
-    if (pin) await discardStaging(deps, cfg, run, null, pin);
+    if (pin) await discardStaging(deps, cfg, run, row.id, pin);
     throw runnerStepError(err);
   }
   const claimed = await db.transaction(async (tx) => {
@@ -2204,10 +2215,14 @@ async function stagedEffect(
   });
   if (!claimed) return claimedBefore();
   effect.claimed = true;
-  return promoteStaged(deps, cfg, port, run, row, ctx, pin, key);
+  return promoteStaged(deps, cfg, port, run, row, ctx, pin, key, false);
 }
 
-/** Promotes the approved staging under the step's key and records the step; see `stagedEffect`. */
+/**
+ * Promotes the approved staging under the step's key and records the step; see `stagedEffect`. `replaying` is a key
+ * claimed before this attempt: an earlier promote under it may have written the files even though this one never
+ * reached the runner, so the key and the staging stay and the outcome is unknown, never "not written".
+ */
 async function promoteStaged(
   deps: AppDeps,
   cfg: MotorConfig,
@@ -2217,18 +2232,34 @@ async function promoteStaged(
   ctx: StepContext,
   pin: StagingPin,
   key: string,
+  replaying: boolean,
 ): Promise<KindResult> {
   const { db } = deps;
   let result: Awaited<ReturnType<RunnerPort["promote"]>>;
   try {
     result = await port.promote(ctx, pin, key);
   } catch (err) {
-    if (err instanceof RunnerPortError && !err.reached) {
-      // Refused before the runner saw it (a revoked grant, a paused sector, an offline runner): nothing changed.
+    if (err instanceof RunnerPortError && !err.reached && !replaying) {
+      // This attempt's own claim, refused before the runner saw it (a revoked grant, a paused sector, an offline
+      // runner): nothing was ever sent under the key, so nothing changed.
       await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
-      await discardStaging(deps, cfg, run, null, pin);
+      await discardStaging(deps, cfg, run, row.id, pin);
       throw new StepError(err.code, `The staged files were not written: ${err.message}`.slice(0, 1_000));
     }
+    if (
+      err instanceof RunnerPortError &&
+      !err.reached &&
+      err.code !== "runner.offline" &&
+      err.code !== "runner.timeout"
+    )
+      // A replay refused for good (a revoked grant, a gone runner): the earlier promote may have written the files.
+      throw new StepError(
+        "process.effect_unknown",
+        `The runner could not be asked again whether the staged files were written: ${err.message}`.slice(
+          0,
+          1_000,
+        ),
+      );
     // It may have reached the runner: the key keeps the pin, and the next attempt asks again under the same key.
     throw new StepError(
       "process.runner_unanswered",
@@ -2246,7 +2277,7 @@ async function promoteStaged(
       })
       .where(eq(effectKeys.key, key));
     // A partial rollback keeps its staging: it holds what could not be put back.
-    if (!partial) await discardStaging(deps, cfg, run, null, pin);
+    if (!partial) await discardStaging(deps, cfg, run, row.id, pin);
     const why = result.conflicts.map((c) => `${c.path}: ${c.message}`).join("; ");
     throw new StepError(
       partial ? "process.effect_unknown" : "process.staging_conflicted",

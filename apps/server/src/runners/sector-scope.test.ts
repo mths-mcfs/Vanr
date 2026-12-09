@@ -222,7 +222,8 @@ test("the sector itself gets no scope on a runner revoked, removed or of another
   }
 });
 
-test("a cleanup scope for the sector itself opens nothing and survives a paused sector", async () => {
+test("a cleanup scope for the sector itself opens nothing, only removes, and survives a paused sector", async () => {
+  await runnerRow("rnr_x", { revokedAt: new Date() });
   const id = await sector({ secretAllowlist: ["API"] }, { status: "paused" });
   expect(
     await removalSectorScope(opened.db, { workspaceId, sectorId: id, agentId: null, runnerId: "rnr_x" }),
@@ -230,5 +231,29 @@ test("a cleanup scope for the sector itself opens nothing and survives a paused 
     frame: { workspaceId, sectorId: id, secretAllowlist: [], folders: [] },
     agentId: null,
     runnerId: "rnr_x",
+    removalOnly: true,
   } as never);
+});
+
+test("a cleanup scope needs a runner of the same workspace", async () => {
+  const id = await sector();
+  expect(
+    await removalSectorScope(opened.db, {
+      workspaceId,
+      sectorId: id,
+      agentId: null,
+      runnerId: "rnr_nowhere",
+    }),
+  ).toBeNull();
+  await opened.db.insert(schema.runners).values({
+    id: "rnr_theirs",
+    workspaceId: otherWorkspace,
+    name: "theirs",
+    tokenHash: "hash_theirs",
+    storeKey: "k",
+    pairedByUserId: "u1",
+  });
+  expect(
+    await removalSectorScope(opened.db, { workspaceId, sectorId: id, agentId: null, runnerId: "rnr_theirs" }),
+  ).toBeNull();
 });

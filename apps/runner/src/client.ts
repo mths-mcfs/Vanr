@@ -711,6 +711,10 @@ export class RunnerClient {
       if (scope.workspaceId !== this.config.workspaceId)
         return this.fail(id, { code: "not_allowed", message: "This environment is not in that workspace" });
     }
+    // An agent's id is a plain name (as its folder needs), never a `sector:` one: the ledger keys on it before any
+    // folder is made, and must not hand an agent the sector's answers.
+    if (frame.agent && !/^[a-zA-Z0-9_-]+$/.test(frame.agent.id))
+      return this.fail(id, { code: "bad_request", message: "Invalid agent identity" });
     const principal: Principal | null = scope
       ? frame.agent
         ? { ...frame.agent, scope }

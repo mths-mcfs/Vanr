@@ -4,6 +4,7 @@ import {
   applyDocEditToSpec,
   applyFlowEditToSpec,
   type FlowGraph,
+  MAX_CHECK_ENV,
   MAX_RUNNER_WRITE_FILES,
   type ProcessSpec,
   type ProcessSpecIssueCode,
@@ -567,6 +568,9 @@ describe("runner checks and staged writes", () => {
     if (!c) throw new Error("no check");
     const args = { argv: c.argv, path: c.folder, assertions: c.assertions, timeoutSeconds: c.timeoutSeconds };
     expect(opArgs["validate.run"].safeParse(args).success).toBe(true);
+    const env = Object.fromEntries(Array.from({ length: MAX_CHECK_ENV }, (_, i) => [`_V${i}`, "x"]));
+    expect(codes({ ...discount, steps: withCi({ checks: [{ ...check, env }] }) })).toEqual([]);
+    expect(opArgs["validate.run"].safeParse({ ...args, env }).success).toBe(true);
   });
 
   test("a check out of validate.run's bounds or shape is a schema issue", () => {
@@ -582,6 +586,13 @@ describe("runner checks and staged writes", () => {
       { ...check, assertions: [{ kind: "network_used" }] },
       { ...check, shell: "bash" },
       { argv: ["true"] },
+      { ...check, env: { "": "x" } },
+      { ...check, env: { "1ST": "x" } },
+      { ...check, env: { "A-B": "x" } },
+      {
+        ...check,
+        env: Object.fromEntries(Array.from({ length: MAX_CHECK_ENV + 1 }, (_, i) => [`V${i}`, "x"])),
+      },
     ])
       expect([...new Set(codes({ ...discount, steps: withCi({ checks: [bad] }) }))]).toEqual(["schema"]);
     const many = Array.from({ length: 11 }, (_, i) => ({ ...check, name: `c${i}` }));
@@ -608,6 +619,12 @@ describe("runner checks and staged writes", () => {
       { ...ok, input: { folder: "/srv/app", files: [{ path: "", content: "x" }] } },
       { ...ok, input: { folder: "/srv/app", files: [{ path: "a", content: 1 }] } },
       { ...ok, input: { folder: "/srv/app", files: [...files, ...files] } },
+      ...["sub/./a.txt", "./prices.json", "sub//a", "/etc/passwd", "sub/", "../up", "a/../b", "a\0b"].map(
+        (path) => ({
+          ...ok,
+          input: { folder: "/srv/app", files: [{ path, content: "x" }] },
+        }),
+      ),
       { ...ok, input: { folder: "/srv/app", files, command: "rm -rf /" } },
       {
         ...ok,

@@ -12,6 +12,8 @@ import { and, eq } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { resolveDecision } from "../decisions/service";
 import { createWorkspace } from "../members";
+import { RunnerCallError } from "../runners/hub";
+import { runnerFolderResource } from "../runners/sector-scope";
 import { wikiTxWriter } from "../wiki-official";
 import { ProcessMotor } from "./motor";
 import {
@@ -21,6 +23,7 @@ import {
   pinOf,
   type RunnerPort,
   RunnerPortError,
+  runnerPort,
   type StagingPin,
   samePin,
   stagedMismatch,
@@ -123,6 +126,32 @@ describe("mapping", () => {
     ).toEqual({ ok: true, write: { runnerId: "rnr_1", folder: "/srv", files } });
   });
 
+  test("a runner write names each file one plain way: no ., .. or empty part, so no two names are one file", () => {
+    const of = (paths: string[]) =>
+      stagedWriteOf({
+        id: "w",
+        title: "W",
+        kind: "connector_action",
+        config: {
+          effect: "K2",
+          service: "runner:rnr_1",
+          action: "write_files",
+          input: { folder: "/srv", files: paths.map((path) => ({ path, content: "x" })) },
+        },
+      } as Extract<ProcessStep, { kind: "connector_action" }>)?.ok;
+    expect(of(["a.txt", "sub/b.txt", "sub/.env"])).toBe(true);
+    for (const bad of [
+      ["sub/./a.txt"],
+      ["./a.txt"],
+      ["a.txt", "./a.txt"],
+      ["sub//a.txt"],
+      ["/a.txt"],
+      ["sub/"],
+      ["../a"],
+    ])
+      expect(of(bad)).toBe(false);
+  });
+
   test("the runner must stage exactly the step's files with their content", () => {
     const write = {
       runnerId: "r",
@@ -212,8 +241,11 @@ const runner = {
   ledger: new Map<string, { stagingId: string; result: StagingPromoteResult }>(),
   calls: [] as string[],
   applied: 0,
-  /** The next promote's fate: run and answer, run but lose the answer, refuse before it reaches, or conflict. */
-  promoteAs: "ok" as "ok" | "lost" | "refused" | "conflict",
+  /**
+   * The next promotes' fates, one each (then "ok"): run and answer, run but lose the answer, refused before it
+   * reaches (a revoked grant), the runner offline (never reached), or conflict.
+   */
+  promoteAs: [] as ("ok" | "lost" | "refused" | "offline" | "conflict")[],
   /** Discards that fail (the runner offline) before one goes through. */
   discardFailures: 0,
 };
@@ -264,15 +296,16 @@ const port: RunnerPort = {
   },
   async promote(_where, pin, key) {
     runner.calls.push(`promote:${key}`);
+    const fate = runner.promoteAs.shift() ?? "ok";
+    // Refused on the server or never sent: the runner's ledger is not asked.
+    if (fate === "refused") throw new RunnerPortError("runner.no_folder_grant", "The runner refuses", false);
+    if (fate === "offline") throw new RunnerPortError("runner.offline", "The runner is offline", false);
     const kept = runner.ledger.get(key);
     if (kept) {
       if (kept.stagingId !== pin.stagingId)
         throw new RunnerPortError("runner.bad_request", "Key reused", true);
       return kept.result;
     }
-    const fate = runner.promoteAs;
-    runner.promoteAs = "ok";
-    if (fate === "refused") throw new RunnerPortError("runner.no_folder_grant", "The runner refuses", false);
     if (fate === "conflict")
       return {
         status: "conflicted",
@@ -344,7 +377,7 @@ beforeEach(async () => {
   runner.calls.length = 0;
   runner.applied = 0;
   runner.disk.clear();
-  runner.promoteAs = "ok";
+  runner.promoteAs = [];
   runner.discardFailures = 0;
   motor = new ProcessMotor(() => deps, {
     budget,
@@ -530,7 +563,7 @@ describe("staged writes in the motor", () => {
 
   test("a promote refused before it reached the runner releases the key and discards the staging", async () => {
     const id = await run([write]);
-    runner.promoteAs = "refused";
+    runner.promoteAs = ["refused"];
     await decide(id, "approve");
     expect(await runOf(id)).toMatchObject({ status: "failed", errorCode: "runner.no_folder_grant" });
     expect(
@@ -545,7 +578,7 @@ describe("staged writes in the motor", () => {
 
   test("a conflicted promote writes nothing, fails the step and discards the staging", async () => {
     const id = await run([write]);
-    runner.promoteAs = "conflict";
+    runner.promoteAs = ["conflict"];
     await decide(id, "approve");
     expect(await runOf(id)).toMatchObject({ status: "failed", errorCode: "process.staging_conflicted" });
     expect((await runOf(id))?.error).toContain("a.txt changed");
@@ -555,7 +588,7 @@ describe("staged writes in the motor", () => {
 
   test("a promote whose answer was lost is asked again under the same key and never applied twice", async () => {
     const id = await run([write], { maxAttempts: 2 });
-    runner.promoteAs = "lost";
+    runner.promoteAs = ["lost"];
     await decide(id, "approve");
     for (let i = 0; i < 200 && (await runOf(id))?.status !== "succeeded"; i++) {
       await motor.idle();
@@ -573,5 +606,168 @@ describe("staged writes in the motor", () => {
       .from(effectKeys)
       .where(eq(effectKeys.key, `process:${id}:edit`));
     expect(key?.status).toBe("done");
+  });
+
+  const settled = async (id: string, statuses: string[]) => {
+    for (let i = 0; i < 300 && !statuses.includes(String((await runOf(id))?.status)); i++) {
+      await motor.idle();
+      await Bun.sleep(20);
+    }
+  };
+  const keyOf = async (id: string) =>
+    (
+      await deps.db
+        .select()
+        .from(effectKeys)
+        .where(eq(effectKeys.key, `process:${id}:edit`))
+    )[0];
+
+  test("a lost promote, then an offline runner on the replay: the key and the staging stay, and a later attempt confirms once", async () => {
+    const id = await run([write], { maxAttempts: 3 });
+    runner.promoteAs = ["lost", "offline"];
+    await decide(id, "approve");
+    await settled(id, ["succeeded", "failed"]);
+    expect((await runOf(id))?.status).toBe("succeeded");
+    const promotes = runner.calls.filter((c) => c.startsWith("promote:"));
+    expect(promotes).toEqual(Array(3).fill(`promote:process:${id}:edit`));
+    expect(runner.applied).toBe(1);
+    expect(runner.disk.get("a.txt")).toBe("new");
+    // Nothing was discarded while the write's fate was open: only what is left after the confirmed promote.
+    const lastPromote = runner.calls.lastIndexOf(`promote:process:${id}:edit`);
+    expect(runner.calls.findIndex((c) => c.startsWith("discard:"))).toBeGreaterThan(lastPromote);
+    expect((await keyOf(id))?.status).toBe("done");
+  });
+
+  test("a lost promote whose replay is refused or never reaches says the write's fate is unknown and keeps the key and the staging", async () => {
+    const refused = await run([write], { maxAttempts: 2 });
+    runner.promoteAs = ["lost", "refused"];
+    await decide(refused, "approve");
+    await settled(refused, ["succeeded", "failed"]);
+    expect(await runOf(refused)).toMatchObject({ status: "failed", errorCode: "process.effect_unknown" });
+    expect((await runOf(refused))?.error).not.toContain("not written");
+    expect((await keyOf(refused))?.status).toBe("pending");
+    expect(runner.calls.some((c) => c.startsWith("discard:"))).toBe(false);
+    expect(runner.applied).toBe(1);
+
+    runner.calls.length = 0;
+    const offline = await run([write], { maxAttempts: 2 });
+    runner.promoteAs = ["lost", "offline"];
+    await decide(offline, "approve");
+    await settled(offline, ["succeeded", "failed"]);
+    expect(await runOf(offline)).toMatchObject({ status: "failed", errorCode: "process.runner_unanswered" });
+    expect((await keyOf(offline))?.status).toBe("pending");
+    // The run's end sweep leaves it too: the staging may hold what the runner could not confirm.
+    expect(runner.calls.some((c) => c.startsWith("discard:"))).toBe(false);
+  });
+});
+
+describe("the hub-backed port", () => {
+  /** A runner behind the hub: `staging.create` answers a key it kept with the staging it made then, even a gone one. */
+  const box = {
+    ledger: new Map<string, string>(),
+    stagings: new Map<string, Map<string, string | null>>(),
+    calls: [] as { op: string; key?: string }[],
+    failWrites: 0,
+  };
+  let made = 0;
+  const hub = {
+    async call(
+      _runnerId: string,
+      op: string,
+      args: Record<string, unknown>,
+      opts: { idempotencyKey?: string },
+    ) {
+      box.calls.push({ op, ...(opts.idempotencyKey ? { key: opts.idempotencyKey } : {}) });
+      const id = args.stagingId as string;
+      switch (op) {
+        case "staging.create": {
+          const kept = opts.idempotencyKey ? box.ledger.get(opts.idempotencyKey) : undefined;
+          if (kept) return { stagingId: kept };
+          const stagingId = `staging-p${String(++made).padStart(5, "0")}`;
+          box.stagings.set(stagingId, new Map());
+          if (opts.idempotencyKey) box.ledger.set(opts.idempotencyKey, stagingId);
+          return { stagingId };
+        }
+        case "staging.write": {
+          const files = box.stagings.get(id);
+          if (!files) throw new RunnerCallError("not_found", "No staging there");
+          if (box.failWrites > 0) {
+            box.failWrites -= 1;
+            throw new RunnerCallError("internal", "The disk is full");
+          }
+          files.set(args.path as string, args.content as string | null);
+          return {};
+        }
+        case "staging.diff": {
+          const files = box.stagings.get(id);
+          if (!files) throw new RunnerCallError("not_found", "No staging there");
+          return {
+            diff: [...files].map(([p, c]) => `+++ ${p}\n+${c}`).join("\n"),
+            truncated: false,
+            manifest: [...files].map(([path, c]) => ({
+              path,
+              change: c === null ? "deleted" : "added",
+              baseSha256: null,
+              stagedSha256: c === null ? null : sha256Hex(c),
+              size: c?.length ?? 0,
+            })),
+          };
+        }
+        case "staging.discard":
+          if (!box.stagings.delete(id)) throw new RunnerCallError("not_found", "No staging there");
+          return {};
+        default:
+          throw new RunnerCallError("bad_request", `Not here: ${op}`);
+      }
+    },
+  };
+
+  test("a staging discarded under its attempt's key, then the attempt run again: a fresh staging, not the gone one", async () => {
+    const { db } = deps;
+    await db.insert(schema.runners).values({
+      id: "rnr_port",
+      workspaceId: ws,
+      name: "Box",
+      tokenHash: "hash_port",
+      storeKey: "k",
+      pairedByUserId: ana.id,
+    });
+    for (const [resourceKind, resourceId] of [
+      ["runner", "rnr_port"],
+      ["runner_folder", runnerFolderResource("rnr_port", "/srv/app")],
+    ] as const)
+      await db.insert(schema.sectorGrants).values({
+        id: newId("sgr"),
+        workspaceId: ws,
+        sectorId: sector,
+        resourceKind,
+        resourceId,
+        mode: "write",
+      });
+    const real = runnerPort(() => ({ ...deps, runners: hub }) as unknown as AppDeps);
+    const where = { workspaceId: ws, sectorId: sector };
+    const files = [{ path: "sub/a.txt", content: "new" }];
+    const write = { runnerId: "rnr_port", folder: "/srv/app", files };
+    const key = "process:prun_crash:edit:1:stage";
+
+    // The first run of the attempt fails after creating its staging, and drops it; the step's failure is never
+    // recorded (a crash), so the same attempt runs again with the same key.
+    box.failWrites = 1;
+    const first = await real.stage(where, write, key).catch((err: unknown) => err);
+    expect(first).toBeInstanceOf(RunnerPortError);
+    const gone = box.ledger.get(key);
+    expect(gone && box.stagings.has(gone)).toBe(false);
+
+    const change = await real.stage(where, write, key);
+    expect(change.pin.stagingId).not.toBe(gone);
+    expect(box.stagings.get(change.pin.stagingId)?.get("sub/a.txt")).toBe("new");
+    expect(change.pin.manifest.map((f) => f.path)).toEqual(["sub/a.txt"]);
+    // The fresh staging is made without the key, whose ledger entry still names the gone one.
+    const creates = box.calls.filter((c) => c.op === "staging.create");
+    expect(creates).toEqual([
+      { op: "staging.create", key },
+      { op: "staging.create", key },
+      { op: "staging.create" },
+    ]);
   });
 });

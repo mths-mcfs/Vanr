@@ -221,6 +221,8 @@ export function defaultDeadlineMs(op: RunnerOp, args: Record<string, unknown>): 
 
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
 const SECTOR_SELF: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
+/** The ops a `removalSectorScope` goes with: they only take something out of the sector's partition. */
+const REMOVAL_OPS: ReadonlySet<string> = new Set(["secret.remove", "staging.discard"]);
 
 /**
  * Why the runner would drop the request's frame (it parses it whole, so the call would just time out), or why
@@ -234,6 +236,7 @@ function invalidRequest(runnerId: string, op: RunnerOp, opts: CallOptions): stri
   const sector = opts.sector;
   if (!sector) return null;
   if (sector.runnerId !== runnerId) return "This sector scope was authorized for another runner";
+  if (sector.removalOnly && !REMOVAL_OPS.has(op)) return `This sector scope only removes, and ${op} does not`;
   if (sector.agentId === null) {
     if (opts.agent) return "This sector scope was authorized for the sector itself, not an agent";
     if (!SECTOR_SELF.has(op)) return `${op} does not run for a sector without an agent`;

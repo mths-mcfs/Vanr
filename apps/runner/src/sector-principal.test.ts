@@ -260,6 +260,16 @@ test("the client runs the sector without an agent only for its ops, in its works
   }
   await request("ws", { scope: { ...scope("sec_a"), workspaceId: "workspace_2" } });
   expect(last()).toMatchObject({ id: "ws", ok: false, error: { code: "not_allowed" } });
+  // An agent named like the sector never reaches the ledger, where it would get the sector's kept answers.
+  const before = seen.length;
+  await request("posing", {
+    agent: { id: "sector:sec_a", handle: "sector" },
+    op: "staging.promote",
+    args: { stagingId: "staging-abcdef" },
+    idempotencyKey: "process:prun_1:write",
+  });
+  expect(last()).toMatchObject({ id: "posing", ok: false, error: { code: "bad_request" } });
+  expect(seen).toHaveLength(before);
   // Without a scope and without an agent, a staging is the environment's: no sector partition is chosen for it.
   seen.length = 0;
   await request("bare", { scope: undefined });

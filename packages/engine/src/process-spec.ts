@@ -196,6 +196,9 @@ const modelProfile = z.strictObject({
 /** `validate.run`'s most seconds (runner-protocol's `VALIDATE_RUN_MAX_SECONDS`; this module imports only zod). */
 const CHECK_MAX_SECONDS = 600;
 export const MAX_BUSINESS_CI_CHECKS = 10;
+/** `validate.run`'s variable names (the runner's `ENV_NAME`), and how many one check sets. */
+const CHECK_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
+export const MAX_CHECK_ENV = 32;
 
 /**
  * A `business_ci` check: one `validate.run` on a runner folder granted to the run's sector (`runner_folder`
@@ -208,7 +211,10 @@ export const businessCiCheckSchema = z.strictObject({
   runnerId: refId,
   folder: z.string().min(1).max(1024),
   argv: z.array(z.string().min(1).max(4000)).min(1).max(100),
-  env: z.record(z.string().max(100), z.string().max(4000)).optional(),
+  env: z
+    .record(z.string().regex(CHECK_ENV_NAME, "A variable name: letters, digits and _"), z.string().max(4000))
+    .refine((env) => Object.keys(env).length <= MAX_CHECK_ENV, `At most ${MAX_CHECK_ENV} variables`)
+    .optional(),
   assertions: z
     .array(
       z.discriminatedUnion("kind", [
@@ -238,10 +244,23 @@ export function runnerOfService(service: string): string | null {
  * runner, as the person allowed it) and each file's new text, by its path inside the folder (`content: null`
  * deletes it). The motor stages it, shows a person the runner's diff, and promotes it only on their yes.
  */
+/**
+ * A path inside the folder written the one way the runner keeps it (its `cleanRel` leaves it as is): relative, no
+ * empty, `.` or `..` part. So two names never mean one file, and the staged manifest names each path as written.
+ */
+const plainPath = z
+  .string()
+  .min(1)
+  .max(1024)
+  .refine(
+    (p) => !p.includes("\0") && p.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+    "A plain path inside the folder: no leading /, and no empty, . or .. part",
+  );
+
 export const runnerWriteInputSchema = z.strictObject({
   folder: z.string().min(1).max(1024),
   files: z
-    .array(z.strictObject({ path: z.string().min(1).max(1024), content: z.string().max(200_000).nullable() }))
+    .array(z.strictObject({ path: plainPath, content: z.string().max(200_000).nullable() }))
     .min(1)
     .max(MAX_RUNNER_WRITE_FILES)
     .refine((files) => new Set(files.map((f) => f.path)).size === files.length, "A file is named twice"),

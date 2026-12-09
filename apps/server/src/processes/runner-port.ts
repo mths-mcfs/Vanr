@@ -302,24 +302,38 @@ export function runnerPort(getDeps: () => AppDeps): RunnerPort {
       const sector = await scopeFor(where, write.runnerId, write.folder);
       const hub = getDeps().runners;
       const signal = where.signal ? { signal: where.signal } : {};
-      const { stagingId } = await call(() =>
-        hub.call<"staging.create", { stagingId: string }>(
-          write.runnerId,
-          "staging.create",
-          { path: write.folder },
-          { sector, idempotencyKey: key, ...signal },
-        ),
-      );
+      const create = (idempotencyKey?: string) =>
+        call(() =>
+          hub.call<"staging.create", { stagingId: string }>(
+            write.runnerId,
+            "staging.create",
+            { path: write.folder },
+            { sector, ...(idempotencyKey ? { idempotencyKey } : {}), ...signal },
+          ),
+        );
+      const put = (stagingId: string, f: StagedWrite["files"][number]) =>
+        call(() =>
+          hub.call(
+            write.runnerId,
+            "staging.write",
+            { stagingId, path: f.path, content: f.content, encoding: "utf8" },
+            { sector, ...signal },
+          ),
+        );
+      let { stagingId } = await create(key);
       try {
-        for (const f of write.files)
-          await call(() =>
-            hub.call(
-              write.runnerId,
-              "staging.write",
-              { stagingId, path: f.path, content: f.content, encoding: "utf8" },
-              { sector, ...signal },
-            ),
-          );
+        const [first, ...rest] = write.files;
+        if (first)
+          try {
+            await put(stagingId, first);
+          } catch (err) {
+            if (!(err instanceof RunnerPortError && err.code === "runner.not_found")) throw err;
+            // The key's staging is gone: an earlier run of this attempt discarded it and stopped before the step
+            // could record failing, and the runner's ledger still answers the key with it. A fresh one, unkeyed.
+            ({ stagingId } = await create());
+            await put(stagingId, first);
+          }
+        for (const f of rest) await put(stagingId, f);
         const change = await diffOf(where, write.runnerId, write.folder, stagingId);
         const mismatch = stagedMismatch(write, change.pin.manifest);
         if (mismatch) throw new RunnerPortError("runner.staging_mismatch", mismatch, false);
@@ -370,7 +384,8 @@ export function runnerPort(getDeps: () => AppDeps): RunnerPort {
  * write's files, with the hash of that file's text (or deleted where the text is null).
  */
 export function stagedMismatch(write: StagedWrite, manifest: readonly StagingManifestEntry[]): string | null {
-  const asked = new Map(write.files.map((f) => [f.path.replace(/^\.\//, ""), f.content]));
+  // The spec takes only plain paths (no `.`, `..` or empty parts), which the runner keeps as they are.
+  const asked = new Map(write.files.map((f) => [f.path, f.content]));
   for (const entry of manifest) {
     if (!asked.has(entry.path)) return `The runner staged ${entry.path}, which the step does not write`;
     const content = asked.get(entry.path);
