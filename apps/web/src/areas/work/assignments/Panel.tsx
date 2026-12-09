@@ -151,6 +151,8 @@ function PanelBody({
         </>
       ) : (
         <>
+          {/* A sub-view still names the assignment as the page's heading, out of sight: its way back shows it. */}
+          {nameAs === "h1" && <h1 className="vr-visually-hidden">{assignment.title}</h1>}
           {back}
           {view === "trail" && <Trail {...part} actors={actors} />}
           {view === "people" && <People {...part} />}

@@ -31,11 +31,19 @@ function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; as
   const { view } = useSearch(SEARCH, NO_VIEW);
   const assignment = useApiQuery("getAssignment", { workspaceId, assignmentId });
   useDocumentTitle(assignment.data?.title ?? shell("route.assignment"));
-  if (assignment.isPending) return <ScreenLoading />;
+  // Until the identity row names it, the page's one level-1 heading is out of sight.
+  const heading = <h1 className="vr-visually-hidden">{shell("route.assignment")}</h1>;
+  if (assignment.isPending)
+    return (
+      <>
+        {heading}
+        <ScreenLoading />
+      </>
+    );
   if (assignment.isError && isApiError(assignment.error) && assignment.error.status === 404) {
     return (
       <Screen width="narrow" className="work-asg">
-        <h1 className="vr-visually-hidden">{shell("route.assignment")}</h1>
+        {heading}
         <p className="work-asg__note">{t("asg.page.missing")}</p>
         <AppLink className="app-link" route="assignments" params={{ workspaceId }}>
           {t("asg.page.back")}
@@ -45,12 +53,15 @@ function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; as
   }
   if (assignment.isError && assignment.data === undefined) {
     return (
-      <ScreenError
-        title={t("asg.page.failed")}
-        error={assignment.error}
-        onRetry={() => void assignment.refetch()}
-        namespace="work"
-      />
+      <>
+        {heading}
+        <ScreenError
+          title={t("asg.page.failed")}
+          error={assignment.error}
+          onRetry={() => void assignment.refetch()}
+          namespace="work"
+        />
+      </>
     );
   }
   const open = (next: PanelView | undefined) =>

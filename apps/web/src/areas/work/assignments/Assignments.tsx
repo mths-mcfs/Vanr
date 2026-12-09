@@ -56,21 +56,32 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
     { placeholderData: (previous) => previous, enabled: showClosed },
   );
 
+  // The page keeps its one level-1 heading in every state, out of sight: the rows say the rest.
+  const heading = <h1 className="vr-visually-hidden">{shell("route.assignments")}</h1>;
   const failed = [open, waiting].find((list) => list.isError && list.data === undefined);
   if (failed !== undefined) {
     return (
-      <ScreenError
-        title={t("asg.failed")}
-        error={failed.error}
-        onRetry={() => {
-          void open.refetch();
-          void waiting.refetch();
-        }}
-        namespace="work"
-      />
+      <>
+        {heading}
+        <ScreenError
+          title={t("asg.failed")}
+          error={failed.error}
+          onRetry={() => {
+            void open.refetch();
+            void waiting.refetch();
+          }}
+          namespace="work"
+        />
+      </>
     );
   }
-  if (open.data === undefined || waiting.data === undefined) return <ScreenLoading />;
+  if (open.data === undefined || waiting.data === undefined)
+    return (
+      <>
+        {heading}
+        <ScreenLoading />
+      </>
+    );
   const { counts } = open.data;
   const nothingYet = counts.active + counts.closed === 0 && q === "";
   const waitingIds = new Set(waiting.data.assignments.map((assignment) => assignment.id));
@@ -95,7 +106,7 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
 
   return (
     <Screen className="work-asg">
-      <h1 className="vr-visually-hidden">{shell("route.assignments")}</h1>
+      {heading}
       <div className="work-asg__bar">
         {!nothingYet && (
           <Input
