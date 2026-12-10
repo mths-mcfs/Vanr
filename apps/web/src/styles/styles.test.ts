@@ -62,7 +62,9 @@ describe("the web's own styles", () => {
     ["accent-fg", "bg-sunken", "the retry link in the sidebar"],
     ["fg", "bg-hover", "a hovered sidebar link"],
     ["fg-muted", "bg-active", "the field that opens the palette, a choice not picked in Personalize"],
-    ["fg", "bg-raised", "the open sidebar link, the agents at work"],
+    ["fg", "bg-raised", "a raised group or field on the sheet"],
+    ["fg", "bg-canvas", "the open place and the open item of the column"],
+    ["fg-subtle", "bg-desk", "the search field of the top bar"],
     ["fg-muted", "bg-overlay", "the run panel's labels"],
     ["fg-subtle", "bg-overlay", "the palette's groups"],
     ["fg-inverse", "bg-inverse", "the workspace's letter on the rail"],
@@ -112,7 +114,8 @@ describe("the web's own styles", () => {
 describe("states the default accent can't tell apart by color", () => {
   // The default accent is ink, next to the color of plain text.
   test.each([
-    [".work-agenda__day[data-today] .work-agenda__name", ["font-weight", "text-decoration"]],
+    [".work-cal-cell[data-today] > .work-cal-date", ["font-weight", "background-color"]],
+    [".work-cal-agenda > section[data-today] > .vr-group-label", ["font-weight", "text-decoration"]],
     ['.notice__actions [aria-pressed="true"]', ["background-color", "border-color"]],
   ])("%s has a cue besides its text color", (selector, cues) => {
     const body = css.split(`${selector} {`)[1]?.split("}")[0] ?? "";

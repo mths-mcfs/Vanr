@@ -32,7 +32,7 @@ describe("the gap resolver", () => {
 
   test("a precedent goes with the decision, in the scope picked", async () => {
     const { app, state } = await openGap();
-    await app.user.click(capture().getByRole("checkbox", { name: /Save a precedent/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Save a precedent/ }));
     expect(capture().getByText("Decide and save a precedent, together.")).toBeDefined();
     await app.user.type(
       capture().getByRole("textbox", { name: "Precedent" }),
@@ -59,7 +59,7 @@ describe("the gap resolver", () => {
 
   test("an empty precedent is held back instead of refused by the server", async () => {
     const { app, state } = await openGap();
-    await app.user.click(capture().getByRole("checkbox", { name: /Save a precedent/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Save a precedent/ }));
     await app.user.click(screen.getByRole("button", { name: "Decide" }));
     expect((await screen.findByRole("alert")).textContent).toBe(
       "Write the precedent, up to 4,000 characters.",
@@ -69,7 +69,7 @@ describe("the gap resolver", () => {
 
   test("a new wiki page shows as all added, and goes with the decision", async () => {
     const { app, state } = await openGap();
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     const title = capture().getByRole("textbox", { name: "Title" });
     expect((title as HTMLInputElement).value).toBe("Do we refund a misprinted rush order?");
     await app.user.clear(title);
@@ -97,7 +97,7 @@ describe("the gap resolver", () => {
 
   test("editing a page loads its text, previews the edit as a diff, and sends the version it was made over", async () => {
     const { app, state } = await openGap();
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     // No page yet: held back.
     await app.user.click(screen.getByRole("button", { name: "Decide" }));
@@ -114,7 +114,7 @@ describe("the gap resolver", () => {
     expect(diff.getByText("Cover the press.").closest("li")?.getAttribute("data-kind")).toBe("same");
 
     // Both at once: one transaction writes the decision, the precedent and the page.
-    await app.user.click(capture().getByRole("checkbox", { name: /Save a precedent/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Save a precedent/ }));
     await app.user.type(
       capture().getByRole("textbox", { name: "Precedent" }),
       "Misprints are refunded at half.",
@@ -140,7 +140,7 @@ describe("the gap resolver", () => {
 
   test("S7/A6: while a newly picked page loads, or when it fails to, nothing of the last page is sent", async () => {
     const { app, server, state } = await openGap();
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     const picker = capture().getByRole("combobox", { name: "Page to edit" });
     await chooseOption(app, picker, "Press checklist");
@@ -180,7 +180,7 @@ describe("the gap resolver", () => {
 
   test("A7: a new page and the edit of a page keep their own drafts", async () => {
     const { app, state } = await openGap();
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
     const text = () => capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement;
@@ -209,7 +209,7 @@ describe("the gap resolver", () => {
 
   test("S4/A4: Reload after a stale edit reads the page again; the edit stays, made over the new version", async () => {
     const { app, server, state } = await openGap();
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
     const text = () => capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement;
@@ -245,7 +245,7 @@ describe("the gap resolver", () => {
     const page = server.wiki.pages.find((each) => each.slug === "press-checklist");
     if (page === undefined) throw new Error("no press-checklist");
     page.docKind = "faq_external";
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
     const text = () => capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement;
@@ -282,7 +282,7 @@ describe("the gap resolver", () => {
     const { app, server } = await openGap();
     const page = server.wiki.pages.find((each) => each.slug === "press-checklist");
     if (page === undefined) throw new Error("no press-checklist");
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
     const title = () => capture().getByRole("textbox", { name: "Title" }) as HTMLInputElement;
@@ -311,7 +311,7 @@ describe("the gap resolver", () => {
     const page = server.wiki.pages.find((each) => each.slug === "press-checklist");
     const last = page?.versions.at(-1);
     if (page === undefined || last === undefined) throw new Error("no press-checklist");
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
     const text = () => capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement;
@@ -346,7 +346,7 @@ describe("the gap resolver", () => {
     const { app, server, state } = await openGap();
     const page = server.wiki.pages.find((each) => each.slug === "press-checklist");
     if (page === undefined) throw new Error("no press-checklist");
-    await app.user.click(capture().getByRole("checkbox", { name: /Write it in the wiki/ }));
+    await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
     await waitFor(() =>

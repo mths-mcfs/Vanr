@@ -398,7 +398,7 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await expect(rtnGraph.locator(".work-graph__node")).toHaveCount(3);
     await expect(rtnGraph.locator('.work-graph__node[data-decision="true"]')).toHaveCount(0);
 
-    // 3. Debate graph toggle.
+    // 3. The debate's graph, a sub-view of its page.
     const debRes = await api.post(`${base}/debates`, {
       data: {
         title: "Use visual graphs?",
@@ -412,10 +412,9 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     const { id: debateId } = (await debRes.json()) as { id: string };
 
     await page.goto(`/workspace/${owner.workspace.id}/debates/${debateId}`);
-    const debToggle = page.getByRole("group", { name: t("debates", "view.mode") });
-    await debToggle.getByRole("button", { name: t("debates", "view.graph") }).click();
+    await page.getByRole("link", { name: t("debates", "view.graph") }).click();
     await expect(page.getByRole("region", { name: t("debates", "graph.label") })).toBeVisible();
-    await debToggle.getByRole("button", { name: t("debates", "view.list") }).click();
+    await page.getByRole("link", { name: "Use visual graphs?" }).click();
     await expect(page.getByRole("region", { name: t("debates", "graph.label") })).toHaveCount(0);
   });
 });

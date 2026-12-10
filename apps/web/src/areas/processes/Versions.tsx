@@ -1,11 +1,23 @@
-// The versions of a process, newest first. Picking one shows who published it, why and what it holds; it can be
-// opened into the editor as the working copy, or restored, which publishes it again as the next version, puts
-// the saved draft away and makes the restored spec the editor's. Only a person who may change the process
-// opens or restores one, and the screen asks first when either would replace changes not saved.
+// The versions of a process, newest first, as rows; the one picked (`?panel=versions&version=n`, the newest by
+// default) shows who published it, why and what it holds. It can be opened into the editor as the working copy,
+// or restored, which publishes it again as the next version, puts the saved draft away and makes the restored
+// spec the editor's. Only a person who may change the process opens or restores one, and the screen asks first
+// when either would replace changes not saved.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process, ProcessVersion } from "@vanr/contract";
-import { Button, Callout, Dialog, DialogContent, Field, Textarea } from "@vanr/ui";
-import { useId, useState } from "react";
+import {
+  Button,
+  Callout,
+  Dialog,
+  DialogContent,
+  Field,
+  Group,
+  GroupActions,
+  GroupLabel,
+  Row,
+  Textarea,
+} from "@vanr/ui";
+import { type ReactElement, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { processKeys, useDateTime, useOutcome, useSpecSummary } from "./shared.tsx";
 import { type ProcessSpec, readSpec } from "./spec.ts";
@@ -14,6 +26,8 @@ export function VersionsPanel({
   workspaceId,
   process,
   versions,
+  picked,
+  link,
   changeable,
   onOpen,
   beforeRestore,
@@ -22,6 +36,10 @@ export function VersionsPanel({
   workspaceId: string;
   process: Process;
   versions: readonly ProcessVersion[];
+  /** The version the address picks; the newest when null or not there. */
+  picked: number | null;
+  /** The link that picks a version. */
+  link: (n: number) => ReactElement;
   /** Whether the person may change the process: a lead or an admin, while it is not archived. */
   changeable: boolean;
   /** Makes a version's spec the working copy. */
@@ -32,13 +50,11 @@ export function VersionsPanel({
   onRestored: (spec: ProcessSpec) => void;
 }) {
   const t = useMessages("processes");
-  const id = useId();
   const date = useDateTime();
   const summarize = useSpecSummary();
   const newest = [...versions].sort((a, b) => b.n - a.n);
-  const [picked, setPicked] = useState<number | null>(null);
   const [restoring, setRestoring] = useState(false);
-  const shown = picked ?? newest[0]?.n ?? null;
+  const shown = newest.find((each) => each.n === picked)?.n ?? newest[0]?.n ?? null;
   const version = useApiQuery(
     "getProcessVersion",
     shown === null ? undefined : { workspaceId, processId: process.id, n: String(shown) },
@@ -47,64 +63,71 @@ export function VersionsPanel({
   const detail = version.data;
   const spec = readSpec(detail?.spec);
 
-  if (newest.length === 0) return <p className="page__muted">{t("versions.none")}</p>;
+  if (newest.length === 0)
+    return (
+      <>
+        <GroupLabel>{t("versions.title")}</GroupLabel>
+        <p className="processes__empty">{t("versions.none")}</p>
+      </>
+    );
   return (
     <section className="processes__versions" aria-label={t("versions.title")}>
-      <Field label={t("versions.pick")} controlId={`${id}-version`}>
-        <select
-          id={`${id}-version`}
-          className="processes__select"
-          value={shown === null ? "" : String(shown)}
-          onChange={(event) => setPicked(Number(event.target.value))}
-        >
-          {newest.map((each) => (
-            <option key={each.n} value={String(each.n)}>
-              {each.n === process.version
-                ? t("versions.optionCurrent", { n: each.n, when: date(each.createdAt) })
-                : t("versions.option", { n: each.n, when: date(each.createdAt) })}
-            </option>
-          ))}
-        </select>
-      </Field>
+      <Group label={t("versions.title")}>
+        {newest.map((each) => (
+          <Row
+            key={each.n}
+            title={t("versions.version", { n: each.n })}
+            detail={each.note ?? undefined}
+            value={each.n === process.version ? t("versions.current") : date(each.createdAt)}
+            valueTone={each.n === process.version ? "strong" : "muted"}
+            {...(each.n === shown ? { className: "processes__picked" } : { link: link(each.n) })}
+          />
+        ))}
+      </Group>
       {detail !== undefined && (
-        <article className="processes__card" aria-label={t("versions.version", { n: detail.n })}>
-          <h3 className="processes__card-title">
-            {t("versions.version", { n: detail.n })}
-            {detail.n === process.version && (
-              <span className="processes__entry">{t("versions.current")}</span>
+        <article className="processes__version" aria-label={t("versions.version", { n: detail.n })}>
+          <Group label={t("versions.version", { n: detail.n })}>
+            <Row kind="property" title={t("versions.publishedAt")} value={date(detail.createdAt)} />
+            {detail.restoredFrom !== null && (
+              <Row
+                kind="property"
+                title={t("versions.restored")}
+                value={t("versions.version", { n: detail.restoredFrom })}
+              />
             )}
-          </h3>
-          <p className="processes__meta">
-            {t("versions.published", { when: date(detail.createdAt) })}
-            {detail.restoredFrom !== null && ` · ${t("versions.restoredFrom", { n: detail.restoredFrom })}`}
-          </p>
-          {detail.note !== null && <p>{detail.note}</p>}
-          {spec !== null && (
-            <>
-              <p className="processes__meta">{summarize(spec)}</p>
-              <ol className="processes__draft-steps" aria-label={t("versions.steps", { n: detail.n })}>
-                {spec.steps.map((step) => (
-                  <li key={step.id}>
-                    {step.title} <span className="processes__kind">{t(`kind.${step.kind}`)}</span>
-                  </li>
-                ))}
-              </ol>
-            </>
+            {detail.note !== null && <p className="processes__field-row processes__note">{detail.note}</p>}
+            {spec !== null && <Row kind="property" title={t("versions.size")} value={summarize(spec)} />}
+            {changeable && (
+              <GroupActions>
+                <Button
+                  variant="quiet"
+                  disabled={spec === null || detail.n === process.version}
+                  onClick={() => beforeRestore(detail.n, () => setRestoring(true))}
+                >
+                  {t("versions.restore")}
+                </Button>
+                <Button
+                  variant="quiet"
+                  disabled={spec === null}
+                  onClick={() => spec !== null && onOpen(spec, detail.n)}
+                >
+                  {t("versions.open")}
+                </Button>
+              </GroupActions>
+            )}
+          </Group>
+          {spec !== null && spec.steps.length > 0 && (
+            <Group label={t("versions.steps", { n: detail.n })}>
+              {spec.steps.map((step, index) => (
+                <Row
+                  key={step.id}
+                  leading={<span className="processes__step-n">{index + 1}</span>}
+                  title={step.title || step.id}
+                  value={t(`kind.${step.kind}`)}
+                />
+              ))}
+            </Group>
           )}
-          <div className="processes__row">
-            <Button
-              disabled={!changeable || spec === null}
-              onClick={() => spec !== null && onOpen(spec, detail.n)}
-            >
-              {t("versions.open")}
-            </Button>
-            <Button
-              disabled={!changeable || spec === null || detail.n === process.version}
-              onClick={() => beforeRestore(detail.n, () => setRestoring(true))}
-            >
-              {t("versions.restore")}
-            </Button>
-          </div>
         </article>
       )}
       {restoring && detail !== undefined && spec !== null && (
@@ -148,7 +171,9 @@ function RestoreDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button onClick={onClose}>{common("action.cancel")}</Button>
+            <Button variant="quiet" onClick={onClose}>
+              {common("action.cancel")}
+            </Button>
             <Button
               variant="primary"
               loading={restore.isPending}

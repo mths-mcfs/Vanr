@@ -116,7 +116,7 @@ test("restrict a page: another member no longer finds it in the tree, the search
   const tree = second.getByRole("navigation", { name: t("wiki", "index.tree") });
   await expect(tree.getByRole("link", { name: "Menu" })).toBeVisible();
   await expect(tree.getByRole("link", { name: title })).toHaveCount(0);
-  await expect(second.getByText(t("wiki", "index.count", { count: 1 }))).toBeVisible();
+  await expect(tree.getByRole("link")).toHaveCount(1);
   await second.getByRole("searchbox", { name: t("wiki", "index.search") }).fill("Salaries");
   await expect(second.getByText(t("wiki", "index.noResults"))).toBeVisible();
   for (const address of [`/workspace/${owner.workspace.id}/wiki/${slug}`, restricted]) {

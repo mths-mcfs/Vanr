@@ -42,7 +42,8 @@ test.describe("chat", () => {
     // Its old direct-message address leads to its own place: a start page whose first message opens a thread.
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent$`));
-    await expect(page.getByRole("heading", { name: "Kiln" })).toBeVisible();
+    // The shell's column names the agent in a heading too, so this asks for the page's own.
+    await expect(page.getByRole("heading", { name: "Kiln", level: 1 })).toBeVisible();
     const field = page.getByRole("textbox", { name: t("chat", "principal.hint") });
     // Each piece stays longer than the second between two looks of an assertion, or the words below are missed.
     await field.fill('[[slow:1500]] note this [[tool:remember {"text":"Kiln B runs hot"}]]');
@@ -51,10 +52,10 @@ test.describe("chat", () => {
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent/[^/]+$`));
     const thread = page.getByRole("region", { name: t("chat", "thread.label") });
     await expect(thread.getByRole("textbox", { name: t("chat", "thread.hint") })).toHaveValue("");
-    // The thread lists in the sidebar from its first message on.
+    // The thread lists in the Principal Agent's column from its first message on.
     await expect(
       page
-        .getByRole("region", { name: t("shell", "threads.title") })
+        .getByRole("region", { name: t("shell", "scout.conversations") })
         .getByRole("link", { name: /note this/ }),
     ).toBeVisible();
 
@@ -221,10 +222,10 @@ test.describe("chat", () => {
       ).ok(),
     ).toBe(true);
 
-    // Someone in it sees it in the sidebar, marked private and unread, and reads it.
+    // Someone in it sees it among the channels, marked private and unread, and reads it.
     await signIn(insider);
-    await page.goto(`/workspace/${owner.workspace.id}`);
-    const sidebar = page.getByRole("complementary");
+    await page.goto(`/workspace/${owner.workspace.id}/threads`);
+    const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
     const link = sidebar.getByRole("link", { name: /payroll/ });
     await expect(link).toBeVisible();
     await expect(link).toContainText(t("chat", "room.private"));
@@ -235,7 +236,7 @@ test.describe("chat", () => {
 
     // Someone outside it sees no name, no count, and its address answers like no channel at all.
     await signIn(outsider);
-    await page.goto(`/workspace/${owner.workspace.id}`);
+    await page.goto(`/workspace/${owner.workspace.id}/threads`);
     await expect(sidebar.getByRole("link", { name: /general/ })).toBeVisible();
     await expect(sidebar.getByText("payroll")).toHaveCount(0);
     await page.goto(`/workspace/${owner.workspace.id}/channel/${payroll}`);

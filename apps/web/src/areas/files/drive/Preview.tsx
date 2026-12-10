@@ -1,15 +1,38 @@
-// One file, open over the Drive: the content of the chosen version, who made it, the history, and what
-// the person may do with it. A new version of an uploaded file goes up the same resumable way as the
-// list's uploads. A document's edit keeps the version it started from; if someone saved first, the
-// server refuses it and the person picks between dropping their text and saving it over the newer one.
+// One file, open in a drawer over the Drive: its identity, the content of the chosen version on the
+// sheet, its facts as key-value rows, the history, and what the person may do with it. A new version of
+// an uploaded file goes up the same resumable way as the list's uploads. A document's edit keeps the
+// version it started from; if someone saved first, the server refuses it and the person picks between
+// dropping their text and saving it over the newer one.
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
-import type { FileDetail } from "@vanr/contract";
-import { Button, Callout, Chip, Dialog, DialogContent, Icon, Textarea } from "@vanr/ui";
-import { Download, Pencil, Trash2, Upload } from "lucide-react";
-import { useRef, useState } from "react";
+import type { File as DriveFile, FileDetail } from "@vanr/contract";
+import {
+  Button,
+  Callout,
+  Drawer,
+  DrawerClose,
+  DrawerContent,
+  Group,
+  Icon,
+  IdentityRow,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
+  Row,
+  Textarea,
+} from "@vanr/ui";
+import { Download, MoreHorizontal, Pencil, Trash2, Upload, X } from "lucide-react";
+import { type ReactNode, useRef, useState } from "react";
 import { ScreenError, ScreenLoading, useErrorMessage } from "../../../app/screens.tsx";
-import { useMessages } from "../../../i18n/react.tsx";
-import { DOCUMENT_MAX, useActorName, useRefetch, useRelativeTime } from "../shared.tsx";
+import { useLocale, useMessages } from "../../../i18n/react.tsx";
+import {
+  DOCUMENT_MAX,
+  formatBytes,
+  KindTile,
+  useActorName,
+  useRefetch,
+  useRelativeTime,
+} from "../shared.tsx";
 import { FileBody } from "./preview-parts.tsx";
 import { UploadTray } from "./UploadTray.tsx";
 import { useUploadQueue } from "./upload-queue.ts";
@@ -41,52 +64,65 @@ export function Preview({
   // Gone to the trash (or removed) while open: the next answer is a 404 and the old data goes.
   const gone = detail.error?.status === 404;
   const shown = gone ? undefined : detail.data;
+  const close = (
+    <DrawerClose asChild>
+      <Button variant="quiet" icon={<Icon icon={X} />} aria-label={common("action.close")} />
+    </DrawerClose>
+  );
   return (
-    <Dialog open onOpenChange={(isOpen) => !isOpen && onClose()}>
-      <DialogContent
-        size="lg"
-        className="files__preview"
+    <Drawer open onOpenChange={(isOpen) => !isOpen && onClose()}>
+      <DrawerContent
+        side="right"
+        variant="floating"
+        className="drive-preview"
         title={shown?.title ?? (detail.isError ? t("preview.title") : common("state.loading"))}
-        closeLabel={common("action.close")}
       >
-        {gone ? (
-          <p className="page__muted">{t("preview.gone")}</p>
-        ) : shown === undefined ? (
-          detail.isError ? (
-            <ScreenError
-              title={t("preview.failed")}
-              error={detail.error}
-              onRetry={() => void detail.refetch()}
-              namespace="files"
-            />
-          ) : (
-            <ScreenLoading />
-          )
+        {shown === undefined ? (
+          <>
+            <div className="drive-preview__bar">{close}</div>
+            <div className="drive-preview__body">
+              {gone ? (
+                <p className="drive__note">{t("preview.gone")}</p>
+              ) : detail.isError ? (
+                <ScreenError
+                  title={t("preview.failed")}
+                  error={detail.error}
+                  onRetry={() => void detail.refetch()}
+                  namespace="files"
+                />
+              ) : (
+                <ScreenLoading />
+              )}
+            </div>
+          </>
         ) : (
           <Opened
             // Another file is another draft: what was typed for one never goes to the next.
             key={shown.id}
             workspaceId={workspaceId}
             detail={shown}
+            close={close}
             {...(page !== undefined && { page })}
             onClose={onClose}
             onVersion={onVersion}
           />
         )}
-      </DialogContent>
-    </Dialog>
+      </DrawerContent>
+    </Drawer>
   );
 }
 
 function Opened({
   workspaceId,
   detail,
+  close,
   page,
   onClose,
   onVersion,
 }: {
   workspaceId: string;
   detail: FileDetail;
+  close: ReactNode;
   page?: number;
   onClose: () => void;
   onVersion: (version: number | undefined) => void;
@@ -165,137 +201,152 @@ function Opened({
   const sending = uploads.items.some((item) => item.state === "sending" || item.state === "queued");
 
   const canEdit = latest && detail.editable && detail.content.kind === "document";
+  const canUpload = latest && detail.content.kind === "file";
+  const startEdit = () => {
+    setConflict(false);
+    setEdit({
+      text: detail.content.kind === "document" ? detail.content.markdown : "",
+      parentVersion: detail.version,
+    });
+  };
+  const fetchDownload = () =>
+    download.mutate({ workspaceId, fileId: detail.id, query: { version: detail.viewVersion } });
+
+  // The drawer's one primary action: edit a document, or download an uploaded file.
+  const primary =
+    canEdit && edit === null ? (
+      <Button variant="primary" icon={<Icon icon={Pencil} />} onClick={startEdit}>
+        {t("preview.edit")}
+      </Button>
+    ) : detail.content.kind === "file" ? (
+      <Button
+        variant="primary"
+        icon={<Icon icon={Download} />}
+        loading={download.isPending}
+        onClick={fetchDownload}
+      >
+        {t("preview.download")}
+      </Button>
+    ) : null;
+  const more = canUpload || detail.deletable;
+
   return (
-    <div className="files__opened">
-      <div className="files__main">
-        <div className="files__bar">
-          <Chip>{t(`kind.${detail.kind}`)}</Chip>
-          <span className="files__meta" data-testid="files-version">
-            {t("preview.versionOf", { shown: detail.viewVersion, latest: detail.version })}
-          </span>
-          {!latest && (
-            <Button size="sm" variant="ghost" onClick={() => onVersion(undefined)}>
-              {t("preview.latest")}
-            </Button>
-          )}
-          <span className="files__spacer" />
-          {detail.content.kind === "file" && (
-            <Button
-              size="sm"
-              icon={<Icon icon={Download} />}
-              loading={download.isPending}
-              onClick={() =>
-                download.mutate({ workspaceId, fileId: detail.id, query: { version: detail.viewVersion } })
-              }
-            >
-              {t("preview.download")}
-            </Button>
-          )}
-          {latest && detail.content.kind === "file" && (
-            <>
-              <Button
-                size="sm"
-                icon={<Icon icon={Upload} />}
-                loading={sending}
-                onClick={() => picker.current?.click()}
-              >
-                {t("preview.newVersion")}
-              </Button>
-              <input
-                ref={picker}
-                type="file"
-                hidden
-                aria-label={t("preview.newVersion")}
-                data-testid="files-new-version"
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = "";
-                  if (file !== undefined) sendVersion(file);
-                }}
-              />
-            </>
-          )}
-          {canEdit && edit === null && (
-            <Button
-              size="sm"
-              icon={<Icon icon={Pencil} />}
-              onClick={() => {
-                setConflict(false);
-                setEdit({
-                  text: detail.content.kind === "document" ? detail.content.markdown : "",
-                  parentVersion: detail.version,
-                });
-              }}
-            >
-              {t("preview.edit")}
-            </Button>
-          )}
-          {detail.deletable && (
-            <Button
-              size="sm"
-              variant="danger"
-              icon={<Icon icon={Trash2} />}
-              loading={remove.isPending}
-              onClick={() => remove.mutate({ workspaceId, fileId: detail.id })}
-            >
-              {t("preview.delete")}
-            </Button>
-          )}
-        </div>
-        <UploadTray queue={uploads} />
-        {(failure !== null || remove.isError || download.isError) && (
-          <Callout tone="danger" role="alert">
-            {describe(failure ?? remove.error ?? download.error)}
-          </Callout>
+    <>
+      <div className="drive-preview__bar">
+        {primary}
+        {more && (
+          <Menu>
+            <MenuTrigger asChild>
+              <Button variant="quiet" icon={<Icon icon={MoreHorizontal} />} aria-label={t("preview.more")} />
+            </MenuTrigger>
+            <MenuContent align="end">
+              {canUpload && (
+                <MenuItem
+                  icon={<Icon icon={Upload} />}
+                  disabled={sending}
+                  onSelect={() => picker.current?.click()}
+                >
+                  {t("preview.newVersion")}
+                </MenuItem>
+              )}
+              {detail.deletable && (
+                <MenuItem
+                  icon={<Icon icon={Trash2} />}
+                  tone="danger"
+                  disabled={remove.isPending}
+                  onSelect={() => remove.mutate({ workspaceId, fileId: detail.id })}
+                >
+                  {t("preview.delete")}
+                </MenuItem>
+              )}
+            </MenuContent>
+          </Menu>
         )}
-        {edit !== null ? (
-          <div className="files__stack">
-            {conflict && (
-              <Callout tone="warning" role="alert">
-                {t("preview.conflict", { version: edit.parentVersion, name: name(detail.updatedBy) })}
-              </Callout>
-            )}
-            <Textarea
-              aria-label={t("preview.content")}
-              rows={14}
-              // While the save is on its way the text stays as sent, so nothing typed meanwhile is lost.
-              readOnly={save.isPending}
-              value={edit.text}
-              maxLength={DOCUMENT_MAX}
-              onChange={(event) => setEdit({ ...edit, text: event.target.value })}
-            />
-            <div className="files__actions">
-              <Button
-                variant="ghost"
-                onClick={() => {
-                  setEdit(null);
-                  setConflict(false);
-                }}
-              >
-                {conflict ? t("preview.discardMine") : common("action.cancel")}
-              </Button>
-              <Button variant="primary" loading={save.isPending} onClick={() => submit(edit)}>
-                {conflict ? t("preview.saveOver", { version: edit.parentVersion }) : t("preview.save")}
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <FileBody
-            workspaceId={workspaceId}
-            detail={detail}
-            {...(page !== undefined && { page })}
-            onUpdated={fresh}
+        {close}
+        {canUpload && (
+          <input
+            ref={picker}
+            type="file"
+            hidden
+            aria-label={t("preview.newVersion")}
+            data-testid="files-new-version"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file !== undefined) sendVersion(file);
+            }}
           />
         )}
       </div>
-      <aside className="files__aside" aria-label={t("preview.about")}>
-        <h3 className="files__aside-title">{t("preview.madeBy")}</h3>
-        <p className="files__meta">
-          {t("preview.madeByLine", { name: name(detail.createdBy), when: when(detail.createdAt) })}
-        </p>
-        <h3 className="files__aside-title">{t("preview.history")}</h3>
+      <div className="drive-preview__body">
+        <Group>
+          <IdentityRow
+            tile={<KindTile kind={detail.kind} size="md" />}
+            name={detail.title}
+            description={
+              <span data-testid="files-version">
+                {t("preview.versionOf", { shown: detail.viewVersion, latest: detail.version })}
+              </span>
+            }
+            {...(!latest && {
+              trailing: (
+                <Button size="sm" variant="quiet" onClick={() => onVersion(undefined)}>
+                  {t("preview.latest")}
+                </Button>
+              ),
+            })}
+          />
+        </Group>
+        {(failure !== null || remove.isError || download.isError) && (
+          <Callout className="drive__callout" tone="danger" role="alert">
+            {describe(failure ?? remove.error ?? download.error)}
+          </Callout>
+        )}
+        <div className="drive-preview__sheet">
+          {edit !== null ? (
+            <div className="files__stack">
+              {conflict && (
+                <Callout tone="warning" role="alert">
+                  {t("preview.conflict", { version: edit.parentVersion, name: name(detail.updatedBy) })}
+                </Callout>
+              )}
+              <Textarea
+                aria-label={t("preview.content")}
+                rows={14}
+                // While the save is on its way the text stays as sent, so nothing typed meanwhile is lost.
+                readOnly={save.isPending}
+                value={edit.text}
+                maxLength={DOCUMENT_MAX}
+                onChange={(event) => setEdit({ ...edit, text: event.target.value })}
+              />
+              <div className="drive-preview__edit-actions">
+                <Button
+                  variant="quiet"
+                  onClick={() => {
+                    setEdit(null);
+                    setConflict(false);
+                  }}
+                >
+                  {conflict ? t("preview.discardMine") : common("action.cancel")}
+                </Button>
+                <Button variant="primary" loading={save.isPending} onClick={() => submit(edit)}>
+                  {conflict ? t("preview.saveOver", { version: edit.parentVersion }) : t("preview.save")}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <FileBody
+              workspaceId={workspaceId}
+              detail={detail}
+              {...(page !== undefined && { page })}
+              onUpdated={fresh}
+            />
+          )}
+        </div>
+        <Facts workspaceId={workspaceId} detail={detail} />
         {versions.isError ? (
           <Callout
+            className="drive__callout"
             tone="danger"
             role="alert"
             actions={
@@ -307,28 +358,89 @@ function Opened({
             {describe(versions.error)}
           </Callout>
         ) : (
-          <ol className="files__versions" aria-label={t("preview.history")}>
+          <Group label={t("preview.history")}>
             {[...(versions.data ?? [])]
               .sort((a, b) => b.version - a.version)
               .map((each) => (
-                <li key={each.version}>
-                  <button
-                    type="button"
-                    className="files__version"
-                    aria-current={each.version === detail.viewVersion ? "true" : undefined}
-                    onClick={() => onVersion(each.version === detail.version ? undefined : each.version)}
-                  >
-                    <strong>{t("preview.versionShort", { version: each.version })}</strong>
-                    <span>
-                      {t("preview.versionLine", { name: name(each.author), when: when(each.createdAt) })}
+                <Row
+                  key={each.version}
+                  className="drive-version"
+                  title={t("preview.versionShort", { version: each.version })}
+                  detail={t("preview.versionLine", { name: name(each.author), when: when(each.createdAt) })}
+                  // Every row keeps its note and mark slots, so the authors line up down the group.
+                  value={each.note ?? ""}
+                  trailing={
+                    <span className="drive-version__shown">
+                      {each.version === detail.viewVersion ? t("preview.shown") : ""}
                     </span>
-                    {each.note !== null && <span className="files__note">{each.note}</span>}
-                  </button>
-                </li>
+                  }
+                  onClick={() => onVersion(each.version === detail.version ? undefined : each.version)}
+                />
               ))}
-          </ol>
+          </Group>
         )}
-      </aside>
-    </div>
+        <UploadTray queue={uploads} />
+      </div>
+    </>
   );
+}
+
+/** What the file is, as key-value rows: its kind, who made and changed it, where it lives, its bytes. */
+function Facts({ workspaceId, detail }: { workspaceId: string; detail: FileDetail }) {
+  const t = useMessages("files");
+  const { locale } = useLocale();
+  const name = useActorName(workspaceId);
+  const when = useRelativeTime();
+  const origin = useOrigin(workspaceId);
+  const content = detail.content;
+  const read =
+    content.kind !== "file" ||
+    content.extract === "none" ||
+    (content.extract === "ready" && content.totalPages === 0)
+      ? null
+      : content.extract === "ready"
+        ? t("extract.ready", { count: content.totalPages })
+        : content.extract === "failed"
+          ? t("extract.failed")
+          : t("extract.working");
+  return (
+    <Group label={t("preview.about")}>
+      <Row kind="property" title={t("preview.kind")} value={t(`kind.${detail.kind}`)} />
+      {content.kind === "file" && (
+        <Row
+          kind="property"
+          title={t("preview.size")}
+          value={t("preview.sizeLine", {
+            size: formatBytes(content.size, locale),
+            type: content.detectedType ?? content.contentType,
+          })}
+        />
+      )}
+      <Row
+        kind="property"
+        title={t("preview.madeBy")}
+        value={t("preview.madeByLine", { name: name(detail.createdBy), when: when(detail.createdAt) })}
+      />
+      {detail.version > 1 && (
+        <Row
+          kind="property"
+          title={t("preview.changedBy")}
+          value={t("preview.madeByLine", { name: name(detail.updatedBy), when: when(detail.updatedAt) })}
+        />
+      )}
+      <Row kind="property" title={t("preview.where")} value={origin(detail)} />
+      {read !== null && <Row kind="property" title={t("preview.text")} value={read} />}
+    </Group>
+  );
+}
+
+/** Where a file came from: its channel when the person sees it, a conversation, or only the Drive. */
+function useOrigin(workspaceId: string): (file: DriveFile) => string {
+  const t = useMessages("files");
+  const channels = useApiQuery("listChannels", { workspaceId });
+  return (file) => {
+    if (file.channelId === null) return file.threadId === null ? t("origin.drive") : t("origin.conversation");
+    const channel = channels.data?.find((candidate) => candidate.id === file.channelId);
+    return channel === undefined ? t("origin.conversation") : t("origin.channel", { channel: channel.name });
+  };
 }

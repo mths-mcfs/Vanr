@@ -1,38 +1,39 @@
 // The workspace's own MCP servers: added by address, with a key or a sign-in on the server when it asks
-// for one. A new server's tools stay off for agents until someone reviews them and saves what each one
-// may do; the server's own hint is shown as the suggestion. Refresh asks the server for its tools again.
-// The server never sends back an address's query string or sign-in part, which can hold a key; the row
-// only says there is one.
+// for one. A new server's tools stay off for the agent until someone reviews them and saves what each
+// one may do; the server's own hint is shown as the suggestion. Refresh asks the server for its tools
+// again. The server never sends back an address's query string or sign-in part, which can hold a key;
+// the group only says there is one.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CustomServer, CustomServerTool, ToolAccess } from "@vanr/contract";
 import {
   Button,
   Callout,
-  Chip,
   ConfirmDialog,
   Dialog,
   DialogContent,
-  EmptyState,
   Field,
-  Icon,
+  Group,
+  GroupActions,
+  IdentityRow,
   Input,
+  Row,
   Select,
   SelectItem,
 } from "@vanr/ui";
-import { Plus } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { Server } from "lucide-react";
+import { useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../shared.tsx";
 import {
   ADDRESS_MAX,
-  Block,
   comeBackTo,
   isLost,
   KEY_MAX,
   leaveFor,
+  MarkTile,
+  type Part,
   PartError,
-  PartLoading,
   SECRET,
   useForgetOnLoss,
   useForgetReadOnLoss,
@@ -42,24 +43,27 @@ import {
 
 // The server's limits (routes/connectors.ts, customInput and toolsInput).
 const NAME_MAX = 120;
-/** From the least an agent may do with a tool to the most. */
+/** From the least the agent may do with a tool to the most. */
 export const TOOL_ACCESS = ["off", "read", "approval", "write"] as const satisfies readonly ToolAccess[];
 const READS = ["getConnectorCustom"] as const;
 
-export function OwnServers({
+export function useOwnServers({
   workspaceId,
   reviewing,
   onReview,
+  offersId,
 }: {
   workspaceId: string;
   /** The server whose tools are open for review, if any. */
   reviewing: string | null;
   onReview: (serverId: string | null) => void;
-}) {
+  /** The label of what can be connected, which takes the focus when a removed server's group is gone. */
+  offersId: string;
+}): Part {
   const t = useMessages("control");
   const outcome = useOutcome();
   const latch = useLatch();
-  const focus = useReturnFocus(t("mcp.title"));
+  const focus = useReturnFocus(offersId);
   const forget = useForgetOnLoss(workspaceId, READS);
   const servers = useApiQuery("getConnectorCustom", { workspaceId });
   const [adding, setAdding] = useState(false);
@@ -72,97 +76,8 @@ export function OwnServers({
   // the review and its drafts open; saving then says how it went.
   const open = isLost(servers.error) ? undefined : servers.data?.find((each) => each.id === reviewing);
 
-  let body: ReactNode;
-  if (servers.isPending) body = <PartLoading />;
-  else if (servers.isError)
-    body = <PartError title={t("mcp.failed")} error={servers.error} onRetry={() => void servers.refetch()} />;
-  else if (servers.data.length === 0)
-    body = <EmptyState title={t("mcp.none")} description={t("mcp.noneBody")} />;
-  else
-    body = (
-      <ul className="wire-list" aria-label={t("mcp.title")}>
-        {servers.data.map((server) => {
-          const waiting = server.tools.filter((tool) => !tool.confirmed).length;
-          return (
-            <li key={server.id} className="wire-row" data-state={waiting > 0 ? "reauth_required" : "active"}>
-              <div className="wire-row__who">
-                <span className="wire-row__name">{server.label}</span>
-                <span className="wire-row__address">{server.serverUrl}</span>
-              </div>
-              <div className="wire-row__chips">
-                <Chip>{t("mcp.toolCount", { count: server.tools.length })}</Chip>
-                {server.queryHidden && <Chip>{t("mcp.queryHidden")}</Chip>}
-                {waiting > 0 && (
-                  <Chip className="wire-chip--attention">{t("mcp.waiting", { count: waiting })}</Chip>
-                )}
-              </div>
-              <div className="wire-row__actions">
-                <Button
-                  size="sm"
-                  variant={waiting > 0 ? "primary" : "secondary"}
-                  onClick={() => {
-                    focus.remember();
-                    onReview(server.id);
-                  }}
-                >
-                  {t("mcp.review")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t("mcp.refreshNamed", { name: server.label })}
-                  loading={refresh.isPending && refresh.variables?.customId === server.id}
-                  disabled={refresh.isPending}
-                  onClick={() =>
-                    latch(() =>
-                      refresh.mutateAsync({ workspaceId, customId: server.id }).then(
-                        (fresh) =>
-                          outcome.done(t("mcp.refreshed", { name: fresh.label, count: fresh.tools.length })),
-                        (error: unknown) => {
-                          forget(error);
-                          outcome.failed(error);
-                        },
-                      ),
-                    )
-                  }
-                >
-                  {t("mcp.refresh")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t("mcp.removeNamed", { name: server.label })}
-                  onClick={() => {
-                    focus.remember();
-                    setRemoving(server);
-                  }}
-                >
-                  {t("mcp.remove")}
-                </Button>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-    );
-
-  return (
-    <Block
-      title={t("mcp.title")}
-      lead={t("mcp.lead")}
-      action={
-        <Button
-          icon={<Icon icon={Plus} />}
-          onClick={() => {
-            focus.remember();
-            setAdding(true);
-          }}
-        >
-          {t("mcp.add")}
-        </Button>
-      }
-    >
-      {body}
+  const overlays = (
+    <>
       {adding && (
         <AddServer
           key={workspaceId}
@@ -216,8 +131,112 @@ export function OwnServers({
           );
         }}
       />
-    </Block>
+    </>
   );
+
+  if (servers.isPending) return { kind: "servers", pending: true, groups: null, offers: [], overlays };
+  if (servers.isError)
+    return {
+      kind: "servers",
+      pending: false,
+      groups: (
+        <PartError title={t("mcp.failed")} error={servers.error} onRetry={() => void servers.refetch()} />
+      ),
+      offers: [],
+      overlays,
+    };
+
+  const groups = servers.data.map((server) => {
+    const waiting = server.tools.filter((tool) => !tool.confirmed).length;
+    return (
+      <Group key={server.id} role="group" aria-label={server.label}>
+        <IdentityRow
+          tile={<MarkTile icon={Server} />}
+          name={server.label}
+          nameAs="h3"
+          description={t("mcp.gives")}
+          value={waiting > 0 ? t("mcp.waiting", { count: waiting }) : t("mcp.connected")}
+          valueTone={waiting > 0 ? "decision" : "muted"}
+        />
+        <Row
+          kind="property"
+          title={t("mcp.address")}
+          value={
+            <>
+              <span className="conn-clip conn-mono">{server.serverUrl}</span>
+              {server.queryHidden && <small>{t("mcp.queryHidden")}</small>}
+            </>
+          }
+        />
+        <Row
+          kind="property"
+          title={t("mcp.tools")}
+          value={t("mcp.toolCount", { count: server.tools.length })}
+          trailing="chevron"
+          onClick={() => {
+            focus.remember();
+            onReview(server.id);
+          }}
+        />
+        <GroupActions>
+          <Button
+            variant="quiet"
+            aria-label={t("mcp.refreshNamed", { name: server.label })}
+            loading={refresh.isPending && refresh.variables?.customId === server.id}
+            disabled={refresh.isPending}
+            onClick={() =>
+              latch(() =>
+                refresh.mutateAsync({ workspaceId, customId: server.id }).then(
+                  (fresh) =>
+                    outcome.done(t("mcp.refreshed", { name: fresh.label, count: fresh.tools.length })),
+                  (error: unknown) => {
+                    forget(error);
+                    outcome.failed(error);
+                  },
+                ),
+              )
+            }
+          >
+            {t("mcp.refresh")}
+          </Button>
+          <Button
+            variant="quiet"
+            aria-label={t("mcp.removeNamed", { name: server.label })}
+            onClick={() => {
+              focus.remember();
+              setRemoving(server);
+            }}
+          >
+            {t("mcp.remove")}
+          </Button>
+        </GroupActions>
+      </Group>
+    );
+  });
+
+  const offers = [
+    <Row
+      key="mcp-server"
+      leading={<MarkTile icon={Server} size="sm" />}
+      title={t("mcp.offerTitle")}
+      detail={t("mcp.offerDetail")}
+      trailing={
+        <Button
+          size="sm"
+          variant="quiet"
+          aria-label={t("conn.connectNamed", { name: t("mcp.offerTitle") })}
+          onClick={() => {
+            focus.remember();
+            setAdding(true);
+          }}
+        >
+          {t("svc.connect")}
+        </Button>
+      }
+    />,
+  ];
+
+  return { kind: "servers", pending: false, groups, offers, overlays };
 }
 
 /** Adds a server by its address. The key, when one is typed, lives only in this dialog. */
