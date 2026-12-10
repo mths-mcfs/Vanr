@@ -178,7 +178,14 @@ export function ProposalRow({
       <Row
         leading={<AgentSigil agentId={proposal.agentId} name={actors.name(agent)} size="sm" />}
         title={proposal.title}
-        detail={single === undefined ? t("prop.times", { count: options.length }) : span(single)}
+        detail={
+          // Who suggests it, in words: the face alone does not say it to everyone.
+          <>
+            <span>{t("prop.card", { name: actors.name(agent) })}</span>
+            {" · "}
+            {single === undefined ? t("prop.times", { count: options.length }) : span(single)}
+          </>
+        }
         trailing={
           <span className="work-cal-proposal__actions">
             {decides &&

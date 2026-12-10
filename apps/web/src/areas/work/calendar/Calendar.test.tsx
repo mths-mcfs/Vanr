@@ -41,6 +41,7 @@ describe("the week", () => {
         name: "Paper supplier call",
       }),
     );
+    expect(proposal.getByText("Scout proposes a time")).toBeDefined();
     expect(proposal.getByText(/Fri, Nov 13/)).toBeDefined();
     expect(proposal.queryByText("They answer before noon on Fridays.") === null).toBe(true);
     await app.user.click(proposal.getByRole("button", { name: "More about Paper supplier call" }));
