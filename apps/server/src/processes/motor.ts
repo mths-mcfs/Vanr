@@ -149,8 +149,33 @@ export const MAX_EVIDENCE_RETRIES = 1;
 
 /** The persisted DBOS queue the active steps run on, partitioned by sector. */
 export const PROCESS_QUEUE = "vanr_process_steps";
+/** Active steps one sector runs at once when its execution profile sets no limit. */
+export const DEFAULT_SECTOR_CONCURRENCY = 8;
+/** Maximum per-sector concurrency cap (and default DBOS queue partition ceiling). */
+export const MAX_SECTOR_CONCURRENCY = 50;
 /** Active steps one sector runs at once, by default. */
-export const DEFAULT_STEPS_PER_SECTOR = 2;
+export const DEFAULT_STEPS_PER_SECTOR = DEFAULT_SECTOR_CONCURRENCY;
+
+/** Effective active-step concurrency for a sector, clamped to [1, hardCap]. */
+function sectorConcurrencyCap(
+  profile: { maxConcurrency?: number | null } | null | undefined,
+  hardCap: number,
+): number {
+  const configured = profile?.maxConcurrency;
+  const raw =
+    typeof configured === "number" && Number.isInteger(configured) && configured >= 1
+      ? Math.min(configured, MAX_SECTOR_CONCURRENCY)
+      : DEFAULT_SECTOR_CONCURRENCY;
+  return Math.max(1, Math.min(raw, Math.max(1, hardCap)));
+}
+
+async function sectorCapFor(db: Db, sectorId: string, hardCap: number): Promise<number> {
+  const [row] = await db
+    .select({ executionProfile: sectors.executionProfile })
+    .from(sectors)
+    .where(eq(sectors.id, sectorId));
+  return sectorConcurrencyCap(row?.executionProfile, hardCap);
+}
 /** A wait longer than this wakes to look again (a lost wake costs at most this). */
 const MAX_WAIT_MS = 6 * 3600_000;
 /** A paused run looks again this often, besides the wake its resume sends. */
@@ -1309,12 +1334,96 @@ const failStep = (deps: AppDeps, run: RunRow, row: StepRow, err: unknown, from?:
 
 // ---- exec ----
 
-type ExecOutcome = "done" | "failed" | "gone" | "paused" | "waiting";
+type ExecOutcome = "busy" | "done" | "failed" | "gone" | "paused" | "waiting";
+
+type ClaimResult =
+  | { kind: "admitted"; row: StepRow }
+  | { kind: "busy" }
+  | { kind: "gone" }
+  | { kind: "settled"; outcome: "done" | "waiting" };
 
 /**
- * Runs one attempt of an active step. It claims the attempt's row first and does nothing when the row already
- * settled, so a replay after a crash never runs a finished step again; the kill switch and the budget are checked
- * right before, inside the step.
+ * Atomically admits an active step under the sector's concurrency cap. Locks the sector row (`FOR NO KEY UPDATE`),
+ * counts other live `running` steps of that sector across the database, and marks this step `running` only when a slot
+ * is free; otherwise leaves it `pending` and returns `busy` so the caller backs off without failing the step.
+ */
+async function claimStep(
+  db: Db,
+  run: RunRow,
+  step: ProcessStep,
+  attempt: number,
+  ctxData: { input: Record<string, unknown>; steps: Record<string, Record<string, unknown>> },
+  at: Date,
+  hardCap: number,
+): Promise<ClaimResult> {
+  return db.transaction(async (tx) => {
+    const [sectorRow] = await tx
+      .select({ id: sectors.id, executionProfile: sectors.executionProfile })
+      .from(sectors)
+      .where(and(eq(sectors.workspaceId, run.workspaceId), eq(sectors.id, run.sectorId)))
+      .for("no key update");
+    if (!sectorRow) return { kind: "gone" };
+
+    const [liveRun] = await tx
+      .select({ status: processRuns.status })
+      .from(processRuns)
+      .where(eq(processRuns.id, run.id));
+    if (!liveRun || isTerminal(liveRun.status)) return { kind: "gone" };
+
+    await tx
+      .insert(processRunSteps)
+      .values({
+        id: newId("pstep"),
+        workspaceId: run.workspaceId,
+        runId: run.id,
+        stepId: step.id,
+        attempt,
+        kind: step.kind,
+        status: "pending",
+        input: ctxData,
+      })
+      .onConflictDoNothing();
+    const row = await stepRow(tx, run.id, step.id, attempt);
+    if (!row) return { kind: "gone" };
+    if (row.status !== "pending" && row.status !== "running")
+      return { kind: "settled", outcome: row.status === "waiting" ? "waiting" : "done" };
+
+    const cap = sectorConcurrencyCap(sectorRow.executionProfile, hardCap);
+    const [active] = await tx
+      .select({ n: sql<number>`count(*)::int` })
+      .from(processRunSteps)
+      .innerJoin(
+        processRuns,
+        and(
+          eq(processRuns.workspaceId, processRunSteps.workspaceId),
+          eq(processRuns.id, processRunSteps.runId),
+        ),
+      )
+      .where(
+        and(
+          eq(processRuns.workspaceId, run.workspaceId),
+          eq(processRuns.sectorId, run.sectorId),
+          notInArray(processRuns.status, [...TERMINAL]),
+          eq(processRunSteps.status, "running"),
+          ne(processRunSteps.id, row.id),
+        ),
+      );
+    if ((active?.n ?? 0) >= cap) return { kind: "busy" };
+
+    const [claimed] = await tx
+      .update(processRunSteps)
+      .set({ status: "running", startedAt: row.startedAt ?? at })
+      .where(eq(processRunSteps.id, row.id))
+      .returning();
+    if (!claimed) return { kind: "gone" };
+    return { kind: "admitted", row: claimed };
+  });
+}
+
+/**
+ * Runs one attempt of an active step. It claims the attempt's row first under the sector's concurrency cap and does
+ * nothing when the row already settled, so a replay after a crash never runs a finished step again; the kill switch
+ * and the budget are checked right before, inside the step.
  */
 export async function stepExecute(
   deps: AppDeps,
@@ -1337,51 +1446,35 @@ export async function stepExecute(
   const latest = await latestSteps(db, run);
   const ctxData = contextOf(spec, step, run.input, outputsOf(latest));
   const at = deps.now();
-  await db
-    .insert(processRunSteps)
-    .values({
-      id: newId("pstep"),
-      workspaceId: run.workspaceId,
-      runId: run.id,
-      stepId,
-      attempt,
-      kind: step.kind,
-      status: "pending",
-      input: ctxData,
-    })
-    .onConflictDoNothing();
-  const row = await stepRow(db, run.id, stepId, attempt);
-  if (!row) return "gone";
-  if (row.status !== "pending" && row.status !== "running")
-    return row.status === "waiting" ? "waiting" : "done";
-  await db
-    .update(processRunSteps)
-    .set({ status: "running", startedAt: row.startedAt ?? at })
-    .where(eq(processRunSteps.id, row.id));
+  const claim = await claimStep(db, run, step, attempt, ctxData, at, cfg.stepsPerSector);
+  if (claim.kind === "gone") return "gone";
+  if (claim.kind === "busy") return "busy";
+  if (claim.kind === "settled") return claim.outcome;
+  const { row } = claim;
 
   const controller = new AbortController();
   const limit = step.caps?.timeoutMs ?? spec.caps?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
-  const risk = await riskBefore(deps, cfg, run, spec, latest);
-  const provenance = await provenanceOf(db, run);
-  const ctx: StepContext = {
-    workspaceId: run.workspaceId,
-    sectorId: run.sectorId,
-    processId: run.processId,
-    runId: run.id,
-    version: run.version,
-    stepId,
-    attempt,
-    input: ctxData.input,
-    steps: ctxData.steps,
-    trigger: run.trigger,
-    actor: run.startedBy ?? null,
-    untrusted: provenance.untrusted,
-    risk: { flags: [...risk.flags], reasons: [...risk.reasons] },
-    signal: controller.signal,
-  };
-  const effect: EffectProgress = { claimed: false };
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
+    const risk = await riskBefore(deps, cfg, run, spec, latest);
+    const provenance = await provenanceOf(db, run);
+    const ctx: StepContext = {
+      workspaceId: run.workspaceId,
+      sectorId: run.sectorId,
+      processId: run.processId,
+      runId: run.id,
+      version: run.version,
+      stepId,
+      attempt,
+      input: ctxData.input,
+      steps: ctxData.steps,
+      trigger: run.trigger,
+      actor: run.startedBy ?? null,
+      untrusted: provenance.untrusted,
+      risk: { flags: [...risk.flags], reasons: [...risk.reasons] },
+      signal: controller.signal,
+    };
+    const effect: EffectProgress = { claimed: false };
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
@@ -2404,11 +2497,13 @@ const core = (): Bound => {
  */
 async function processWorkflowFn(runId: string): Promise<string> {
   let execs = 0;
+  let busyBackoff = 0;
   const self = DBOS.workflowID ?? processWorkflowId(runId);
   for (;;) {
     const a = await DBOS.runStep(() => stepNext(core().getDeps(), core().cfg, runId), { name: "next" });
     if (a.type === "end") return a.status;
     if (a.type === "wait") {
+      busyBackoff = 0;
       await DBOS.recv<unknown>(a.topic, Math.max(1, a.ms) / 1000);
       continue;
     }
@@ -2419,7 +2514,13 @@ async function processWorkflowFn(runId: string): Promise<string> {
       queueName: PROCESS_QUEUE,
       enqueueOptions: { queuePartitionKey: a.sectorId },
     })(runId, a.stepId, a.attempt);
-    await handle.getResult();
+    const outcome = await handle.getResult();
+    if (outcome === "busy") {
+      busyBackoff++;
+      await DBOS.sleep(Math.min(2_000, 50 * 2 ** Math.min(busyBackoff - 1, 5)));
+    } else {
+      busyBackoff = 0;
+    }
   }
 }
 
@@ -2446,7 +2547,7 @@ function processStepWorkflow() {
 }
 
 /** Registers (or updates) the persisted step queue; DBOS must have launched. */
-export async function registerProcessQueue(stepsPerSector = DEFAULT_STEPS_PER_SECTOR) {
+export async function registerProcessQueue(stepsPerSector = MAX_SECTOR_CONCURRENCY) {
   return DBOS.registerQueue(PROCESS_QUEUE, {
     partitionConcurrency: stepsPerSector,
     onConflict: "always_update",
@@ -2488,24 +2589,53 @@ class Mailbox {
   }
 }
 
-/** At most `n` active steps per sector at once; waits never take a slot. */
+/** At most `limit` active steps per sector at once (dynamically per sector); waits never take a slot. */
 class SectorSlots {
   private active = new Map<string, number>();
+  private caps = new Map<string, number>();
   private queues = new Map<string, (() => void)[]>();
-  constructor(private readonly n: number) {}
-  async run<T>(sectorId: string, fn: () => Promise<T>): Promise<T> {
-    if ((this.active.get(sectorId) ?? 0) >= this.n)
-      await new Promise<void>((r) => this.queues.set(sectorId, [...(this.queues.get(sectorId) ?? []), r]));
-    this.active.set(sectorId, (this.active.get(sectorId) ?? 0) + 1);
+
+  async run<T>(sectorId: string, limit: number, fn: () => Promise<T>): Promise<T> {
+    const cap = Math.max(1, limit);
+    this.caps.set(sectorId, cap);
+    this.grant(sectorId);
+    const q = this.queues.get(sectorId);
+    const cur = this.active.get(sectorId) ?? 0;
+    if (cur < cap && (!q || q.length === 0)) {
+      this.active.set(sectorId, cur + 1);
+    } else {
+      await new Promise<void>((wake) => {
+        const list = this.queues.get(sectorId) ?? [];
+        list.push(wake);
+        this.queues.set(sectorId, list);
+      });
+    }
     try {
       return await fn();
     } finally {
-      this.active.set(sectorId, (this.active.get(sectorId) ?? 1) - 1);
-      const [next, ...rest] = this.queues.get(sectorId) ?? [];
-      this.queues.set(sectorId, rest);
-      next?.();
+      const left = Math.max(0, (this.active.get(sectorId) ?? 1) - 1);
+      if (left === 0) this.active.delete(sectorId);
+      else this.active.set(sectorId, left);
+      this.grant(sectorId);
+      if (!this.active.has(sectorId) && !this.queues.has(sectorId)) this.caps.delete(sectorId);
     }
   }
+
+  private grant(sectorId: string) {
+    const q = this.queues.get(sectorId);
+    if (!q || q.length === 0) return;
+    const cap = this.caps.get(sectorId) ?? 1;
+    let cur = this.active.get(sectorId) ?? 0;
+    while (cur < cap && q.length > 0) {
+      const wake = q.shift();
+      if (!wake) break;
+      cur++;
+      this.active.set(sectorId, cur);
+      wake();
+    }
+    if (q.length === 0) this.queues.delete(sectorId);
+  }
+
   /** Active steps in the sector now. */
   busy(sectorId: string) {
     return this.active.get(sectorId) ?? 0;
@@ -2538,9 +2668,9 @@ export class ProcessMotor implements ProcessLaunchPort {
       ...(opts.budgetForTx ? { budgetForTx: opts.budgetForTx } : {}),
       executors: opts.executors ?? {},
       ...(opts.effects ? { effects: opts.effects } : {}),
-      stepsPerSector: Math.max(1, opts.stepsPerSector ?? DEFAULT_STEPS_PER_SECTOR),
+      stepsPerSector: Math.max(1, opts.stepsPerSector ?? MAX_SECTOR_CONCURRENCY),
     };
-    this.slots = new SectorSlots(this.cfg.stepsPerSector);
+    this.slots = new SectorSlots();
   }
 
   /** Started and not stopped. */
@@ -2959,6 +3089,7 @@ export class ProcessMotor implements ProcessLaunchPort {
   }
 
   private async runLocal(runId: string, box: Mailbox): Promise<void> {
+    let busyBackoff = 0;
     while (!this.stopped) {
       this.inflight++;
       let a: MotorAction;
@@ -2969,19 +3100,28 @@ export class ProcessMotor implements ProcessLaunchPort {
       }
       if (a.type === "end" || this.stopped) return;
       if (a.type === "wait") {
+        busyBackoff = 0;
         await box.sleep(a.ms);
         continue;
       }
       if (a.delayMs > 0) await box.sleep(a.delayMs);
       if (this.stopped) return;
       const exec = a;
+      let outcome: ExecOutcome;
       this.inflight++;
       try {
-        await this.slots.run(exec.sectorId, () =>
+        const cap = await sectorCapFor(this.getDeps().db, exec.sectorId, this.cfg.stepsPerSector);
+        outcome = await this.slots.run(exec.sectorId, cap, () =>
           stepExecute(this.getDeps(), this.cfg, runId, exec.stepId, exec.attempt),
         );
       } finally {
         this.inflight--;
+      }
+      if (outcome === "busy") {
+        busyBackoff++;
+        await box.sleep(Math.min(500, 25 * 2 ** Math.min(busyBackoff - 1, 4)));
+      } else {
+        busyBackoff = 0;
       }
     }
   }

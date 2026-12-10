@@ -187,16 +187,22 @@ const updateInput = z
 
 type UpdateInput = z.infer<typeof updateInput>;
 
-/** The fields only an admin sets: what the sector may spend, its rules, and the key and runner it runs with. */
+/**
+ * The fields only an admin sets: what the sector may spend, its rules, and the key, runner and concurrency limit it
+ * runs with.
+ */
 const adminFields = (patch: SectorPatch) =>
   patch.budgetPerMonthUsd !== undefined ||
   patch.policy !== undefined ||
   patch.executionProfile?.credentialId !== undefined ||
-  patch.executionProfile?.runnerId !== undefined;
+  patch.executionProfile?.runnerId !== undefined ||
+  patch.executionProfile?.maxConcurrency !== undefined;
 
 /**
  * The profile to send. The service replaces the model, fast model, effort and token cap as sent: a field the call
- * leaves out keeps the sector's current one, so setting only the credential or runner never clears the model.
+ * leaves out keeps the sector's current one, so setting only the credential, runner or concurrency limit never clears
+ * the model. Admin-only fields (`credentialId`, `runnerId`, `maxConcurrency`) stay out of `kept`: the service
+ * preserves them atomically under row lock when omitted, so lead edits neither wipe them nor trip `adminFields`.
  */
 function profileFor(current: SectorExecutionProfile, asked: SectorExecutionProfile): SectorExecutionProfile {
   const { model, fastModel, effort, maxTokens } = current;
@@ -213,7 +219,7 @@ export const updateSectorTool = () =>
   scoped<UpdateInput>({
     name: "update_sector",
     description:
-      "Change a sector (by id or slug): its name, description and model settings (its leads and admins), or its monthly budget, policy, credential and runner (admins only; these ask the person to approve first). Model settings left out stay as they are.",
+      "Change a sector (by id or slug): its name, description and model settings (its leads and admins), or its monthly budget, policy, credential, runner and concurrency limit (admins only; these ask the person to approve first). Model settings left out stay as they are.",
     effect: "K1",
     input: updateInput,
     plan: (ctx, input) =>
@@ -227,7 +233,9 @@ export const updateSectorTool = () =>
           patch.executionProfile = profileFor(sector.executionProfile, asked.executionProfile);
         const ask = adminFields(patch);
         if (ask && !access.admin)
-          return { refused: notAdmin("set a sector's budget, policy, credential and runner") };
+          return {
+            refused: notAdmin("set a sector's budget, policy, credential, runner and concurrency limit"),
+          };
         const payload: PlannedUpdate = { sectorId: sector.id, patch };
         return { payload, preview: { title: `Change sector "${sector.name}"`, body: json(patch) }, ask };
       }),
@@ -236,7 +244,9 @@ export const updateSectorTool = () =>
       const { access, sector } = await recheck(ctx, sectorId);
       if (!access.manage) throw new ToolInputError(notLead(sector));
       if (adminFields(patch) && !access.admin)
-        throw new ToolInputError(notAdmin("set a sector's budget, policy, credential and runner"));
+        throw new ToolInputError(
+          notAdmin("set a sector's budget, policy, credential, runner and concurrency limit"),
+        );
       const row = await service(updateSector(ctx.deps.db, access, patch, ctx.deps.now()));
       sectorChanged(ctx.deps, row.workspaceId, row.id);
       return `Changed sector ${row.id} · "${row.name}".`;

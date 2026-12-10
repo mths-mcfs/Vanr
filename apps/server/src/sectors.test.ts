@@ -402,6 +402,58 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     expect(modelOnly.json.sector.executionProfile).toEqual({ model: other });
   });
 
+  test("maxConcurrency is admin-only (1..50, null resets) and survives lead and concurrent model edits (S5, O1)", async () => {
+    const s = await sector("Concurrency", { executionProfile: { maxConcurrency: 12 } });
+    const path = `${ws}/sectors/${s.id}`;
+    const patch = (user: { id: string }, executionProfile: unknown) =>
+      call(user, "PATCH", path, { executionProfile });
+    const other = MODELS.find((m) => m.id !== DEFAULT_MODEL)?.id ?? DEFAULT_MODEL;
+
+    expect((await call(ana, "GET", path)).json.sector.executionProfile).toEqual({ maxConcurrency: 12 });
+    // Validation bounds: integer 1..50 or null.
+    expect((await patch(ana, { maxConcurrency: 0 })).status).toBe(400);
+    expect((await patch(ana, { maxConcurrency: 51 })).status).toBe(400);
+    expect((await patch(ana, { maxConcurrency: 2.5 })).status).toBe(400);
+    expect((await patch(ana, { maxConcurrency: 1 })).status).toBe(200);
+    expect((await patch(ana, { maxConcurrency: 50 })).status).toBe(200);
+
+    await call(ana, "PUT", `${path}/members/${bia.id}`, { role: "lead" });
+    // Non-admin lead cannot set or clear maxConcurrency.
+    expect((await patch(bia, { maxConcurrency: 4 })).status).toBe(403);
+    expect((await patch(bia, { maxConcurrency: null })).status).toBe(403);
+
+    // Admin sets maxConcurrency = 4; lead edits model -> maxConcurrency stays 4.
+    const set = await patch(ana, { model: DEFAULT_MODEL, maxConcurrency: 4 });
+    expect(set.status).toBe(200);
+    expect(set.json.sector.executionProfile).toEqual({ model: DEFAULT_MODEL, maxConcurrency: 4 });
+
+    const leadEdit = await patch(bia, { model: other, effort: "low" });
+    expect(leadEdit.status).toBe(200);
+    expect(leadEdit.json.sector.executionProfile).toEqual({
+      model: other,
+      effort: "low",
+      maxConcurrency: 4,
+    });
+
+    // Stale lead access (read before admin updated maxConcurrency) still preserves the committed limit atomically.
+    const leadMember = { workspaceId: ws, userId: bia.id, role: "member" as const, handle: "bia" };
+    const staleLead = await sectorAccess(opened.db, leadMember, s.id);
+    expect((await patch(ana, { maxConcurrency: 9 })).status).toBe(200);
+    const updated = await updateSector(
+      opened.db,
+      staleLead,
+      { executionProfile: { model: DEFAULT_MODEL } },
+      at,
+    );
+    expect(updated.executionProfile).toEqual({ model: DEFAULT_MODEL, maxConcurrency: 9 });
+
+    // Admin resets maxConcurrency to default with null.
+    const cleared = await patch(ana, { model: DEFAULT_MODEL, maxConcurrency: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.json.sector.executionProfile).toEqual({ model: DEFAULT_MODEL });
+    expect("maxConcurrency" in cleared.json.sector.executionProfile).toBe(false);
+  });
+
   test("a data source is granted with limits; an admin edits the limits of a live grant only", async () => {
     const s = await sector("Data");
     const path = `${ws}/sectors/${s.id}`;

@@ -61,6 +61,7 @@ const executionProfile = z
     fastModel: modelId.optional(),
     effort: z.enum(["low", "medium", "high"]).optional(),
     maxTokens: z.number().int().min(1).max(64_000).optional(),
+    maxConcurrency: z.number().int().min(1).max(50).nullable().optional(),
     credentialId: z.string().min(1).max(64).nullable().optional(),
     runnerId: z.string().min(1).max(64).nullable().optional(),
   })

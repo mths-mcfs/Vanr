@@ -29,10 +29,12 @@ import { decisionWakeRelay, toBusEvent } from "../src/events/bus";
 import { HttpError } from "../src/http";
 import { createWorkspace } from "../src/members";
 import {
+  MAX_SECTOR_CONCURRENCY,
   PROCESS_QUEUE,
   type ProcessExecutors,
   ProcessMotor,
   type ProcessMotorOptions,
+  stepExecute,
 } from "../src/processes/motor";
 import { deleteProcess, pauseProcess, processAccess, publishProcess } from "../src/processes/service";
 import type { RunningServer } from "../src/server";
@@ -728,6 +730,119 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       expect(await DBOS.getWorkflowStatus(`proc:${id}:f2`)).toBeNull();
     } finally {
       await stopDurable(d);
+    }
+  }, 120_000);
+
+  test("per-sector maxConcurrency holds across DBOS dispatch and independent executors on the same Postgres database (S4)", async () => {
+    const url = await testDatabaseUrl("prl_conc");
+    let active = 0;
+    let peak = 0;
+    let secondExecutorCalls = 0;
+    const secondBusyOutcomes: string[] = [];
+    let run5Id = "";
+    let checkedCrossExecutor = false;
+    let secondOpened: Awaited<ReturnType<typeof openDb>> | null = null;
+
+    const codeExecutor: ProcessExecutors["code"] = {
+      async run() {
+        active++;
+        peak = Math.max(peak, active);
+        if (!checkedCrossExecutor && secondOpened && run5Id) {
+          checkedCrossExecutor = true;
+          // Simulate a second DBOS executor process with its own Postgres pool and zero shared SectorSlots.
+          const secondDeps = { db: secondOpened.db, now: () => new Date() } as unknown as AppDeps;
+          const secondCfg = {
+            budget,
+            stepsPerSector: MAX_SECTOR_CONCURRENCY,
+            executors: {
+              code: {
+                async run() {
+                  secondExecutorCalls++;
+                  return { output: { executor: 2 } };
+                },
+              },
+            },
+          } as never;
+          secondBusyOutcomes.push(await stepExecute(secondDeps, secondCfg, run5Id, "work", 1));
+        }
+        await Bun.sleep(100);
+        active--;
+        return { output: { ok: true } };
+      },
+    };
+
+    const d = await durableServer(url, { executors: { code: codeExecutor } });
+    try {
+      const queue = await DBOS.retrieveQueue(PROCESS_QUEUE);
+      expect(await queue?.getPartitionConcurrency()).toBe(MAX_SECTOR_CONCURRENCY);
+
+      const w = await seed(d.server.deps.db, "conc");
+      await w.db
+        .update(schema.sectors)
+        .set({ executionProfile: { maxConcurrency: 1 } })
+        .where(eq(schema.sectors.id, w.sector));
+
+      const pid = await processWith(w, {
+        entry: "work",
+        steps: [code("work", { ok: true })],
+        edges: [],
+      });
+
+      secondOpened = await openDb({ kind: "postgres", url });
+      // Insert a 5th run row directly (not started on d.motor) for the second independent executor to admit.
+      run5Id = newId("prun");
+      await secondOpened.db.insert(processRuns).values({
+        id: run5Id,
+        workspaceId: w.ws,
+        sectorId: w.sector,
+        processId: pid,
+        version: 1,
+        status: "running",
+        mode: "live",
+        trigger: "manual",
+        input: {},
+      });
+
+      const ids = await Promise.all(
+        Array.from({ length: 4 }, () => d.motor.launch(launchInput(w, pid)).then(okId)),
+      );
+      await until(
+        async () =>
+          (await Promise.all(ids.map((id) => runOf(w.db, id)))).every((r) => r.status === "succeeded"),
+        90_000,
+      );
+
+      expect(peak).toBe(1);
+      expect(checkedCrossExecutor).toBe(true);
+      expect(secondBusyOutcomes).toEqual(["busy"]);
+      expect(secondExecutorCalls).toBe(0);
+      const [run5Pending] = await w.db
+        .select()
+        .from(processRunSteps)
+        .where(eq(processRunSteps.runId, run5Id));
+      expect(run5Pending?.status).toBe("pending");
+
+      // Once DBOS finishes its runs, the second independent executor admits and completes cleanly.
+      const secondDeps = { db: secondOpened.db, now: () => new Date() } as unknown as AppDeps;
+      const secondCfg = {
+        budget,
+        stepsPerSector: MAX_SECTOR_CONCURRENCY,
+        executors: {
+          code: {
+            async run() {
+              secondExecutorCalls++;
+              return { output: { executor: 2 } };
+            },
+          },
+        },
+      } as never;
+      expect(await stepExecute(secondDeps, secondCfg, run5Id, "work", 1)).toBe("done");
+      expect(secondExecutorCalls).toBe(1);
+      const [run5Done] = await w.db.select().from(processRunSteps).where(eq(processRunSteps.runId, run5Id));
+      expect(run5Done?.status).toBe("succeeded");
+    } finally {
+      await stopDurable(d);
+      await secondOpened?.close();
     }
   }, 120_000);
 });
