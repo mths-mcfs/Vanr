@@ -3,14 +3,15 @@ import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import { DESK_PLATFORMS } from "@vanr/contract";
 import * as UI from "@vanr/ui";
-import { Copy, Headset, KeyRound, type LucideIcon, Pause, Play, Plug, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
-import { AppLink, useRouteParams } from "../../app/navigation.tsx";
-import { useErrorMessage } from "../../app/screens.tsx";
+import { ChevronLeft, ChevronRight, Copy, Ellipsis } from "lucide-react";
+import { type ReactNode, useState } from "react";
+import { z } from "zod";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
+import { ScreenError, ScreenLoading, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { DeskRuntimeDialog } from "./DeskRuntimeDialog.tsx";
+import { DeskRuntimeDialog, RUNTIME_PARTS, type RuntimePart } from "./DeskRuntimeDialog.tsx";
+import { DEFAULT_DEBOUNCE_MS, DESK_TOOLS, formOf } from "./deskRuntime.ts";
 import { PlatformIcon, PROVIDERS_BY_PLATFORM } from "./PlatformIcon.tsx";
-import { UnboundBanner } from "./SectorBinding.tsx";
 
 const SECRET_OPT = { gcTime: 0 } as const;
 const MIN_SECRET_LEN = 16;
@@ -33,34 +34,18 @@ const REF_KEY: Partial<
 };
 type SecretBanner = { label: string; url: string; secret: string; verifyToken: string | null };
 
-function Btn({
-  label,
-  icon,
-  onClick,
-  variant = "secondary",
-  loading,
-  ariaLabel,
-}: {
-  label: string;
-  icon?: LucideIcon;
-  onClick: () => void;
-  variant?: UI.ButtonVariant;
-  loading?: boolean;
-  ariaLabel?: string;
-}) {
-  return (
-    <UI.Button
-      size="sm"
-      variant={variant}
-      icon={icon && <UI.Icon icon={icon} size="sm" />}
-      loading={loading}
-      aria-label={ariaLabel}
-      onClick={onClick}
-    >
-      {label}
-    </UI.Button>
-  );
-}
+/**
+ * The sub-view open over the list, by address: `?bridge=<id>&view=<part>` opens one part of a bridge (or its
+ * connection), `?connect=new` starts connecting a bridge and `?connect=<platform>` asks for that platform's details.
+ */
+const Search = z.object({
+  bridge: z.string().optional(),
+  view: z.enum([...RUNTIME_PARTS, "connection"]).optional(),
+  connect: z.enum(["new", ...DESK_PLATFORMS]).optional(),
+});
+type Search = z.infer<typeof Search>;
+const NO_SEARCH: Search = {};
+type View = NonNullable<Search["view"]>;
 
 function bridgeFieldErrorKey(
   err: unknown,
@@ -108,20 +93,56 @@ function TextField({
   );
 }
 
+/** A sentence under a group. */
+function Note({ tone, children }: { tone?: "warn" | "bad"; children: ReactNode }) {
+  return (
+    <p className="bridges-note" data-tone={tone}>
+      {children}
+    </p>
+  );
+}
+
+/** A value to read whole and copy: a webhook address or a secret shown once. */
+function CopyRow({ label, value, onCopy }: { label: string; value: string; onCopy: () => void }) {
+  const t = useMessages("desk");
+  return (
+    <div className="bridges-copy">
+      <span className="bridges-copy__label">{label}</span>
+      <code className="bridges-code">{value}</code>
+      <UI.Button
+        size="sm"
+        variant="quiet"
+        icon={<UI.Icon icon={Copy} size="sm" />}
+        aria-label={t("bridges.copyValue", { label })}
+        onClick={onCopy}
+      />
+    </div>
+  );
+}
+
+/** The bridge's state in plain words, for the sentence under its name. */
+function stateKey(b: T.DeskBridge, sector: T.Sector | undefined) {
+  if (!b.enabled) return "bridges.state.off" as const;
+  if (!b.sectorId)
+    return b.autoReplyEnabled
+      ? ("bridges.state.waitsForSector" as const)
+      : ("bridges.state.unbound" as const);
+  if (!b.autoReplyEnabled) return "bridges.state.byHand" as const;
+  if (sector?.status === "paused") return "bridges.state.sectorPaused" as const;
+  return "bridges.state.answering" as const;
+}
+
 export function BridgesSection() {
   const t = useMessages("desk");
   const common = useMessages("common");
   const describe = useErrorMessage("desk");
   const toast = UI.useToast();
+  const go = useGo();
   const { workspaceId } = useRouteParams("settings");
+  const search = useSearch(Search, NO_SEARCH);
 
   const bridgesQuery = useApiQuery("listDeskBridges", { workspaceId });
-  const sectors = useApiQuery("listSectors", { workspaceId }).data ?? [];
-  const [dialog, setDialog] = useState<{ open: boolean; bridge: T.DeskBridge | null }>({
-    open: false,
-    bridge: null,
-  });
-  const [runtimeFor, setRuntimeFor] = useState<T.DeskBridge | null>(null);
+  const sectors = useApiQuery("listSectors", { workspaceId, query: {} }).data ?? [];
   const [confirm, setConfirm] = useState<{ kind: "rotate" | "revoke"; bridge: T.DeskBridge } | null>(null);
   const [secrets, setSecrets] = useState<SecretBanner | null>(null);
   const [tests, setTests] = useState<Record<string, T.DeskBridgeTestResult>>({});
@@ -131,6 +152,10 @@ export function BridgesSection() {
   const testBridge = useApiMutation("testDeskBridge");
   const rotateSecret = useApiMutation("rotateDeskBridgeSecret", { invalidates: inv, ...SECRET_OPT });
   const deleteBridge = useApiMutation("deleteDeskBridge", { invalidates: inv });
+  const open = (next: Search) => void go("settings", { workspaceId, section: "bridges" }, { search: next });
+  const close = () => open({});
+  /** Back from a part of a bridge to the bridge itself. */
+  const closePart = () => open(search.bridge !== undefined ? { bridge: search.bridge } : {});
   const failToast = (err: unknown) => {
     const key = bridgeFieldErrorKey(err);
     toast.push({ tone: "danger", title: key ? t(key) : describe(err) });
@@ -149,15 +174,29 @@ export function BridgesSection() {
       setTests((p) => ({ ...p, [b.id]: r }));
       toast.push({ tone: r.ok ? "success" : "danger", title: r.ok ? t("bridges.testOk") : r.message });
     }, failToast);
-  const onToggle = (b: T.DeskBridge) => {
-    const enabled = !b.enabled;
+  const onToggle = (b: T.DeskBridge, enabled: boolean) =>
     void updateBridge
       .mutateAsync({ workspaceId, bridgeId: b.id, body: { enabled } })
       .then(
         () => toast.push({ tone: "success", title: t(enabled ? "bridges.resumed" : "bridges.paused") }),
         failToast,
       );
-  };
+  const onAutoReply = (b: T.DeskBridge, autoReplyEnabled: boolean) =>
+    void updateBridge.mutateAsync({ workspaceId, bridgeId: b.id, body: { autoReplyEnabled } }).then(
+      () =>
+        toast.push({
+          tone: "success",
+          title: t(autoReplyEnabled ? "bridges.autoReply.turnedOn" : "bridges.autoReply.turnedOff"),
+        }),
+      failToast,
+    );
+  const showSecrets = (r: T.DeskBridgeSecretRotated) =>
+    setSecrets({
+      label: r.bridge.label,
+      url: r.tokenizedWebhookUrl ?? r.bridge.webhookUrl,
+      secret: r.webhookSecret,
+      verifyToken: r.verifyToken,
+    });
   const onConfirm = () => {
     if (!confirm) return;
     const doneErr = (err: unknown) => {
@@ -167,177 +206,286 @@ export function BridgesSection() {
     if (confirm.kind === "rotate") {
       void rotateSecret.mutateAsync({ workspaceId, bridgeId: confirm.bridge.id, body: {} }).then((r) => {
         setConfirm(null);
-        setSecrets({
-          label: r.bridge.label,
-          url: r.tokenizedWebhookUrl ?? r.bridge.webhookUrl,
-          secret: r.webhookSecret,
-          verifyToken: r.verifyToken,
-        });
+        showSecrets(r);
       }, doneErr);
     } else {
       void deleteBridge.mutateAsync({ workspaceId, bridgeId: confirm.bridge.id }).then(() => {
         setConfirm(null);
+        close();
         toast.push({ tone: "success", title: t("bridges.revoked") });
       }, doneErr);
     }
   };
-  const secretRows = secrets
-    ? [
-        [t("bridges.webhookUrl"), secrets.url],
-        ...(secrets.secret ? [[t("bridges.secretBanner.secret"), secrets.secret]] : []),
-        ...(secrets.verifyToken ? [[t("bridges.secretBanner.verifyToken"), secrets.verifyToken]] : []),
-      ]
-    : [];
   const metaRotateBridge =
     confirm?.kind === "rotate" && isMetaProvider(confirm.bridge.provider) ? confirm.bridge : null;
   const standardConfirm = metaRotateBridge === null ? confirm : null;
 
-  return (
-    <div className="bridges">
-      <div className="desk-row desk-wrap desk-between">
-        <p className="page__muted">{t("bridges.lead")}</p>
-        <Btn
-          variant="primary"
-          icon={Plus}
-          label={t("bridges.add")}
-          onClick={() => setDialog({ open: true, bridge: null })}
-        />
-      </div>
-      {secrets && (
-        <UI.Callout
-          tone="warning"
-          title={`${t("bridges.secretBanner.title")} · ${secrets.label}`}
-          actions={<Btn label={t("bridges.secretBanner.dismiss")} onClick={() => setSecrets(null)} />}
-        >
-          <p>{t("bridges.secretBanner.body")}</p>
-          <div className="desk-grid">
-            {secretRows.map(([lbl, val]) => (
-              <div key={lbl} className="desk-row desk-wrap desk-between">
-                <span>
-                  {lbl}: <code className="bridges__code">{val}</code>
-                </span>
-                <Btn icon={Copy} label={t("bridges.copy")} onClick={() => void copy(val ?? "")} />
-              </div>
-            ))}
-          </div>
-        </UI.Callout>
-      )}
-      {bridgesQuery.isPending ? (
-        <div className="page__loading" aria-busy="true">
-          <UI.Skeleton shape="block" />
-          <UI.Skeleton />
-        </div>
-      ) : bridgesQuery.isError ? (
-        <UI.ErrorState
-          title={t("bridges.failed")}
-          description={describe(bridgesQuery.error)}
-          action={<UI.Button onClick={() => void bridgesQuery.refetch()}>{common("action.retry")}</UI.Button>}
-        />
-      ) : bridgesQuery.data.length === 0 ? (
-        <UI.EmptyState title={t("bridges.empty.title")} description={t("bridges.empty.body")} />
-      ) : (
-        <ul className="desk-list bridges__list" aria-label={t("bridges.listLabel")}>
-          {bridgesQuery.data.map((b) => {
-            const sectorName = b.sectorId ? (sectors.find((s) => s.id === b.sectorId)?.name ?? null) : null;
-            const res = tests[b.id];
-            const state = b.enabled ? "active" : "paused";
+  const bridges = bridgesQuery.data ?? [];
+  const opened = search.bridge !== undefined ? bridges.find((b) => b.id === search.bridge) : undefined;
+  const link = (b: T.DeskBridge, view: View) => (
+    <AppLink route="settings" params={{ workspaceId, section: "bridges" }} search={{ bridge: b.id, view }} />
+  );
+
+  let body: ReactNode;
+  if (bridgesQuery.isPending) body = <ScreenLoading />;
+  else if (bridgesQuery.isError)
+    body = (
+      <ScreenError
+        title={t("bridges.failed")}
+        error={bridgesQuery.error}
+        namespace="desk"
+        onRetry={() => void bridgesQuery.refetch()}
+      />
+    );
+  else if (bridges.length === 0)
+    body = (
+      <UI.EmptyState
+        title={t("bridges.empty.title")}
+        description={t("bridges.empty.body")}
+        action={
+          <UI.Button variant="primary" onClick={() => open({ connect: "new" })}>
+            {t("bridges.add")}
+          </UI.Button>
+        }
+      />
+    );
+  else if (opened === undefined)
+    body = (
+      <section aria-label={t("bridges.listLabel")}>
+        <UI.Group>
+          {bridges.map((b) => {
+            const sector = b.sectorId ? sectors.find((s) => s.id === b.sectorId) : undefined;
             return (
-              <li key={b.id} className="bridges__row desk-grid" data-state={state}>
-                <div className="desk-row">
-                  <span className="desk-icon-box">
+              <UI.Row
+                key={b.id}
+                className="bridges-item"
+                leading={
+                  <UI.Tile size="sm" className="bridges-tile">
                     <PlatformIcon platform={b.platform} />
+                  </UI.Tile>
+                }
+                title={
+                  <AppLink
+                    className="bridges-open"
+                    route="settings"
+                    params={{ workspaceId, section: "bridges" }}
+                    search={{ bridge: b.id }}
+                  >
+                    <span className="bridges-open__name">{b.label}</span>
+                    <span className="bridges-open__state">{t(stateKey(b, sector))}</span>
+                  </AppLink>
+                }
+                trailing={
+                  <span className="bridges-item__end">
+                    <UI.Switch
+                      label={
+                        <span className="vr-visually-hidden">{t("bridges.onFor", { label: b.label })}</span>
+                      }
+                      checked={b.enabled}
+                      disabled={updateBridge.isPending && updateBridge.variables?.bridgeId === b.id}
+                      onCheckedChange={(on) => onToggle(b, on)}
+                    />
+                    <UI.Icon icon={ChevronRight} className="bridges-item__chevron" />
                   </span>
-                  <div className="desk-grow">
-                    <span className="desk-strong">{b.label}</span>
-                    <div className="desk-row desk-wrap desk-sm desk-muted">
-                      <span className="desk-tone desk-strong" data-tone={b.enabled ? "ok" : "warn"}>
-                        {t(`bridges.state.${state}`)}
-                      </span>
-                      <span>· {t(`provider.${b.provider}`)}</span>
-                      <span>
-                        · {t(b.autoReplyEnabled ? "bridges.autoReply.on" : "bridges.autoReply.off")}
-                      </span>
-                      {b.sectorId && (
-                        <span>
-                          · {t("bridges.sector", { name: sectorName ?? t("bridges.sectorUnknown") })}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-                {b.sectorId == null && <UnboundBanner />}
-                {b.webhookUrl && b.provider !== "email_imap" && (
-                  <div className="desk-row desk-wrap desk-sm desk-muted">
-                    <span>{t("bridges.webhookUrl")}:</span>
-                    <code className="bridges__code">{b.webhookUrl}</code>
-                    <Btn
-                      variant="ghost"
-                      icon={Copy}
-                      label={t("bridges.copy")}
-                      ariaLabel={`${t("bridges.copy")} ${b.label}`}
-                      onClick={() => void copy(b.webhookUrl)}
-                    />
-                  </div>
-                )}
-                {res && (
-                  <p className="desk-tone desk-sm" data-tone={res.ok ? "ok" : "bad"}>
-                    {res.message}
-                  </p>
-                )}
-                <div className="desk-row desk-wrap">
-                  <Btn
-                    icon={Plug}
-                    label={t("bridges.test")}
-                    loading={testBridge.isPending && testBridge.variables?.bridgeId === b.id}
-                    onClick={() => onTest(b)}
-                  />
-                  <Btn label={t("bridges.edit")} onClick={() => setDialog({ open: true, bridge: b })} />
-                  <Btn
-                    icon={Headset}
-                    label={t("bridges.deskRuntime")}
-                    ariaLabel={t("bridges.deskRuntimeFor", { label: b.label })}
-                    onClick={() => setRuntimeFor(b)}
-                  />
-                  {b.provider !== "email_imap" && (
-                    <Btn
-                      icon={KeyRound}
-                      label={t("bridges.rotate")}
-                      onClick={() => setConfirm({ kind: "rotate", bridge: b })}
-                    />
-                  )}
-                  <Btn
-                    icon={b.enabled ? Pause : Play}
-                    label={t(b.enabled ? "bridges.pause" : "bridges.resume")}
-                    loading={updateBridge.isPending && updateBridge.variables?.bridgeId === b.id}
-                    onClick={() => onToggle(b)}
-                  />
-                  <Btn
-                    variant="ghost"
-                    icon={Trash2}
-                    label={t("bridges.revoke")}
-                    onClick={() => setConfirm({ kind: "revoke", bridge: b })}
-                  />
-                </div>
-              </li>
+                }
+              />
             );
           })}
-        </ul>
+          <UI.GroupActions>
+            <UI.Button variant="primary" size="sm" onClick={() => open({ connect: "new" })}>
+              {t("bridges.add")}
+            </UI.Button>
+          </UI.GroupActions>
+        </UI.Group>
+      </section>
+    );
+  else
+    body = (
+      <>
+        <AppLink className="bridges-back" route="settings" params={{ workspaceId, section: "bridges" }}>
+          <UI.Icon icon={ChevronLeft} size="sm" />
+          {t("bridges.back")}
+        </AppLink>
+        {[opened].map((b) => {
+          const sector = b.sectorId ? sectors.find((s) => s.id === b.sectorId) : undefined;
+          const form = formOf(b);
+          const tools = DESK_TOOLS.filter((tool) => tool === "handoff_human" || form.tools.includes(tool));
+          const res = tests[b.id];
+          const busy = updateBridge.isPending && updateBridge.variables?.bridgeId === b.id;
+          const hasWebhook = b.webhookUrl !== "" && b.provider !== "email_imap";
+          return (
+            <UI.Group key={b.id} role="group" aria-label={b.label}>
+              <UI.IdentityRow
+                tile={
+                  <UI.Tile className="bridges-tile">
+                    <PlatformIcon platform={b.platform} />
+                  </UI.Tile>
+                }
+                name={b.label}
+                nameAs="h3"
+                description={t(stateKey(b, sector))}
+                trailing={
+                  <UI.Switch
+                    label={t("bridges.on")}
+                    labelPosition="start"
+                    checked={b.enabled}
+                    disabled={busy}
+                    onCheckedChange={(on) => onToggle(b, on)}
+                  />
+                }
+              />
+              <UI.SwitchRow
+                title={t("bridges.autoReply.label")}
+                detail={b.sectorId ? undefined : t("bridges.autoReply.needsSector")}
+                checked={b.autoReplyEnabled}
+                disabled={busy}
+                onCheckedChange={(on) => onAutoReply(b, on)}
+              />
+              <UI.Row
+                kind="property"
+                title={t("bridges.row.speaks")}
+                value={form.persona.name || t("bridges.speaks.agent")}
+                link={link(b, "speaks")}
+              />
+              <UI.Row
+                kind="property"
+                title={t("bridges.row.sector")}
+                value={b.sectorId ? (sector?.name ?? t("bridges.sectorUnknown")) : t("bridges.sector.none")}
+                link={link(b, "sector")}
+              />
+              <UI.Row
+                kind="property"
+                title={t("bridges.row.may")}
+                value={t("bridges.may.count", { count: tools.length })}
+                link={link(b, "may")}
+              />
+              <UI.Row
+                kind="property"
+                title={t("bridges.row.limits")}
+                value={t("bridges.limits.wait", {
+                  value: t("deskRuntime.debounce.seconds", {
+                    n: (form.debounceMs ?? DEFAULT_DEBOUNCE_MS) / 1000,
+                  }),
+                })}
+                link={link(b, "limits")}
+              />
+              <UI.Row
+                kind="property"
+                title={t("bridges.row.connection")}
+                value={t(`provider.${b.provider}`)}
+                link={link(b, "connection")}
+              />
+              <UI.GroupActions className="bridges-actions">
+                {res && (
+                  <span className="bridges-tone bridges-actions__result" data-tone={res.ok ? "ok" : "bad"}>
+                    {res.message}
+                  </span>
+                )}
+                <UI.Button
+                  size="sm"
+                  variant="quiet"
+                  loading={testBridge.isPending && testBridge.variables?.bridgeId === b.id}
+                  onClick={() => onTest(b)}
+                >
+                  {t("bridges.test")}
+                </UI.Button>
+                <UI.Menu>
+                  <UI.MenuTrigger asChild>
+                    <UI.Button
+                      size="sm"
+                      variant="quiet"
+                      icon={<UI.Icon icon={Ellipsis} size="sm" />}
+                      aria-label={t("bridges.more", { label: b.label })}
+                    />
+                  </UI.MenuTrigger>
+                  <UI.MenuContent align="end">
+                    {hasWebhook && (
+                      <UI.MenuItem onSelect={() => void copy(b.webhookUrl)}>
+                        {t("bridges.copyWebhook")}
+                      </UI.MenuItem>
+                    )}
+                    {b.provider !== "email_imap" && (
+                      <UI.MenuItem onSelect={() => setConfirm({ kind: "rotate", bridge: b })}>
+                        {t("bridges.rotate")}
+                      </UI.MenuItem>
+                    )}
+                    <UI.MenuItem tone="danger" onSelect={() => setConfirm({ kind: "revoke", bridge: b })}>
+                      {t("bridges.revoke")}
+                    </UI.MenuItem>
+                  </UI.MenuContent>
+                </UI.Menu>
+              </UI.GroupActions>
+            </UI.Group>
+          );
+        })}
+      </>
+    );
+
+  return (
+    <div className="bridges">
+      {secrets && (
+        <>
+          <UI.Group label={t("bridges.secretBanner.title", { label: secrets.label })}>
+            <CopyRow
+              label={t("bridges.webhookUrl")}
+              value={secrets.url}
+              onCopy={() => void copy(secrets.url)}
+            />
+            {secrets.secret && (
+              <CopyRow
+                label={t("bridges.secretBanner.secret")}
+                value={secrets.secret}
+                onCopy={() => void copy(secrets.secret)}
+              />
+            )}
+            {secrets.verifyToken && (
+              <CopyRow
+                label={t("bridges.secretBanner.verifyToken")}
+                value={secrets.verifyToken}
+                onCopy={() => void copy(secrets.verifyToken ?? "")}
+              />
+            )}
+            <UI.GroupActions>
+              <UI.Button size="sm" variant="quiet" onClick={() => setSecrets(null)}>
+                {t("bridges.secretBanner.dismiss")}
+              </UI.Button>
+            </UI.GroupActions>
+          </UI.Group>
+          <Note tone="warn">{t("bridges.secretBanner.body")}</Note>
+        </>
       )}
-      {dialog.open && (
+      {body}
+      {search.connect !== undefined && (
         <BridgeDialog
-          key={dialog.bridge?.id ?? "new"}
+          key={`new-${search.connect}`}
           workspaceId={workspaceId}
-          bridge={dialog.bridge}
-          onClose={() => setDialog({ open: false, bridge: null })}
+          bridge={null}
+          platform={search.connect === "new" ? null : search.connect}
+          onPlatform={(platform) => open({ connect: platform ?? "new" })}
+          onClose={close}
           onSecrets={setSecrets}
+          onCopy={(v) => void copy(v)}
         />
       )}
-      {runtimeFor && (
-        <DeskRuntimeDialog
-          key={runtimeFor.id}
+      {opened && search.view === "connection" && (
+        <BridgeDialog
+          key={opened.id}
           workspaceId={workspaceId}
-          bridge={runtimeFor}
-          onClose={() => setRuntimeFor(null)}
+          bridge={opened}
+          platform={opened.platform}
+          onPlatform={() => undefined}
+          onClose={closePart}
+          onSecrets={setSecrets}
+          onCopy={(v) => void copy(v)}
+        />
+      )}
+      {opened && search.view !== undefined && search.view !== "connection" && (
+        <DeskRuntimeDialog
+          key={`${opened.id}-${search.view}`}
+          workspaceId={workspaceId}
+          bridge={opened}
+          part={search.view as RuntimePart}
+          onClose={closePart}
         />
       )}
       {metaRotateBridge && (
@@ -346,16 +494,13 @@ export function BridgesSection() {
           bridge={metaRotateBridge}
           busy={rotateSecret.isPending}
           onClose={() => setConfirm(null)}
-          onSubmit={(body) => {
-            void rotateSecret.mutateAsync({ workspaceId, bridgeId: metaRotateBridge.id, body }).then((r) => {
-              setConfirm(null);
-              setSecrets({
-                label: r.bridge.label,
-                url: r.tokenizedWebhookUrl ?? r.bridge.webhookUrl,
-                secret: r.webhookSecret,
-                verifyToken: r.verifyToken,
-              });
-            }, failToast);
+          onSubmit={(rotateBody) => {
+            void rotateSecret
+              .mutateAsync({ workspaceId, bridgeId: metaRotateBridge.id, body: rotateBody })
+              .then((r) => {
+                setConfirm(null);
+                showSecrets(r);
+              }, failToast);
           }}
         />
       )}
@@ -417,13 +562,12 @@ function RotateMetaDialog({
       }}
     >
       <UI.DialogContent
-        size="sm"
         title={t("bridges.rotateConfirm.title", { label: bridge.label })}
         description={t("bridges.rotateMeta.body")}
         closeLabel={common("action.close")}
         footer={
           <>
-            <UI.Button variant="secondary" disabled={busy} onClick={onClose}>
+            <UI.Button variant="quiet" disabled={busy} onClick={onClose}>
               {common("action.cancel")}
             </UI.Button>
             <UI.Button variant="primary" loading={busy} disabled={!canRotate} onClick={submit}>
@@ -433,53 +577,67 @@ function RotateMetaDialog({
         }
       >
         <form
-          className="desk-grid"
+          className="bridges-dialog"
           onSubmit={(e) => {
             e.preventDefault();
             submit();
           }}
         >
-          <TextField
-            type="password"
-            label={t("bridges.rotateMeta.secret")}
-            placeholder={t("bridges.dialog.webhookSecretKeep")}
-            hint={t("bridges.rotateMeta.secretHint")}
-            error={secretTooShort ? t("bridges.dialog.secretMinLength") : undefined}
-            value={webhookSecret}
-            onChange={setWebhookSecret}
-          />
-          <TextField
-            type="password"
-            label={t("bridges.dialog.verifyToken")}
-            hint={t("bridges.dialog.verifyTokenHint")}
-            error={verifyTooShort ? t("bridges.dialog.secretMinLength") : undefined}
-            value={verifyToken}
-            onChange={setVerifyToken}
-          />
+          <UI.Group className="bridges-fields">
+            <TextField
+              type="password"
+              label={t("bridges.rotateMeta.secret")}
+              placeholder={t("bridges.dialog.webhookSecretKeep")}
+              hint={t("bridges.rotateMeta.secretHint")}
+              error={secretTooShort ? t("bridges.dialog.secretMinLength") : undefined}
+              value={webhookSecret}
+              onChange={setWebhookSecret}
+            />
+            <TextField
+              type="password"
+              label={t("bridges.dialog.verifyToken")}
+              hint={t("bridges.dialog.verifyTokenHint")}
+              error={verifyTooShort ? t("bridges.dialog.secretMinLength") : undefined}
+              value={verifyToken}
+              onChange={setVerifyToken}
+            />
+          </UI.Group>
         </form>
       </UI.DialogContent>
     </UI.Dialog>
   );
 }
 
+/**
+ * Connecting a bridge, and its connection once connected. Connecting starts with the platform, one row each; the
+ * platform's details follow. The connection of a bridge keeps its platform and provider.
+ */
 function BridgeDialog({
   workspaceId,
   bridge,
+  platform,
+  onPlatform,
   onClose,
   onSecrets,
+  onCopy,
 }: {
   workspaceId: string;
   bridge: T.DeskBridge | null;
+  /** The platform being connected; null while it is being chosen. */
+  platform: T.DeskPlatform | null;
+  onPlatform: (platform: T.DeskPlatform | null) => void;
   onClose: () => void;
   onSecrets: (b: SecretBanner) => void;
+  onCopy: (value: string) => void;
 }) {
   const t = useMessages("desk");
   const common = useMessages("common");
   const describe = useErrorMessage("desk");
   const toast = UI.useToast();
   const [f, setF] = useState({
-    platform: (bridge?.platform ?? "whatsapp") as T.DeskPlatform,
-    provider: (bridge?.provider ?? "uazapi") as T.DeskProvider,
+    provider: (bridge?.provider ??
+      PROVIDERS_BY_PLATFORM[platform ?? "whatsapp"][0] ??
+      "uazapi") as T.DeskProvider,
     label: bridge?.label ?? "",
     baseUrl: bridge?.baseUrl ?? "",
     accountRef: bridge?.accountRef ?? "",
@@ -490,10 +648,9 @@ function BridgeDialog({
     verifyToken: "",
     mailConnectionId: bridge?.mailConnectionId ?? "",
     allowlist: (bridge?.allowlist ?? []).join("\n"),
-    autoReplyEnabled: bridge?.autoReplyEnabled ?? false,
   });
   const set = (patch: Partial<typeof f>) => setF((cur) => ({ ...cur, ...patch }));
-  const mailQuery = useApiQuery("listMailAccounts", { workspaceId }, { enabled: f.platform === "email" });
+  const mailQuery = useApiQuery("listMailAccounts", { workspaceId }, { enabled: platform === "email" });
   const activeImap = (mailQuery.data ?? []).filter((a) => a.via === "imap" && a.status === "active");
   const inv = () => [{ method: "listDeskBridges" as const, args: { workspaceId } }];
   const createMut = useApiMutation("createDeskBridge", { invalidates: inv, ...SECRET_OPT });
@@ -540,6 +697,7 @@ function BridgeDialog({
   const verifyTokenOk = !isMeta || !verifyTokenTooShort;
 
   const canSubmit =
+    platform !== null &&
     f.label.trim() !== "" &&
     hasValidImap &&
     (!needsBaseUrl || f.baseUrl.trim() !== "") &&
@@ -550,14 +708,13 @@ function BridgeDialog({
     verifyTokenOk;
 
   const submit = () => {
-    if (!canSubmit || busy) return;
+    if (!canSubmit || busy || platform === null) return;
     const shared: T.UpdateDeskBridgeInput = {
       label: f.label.trim(),
       allowlist: f.allowlist
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter(Boolean),
-      autoReplyEnabled: f.autoReplyEnabled,
       ...(f.provider === "email_imap" && (bridge === null || mailChanged)
         ? { mailConnectionId: f.mailConnectionId || null }
         : {}),
@@ -584,7 +741,7 @@ function BridgeDialog({
     if (bridge === null) {
       const body: T.CreateDeskBridgeInput = {
         ...shared,
-        platform: f.platform,
+        platform,
         provider: f.provider,
         label: f.label.trim(),
         clientToken: f.provider === "zapi" && f.clientToken.trim() ? f.clientToken.trim() : undefined,
@@ -617,6 +774,12 @@ function BridgeDialog({
     }
   };
 
+  const tile = (p: T.DeskPlatform) => (
+    <UI.Tile size="sm" className="bridges-tile">
+      <PlatformIcon platform={p} />
+    </UI.Tile>
+  );
+
   return (
     <UI.Dialog
       open
@@ -625,40 +788,74 @@ function BridgeDialog({
       }}
     >
       <UI.DialogContent
-        title={bridge ? t("bridges.dialog.editTitle", { label: bridge.label }) : t("bridges.add")}
+        title={bridge ? t("bridges.row.connection") : t("bridges.add")}
+        description={bridge ? bridge.label : undefined}
         closeLabel={common("action.close")}
         footer={
-          <>
-            <UI.Button variant="secondary" disabled={busy} onClick={onClose}>
-              {common("action.cancel")}
-            </UI.Button>
-            <UI.Button variant="primary" loading={busy} disabled={!canSubmit} onClick={submit}>
-              {t(bridge ? "bridges.dialog.save" : "bridges.dialog.create")}
-            </UI.Button>
-          </>
+          platform === null ? undefined : (
+            <>
+              <UI.Button variant="quiet" disabled={busy} onClick={onClose}>
+                {common("action.cancel")}
+              </UI.Button>
+              <UI.Button variant="primary" loading={busy} disabled={!canSubmit} onClick={submit}>
+                {t(bridge ? "bridges.dialog.save" : "bridges.dialog.create")}
+              </UI.Button>
+            </>
+          )
         }
       >
-        <form
-          className="desk-grid"
-          onSubmit={(e) => {
-            e.preventDefault();
-            submit();
-          }}
-        >
-          {bridge === null && (
-            <UI.Field label={t("context.platform")}>
-              <div className="desk-seg" role="tablist" aria-label={t("context.platform")}>
-                {DESK_PLATFORMS.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    role="tab"
-                    className="desk-seg__item"
-                    aria-selected={f.platform === p}
-                    onClick={() =>
+        {platform === null ? (
+          <UI.Group label={t("bridges.dialog.platform")}>
+            {DESK_PLATFORMS.map((p) => (
+              <UI.Row
+                key={p}
+                title={t(`platform.${p}`)}
+                leading={tile(p)}
+                trailing="chevron"
+                onClick={() => onPlatform(p)}
+              />
+            ))}
+          </UI.Group>
+        ) : (
+          <form
+            className="bridges-dialog"
+            onSubmit={(e) => {
+              e.preventDefault();
+              submit();
+            }}
+          >
+            {bridge === null ? (
+              <UI.Group>
+                <UI.Row
+                  kind="property"
+                  title={t("bridges.dialog.platform")}
+                  leading={tile(platform)}
+                  value={t(`platform.${platform}`)}
+                  trailing="chevron"
+                  onClick={() => onPlatform(null)}
+                />
+              </UI.Group>
+            ) : (
+              bridge.webhookUrl !== "" &&
+              bridge.provider !== "email_imap" && (
+                <UI.Group>
+                  <CopyRow
+                    label={t("bridges.webhookUrl")}
+                    value={bridge.webhookUrl}
+                    onCopy={() => onCopy(bridge.webhookUrl)}
+                  />
+                </UI.Group>
+              )
+            )}
+            {destChanged && <Note tone="warn">{t("bridges.dialog.destChangeNotice")}</Note>}
+            <UI.Group className="bridges-fields">
+              {bridge === null && platform === "whatsapp" && (
+                <UI.Field label={t("bridges.dialog.provider")}>
+                  <UI.Select
+                    value={f.provider}
+                    onValueChange={(v) =>
                       set({
-                        platform: p,
-                        provider: PROVIDERS_BY_PLATFORM[p][0] ?? "uazapi",
+                        provider: v as T.DeskProvider,
                         baseUrl: "",
                         accountRef: "",
                         clientToken: "",
@@ -667,173 +864,152 @@ function BridgeDialog({
                       })
                     }
                   >
-                    <PlatformIcon platform={p} />
-                    <span>{t(`platform.${p}`)}</span>
-                  </button>
-                ))}
-              </div>
-            </UI.Field>
-          )}
-          {bridge === null && f.platform === "whatsapp" && (
-            <UI.Field label={t("bridges.dialog.provider")}>
-              <UI.Select
-                value={f.provider}
-                onValueChange={(v) =>
-                  set({
-                    provider: v as T.DeskProvider,
-                    baseUrl: "",
-                    accountRef: "",
-                    clientToken: "",
-                    webhookSecret: "",
-                    verifyToken: "",
-                  })
-                }
-              >
-                {PROVIDERS_BY_PLATFORM.whatsapp.map((p) => (
-                  <UI.SelectItem key={p} value={p}>
-                    {t(`provider.${p}`)}
-                  </UI.SelectItem>
-                ))}
-              </UI.Select>
-            </UI.Field>
-          )}
-          <TextField
-            label={t("bridges.dialog.label")}
-            value={f.label}
-            placeholder={t("bridges.dialog.labelPlaceholder")}
-            required
-            onChange={(v) => set({ label: v })}
-          />
-          {f.provider === "email_imap" ? (
-            activeImap.length > 0 ? (
-              <UI.Field
-                label={t("bridges.dialog.mailAccount")}
-                error={staleImap ? t("bridges.dialog.mailStale") : undefined}
-                required
-              >
-                <UI.Select
-                  value={hasValidImap ? f.mailConnectionId : ""}
-                  placeholder={t("bridges.dialog.mailAccountPlaceholder")}
-                  onValueChange={(v) => set({ mailConnectionId: v })}
-                >
-                  {activeImap.map((a) => (
-                    <UI.SelectItem key={a.id} value={a.id}>
-                      {a.label} · {a.address}
-                    </UI.SelectItem>
-                  ))}
-                </UI.Select>
-              </UI.Field>
-            ) : (
-              <UI.Callout tone="info">
-                <p>{t("bridges.dialog.mailNone")}</p>
-                <AppLink
-                  className="app-link"
-                  route="settings"
-                  params={{ workspaceId, section: "data-sources" }}
-                  onClick={onClose}
-                >
-                  {t("bridges.dialog.mailLink")}
-                </AppLink>
-              </UI.Callout>
-            )
-          ) : (
-            <>
-              {destChanged && <UI.Callout tone="warning">{t("bridges.dialog.destChangeNotice")}</UI.Callout>}
-              <TextField
-                type="url"
-                label={t(needsBaseUrl ? "bridges.dialog.baseUrl" : "bridges.dialog.baseUrlOptional")}
-                value={f.baseUrl}
-                placeholder={t("bridges.dialog.baseUrlPlaceholder")}
-                required={needsBaseUrl}
-                onChange={(v) => set({ baseUrl: v })}
-              />
-              {refKey && (
-                <TextField
-                  label={t(refKey)}
-                  value={f.accountRef}
-                  required
-                  onChange={(v) => set({ accountRef: v })}
-                />
+                    {PROVIDERS_BY_PLATFORM.whatsapp.map((p) => (
+                      <UI.SelectItem key={p} value={p}>
+                        {t(`provider.${p}`)}
+                      </UI.SelectItem>
+                    ))}
+                  </UI.Select>
+                </UI.Field>
               )}
               <TextField
-                type="password"
-                label={t("bridges.dialog.apiToken")}
-                value={f.apiToken}
-                placeholder={
-                  bridge
-                    ? t(destChanged ? "bridges.dialog.apiTokenRequired" : "bridges.dialog.apiTokenKeep")
-                    : undefined
-                }
-                hint={destChanged ? t("bridges.dialog.apiTokenDestHint") : undefined}
-                required={apiTokenRequired}
-                onChange={(v) => set({ apiToken: v })}
+                label={t("bridges.dialog.label")}
+                value={f.label}
+                placeholder={t("bridges.dialog.labelPlaceholder")}
+                required
+                onChange={(v) => set({ label: v })}
               />
-              {isMeta && (
+              {f.provider === "email_imap" ? (
+                activeImap.length > 0 ? (
+                  <UI.Field
+                    label={t("bridges.dialog.mailAccount")}
+                    error={staleImap ? t("bridges.dialog.mailStale") : undefined}
+                    required
+                  >
+                    <UI.Select
+                      value={hasValidImap ? f.mailConnectionId : ""}
+                      placeholder={t("bridges.dialog.mailAccountPlaceholder")}
+                      onValueChange={(v) => set({ mailConnectionId: v })}
+                    >
+                      {activeImap.map((a) => (
+                        <UI.SelectItem key={a.id} value={a.id}>
+                          {a.label} · {a.address}
+                        </UI.SelectItem>
+                      ))}
+                    </UI.Select>
+                  </UI.Field>
+                ) : (
+                  <div className="bridges-field">
+                    <p className="bridges-field__text">{t("bridges.dialog.mailNone")}</p>
+                    <AppLink
+                      className="app-link"
+                      route="settings"
+                      params={{ workspaceId, section: "data-sources" }}
+                      onClick={onClose}
+                    >
+                      {t("bridges.dialog.mailLink")}
+                    </AppLink>
+                  </div>
+                )
+              ) : (
                 <>
                   <TextField
+                    type="url"
+                    label={t(needsBaseUrl ? "bridges.dialog.baseUrl" : "bridges.dialog.baseUrlOptional")}
+                    value={f.baseUrl}
+                    placeholder={t("bridges.dialog.baseUrlPlaceholder")}
+                    required={needsBaseUrl}
+                    onChange={(v) => set({ baseUrl: v })}
+                  />
+                  {refKey && (
+                    <TextField
+                      label={t(refKey)}
+                      value={f.accountRef}
+                      required
+                      onChange={(v) => set({ accountRef: v })}
+                    />
+                  )}
+                  <TextField
                     type="password"
-                    label={t("bridges.dialog.webhookSecret")}
-                    value={f.webhookSecret}
+                    label={t("bridges.dialog.apiToken")}
+                    value={f.apiToken}
                     placeholder={
                       bridge
-                        ? t(
-                            destChanged
-                              ? "bridges.dialog.webhookSecretRequired"
-                              : "bridges.dialog.webhookSecretKeep",
-                          )
+                        ? t(destChanged ? "bridges.dialog.apiTokenRequired" : "bridges.dialog.apiTokenKeep")
                         : undefined
                     }
-                    hint={t("bridges.dialog.webhookSecretHint")}
-                    error={webhookSecretTooShort ? t("bridges.dialog.secretMinLength") : undefined}
-                    required={webhookSecretRequired}
-                    onChange={(v) => set({ webhookSecret: v })}
+                    hint={destChanged ? t("bridges.dialog.apiTokenDestHint") : undefined}
+                    required={apiTokenRequired}
+                    onChange={(v) => set({ apiToken: v })}
                   />
-                  <TextField
-                    type="password"
-                    label={t("bridges.dialog.verifyToken")}
-                    value={f.verifyToken}
-                    hint={t("bridges.dialog.verifyTokenHint")}
-                    error={verifyTokenTooShort ? t("bridges.dialog.secretMinLength") : undefined}
-                    onChange={(v) => set({ verifyToken: v })}
-                  />
-                </>
-              )}
-              {f.provider === "zapi" && (
-                <>
-                  <TextField
-                    type="password"
-                    label={t("bridges.dialog.clientToken")}
-                    value={f.clientToken}
-                    hint={zapiClientRequired ? t("bridges.dialog.clientTokenDestHint") : undefined}
-                    disabled={f.clearClientToken}
-                    onChange={(v) => set({ clientToken: v, clearClientToken: false })}
-                  />
-                  {bridge !== null && (
-                    <UI.Checkbox
-                      label={t("bridges.dialog.clientTokenClear")}
-                      checked={f.clearClientToken}
-                      onCheckedChange={(checked) =>
-                        set({
-                          clearClientToken: checked === true,
-                          ...(checked === true ? { clientToken: "" } : {}),
-                        })
-                      }
-                    />
+                  {isMeta && (
+                    <>
+                      <TextField
+                        type="password"
+                        label={t("bridges.dialog.webhookSecret")}
+                        value={f.webhookSecret}
+                        placeholder={
+                          bridge
+                            ? t(
+                                destChanged
+                                  ? "bridges.dialog.webhookSecretRequired"
+                                  : "bridges.dialog.webhookSecretKeep",
+                              )
+                            : undefined
+                        }
+                        hint={t("bridges.dialog.webhookSecretHint")}
+                        error={webhookSecretTooShort ? t("bridges.dialog.secretMinLength") : undefined}
+                        required={webhookSecretRequired}
+                        onChange={(v) => set({ webhookSecret: v })}
+                      />
+                      <TextField
+                        type="password"
+                        label={t("bridges.dialog.verifyToken")}
+                        value={f.verifyToken}
+                        hint={t("bridges.dialog.verifyTokenHint")}
+                        error={verifyTokenTooShort ? t("bridges.dialog.secretMinLength") : undefined}
+                        onChange={(v) => set({ verifyToken: v })}
+                      />
+                    </>
+                  )}
+                  {f.provider === "zapi" && (
+                    <>
+                      <TextField
+                        type="password"
+                        label={t("bridges.dialog.clientToken")}
+                        value={f.clientToken}
+                        hint={zapiClientRequired ? t("bridges.dialog.clientTokenDestHint") : undefined}
+                        disabled={f.clearClientToken}
+                        onChange={(v) => set({ clientToken: v, clearClientToken: false })}
+                      />
+                      {bridge !== null && (
+                        <div className="bridges-field">
+                          <UI.Checkbox
+                            label={t("bridges.dialog.clientTokenClear")}
+                            checked={f.clearClientToken}
+                            onCheckedChange={(checked) =>
+                              set({
+                                clearClientToken: checked === true,
+                                ...(checked === true ? { clientToken: "" } : {}),
+                              })
+                            }
+                          />
+                        </div>
+                      )}
+                    </>
                   )}
                 </>
               )}
-            </>
-          )}
-          <UI.Field label={t("bridges.dialog.allowlist")} hint={t("bridges.dialog.allowlistHint")}>
-            <UI.Textarea rows={3} value={f.allowlist} onChange={(e) => set({ allowlist: e.target.value })} />
-          </UI.Field>
-          <UI.Switch
-            label={t("bridges.dialog.autoReply")}
-            hint={t("bridges.dialog.autoReplyHint")}
-            checked={f.autoReplyEnabled}
-            onCheckedChange={(v) => set({ autoReplyEnabled: v })}
-          />
-        </form>
+              <UI.Field label={t("bridges.dialog.allowlist")} hint={t("bridges.dialog.allowlistHint")}>
+                <UI.Textarea
+                  rows={3}
+                  value={f.allowlist}
+                  onChange={(e) => set({ allowlist: e.target.value })}
+                />
+              </UI.Field>
+            </UI.Group>
+          </form>
+        )}
       </UI.DialogContent>
     </UI.Dialog>
   );

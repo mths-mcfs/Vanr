@@ -9,7 +9,7 @@ import {
 
 type Persona = DeskRuntimeForm["persona"];
 
-/** How the channel signs and sounds to customers, whoever writes the reply. */
+/** How the channel signs and sounds to customers, whoever writes the reply: one group of fields. */
 export function PersonaEditor({
   persona,
   onChange,
@@ -21,9 +21,7 @@ export function PersonaEditor({
   const set = (patch: Partial<Persona>) => onChange({ ...persona, ...patch });
   const nameMissing = !persona.name.trim() && Boolean(persona.signature.trim() || persona.tone.trim());
   return (
-    <section className="desk-grid" aria-label={t("deskRuntime.persona.section")}>
-      <h3 className="desk-strong desk-section-title">{t("deskRuntime.persona.section")}</h3>
-      <p className="desk-sm desk-muted">{t("deskRuntime.persona.lead")}</p>
+    <UI.Group className="bridges-fields">
       <UI.Field
         label={t("deskRuntime.persona.name")}
         hint={t("deskRuntime.persona.nameHint")}
@@ -52,6 +50,6 @@ export function PersonaEditor({
           onChange={(e) => set({ tone: e.target.value })}
         />
       </UI.Field>
-    </section>
+    </UI.Group>
   );
 }
