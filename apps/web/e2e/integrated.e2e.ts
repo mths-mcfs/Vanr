@@ -17,12 +17,32 @@ const TABLET = { width: 820, height: 1180 };
 
 type Area = "assignments" | "calendar" | "debates" | "files" | "issues" | "wiki";
 
-/** Opens an area through the navigation drawer, the way a person on a tablet gets there. */
+/** The rail's place each area sits in. */
+const PLACE: Record<Area, "knowledge" | "sectors" | "work"> = {
+  assignments: "work",
+  calendar: "work",
+  debates: "sectors",
+  files: "knowledge",
+  issues: "work",
+  wiki: "knowledge",
+};
+
+/**
+ * Opens an area through the navigation drawer, the way a person on a tablet gets there: the place on
+ * the drawer's rail (the drawer stays open on its column), then the area in that column.
+ */
 async function openArea(tab: Page, t: Text, area: Area) {
   await tab.getByRole("button", { name: t("shell", "sidebar.open") }).click();
   const drawer = tab.getByRole("dialog", { name: t("shell", "sidebar.label") });
-  // A count beside the area changes its name to "<area>, <n> waiting".
-  await drawer.getByRole("link", { name: new RegExp(`^${t("shell", `route.${area}`)}(,|$)`) }).click();
+  const place = drawer
+    .getByRole("navigation", { name: t("shell", "nav.label") })
+    .getByRole("link", { name: t("shell", `rail.${PLACE[area]}`), exact: true });
+  if ((await place.getAttribute("aria-current")) !== "page") await place.click();
+  await expect(
+    // Exact: "Work" is also part of the drawer's own title, "Workspace sidebar".
+    drawer.getByRole("heading", { level: 2, name: t("shell", `rail.${PLACE[area]}`), exact: true }),
+  ).toBeVisible();
+  await drawer.getByRole("link", { name: t("shell", `route.${area}`), exact: true }).click();
   await expect(drawer).toHaveCount(0);
 }
 
@@ -104,12 +124,16 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await theirs.getByRole("button", { name: t("account", "invite.accept.submit") }).click();
     await expect(theirs.getByRole("heading", { level: 1, name: workspace })).toBeVisible();
     await expect(theirs).toHaveURL(new RegExp(`${home}$`));
-    // From the drawer, the member joins #announce, where the agent's post lands further down.
+    // From the drawer's Conversations place, the member joins #announce, where the agent's post lands
+    // further down.
     await theirs.getByRole("button", { name: t("shell", "sidebar.open") }).click();
-    await theirs
-      .getByRole("dialog", { name: t("shell", "sidebar.label") })
-      .getByRole("button", { name: t("chat", "find.openList") })
+    const drawer = theirs.getByRole("dialog", { name: t("shell", "sidebar.label") });
+    await drawer
+      .getByRole("navigation", { name: t("shell", "nav.label") })
+      // Something unread adds ", something unread" to its name.
+      .getByRole("link", { name: new RegExp(`^${t("shell", "rail.conversations")}(,|$)`) })
       .click();
+    await drawer.getByRole("button", { name: t("chat", "find.openList") }).click();
     await theirs
       .getByRole("dialog", { name: t("chat", "find.title") })
       .getByRole("button", { name: t("chat", "find.joinNamed", { channel: "announce" }) })
