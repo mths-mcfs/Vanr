@@ -282,17 +282,16 @@ test.describe("the Principal Agent's control plane", () => {
       ["log", "deterministic_code", "succeeded"],
     ]);
     expect(steps.find((step) => step.stepId === "check")?.output?.outcome).toBe("gap_criterion");
-    // The run's page lists each step by its id, with its kind and how it ended.
+    // The run's page lists each step by its title, with what it did.
     await page.goto(`${home}/processes/${processId}/runs/${started.run.id}`);
     const timeline = page.getByRole("list", { name: t("processes", "run.steps"), exact: true });
-    for (const [stepId, kind] of [
-      ["write", "agent_task"],
-      ["check", "business_ci"],
-      ["log", "deterministic_code"],
+    for (const [title, kind] of [
+      [STEPS[0], "agent_task"],
+      [STEPS[1], "business_ci"],
+      [STEPS[2], "deterministic_code"],
     ] as const) {
-      const step = timeline.getByRole("article", { name: stepId, exact: true });
-      await expect(step.getByText(t("processes", `kind.${kind}`), { exact: true })).toBeVisible();
-      await expect(step.getByText(t("processes", "step.status.succeeded"), { exact: true })).toBeVisible();
+      const step = timeline.getByRole("listitem").filter({ hasText: title });
+      await expect(step.getByText(t("processes", `run.step.did.${kind}`), { exact: true })).toBeVisible();
     }
 
     // 5. The sector's WhatsApp desk, bound to no agent: a question its FAQ does not answer waits for a person.
