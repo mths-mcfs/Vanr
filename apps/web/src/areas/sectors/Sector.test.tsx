@@ -166,6 +166,17 @@ describe("a sector's page", () => {
     expect(main.queryByRole("button", { name: "Retry" }) === null).toBe(true);
   });
 
+  test("an obsolete ?view=chat address falls back to the main sector page with no chat row", async () => {
+    const { server } = setup();
+    await renderApp({ path: `${PRINT}?view=chat`, signedInAs: "usr_ana", server });
+    expect(await screen.findByRole("heading", { level: 1, name: "Print" })).toBeDefined();
+    expect(await screen.findByRole("switch", { name: "Running" })).toBeDefined();
+    expect(await group("Processes")).toBeDefined();
+    expect(await screen.findByRole("link", { name: /People/ })).toBeDefined();
+    expect(screen.queryByRole("link", { name: /Exception chat/ }) === null).toBe(true);
+    expect(screen.queryByText(/Exception chat/) === null).toBe(true);
+  });
+
   test("a sector that does not exist says so", async () => {
     const { server } = setup();
     await renderApp({ path: `${LIST}/sec_nope`, signedInAs: "usr_ana", server });
@@ -265,57 +276,6 @@ describe("a sector's knowledge", () => {
     ).toBeDefined();
     expect(within(base).getByText("Base with 42 rows")).toBeDefined();
     expect(base.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/bases/base_stock`);
-  });
-});
-
-describe("a sector's exception chat", () => {
-  const channel = (id: string, name: string) => ({
-    id,
-    workspaceId: WORKSPACE,
-    name,
-    topic: "",
-    isGeneral: false,
-    visibility: "public" as const,
-    budgetPerMonthUsd: null,
-    createdAt: "2026-11-01T00:00:00.000Z",
-    memberIds: ["usr_ana"],
-  });
-
-  test("one channel: its row opens it", async () => {
-    const { server } = setup();
-    await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
-    const row = await screen.findByRole("link", { name: /Exception chat/ });
-    expect(within(row).getByText("print-queue")).toBeDefined();
-    expect(row.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/channel/ch_print`);
-  });
-
-  test("several channels: the row opens their list, only the sector's own", async () => {
-    const { server, sectors } = setup();
-    server.state.channels.push(
-      channel("ch_urgent", "urgent-questions"),
-      channel("ch_loose", "print-chatter"),
-    );
-    sectors.channelSectors.set("ch_urgent", "sec_print");
-    const app = await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
-    const row = await screen.findByRole("link", { name: /Exception chat/ });
-    expect(within(row).getByText("2 channels")).toBeDefined();
-    await app.user.click(row);
-    expect(app.address()).toBe(`${PRINT}?view=chat`);
-    const chat = await group("Exception chat");
-    expect(chat.getByRole("link", { name: /print-queue/ }).getAttribute("href")).toBe(
-      `/workspace/${WORKSPACE}/channel/ch_print`,
-    );
-    expect(chat.getByRole("link", { name: /urgent-questions/ })).toBeDefined();
-    // Named like the sector but not its own.
-    expect(chat.queryByText("print-chatter") === null).toBe(true);
-  });
-
-  test("a sector with no channel has no chat row", async () => {
-    const { server } = setup();
-    await renderApp({ path: `${LIST}/sec_shipping`, signedInAs: "usr_ana", server });
-    await screen.findByRole("heading", { level: 1, name: "Shipping" });
-    await within(screen.getByRole("main")).findByRole("link", { name: "Settings" });
-    expect(screen.queryByRole("link", { name: /Exception chat/ }) === null).toBe(true);
   });
 });
 

@@ -1,6 +1,6 @@
 // What the sector screens share that needs no React: the tone and icon a sector wears, the list's search,
-// which channels and wiki pages belong to a sector, and the budget a person typed.
-import type { Channel, Sector, WikiPageSummary } from "@vanr/contract";
+// which wiki pages belong to a sector, and the budget a person typed.
+import type { Sector, WikiPageSummary } from "@vanr/contract";
 import { SECTOR_TONES, type SectorTone } from "@vanr/ui";
 import {
   Blocks,
@@ -76,13 +76,6 @@ export function filterSectors(sectors: readonly Sector[], search: string): Secto
         needle === "" ||
         [sector.name, sector.slug, sector.description].join("\n").toLocaleLowerCase().includes(needle),
     )
-    .sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/** A sector's exception channels: the ones the server says belong to it, by name. */
-export function sectorChannels(channels: readonly Channel[], sectorId: string): Channel[] {
-  return channels
-    .filter((channel) => channel.sectorId === sectorId)
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 

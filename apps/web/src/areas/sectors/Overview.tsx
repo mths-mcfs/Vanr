@@ -1,7 +1,7 @@
 // The sector itself, the first group of its page: its tile, name and what it does, with the kill switch that
-// stops everything it runs; then this month's budget, its people and its exception chat, each opening its
-// detail. An archived sector runs nothing for good: its switch says so and does not move. The budget's
-// detail is a sub-view of its own.
+// stops everything it runs; then this month's budget and its people, each opening its detail. An archived
+// sector runs nothing for good: its switch says so and does not move. The budget's detail is a sub-view
+// of its own.
 import type { UseQueryResult } from "@tanstack/react-query";
 import type { ApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
@@ -26,7 +26,6 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { isForbidden, type SectorTabProps, sectorChanged } from "./access.ts";
-import { ChatRow } from "./ChatTab.tsx";
 import { isArchived, isPaused, REASON_MAX } from "./shared.ts";
 import { SectorLink, SectorTile, TabState } from "./TabState.tsx";
 
@@ -91,7 +90,6 @@ export function SectorIdentity(props: SectorTabProps) {
         )}
         {access.seesSpend && <BudgetRow {...props} />}
         <PeopleRow {...props} />
-        <ChatRow {...props} />
       </Group>
       {!archived && !access.known && access.error !== null && (
         <Callout

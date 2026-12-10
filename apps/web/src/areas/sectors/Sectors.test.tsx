@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
 import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
-import { filterSectors, iconOf, parseBudget, sectorChannels, sectorPages, toneOf } from "./shared.ts";
+import { filterSectors, iconOf, parseBudget, sectorPages, toneOf } from "./shared.ts";
 
 const LIST = `/workspace/${WORKSPACE}/sectors`;
 
@@ -185,28 +185,6 @@ describe("what the sector screens work out", () => {
     expect(parseBudget("-1")).toEqual({ ok: false });
     expect(parseBudget("2000000")).toEqual({ ok: false });
     expect(parseBudget("ten")).toEqual({ ok: false });
-  });
-
-  test("a sector's channels are the ones the server ties to it, by name", () => {
-    const channel = (name: string, sectorId: string | null) => ({
-      id: name,
-      name,
-      topic: "",
-      isGeneral: false,
-      isMember: true,
-      unreadCount: 0,
-      visibility: "public" as const,
-      budgetPerMonthUsd: null,
-      createdAt: "",
-      sectorId,
-    });
-    const all = [
-      channel("print-queue", null),
-      channel("urgent", "sec_print"),
-      channel("escalations", "sec_print"),
-      channel("print", "sec_support"),
-    ];
-    expect(sectorChannels(all, "sec_print").map((each) => each.name)).toEqual(["escalations", "urgent"]);
   });
 
   test("a sector's pages are its own, policies first", () => {

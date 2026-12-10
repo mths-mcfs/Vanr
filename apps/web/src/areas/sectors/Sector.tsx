@@ -1,8 +1,8 @@
 // One sector's page. The main view is a column of groups: the sector itself (its kill switch, this month's
-// budget, its people, its exception chat), its processes, its knowledge, then the rows that open what it may
-// use and its settings. Budget, people, access, settings and chat open as sub-views, each at its own address
-// (`?view=`), so the browser's back returns to the sector. Decisions live in the Decisions place: a process
-// that waits on a person links there.
+// budget, its people), its processes, its knowledge, then the rows that open what it may use and its
+// settings. Budget, people, access and settings open as sub-views, each at its own address (`?view=`), so
+// the browser's back returns to the sector. Decisions live in the Decisions place: a process that waits on
+// a person links there.
 import { useApiQuery } from "@vanr/client/react";
 import type { Sector } from "@vanr/contract";
 import { Group, IdentityRow, Screen } from "@vanr/ui";
@@ -11,7 +11,6 @@ import { useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { type SectorAccess, type SectorTabProps, useSectorAccess } from "./access.ts";
-import { ChatView } from "./ChatTab.tsx";
 import { AccessView } from "./Grants.tsx";
 import { KnowledgeGroup } from "./KnowledgeTab.tsx";
 import { PeopleView } from "./Members.tsx";
@@ -73,7 +72,6 @@ function SectorView({ workspaceId, sectorId }: { workspaceId: string; sectorId: 
           {shown === "people" && <PeopleView {...props} />}
           {shown === "access" && <AccessView {...props} />}
           {shown === "settings" && <SettingsView {...props} />}
-          {shown === "chat" && <ChatView {...props} />}
         </>
       )}
     </Screen>

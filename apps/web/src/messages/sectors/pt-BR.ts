@@ -146,12 +146,6 @@ export default {
   "knowledge.base": { one: "Base com {count} linha", other: "Base com {count} linhas" },
   "knowledge.base.updated": "atualizada {when}",
 
-  "chat.failed": "Não foi possível carregar os canais",
-  "chat.title": "Chat de exceções",
-  "chat.channels": { one: "{count} canal", other: "{count} canais" },
-  "chat.empty": "Nenhum canal pertence a este setor.",
-  "chat.unread": { one: "{count} não lida", other: "{count} não lidas" },
-
   "access.forbidden.body":
     "Quem está no setor e o que ele pode usar aparece para os membros dele e para quem administra o espaço.",
   "members.failed": "Não foi possível carregar as pessoas do setor",
