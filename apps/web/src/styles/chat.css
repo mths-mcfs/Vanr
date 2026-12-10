@@ -1374,6 +1374,7 @@
     outline-offset: var(--vr-border);
   }
 
+  /* A thread: one quiet line on top, then the root message and its replies, with no box around them. */
   .chat-thread {
     display: flex;
     flex: 1;
@@ -1391,42 +1392,35 @@
     display: flex;
     flex-shrink: 0;
     flex-wrap: wrap;
-    align-items: flex-start;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    padding: var(--vr-space-3) var(--vr-space-4) var(--vr-space-2);
-  }
-
-  .chat-thread__titles {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    min-width: 0;
-  }
-
-  .chat-thread__title {
-    margin: 0;
+    align-items: center;
+    gap: var(--vr-space-1) var(--vr-space-3);
+    min-height: 3rem;
+    padding: var(--vr-space-2) var(--vr-space-3) var(--vr-space-2) var(--vr-space-4);
+    color: var(--vr-fg-muted);
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-strong);
-    overflow-wrap: anywhere;
   }
 
-  .chat-thread__where {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    margin: 0;
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .chat-thread__fill {
+    flex: 1;
   }
 
-  .chat-thread__where a,
   .chat-thread__back,
-  .chat--thread .chat__head a {
-    color: var(--vr-accent-fg);
+  .chat-thread__where {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .chat-thread__back:hover,
+  .chat-thread__where:hover {
+    color: var(--vr-fg);
+  }
+
+  .chat-thread__state {
+    color: var(--vr-fg-subtle);
   }
 
   .chat-thread__controls,
@@ -1436,13 +1430,6 @@
     gap: var(--vr-space-1);
   }
 
-  /* Beside its channel there is room for the title or for these, not for both. */
-  .chat-thread:not([data-page]) .chat-thread__controls {
-    flex-basis: 100%;
-    flex-wrap: wrap;
-    margin-inline-start: calc(-1 * var(--vr-space-2));
-  }
-
   .chat-thread__scroll {
     flex: 1;
     min-height: 0;
@@ -1450,95 +1437,119 @@
     padding: var(--vr-space-3) var(--vr-space-4);
   }
 
+  /* Between the root and its replies: how many there are, said quietly. */
   .chat-thread__count {
     margin: 0;
-    padding-block: var(--vr-space-3) var(--vr-space-1);
+    padding-block: var(--vr-space-4) var(--vr-space-2);
     color: var(--vr-fg-subtle);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat-thread .chat-composer {
     padding-inline: var(--vr-space-4);
   }
 
-  .chat-thread__back {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-1);
-  }
-
+  /* On its own page the thread is the conversation column: 680px, centered, the composer under it. */
   .chat-thread[data-page] {
-    max-width: calc(var(--_measure) + 2 * var(--vr-space-4));
+    box-sizing: border-box;
     width: 100%;
+    max-width: calc(42.5rem + 2 * var(--_gutter));
     margin-inline: auto;
+    padding-inline: var(--_gutter);
   }
 
-  /* The list of threads. */
-  .chat-threads {
-    max-width: 60rem;
+  .chat-thread[data-page] > .chat-thread__head {
+    padding-inline: 0;
   }
 
-  .chat-threads__tools {
+  .chat-thread[data-page] > .chat-thread__scroll {
+    padding: var(--vr-space-6) 0 var(--vr-space-4);
+  }
+
+  .chat-thread[data-page] .chat-composer {
+    padding-inline: 0;
+  }
+
+  /* A thread that is gone or didn't load: one sentence and the way on. */
+  .chat-thread-gone__title {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .chat-thread-gone__text {
+    margin: var(--vr-space-1) 0 var(--vr-space-4);
+    color: var(--vr-fg-muted);
+  }
+
+  .chat-thread-gone__actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--vr-space-3) var(--vr-space-5);
+    gap: var(--vr-space-4);
+  }
+
+  .chat-thread-gone .chat-thread__back {
+    font-size: var(--vr-text-md);
+  }
+
+  /* The list of threads: a search and the one choice of which threads, then a group per day. */
+  .chat-threads__tools {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-3);
   }
 
   .chat-threads__tools > :first-child {
-    flex: 1 1 16rem;
-    max-width: 24rem;
+    flex: 1;
+    min-width: 0;
   }
 
-  .chat-threads__list {
+  .chat-threads__which {
+    flex: none;
+  }
+
+  .chat-threads__chevron {
+    margin-inline-start: var(--vr-space-2);
+  }
+
+  /* Nothing to list: one sentence on the sheet, and the way back to every thread when narrowed. */
+  .chat-threads__empty {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .chat-threads__row {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .chat-threads__link {
-    color: var(--vr-fg);
-    font-weight: var(--vr-weight-strong);
-    text-decoration: none;
-  }
-
-  .chat-threads__link:hover {
-    text-decoration: underline;
-  }
-
-  .chat-threads__meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-1) var(--vr-space-3);
+    align-items: flex-start;
+    gap: var(--vr-space-3);
+    margin-top: 2.125rem;
+    padding-inline: 4px;
     color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
   }
 
-  .chat-threads__last {
-    max-width: 72ch;
-    overflow: hidden;
-    color: var(--vr-fg-subtle);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .chat-threads__empty > p {
+    margin: 0;
+  }
+
+  /* A thread an agent is working in: a lit dot where the chevron would be, as in the sidebar. */
+  .chat-threads__working {
+    display: inline-grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+  }
+
+  .chat-threads__working::before {
+    content: "";
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    border-radius: 50%;
+    background-color: var(--vr-accent);
+  }
+
+  .chat-threads__more {
+    display: flex;
+    justify-content: center;
+    margin-top: 1.125rem;
   }
 
   /* ---------- Channels: making, finding, people, settings, pins ---------- */
