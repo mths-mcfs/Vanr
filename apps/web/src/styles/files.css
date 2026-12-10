@@ -585,152 +585,267 @@
   }
 
   /* Bases. A base takes the whole sheet: its columns are what there is to see. */
-  .bases {
-    max-width: none;
-  }
+  /* The bases: a list of rows, a base as a calm grid on the sheet, a row as an identity and its fields. */
 
-  .bases .files__toolbar > :first-child {
-    flex: 0 1 20rem;
-  }
-
-  /* A form has no search: its toolbar starts with a button. */
-  .bases .files__toolbar > button:first-child {
-    flex: none;
-  }
-
-  .bases__list-row {
-    grid-template-columns: minmax(10rem, 2fr) minmax(5rem, auto) repeat(3, minmax(0, 1fr));
-  }
-
-  .bases__pick-row {
+  /* The line that opens each screen: what it is about on the left, its actions on the right. */
+  .bases__bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-2) var(--vr-space-3);
-    background: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-2);
-    color: var(--vr-fg);
+    gap: var(--vr-space-3) var(--vr-space-4);
+    margin-bottom: 1.125rem;
+  }
+
+  .bases__bar-start {
+    flex: 1 1 16rem;
+    min-width: 0;
+  }
+
+  .bases__bar-end {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .bases__identity {
+    display: grid;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .bases__name {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+    letter-spacing: -0.006em;
+  }
+
+  .bases__name-field {
+    max-width: 24rem;
+  }
+
+  .bases__sentence,
+  .bases__note {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .bases__note {
+    margin-bottom: var(--vr-space-3);
   }
 
   .bases__rename {
+    max-width: 100%;
     padding: 0;
+    overflow: hidden;
     background: none;
     border: 0;
     color: var(--vr-fg);
     font: inherit;
     text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     cursor: text;
   }
 
   .bases__rename:focus-visible,
-  .bases__tab:focus-visible,
   .bases__card-title:focus-visible,
-  .bases__pick:focus-visible {
+  .bases__pick:focus-visible,
+  .bases__back:focus-visible,
+  .bases__drawer-link:focus-visible {
     outline: var(--vr-ring) solid var(--vr-focus);
     outline-offset: var(--vr-ring);
     border-radius: var(--vr-radius-2);
   }
 
-  .bases__recalc {
-    color: var(--vr-fg-muted);
+  .bases__switch-label,
+  .bases__menu-choice {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
   }
 
-  .bases__tabs {
+  .bases__menu-choice {
+    gap: var(--vr-space-2);
+  }
+
+  .bases__search {
+    width: 14rem;
+  }
+
+  .bases__filtered {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
   }
 
-  /* The saved views: a well with the open one standing in it. */
-  .bases__tablist {
-    display: flex;
-    gap: var(--vr-ring);
-    max-width: 100%;
-    padding: var(--vr-space-1);
-    overflow-x: auto;
-    background: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-3);
-    box-shadow: var(--vr-shadow-well);
+  .bases__more {
+    margin-top: var(--vr-space-3);
   }
 
-  .bases__tab {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    gap: var(--vr-space-2);
-    min-height: var(--vr-control-sm);
-    padding: var(--vr-space-1) var(--vr-space-3);
-    background: none;
+  .bases__danger {
+    color: var(--vr-danger-fg);
+  }
+
+  /* An empty state is one quiet sentence on the sheet, not a box. */
+  .bases .vr-empty {
+    align-items: flex-start;
+    padding: var(--vr-space-4) 0;
     border: 0;
-    border-radius: var(--vr-radius-2);
-    color: var(--vr-fg-muted);
-    font: inherit;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    background: none;
+  }
+
+  .bases .vr-empty__title {
+    font-family: var(--vr-font-ui);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     font-weight: var(--vr-weight-medium);
-    white-space: nowrap;
-    cursor: pointer;
   }
 
-  .bases__tab:hover {
-    background: var(--vr-bg-hover);
-    color: var(--vr-fg);
+  .bases .vr-empty__description {
+    font-size: var(--vr-text-md);
+    color: var(--vr-fg-muted);
   }
 
-  .bases__tab[aria-selected="true"] {
-    background: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-control);
-    color: var(--vr-fg);
+  /* A drawer of groups and rows: a view's settings, or a row beside its base. */
+  .bases__drawer {
+    gap: 0;
+    width: min(26rem, calc(100vw - 2 * var(--vr-space-3)));
+    padding: var(--vr-space-4) var(--vr-space-4) var(--vr-space-6);
+  }
+
+  .bases__drawer .vr-group-label:first-of-type {
+    margin-top: var(--vr-space-4);
+  }
+
+  .bases__drawer .vr-group + .vr-group-label {
+    margin-top: 1.5rem;
+  }
+
+  .bases__drawer > .vr-group,
+  .bases__drawer > .bases__note,
+  .bases__drawer > .vr-button {
+    margin-top: var(--vr-space-3);
+  }
+
+  .bases__drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .bases__drawer-title {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
     font-weight: var(--vr-weight-strong);
   }
 
-  .bases__quick {
+  .bases__drawer-link {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    text-decoration: none;
+  }
+
+  .bases__drawer-link:hover {
+    color: var(--vr-fg);
+  }
+
+  /* A condition or a sort: a line of choices inside its group. */
+  .bases__condition {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
+    padding: var(--vr-space-3) 0.875rem var(--vr-space-3) 1.125rem;
   }
 
-  .bases__defs {
-    margin: 0;
-    padding: 0;
-    border: 0;
-    min-width: 0;
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1);
+  .bases__condition-remove {
+    margin-inline-start: auto;
+  }
+
+  .bases__add {
+    color: var(--vr-fg-muted);
+  }
+
+  .bases__add .vr-row__title {
+    font-weight: var(--vr-weight-regular);
+  }
+
+  .bases__add .vr-row__leading {
+    color: var(--vr-fg-subtle);
   }
 
   .bases__scroll {
     overflow-x: auto;
   }
 
-  /* The widths are the columns' own (columnWidth), never the content's: only some rows are mounted. */
+  /*
+   * A calm grid on the sheet: the header in the subtle color, a hairline under each row, no cell boxes
+   * and no stripes. The widths are the columns' own (columnWidth), never the content's: only some rows
+   * are mounted.
+   */
   .bases__grid {
     width: 100%;
     table-layout: fixed;
+    border-collapse: collapse;
+    border-spacing: 0;
   }
 
   .bases__grid th {
+    height: 2.25rem;
+    padding: 0 var(--vr-space-2);
     overflow: hidden;
+    border-bottom: var(--vr-border) solid var(--vr-line);
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
     text-overflow: ellipsis;
   }
 
   .bases__grid td {
+    height: 2.75rem;
     padding: var(--vr-space-1) var(--vr-space-2);
+    background: none;
+    border-bottom: var(--vr-border) solid var(--vr-line);
+    border-radius: 0;
     overflow-wrap: anywhere;
+  }
+
+  .bases__grid td:first-child,
+  .bases__grid td:last-child,
+  .bases__grid td:only-child {
+    border-radius: 0;
   }
 
   /* The room of the rows that are not mounted. */
   .bases__grid .bases__gap td {
+    height: auto;
     padding: 0;
-    background: none;
+    border: 0;
   }
 
-  .bases__grid tr:hover td {
+  .bases__grid tbody tr:hover td {
     background: var(--vr-bg-hover);
+  }
+
+  /* A group's heading inside the grid. */
+  .bases__grid th[scope="rowgroup"] {
+    height: 2.75rem;
+    padding-top: var(--vr-space-4);
+    color: var(--vr-fg);
   }
 
   .bases__grid .bases__num {
@@ -738,12 +853,26 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .bases__header {
+  /* The last column: the header adds a property, the cells keep the hairline going. */
+  .bases__end-col {
+    width: 2.75rem;
+  }
+
+  .bases__grid .bases__end {
     padding: 0;
+    text-align: center;
+  }
+
+  .bases__header {
+    max-width: 100%;
+    padding: 0;
+    overflow: hidden;
     background: none;
     border: 0;
     color: inherit;
     font: inherit;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     cursor: pointer;
   }
 
@@ -762,6 +891,16 @@
     align-items: center;
     gap: var(--vr-space-1);
     font-weight: var(--vr-weight-medium);
+  }
+
+  /* The way to a row's own panel shows where the pointer or the focus is. */
+  .bases__title-cell > .vr-button {
+    opacity: 0;
+  }
+
+  .bases__grid tr:hover .bases__title-cell > .vr-button,
+  .bases__title-cell > .vr-button:focus-visible {
+    opacity: 1;
   }
 
   .bases__input,
@@ -812,12 +951,13 @@
   .bases__input--boxed,
   .bases__select--field {
     background: var(--vr-bg-raised);
-    border-color: var(--vr-line-control);
+    box-shadow: var(--vr-shadow-card);
     min-height: var(--vr-control-md);
   }
 
-  .bases__quick-add {
-    width: auto;
+  .bases__input--boxed:hover,
+  .bases__select--field:hover {
+    border-color: transparent;
   }
 
   .bases__pick {
@@ -908,15 +1048,13 @@
     color: var(--vr-danger-fg);
   }
 
-  .bases__picker,
-  .bases__row {
+  .bases__picker {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-3);
   }
 
   .bases__choices,
-  .bases__conditions,
   .bases__option-list,
   .bases__items,
   .bases__cards {
@@ -928,14 +1066,12 @@
     list-style: none;
   }
 
-  .bases__choice,
-  .bases__inline {
+  .bases__choice {
     display: flex;
     align-items: center;
     gap: var(--vr-space-2);
   }
 
-  .bases__condition,
   .bases__option-row {
     display: flex;
     flex-wrap: wrap;
@@ -943,10 +1079,10 @@
     gap: var(--vr-space-2);
   }
 
-  .bases__condition .bases__select,
   .bases__option-row .bases__select {
     width: auto;
-    border-color: var(--vr-line-control);
+    background: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .bases__fieldset {
@@ -1009,15 +1145,12 @@
     padding-bottom: var(--vr-space-2);
   }
 
+  /* A column is its heading and its cards on the sheet, with no well around them. */
   .bases__column {
     display: flex;
-    flex: 0 0 16rem;
+    flex: 0 0 17rem;
     flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-3);
-    background: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-3);
-    box-shadow: var(--vr-shadow-well);
+    gap: var(--vr-space-3);
     color: var(--vr-fg);
   }
 
@@ -1071,9 +1204,9 @@
     border-radius: var(--vr-radius-1);
   }
 
-  /* Form: one column of fields, every control with its edge showing. */
+  /* Form: one column of fields, each a raised fill. */
   .bases__form {
-    max-width: 32rem;
+    max-width: 42.5rem;
     gap: var(--vr-space-4);
   }
 
@@ -1082,7 +1215,7 @@
   .bases__form .bases__pick {
     min-height: var(--vr-control-md);
     background: var(--vr-bg-raised);
-    border-color: var(--vr-line-control);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .bases__form .bases__check {
@@ -1189,10 +1322,10 @@
     align-items: center;
     gap: var(--vr-space-2);
     margin: 0;
-    color: var(--vr-fg);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-strong);
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
   }
 
   .bases__card,
@@ -1200,9 +1333,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-1);
-    padding: var(--vr-space-3);
+    padding: 0.875rem 1.125rem;
     background: var(--vr-bg-raised);
-    border-radius: var(--vr-radius-2);
     color: var(--vr-fg);
     font-variant-numeric: tabular-nums;
   }
@@ -1210,18 +1342,36 @@
   .bases__card {
     align-items: flex-start;
     gap: var(--vr-space-2);
+    border-radius: 14px;
     box-shadow: var(--vr-shadow-card);
   }
 
+  /* A list is one group: its rows split by the inset hairline. */
   .bases__items {
-    gap: var(--vr-ring);
+    gap: 0;
+    border-radius: 14px;
+    background: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+    overflow: clip;
   }
 
   .bases__item {
+    position: relative;
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2) var(--vr-space-4);
+    min-height: 3.5rem;
+  }
+
+  .bases__item + .bases__item::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 1.125rem;
+    right: 0;
+    height: 1px;
+    background: var(--vr-line);
   }
 
   .bases__card:hover,
@@ -1293,9 +1443,11 @@
     color: var(--vr-fg-muted);
   }
 
+  /* Where a card goes, for the keyboard and the screen reader: a quiet fill, no edge. */
   .bases__card-move {
-    border-color: var(--vr-line-control);
-    font-size: var(--vr-text-sm);
+    background: var(--vr-bg-hover);
+    font-size: var(--vr-text-md);
+    color: var(--vr-fg-muted);
   }
 
   .bases__new {
@@ -1312,60 +1464,99 @@
   }
 
   /* A row: beside the base or on its own page. */
-  .bases__panel {
-    width: min(32rem, 100vw);
-    padding: var(--vr-space-4);
-    overflow-y: auto;
+  .bases__row {
+    display: flex;
+    flex-direction: column;
   }
 
-  .bases__panel-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: var(--vr-space-3);
+  .bases__drawer .bases__row {
+    margin-top: var(--vr-space-4);
   }
 
   .bases__row-title {
-    font-size: var(--vr-text-xl);
-    line-height: var(--vr-text-xl-lh);
+    min-height: auto;
+    padding: 0;
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
     font-weight: var(--vr-weight-strong);
   }
 
-  .bases__props {
-    display: grid;
-    grid-template-columns: minmax(7rem, auto) minmax(0, 1fr);
-    gap: var(--vr-space-2) var(--vr-space-4);
-    margin: 0;
+  .bases__row-title:focus-visible {
+    border: 0;
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: var(--vr-ring);
   }
 
-  .bases__prop {
-    display: contents;
+  .bases__back {
+    color: inherit;
+    text-decoration: none;
   }
 
-  .bases__prop dt {
-    padding-top: var(--vr-space-1);
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .bases__back:hover {
+    color: var(--vr-fg);
+    text-decoration: underline;
   }
 
-  .bases__prop dd {
-    margin: 0;
-    font-variant-numeric: tabular-nums;
+  /* A field: its name on the left, its value on the right, edited in place. */
+  .bases__field .vr-row__value {
+    flex: 0 1 62%;
+    min-width: 0;
+    white-space: normal;
+    color: var(--vr-fg);
   }
 
-  .bases__prop .bases__input--number {
-    text-align: left;
+  .bases__field .vr-row__value > * {
+    max-width: 100%;
   }
 
-  .bases__row-actions {
-    align-items: center;
+  .bases__field .bases__input,
+  .bases__field .bases__pick {
+    text-align: end;
     justify-content: flex-end;
   }
 
-  .bases__row-actions .files__meta {
-    flex: 1;
-    white-space: normal;
+  .bases__body {
+    display: block;
+    width: 100%;
+    min-height: 8rem;
+    padding: 0.875rem 1.125rem;
+    resize: vertical;
+    border: 0;
+    background: none;
+    color: var(--vr-fg);
+    font: inherit;
+  }
+
+  .bases__body::placeholder {
+    color: var(--vr-fg-subtle);
+  }
+
+  .bases__body:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: calc(-1 * var(--vr-ring));
+  }
+
+  .bases__condition .bases__select {
+    flex: 1 1 7rem;
+    width: auto;
+  }
+
+  /* A choice in a drawer row sits on the right, as wide as its words. */
+  .bases__drawer .vr-row__value .bases__select {
+    width: auto;
+    max-width: 12rem;
+    text-align: end;
+  }
+
+  .bases__row-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+    margin: var(--vr-space-3) 4px 0;
   }
 
   /* Local cross-Base BI analytics drawer/panel. */
@@ -1508,16 +1699,9 @@
       grid-template-columns: minmax(0, 1fr) auto;
     }
 
-    .bases__list-row {
-      grid-template-columns: minmax(0, 1fr) auto;
-    }
-
-    .bases__list-row .bases__wide {
-      display: none;
-    }
-
-    .bases__props {
-      grid-template-columns: minmax(0, 1fr);
+    .bases__search {
+      flex: 1 1 100%;
+      width: auto;
     }
 
     .bases-bi__grid,
@@ -1535,7 +1719,7 @@
 
 .bases__calendar .fc .fc-col-header-cell {
   padding: var(--vr-space-1);
-  color: var(--vr-fg-muted);
+  color: var(--vr-fg-subtle);
   font-size: var(--vr-text-sm);
   font-weight: var(--vr-weight-medium);
 }

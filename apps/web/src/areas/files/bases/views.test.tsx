@@ -9,6 +9,7 @@ import { type App, newServer, renderApp } from "../../../../test/app.tsx";
 import { writeFormula } from "../../../../test/formula.ts";
 import { type KeyValueStore, memoryStore } from "../../../platform/storage.ts";
 import { shiftDay } from "./model.ts";
+import { fromMore, newView, openDrawer, switchView } from "./testing.ts";
 
 const W = "/workspace/workspace_birchwood";
 const ana = { type: "person", id: "usr_ana" } as const;
@@ -64,17 +65,15 @@ describe("a chart", () => {
     const tasks = server.bases.bases[0];
     const app = await renderApp({ path: `${W}/bases/${tasks?.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
-    await app.user.click(screen.getByRole("button", { name: "New view" }));
-    await app.user.click(screen.getByRole("button", { name: "Chart" }));
+    await newView(app, "Chart");
     expect(await values()).toEqual(["To do: 1", "Done: 1"]);
-    await app.user.click(screen.getByRole("button", { name: "Chart options" }));
-    const dialog = await screen.findByRole("dialog", { name: "Chart options" });
+    const dialog = await openDrawer(app, "Chart options", "Chart options");
     await app.user.selectOptions(within(dialog).getByRole("combobox", { name: "Show" }), "Sum");
     await app.user.selectOptions(within(dialog).getByRole("combobox", { name: "Draw as" }), "Donut");
     await app.user.keyboard("{Escape}");
     await waitFor(async () => expect(await values()).toEqual(["To do: 2", "Done: 3"]));
     expect(screen.getByText("Sum of Hours by Status")).toBeDefined();
-    expect(screen.queryByText("Only groups above zero have a slice.")).toBeNull();
+    expect(screen.queryByText("Only groups above zero have a slice.") === null).toBe(true);
     await waitFor(() =>
       expect(tasks?.views.at(-1)?.config.chart).toEqual({
         kind: "donut",
@@ -170,7 +169,9 @@ describe("a chart", () => {
 
   test.each(["chart", "form", "calendar"] as const)("a %s: a formula is tried on a row", async (type) => {
     const { app, bodies } = await openView(type, {});
-    await app.user.click(await screen.findByRole("button", { name: "New property" }));
+    await screen.findByRole("button", { name: "More actions" });
+    const drawer = await openDrawer(app, "Properties", "Properties");
+    await app.user.click(within(drawer).getByRole("button", { name: "New property" }));
     expect(bodies("createBaseTableQuery")).toMatchObject([{ limit: 1 }]);
     const dialog = within(await screen.findByRole("dialog"));
     await app.user.selectOptions(dialog.getByRole("combobox", { name: "Type" }), "Formula");
@@ -311,7 +312,7 @@ describe("a form", () => {
     expect(tasks.rows[2]?.props).toEqual({ hours: 4, link: "https://vanr.test/" });
     await app.user.click(send);
     await within(form).findByText("Fill in at least one field.");
-    expect(within(form).queryByText("Row added.")).toBeNull();
+    expect(within(form).queryByText("Row added.") === null).toBe(true);
   });
 
   test("a refused row keeps what was typed, and sending twice adds one row", async () => {
@@ -372,8 +373,11 @@ describe("a form", () => {
     const every = within(await screen.findByRole("table", { name: "Mine" }));
     expect(await every.findByDisplayValue("Fold")).toBeDefined();
     // Nothing here can change what the views keep.
+    await app.user.click(screen.getByRole("button", { name: "More actions" }));
+    await screen.findByRole("menuitem", { name: "Export CSV" });
     for (const name of [/^Filter/, "Sort", "Group"])
-      expect(screen.queryAllByRole("button", { name }).length).toBe(0);
+      expect(screen.queryAllByRole("menuitem", { name }).length).toBe(0);
+    await app.user.keyboard("{Escape}");
     const search = screen.getByRole("searchbox", { name: "Search rows by title" });
     await app.user.type(search, "no such row");
     await app.user.click(await screen.findByRole("button", { name: "Clear filters" }));
@@ -382,11 +386,11 @@ describe("a form", () => {
     expect((await box("Name")).value).toBe("Fold");
     // The form's own tab ends it too, and so does any other way to another view.
     await app.user.click(screen.getByRole("button", { name: "See the rows" }));
-    await app.user.click(screen.getByRole("tab", { name: view.name }));
+    await switchView(app, view.name);
     expect((await box("Name")).value).toBe("Fold");
     await app.user.click(screen.getByRole("button", { name: "See the rows" }));
     // The file has the rows on screen, not the ones the form's filter keeps.
-    await app.user.click(screen.getByRole("button", { name: "Export CSV" }));
+    await fromMore(app, "Export CSV");
     await waitFor(() => expect(bodies("exportBaseTable").map((each) => each.viewId)).toEqual([undefined]));
     const to = `${W}/bases/${tasks.id}`;
     await act(() => app.runtime.router.navigate({ to, search: { view: grid?.id } }));
@@ -406,24 +410,27 @@ describe("a form", () => {
     expect(app.runtime.drafts.read(`bases.form.workspace_birchwood.${tasks.id}.${view.id}`)).toBeUndefined();
   });
 
-  test.each(["tab", "address"])("a search among its rows ends with them, left by the %s", async (by) => {
-    const { app, server, tasks } = await openView("form", {});
-    await app.user.type(await box("Name"), "Fold");
-    server.force("createBaseTableRow", { kind: "offline" });
-    await send(app);
-    await app.user.click(await screen.findByRole("button", { name: "See the rows" }));
-    const search = () => screen.getByRole<HTMLInputElement>("searchbox", { name: "Search rows by title" });
-    await app.user.type(search(), "no such row");
-    await screen.findByText(/No row matches/);
-    if (by === "tab") await app.user.click(screen.getByRole("tab", { name: "Grid" }));
-    else {
-      const to = `${W}/bases/${tasks.id}`;
-      await act(() => app.runtime.router.navigate({ to, search: { view: tasks.views[0]?.id } }));
-    }
-    const grid = within(await screen.findByRole("table", { name: "Grid" }));
-    expect(search().value).toBe("");
-    await waitFor(() => expect(grid.getAllByRole("textbox", { name: /Name/ })).toHaveLength(2));
-  });
+  test.each(["switch", "address"])(
+    "a search among its rows ends with them, left by the view %s",
+    async (by) => {
+      const { app, server, tasks } = await openView("form", {});
+      await app.user.type(await box("Name"), "Fold");
+      server.force("createBaseTableRow", { kind: "offline" });
+      await send(app);
+      await app.user.click(await screen.findByRole("button", { name: "See the rows" }));
+      const search = () => screen.getByRole<HTMLInputElement>("searchbox", { name: "Search rows by title" });
+      await app.user.type(search(), "no such row");
+      await screen.findByText(/No row matches/);
+      if (by === "switch") await switchView(app, "Grid");
+      else {
+        const to = `${W}/bases/${tasks.id}`;
+        await act(() => app.runtime.router.navigate({ to, search: { view: tasks.views[0]?.id } }));
+      }
+      const grid = within(await screen.findByRole("table", { name: "Grid" }));
+      expect(search().value).toBe("");
+      await waitFor(() => expect(grid.getAllByRole("textbox", { name: /Name/ })).toHaveLength(2));
+    },
+  );
 
   test.each([
     ["saved", undefined],
@@ -434,9 +441,9 @@ describe("a form", () => {
     async (end, forced) => {
       const { app, server, tasks, view } = await openView("form", {});
       const leave = async () => {
-        await app.user.click(screen.getByRole("tab", { name: "Grid" }));
+        await switchView(app, "Grid");
         await screen.findByRole("table", { name: "Grid" });
-        await app.user.click(screen.getByRole("tab", { name: view.name }));
+        await switchView(app, view.name);
       };
       await app.user.type(await box("Name"), "First");
       await app.user.type(await box("Hours"), "2");
@@ -479,9 +486,9 @@ describe("a form", () => {
       const held = server.hold("createBaseTableRow");
       await send(app);
       room = false;
-      await app.user.click(screen.getByRole("tab", { name: "Grid" }));
+      await switchView(app, "Grid");
       await screen.findByRole("table", { name: "Grid" });
-      await app.user.click(screen.getByRole("tab", { name: view.name }));
+      await switchView(app, view.name);
       await app.user.clear(await box("Name"));
       await app.user.type(await box("Name"), "Second unsent");
       held.release();
@@ -501,10 +508,10 @@ describe("a form", () => {
     await app.user.type(await box("Name"), "First");
     const held = server.hold("createBaseTableRow");
     await send(app);
-    await app.user.click(screen.getByRole("tab", { name: "Grid" }));
+    await switchView(app, "Grid");
     held.release();
     await waitFor(() => expect(tasks.rows).toHaveLength(3));
-    await app.user.click(screen.getByRole("tab", { name: view.name }));
+    await switchView(app, view.name);
     await waitFor(async () => expect((await box("Name")).value).toBe(""));
   });
 
@@ -557,7 +564,7 @@ describe("a form", () => {
     });
     const form = await screen.findByRole("form", { name: "Ask" });
     // The rollup is worked out, never asked for.
-    expect(within(form).queryByText("Total hours")).toBeNull();
+    expect(within(form).queryByText("Total hours") === null).toBe(true);
     const tasks = within(form).getByRole("button", { name: "Tasks" });
     await app.user.click(tasks);
     const dialog = await screen.findByRole("dialog", { name: "Tasks" });
@@ -572,12 +579,11 @@ describe("a form", () => {
   test("its fields are chosen for everyone, and with none it says so", async () => {
     const { app, view, server } = await openView("form", { formProps: ["hours"] });
     await screen.findByRole("textbox", { name: "Hours" });
-    expect(screen.queryByRole("searchbox", { name: "Search rows by title" })).toBeNull();
-    await app.user.click(screen.getByRole("button", { name: "Form fields" }));
-    const fields = within(await screen.findByRole("dialog", { name: "Form fields" }));
-    await app.user.click(fields.getByRole("checkbox", { name: "Status" }));
-    await app.user.click(fields.getByRole("checkbox", { name: "Hours" }));
-    await app.user.click(fields.getByRole("checkbox", { name: "Status" }));
+    expect(screen.queryByRole("searchbox", { name: "Search rows by title" }) === null).toBe(true);
+    const fields = within(await openDrawer(app, "Form fields", "Form fields"));
+    await app.user.click(fields.getByRole("switch", { name: "Status" }));
+    await app.user.click(fields.getByRole("switch", { name: "Hours" }));
+    await app.user.click(fields.getByRole("switch", { name: "Status" }));
     await waitFor(() =>
       expect(server.bases.bases[0]?.views.find((each) => each.id === view.id)?.config.formProps).toEqual([]),
     );
@@ -620,7 +626,7 @@ describe("a calendar", () => {
     expect(asked.map((body) => body.cursor)).toEqual([null, "200", "400"]);
     // A grouped answer is cut per group, so the window is never grouped.
     expect(asked[0]).toMatchObject({ groupBy: null, within: { prop: "due", op: "overlaps" } });
-    expect(screen.queryByText("Long ago")).toBeNull();
+    expect(screen.queryByText("Long ago") === null).toBe(true);
   });
 
   test("a range covers its last day, whether it ends in its own date or in another property", async () => {
@@ -655,13 +661,13 @@ describe("a calendar", () => {
       { defs: [due], rows: [{ name: "Earlier", due: { start: day } }] },
     );
     const calendar = await screen.findByRole("region", { name: "Mine" });
-    expect(screen.queryByText("Earlier")).toBeNull();
+    expect(screen.queryByText("Earlier") === null).toBe(true);
     await app.user.click(within(calendar).getByRole("button", { name: "Previous month" }));
     await app.user.click(within(calendar).getByRole("button", { name: "Previous month" }));
     expect(await event("Earlier")).toBeDefined();
     expect(daysOf("Earlier")).toEqual([day]);
     await app.user.click(within(calendar).getByRole("button", { name: "Today" }));
-    await waitFor(() => expect(screen.queryByText("Earlier")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Earlier") === null).toBe(true));
   });
 
   test("a page that fails keeps what came, says so and goes on from there", async () => {
@@ -687,10 +693,10 @@ describe("a calendar", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The rows could not be loaded");
     expect(await event("T0")).toBeDefined();
-    expect(screen.queryByText("T200")).toBeNull();
+    expect(screen.queryByText("T200") === null).toBe(true);
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
     expect(await event("T200")).toBeDefined();
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("alert") === null).toBe(true);
   });
 
   test("it can place rows by when they were made", async () => {
@@ -707,8 +713,7 @@ describe("a calendar", () => {
 
   test("a new one takes the base's date; without one it says what to add", async () => {
     const { app, tasks } = await openView("table", {}, { defs: [due] });
-    await app.user.click(await screen.findByRole("button", { name: "New view" }));
-    await app.user.click(screen.getByRole("button", { name: "Calendar" }));
+    await newView(app, "Calendar");
     await waitFor(() => expect(tasks.views.at(-1)?.config).toEqual({ dateProp: "due" }));
     expect(await screen.findByRole("button", { name: "Previous month" })).toBeDefined();
     app.unmount();

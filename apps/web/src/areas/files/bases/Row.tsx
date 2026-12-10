@@ -1,15 +1,30 @@
-// One row: its title, its properties, its page of text, and who made and changed it. The side panel
-// over the base and the full page share this editor; the full page adds the way back to the base.
+// One row: an identity (its title, which edits in place, and the base it belongs to), its properties as
+// key-value rows that edit in place, its page of text, and who made and changed it. The side panel over
+// the base and the full page share this editor; on the full page the base's name leads back to it.
 // The title saves on leaving it or on Enter; the text saves when asked, and only once it changed.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Base, BaseTable } from "@vanr/contract";
-import { Button, ConfirmDialog, Drawer, DrawerContent, Icon, Textarea } from "@vanr/ui";
-import { ArrowLeft, Maximize2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import {
+  Button,
+  ConfirmDialog,
+  Drawer,
+  DrawerContent,
+  Group,
+  GroupActions,
+  Icon,
+  IdentityRow,
+  MenuItem,
+  Row,
+  Screen,
+  Tile,
+} from "@vanr/ui";
+import { Maximize2, Table2, Trash2 } from "lucide-react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useActorName, useRelativeTime } from "../shared.tsx";
+import { MoreMenu, ScreenBar } from "./bar.tsx";
 import { CellEditor, TEXT_MAX } from "./cells.tsx";
 import { useSaveRow } from "./data.ts";
 import type { CellContext } from "./model.ts";
@@ -23,6 +38,10 @@ function RowEditor({
   rowId,
   onDeleted,
   full,
+  lead,
+  aside,
+  confirming,
+  setConfirming,
 }: {
   workspaceId: string;
   base: Base;
@@ -30,6 +49,13 @@ function RowEditor({
   rowId: string;
   onDeleted: () => void;
   full: boolean;
+  /** The identity's sentence: the base the row belongs to. */
+  lead: ReactNode;
+  /** The identity's trailing: the way to the full page, in the panel. */
+  aside?: ReactNode;
+  /** Whether the person is confirming the row's deletion, asked from outside on the full page. */
+  confirming: boolean;
+  setConfirming: (confirming: boolean) => void;
 }) {
   const t = useMessages("files");
   const common = useMessages("common");
@@ -43,7 +69,6 @@ function RowEditor({
     return typeof value === "string" ? value : "";
   });
   const [body, setBody] = useState(() => row.data?.body ?? "");
-  const [confirming, setConfirming] = useState(false);
   const saved = row.data;
   const savedTitle =
     typeof saved?.props[table.titlePropId] === "string" ? String(saved.props[table.titlePropId]) : "";
@@ -86,32 +111,43 @@ function RowEditor({
     await row.refetch();
   };
   return (
-    <div className="files__stack bases__row">
-      <input
-        className="bases__row-title"
-        aria-label={t("row.title")}
-        placeholder={t("row.untitled")}
-        value={title}
-        maxLength={TEXT_MAX}
-        onChange={(event) => {
-          titleTyped.current = true;
-          setTitle(event.target.value);
-        }}
-        onBlur={() => {
-          titleTyped.current = false;
-          if (title !== savedTitle) void commit({ props: { [table.titlePropId]: title } });
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") event.currentTarget.blur();
-        }}
-      />
-      <dl className="bases__props">
+    <div className="bases__row">
+      <Group>
+        <IdentityRow
+          tile={<Tile tone="ink" icon={Table2} />}
+          nameAs="p"
+          name={
+            <input
+              className="bases__row-title"
+              aria-label={t("row.title")}
+              placeholder={t("row.untitled")}
+              value={title}
+              maxLength={TEXT_MAX}
+              onChange={(event) => {
+                titleTyped.current = true;
+                setTitle(event.target.value);
+              }}
+              onBlur={() => {
+                titleTyped.current = false;
+                if (title !== savedTitle) void commit({ props: { [table.titlePropId]: title } });
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+            />
+          }
+          description={lead}
+          trailing={aside}
+        />
         {table.defs
           .filter((def) => def.id !== table.titlePropId)
           .map((def) => (
-            <div key={def.id} className="bases__prop">
-              <dt>{def.name}</dt>
-              <dd>
+            <Row
+              key={def.id}
+              kind="property"
+              className="bases__field"
+              title={def.name}
+              value={
                 <CellEditor
                   workspaceId={workspaceId}
                   def={def}
@@ -121,39 +157,47 @@ function RowEditor({
                   relationTargets={base.relationTargets}
                   onSave={(value) => void commit({ props: { [def.id]: value } })}
                 />
-              </dd>
-            </div>
+              }
+            />
           ))}
-      </dl>
-      <Textarea
-        aria-label={t("row.body")}
-        rows={full ? 16 : 8}
-        value={body}
-        maxLength={BODY_MAX}
-        onChange={(event) => {
-          bodyTyped.current = true;
-          setBody(event.target.value);
-        }}
-      />
-      <div className="files__actions bases__row-actions">
-        <span className="files__meta">
+      </Group>
+      <Group label={t("row.body")}>
+        <textarea
+          className="bases__body"
+          aria-label={t("row.body")}
+          placeholder={t("row.bodyPlaceholder")}
+          rows={full ? 14 : 8}
+          value={body}
+          maxLength={BODY_MAX}
+          onChange={(event) => {
+            bodyTyped.current = true;
+            setBody(event.target.value);
+          }}
+        />
+        <GroupActions>
+          <Button
+            variant="primary"
+            disabled={body === saved.body}
+            onClick={() => {
+              bodyTyped.current = false;
+              void commit({ body });
+            }}
+          >
+            {t("row.saveBody")}
+          </Button>
+        </GroupActions>
+      </Group>
+      <p className="bases__note bases__row-foot">
+        <span>
           {t("row.made", { name: names(saved.createdBy), when: when(saved.createdAt) })}{" "}
           {t("row.changed", { name: names(saved.editedBy), when: when(saved.editedAt) })}
         </span>
-        <Button variant="danger" onClick={() => setConfirming(true)}>
-          {t("row.delete")}
-        </Button>
-        <Button
-          variant="primary"
-          disabled={body === saved.body}
-          onClick={() => {
-            bodyTyped.current = false;
-            void commit({ body });
-          }}
-        >
-          {t("row.saveBody")}
-        </Button>
-      </div>
+        {!full && (
+          <Button size="sm" variant="quiet" className="bases__danger" onClick={() => setConfirming(true)}>
+            {t("row.delete")}
+          </Button>
+        )}
+      </p>
       <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
@@ -185,14 +229,24 @@ export function RowPanel({
 }) {
   const t = useMessages("files");
   const common = useMessages("common");
+  const [confirming, setConfirming] = useState(false);
   return (
     <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent side="right" title={t("row.panel")} className="bases__panel">
-        <div className="bases__panel-head">
-          <AppLink className="app-link" route="baseRow" params={{ workspaceId, baseId: base.id, rowId }}>
-            <Icon icon={Maximize2} /> {t("row.fullPage")}
+      <DrawerContent
+        side="right"
+        variant="floating"
+        title={t("row.panel")}
+        className="bases__drawer bases__panel"
+      >
+        <div className="bases__drawer-head">
+          <AppLink
+            className="bases__drawer-link"
+            route="baseRow"
+            params={{ workspaceId, baseId: base.id, rowId }}
+          >
+            <Icon icon={Maximize2} size="sm" /> {t("row.fullPage")}
           </AppLink>
-          <Button size="sm" variant="ghost" onClick={onClose}>
+          <Button size="sm" variant="quiet" onClick={onClose}>
             {common("action.close")}
           </Button>
         </div>
@@ -205,21 +259,32 @@ export function RowPanel({
           rowId={rowId}
           onDeleted={onClose}
           full={false}
+          lead={base.title}
+          confirming={confirming}
+          setConfirming={setConfirming}
         />
       </DrawerContent>
     </Drawer>
   );
 }
 
-/** The row on a page of its own, with the way back to its base. */
+/** The row on a page of its own; the base's name leads back to it. */
 export function RowScreen() {
   const t = useMessages("files");
   const { workspaceId, baseId, rowId } = useRouteParams("baseRow");
   const go = useGo();
   const base = useApiQuery("getBase", { workspaceId, baseId });
   const row = useApiQuery("getBaseRow", { workspaceId, baseId, rowId });
+  const [confirming, setConfirming] = useState(false);
   useDocumentTitle(base.data?.title ?? t("bases.title"));
-  if (base.isPending) return <ScreenLoading />;
+  if (base.isPending) {
+    return (
+      <>
+        <h1 className="vr-visually-hidden">{t("row.panel")}</h1>
+        <ScreenLoading />
+      </>
+    );
+  }
   if (base.isError) {
     return (
       <>
@@ -235,13 +300,17 @@ export function RowScreen() {
   }
   const table = base.data.tables.find((each) => each.id === row.data?.tableId) ?? base.data.tables[0];
   return (
-    <div className="page files">
-      <AppLink className="app-link" route="base" params={{ workspaceId, baseId }}>
-        <Icon icon={ArrowLeft} /> {t("row.back", { base: base.data.title })}
-      </AppLink>
+    <Screen width="narrow" className="bases">
       <h1 className="vr-visually-hidden">{t("row.panel")}</h1>
+      <ScreenBar>
+        <MoreMenu>
+          <MenuItem tone="danger" icon={<Icon icon={Trash2} />} onSelect={() => setConfirming(true)}>
+            {t("row.delete")}
+          </MenuItem>
+        </MoreMenu>
+      </ScreenBar>
       {table === undefined ? (
-        <p className="page__muted">{t("base.noTable")}</p>
+        <p className="bases__note">{t("base.noTable")}</p>
       ) : (
         <RowEditor
           key={rowId}
@@ -250,9 +319,21 @@ export function RowScreen() {
           table={table}
           rowId={rowId}
           full
+          lead={
+            <AppLink
+              className="bases__back"
+              route="base"
+              params={{ workspaceId, baseId }}
+              aria-label={t("row.back", { base: base.data.title })}
+            >
+              {base.data.title}
+            </AppLink>
+          }
+          confirming={confirming}
+          setConfirming={setConfirming}
           onDeleted={() => void go("base", { workspaceId, baseId })}
         />
       )}
-    </div>
+    </Screen>
   );
 }

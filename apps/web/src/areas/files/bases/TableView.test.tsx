@@ -170,7 +170,7 @@ describe("a long grid", () => {
     await scroll(2100 * (ROW + 2));
     const last = await within(grid).findByRole("heading", { name: "Stage 20 100" });
     expect(last.closest("tr")?.getAttribute("aria-rowindex")).toBe("2022");
-    expect(within(grid).queryByRole("heading", { name: /^Stage 21/ })).toBeNull();
+    expect(within(grid).queryByRole("heading", { name: /^Stage 21/ }) === null).toBe(true);
   });
 
   test("a free value with none of its rows among the first 2,000 still heads its group, with its count", async () => {
