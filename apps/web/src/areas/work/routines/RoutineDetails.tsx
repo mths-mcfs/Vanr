@@ -45,6 +45,7 @@ export function RoutinePage({
   actors,
   channels,
   webhook,
+  removal,
 }: {
   workspaceId: string;
   routine: Routine;
@@ -53,6 +54,7 @@ export function RoutinePage({
   channels: Channel[];
   /** The webhook's secret is made and held by the screen, above its views (see `Routines.tsx`). */
   webhook: WebhookSecret;
+  removal: Removal;
 }) {
   const shell = useMessages("shell");
   const me = useMyId();
@@ -79,12 +81,15 @@ export function RoutinePage({
       back={back}
       done={done}
       webhook={webhook}
+      removal={removal}
     />
   );
 }
 
 /** Making a webhook's secret: whether it is on its way, and how to ask for one. */
 export type WebhookSecret = { making: boolean; make: () => void };
+/** Deleting is the screen's too: this page is gone as soon as the list forgets the routine. */
+export type Removal = { removing: boolean; remove: () => void };
 
 function RoutineView({
   workspaceId,
@@ -96,6 +101,7 @@ function RoutineView({
   back,
   done,
   webhook,
+  removal,
 }: {
   workspaceId: string;
   routine: Routine;
@@ -106,6 +112,7 @@ function RoutineView({
   back: ReactNode;
   done: () => void;
   webhook: WebhookSecret;
+  removal: Removal;
 }) {
   const shell = useMessages("shell");
   if (address.run !== undefined)
@@ -160,6 +167,7 @@ function RoutineView({
         mayEdit={mayEdit}
         actors={actors}
         channels={channels}
+        removal={removal}
       />
       <Schedule routine={routine} mayEdit={mayEdit} actors={actors} webhook={webhook} />
       <Steps workspaceId={workspaceId} routine={routine} />
@@ -175,12 +183,14 @@ function Identity({
   mayEdit,
   actors,
   channels,
+  removal,
 }: {
   workspaceId: string;
   routine: Routine;
   mayEdit: boolean;
   actors: Actors;
   channels: Channel[];
+  removal: Removal;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
@@ -214,7 +224,6 @@ function Identity({
   const run = useApiMutation("runRoutine", { invalidates: refresh, onError: failed });
   const intent = useRef<string | null>(null);
   const duplicate = useApiMutation("duplicateRoutine", { invalidates: refresh, onError: failed });
-  const remove = useApiMutation("deleteRoutine", { invalidates: refresh, onError: failed });
   const status = routine.running
     ? t("recur.running")
     : routine.pausedReason === "failures"
@@ -326,19 +335,8 @@ function Identity({
           confirmLabel={t("recur.delete")}
           cancelLabel={common("action.cancel")}
           tone="danger"
-          confirming={remove.isPending}
-          onConfirm={() =>
-            remove.mutate(
-              { workspaceId, routineId: routine.id },
-              {
-                onSuccess: () => {
-                  setDeleting(false);
-                  outcome.done(t("recur.deleted", { name: routine.name }));
-                  go(LIST, { replace: true });
-                },
-              },
-            )
-          }
+          confirming={removal.removing}
+          onConfirm={removal.remove}
         />
       )}
     </Group>

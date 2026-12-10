@@ -61,6 +61,13 @@ function RoutinesBody({
   const actors = useActors(workspaceId);
   const address = useSearch(RoutineAddress, LIST);
   const go = useRoutineGo(workspaceId);
+  const outcome = useOutcome();
+  // Deleting is done from here, like the webhook's secret: the routine's own page leaves the screen as
+  // soon as the list forgets the routine, before it could say so and go back to the list.
+  const remove = useApiMutation("deleteRoutine", {
+    invalidates: () => [{ method: "listRoutines", args: { workspaceId } }],
+    onError: (error) => outcome.failed(error),
+  });
   useDocumentTitle(shell("route.routines"));
   const routines = useApiQuery(
     "listRoutines",
@@ -123,6 +130,19 @@ function RoutinesBody({
         address={address}
         actors={actors}
         channels={channelList}
+        removal={{
+          removing: remove.isPending,
+          remove: () =>
+            remove.mutate(
+              { workspaceId, routineId: routine.id },
+              {
+                onSuccess: () => {
+                  outcome.done(t("recur.deleted", { name: routine.name }));
+                  go(LIST, { replace: true });
+                },
+              },
+            ),
+        }}
       />
     );
   }
