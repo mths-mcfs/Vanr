@@ -135,6 +135,8 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   // The draft takes a change that contradicts the official page and publishes it: nothing checks a draft.
   await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}`);
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title: DRAFT_TITLE }) });
+  // The page shows a read-only copy until its live document is ready: keys typed before then are lost.
+  await expect(editor).toHaveAttribute("contenteditable", "true");
   await editor.click();
   await page.keyboard.press("Control+End");
   await page.keyboard.type(" Loyal customers get a discount of up to 25%.");

@@ -124,7 +124,7 @@ test.describe("the calendar", () => {
     // The thread lists among the Principal Agent's once the agent answers in it, and opens from there.
     await page.goto(`/workspace/${owner.workspace.id}/agent`);
     const thread = page
-      .getByRole("region", { name: t("shell", "threads.title") })
+      .getByRole("region", { name: t("shell", "scout.conversations") })
       .getByRole("link", { name: /bluebird note/ });
     await thread.click({ timeout: 60_000 });
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent/[^/]+$`));
