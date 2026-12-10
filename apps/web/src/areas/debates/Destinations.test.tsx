@@ -31,7 +31,7 @@ const withProposal = (fields: Partial<DebateDestination> = {}) => {
   return server;
 };
 
-const section = async () => within(await screen.findByRole("region", { name: "Where the verdict goes" }));
+const section = async () => within(await screen.findByRole("group", { name: "Where the verdict goes" }));
 
 describe("the veto", () => {
   test("whoever runs the debate vetoes with a reason, and the verdict then creates nothing", async () => {

@@ -1,8 +1,8 @@
 // Debates end to end, against the real server and its runtime with the fake model. Sectors sit at the table
 // (no agent is made for it): each speaks through its own model call, with no agent, and the workspace's
 // Principal Agent writes the synthesis. In one, the owner puts a question to the Sales and Finance sectors
-// and a member from the debates page, in that speaking order, and finds it in the list with the member waited
-// on; the member's own list puts it under what needs them, as their turn. In the other, the sectors answer as
+// and a member from the debates page, in that speaking order, and finds it among the running debates, with
+// the member waited on at its table; the member's own list shows it as their turn. In the other, the sectors answer as
 // their descriptions script them, the member gives a position on their turn, the Principal Agent writes the
 // synthesis, and the owner reads the verdict, now with the sectors' names, and accepts it. In the third, a
 // member at the table votes and vetoes a verdict that then creates nothing, and the owner turns another
@@ -43,32 +43,35 @@ test.describe("the debates", () => {
 
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/debates`);
-    await expect(page.getByText(t("debates", "list.empty.title"))).toBeVisible();
+    await expect(page.getByText(t("debates", "list.empty"))).toBeVisible();
     await page
       .getByRole("button", { name: t("debates", "list.start") })
       .first()
       .click();
-    const dialog = page.getByRole("dialog", { name: t("debates", "start.title") });
-    await dialog
+    const form = page.getByRole("form", { name: t("debates", "start.title") });
+    await form
       .getByRole("textbox", { name: t("debates", "start.question") })
       .fill("Do we rent a second press?");
     // No agent is offered: the table is the sectors and the people.
-    await expect(dialog.getByRole("checkbox", { name: /Principal/ })).toHaveCount(0);
-    await dialog.getByRole("checkbox", { name: "Sales" }).click();
-    await dialog.getByRole("checkbox", { name: "Finance" }).click();
-    await dialog.getByRole("checkbox", { name: member.name }).click();
+    await expect(form.getByRole("switch", { name: /Principal/ })).toHaveCount(0);
+    await form.getByRole("switch", { name: "Sales" }).click();
+    await form.getByRole("switch", { name: "Finance" }).click();
+    await form.getByRole("switch", { name: member.name }).click();
     await expect(
-      dialog.getByRole("checkbox", { name: t("debates", "start.seat", { order: 3, name: member.name }) }),
+      form.getByRole("switch", { name: t("debates", "start.seat", { order: 3, name: member.name }) }),
     ).toBeVisible();
-    await expect(dialog.getByText(t("debates", "start.estimate.pick"))).toHaveCount(0);
-    await dialog.getByRole("button", { name: t("debates", "start.submit") }).click();
+    await expect(form.getByText(t("debates", "start.estimate.pick"))).toHaveCount(0);
+    await form.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page).toHaveURL(/\/debates\/[^/]+$/);
 
+    const table = page.getByRole("list", { name: t("debates", "row.seats") });
+    await expect(
+      table.getByRole("listitem").filter({ hasText: member.name }).getByText(t("debates", "row.waited")),
+    ).toBeVisible();
+
     await page.goto(`/workspace/${owner.workspace.id}/debates`);
-    const row = page.getByRole("article", { name: "Do we rent a second press?" });
-    await expect(row).toBeVisible();
-    await expect(row.getByText(t("debates", "row.waitsOn", { name: member.name }))).toBeAttached();
-    await expect(row.getByText(t("debates", "row.opening"))).toBeVisible();
+    const running = page.getByRole("list", { name: t("debates", "list.group.running") });
+    await expect(running.getByRole("link", { name: /Do we rent a second press\?/ })).toBeVisible();
 
     const { debates } = (await (await api.get(`${base}/debates`)).json()) as {
       debates: {
@@ -93,8 +96,9 @@ test.describe("the debates", () => {
 
     await signIn(member);
     await page.goto(`/workspace/${owner.workspace.id}/debates`);
-    const needs = page.getByRole("region", { name: t("debates", "list.group.you", { count: 1 }) });
-    const mine = needs.getByRole("article", { name: "Do we rent a second press?" });
+    const mine = page
+      .getByRole("list", { name: t("debates", "list.group.running") })
+      .getByRole("link", { name: /Do we rent a second press\?/ });
     await expect(mine).toBeVisible();
     await expect(mine.getByText(t("debates", "state.yourTurn"))).toBeVisible();
   });
@@ -120,17 +124,19 @@ test.describe("the debates", () => {
       .getByRole("button", { name: t("debates", "list.start") })
       .first()
       .click();
-    const dialog = page.getByRole("dialog", { name: t("debates", "start.title") });
-    await dialog
+    const form = page.getByRole("form", { name: t("debates", "start.title") });
+    await form
       .getByRole("textbox", { name: t("debates", "start.question") })
       .fill("Do we open a second shop?");
-    await dialog.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
-    await dialog.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
+    await form.getByRole("switch", { name: "Sales" }).click();
+    await form.getByRole("switch", { name: "Finance" }).click();
+    await form.getByRole("switch", { name: member.name }).click();
+    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
+    await form.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
+    await form.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
+    await form.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
     await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
-    await dialog.getByRole("checkbox", { name: "Sales" }).click();
-    await dialog.getByRole("checkbox", { name: "Finance" }).click();
-    await dialog.getByRole("checkbox", { name: member.name }).click();
-    await dialog.getByRole("button", { name: t("debates", "start.submit") }).click();
+    await form.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Do we open a second shop?" })).toBeVisible();
     const address = page.url();
     // Nobody steers but who opened it: the owner can conclude, and it waits on the member.
@@ -139,7 +145,7 @@ test.describe("the debates", () => {
 
     await signIn(member);
     await page.goto(address);
-    const turn = page.getByRole("region", { name: t("debates", "turn.title") });
+    const turn = page.getByRole("group", { name: t("debates", "turn.title") });
     await expect(turn).toBeVisible();
     await expect(page.getByRole("button", { name: t("debates", "steer.conclude") })).toHaveCount(0);
     await turn.getByRole("combobox", { name: t("debates", "turn.answer") }).click();
@@ -153,7 +159,7 @@ test.describe("the debates", () => {
     await expect(page.getByText(t("debates", "turn.sent"), { exact: true })).toBeVisible();
 
     // The round closes, the Principal Agent writes the synthesis, and the page follows without a reload.
-    const synthesis = page.getByRole("region", { name: t("debates", "out.title") });
+    const synthesis = page.getByRole("group", { name: t("debates", "out.title") });
     await expect(synthesis).toBeVisible({ timeout: 45_000 });
     await signIn(owner);
     await page.goto(address);
@@ -188,7 +194,7 @@ test.describe("the debates", () => {
         ),
       ),
     ).toBeVisible();
-    await expect(page.getByRole("region", { name: t("debates", "turn.title") })).toHaveCount(0);
+    await expect(page.getByRole("group", { name: t("debates", "turn.title") })).toHaveCount(0);
 
     const answer = await api.get(`${base}/debates`);
     const { debates } = (await answer.json()) as {
@@ -253,34 +259,34 @@ test.describe("the debates", () => {
       .getByRole("button", { name: t("debates", "list.start") })
       .first()
       .click();
-    const dialog = page.getByRole("dialog", { name: t("debates", "start.title") });
-    await dialog
-      .getByRole("textbox", { name: t("debates", "start.question") })
-      .fill("Do we close on Mondays?");
-    await dialog.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
-    await dialog.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
-    await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
-    await dialog.getByRole("checkbox", { name: "Sales" }).click();
-    await dialog.getByRole("checkbox", { name: "Finance" }).click();
-    await dialog.getByRole("checkbox", { name: member.name }).click();
-    await dialog.getByRole("combobox", { name: "Finance" }).click();
+    const form = page.getByRole("form", { name: t("debates", "start.title") });
+    await form.getByRole("textbox", { name: t("debates", "start.question") }).fill("Do we close on Mondays?");
+    await form.getByRole("switch", { name: "Sales" }).click();
+    await form.getByRole("switch", { name: "Finance" }).click();
+    await form.getByRole("switch", { name: member.name }).click();
+    await form.getByRole("combobox", { name: t("debates", "start.roleOf", { name: "Finance" }) }).click();
     await page.getByRole("option", { name: t("debates", "role.devil") }).click();
-    await dialog.getByRole("button", { name: t("debates", "start.submit") }).click();
+    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
+    await form.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
+    await form.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
+    await form.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
+    await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
+    await form.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Do we close on Mondays?" })).toBeVisible();
     const vetoed = page.url();
     const vetoedId = vetoed.split("/").pop() ?? "";
 
     await signIn(member);
     await page.goto(vetoed);
-    const turn = page.getByRole("region", { name: t("debates", "turn.title") });
+    const turn = page.getByRole("group", { name: t("debates", "turn.title") });
     await turn.getByRole("combobox", { name: t("debates", "turn.answer") }).click();
     await page.getByRole("option", { name: "No", exact: true }).click();
     await turn.getByRole("textbox", { name: t("debates", "turn.text") }).fill("Mondays bring the regulars.");
     await turn.getByRole("button", { name: t("debates", "turn.send") }).click();
-    await expect(page.getByRole("region", { name: t("debates", "out.title") })).toBeVisible({
+    await expect(page.getByRole("group", { name: t("debates", "out.title") })).toBeVisible({
       timeout: 45_000,
     });
-    const vote = page.getByRole("region", { name: t("debates", "vote.title") });
+    const vote = page.getByRole("group", { name: t("debates", "vote.title") });
     await vote.getByRole("combobox", { name: t("debates", "vote.answer") }).click();
     await page.getByRole("option", { name: "No", exact: true }).click();
     await vote.getByRole("button", { name: t("debates", "vote.send") }).click();
@@ -334,8 +340,8 @@ test.describe("the debates", () => {
       .toBe("done");
     await page.goto(`/workspace/${owner.workspace.id}/debates/${approvedId}`);
     await page.getByRole("button", { name: t("debates", "verdict.accept") }).click();
-    const destinations = page.getByRole("region", { name: t("debates", "dest.title") });
-    await destinations.getByText(t("debates", "dest.new")).click();
+    const destinations = page.getByRole("group", { name: t("debates", "dest.title") });
+    await destinations.getByRole("button", { name: t("debates", "dest.new") }).click();
     await destinations.getByRole("textbox", { name: t("debates", "dest.new.title") }).fill("Catalogue plan");
     await destinations
       .getByRole("textbox", { name: t("debates", "dest.new.body") })
