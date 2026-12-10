@@ -940,7 +940,7 @@ describe("the thread list after a lost channel", () => {
 describe("the Principal Agent's threads", () => {
   const sidebar = () => screen.getByRole("complementary", { name: "Workspace sidebar" });
   const listed = () =>
-    within(within(sidebar()).getByRole("region", { name: "Threads" }))
+    within(within(sidebar()).getByRole("region", { name: "Conversations" }))
       .queryAllByRole("link")
       .map((link) => link.textContent);
 
@@ -969,7 +969,7 @@ describe("the Principal Agent's threads", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Scout" })).toBeDefined();
     await waitFor(() => expect(listed()).toEqual(["Set up support"]));
 
-    await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
+    await app.user.click(within(sidebar()).getByRole("button", { name: "New conversation" }));
     await app.user.type(
       await screen.findByRole("textbox", { name: "Start a new thread" }),
       "Summarize the week{Enter}",
@@ -988,7 +988,7 @@ describe("the Principal Agent's threads", () => {
     const app = await open("/agent", "usr_ana", server);
     await app.user.type(await screen.findByRole("textbox", { name: "Start a new thread" }), "Busy{Enter}");
     await screen.findByRole("region", { name: "Thread" });
-    await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
+    await app.user.click(within(sidebar()).getByRole("button", { name: "New conversation" }));
     await app.user.type(await screen.findByRole("textbox", { name: "Start a new thread" }), "Idle{Enter}");
     await waitFor(() => expect(listed().sort()).toEqual(["Busy", "Idle"]));
     const busy = server.chat.threads.find((each) => each.openingText === "Busy");
@@ -1056,7 +1056,7 @@ describe("the Principal Agent's threads", () => {
     await waitFor(() =>
       expect(server.calls.some((call) => call.method === "listPrincipalThreads")).toBe(true),
     );
-    const band = within(sidebar()).getByRole("region", { name: "Threads" });
+    const band = within(sidebar()).getByRole("region", { name: "Conversations" });
     await waitFor(() => expect(within(band).queryByText("Threads didn't load.") === null).toBe(true));
     expect(within(band).queryByRole("button", { name: "Retry" }) === null).toBe(true);
   });
