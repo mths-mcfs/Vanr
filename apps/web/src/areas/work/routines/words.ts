@@ -1,9 +1,10 @@
-// How a routine's triggers and target read: "Every weekday at 09:00; when an issue is opened, filtered",
+// How a routine's triggers and target read: "Every weekday at 09:00 (Europe/Lisbon)" when the rule's zone isn't the
+// viewer's, "when an issue is opened, filtered",
 // "In #ops", "Starts Onboarding". A channel the person can't open is named as such, never by its id.
 import type { RoutineTarget, RoutineTrigger } from "@vanr/contract";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRuleWords } from "../calendar/EventDialog.tsx";
-import { describeRule } from "../time.ts";
+import { browserTimezone, describeRule } from "../time.ts";
 
 export const ROUTINE_EVENTS = ["issue.created", "debate.concluded"] as const;
 /** The domain events the workspace records that a routine may wait for; any other `<area>.<what>` is typed in. */
@@ -28,8 +29,14 @@ export function useTriggerText(): (trigger: RoutineTrigger) => string {
   const when = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
   return (trigger) => {
     switch (trigger.kind) {
-      case "schedule":
-        return describeRule(trigger.rule, words, locale);
+      case "schedule": {
+        // A rule reads its hours in its own zone; one written in another zone than the viewer's names it, so the
+        // hours aren't taken for the viewer's (the next run is always shown in the viewer's).
+        const text = describeRule(trigger.rule, words, locale);
+        return trigger.rule.timezone === browserTimezone()
+          ? text
+          : t("recur.when.zone", { when: text, zone: trigger.rule.timezone });
+      }
       case "once":
         return t("recur.when.once", { when: when.format(new Date(trigger.at)) });
       case "event": {

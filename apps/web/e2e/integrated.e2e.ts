@@ -202,7 +202,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       .getByRole("button", { name: t("work", "recur.new") })
       .first()
       .click();
-    const recipe = page.getByRole("dialog", { name: t("work", "recur.new") });
+    const recipe = page.getByRole("form", { name: t("work", "recur.new") });
     await recipe.getByRole("textbox", { name: t("work", "recur.form.name") }).fill("Clay count");
     await recipe
       .getByRole("textbox", { name: t("work", "recur.form.instruction") })
@@ -210,7 +210,8 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await recipe.getByRole("combobox", { name: t("work", "recur.form.trigger") }).click();
     await page.getByRole("option", { name: t("work", "recur.form.trigger.webhook") }).click();
     await recipe.getByRole("button", { name: t("work", "recur.form.create") }).click();
-    const routine = page.getByRole("article", { name: "Clay count" });
+    // The new routine opens on its own view.
+    const routine = page.getByRole("region", { name: "Clay count" });
     await routine.getByRole("button", { name: t("work", "recur.runNow") }).click();
     await expect(
       routine

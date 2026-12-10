@@ -5,80 +5,129 @@ process.env.TZ = "UTC";
 
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
+import { FakeSectors } from "../../sectors/fake-sectors.test.ts";
 import { readLimit } from "../limits.ts";
 
 const ROUTINES = "/workspace/workspace_birchwood/routines";
-const card = (name: string) => within(screen.getByRole("article", { name }));
+type App = Awaited<ReturnType<typeof renderApp>>;
+const row = (name: string) => screen.getByRole("link", { name }).closest("li") as HTMLElement;
+
+/** Opens a routine from the list: its own view, on the same screen. */
+async function openRoutine(app: App, name: string) {
+  await app.user.click(await screen.findByRole("link", { name }));
+  return within(await screen.findByRole("region", { name }));
+}
+
+/** Opens the form of a new routine. */
+async function newRoutine(app: App) {
+  await app.user.click(await screen.findByRole("button", { name: "New routine" }));
+  return within(await screen.findByRole("form", { name: "New routine" }));
+}
 
 describe("the routines", () => {
-  test("what each one does, when, where, and how its last run went", async () => {
-    await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { level: 1, name: "Routines" });
-    const digest = card("Morning digest");
-    expect(digest.getByText("Scout")).toBeDefined();
-    expect(digest.getByText("Every day at 09:00")).toBeDefined();
-    expect(digest.getByText("In a direct conversation with the agent")).toBeDefined();
-    expect(digest.getByText(/^Next run /)).toBeDefined();
-    expect(digest.getByText(/Last run .*: Done/)).toBeDefined();
-    const watcher = card("Invoice watcher");
-    expect(watcher.getByText("Paused")).toBeDefined();
-    expect(watcher.getByText("When its web address is called")).toBeDefined();
-    expect(watcher.getByText("In #print-queue")).toBeDefined();
+  test("one group per sector, each routine with when it runs and how its last run went", async () => {
+    const server = newServer();
+    new FakeSectors(server);
+    const digest = server.work.routines.find((each) => each.id === "rtn_digest");
+    if (digest !== undefined) digest.sectorId = "sec_print";
+    await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const print = within(await screen.findByRole("list", { name: "Print" }));
+    expect(print.getByRole("link", { name: "Morning digest" })).toBeDefined();
+    expect(print.getByText("Every day at 09:00")).toBeDefined();
+    expect(print.getByText(/^Done /)).toBeDefined();
+    expect(print.getByRole("switch", { name: "Run Morning digest" })).toBeDefined();
+    const none = within(screen.getByRole("list", { name: "Not in a sector" }));
+    expect(none.getByRole("link", { name: "Invoice watcher" })).toBeDefined();
+    expect(none.getByText("When its web address is called")).toBeDefined();
+    expect(none.getByText("Hasn't run yet")).toBeDefined();
+    // The list names no agent: routines belong to sectors.
+    expect(screen.queryByText("Tally") === null).toBe(true);
   });
 
-  test("run now: it starts, and its details show the run with a way into the conversation", async () => {
+  test("a routine opens on its own: what it does and when, its schedule, its steps and its runs", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    await screen.findByRole("article", { name: "Morning digest" });
-    await app.user.click(card("Morning digest").getByRole("button", { name: "Run now" }));
+    const digest = await openRoutine(app, "Morning digest");
+    expect(digest.getByRole("heading", { level: 1, name: "Morning digest" })).toBeDefined();
+    expect(digest.getByText("Every day at 09:00. In a direct conversation with the agent.")).toBeDefined();
+    expect(digest.getByRole("switch", { name: "On" })).toBeDefined();
+    // Its one trigger and where it answers are said once, in the sentence under its name.
+    const schedule = within(digest.getByRole("group", { name: "Schedule and trigger" }));
+    expect(schedule.getByText("Next run")).toBeDefined();
+    expect(schedule.queryByText("Every day at 09:00") === null).toBe(true);
+    const steps = within(digest.getByRole("group", { name: "Steps" }));
+    expect(steps.getByText("Sum up yesterday's print queue.")).toBeDefined();
+    expect(steps.queryByText("In a direct conversation with the agent") === null).toBe(true);
+    const runs = within(digest.getByRole("list", { name: "Recent runs" }));
+    expect(runs.getByText("Three jobs printed, one waiting for paper.")).toBeDefined();
+    expect(runs.getByText("Done")).toBeDefined();
+    // Its address keeps it: back goes to the list.
+    expect(app.address()).toBe("/workspace/workspace_birchwood/routines?routine=rtn_digest");
+    await app.user.click(digest.getByRole("link", { name: "Routines" }));
+    expect(await screen.findByRole("button", { name: "New routine" })).toBeDefined();
+  });
+
+  test("run now: it starts, and its run opens with a way into the conversation", async () => {
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
+    const digest = await openRoutine(app, "Morning digest");
+    await app.user.click(digest.getByRole("button", { name: "Run now" }));
     expect(await screen.findByText("Morning digest started")).toBeDefined();
-    const runs = await card("Morning digest").findByRole("list", { name: "Recent runs" });
-    await waitFor(() => expect(within(runs).getByText("Started by hand")).toBeDefined());
-    expect(within(runs).getAllByRole("link", { name: "Open the conversation" }).length).toBe(2);
+    const runs = within(await digest.findByRole("list", { name: "Recent runs" }));
+    await waitFor(() => expect(runs.getAllByRole("link").length).toBe(2));
     expect(
-      card("Morning digest").getByText(
-        "Up to $2.00 a run. The last 3 runs cost $0.12 on average, $0.30 at most.",
-      ),
+      digest.getByText("Up to $2.00 a run. The last 3 runs cost $0.12 on average, $0.30 at most."),
     ).toBeDefined();
+    await app.user.click(runs.getAllByRole("link")[0] as HTMLElement);
+    const run = within(await screen.findByRole("group", { name: "Run" }));
+    expect(run.getByText("Started by hand")).toBeDefined();
+    expect(run.getByRole("link", { name: "Open the conversation" })).toBeDefined();
   });
 
   test("an admin turns another person's routine on, and deletes one after confirming", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    await screen.findByRole("article", { name: "Invoice watcher" });
-    await app.user.click(card("Invoice watcher").getByRole("switch", { name: "Run Invoice watcher" }));
+    await app.user.click(await screen.findByRole("switch", { name: "Run Invoice watcher" }));
     expect(await screen.findByText("Invoice watcher turned on")).toBeDefined();
-    expect(app.server.work.routines.find((routine) => routine.id === "rtn_invoices")?.active).toBe(true);
-    await app.user.click(card("Morning digest").getByRole("button", { name: "Delete" }));
+    expect(app.server.work.routines.find((each) => each.id === "rtn_invoices")?.active).toBe(true);
+    const digest = await openRoutine(app, "Morning digest");
+    await app.user.click(digest.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Delete" }));
     const confirm = within(await screen.findByRole("alertdialog", { name: "Delete Morning digest?" }));
     await app.user.click(confirm.getByRole("button", { name: "Delete" }));
     expect(await screen.findByText("Morning digest deleted")).toBeDefined();
-    await waitFor(() =>
-      expect(screen.queryByRole("article", { name: "Morning digest" }) === null).toBe(true),
-    );
+    expect(await screen.findByRole("link", { name: "Invoice watcher" })).toBeDefined();
+    expect(screen.queryByRole("link", { name: "Morning digest" }) === null).toBe(true);
   });
 
   test("a routine answering in a channel the person can't open can't be duplicated", async () => {
     const server = newServer();
-    const watcher = server.work.routines.find((routine) => routine.id === "rtn_invoices");
+    const watcher = server.work.routines.find((each) => each.id === "rtn_invoices");
     if (watcher !== undefined) watcher.target = { kind: "channel", channelId: "ch_hidden" };
-    await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    await screen.findByRole("article", { name: "Invoice watcher" });
-    expect(card("Invoice watcher").getByText("In a channel you can't open")).toBeDefined();
-    expect(card("Invoice watcher").queryByRole("button", { name: "Duplicate" }) === null).toBe(true);
-    expect(card("Morning digest").getByRole("button", { name: "Duplicate" })).toBeDefined();
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
+    const opened = await openRoutine(app, "Invoice watcher");
+    expect(opened.getByText(/In a channel you can't open\./)).toBeDefined();
+    await app.user.click(opened.getByRole("button", { name: "More" }));
+    expect(await screen.findByRole("menuitem", { name: "Delete" })).toBeDefined();
+    expect(screen.queryByRole("menuitem", { name: "Duplicate" }) === null).toBe(true);
+    await app.user.keyboard("{Escape}");
+    await app.user.click(opened.getByRole("link", { name: "Routines" }));
+    const digest = await openRoutine(app, "Morning digest");
+    await app.user.click(digest.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    expect(await screen.findByText("Copy of Morning digest created, paused")).toBeDefined();
   });
 
   test("a member sees a routine of a channel they read, but can't run, pause or delete it, nor see its cost", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_iris" });
-    await screen.findByRole("article", { name: "Invoice watcher" });
+    await screen.findByRole("link", { name: "Invoice watcher" });
     // Ana's routine answers in her own conversation with the agent: Íris doesn't see it.
-    expect(screen.queryByRole("article", { name: "Morning digest" }) === null).toBe(true);
-    const watcher = card("Invoice watcher");
+    expect(screen.queryByRole("link", { name: "Morning digest" }) === null).toBe(true);
+    expect(within(row("Invoice watcher")).queryByRole("switch") === null).toBe(true);
+    expect(within(row("Invoice watcher")).getByText("Paused")).toBeDefined();
+    const watcher = await openRoutine(app, "Invoice watcher");
     expect(watcher.queryByRole("switch") === null).toBe(true);
     expect(watcher.queryByRole("button", { name: "Run now" }) === null).toBe(true);
-    expect(watcher.queryByRole("button", { name: "Delete" }) === null).toBe(true);
-    await app.user.click(watcher.getByRole("button", { name: "Details of Invoice watcher" }));
-    expect(await watcher.findByRole("region", { name: "Recent runs" })).toBeDefined();
-    expect(watcher.queryByRole("region", { name: "What it costs" }) === null).toBe(true);
+    expect(watcher.queryByRole("button", { name: "Edit" }) === null).toBe(true);
+    expect(await watcher.findByRole("list", { name: "Recent runs" })).toBeDefined();
+    expect(watcher.queryByText("What it costs") === null).toBe(true);
   });
 
   test("an admin who isn't in a private channel can't duplicate the routine that answers there", async () => {
@@ -94,16 +143,19 @@ describe("the routines", () => {
       createdAt: "2026-11-02T09:00:00.000Z",
       memberIds: ["usr_ana"],
     });
-    const watcher = server.work.routines.find((routine) => routine.id === "rtn_invoices");
+    const watcher = server.work.routines.find((each) => each.id === "rtn_invoices");
     if (watcher !== undefined) watcher.target = { kind: "channel", channelId: "ch_board" };
-    await renderApp({ path: ROUTINES, signedInAs: "usr_jonas", server });
-    await screen.findByRole("article", { name: "Invoice watcher" });
-    expect(card("Invoice watcher").queryByRole("button", { name: "Duplicate" }) === null).toBe(true);
+    const app = await renderApp({ path: ROUTINES, signedInAs: "usr_jonas", server });
+    const opened = await openRoutine(app, "Invoice watcher");
+    await app.user.click(opened.getByRole("button", { name: "More" }));
+    expect(await screen.findByRole("menuitem", { name: "Delete" })).toBeDefined();
+    expect(screen.queryByRole("menuitem", { name: "Duplicate" }) === null).toBe(true);
   });
 
   test("a double click on run now runs it once", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    const runNow = (await screen.findAllByRole("button", { name: "Run now" }))[0] as HTMLElement;
+    const digest = await openRoutine(app, "Morning digest");
+    const runNow = digest.getByRole("button", { name: "Run now" });
     const before = app.server.work.runs.length;
     fireEvent.click(runNow);
     fireEvent.click(runNow);
@@ -122,7 +174,8 @@ describe("the routines", () => {
     const server = newServer();
     server.force("runRoutine", { kind: "error", status: 500, code: "internal" });
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    const runNow = (await screen.findAllByRole("button", { name: "Run now" }))[0] as HTMLElement;
+    const digest = await openRoutine(app, "Morning digest");
+    const runNow = digest.getByRole("button", { name: "Run now" });
     await app.user.click(runNow);
     const sent = () => app.server.calls.filter((call) => call.method === "runRoutine");
     await waitFor(() => expect(sent().length).toBe(1));
@@ -142,12 +195,13 @@ describe("the routines", () => {
     crypto.randomUUID = () => "00000000-0000-4000-8000-000000000000";
     try {
       const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-      const buttons = await screen.findAllByRole("button", { name: "Run now" });
-      expect(buttons.length).toBeGreaterThan(1);
       const before = app.server.work.runs.length;
-      await app.user.click(buttons[0] as HTMLElement);
+      const digest = await openRoutine(app, "Morning digest");
+      await app.user.click(digest.getByRole("button", { name: "Run now" }));
       await waitFor(() => expect(app.server.work.runs.length).toBe(before + 1));
-      await app.user.click(buttons[1] as HTMLElement);
+      await app.user.click(digest.getByRole("link", { name: "Routines" }));
+      const watcher = await openRoutine(app, "Invoice watcher");
+      await app.user.click(watcher.getByRole("button", { name: "Run now" }));
       await waitFor(() => expect(app.server.work.runs.length).toBe(before + 2));
     } finally {
       crypto.randomUUID = original;
@@ -180,51 +234,63 @@ describe("the routines", () => {
 
   test("a cost written with a thousands separator is refused, a point is the decimal mark", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New routine" }));
-    await app.user.click(dialog.getByText("Limits"));
-    const cost = dialog.getByRole("textbox", { name: "Most it may spend per run (USD)" });
+    const form = await newRoutine(app);
+    await app.user.click(form.getByText("Limits"));
+    const cost = form.getByRole("textbox", { name: "Most it may spend per run (USD)" });
     await app.user.clear(cost);
     await app.user.type(cost, "10,000");
     expect(
-      dialog.getByText("An amount from 0.01 to 100, written like 1.50, with no thousands separator."),
+      form.getByText("An amount from 0.01 to 100, written like 1.50, with no thousands separator."),
     ).toBeDefined();
     await app.user.clear(cost);
     await app.user.type(cost, "1,5");
-    expect(dialog.getByText(/^An amount from 0.01 to 100/)).toBeDefined();
+    expect(form.getByText(/^An amount from 0.01 to 100/)).toBeDefined();
     await app.user.clear(cost);
     await app.user.type(cost, "1.5");
-    expect(dialog.queryByText(/^An amount from/) === null).toBe(true);
+    expect(form.queryByText(/^An amount from/) === null).toBe(true);
   });
 
   test("the limits keep what is typed until the routine is sent", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New routine" }));
-    expect(
-      dialog.getByText("Dollars, with up to two decimals after a point: 1.50. No thousands separator."),
-    ).toBeDefined();
-    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Limits");
-    await app.user.type(dialog.getByRole("textbox", { name: "Instruction" }), "Do it.");
-    await app.user.click(dialog.getByRole("combobox", { name: "Runs" }));
+    const form = await newRoutine(app);
+    await app.user.type(form.getByRole("textbox", { name: "Name" }), "Limits");
+    await app.user.type(form.getByRole("textbox", { name: "Instruction" }), "Do it.");
+    await app.user.click(form.getByRole("combobox", { name: "Runs" }));
     await app.user.click(await screen.findByRole("option", { name: "When a web address is called" }));
-    await app.user.click(dialog.getByText("Limits"));
-    const field = (name: string) => dialog.getByRole("textbox", { name });
+    const cost = "Most it may spend per run (USD)";
+    expect(form.queryByRole("textbox", { name: cost }) === null).toBe(true);
+    await app.user.click(form.getByText("Limits"));
+    expect(
+      form.getByText("Dollars, with up to two decimals after a point: 1.50. No thousands separator."),
+    ).toBeDefined();
+    const field = (name: string) => form.getByRole("textbox", { name });
     for (const [name, value] of [
-      ["Most it may spend per run (USD)", "1.5"],
+      [cost, "1.5"],
       ["Most minutes per run", "45"],
     ] as const) {
       await app.user.clear(field(name));
       await app.user.type(field(name), value);
       expect((field(name) as HTMLInputElement).value).toBe(value);
     }
+    // Closing the row and opening it again keeps what was typed.
+    await app.user.click(form.getByText("Limits"));
+    expect(form.queryByRole("textbox", { name: cost }) === null).toBe(true);
+    await app.user.click(form.getByText("Limits"));
+    expect((field(cost) as HTMLInputElement).value).toBe("1.5");
+    expect((field("Most minutes per run") as HTMLInputElement).value).toBe("45");
+    // A limit that can't be sent keeps the row open, so its reason stays in sight.
     await app.user.clear(field("Most steps per run"));
     await app.user.type(field("Most steps per run"), "0.25");
-    expect(dialog.getByText("A number from 1 to 50.")).toBeDefined();
-    expect(dialog.getByRole("button", { name: "Create routine" }).hasAttribute("disabled")).toBe(true);
+    expect(form.getByText("A number from 1 to 50.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Create routine" }).hasAttribute("disabled")).toBe(true);
+    await app.user.click(form.getByText("Limits"));
+    expect(form.getByText("A number from 1 to 50.")).toBeDefined();
     await app.user.clear(field("Most steps per run"));
     await app.user.type(field("Most steps per run"), "20");
-    await app.user.click(dialog.getByRole("button", { name: "Create routine" }));
+    // Sent with the row closed: the values are the ones typed.
+    await app.user.click(form.getByText("Limits"));
+    expect(form.queryByRole("textbox", { name: cost }) === null).toBe(true);
+    await app.user.click(form.getByRole("button", { name: "Create routine" }));
     expect(await screen.findByText("Limits created")).toBeDefined();
     const made = app.server.work.routines.find((routine) => routine.name === "Limits");
     expect([made?.policy.maxCostUsd, made?.policy.maxMinutes, made?.policy.maxSteps]).toEqual([1.5, 45, 20]);
@@ -232,13 +298,10 @@ describe("the routines", () => {
 
   test("a webhook's secret is made and shown once", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_jonas" });
-    await screen.findByRole("article", { name: "Invoice watcher" });
-    await app.user.click(card("Invoice watcher").getByRole("button", { name: "Details of Invoice watcher" }));
-    expect(
-      card("Invoice watcher").getByText("https://vanr.test/api/v1/hooks/routines/rtn_invoices"),
-    ).toBeDefined();
-    expect(card("Invoice watcher").getByText(/No secret yet/)).toBeDefined();
-    await app.user.click(card("Invoice watcher").getByRole("button", { name: "Make a secret" }));
+    const watcher = await openRoutine(app, "Invoice watcher");
+    expect(watcher.getByText("https://vanr.test/api/v1/hooks/routines/rtn_invoices")).toBeDefined();
+    expect(watcher.getByText("None yet: calls are refused")).toBeDefined();
+    await app.user.click(watcher.getByRole("button", { name: "Make a secret" }));
     const dialog = within(await screen.findByRole("dialog", { name: "The webhook's secret" }));
     expect(dialog.getByText(/^whsec_/)).toBeDefined();
     expect(dialog.getByText(/won't be shown again/)).toBeDefined();
@@ -246,27 +309,26 @@ describe("the routines", () => {
 
   test("a new routine reads its schedule back before it is created, and starts paused", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New routine" }));
-    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Paper check");
-    await app.user.type(dialog.getByRole("textbox", { name: "Instruction" }), "Count the paper left.");
-    await app.user.type(dialog.getByRole("textbox", { name: "Schedule" }), "every day at 9am");
-    expect(await dialog.findByText(/^Every day at 09:00\. Next run /)).toBeDefined();
-    await app.user.click(dialog.getByRole("button", { name: "Create routine" }));
+    const form = await newRoutine(app);
+    await app.user.type(form.getByRole("textbox", { name: "Name" }), "Paper check");
+    await app.user.type(form.getByRole("textbox", { name: "Instruction" }), "Count the paper left.");
+    await app.user.type(form.getByRole("textbox", { name: "Schedule" }), "every day at 9am");
+    expect(await form.findByText(/^Every day at 09:00\. Next run /)).toBeDefined();
+    await app.user.click(form.getByRole("button", { name: "Create routine" }));
     expect(await screen.findByText("Paper check created")).toBeDefined();
     expect(app.server.work.routines.find((routine) => routine.name === "Paper check")?.active).toBe(false);
-    expect(await screen.findByRole("article", { name: "Paper check" })).toBeDefined();
+    // The new routine opens.
+    expect(await screen.findByRole("region", { name: "Paper check" })).toBeDefined();
   });
 
   test("a schedule that isn't understood holds the routine back", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New routine" }));
-    await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Odd");
-    await app.user.type(dialog.getByRole("textbox", { name: "Instruction" }), "Do it.");
-    await app.user.type(dialog.getByRole("textbox", { name: "Schedule" }), "whenever the moon is full");
-    expect(await dialog.findByText(/That schedule wasn't understood/)).toBeDefined();
-    expect(dialog.getByRole("button", { name: "Create routine" }).hasAttribute("disabled")).toBe(true);
+    const form = await newRoutine(app);
+    await app.user.type(form.getByRole("textbox", { name: "Name" }), "Odd");
+    await app.user.type(form.getByRole("textbox", { name: "Instruction" }), "Do it.");
+    await app.user.type(form.getByRole("textbox", { name: "Schedule" }), "whenever the moon is full");
+    expect(await form.findByText(/That schedule wasn't understood/)).toBeDefined();
+    expect(form.getByRole("button", { name: "Create routine" }).hasAttribute("disabled")).toBe(true);
   });
 
   test("with no agent to set to work, a new routine can't be started", async () => {
@@ -290,9 +352,9 @@ describe("the routines", () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     expect(await screen.findByText("The routines could not be loaded")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("article", { name: "Morning digest" })).toBeDefined();
+    expect(await screen.findByRole("link", { name: "Morning digest" })).toBeDefined();
   });
-  test("a run with nothing to say says so in the person's language, and the full instruction opens in the details", async () => {
+  test("a run with nothing to say says so in the person's language, and the instruction shows in full", async () => {
     const server = newServer();
     server.work.runs.unshift({
       ...(server.work.runs[0] as (typeof server.work.runs)[number]),
@@ -304,29 +366,26 @@ describe("the routines", () => {
     const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
     if (digest !== undefined) digest.prompt = "Line one\nLine two\nLine three\nLine four is the end";
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    await screen.findByRole("article", { name: "Morning digest" });
-    await app.user.click(card("Morning digest").getByRole("button", { name: "Details of Morning digest" }));
-    expect(await card("Morning digest").findByText("The agent had nothing to report.")).toBeDefined();
-    const instruction = within(card("Morning digest").getByRole("region", { name: "Instruction" }));
-    expect(instruction.getByText(/Line four is the end/)).toBeDefined();
+    const opened = await openRoutine(app, "Morning digest");
+    expect(await opened.findByText("The agent had nothing to report.")).toBeDefined();
+    const steps = within(opened.getByRole("group", { name: "Steps" }));
+    expect(steps.getByText(/Line one Line two Line three Line four is the end/)).toBeDefined();
   });
 
   test("a schedule that couldn't be checked says so and checks again on retry", async () => {
     const server = newServer();
     server.force("parseRoutineSchedule", { kind: "error", status: 503, code: "unavailable" }, 4);
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
-    await app.user.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New routine" }));
-    await app.user.type(dialog.getByRole("textbox", { name: "Schedule" }), "every day at 9am");
-    expect(await dialog.findByText("The schedule couldn't be checked.")).toBeDefined();
-    await app.user.click(dialog.getByRole("button", { name: "Retry" }));
-    expect(await dialog.findByText(/^Every day at 09:00\. Next run /)).toBeDefined();
+    const form = await newRoutine(app);
+    await app.user.type(form.getByRole("textbox", { name: "Schedule" }), "every day at 9am");
+    expect(await form.findByText("The schedule couldn't be checked.")).toBeDefined();
+    await app.user.click(form.getByRole("button", { name: "Retry" }));
+    expect(await form.findByText(/^Every day at 09:00\. Next run /)).toBeDefined();
   });
   test("a time with impossible minutes isn't taken as a schedule", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New routine" }));
-    await app.user.type(dialog.getByRole("textbox", { name: "Schedule" }), "every day at 09:99");
-    expect(await dialog.findByText(/That schedule wasn't understood/)).toBeDefined();
+    const form = await newRoutine(app);
+    await app.user.type(form.getByRole("textbox", { name: "Schedule" }), "every day at 09:99");
+    expect(await form.findByText(/That schedule wasn't understood/)).toBeDefined();
   });
 });
