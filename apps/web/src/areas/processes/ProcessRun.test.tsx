@@ -3,7 +3,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import type { DecisionItem } from "@vanr/contract";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import { newServer, renderApp } from "../../../test/app.tsx";
-import { run, runStep, WORKSPACE, withProcesses } from "./testing.test.ts";
+import { invoiceSpec, run, runStep, WORKSPACE, withProcesses } from "./testing.test.ts";
 
 const RUN = `/workspace/${WORKSPACE}/processes/prc_invoices/runs`;
 
@@ -212,6 +212,28 @@ describe("a process run", () => {
     await app.user.click(await screen.findByRole("menuitem", { name: "Output" }));
     const output = within(await screen.findByRole("dialog", { name: "Output" }));
     expect(output.getByRole("figure", { name: "Output" }).textContent).toContain('"paid": true');
+  });
+
+  test("a page the run wrote to the wiki links to the page by its address, not by its id", async () => {
+    await openRun((fake) => {
+      const spec = invoiceSpec();
+      const pay = spec.steps.find((step) => step.id === "pay");
+      if (pay?.kind === "mutate_workspace")
+        pay.config = { target: "wiki_page", operation: "create", input: {} };
+      const published = fake.versions.at(-1);
+      if (published !== undefined) published.spec = spec;
+      fake.runs = [run("run_1", { status: "succeeded", finishedAt: "2026-11-10T09:00:40.000Z" })];
+      fake.steps = [
+        runStep("st_3", "pay", {
+          kind: "mutate_workspace",
+          status: "succeeded",
+          output: { pageId: "pg_press-checklist", version: 1 },
+        }),
+      ];
+    });
+    const produced = within(await screen.findByRole("list", { name: "What it produced" }));
+    const made = await produced.findByRole("link", { name: /Mark it paid/ });
+    expect(made.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/wiki/press-checklist`);
   });
 
   test("what the run produced links to where it lives; a dry run says what it would write", async () => {

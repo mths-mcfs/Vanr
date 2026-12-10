@@ -657,6 +657,9 @@ function Produced({
   stepOf: (id: string) => ProcessStep | undefined;
 }) {
   const t = useMessages("processes");
+  // A step records the page it wrote by id; the wiki opens a page by its slug.
+  const wrotePage = steps.some((step) => step.status === "succeeded" && text(step.output?.pageId) !== null);
+  const pages = useApiQuery("listWikiPages", { workspaceId }, { enabled: wrotePage });
   const made = steps.flatMap((step): Made[] => {
     if (step.status !== "succeeded" || step.output === null) return [];
     const spec = stepOf(step.stepId);
@@ -698,18 +701,22 @@ function Produced({
           link: <AppLink route="issue" params={{ workspaceId, issueSeq: String(out.number) }} />,
         },
       ];
-    // A page written to the wiki comes back as `pageId`, not `id`.
     const pageId = text(out.pageId);
-    if (config?.target === "wiki_page" && pageId !== null)
+    if (config?.target === "wiki_page" && pageId !== null) {
+      // No link while the list loads, or for a page this person can't read or that is gone.
+      const slug = pages.data?.find((page) => page.id === pageId)?.slug;
       return [
         {
           key: step.id,
           title: text(out.title) ?? name,
           detail: t("run.made.wiki_page"),
           value,
-          link: <AppLink route="wikiPage" params={{ workspaceId, pageId }} />,
+          ...(slug !== undefined && {
+            link: <AppLink route="wikiPage" params={{ workspaceId, pageId: slug }} />,
+          }),
         },
       ];
+    }
     return [
       {
         key: step.id,
