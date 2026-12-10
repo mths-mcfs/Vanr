@@ -16,17 +16,18 @@ describe("Atendimento (pt-BR)", () => {
     });
 
     expect(await screen.findByRole("heading", { level: 1, name: "Atendimento" })).toBeDefined();
-    expect(await screen.findByText("Nota interna · visível só para o time e agentes")).toBeDefined();
+    expect(await screen.findByRole("region", { name: "Fila de atendimento" })).toBeDefined();
+    expect(await screen.findByText("Nota interna · visível só para o time e o agente")).toBeDefined();
     expect(screen.getByRole("button", { name: "Carregar anteriores" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Tentar novamente" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Sugerir rascunho" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Enviar ao cliente" })).toBeDefined();
 
-    await app.user.click(screen.getByRole("tab", { name: "Nota interna" }));
+    await app.user.click(screen.getByRole("switch", { name: "Nota interna" }));
     expect(screen.getByRole("button", { name: "Salvar nota interna" })).toBeDefined();
     const noteBox = screen.getByRole("textbox", { name: "Nota interna" }) as HTMLTextAreaElement;
     await app.user.type(noteBox, "Nota sigilosa da equipe");
-    await app.user.click(screen.getByRole("tab", { name: "Responder ao cliente" }));
+    await app.user.click(screen.getByRole("switch", { name: "Nota interna" }));
     expect((screen.getByRole("textbox", { name: "Responder ao cliente" }) as HTMLTextAreaElement).value).toBe(
       "",
     );
@@ -34,7 +35,7 @@ describe("Atendimento (pt-BR)", () => {
 
     await app.user.click(screen.getByRole("link", { name: /Studio Maré/ }));
     expect(await screen.findByText("Estado incerto")).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Tentar novamente" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Tentar novamente" }) === null).toBe(true);
 
     await app.user.click(screen.getByRole("link", { name: /Marina Costa/ }));
     await screen.findByText("Marina Costa", { selector: "h2" });
