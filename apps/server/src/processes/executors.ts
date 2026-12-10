@@ -29,7 +29,7 @@ import type { ActorRef, EffectClass, MemoryKind, SectorBudgetPort, SectorGrantMo
 import { effectiveFilter } from "@vanr/engine/bases/view";
 import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, schema } from "@vanr/engine/db";
-import type { GateCall } from "@vanr/engine/effects";
+import { type GateCall, gate } from "@vanr/engine/effects";
 import { DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import { RUNNER_WRITE_ACTION, runnerOfService } from "@vanr/engine/process-spec";
@@ -78,16 +78,19 @@ import {
   type DebateCheckPort,
   EffectNotSent,
   type EffectPolicyPort,
+  type FanOutPort,
   type ProcessExecutors,
   type QueryBasePort,
   type StepContext,
   StepError,
   type StepResult,
+  toolPoliciesFor,
   type WorkspaceMutationPort,
 } from "./motor";
 import { runnerPort } from "./runner-port";
 import type { Tx } from "./service";
-import { factsOf } from "./simulate";
+import { factsOf, inputSummary, policyVerdict, stricter } from "./simulate";
+import { runSectorAgentTaskWorker, runSectorFanOut, type SectorConnectorReader } from "./worker-loop";
 
 const {
   agents,
@@ -265,6 +268,107 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
   };
 }
 
+/**
+ * Strict read-only `connector_read` dispatcher for ephemeral sector workers (S7).
+ * Enforces live action effective class === "K0" AND raw Effect Gate decision === "allow" (refusing "ask",
+ * unknown actions, runner actions, mail sends, confirm-gated mail reads, restricted/non-approved tool policies,
+ * and non-read MCP tools) while reusing existing workspace, grant, policy, and quota checks.
+ */
+export function createSectorConnectorReader(getDeps: () => AppDeps): SectorConnectorReader {
+  const policy = processEffectPolicy(getDeps);
+  return async ({ stepCtx, service, action, input, risk, onDispatched }) => {
+    const deps = getDeps();
+    if (!(await liveSector(deps, stepCtx.workspaceId, stepCtx.sectorId))) {
+      throw new Error("The sector is paused or archived");
+    }
+    if (runnerOfService(service) !== null) {
+      throw new Error(`Runner service "${service}" does not allow connector_read`);
+    }
+    const where = { workspaceId: stepCtx.workspaceId, sectorId: stepCtx.sectorId };
+    const toolName = `${service}.${action}`;
+    const serverEffect = (await policy.classify?.({ ...where, service, action })) ?? null;
+    if (serverEffect === null) {
+      throw new Error(`Unknown or unavailable connector action "${toolName}"`);
+    }
+    const effectiveClass = stricter(serverEffect, SENSITIVE_TOOL.test(toolName) ? "K3" : "K0");
+    if (effectiveClass !== "K0") {
+      throw new Error(
+        `Action "${toolName}" has effect class ${effectiveClass}; connector_read only allows K0 reads`,
+      );
+    }
+    const approvalPolicy = (await policy.approval?.({ ...where, tool: toolName })) ?? null;
+    let call: GateCall = {
+      tool: toolName,
+      effect: "K0",
+      destination: { kind: "none" },
+      raises: [{ flag: "A", source: toolName }],
+      input,
+      preview: { title: toolName, body: inputSummary(input) },
+      ...(approvalPolicy === "ask" ? { policy: "ask" as const } : {}),
+    };
+    const scopedPolicies = await toolPoliciesFor(deps.db, where, [toolName], null);
+    if (scopedPolicies.some((p) => p.restricted)) {
+      call = { ...call, policy: "ask" };
+    } else if (scopedPolicies.length > 0) {
+      const verdict = policyVerdict({
+        calls: [call],
+        ctx: { input: stepCtx.input, steps: stepCtx.steps },
+        policies: scopedPolicies,
+        risk,
+      });
+      if (verdict.outcome === "blocked") {
+        throw new Error(`A policy blocks "${toolName}"`);
+      }
+      if (verdict.outcome !== "approved") {
+        call = { ...call, policy: "ask" };
+      }
+    }
+    const decision = gate(risk, call);
+    if (decision.kind !== "allow") {
+      throw new Error(
+        `Effect gate refused "${toolName}" (${decision.kind}: ${decision.reason}); connector_read requires allow`,
+      );
+    }
+
+    const resource = sectorResourceOf(service);
+    if (resource) {
+      if (resource.kind === "data_source" && !(SECTOR_DB_ACTIONS as readonly string[]).includes(action)) {
+        throw new Error(`Data source action "${action}" is not read-only`);
+      }
+      if (resource.kind === "mail") {
+        const mail = sectorMailAction(action);
+        if (!mail || mail === "send") throw new Error(`Mail action "${action}" is not read-only`);
+      }
+      onDispatched(toolName);
+      const res = await sectorResourceAction(deps, { ...stepCtx, action, input }, resource);
+      return { text: JSON.stringify(res.output), source: toolName };
+    }
+
+    const picked = await sectorConnection(deps.db, where, service);
+    const row = picked?.row;
+    if (!picked || row?.status !== "active") {
+      throw new Error(`The sector holds no active ${service} connection`);
+    }
+    const tool = toolOf(row, action);
+    if (tool?.access !== "read") {
+      throw new Error(`${row.label}: "${action}" is not a read-only tool`);
+    }
+    const client = await mcpFor(deps, row);
+    await client.init();
+    onDispatched(toolName);
+    const res = await client.callTool(tool.name, input, { inputSchema: tool.inputSchema });
+    if (res.kind === "input_required") {
+      throw new Error(`${row.label} asked for input a worker can't give`);
+    }
+    if (res.kind === "task") {
+      throw new Error(`${row.label} started a long task a worker can't follow`);
+    }
+    const text = redactToolOutput(res.text, secretsSentBy(client));
+    if (res.isError) throw new Error(`${row.label}: ${text.slice(0, 1_000)}`);
+    return { text, source: toolName };
+  };
+}
+
 function connectorPort(getDeps: () => AppDeps): ConnectorActionPort {
   return {
     async execute(ctx) {
@@ -417,7 +521,10 @@ async function askSector(
   deps: AppDeps,
   ctx: StepContext,
   call: Pick<SectorCompleteInput, "system" | "prompt" | "what" | "source" | "model" | "maxTokens">,
-): Promise<{ ok: true; text: string; runId: string } | { ok: false; code: string; error: string }> {
+): Promise<
+  | { ok: true; text: string; runId: string; costUsd?: number }
+  | { ok: false; code: string; error: string; costUsd?: number }
+> {
   const sector = await liveSector(deps, ctx.workspaceId, ctx.sectorId);
   if (!sector) return { ok: false, code: "paused", error: "The sector is paused or archived" };
   return deps.runtime.completeForSector({
@@ -425,6 +532,7 @@ async function askSector(
     sectorId: ctx.sectorId,
     initiatedBy: personOf(ctx.actor),
     processRunId: ctx.runId,
+    signal: ctx.signal,
     ...call,
   });
 }
@@ -443,15 +551,34 @@ function taskPrompt(ctx: StepContext & { instructions: string }) {
 }
 
 /**
- * An agent task runs on the sector itself (`completeForSector`), with the step's model or the sector's profile: no
- * agent is granted, named or charged, whatever `agentId` an older spec still carries.
+ * An agent task runs on the sector itself with no agent granted, named or charged.
+ * Legacy specs without `tools`/`skills`/`maxTurns > 1` stay single-shot via `completeForSector`;
+ * specs with read-only worker tools, skills, or multi-turn bounds run the bounded sector worker loop.
  */
-function agentTaskPort(getDeps: () => AppDeps): AgentTaskPort {
+function agentTaskPort(getDeps: () => AppDeps, connectorRead: SectorConnectorReader): AgentTaskPort {
   return {
     async run(ctx) {
       const deps = getDeps();
       const sector = await liveSector(deps, ctx.workspaceId, ctx.sectorId);
       if (!sector) throw new StepError("process.agent_paused", "The sector is paused or archived");
+      const useWorkerLoop =
+        Boolean(ctx.tools && ctx.tools.length > 0) ||
+        Boolean(ctx.skills && ctx.skills.length > 0) ||
+        (ctx.maxTurns !== undefined && ctx.maxTurns > 1);
+      if (useWorkerLoop) {
+        return runSectorAgentTaskWorker(deps, {
+          stepCtx: ctx,
+          instructions: ctx.instructions,
+          userPrompt: taskPrompt(ctx),
+          tools: ctx.tools,
+          skills: ctx.skills,
+          maxTurns: ctx.maxTurns,
+          model: ctx.model ?? null,
+          stepRowId: ctx.stepRowId,
+          checkpoint: ctx.checkpoint,
+          connectorRead,
+        });
+      }
       const { model } = await sectorModel(deps, sector, ctx.model?.model, DEFAULT_MODEL);
       const res = await askSector(deps, ctx, {
         system:
@@ -462,7 +589,8 @@ function agentTaskPort(getDeps: () => AppDeps): AgentTaskPort {
         model,
         ...(ctx.model?.maxTokens ? { maxTokens: ctx.model.maxTokens } : {}),
       });
-      if (!res.ok) throw new StepError(`process.agent_${res.code}`, res.error, res.code === "failed");
+      if (!res.ok)
+        throw new StepError(`process.agent_${res.code}`, res.error, res.code === "failed", res.costUsd ?? 0);
       const text = res.text;
       let json: unknown = null;
       try {
@@ -474,7 +602,38 @@ function agentTaskPort(getDeps: () => AppDeps): AgentTaskPort {
         json !== null && typeof json === "object" && !Array.isArray(json)
           ? { text, json: json as Record<string, unknown> }
           : { text };
-      return { output, agentRunId: res.runId };
+      return {
+        output,
+        agentRunId: res.runId,
+        ...(res.costUsd !== undefined ? { costUsd: res.costUsd } : {}),
+      };
+    },
+  };
+}
+
+function fanOutPort(getDeps: () => AppDeps, connectorRead: SectorConnectorReader): FanOutPort {
+  return {
+    async execute(ctx) {
+      const deps = getDeps();
+      return runSectorFanOut(deps, {
+        stepCtx: ctx,
+        mode: ctx.mode,
+        itemsPath: ctx.itemsPath,
+        instructions: ctx.instructions,
+        tools: ctx.tools,
+        skills: ctx.skills,
+        maxTurns: ctx.maxTurns,
+        maxConcurrency: ctx.maxConcurrency,
+        maxItems: ctx.maxItems,
+        onItemError: ctx.onItemError,
+        reduceInstructions: ctx.reduceInstructions,
+        model: ctx.model ?? null,
+        sectorCap: ctx.sectorCap,
+        admitWorker: ctx.admitWorker,
+        stepRowId: ctx.stepRowId,
+        checkpoint: ctx.checkpoint,
+        connectorRead,
+      });
     },
   };
 }
@@ -873,11 +1032,13 @@ export function processExecutors(
   getDeps: () => AppDeps,
   budget: SectorBudgetPort,
 ): { executors: ProcessExecutors; effects: EffectPolicyPort } {
+  const connectorRead = createSectorConnectorReader(getDeps);
   return {
     executors: {
       code: quickJsCodeExecutor(),
       queryBase: queryBasePort(getDeps),
-      agentTask: agentTaskPort(getDeps),
+      agentTask: agentTaskPort(getDeps, connectorRead),
+      fanOut: fanOutPort(getDeps, connectorRead),
       businessCi: businessCiPort(getDeps, budget),
       debate: debatePort(getDeps, budget),
       connector: connectorPort(getDeps),

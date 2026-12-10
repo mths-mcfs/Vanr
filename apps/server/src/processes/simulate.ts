@@ -175,11 +175,11 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
       continue;
     }
     if (undecided) continue;
-    // Refusals hold back side effects and leaf agent steps, never checks or steps feeding a check; if a refused
+    // Refusals hold back side effects and leaf worker steps, never checks or steps feeding a check; if a refused
     // effect prevents a downstream check from running, that skipped check also holds everything behind it.
     const acts =
       isEffect(step) ||
-      (step.kind === "agent_task" &&
+      ((step.kind === "agent_task" || step.kind === "fan_out") &&
         ![...reach(spec, [step.id])].some((id) => CHECKS.has(kindOf.get(id) as ProcessStep["kind"])));
     const allowed =
       takenFrom.length > 0 &&
@@ -590,7 +590,7 @@ export function riskOf(
 
 /** Raises what a step that ran adds to the run's risk. */
 export function raiseAfter(risk: RiskTracker, step: ProcessStep, call?: GateCall) {
-  if (step.kind === "query_base" || step.kind === "agent_task")
+  if (step.kind === "query_base" || step.kind === "agent_task" || step.kind === "fan_out")
     risk.raise({ flag: "B", source: `${step.kind} ${step.id}` });
   else if (step.kind === "connector_action" || step.kind === "mutate_workspace")
     risk.record(call ?? effectCall(step));
@@ -873,6 +873,33 @@ function simulateStep(
       return { simulated: true, baseId: step.config.baseId, rows: [] };
     case "agent_task":
       return { simulated: true, instructions: step.config.instructions };
+    case "fan_out": {
+      const maxItems = step.config.maxItems ?? 50;
+      if (step.config.mode === "map") {
+        const rawPath = (step.config.itemsPath ?? "").trim();
+        const normalized = rawPath.startsWith("$.") ? rawPath.slice(2) : rawPath;
+        const resolved = normalized ? read(ctx, normalized) : null;
+        const totalFound = Array.isArray(resolved) ? resolved.length : null;
+        return {
+          simulated: true,
+          mode: "map",
+          itemsPath: rawPath,
+          ...(totalFound !== null ? { itemCount: Math.min(totalFound, maxItems), totalFound } : {}),
+          maxItems,
+          instructions: step.config.instructions,
+          ...(step.config.reduceInstructions ? { reduceInstructions: step.config.reduceInstructions } : {}),
+          items: [],
+        };
+      }
+      return {
+        simulated: true,
+        mode: "orchestrate",
+        maxItems,
+        instructions: step.config.instructions,
+        ...(step.config.reduceInstructions ? { reduceInstructions: step.config.reduceInstructions } : {}),
+        items: [],
+      };
+    }
     case "business_ci": {
       const calls = gatedEffects(sim.spec, step.id).map((s) => effectCall(s, contextFor(s)));
       const verdict = businessCiVerdict(step, ctx, sim.policies ?? [], risk, calls, { dry: true });

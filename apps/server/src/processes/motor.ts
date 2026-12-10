@@ -64,7 +64,12 @@ import { type BusinessCIOutcome, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { type GateCall, gate, type Preview, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
-import { type ProcessSpec, type ProcessStep, validateProcessSpec } from "@vanr/engine/process-spec";
+import {
+  type ProcessSpec,
+  type ProcessStep,
+  type SectorWorkerTool,
+  validateProcessSpec,
+} from "@vanr/engine/process-spec";
 import { and, eq, inArray, isNull, ne, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { isPublicChannel } from "../channels";
 import type { AppDeps } from "../context";
@@ -219,9 +224,18 @@ export interface StepContext {
   signal: AbortSignal;
 }
 
+/** Server-owned provenance metadata persisted in `process_run_steps.output._risk` and restored by `riskBefore` (S8). */
+export interface StepRiskProvenance {
+  readExternal?: boolean;
+  readPrivate?: boolean;
+  sources?: string[];
+}
+
 export interface StepResult {
   output: Record<string, unknown>;
   costUsd?: number;
+  /** Server-owned provenance raised by worker lookups (persisted as `_risk`, isolated from user output). */
+  risk?: StepRiskProvenance;
 }
 
 /** Runs a `deterministic_code` step somewhere sandboxed. Without one, the source is a JSON template (simulate.ts). */
@@ -242,11 +256,51 @@ export interface AgentTaskPort {
     ctx: StepContext & {
       instructions: string;
       agentId: string | null;
+      tools?: readonly SectorWorkerTool[];
+      skills?: readonly string[];
+      maxTurns?: number;
       /** The step's model profile; null: the sector's or the product's. */
       model?: ProcessStep["model"] | null;
       idempotencyKey: string;
+      /** Attempt row id & persisted checkpoint output for S10 crash-replay safety. */
+      stepRowId?: string;
+      checkpoint?: Record<string, unknown> | null;
     },
   ): Promise<StepResult & { agentRunId: string | null }>;
+}
+
+/** Acquires one sector-wide worker permit up to `cap`, holding it until `fn` settles (S6, S9). */
+export type WorkerAdmitter = <T>(
+  sectorId: string,
+  cap: number,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+) => Promise<T>;
+
+export interface FanOutPort {
+  execute(
+    ctx: StepContext & {
+      mode: "map" | "orchestrate";
+      itemsPath?: string;
+      instructions: string;
+      tools?: readonly SectorWorkerTool[];
+      skills?: readonly string[];
+      maxTurns?: number;
+      maxConcurrency?: number;
+      maxItems: number;
+      onItemError: "fail_fast" | "continue";
+      reduceInstructions?: string;
+      model?: ProcessStep["model"] | null;
+      idempotencyKey: string;
+      /** Effective sector-wide concurrency cap (from sector profile clamped to motor hardCap). */
+      sectorCap: number;
+      /** Unified sector-wide worker admission limiter shared across runs of the sector (S6). */
+      admitWorker: WorkerAdmitter;
+      /** Attempt row id & persisted checkpoint output for S10 crash-replay safety. */
+      stepRowId: string;
+      checkpoint: Record<string, unknown> | null;
+    },
+  ): Promise<StepResult>;
 }
 
 /**
@@ -341,6 +395,7 @@ export interface ProcessExecutors {
   code?: CodeExecutor;
   queryBase?: QueryBasePort;
   agentTask?: AgentTaskPort;
+  fanOut?: FanOutPort;
   businessCi?: BusinessCiPort;
   debate?: DebateCheckPort;
   connector?: ConnectorActionPort;
@@ -390,6 +445,8 @@ interface MotorConfig {
   executors: ProcessExecutors;
   effects?: EffectPolicyPort;
   stepsPerSector: number;
+  slots?: SectorSlots;
+  controllers?: Map<string, Set<AbortController>>;
 }
 
 /** A step that failed for a reason a new attempt won't fix, or one it might. */
@@ -398,8 +455,26 @@ export class StepError extends Error {
     readonly code: string,
     message: string,
     readonly retryable = false,
+    readonly costUsd = 0,
   ) {
     super(message);
+  }
+}
+
+/** Raised when a sector or process pauses mid-step after draining in-flight workers (S9). */
+export class StepPaused extends Error {
+  constructor(
+    readonly reason: Stop,
+    readonly costUsd = 0,
+  ) {
+    super(`Step paused: ${reason}`);
+  }
+}
+
+/** Raised when a run is canceled mid-step after draining in-flight workers (S9). */
+export class StepCanceled extends Error {
+  constructor(readonly costUsd = 0) {
+    super("Step canceled");
   }
 }
 
@@ -478,10 +553,49 @@ export function redactSecrets(text: string): string {
 const errorText = (err: unknown) =>
   redactSecrets((err instanceof Error ? err.message : String(err)).slice(0, 4_000)).slice(0, 2_000);
 
+/** Strips internal server-owned keys (`_risk`, `_progress`) before exposing step outputs to downstream contexts. */
+function stripInternalOutput(output: Record<string, unknown>): Record<string, unknown> {
+  if (!("_risk" in output) && !("_progress" in output)) return output;
+  const { _risk: _r, _progress: _p, ...clean } = output;
+  return clean;
+}
+
+/** Attaches server-owned `_risk` provenance to a step output, stripping any untrusted `_risk` / `_progress` keys (S8). */
+function withServerRisk(output: Record<string, unknown>, risk?: StepRiskProvenance): Record<string, unknown> {
+  const clean = stripInternalOutput(output);
+  if (!risk?.readExternal && !risk?.readPrivate) return clean;
+  const meta: StepRiskProvenance = {
+    ...(risk.readExternal ? { readExternal: true } : {}),
+    ...(risk.readPrivate ? { readPrivate: true } : {}),
+    ...(risk.sources?.length ? { sources: [...new Set(risk.sources)].slice(0, 20) } : {}),
+  };
+  return { ...clean, _risk: meta };
+}
+
+/** Reads server-owned `_risk` provenance persisted on a succeeded step row (S8). */
+function readStepRisk(output: Record<string, unknown> | null | undefined): StepRiskProvenance | null {
+  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
+  const raw = output._risk;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const readExternal = rec.readExternal === true;
+  const readPrivate = rec.readPrivate === true;
+  if (!readExternal && !readPrivate) return null;
+  const sources = Array.isArray(rec.sources)
+    ? rec.sources.filter((s): s is string => typeof s === "string" && s.length > 0).slice(0, 20)
+    : undefined;
+  return {
+    ...(readExternal ? { readExternal: true } : {}),
+    ...(readPrivate ? { readPrivate: true } : {}),
+    ...(sources?.length ? { sources } : {}),
+  };
+}
+
 /** The outputs of the steps that succeeded, by step id. */
 function outputsOf(latest: Map<string, StepRow>): Map<string, Record<string, unknown>> {
   const out = new Map<string, Record<string, unknown>>();
-  for (const [id, r] of latest) if (r.status === "succeeded" && r.output) out.set(id, r.output);
+  for (const [id, r] of latest)
+    if (r.status === "succeeded" && r.output) out.set(id, stripInternalOutput(r.output));
   return out;
 }
 
@@ -627,7 +741,14 @@ async function pauseFor(deps: AppDeps, run: RunRow, stop: Stop): Promise<MotorAc
 
 export type MotorAction =
   | { type: "end"; status: ProcessRunStatus }
-  | { type: "exec"; stepId: string; attempt: number; delayMs: number; sectorId: string }
+  | {
+      type: "exec";
+      stepId: string;
+      attempt: number;
+      delayMs: number;
+      sectorId: string;
+      stepKind?: ProcessStep["kind"];
+    }
   | { type: "wait"; topic: "decision" | "wake"; ms: number };
 
 /** The step `next` hands to `exec`, after the kill switch and the budget let it run. */
@@ -640,14 +761,22 @@ async function execAction(
   attempt: number,
   delayMs: number,
 ): Promise<MotorAction | null> {
-  const stop = await stopReason(deps, cfg, run, spec, stepOf(spec, stepId));
+  const step = stepOf(spec, stepId);
+  const stop = await stopReason(deps, cfg, run, spec, step);
   if (stop) return pauseFor(deps, run, stop);
   if (run.status === "paused" || run.status === "queued")
     await deps.db
       .update(processRuns)
       .set({ status: "running", error: null, errorCode: null, startedAt: run.startedAt ?? deps.now() })
       .where(and(eq(processRuns.id, run.id), inArray(processRuns.status, ["paused", "queued"])));
-  return { type: "exec", stepId, attempt, delayMs, sectorId: run.sectorId };
+  return {
+    type: "exec",
+    stepId,
+    attempt,
+    delayMs,
+    sectorId: run.sectorId,
+    ...(step ? { stepKind: step.kind } : {}),
+  };
 }
 
 /**
@@ -976,16 +1105,27 @@ async function riskBefore(
   spec: ProcessSpec,
   latest: Map<string, StepRow>,
 ) {
-  const done = [...latest.values()]
-    .filter((r) => r.status === "succeeded")
-    .map((r) => stepOf(spec, r.stepId))
-    .filter((s): s is ProcessStep => s !== null);
+  const succeededRows = [...latest.values()].filter((r) => r.status === "succeeded");
+  const done = succeededRows.map((r) => stepOf(spec, r.stepId)).filter((s): s is ProcessStep => s !== null);
   const classes = new Map<string, EffectClass | null>();
   for (const s of done)
     if (s.kind === "connector_action") classes.set(s.id, await serverClassOf(cfg, run, s));
-  return riskOf({ trigger: run.trigger, ...(await provenanceOf(deps.db, run)) }, done, (s) => ({
+  const risk = riskOf({ trigger: run.trigger, ...(await provenanceOf(deps.db, run)) }, done, (s) => ({
     serverEffect: classes.get(s.id) ?? null,
   }));
+  // S8: Restore server-owned Flag A / Flag B provenance persisted on completed worker / fan_out steps.
+  for (const r of succeededRows) {
+    const meta = readStepRisk(r.output);
+    if (!meta) continue;
+    if (meta.readExternal) {
+      const sources = meta.sources?.length ? meta.sources : [`${r.kind} ${r.stepId}`];
+      for (const src of sources) risk.raise({ flag: "A", source: src });
+    }
+    if (meta.readPrivate) {
+      risk.raise({ flag: "B", source: `${r.kind} ${r.stepId}` });
+    }
+  }
+  return risk;
 }
 
 // ---- Waits ----
@@ -1311,11 +1451,22 @@ async function failStepIn(
   const at = deps.now();
   const code = err instanceof StepError ? err.code : "process.step_error";
   const retryable = err instanceof StepError ? err.retryable : true;
+  const reportedCost =
+    err instanceof StepError && Number.isFinite(err.costUsd) ? Math.max(0, err.costUsd) : 0;
+  const [cur] = await tx
+    .select({ costUsd: processRunSteps.costUsd })
+    .from(processRunSteps)
+    .where(eq(processRunSteps.id, row.id))
+    .for("update");
+  const prevCost = cur?.costUsd ?? 0;
+  const nextCost = Math.max(prevCost, reportedCost);
+  const costDelta = Math.max(0, nextCost - prevCost);
   const [failed] = await tx
     .update(processRunSteps)
     .set({
       status: "failed",
       error: errorText(err),
+      costUsd: nextCost,
       // A staging the attempt left on a runner stays named, so the run's end still drops it (`releaseStagings`).
       output: sql`jsonb_build_object('errorCode', ${code}::text, 'retryable', ${retryable}::boolean) || case when ${processRunSteps.output} -> 'staging' is null then '{}'::jsonb else jsonb_build_object('staging', ${processRunSteps.output} -> 'staging') end`,
       finishedAt: at,
@@ -1323,6 +1474,12 @@ async function failStepIn(
     .where(and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, from)))
     .returning({ id: processRunSteps.id });
   if (!failed) return;
+  if (costDelta > 0) {
+    await tx
+      .update(processRuns)
+      .set({ costUsd: sql`${processRuns.costUsd} + ${costDelta}` })
+      .where(eq(processRuns.id, run.id));
+  }
   await tx
     .update(processRuns)
     .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
@@ -1462,6 +1619,11 @@ export async function stepExecute(
   const { row } = claim;
 
   const controller = new AbortController();
+  const activeSet = cfg.controllers?.get(runId) ?? new Set<AbortController>();
+  if (cfg.controllers) {
+    activeSet.add(controller);
+    cfg.controllers.set(runId, activeSet);
+  }
   const limit = step.caps?.timeoutMs ?? spec.caps?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -1479,30 +1641,89 @@ export async function stepExecute(
       steps: ctxData.steps,
       trigger: run.trigger,
       actor: run.startedBy ?? null,
-      untrusted: provenance.untrusted,
+      untrusted: provenance.untrusted || risk.flags.has("A"),
       risk: { flags: [...risk.flags], reasons: [...risk.reasons] },
       signal: controller.signal,
     };
     const effect: EffectProgress = { claimed: false };
+    const work = runKind(deps, cfg, run, spec, step, row, ctx, risk, effect);
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
         reject(timedOut(step, limit, effect));
       }, limit);
     });
-    const result = await Promise.race([runKind(deps, cfg, run, spec, step, row, ctx, risk, effect), timeout]);
+    let result: KindResult;
+    try {
+      result = await Promise.race([work, timeout]);
+    } catch (raceErr) {
+      // S9: When a fan_out attempt aborts on timeout, wait briefly for in-flight workers to settle before returning.
+      if (step.kind === "fan_out") {
+        await Promise.race([work.catch(() => {}), Bun.sleep(5_000)]);
+      }
+      throw raceErr;
+    }
     if (result === "waiting" || result === "recorded") return result === "waiting" ? "waiting" : "done";
-    tooLarge(result.output);
-    await deps.db.transaction((tx) => writeSuccess(tx, deps, run, row, result));
+    const output = withServerRisk(result.output, result.risk);
+    tooLarge(output);
+    await deps.db.transaction((tx) => writeSuccess(tx, deps, run, row, { ...result, output }));
     return "done";
   } catch (err) {
+    if (err instanceof StepPaused) {
+      await recordStepTransition(deps, run, row, "pending", err.costUsd);
+      await pauseFor(deps, run, err.reason);
+      return "paused";
+    }
+    if (err instanceof StepCanceled) {
+      await recordStepTransition(deps, run, row, "canceled", err.costUsd);
+      return "gone";
+    }
     if (!(err instanceof StepError)) log.warn("process.step_failed", { runId, stepId, attempt, err });
     // An attempt that already handed its step to a person (`waiting`) keeps it: a late timeout doesn't fail it.
     await failStep(deps, run, row, err, ["pending", "running"]);
     return "failed";
   } finally {
     if (timer) clearTimeout(timer);
+    if (cfg.controllers) {
+      activeSet.delete(controller);
+      if (activeSet.size === 0) cfg.controllers.delete(runId);
+    }
   }
+}
+
+/** Transitions a running/pending step on mid-step pause or cancel while preserving checkpoint output and cost delta. */
+async function recordStepTransition(
+  deps: AppDeps,
+  run: RunRow,
+  row: StepRow,
+  nextStatus: "pending" | "canceled",
+  reportedCost: number,
+) {
+  const cost = Number.isFinite(reportedCost) ? Math.max(0, reportedCost) : 0;
+  await deps.db.transaction(async (tx) => {
+    const [cur] = await tx
+      .select({ costUsd: processRunSteps.costUsd })
+      .from(processRunSteps)
+      .where(eq(processRunSteps.id, row.id))
+      .for("update");
+    const prevCost = cur?.costUsd ?? 0;
+    const nextCost = Math.max(prevCost, cost);
+    const delta = Math.max(0, nextCost - prevCost);
+    await tx
+      .update(processRunSteps)
+      .set({
+        status: nextStatus,
+        costUsd: nextCost,
+        ...(nextStatus === "canceled" ? { finishedAt: deps.now() } : {}),
+      })
+      .where(and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, ["pending", "running"])));
+    if (delta > 0) {
+      await tx
+        .update(processRuns)
+        .set({ costUsd: sql`${processRuns.costUsd} + ${delta}` })
+        .where(eq(processRuns.id, run.id));
+    }
+  });
 }
 
 type KindResult = (StepResult & { agentRunId?: string | null }) | "recorded" | "waiting";
@@ -1575,12 +1796,43 @@ async function runKind(
         ...ctx,
         instructions: step.config.instructions,
         agentId: step.config.agentId ?? null,
+        ...(step.config.tools ? { tools: step.config.tools } : {}),
+        ...(step.config.skills ? { skills: step.config.skills } : {}),
+        ...(step.config.maxTurns !== undefined ? { maxTurns: step.config.maxTurns } : {}),
         model: step.model ?? null,
         // An agent run is no outside effect: each attempt starts its own.
         idempotencyKey: `process:${run.id}:${step.id}:${row.attempt}`,
+        stepRowId: row.id,
+        checkpoint: row.output ?? null,
       });
       if (res.agentRunId) await requireLinkedAgentRun(deps.db, run, res.agentRunId);
       return res;
+    }
+    case "fan_out": {
+      if (!ex.fanOut) throw missing("fan-out runner");
+      const sectorCap = await sectorCapFor(deps.db, run.sectorId, cfg.stepsPerSector);
+      const slots = cfg.slots ?? defaultWorkerSlots;
+      return ex.fanOut.execute({
+        ...ctx,
+        mode: step.config.mode,
+        ...(step.config.itemsPath !== undefined ? { itemsPath: step.config.itemsPath } : {}),
+        instructions: step.config.instructions,
+        ...(step.config.tools ? { tools: step.config.tools } : {}),
+        ...(step.config.skills ? { skills: step.config.skills } : {}),
+        ...(step.config.maxTurns !== undefined ? { maxTurns: step.config.maxTurns } : {}),
+        ...(step.config.maxConcurrency !== undefined ? { maxConcurrency: step.config.maxConcurrency } : {}),
+        maxItems: step.config.maxItems ?? 50,
+        onItemError: step.config.onItemError ?? "continue",
+        ...(step.config.reduceInstructions !== undefined
+          ? { reduceInstructions: step.config.reduceInstructions }
+          : {}),
+        model: step.model ?? null,
+        idempotencyKey: `process:${run.id}:${step.id}:${row.attempt}`,
+        sectorCap,
+        admitWorker: (sectorId, cap, fn, signal) => slots.run(sectorId, cap, fn, signal),
+        stepRowId: row.id,
+        checkpoint: row.output ?? null,
+      });
     }
     case "business_ci":
       return businessCiStep(deps, cfg, run, spec, step, row, ctx, risk);
@@ -2467,21 +2719,29 @@ async function writeSuccess(
   result: StepResult & { agentRunId?: string | null },
 ) {
   const cost = Number.isFinite(result.costUsd) ? Math.max(0, result.costUsd ?? 0) : 0;
+  const [cur] = await tx
+    .select({ costUsd: processRunSteps.costUsd })
+    .from(processRunSteps)
+    .where(eq(processRunSteps.id, row.id))
+    .for("update");
+  const prevCost = cur?.costUsd ?? 0;
+  const nextCost = Math.max(prevCost, cost);
+  const delta = Math.max(0, nextCost - prevCost);
   const [done] = await tx
     .update(processRunSteps)
     .set({
       status: "succeeded",
       output: result.output,
-      costUsd: cost,
+      costUsd: nextCost,
       finishedAt: deps.now(),
       ...(result.agentRunId ? { agentRunId: result.agentRunId } : {}),
     })
     .where(and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, ["pending", "running"])))
     .returning({ id: processRunSteps.id });
-  if (done && cost > 0)
+  if (done && delta > 0)
     await tx
       .update(processRuns)
-      .set({ costUsd: sql`${processRuns.costUsd} + ${cost}` })
+      .set({ costUsd: sql`${processRuns.costUsd} + ${delta}` })
       .where(eq(processRuns.id, run.id));
 }
 
@@ -2598,13 +2858,14 @@ class Mailbox {
   }
 }
 
-/** At most `limit` active steps per sector at once (dynamically per sector); waits never take a slot. */
+/** At most `limit` active steps/workers per sector at once (dynamically per sector); waits never take a slot. */
 class SectorSlots {
   private active = new Map<string, number>();
   private caps = new Map<string, number>();
   private queues = new Map<string, (() => void)[]>();
 
-  async run<T>(sectorId: string, limit: number, fn: () => Promise<T>): Promise<T> {
+  async run<T>(sectorId: string, limit: number, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw new Error("Aborted");
     const cap = Math.max(1, limit);
     this.caps.set(sectorId, cap);
     this.grant(sectorId);
@@ -2613,10 +2874,23 @@ class SectorSlots {
     if (cur < cap && (!q || q.length === 0)) {
       this.active.set(sectorId, cur + 1);
     } else {
-      await new Promise<void>((wake) => {
+      await new Promise<void>((resolve, reject) => {
         const list = this.queues.get(sectorId) ?? [];
+        const onAbort = () => {
+          const idx = list.indexOf(wake);
+          if (idx >= 0) {
+            list.splice(idx, 1);
+            if (list.length === 0) this.queues.delete(sectorId);
+            reject(new Error("Aborted"));
+          }
+        };
+        const wake = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
         list.push(wake);
         this.queues.set(sectorId, list);
+        signal?.addEventListener("abort", onAbort, { once: true });
       });
     }
     try {
@@ -2645,11 +2919,14 @@ class SectorSlots {
     if (q.length === 0) this.queues.delete(sectorId);
   }
 
-  /** Active steps in the sector now. */
+  /** Active steps/workers in the sector now. */
   busy(sectorId: string) {
     return this.active.get(sectorId) ?? 0;
   }
 }
+
+/** Fallback worker slot limiter when `stepExecute` is called standalone outside a `ProcessMotor` instance. */
+const defaultWorkerSlots = new SectorSlots();
 
 // ---- The motor ----
 
@@ -2672,14 +2949,16 @@ export class ProcessMotor implements ProcessLaunchPort {
     private readonly getDeps: () => AppDeps,
     private readonly opts: ProcessMotorOptions,
   ) {
+    this.slots = new SectorSlots();
     this.cfg = {
       budget: opts.budget,
       ...(opts.budgetForTx ? { budgetForTx: opts.budgetForTx } : {}),
       executors: opts.executors ?? {},
       ...(opts.effects ? { effects: opts.effects } : {}),
       stepsPerSector: Math.max(1, opts.stepsPerSector ?? MAX_SECTOR_CONCURRENCY),
+      slots: this.slots,
+      controllers: new Map(),
     };
-    this.slots = new SectorSlots();
   }
 
   /** Started and not stopped. */
@@ -2731,6 +3010,9 @@ export class ProcessMotor implements ProcessLaunchPort {
     this.stopped = true;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
+    for (const set of this.cfg.controllers?.values() ?? []) {
+      for (const c of set) c.abort();
+    }
     for (const l of this.loops.values()) l.box.poke();
     await Promise.allSettled([...this.loops.values()].map((l) => l.done));
     // DBOS may still run a step until it shuts down: the binding stays until another motor takes it.
@@ -2956,6 +3238,8 @@ export class ProcessMotor implements ProcessLaunchPort {
       errorCode: "process.canceled",
       error: by?.type === "person" ? "Canceled by a person" : "Canceled",
     });
+    // S9: Abort any in-flight step/workers for this run immediately so they drain and release permits.
+    for (const c of this.cfg.controllers?.get(row.id) ?? []) c.abort();
     // The workflow may be in `recv` on either topic (a decision, or a wake for anything else): wake both, so it
     // reads the cancel now instead of at its next deadline.
     await this.poke(row.id, ["decision", "wake"]).catch((err) =>
@@ -3119,10 +3403,16 @@ export class ProcessMotor implements ProcessLaunchPort {
       let outcome: ExecOutcome;
       this.inflight++;
       try {
-        const cap = await sectorCapFor(this.getDeps().db, exec.sectorId, this.cfg.stepsPerSector);
-        outcome = await this.slots.run(exec.sectorId, cap, () =>
-          stepExecute(this.getDeps(), this.cfg, runId, exec.stepId, exec.attempt),
-        );
+        if (exec.stepKind === "fan_out") {
+          // S6: Parent fan_out orchestration does not occupy a worker permit while waiting on its own workers;
+          // each worker (and planner/reducer) acquires permits from `this.slots` under the sector cap.
+          outcome = await stepExecute(this.getDeps(), this.cfg, runId, exec.stepId, exec.attempt);
+        } else {
+          const cap = await sectorCapFor(this.getDeps().db, exec.sectorId, this.cfg.stepsPerSector);
+          outcome = await this.slots.run(exec.sectorId, cap, () =>
+            stepExecute(this.getDeps(), this.cfg, runId, exec.stepId, exec.attempt),
+          );
+        }
       } finally {
         this.inflight--;
       }

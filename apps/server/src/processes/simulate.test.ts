@@ -891,3 +891,102 @@ describe("runner checks and staged writes in a dry run", () => {
     expect(untrusted.wouldDo.filter((w) => w.decision !== "deny")).toEqual([]);
   });
 });
+
+describe("fan_out in walk and simulateProcess (S8, S13)", () => {
+  test("walk skips a fan_out leaf after a blocked business_ci even with another successful predecessor (S13)", () => {
+    const spec = valid({
+      version: 1,
+      name: "Guarded fan-out",
+      triggers: [{ kind: "manual" }],
+      entry: "prep",
+      steps: [
+        code("prep", { ready: true }),
+        {
+          id: "ci",
+          title: "Policy check",
+          kind: "business_ci",
+          config: { action: "Process batch", policyPageIds: ["pg_cap"] },
+        },
+        {
+          id: "worker",
+          title: "Parallel workers",
+          kind: "fan_out",
+          config: { mode: "map", itemsPath: "$.input.items", instructions: "Handle item" },
+        },
+      ],
+      edges: [
+        { from: "prep", to: "ci" },
+        { from: "prep", to: "worker" },
+        { from: "ci", to: "worker" },
+      ],
+    });
+    const res = walk(
+      spec,
+      new Map([
+        ["prep", { status: "succeeded", outcome: null }],
+        ["ci", { status: "succeeded", outcome: "blocked" }],
+      ]),
+    );
+    expect(res.ready).toBeNull();
+    expect(res.skipped).toEqual(["worker"]);
+    expect(res.complete).toBe(true);
+  });
+
+  test("simulateProcess projects fan_out map and orchestrate without LLM calls and raises Flag B", () => {
+    const spec = valid({
+      version: 1,
+      name: "Fan-out dry run",
+      triggers: [{ kind: "manual" }],
+      entry: "fan_map",
+      steps: [
+        {
+          id: "fan_map",
+          title: "Map items",
+          kind: "fan_out",
+          config: {
+            mode: "map",
+            itemsPath: "$.input.items",
+            instructions: "Inspect item",
+            maxItems: 5,
+            reduceInstructions: "Combine all",
+          },
+        },
+        {
+          id: "fan_orch",
+          title: "Orchestrate",
+          kind: "fan_out",
+          config: { mode: "orchestrate", instructions: "Split work" },
+        },
+        {
+          id: "notify",
+          title: "notify",
+          kind: "connector_action",
+          config: { service: "slack", action: "post", effect: "K2" },
+        },
+      ],
+      edges: [
+        { from: "fan_map", to: "fan_orch" },
+        { from: "fan_orch", to: "notify" },
+      ],
+    });
+    // With untrusted input (A) + fan_out raising B + external connector post raising C, rule of two asks.
+    const sim = simulateProcess({
+      spec,
+      input: { items: ["a", "b", "c"] },
+      allowedServices: ["slack"],
+      untrusted: true,
+    });
+    expect(sim.status).toBe("succeeded");
+    expect(sim.steps[0]?.output).toMatchObject({
+      simulated: true,
+      mode: "map",
+      itemCount: 3,
+      totalFound: 3,
+    });
+    expect(sim.steps[1]?.output).toMatchObject({
+      simulated: true,
+      mode: "orchestrate",
+    });
+    expect(sim.wouldDo).toEqual([{ tool: "slack.post", title: "notify", effect: "K2", decision: "ask" }]);
+  });
+});

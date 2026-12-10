@@ -155,24 +155,26 @@ export interface SectorCompleteInput {
   sourceChannelId?: string | null;
   /** The call's time limit (default 15 min). */
   timeoutMs?: number;
+  /** Caller cancellation signal (combined with `timeoutMs`). */
+  signal?: AbortSignal;
 }
 
 export type CompleteResult =
-  | { ok: true; text: string; runId: string }
+  | { ok: true; text: string; runId: string; costUsd?: number }
   | {
       ok: false;
       code: "budget" | "routine_budget" | "failed" | "personal_plan";
       error: string;
       /** Which cap rejected it (only on `budget` and `routine_budget`). */
       scope?: BudgetScope["kind"];
+      /** Settled cost when the provider billed before failing (0 when unbilled or refused before calling). */
+      costUsd?: number;
     };
 
 export type ModelToolUse = Extract<ModelContent, { type: "tool_use" }>;
 
-/** What `RuntimePort.modelTurn` asks for: one bounded, budget-reserved model turn with optional tools. */
-export interface ModelTurnInput {
-  agent: AgentRow;
-  /** Who asked (a subagent, routine, etc.). A personal-plan agent only serves whoever paired its runner. */
+interface ModelTurnBase {
+  /** Who asked (a subagent, routine, process step, etc.). A personal-plan agent only serves whoever paired its runner. */
   initiatedBy: string | null;
   system: string;
   messages: ModelMessage[];
@@ -181,21 +183,37 @@ export interface ModelTurnInput {
   maxTokens?: number;
   /** The feature that pays for the call in the ledger (required: without it the line has no owner). */
   source: UsageSource;
-  /** Caps beyond the agent's month (e.g. `workspaceBudgetScope`, `routine_run`, `debate`, `assignment`). */
+  /** Caps beyond the payer's own month (e.g. `workspaceBudgetScope`, `routine_run`, `debate`, `assignment`). */
   scopes?: readonly BudgetScope[];
-  assignmentId?: string;
-  debateId?: string;
   sourceChannelId?: string | null;
   /** The call's time limit (default 15 min). */
   timeoutMs?: number;
   /** Caller cancellation signal (combined with `timeoutMs`). */
   signal?: AbortSignal;
-  /** Claude model of a product call, in place of the agent's; another provider answers it with its utility model. */
-  model?: string;
-  channelId?: string | null;
+  /** Model override (for an agent, utility model on its provider; for a sector, step model over profile model). */
+  model?: string | null;
   processRunId?: string;
+}
+
+/** One bounded, budget-reserved model turn for an agent. */
+export interface AgentModelTurnInput extends ModelTurnBase {
+  agent: AgentRow;
+  assignmentId?: string;
+  debateId?: string;
+  channelId?: string | null;
   sectorId?: string;
 }
+
+/** One bounded, budget-reserved model turn for a sector itself (no agent), billed to workspace + sector caps. */
+export interface SectorModelTurnInput extends ModelTurnBase {
+  agent?: null;
+  workspaceId: string;
+  sectorId: string;
+  debateId?: string | null;
+}
+
+/** What `RuntimePort.modelTurn` asks for: one bounded, budget-reserved model turn with optional tools (agent or sector). */
+export type ModelTurnInput = AgentModelTurnInput | SectorModelTurnInput;
 
 export type ModelTurnResult =
   | {
