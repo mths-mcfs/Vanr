@@ -31,8 +31,12 @@ describe("the search", () => {
     expect(screen.queryByRole("button", { name: "Ask Scout" })).toBeNull();
     await app.user.type(field(), "notes");
     const files = await screen.findByRole("list", { name: "Files" });
-    // The link is named by the title alone, whatever the marks inside it.
-    const hit = within(files).getByRole("link", { name: "field-notes.txt" });
+    // A list item per result, its link named by the title alone, whatever the marks inside it.
+    const item = within(files)
+      .getAllByRole("listitem")
+      .find((each) => each.textContent?.includes("field-notes.txt"));
+    if (item === undefined) throw new Error("no list item for field-notes.txt");
+    const hit = within(item).getByRole("link", { name: "field-notes.txt" });
     expect(hit.getAttribute("href")).toBe("/workspace/workspace_birchwood/files?file=fil_notes");
     expect(hit.textContent).toContain("#design");
     expect(within(hit).getByText("notes", { selector: "mark" })).toBeDefined();

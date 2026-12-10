@@ -264,7 +264,8 @@ function Results({
         if (ofKind.length === 0) return null;
         const shown = only === null ? ofKind.slice(0, FIRST) : ofKind;
         return (
-          <Group key={kind} label={t(`search.kinds.${kind}`)}>
+          // A list of results: HitRow wraps a Row, so the group cannot tell on its own.
+          <Group key={kind} list label={t(`search.kinds.${kind}`)}>
             {shown.map((hit) => (
               <HitRow
                 key={`${hit.kind}:${hit.sourceId}:${hit.page ?? 0}`}
