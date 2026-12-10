@@ -539,18 +539,76 @@
     border-block-end: 0;
   }
 
-  .processes__facts {
-    display: grid;
-    grid-template-columns: max-content 1fr;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    margin: 0;
+  /* A run's page: groups of rows. Its one action and the "more" menu sit above the first group. */
+  .process-run__bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+    margin-bottom: var(--vr-space-4);
   }
 
-  .processes__facts dt {
+  .process-run__failed,
+  .process-run__drawer-error {
+    color: var(--vr-danger-fg);
+  }
+
+  /* Steps and what they made: the sentence column starts at the same place on every row, value or not. */
+  .process-run__line .vr-row__title {
+    flex: 0 0 13.5rem;
+  }
+
+  .process-run__line .vr-row__detail {
+    flex: 1 1 0;
+  }
+
+  /* A failed step's error is a sentence to read, not a label to scan: it wraps instead of being cut. */
+  .process-run__line--failed .vr-row__detail {
+    padding-block: var(--vr-space-1);
+    white-space: normal;
+    color: var(--vr-danger-fg);
+  }
+
+  .process-run__why .vr-row__value {
+    flex: 0 1 70%;
+    text-align: end;
+  }
+
+  .process-run__note-row .vr-row__title {
     color: var(--vr-fg-muted);
   }
 
-  .processes__facts dd {
+  /* The raw input, output, log and a step's record, in the code look, wide enough to read. */
+  .process-run__drawer.vr-drawer--floating {
+    gap: var(--vr-space-4);
+    width: min(40rem, calc(100vw - 2 * var(--_gap)));
+    padding: var(--vr-space-5);
+  }
+
+  .process-run__drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .process-run__drawer-title {
     margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .process-run__drawer-error,
+  .process-run__drawer-link {
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .process-run__drawer .processes__pre {
+    max-height: none;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 }
