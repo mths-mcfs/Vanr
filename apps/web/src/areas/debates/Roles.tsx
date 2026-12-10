@@ -1,42 +1,78 @@
+// Who sits at the table and what each one does there (debater, devil's advocate, checker), whoever the
+// round still waits on, and the person's own place; then the people's vote, counted apart from the table.
 import { isApiError } from "@vanr/client";
 import type { DebateDetail, DebateRole } from "@vanr/contract";
-import { Button, Field, Input, Select, SelectItem } from "@vanr/ui";
+import { Button, Field, Group, GroupActions, Input, Row, Select, SelectItem } from "@vanr/ui";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { useMajorityText } from "./Positions.tsx";
-import { type Directory, debateKeys, useDebateOutcome, useLatchedMutation, useMe } from "./shared.tsx";
+import { SeatFace, TextRow } from "./parts.tsx";
+import {
+  type Directory,
+  debateKeys,
+  seatsOf,
+  useDebateOutcome,
+  useLatchedMutation,
+  useMe,
+} from "./shared.tsx";
 import { ANSWER_MAX } from "./Talk.tsx";
 
-export function RolesLine({ debate, directory }: { debate: DebateDetail; directory: Directory }) {
+type Props = { workspaceId: string; debate: DebateDetail; directory: Directory; steers: boolean };
+
+/**
+ * The table, one row per seat in speaking order: the role when it isn't plain debating, and whether the round
+ * waits on that seat. While blind an agent's role is known only by its letter, so it gets a row of its own.
+ */
+export function TableGroup({ workspaceId, debate, directory, steers }: Props) {
   const t = useMessages("debates");
-  if (debate.roles.length === 0) return null;
-  const who = (entry: DebateDetail["roles"][number]) =>
-    entry.speaker !== null
-      ? directory.name(entry.speaker)
-      : t("pos.letter", { letter: entry.pseudonym ?? "?" });
+  const me = useMe(workspaceId).id;
+  const live = debate.status === "open";
+  const roleOf = (type: string, id: string) =>
+    debate.roles.find((entry) => entry.speaker?.type === type && entry.speaker.id === id)?.role;
+  const lettered = debate.roles.filter((entry) => entry.speaker === null);
+  const value = (parts: (string | null | undefined)[]) => parts.filter(Boolean).join(" · ");
   return (
-    <ul className="debate-roles" aria-label={t("roles.label")}>
-      {debate.roles.map((entry) => (
-        <li key={`${entry.role}:${entry.speaker?.type ?? "letter"}:${entry.speaker?.id ?? entry.pseudonym}`}>
-          {t("role.of", { role: t(`role.${entry.role}`), name: who(entry) })}
-        </li>
+    <Group list label={t("row.seats")}>
+      {seatsOf(debate).map((seat) => {
+        const role = roleOf(seat.type, seat.id);
+        const waited = live && seat.type === "person" && debate.waitingUserIds.includes(seat.id);
+        const thinking = live && seat.type !== "person" && debate.engagedAgentIds.includes(seat.id);
+        const state = waited
+          ? t(seat.id === me ? "state.yourTurn" : "row.waited")
+          : thinking
+            ? t("row.thinking")
+            : null;
+        return (
+          <Row
+            key={`${seat.type}:${seat.id}`}
+            leading={<SeatFace seat={seat} directory={directory} />}
+            title={directory.name(seat)}
+            value={value([role === undefined ? null : t(`role.${role}`), state])}
+            valueTone={waited && seat.id === me ? "decision" : "muted"}
+          />
+        );
+      })}
+      {lettered.map((entry) => (
+        <Row
+          key={`${entry.role}:${entry.pseudonym}`}
+          leading={
+            <span className="debate-post__letter" aria-hidden="true">
+              {entry.pseudonym ?? "?"}
+            </span>
+          }
+          title={t("pos.letter", { letter: entry.pseudonym ?? "?" })}
+          value={t(`role.${entry.role}`)}
+        />
       ))}
-    </ul>
+      <SeatChoice workspaceId={workspaceId} debate={debate} steers={steers} />
+    </Group>
   );
 }
 
 type Seat = "none" | Extract<DebateRole, "debater" | "devil">;
 
 // Only who runs the debate seats a person; a seated person can change their role or stand up (#173, card A4).
-export function SeatChoice({
-  workspaceId,
-  debate,
-  steers,
-}: {
-  workspaceId: string;
-  debate: DebateDetail;
-  steers: boolean;
-}) {
+function SeatChoice({ workspaceId, debate, steers }: Omit<Props, "directory">) {
   const t = useMessages("debates");
   const me = useMe(workspaceId);
   const outcome = useDebateOutcome(workspaceId, debate.id);
@@ -59,18 +95,17 @@ export function SeatChoice({
     );
   };
   return (
-    <section className="debate-section debate-seat" aria-labelledby="debate-seat">
-      <h2 className="debate-section__title" id="debate-seat">
-        {t("seat.title")}
-      </h2>
-      <Field label={t("seat.label")}>
-        <Select value={current} onValueChange={choose} disabled={take.isPending}>
+    <Row
+      kind="property"
+      title={t("seat.label")}
+      value={
+        <Select aria-label={t("seat.label")} value={current} onValueChange={choose} disabled={take.isPending}>
           <SelectItem value="none">{t("seat.none")}</SelectItem>
           <SelectItem value="debater">{t("seat.debater")}</SelectItem>
           <SelectItem value="devil">{t("seat.devil")}</SelectItem>
         </Select>
-      </Field>
-    </section>
+      }
+    />
   );
 }
 
@@ -101,53 +136,69 @@ export function PeopleVote({ workspaceId, debate }: { workspaceId: string; debat
         },
       },
     );
-  return (
-    <section className="debate-section debate-vote" aria-labelledby="debate-vote">
-      <h2 className="debate-section__title" id="debate-vote">
-        {t("vote.title")}
-      </h2>
-      {seated && <p className="debate-section__note">{t("vote.body")}</p>}
+  const content = (
+    <Group list={false} label={t("vote.title")}>
+      {seated && <TextRow tone="muted">{t("vote.body")}</TextRow>}
       {debate.peopleMajority !== null && (
-        <p className="debate-vote__tally">{t("vote.tally", { text: majorityText(debate.peopleMajority) })}</p>
+        <Row kind="property" title={t("vote.people")} value={majorityText(debate.peopleMajority)} />
       )}
-      {mine !== null && <p role="status">{t("vote.mine", { answer: mine.answer })}</p>}
-      {seated && (
-        <form
-          className="debate-vote__form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (answer.trim() !== "") send(answer.trim());
-          }}
-        >
-          <Field label={t("vote.answer")}>
-            {debate.options.length > 0 ? (
-              <Select value={answer} onValueChange={setAnswer} placeholder={t("turn.answer.pick")}>
+      {mine !== null && <TextRow role="status">{t("vote.mine", { answer: mine.answer })}</TextRow>}
+      {seated &&
+        (debate.options.length > 0 ? (
+          <Row
+            kind="property"
+            title={t("vote.answer")}
+            value={
+              <Select
+                aria-label={t("vote.answer")}
+                value={answer}
+                onValueChange={setAnswer}
+                placeholder={t("turn.answer.pick")}
+              >
                 {debate.options.map((option) => (
                   <SelectItem key={option} value={option}>
                     {option}
                   </SelectItem>
                 ))}
               </Select>
-            ) : (
+            }
+          />
+        ) : (
+          <div className="debate-field">
+            <Field label={t("vote.answer")}>
               <Input
                 value={answer}
                 maxLength={ANSWER_MAX}
                 onChange={(event) => setAnswer(event.target.value)}
               />
-            )}
-          </Field>
-          <div className="debate-vote__actions">
-            {mine !== null && (
-              <Button variant="ghost" disabled={vote.isPending} onClick={() => send(null)}>
-                {t("vote.clear")}
-              </Button>
-            )}
-            <Button type="submit" disabled={answer.trim() === "" || vote.isPending} loading={vote.isPending}>
-              {mine === null ? t("vote.send") : t("vote.change")}
-            </Button>
+            </Field>
           </div>
-        </form>
+        ))}
+      {seated && (
+        <GroupActions>
+          {mine !== null && (
+            <Button variant="quiet" disabled={vote.isPending} onClick={() => send(null)}>
+              {t("vote.clear")}
+            </Button>
+          )}
+          <Button type="submit" disabled={answer.trim() === "" || vote.isPending} loading={vote.isPending}>
+            {mine === null ? t("vote.send") : t("vote.change")}
+          </Button>
+        </GroupActions>
       )}
-    </section>
+    </Group>
+  );
+  if (!seated) return content;
+  return (
+    <form
+      className="debate-vote"
+      aria-label={t("vote.title")}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (answer.trim() !== "") send(answer.trim());
+      }}
+    >
+      {content}
+    </form>
   );
 }

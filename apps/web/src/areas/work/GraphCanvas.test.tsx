@@ -629,34 +629,35 @@ describe("List/Graph screen toggles", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Restock the paper room" })).toBeDefined();
   });
 
-  test("routine details toggles between List and Graph views", async () => {
+  test("a routine opens its graph and goes back to its details", async () => {
     const app = await renderApp({
       path: "/workspace/workspace_birchwood/routines",
       signedInAs: "usr_ana",
     });
-    await screen.findByRole("heading", { level: 1, name: "Routines" });
-    const card = within(screen.getByRole("article", { name: "Morning digest" }));
-    await app.user.click(card.getByRole("button", { name: "Details of Morning digest" }));
-    const mode = card.getByRole("group", { name: "View mode" });
-    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
-    expect(await card.findByRole("region", { name: "Routine flow graph" })).toBeDefined();
+    await app.user.click(await screen.findByRole("link", { name: "Morning digest" }));
+    const routine = within(await screen.findByRole("region", { name: "Morning digest" }));
+    await app.user.click(routine.getByRole("link", { name: "See it as a graph" }));
+    expect(await screen.findByRole("region", { name: "Routine flow graph" })).toBeDefined();
+    expect(app.address()).toBe("/workspace/workspace_birchwood/routines?routine=rtn_digest&view=graph");
+    await app.user.click(screen.getByRole("link", { name: "Morning digest" }));
+    expect(await screen.findByRole("region", { name: "Morning digest" })).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Routine flow graph" }) === null).toBe(true);
   });
 
-  test("debate page toggles between List and Graph views", async () => {
+  test("debate page opens its graph and goes back to the page", async () => {
     const app = await renderApp({
       path: "/workspace/workspace_birchwood/debates",
       signedInAs: "usr_ana",
     });
     await screen.findByRole("heading", { level: 1, name: "Debates" });
-    const links = screen
-      .getAllByRole("link")
-      .filter((link) => link.getAttribute("href")?.includes("/debates/"));
-    const firstLink = links[0];
-    expect(firstLink).toBeDefined();
-    if (firstLink !== undefined) await app.user.click(firstLink);
-    const mode = await screen.findByRole("group", { name: "View mode" });
-    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
+    await app.user.click(screen.getByRole("link", { name: /^Which logo goes on the new sign\?/ }));
+    await screen.findByRole("heading", { level: 1, name: "Which logo goes on the new sign?" });
+    await app.user.click(screen.getByRole("link", { name: "See it as a graph" }));
     expect(await screen.findByRole("region", { name: "Debate flow graph" })).toBeDefined();
+    expect(screen.queryByRole("link", { name: "See it as a graph" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("link", { name: "Which logo goes on the new sign?" }));
+    expect(await screen.findByRole("link", { name: "See it as a graph" })).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Debate flow graph" }) === null).toBe(true);
   });
 
   test("assignment Graph view stays subscribed to channel realtime updates", async () => {
@@ -724,7 +725,7 @@ describe("List/Graph screen toggles", () => {
     expect(await screen.findByRole("region", { name: "Assignment graph" })).toBeDefined();
   });
 
-  test("debate preserves unsent PeopleVote draft across List <-> Graph toggles", async () => {
+  test("debate keeps an unsent people's vote across going to the graph and back", async () => {
     const server = newServer();
     const debate = server.debates.debates.find((each) => each.id === "deb_logo");
     debate?.speakers.push({ type: "person", id: "usr_ana" });
@@ -733,42 +734,43 @@ describe("List/Graph screen toggles", () => {
       signedInAs: "usr_ana",
       server,
     });
-    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
-    const field = vote.getByRole("textbox", { name: "Your vote" });
-    await app.user.type(field, "Round mark");
+    const vote = within(await screen.findByRole("form", { name: "The people's vote" }));
+    await app.user.type(vote.getByRole("textbox", { name: "Your vote" }), "Round mark");
 
-    const mode = screen.getByRole("group", { name: "View mode" });
-    await app.user.click(within(mode).getByRole("button", { name: "Graph" }));
+    await app.user.click(screen.getByRole("link", { name: "See it as a graph" }));
     await screen.findByRole("region", { name: "Debate flow graph" });
-    await app.user.click(within(mode).getByRole("button", { name: "List" }));
+    expect(screen.queryByRole("form", { name: "The people's vote" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("link", { name: "Which logo goes on the new sign?" }));
 
-    const after = within(screen.getByRole("region", { name: "The people's vote" })).getByRole("textbox", {
-      name: "Your vote",
-    });
-    expect((after as HTMLInputElement).value).toBe("Round mark");
+    const back = within(await screen.findByRole("form", { name: "The people's vote" }));
+    expect((back.getByRole("textbox", { name: "Your vote" }) as HTMLInputElement).value).toBe("Round mark");
   });
 
-  test("routine details keeps in-flight Webhook secret creation mounted across List <-> Graph toggles", async () => {
+  test("a webhook secret being made isn't lost when the routine goes to its graph and back", async () => {
     const server = newServer();
     const app = await renderApp({
       path: "/workspace/workspace_birchwood/routines",
       signedInAs: "usr_ana",
       server,
     });
-    await screen.findByRole("heading", { level: 1, name: "Routines" });
-    const card = within(screen.getByRole("article", { name: "Invoice watcher" }));
-    await app.user.click(card.getByRole("button", { name: "Details of Invoice watcher" }));
+    await app.user.click(await screen.findByRole("link", { name: "Invoice watcher" }));
+    const routine = within(await screen.findByRole("region", { name: "Invoice watcher" }));
 
     const held = server.hold("createRoutineWebhookSecret");
-    await app.user.click(card.getByRole("button", { name: "Make a secret" }));
-    // Toggle to Graph while the secret creation request is still in-flight.
-    await app.user.click(
-      within(card.getByRole("group", { name: "View mode" })).getByRole("button", { name: "Graph" }),
-    );
-    await card.findByRole("region", { name: "Routine flow graph" });
+    await app.user.click(routine.getByRole("button", { name: "Make a secret" }));
+    // To the graph while the secret is still being made: the view that asked for it is gone.
+    await app.user.click(routine.getByRole("link", { name: "See it as a graph" }));
+    await screen.findByRole("region", { name: "Routine flow graph" });
     held.release();
-    // Webhook stayed mounted, so the one-time secret dialog still appears and is never lost!
-    expect(await screen.findByRole("dialog", { name: "The webhook's secret" })).toBeDefined();
+    // The screen holds the secret above its views: it is shown once, on the graph.
+    const shown = within(await screen.findByRole("dialog", { name: "The webhook's secret" }));
+    expect(shown.getByText(/^whsec_/)).toBeDefined();
+    // And back on the routine, the secret it made is there.
+    await app.user.click(shown.getByRole("button", { name: "Close" }));
+    await app.user.click(screen.getByRole("link", { name: "Invoice watcher" }));
+    const back = within(await screen.findByRole("region", { name: "Invoice watcher" }));
+    expect(await back.findByText("Made")).toBeDefined();
+    expect(back.getByRole("button", { name: "Replace the secret" })).toBeDefined();
   });
 
   test("assignment keeps unsaved settings input across the map and back, and supports keyboard node inspection", async () => {

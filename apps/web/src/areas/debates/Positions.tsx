@@ -1,7 +1,9 @@
-// The positions as a grid: one row per participant, one column per round, and the agents' majority of each
-// closed round at the foot. While the debate runs an agent's row carries only the letter the server sent;
+// The positions as a table in a group: one line per participant, one column per round, and the majority of
+// each closed round at the foot; its last row opens the debate drawn as a graph. While the debate runs an agent's row carries only the letter the server sent;
 // its name shows once the server reveals who spoke. A change of position says whether it came with a reason.
 import type { DebateDetail, DebateMajority, DebatePost } from "@vanr/contract";
+import { Group, Row } from "@vanr/ui";
+import type { ReactElement } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import type { Directory } from "./shared.tsx";
 
@@ -32,12 +34,26 @@ export function useMajorityText(): (majority: DebateMajority | null | undefined)
   };
 }
 
-export function Positions({ debate, directory }: { debate: DebateDetail; directory: Directory }) {
+export function Positions({
+  debate,
+  directory,
+  graph,
+}: {
+  debate: DebateDetail;
+  directory: Directory;
+  /** The link that opens the graph, without children. */
+  graph: ReactElement;
+}) {
   const t = useMessages("debates");
   const speaker = useSpeaker(directory);
   const majorityText = useMajorityText();
   const rounds = debate.track.roundLimit;
-  if (rounds.length === 0) return null;
+  if (rounds.length === 0)
+    return (
+      <Group>
+        <Row title={t("view.graph")} link={graph} />
+      </Group>
+    );
   const byId = new Map(debate.posts.map((post) => [post.id, post]));
   const lanes = new Map<string, Lane>();
   for (const round of rounds)
@@ -61,10 +77,7 @@ export function Positions({ debate, directory }: { debate: DebateDetail; directo
   );
   const roundName = (round: number) => (round === 0 ? t("pos.opening") : t("pos.round", { round }));
   return (
-    <section className="debate-section" aria-labelledby="debate-positions">
-      <h2 className="debate-section__title" id="debate-positions">
-        {t("pos.title")}
-      </h2>
+    <Group label={t("pos.title")}>
       <div className="debate-grid__scroll">
         <table className="debate-grid">
           <thead>
@@ -102,9 +115,10 @@ export function Positions({ debate, directory }: { debate: DebateDetail; directo
             </tr>
           </tfoot>
         </table>
+        <p className="debate-grid__note">{t("pos.note")}</p>
       </div>
-      <p className="debate-section__note">{t("pos.note")}</p>
-    </section>
+      <Row title={t("view.graph")} link={graph} />
+    </Group>
   );
 }
 

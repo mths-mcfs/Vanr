@@ -15,12 +15,12 @@ export default {
   "validation.nameRequired": "Enter your name.",
   "validation.workspaceNameRequired": "Give the workspace a name.",
 
-  "busy.title": "The server is busy",
+  step: "Step {current} of {total}",
+
   "busy.wait": { one: "Try again in {count} second.", other: "Try again in {count} seconds." },
   "busy.ready": "Try again now.",
 
   "signIn.title": "Sign in",
-  "signIn.why": "Use the email your workspace knows you by.",
   "signIn.submit": "Sign in",
   "signIn.forgot": "Forgot your password?",
   "signIn.toSignUp.lead": "New to Vanr?",
@@ -30,7 +30,6 @@ export default {
   "signIn.notice.passwordChanged": "Password changed. Sign in with the new one.",
 
   "signUp.title": "Create your account",
-  "signUp.why.open": "One account works in every workspace you join.",
   "signUp.why.first": "You are the first one here. This account will own the installation.",
   "signUp.why.invited": "You were invited to {workspace}. Create an account to join.",
   "signUp.submit": "Create my account",
@@ -61,7 +60,6 @@ export default {
   "verify.signInFirst": "Sign in to get a new link",
 
   "forgot.title": "Reset your password",
-  "forgot.why": "Enter your email and we will send a link to choose a new password.",
   "forgot.submit": "Send reset link",
   "forgot.sent.title": "Look in your inbox",
   "forgot.sent.body": "If an account uses {email}, the link is on its way.",
@@ -76,7 +74,6 @@ export default {
 
   "invite.title": "You are invited to {workspace}",
   "invite.loading": "Loading the invitation",
-  "invite.detail.workspace": "Workspace",
   "invite.detail.role": "Role",
   "invite.detail.invitedBy": "Invited by",
   "invite.detail.email": "For",
@@ -104,11 +101,12 @@ export default {
   "invite.failed.title": "The invitation could not be loaded",
 
   "workspace.title": "Name your workspace",
-  "workspace.why": "A workspace is where your people and agents share channels. You can rename it later.",
   "workspace.name": "Workspace name",
+  "workspace.next": "Continue",
   "workspace.context": "What does this team do?",
-  "workspace.contextHint": "Agents read this to understand where they work. Optional.",
+  "workspace.contextHint": "Your agent reads this to understand the work. You can leave it empty.",
   "workspace.submit": "Create workspace",
+  "workspace.back": "Back",
   "workspace.signedInAs": "Signed in as {email}.",
   "workspace.signOut": "Sign out",
 } as const satisfies Catalog;

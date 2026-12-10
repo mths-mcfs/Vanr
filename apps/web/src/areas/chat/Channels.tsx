@@ -1,5 +1,6 @@
-// Making a channel, finding one to join, and starting a direct message with a person. Each opens the
-// conversation once it exists; a failure stays in the dialog so nothing typed is lost.
+// Making a channel, finding one to join, and starting a direct message with a person, each a dialog of
+// groups and rows. Each opens the conversation once it exists; a failure stays in the dialog so nothing
+// typed is lost.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { ChannelVisibility } from "@vanr/contract";
 import { channelName } from "@vanr/engine/text";
@@ -10,10 +11,12 @@ import {
   DialogClose,
   DialogContent,
   Field,
+  Group,
+  Icon,
   Input,
-  Radio,
-  RadioGroup,
+  Row,
   Skeleton,
+  SwitchRow,
   Textarea,
 } from "@vanr/ui";
 import { Hash, Lock } from "lucide-react";
@@ -114,15 +117,14 @@ export function NewChannelDialog({ workspaceId, onClose }: { workspaceId: string
           >
             <Textarea value={topic} rows={2} onChange={(event) => setTopic(event.target.value)} />
           </Field>
-          <Field label={t("make.who")}>
-            <RadioGroup
-              value={visibility}
-              onValueChange={(value) => setVisibility(value === "private" ? "private" : "public")}
-            >
-              <Radio value="public" label={t("make.public")} hint={t("make.publicHint")} />
-              <Radio value="private" label={t("make.private")} hint={t("make.privateHint")} />
-            </RadioGroup>
-          </Field>
+          <Group>
+            <SwitchRow
+              title={t("make.private")}
+              detail={visibility === "private" ? t("make.privateHint") : t("make.publicHint")}
+              checked={visibility === "private"}
+              onCheckedChange={(on) => setVisibility(on ? "private" : "public")}
+            />
+          </Group>
           {create.isError && (
             <p className="chat-note chat-note--danger" role="alert">
               {describe(create.error)}
@@ -164,41 +166,38 @@ export function BrowseChannelsDialog({ workspaceId, onClose }: { workspaceId: st
         ) : rooms.length === 0 ? (
           <p className="chat-note">{t("find.empty")}</p>
         ) : (
-          <ul className="chat-pick" aria-label={t("find.list")}>
+          <Group aria-label={t("find.list")} list>
             {rooms.map((channel) => (
-              <li key={channel.id} className="chat-pick__row">
-                <span className="chat-pick__name">
-                  {channel.visibility === "private" ? (
-                    <Lock aria-hidden="true" size={14} />
-                  ) : (
-                    <Hash aria-hidden="true" size={14} />
-                  )}
-                  {channel.name}
-                </span>
-                {channel.topic !== "" && <span className="chat-pick__topic">{channel.topic}</span>}
-                <Button
-                  size="sm"
-                  variant={channel.isMember ? "ghost" : "secondary"}
-                  loading={join.isPending && join.variables?.channelId === channel.id}
-                  aria-label={
-                    channel.isMember
-                      ? t("find.openNamed", { channel: channel.name })
-                      : t("find.joinNamed", { channel: channel.name })
-                  }
-                  onClick={() =>
-                    channel.isMember
-                      ? open(channel.id)
-                      : join.mutate(
-                          { workspaceId, channelId: channel.id },
-                          { onSuccess: () => open(channel.id) },
-                        )
-                  }
-                >
-                  {channel.isMember ? t("find.open") : t("find.join")}
-                </Button>
-              </li>
+              <Row
+                key={channel.id}
+                leading={<Icon icon={channel.visibility === "private" ? Lock : Hash} size="sm" />}
+                title={channel.name}
+                {...(channel.topic !== "" && { detail: channel.topic })}
+                trailing={
+                  <Button
+                    size="sm"
+                    variant="quiet"
+                    loading={join.isPending && join.variables?.channelId === channel.id}
+                    aria-label={
+                      channel.isMember
+                        ? t("find.openNamed", { channel: channel.name })
+                        : t("find.joinNamed", { channel: channel.name })
+                    }
+                    onClick={() =>
+                      channel.isMember
+                        ? open(channel.id)
+                        : join.mutate(
+                            { workspaceId, channelId: channel.id },
+                            { onSuccess: () => open(channel.id) },
+                          )
+                    }
+                  >
+                    {channel.isMember ? t("find.open") : t("find.join")}
+                  </Button>
+                }
+              />
             ))}
-          </ul>
+          </Group>
         )}
         {join.isError && (
           <p className="chat-note chat-note--danger" role="alert">
@@ -238,29 +237,26 @@ export function NewMessageDialog({ workspaceId, onClose }: { workspaceId: string
         ) : found.length === 0 ? (
           <p className="chat-note">{t("dmNew.none", { query: query.trim() })}</p>
         ) : (
-          <ul className="chat-pick" aria-label={t("dmNew.list")}>
+          <Group aria-label={t("dmNew.list")} list>
             {found.map((person) => (
-              <li key={person.userId} className="chat-pick__row">
-                <button
-                  type="button"
-                  className="chat-pick__person"
-                  onClick={() => {
-                    onClose();
-                    void go("dmPerson", { workspaceId, userId: person.userId });
-                  }}
-                >
-                  <Avatar name={person.name} size="sm" aria-hidden="true" />
-                  <span>
-                    {person.userId === me?.user.id ? t("side.you", { name: person.name }) : person.name}
-                  </span>
-                  <span className="chat-mentions__handle">@{person.handle}</span>
-                  <span className="chat-pick__presence" data-online={person.online || undefined}>
+              <Row
+                key={person.userId}
+                leading={<Avatar name={person.name} size="sm" aria-hidden="true" />}
+                title={person.userId === me?.user.id ? t("side.you", { name: person.name }) : person.name}
+                detail={`@${person.handle}`}
+                value={
+                  <span className="chat-presence" data-online={person.online || undefined}>
                     {person.online ? t("side.online") : t("side.away")}
                   </span>
-                </button>
-              </li>
+                }
+                trailing={null}
+                onClick={() => {
+                  onClose();
+                  void go("dmPerson", { workspaceId, userId: person.userId });
+                }}
+              />
             ))}
-          </ul>
+          </Group>
         )}
       </DialogContent>
     </Dialog>

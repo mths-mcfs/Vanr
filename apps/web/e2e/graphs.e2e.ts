@@ -370,7 +370,7 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await panel.getByRole("button", { name: "Verify graph assignment" }).click();
     await expect(panel.getByText("Proceed with cutover?", { exact: true })).toBeVisible();
 
-    // 2. Routine triggers -> agent -> target graph toggle.
+    // 2. Routine triggers -> agent -> target graph, opened from the routine.
     const rtnRes = await api.post(`${base}/routines`, {
       data: {
         name: "Daily graph digest",
@@ -384,20 +384,18 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     expect(rtnRes.ok()).toBe(true);
 
     await page.goto(`/workspace/${owner.workspace.id}/routines`);
-    const rtnCard = page.getByRole("article", { name: "Daily graph digest" });
-    await rtnCard
-      .getByRole("button", { name: t("work", "recur.details", { name: "Daily graph digest" }) })
+    // The routine opens on its own view; its graph is a sub-view of it.
+    await page.getByRole("link", { name: "Daily graph digest" }).click();
+    await page
+      .getByRole("region", { name: "Daily graph digest" })
+      .getByRole("link", { name: t("work", "recur.graph.open") })
       .click();
-    await rtnCard
-      .getByRole("group", { name: t("work", "view.mode") })
-      .getByRole("button", { name: t("work", "view.graph") })
-      .click();
-    const rtnGraph = rtnCard.getByRole("region", { name: t("work", "recur.graph.label") });
+    const rtnGraph = page.getByRole("region", { name: t("work", "recur.graph.label") });
     await expect(rtnGraph).toBeVisible();
     await expect(rtnGraph.locator(".work-graph__node")).toHaveCount(3);
     await expect(rtnGraph.locator('.work-graph__node[data-decision="true"]')).toHaveCount(0);
 
-    // 3. Debate graph toggle.
+    // 3. The debate's graph, a sub-view of its page.
     const debRes = await api.post(`${base}/debates`, {
       data: {
         title: "Use visual graphs?",
@@ -411,10 +409,9 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     const { id: debateId } = (await debRes.json()) as { id: string };
 
     await page.goto(`/workspace/${owner.workspace.id}/debates/${debateId}`);
-    const debToggle = page.getByRole("group", { name: t("debates", "view.mode") });
-    await debToggle.getByRole("button", { name: t("debates", "view.graph") }).click();
+    await page.getByRole("link", { name: t("debates", "view.graph") }).click();
     await expect(page.getByRole("region", { name: t("debates", "graph.label") })).toBeVisible();
-    await debToggle.getByRole("button", { name: t("debates", "view.list") }).click();
+    await page.getByRole("link", { name: "Use visual graphs?" }).click();
     await expect(page.getByRole("region", { name: t("debates", "graph.label") })).toHaveCount(0);
   });
 });

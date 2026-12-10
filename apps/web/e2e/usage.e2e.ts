@@ -22,7 +22,7 @@ test("a member is kept out of usage, and the server refuses the report", async (
   expect(refused.status()).toBe(403);
 });
 
-test("an owner reads the month's usage and lowers the default agent budget", async ({
+test("an owner reads the month's usage and lowers the default budget", async ({
   page,
   t,
   seedUser,
@@ -42,16 +42,15 @@ test("an owner reads the month's usage and lowers the default agent budget", asy
 
   await signIn(owner);
   await page.goto(`/workspace/${workspaceId}/settings/usage`);
-  const month = page.getByRole("region", { name: t("control", "use.title") });
+  const month = page.getByRole("list", { name: t("control", "use.title") });
   await expect(
     month.getByText(t("control", "use.ofBudget", { budget: usd(settings.agentBudgetDefaultUsd) }), {
       exact: true,
     }),
   ).toBeVisible();
-  await expect(month.getByText(t("control", "use.nothingYet"))).toBeVisible();
-  await expect(month.getByText(t("control", "use.whereFrom", { count: 1 }))).toBeVisible();
-  const agents = month.getByRole("list", { name: t("control", "use.byAgent") });
-  await expect(agents.getByRole("listitem").filter({ hasText: name })).toContainText(
+  await expect(page.getByText(t("control", "use.nothingYet"))).toBeVisible();
+  const spent = page.getByRole("list", { name: t("control", "use.spentThisMonth") });
+  await expect(spent.getByRole("listitem").filter({ hasText: name })).toContainText(
     t("control", "use.agentDefault", { budget: usd(settings.agentBudgetDefaultUsd) }),
   );
 

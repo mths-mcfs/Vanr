@@ -362,14 +362,14 @@ describe("muting an agent in a thread", () => {
     const app = await open("/channel/ch_general?thread=msg_root", "usr_ana", server);
     const thread = await screen.findByRole("region", { name: "Thread" });
     await within(thread).findByText("About 400");
-    await app.user.click(within(thread).getByRole("button", { name: "Mute an agent" }));
+    await app.user.click(within(thread).getByRole("button", { name: "More about this thread" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Mute Scout in this thread" }));
-    expect(await within(thread).findByRole("button", { name: "1 agent muted" })).toBeDefined();
+    expect(await screen.findByText("Scout answers here only when mentioned.")).toBeDefined();
     // Muted: a message without a mention reaches nobody here.
     const field = within(thread).getByRole("textbox");
     await app.user.type(field, "and with glaze?");
     expect(within(thread).queryByText("Scout will answer") === null).toBe(true);
-    await app.user.click(within(thread).getByRole("button", { name: "1 agent muted" }));
+    await app.user.click(within(thread).getByRole("button", { name: "More about this thread" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Let Scout carry on here" }));
     expect(await within(thread).findByText("Scout will answer")).toBeDefined();
   });

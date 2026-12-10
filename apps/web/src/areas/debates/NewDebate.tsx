@@ -1,30 +1,29 @@
-// Starting a debate: the question and its goal, what should come out of it, how many rounds of
-// challenge, how they argue, an optional deadline, the possible answers and a spending cap, then the
-// table and each seat's role. The sectors speak first in the order they were picked, each from its own
-// official policies, then the people; the Principal Agent sums it up. Before starting, the most it can
-// cost. It opens on the debate's own page.
+// Starting a debate, a sub-view of the list (`?view=new`): the question and its goal, the table (sectors
+// first, in the order picked, each from its own official policies, then the people; the Principal Agent
+// sums it up), each seat's role, and how it runs: what comes out of it, the rounds of challenge, the style,
+// a deadline, the possible answers and a spending cap. Before starting, the most it can cost. It opens on
+// the debate's own page.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CreateDebateBody, DebateFormat, DebateRole, DebateStyle } from "@vanr/contract";
 import {
   Button,
-  Callout,
-  Checkbox,
-  Dialog,
-  DialogContent,
-  ErrorState,
   Field,
+  Group,
   Input,
+  Row,
+  Screen,
   Select,
   SelectItem,
-  Skeleton,
+  SwitchRow,
   Textarea,
   useToast,
 } from "@vanr/ui";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { useGo } from "../../app/navigation.tsx";
+import { AppLink, useGo } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
+import { BackLink, TextRow } from "./parts.tsx";
 import {
   CAP_MAX,
   CAP_MIN,
@@ -69,14 +68,15 @@ export const optionsFit = (options: readonly string[]) =>
 const toggle = (list: readonly string[], id: string, on: boolean) =>
   on ? (list.includes(id) ? [...list] : [...list, id]) : list.filter((each) => each !== id);
 
-export function NewDebateDialog({
+export function NewDebate({
   workspaceId,
   directory,
-  onClose,
+  runs,
 }: {
   workspaceId: string;
   directory: Directory;
-  onClose: () => void;
+  /** Shows the settings of how it runs (`&runs=1`) instead of the question and the table. */
+  runs: boolean;
 }) {
   const t = useMessages("debates");
   const common = useMessages("common");
@@ -88,6 +88,8 @@ export function NewDebateDialog({
   const seesSpend = useSeesSpend(workspaceId);
   const money = useMoney();
   const once = useOnce();
+  const shell = useMessages("shell");
+  const onClose = () => void go("debates", { workspaceId }, { search: {} });
 
   const [question, setQuestion] = useState("");
   const [goal, setGoal] = useState("");
@@ -188,8 +190,7 @@ export function NewDebateDialog({
           onSettled: done,
           onSuccess: (debate) => {
             toast.push({ tone: "success", title: t("start.started") });
-            onClose();
-            void go("debate", { workspaceId, debateId: debate.id });
+            void go("debate", { workspaceId, debateId: debate.id }, { replace: true });
           },
         },
       ),
@@ -203,241 +204,297 @@ export function NewDebateDialog({
   const seatName = (name: string, at: number | null) =>
     at === null ? name : t("start.seat", { order: at, name });
 
+  const estimateText =
+    estimate.data === undefined
+      ? null
+      : (() => {
+          const shown = seesSpend ? money(estimate.data.upToUsd) : null;
+          return shown === null
+            ? t("start.estimate.calls", { count: estimate.data.calls })
+            : t("start.estimate.money", { count: estimate.data.calls, money: shown });
+        })();
+  const runsBad = optionsBad || capBad || deadlineBad;
+  const runsSummary = t("start.runs.summary", {
+    format: t(`start.format.${format}`),
+    rounds:
+      rounds === DEFAULT_ROUNDS
+        ? t("start.runs.rounds.default")
+        : rounds === "0"
+          ? t("start.runs.rounds.vote")
+          : t("start.runs.rounds.count", { count: Number(rounds) }),
+  });
+  const seatRows = [
+    ...sectorIds.map((id) => ({ key: `sector:${id}`, id })),
+    ...userIds.map((id) => ({ key: `person:${id}`, id })),
+  ];
+
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent
-        size="lg"
-        title={t("start.title")}
-        closeLabel={common("action.close")}
-        footer={
-          <>
-            <EstimateNote
-              picked={sectorIds.length > 0}
-              state={
-                estimate.data !== undefined
-                  ? "ready"
-                  : estimate.isError
-                    ? "failed"
-                    : estimate.isFetching
-                      ? "loading"
-                      : "idle"
-              }
-              text={
-                estimate.data === undefined
-                  ? null
-                  : (() => {
-                      const shown = seesSpend ? money(estimate.data.upToUsd) : null;
-                      return shown === null
-                        ? t("start.estimate.calls", { count: estimate.data.calls })
-                        : t("start.estimate.money", { count: estimate.data.calls, money: shown });
-                    })()
-              }
-            />
-            <Button variant="ghost" onClick={onClose}>
-              {common("action.cancel")}
-            </Button>
-            <Button
-              variant="primary"
-              type="submit"
-              form="debate-new"
-              disabled={!ready}
-              loading={create.isPending}
-            >
-              {t("start.submit")}
-            </Button>
-          </>
-        }
+    <Screen width="narrow" className="debates">
+      {runs ? (
+        <BackLink route="debates" params={{ workspaceId }} search={{ view: "new" }}>
+          {t("start.title")}
+        </BackLink>
+      ) : (
+        <BackLink route="debates" params={{ workspaceId }}>
+          {shell("route.debates")}
+        </BackLink>
+      )}
+      <form
+        id="debate-new"
+        className="debate-new"
+        aria-label={t("start.title")}
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
       >
-        <form
-          id="debate-new"
-          className="debate-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            submit();
-          }}
-        >
-          <Field label={t("start.question")} hint={t("start.question.hint")} required>
-            <Input
-              value={question}
-              maxLength={QUESTION_MAX}
-              autoFocus
-              onChange={(event) => setQuestion(event.target.value)}
+        {runs ? (
+          <Group label={t("start.runs")}>
+            <Row
+              kind="property"
+              title={t("start.format")}
+              value={
+                <Select
+                  aria-label={t("start.format")}
+                  value={format}
+                  onValueChange={(value) => setFormat(FORMATS.find((each) => each === value) ?? "decision")}
+                >
+                  {FORMATS.map((each) => (
+                    <SelectItem key={each} value={each}>
+                      {t(`start.format.${each}`)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              }
             />
-          </Field>
-          <Field label={t("start.goal")} hint={t("start.goal.hint")}>
-            <Textarea
-              rows={3}
-              value={goal}
-              maxLength={GOAL_MAX}
-              onChange={(event) => setGoal(event.target.value)}
+            <Row
+              kind="property"
+              title={t("start.rounds")}
+              value={
+                <Select aria-label={t("start.rounds")} value={rounds} onValueChange={setRounds}>
+                  <SelectItem value={DEFAULT_ROUNDS}>{t("start.rounds.default")}</SelectItem>
+                  <SelectItem value="0">{t("start.rounds.vote")}</SelectItem>
+                  {ROUND_CHOICES.map((count) => (
+                    <SelectItem key={count} value={String(count)}>
+                      {t("start.rounds.count", { count })}
+                    </SelectItem>
+                  ))}
+                </Select>
+              }
             />
-          </Field>
-          <div className="debate-form__row">
-            <Field label={t("start.format")}>
-              <Select
-                value={format}
-                onValueChange={(value) => setFormat(FORMATS.find((each) => each === value) ?? "decision")}
-              >
-                {FORMATS.map((each) => (
-                  <SelectItem key={each} value={each}>
-                    {t(`start.format.${each}`)}
-                  </SelectItem>
-                ))}
-              </Select>
-            </Field>
-            <Field label={t("start.rounds")}>
-              <Select value={rounds} onValueChange={setRounds}>
-                <SelectItem value={DEFAULT_ROUNDS}>{t("start.rounds.default")}</SelectItem>
-                <SelectItem value="0">{t("start.rounds.vote")}</SelectItem>
-                {ROUND_CHOICES.map((count) => (
-                  <SelectItem key={count} value={String(count)}>
-                    {t("start.rounds.count", { count })}
-                  </SelectItem>
-                ))}
-              </Select>
-            </Field>
-            <Field label={t("start.style")} hint={t("start.style.hint")}>
-              <Select
-                value={style}
-                onValueChange={(value) => setStyle(STYLES.find((each) => each === value) ?? "standard")}
-              >
-                {STYLES.map((each) => (
-                  <SelectItem key={each} value={each}>
-                    {t(`start.style.${each}`)}
-                  </SelectItem>
-                ))}
-              </Select>
-            </Field>
-          </div>
-          <div className="debate-form__row">
-            <Field label={t("start.deadline")} error={deadlineBad ? t("start.deadline.past") : undefined}>
-              <Input
-                type="datetime-local"
-                value={deadline}
-                onChange={(event) => setDeadline(event.target.value)}
-              />
-            </Field>
-          </div>
-          <div className="debate-form__row">
-            <Field
-              label={t("start.options")}
-              hint={t("start.options.hint")}
-              error={optionsBad ? t("start.options.bad") : undefined}
-            >
-              <Textarea rows={3} value={optionText} onChange={(event) => setOptionText(event.target.value)} />
-            </Field>
-            <Field
-              label={t("start.cap")}
-              hint={t("start.cap.hint")}
-              error={capBad ? t("start.cap.bad") : undefined}
-            >
-              <Input
-                inputMode="decimal"
-                value={cap}
-                maxLength={6}
-                onChange={(event) => setCap(event.target.value)}
-              />
-            </Field>
-          </div>
-          <SeatPicker
-            legend={t("start.sectors")}
-            hint={t("start.sectors.hint")}
-            state={directory.sectorsState}
-            failed={t("start.sectors.failed")}
-            onRetry={directory.retry}
-            empty={directory.sectors.length === 0 ? t("start.sectors.none") : null}
-          >
-            {directory.sectors.map((sector) => {
-              const picked = sectorIds.includes(sector.id);
-              return (
-                <Checkbox
-                  key={sector.id}
-                  label={seatName(sector.name, order(sectorIds, sector.id, 0))}
-                  checked={picked}
-                  disabled={!picked && (sectorIds.length >= SECTORS_MAX || seats >= SEATS_MAX)}
-                  onCheckedChange={(on) => setSectorIds(toggle(sectorIds, sector.id, on === true))}
+            <Row
+              kind="property"
+              title={t("start.style")}
+              detail={t("start.style.hint")}
+              value={
+                <Select
+                  aria-label={t("start.style")}
+                  value={style}
+                  onValueChange={(value) => setStyle(STYLES.find((each) => each === value) ?? "standard")}
+                >
+                  {STYLES.map((each) => (
+                    <SelectItem key={each} value={each}>
+                      {t(`start.style.${each}`)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              }
+            />
+            <div className="debate-field">
+              <Field label={t("start.deadline")} error={deadlineBad ? t("start.deadline.past") : undefined}>
+                <Input
+                  type="datetime-local"
+                  value={deadline}
+                  onChange={(event) => setDeadline(event.target.value)}
                 />
-              );
-            })}
-          </SeatPicker>
-          <SeatPicker
-            legend={t("start.people")}
-            hint={t("start.people.hint")}
-            state={directory.peopleState}
-            failed={t("start.people.failed")}
-            onRetry={directory.retry}
-            empty={null}
-          >
-            {directory.people.map((person) => {
-              const picked = userIds.includes(person.id);
-              const name = person.id === me.id ? t("start.you", { name: person.name }) : person.name;
-              return (
-                <Checkbox
-                  key={person.id}
-                  label={seatName(name, order(userIds, person.id, sectorIds.length))}
-                  checked={picked}
-                  disabled={!picked && seats >= SEATS_MAX}
-                  onCheckedChange={(on) => setUserIds(toggle(userIds, person.id, on === true))}
+              </Field>
+            </div>
+            <div className="debate-field">
+              <Field
+                label={t("start.options")}
+                hint={t("start.options.hint")}
+                error={optionsBad ? t("start.options.bad") : undefined}
+              >
+                <Textarea
+                  rows={3}
+                  value={optionText}
+                  onChange={(event) => setOptionText(event.target.value)}
                 />
-              );
-            })}
-          </SeatPicker>
-          <fieldset className="debate-form__seats">
-            <legend>{t("start.roles")}</legend>
-            <p className="debate-form__hint">{t("start.roles.hint")}</p>
-            {seats === 0 ? (
-              <p className="debate-form__hint">{t("start.roles.none")}</p>
-            ) : (
-              <div className="debate-form__roles">
-                {[
-                  ...sectorIds.map((id) => ({ key: `sector:${id}`, id, choices: SEAT_ROLES })),
-                  ...userIds.map((id) => ({ key: `person:${id}`, id, choices: SEAT_ROLES })),
-                ].map(({ key, id, choices }) => {
+              </Field>
+            </div>
+            <div className="debate-field">
+              <Field
+                label={t("start.cap")}
+                hint={t("start.cap.hint")}
+                error={capBad ? t("start.cap.bad") : undefined}
+              >
+                <Input
+                  inputMode="decimal"
+                  value={cap}
+                  maxLength={6}
+                  onChange={(event) => setCap(event.target.value)}
+                />
+              </Field>
+            </div>
+          </Group>
+        ) : (
+          <>
+            <Group label={t("start.title")}>
+              <div className="debate-field">
+                <Field label={t("start.question")} hint={t("start.question.hint")} required>
+                  <Input
+                    value={question}
+                    maxLength={QUESTION_MAX}
+                    autoFocus
+                    onChange={(event) => setQuestion(event.target.value)}
+                  />
+                </Field>
+              </div>
+              <div className="debate-field">
+                <Field label={t("start.goal")} hint={t("start.goal.hint")}>
+                  <Textarea
+                    rows={3}
+                    value={goal}
+                    maxLength={GOAL_MAX}
+                    onChange={(event) => setGoal(event.target.value)}
+                  />
+                </Field>
+              </div>
+            </Group>
+
+            <SeatPicker
+              legend={t("start.sectors")}
+              hint={t("start.sectors.hint")}
+              state={directory.sectorsState}
+              failed={t("start.sectors.failed")}
+              onRetry={directory.retry}
+              empty={directory.sectors.length === 0 ? t("start.sectors.none") : null}
+            >
+              {directory.sectors.map((sector) => {
+                const picked = sectorIds.includes(sector.id);
+                return (
+                  <SwitchRow
+                    key={sector.id}
+                    title={seatName(sector.name, order(sectorIds, sector.id, 0))}
+                    checked={picked}
+                    disabled={!picked && (sectorIds.length >= SECTORS_MAX || seats >= SEATS_MAX)}
+                    onCheckedChange={(on) => setSectorIds(toggle(sectorIds, sector.id, on))}
+                  />
+                );
+              })}
+            </SeatPicker>
+            <SeatPicker
+              legend={t("start.people")}
+              hint={t("start.people.hint")}
+              state={directory.peopleState}
+              failed={t("start.people.failed")}
+              onRetry={directory.retry}
+              empty={null}
+            >
+              {directory.people.map((person) => {
+                const picked = userIds.includes(person.id);
+                const name = person.id === me.id ? t("start.you", { name: person.name }) : person.name;
+                return (
+                  <SwitchRow
+                    key={person.id}
+                    title={seatName(name, order(userIds, person.id, sectorIds.length))}
+                    checked={picked}
+                    disabled={!picked && seats >= SEATS_MAX}
+                    onCheckedChange={(on) => setUserIds(toggle(userIds, person.id, on))}
+                  />
+                );
+              })}
+            </SeatPicker>
+
+            {seats > 0 && (
+              <Group label={t("start.roles")}>
+                <TextRow tone="muted">{t("start.roles.hint")}</TextRow>
+                {seatRows.map(({ key, id }) => {
                   const name = names.current.get(id) ?? t("someone");
                   return (
-                    <Field key={key} label={name}>
-                      <Select
-                        value={roleOf(key)}
-                        onValueChange={(value) =>
-                          setRoles((all) => ({
-                            ...all,
-                            [key]: choices.find((each) => each === value) ?? "debater",
-                          }))
-                        }
-                      >
-                        {choices.map((each) => (
-                          <SelectItem key={each} value={each}>
-                            {t(`role.${each}`)}
-                          </SelectItem>
-                        ))}
-                      </Select>
-                    </Field>
+                    <Row
+                      key={key}
+                      kind="property"
+                      title={name}
+                      value={
+                        <Select
+                          aria-label={t("start.roleOf", { name })}
+                          value={roleOf(key)}
+                          onValueChange={(value) =>
+                            setRoles((all) => ({
+                              ...all,
+                              [key]: SEAT_ROLES.find((each) => each === value) ?? "debater",
+                            }))
+                          }
+                        >
+                          {SEAT_ROLES.map((each) => (
+                            <SelectItem key={each} value={each}>
+                              {t(`role.${each}`)}
+                            </SelectItem>
+                          ))}
+                        </Select>
+                      }
+                    />
                   );
                 })}
-              </div>
+                {noDebater && (
+                  <TextRow tone="danger" role="alert">
+                    {t("start.roles.noDebater")}
+                  </TextRow>
+                )}
+              </Group>
             )}
-            {noDebater && (
-              <p className="debate-form__hint" role="alert">
-                {t("start.roles.noDebater")}
-              </p>
-            )}
-          </fieldset>
-          {dropped.length > 0 && (
-            <Callout tone="warning" role="status">
-              {t("start.dropped", { count: dropped.length, names: dropped.join(", ") })}
-            </Callout>
-          )}
-          {create.isError && (
-            <Callout tone="danger" role="alert">
-              {describe(create.error)}
-            </Callout>
-          )}
-        </form>
-      </DialogContent>
-    </Dialog>
+
+            <Group>
+              <Row
+                title={t("start.runs")}
+                value={runsBad ? t("start.runs.fix") : runsSummary}
+                valueTone={runsBad ? "decision" : "muted"}
+                link={
+                  <AppLink route="debates" params={{ workspaceId }} search={{ view: "new", runs: "1" }} />
+                }
+              />
+            </Group>
+          </>
+        )}
+
+        {dropped.length > 0 && (
+          <p className="debates__note" role="status">
+            {t("start.dropped", { count: dropped.length, names: dropped.join(", ") })}
+          </p>
+        )}
+        {create.isError && (
+          <p className="debates__note" data-tone="danger" role="alert">
+            {describe(create.error)}
+          </p>
+        )}
+        <div className="debate-new__foot">
+          <EstimateNote
+            picked={sectorIds.length > 0}
+            state={
+              estimate.data !== undefined
+                ? "ready"
+                : estimate.isError
+                  ? "failed"
+                  : estimate.isFetching
+                    ? "loading"
+                    : "idle"
+            }
+            text={estimateText}
+          />
+          <Button variant="quiet" onClick={onClose}>
+            {common("action.cancel")}
+          </Button>
+          <Button variant="primary" type="submit" disabled={!ready} loading={create.isPending}>
+            {t("start.submit")}
+          </Button>
+        </div>
+      </form>
+    </Screen>
   );
 }
 
+/** The sectors or the people to seat, one switch each, once their list is there. */
 function SeatPicker({
   legend,
   hint,
@@ -458,28 +515,27 @@ function SeatPicker({
   const common = useMessages("common");
   const describe = useErrorMessage("debates");
   return (
-    <fieldset className="debate-form__seats">
-      <legend>{legend}</legend>
-      <p className="debate-form__hint">{hint}</p>
+    <Group label={legend}>
+      <TextRow tone="muted">{hint}</TextRow>
       {state.status === "loading" ? (
-        <div aria-busy="true">
-          <span className="vr-visually-hidden" role="status">
-            {common("state.loading")}
-          </span>
-          <Skeleton />
-        </div>
+        <TextRow tone="muted" role="status">
+          {common("state.loading")}
+        </TextRow>
       ) : state.status === "failed" ? (
-        <ErrorState
-          title={failed}
-          description={describe(state.error)}
-          action={<Button onClick={onRetry}>{common("action.retry")}</Button>}
-        />
+        <div className="debate-text" data-tone="danger" role="alert">
+          <div className="debate-text__body">
+            <span>{failed}</span>: {describe(state.error)}
+          </div>
+          <Button size="sm" variant="quiet" onClick={onRetry}>
+            {common("action.retry")}
+          </Button>
+        </div>
       ) : empty !== null ? (
-        <p className="debate-form__hint">{empty}</p>
+        <TextRow tone="muted">{empty}</TextRow>
       ) : (
-        <div className="debate-form__choices">{children}</div>
+        children
       )}
-    </fieldset>
+    </Group>
   );
 }
 
@@ -501,7 +557,7 @@ function EstimateNote({
         ? t("start.estimate.failed")
         : t("start.estimate.loading");
   return (
-    <p className="debate-form__estimate" role="status">
+    <p className="debate-new__estimate" role="status">
       {shown}
     </p>
   );

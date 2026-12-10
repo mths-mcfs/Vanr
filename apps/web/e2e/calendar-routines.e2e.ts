@@ -124,7 +124,7 @@ test.describe("the calendar", () => {
     // The thread lists among the Principal Agent's once the agent answers in it, and opens from there.
     await page.goto(`/workspace/${owner.workspace.id}/agent`);
     const thread = page
-      .getByRole("region", { name: t("shell", "threads.title") })
+      .getByRole("region", { name: t("shell", "scout.conversations") })
       .getByRole("link", { name: /bluebird note/ });
     await thread.click({ timeout: 60_000 });
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent/[^/]+$`));
@@ -141,9 +141,9 @@ test.describe("the calendar", () => {
     // Its next run is on the calendar: skipped from there, it shows struck through.
     await page.goto(`/workspace/${owner.workspace.id}/calendar`);
     await page
-      .getByRole("group", { name: t("work", "cal.view") })
-      .getByRole("button", { name: t("work", "cal.view.agenda") })
+      .getByRole("button", { name: t("work", "cal.viewIs", { view: t("work", "cal.view.week") }) })
       .click();
+    await page.getByRole("menuitemradio", { name: t("work", "cal.view.agenda") }).click();
     const run = page
       .getByRole("button", { name: t("work", "week.routineAt", { name: "Evening note" }) })
       .first();
@@ -166,9 +166,9 @@ test.describe("the calendar", () => {
     });
     expect(event.ok()).toBe(true);
     await page
-      .getByRole("group", { name: t("work", "cal.view") })
-      .getByRole("button", { name: t("work", "cal.view.week") })
+      .getByRole("button", { name: t("work", "cal.viewIs", { view: t("work", "cal.view.agenda") }) })
       .click();
+    await page.getByRole("menuitemradio", { name: t("work", "cal.view.week") }).click();
     const proof = (day: Date) => dayRegion(page, locale, day).getByRole("button", { name: /Proof review/ });
     await proof(monday).dragTo(dayRegion(page, locale, tuesday));
     await expect(proof(tuesday)).toBeVisible();
@@ -247,20 +247,21 @@ test.describe("the routines", () => {
       .getByRole("button", { name: t("work", "recur.new") })
       .first()
       .click();
-    const dialog = page.getByRole("dialog", { name: t("work", "recur.new") });
-    await dialog.getByRole("textbox", { name: t("work", "recur.form.name") }).fill("Paper count");
-    await dialog
+    const form = page.getByRole("form", { name: t("work", "recur.new") });
+    await form.getByRole("textbox", { name: t("work", "recur.form.name") }).fill("Paper count");
+    await form
       .getByRole("textbox", { name: t("work", "recur.form.instruction") })
       .fill("Count the paper left.");
-    await dialog.getByRole("combobox", { name: t("work", "recur.form.trigger") }).click();
+    await form.getByRole("combobox", { name: t("work", "recur.form.trigger") }).click();
     await page.getByRole("option", { name: t("work", "recur.form.trigger.webhook") }).click();
-    await dialog.getByRole("button", { name: t("work", "recur.form.create") }).click();
+    await form.getByRole("button", { name: t("work", "recur.form.create") }).click();
     await expect(
       page.getByText(t("work", "recur.form.created", { name: "Paper count" }), { exact: true }),
     ).toBeVisible();
 
-    const routine = page.getByRole("article", { name: "Paper count" });
-    await expect(routine.getByText(t("work", "recur.paused"), { exact: true })).toBeVisible();
+    // The new routine opens, off until someone turns it on.
+    const routine = page.getByRole("region", { name: "Paper count" });
+    await expect(routine.getByRole("switch", { name: t("work", "recur.on") })).not.toBeChecked();
     await routine.getByRole("button", { name: t("work", "recur.runNow") }).click();
     await expect(
       page.getByText(t("work", "recur.started", { name: "Paper count" }), { exact: true }),
@@ -269,8 +270,11 @@ test.describe("the routines", () => {
     await expect(runs.getByText(t("work", "recur.status.ok"), { exact: true })).toBeVisible({
       timeout: 60_000,
     });
-    await expect(runs.getByText(t("work", "recur.via.manual"), { exact: true })).toBeVisible();
-    await expect(runs.getByRole("link", { name: t("work", "recur.run.session") })).toHaveAttribute(
+    // The run opens on how it started and the conversation it happened in.
+    await runs.getByRole("link").first().click();
+    const run = page.getByRole("group", { name: t("work", "recur.run.title") });
+    await expect(run.getByText(t("work", "recur.via.manual"), { exact: true })).toBeVisible();
+    await expect(run.getByRole("link", { name: t("work", "recur.run.session") })).toHaveAttribute(
       "href",
       new RegExp(`/workspace/${owner.workspace.id}/(channel|threads)/`),
     );
@@ -326,41 +330,48 @@ test.describe("the routines", () => {
     };
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/routines`);
-    const routine = page.getByRole("article", { name: "Paper count" });
+    await page.getByRole("link", { name: "Paper count" }).click();
+    const routine = page.getByRole("region", { name: "Paper count" });
     const edit = async () => {
       await routine.getByRole("button", { name: t("work", "recur.edit") }).click();
-      return page.getByRole("dialog", { name: t("work", "recur.editTitle", { name: "Paper count" }) });
+      return page.getByRole("form", { name: t("work", "recur.editTitle", { name: "Paper count" }) });
     };
-    const instruction = (dialog: Locator) =>
-      dialog.getByRole("textbox", { name: t("work", "recur.form.instruction") });
+    const instruction = (form: Locator) =>
+      form.getByRole("textbox", { name: t("work", "recur.form.instruction") });
 
     // The edit is kept as a draft: what's published stays as it was.
-    let dialog = await edit();
+    let form = await edit();
     const issue = JSON.stringify({ title: "Paper is low." });
-    await instruction(dialog).fill(`Tell the team. [[tool:create_issue ${issue}]]`);
-    await dialog.getByRole("button", { name: t("work", "recur.form.saveDraft") }).click();
+    await instruction(form).fill(`Tell the team. [[tool:create_issue ${issue}]]`);
+    await form.getByRole("button", { name: t("work", "recur.form.saveDraft") }).click();
     await expect(
       page.getByText(t("work", "recur.form.draftSaved", { name: "Paper count" }), { exact: true }),
     ).toBeVisible();
     await expect(routine.getByText(t("work", "recur.draft"), { exact: true })).toBeVisible();
 
     // The draft is tested: the agent runs, the issue is only recorded as what it would do.
-    await routine.getByRole("button", { name: t("work", "recur.test") }).click();
-    const testing = page.getByRole("dialog", { name: t("work", "recur.testTitle", { name: "Paper count" }) });
+    await routine.getByRole("button", { name: t("work", "recur.more") }).click();
+    await page.getByRole("menuitem", { name: t("work", "recur.test") }).click();
+    const testing = page.getByRole("form", { name: t("work", "recur.testTitle", { name: "Paper count" }) });
     await expect(testing.getByRole("radio", { name: t("work", "recur.testDraft") })).toBeChecked();
     await testing.getByRole("button", { name: t("work", "recur.testStart") }).click();
+    // Back on the routine, the test is its newest run; it opens on what it would do.
     const runs = routine.getByRole("list", { name: t("work", "recur.runs") });
-    const testRun = runs.getByRole("listitem").filter({ hasText: t("work", "recur.via.test") });
-    await expect(testRun.getByText(t("work", "recur.status.ok"), { exact: true })).toBeVisible({
+    const newest = runs.getByRole("listitem").first();
+    await expect(newest.getByText(t("work", "recur.status.ok"), { exact: true })).toBeVisible({
       timeout: 60_000,
     });
-    await expect(testRun.getByText(t("work", "recur.run.wouldDo"), { exact: true })).toBeVisible();
+    await newest.getByRole("link").click();
+    const testRun = page.getByRole("group", { name: t("work", "recur.run.title") });
+    await expect(testRun.getByText(t("work", "recur.via.test"), { exact: true })).toBeVisible();
+    await expect(page.getByText(t("work", "recur.run.wouldDo"), { exact: true })).toBeVisible();
+    await page.getByRole("link", { name: "Paper count" }).click();
     expect(await filed()).toBe(0);
     expect(await published()).toMatchObject({ version: 1, prompt: "Count the paper left." });
 
     // Published, the draft becomes version 2.
-    dialog = await edit();
-    await dialog.getByRole("button", { name: t("work", "recur.form.publish") }).click();
+    form = await edit();
+    await form.getByRole("button", { name: t("work", "recur.form.publish") }).click();
     await expect(
       page.getByText(t("work", "recur.form.published", { name: "Paper count", n: 2 }), { exact: true }),
     ).toBeVisible();
@@ -368,15 +379,16 @@ test.describe("the routines", () => {
     expect((await published())?.version).toBe(2);
 
     // A version whose step fails: the run fails and the owner is told in their conversation with the agent.
-    dialog = await edit();
-    await instruction(dialog).fill("Count it. [[fail]]");
-    await dialog.getByRole("button", { name: t("work", "recur.form.publish") }).click();
+    form = await edit();
+    await instruction(form).fill("Count it. [[fail]]");
+    await form.getByRole("button", { name: t("work", "recur.form.publish") }).click();
     await expect(
       page.getByText(t("work", "recur.form.published", { name: "Paper count", n: 3 }), { exact: true }),
     ).toBeVisible();
     await routine.getByRole("button", { name: t("work", "recur.runNow") }).click();
-    const failed = runs.getByRole("listitem").filter({ hasText: t("work", "recur.via.manual") });
-    await expect(failed.getByText(t("work", "recur.status.failed"), { exact: true })).toBeVisible({
+    await expect(
+      runs.getByRole("listitem").first().getByText(t("work", "recur.status.failed"), { exact: true }),
+    ).toBeVisible({
       timeout: 60_000,
     });
     // The alert is the agent's message in the owner's direct conversation with it. The Principal Agent's place

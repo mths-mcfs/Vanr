@@ -17,12 +17,32 @@ const TABLET = { width: 820, height: 1180 };
 
 type Area = "assignments" | "calendar" | "debates" | "files" | "issues" | "wiki";
 
-/** Opens an area through the navigation drawer, the way a person on a tablet gets there. */
+/** The rail's place each area sits in. */
+const PLACE: Record<Area, "knowledge" | "sectors" | "work"> = {
+  assignments: "work",
+  calendar: "work",
+  debates: "sectors",
+  files: "knowledge",
+  issues: "work",
+  wiki: "knowledge",
+};
+
+/**
+ * Opens an area through the navigation drawer, the way a person on a tablet gets there: the place on
+ * the drawer's rail (the drawer stays open on its column), then the area in that column.
+ */
 async function openArea(tab: Page, t: Text, area: Area) {
   await tab.getByRole("button", { name: t("shell", "sidebar.open") }).click();
   const drawer = tab.getByRole("dialog", { name: t("shell", "sidebar.label") });
-  // A count beside the area changes its name to "<area>, <n> waiting".
-  await drawer.getByRole("link", { name: new RegExp(`^${t("shell", `route.${area}`)}(,|$)`) }).click();
+  const place = drawer
+    .getByRole("navigation", { name: t("shell", "nav.label") })
+    .getByRole("link", { name: t("shell", `rail.${PLACE[area]}`), exact: true });
+  if ((await place.getAttribute("aria-current")) !== "page") await place.click();
+  await expect(
+    // Exact: "Work" is also part of the drawer's own title, "Workspace sidebar".
+    drawer.getByRole("heading", { level: 2, name: t("shell", `rail.${PLACE[area]}`), exact: true }),
+  ).toBeVisible();
+  await drawer.getByRole("link", { name: t("shell", `route.${area}`), exact: true }).click();
   await expect(drawer).toHaveCount(0);
 }
 
@@ -48,6 +68,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   // The owner signs up through the form and names the workspace.
   await signUpThroughForm(page, t, owner);
   await page.getByLabel(t("account", "workspace.name")).fill(workspace);
+  await page.getByRole("button", { name: t("account", "workspace.next") }).click();
   await page.getByRole("button", { name: t("account", "workspace.submit") }).click();
   await expect(page.getByRole("heading", { level: 1, name: workspace })).toBeVisible();
   await expect(page).toHaveURL(/\/workspace\/[^/]+$/);
@@ -86,9 +107,10 @@ test("from sign-up to a paired runner: an owner and a member work across the are
 
   // The owner invites the member by email; the member opens the link on a tablet and accepts.
   await page.goto(`${home}/settings/members`);
+  await page.getByRole("button", { name: t("settings", "members.inviteOpen") }).click();
   const form = page.getByRole("form", { name: t("settings", "members.inviteHeading") });
   await form.getByLabel(t("settings", "members.emails")).fill(member.email);
-  await form.getByRole("button", { name: t("settings", "members.invite", { count: 1 }) }).click();
+  await page.getByRole("button", { name: t("settings", "members.invite", { count: 1 }) }).click();
   const results = page.getByRole("list", { name: t("settings", "members.results"), exact: true });
   const link = (await results.getByText(/\/invite\//).textContent()) ?? "";
   const tablet = await browserOf(browser, server, await apiAs(member), locale, TABLET);
@@ -103,12 +125,16 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await theirs.getByRole("button", { name: t("account", "invite.accept.submit") }).click();
     await expect(theirs.getByRole("heading", { level: 1, name: workspace })).toBeVisible();
     await expect(theirs).toHaveURL(new RegExp(`${home}$`));
-    // From the drawer, the member joins #announce, where the agent's post lands further down.
+    // From the drawer's Conversations place, the member joins #announce, where the agent's post lands
+    // further down.
     await theirs.getByRole("button", { name: t("shell", "sidebar.open") }).click();
-    await theirs
-      .getByRole("dialog", { name: t("shell", "sidebar.label") })
-      .getByRole("button", { name: t("chat", "find.openList") })
+    const drawer = theirs.getByRole("dialog", { name: t("shell", "sidebar.label") });
+    await drawer
+      .getByRole("navigation", { name: t("shell", "nav.label") })
+      // Something unread adds ", something unread" to its name.
+      .getByRole("link", { name: new RegExp(`^${t("shell", "rail.conversations")}(,|$)`) })
       .click();
+    await drawer.getByRole("button", { name: t("chat", "find.openList") }).click();
     await theirs
       .getByRole("dialog", { name: t("chat", "find.title") })
       .getByRole("button", { name: t("chat", "find.joinNamed", { channel: "announce" }) })
@@ -176,7 +202,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       .getByRole("button", { name: t("work", "recur.new") })
       .first()
       .click();
-    const recipe = page.getByRole("dialog", { name: t("work", "recur.new") });
+    const recipe = page.getByRole("form", { name: t("work", "recur.new") });
     await recipe.getByRole("textbox", { name: t("work", "recur.form.name") }).fill("Clay count");
     await recipe
       .getByRole("textbox", { name: t("work", "recur.form.instruction") })
@@ -184,7 +210,8 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await recipe.getByRole("combobox", { name: t("work", "recur.form.trigger") }).click();
     await page.getByRole("option", { name: t("work", "recur.form.trigger.webhook") }).click();
     await recipe.getByRole("button", { name: t("work", "recur.form.create") }).click();
-    const routine = page.getByRole("article", { name: "Clay count" });
+    // The new routine opens on its own view.
+    const routine = page.getByRole("region", { name: "Clay count" });
     await routine.getByRole("button", { name: t("work", "recur.runNow") }).click();
     await expect(
       routine
@@ -239,24 +266,26 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       .getByRole("button", { name: t("debates", "list.start") })
       .first()
       .click();
-    const table = page.getByRole("dialog", { name: t("debates", "start.title") });
+    const table = page.getByRole("form", { name: t("debates", "start.title") });
     await table.getByRole("textbox", { name: t("debates", "start.question") }).fill(question);
+    await table.getByRole("switch", { name: "Kilns" }).click();
+    await table.getByRole("switch", { name: member.name }).click();
+    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
+    await table.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
     await table.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await table.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
     await page.getByRole("option", { name: t("debates", "start.rounds.vote") }).click();
-    await table.getByRole("checkbox", { name: "Kilns" }).click();
-    await table.getByRole("checkbox", { name: member.name }).click();
     await table.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: question })).toBeVisible();
     const debate = new URL(page.url()).pathname;
     await openArea(theirs, t, "debates");
     await expect(
       theirs
-        .getByRole("region", { name: t("debates", "list.group.you", { count: 1 }) })
-        .getByRole("article", { name: question }),
+        .getByRole("list", { name: t("debates", "list.group.running") })
+        .getByRole("link", { name: new RegExp(question.replace("?", "\\?")) }),
     ).toBeVisible({ timeout: 30_000 });
     await theirs.goto(debate);
-    const turn = theirs.getByRole("region", { name: t("debates", "turn.title") });
+    const turn = theirs.getByRole("group", { name: t("debates", "turn.title") });
     await turn.getByRole("combobox", { name: t("debates", "turn.answer") }).click();
     await theirs.getByRole("option", { name: "Yes", exact: true }).click();
     await turn.getByRole("combobox", { name: t("debates", "turn.confidence") }).click();
@@ -266,7 +295,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await turn.getByRole("textbox", { name: t("debates", "turn.text") }).fill("The orders keep growing.");
     await turn.getByRole("button", { name: t("debates", "turn.send") }).click();
     await expect(theirs.getByText(t("debates", "turn.sent"), { exact: true })).toBeVisible();
-    await expect(theirs.getByRole("region", { name: t("debates", "out.title") })).toBeVisible({
+    await expect(theirs.getByRole("group", { name: t("debates", "out.title") })).toBeVisible({
       timeout: 45_000,
     });
     await page.reload();
@@ -281,7 +310,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
 
     // An issue on the board, and an event on the calendar, both where the member looks for them.
     const issue = "Replace the kiln shelf";
-    await page.goto(`${home}/issues`);
+    await page.goto(`${home}/issues?view=board`);
     await page
       .getByRole("button", { name: t("work", "tracker.new") })
       .first()
@@ -291,8 +320,11 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await write.getByRole("textbox", { name: t("work", "new.description") }).fill("The shelf cracked.");
     await write.getByRole("button", { name: t("work", "new.submit") }).click();
     await expect(card(lane(page, t, "todo"), issue)).toBeVisible();
+    // The member arrives on the list, where the issue is a row of the "To do" group.
     await openArea(theirs, t, "issues");
-    await expect(card(lane(theirs, t, "todo"), issue)).toBeVisible();
+    await expect(
+      theirs.getByRole("list", { name: t("work", "stage.todo") }).getByRole("link", { name: issue }),
+    ).toBeVisible();
 
     const event = "Clay delivery";
     // The form dates the event from the moment it opens, so the day is read then.

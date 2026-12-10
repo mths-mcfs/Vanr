@@ -35,9 +35,23 @@ async function draftSpecOf(api: APIRequestContext, base: string, processId: stri
   return ((await answer.json()) as { process: { draftSpec: Spec } }).process.draftSpec;
 }
 
-const stepCard = (page: Page, title: string) => page.getByRole("region", { name: title, exact: true });
+/** A step's row in the document's list of steps; it opens the step on its own. */
+const stepRow = (page: Page, t: Text, title: string) =>
+  page
+    .getByRole("list", { name: t("processes", "doc.steps.list") })
+    .getByRole("link")
+    .filter({ has: page.getByText(title, { exact: true }) });
+const backToProcess = (page: Page, t: Text) =>
+  page.getByRole("link", { name: t("processes", "process.back", { name: PROCESS }) });
 const toolbar = (page: Page, t: Text) =>
   page.getByRole("toolbar", { name: t("processes", "process.actions") });
+/** Opens the process's "more" menu, which holds every action but publishing. */
+async function moreActions(page: Page, t: Text) {
+  await toolbar(page, t)
+    .getByRole("button", { name: t("processes", "process.more") })
+    .click();
+  return page.getByRole("menu");
+}
 const mode = (page: Page, t: Text, view: "document" | "flow" | "code") =>
   page
     .getByRole("group", { name: t("processes", "mode.label") })
@@ -68,11 +82,8 @@ test.describe("processes, routines and the sector kill switch", () => {
 
     // 1. A sector made in the hub opens on its own page, and shows in the hub and on the home's pulse.
     await page.goto(`${home}/sectors`);
-    await page
-      .getByRole("button", { name: t("sectors", "list.create") })
-      .first()
-      .click();
-    const create = page.getByRole("dialog", { name: t("sectors", "create.title") });
+    await page.getByRole("button", { name: t("sectors", "list.create") }).click();
+    const create = page.getByRole("group", { name: t("sectors", "create.title") });
     await create.getByRole("textbox", { name: t("sectors", "field.name"), exact: true }).fill(SECTOR);
     await create
       .getByRole("textbox", { name: t("sectors", "field.description") })
@@ -86,8 +97,8 @@ test.describe("processes, routines and the sector kill switch", () => {
     await page.goto(`${home}/sectors`);
     await expect(
       page
-        .getByRole("list", { name: t("sectors", "list.view.active") })
-        .getByRole("article", { name: SECTOR }),
+        .getByRole("list", { name: t("shell", "route.sectors") })
+        .getByRole("link", { name: new RegExp(SECTOR) }),
     ).toBeVisible();
     await page.goto(home);
     await expect(
@@ -116,21 +127,25 @@ test.describe("processes, routines and the sector kill switch", () => {
     await draft.getByRole("button", { name: t("processes", "new.keepDraft") }).click();
     const processId = await idIn(page, "processes");
 
-    // The editor opens on the document: the trigger the words gave and one card per step.
+    // The editor opens on the document: the trigger the words gave and one row per step.
     await expect(page.getByRole("heading", { level: 1, name: PROCESS })).toBeVisible();
     await expect(mode(page, t, "document")).toHaveAttribute("aria-pressed", "true");
     await expect(
       page.getByRole("combobox", { name: t("processes", "doc.trigger.kind", { n: 1 }) }),
     ).toHaveValue("manual");
-    for (const title of DRAFTED) await expect(stepCard(page, title)).toBeVisible();
-    await expect(page.getByText(t("processes", "process.ready"), { exact: true })).toBeVisible();
+    for (const title of DRAFTED) await expect(stepRow(page, t, title)).toBeVisible();
+    await expect(page.getByText(t("processes", "ready.yes"), { exact: true })).toBeVisible();
 
     // 3. Document → Flow → Code → Document over one spec: an edit in the document shows on the canvas and in
     // the code, and an edit in the code comes back to the document.
-    await stepCard(page, DRAFTED[0])
+    await stepRow(page, t, DRAFTED[0]).click();
+    await page
+      .getByRole("region", { name: DRAFTED[0], exact: true })
       .getByRole("textbox", { name: t("processes", "doc.step.title"), exact: true })
       .fill(RENAMED);
-    await expect(stepCard(page, RENAMED)).toBeVisible();
+    await expect(page.getByRole("region", { name: RENAMED, exact: true })).toBeVisible();
+    await backToProcess(page, t).click();
+    await expect(stepRow(page, t, RENAMED)).toBeVisible();
 
     await mode(page, t, "flow").click();
     const canvas = page.getByRole("region", { name: t("processes", "flow.label") });
@@ -158,25 +173,24 @@ test.describe("processes, routines and the sector kill switch", () => {
     await expect(page.getByText(t("processes", "code.clean"), { exact: true })).toBeVisible();
 
     await mode(page, t, "document").click();
-    for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepCard(page, title)).toBeVisible();
-    await expect(stepCard(page, DRAFTED[1])).toHaveCount(0);
+    for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepRow(page, t, title)).toBeVisible();
+    await expect(stepRow(page, t, DRAFTED[1])).toHaveCount(0);
 
     // Saved, both edits are the server's draft and survive a reload.
-    await toolbar(page, t)
-      .getByRole("button", { name: t("processes", "process.save") })
+    await (await moreActions(page, t))
+      .getByRole("menuitem", { name: t("processes", "process.save") })
       .click();
     await expect(page.getByText(t("processes", "save.done"), { exact: true })).toBeVisible();
     await expect
       .poll(async () => (await draftSpecOf(api, base, processId)).steps.map((step) => step.title))
       .toEqual([RENAMED, RECODED, DRAFTED[2]]);
     await page.reload();
-    for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepCard(page, title)).toBeVisible();
+    for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepRow(page, t, title)).toBeVisible();
 
     // 4. The dry run walks the draft: every step would finish, the preview lists the write, and no run starts.
-    await toolbar(page, t)
-      .getByRole("button", { name: t("processes", "process.simulate") })
-      .click();
-    const dryRun = page.getByRole("dialog", { name: t("processes", "sim.title") });
+    // It is a sub-view of the process, opened from its row and left by the link back.
+    await page.getByRole("link", { name: new RegExp(`^${t("processes", "sim.title")}`) }).click();
+    const dryRun = page.getByRole("region", { name: t("processes", "sim.title"), exact: true });
     await dryRun.getByRole("button", { name: t("processes", "sim.run") }).click();
     const result = dryRun.getByRole("region", { name: t("processes", "sim.result") });
     await expect(result.getByText(t("processes", "sim.status.succeeded"), { exact: true })).toBeVisible();
@@ -190,7 +204,7 @@ test.describe("processes, routines and the sector kill switch", () => {
       .filter({ hasText: DRAFTED[2] });
     await expect(write).toHaveCount(1);
     await expect(write.getByText("workspace.issue.create", { exact: true })).toBeVisible();
-    await page.keyboard.press("Escape");
+    await backToProcess(page, t).click();
     await expect(dryRun).toHaveCount(0);
     const { runs } = (await (await api.get(`${base}/processes/${processId}/runs`)).json()) as {
       runs: unknown[];
@@ -205,26 +219,23 @@ test.describe("processes, routines and the sector kill switch", () => {
     const publishing = page.getByRole("dialog", { name: t("processes", "publish.title", { n: 1 }) });
     await publishing.getByRole("button", { name: t("processes", "publish.confirm") }).click();
     await expect(page.getByText(t("processes", "publish.done", { n: 1 }), { exact: true })).toBeVisible();
-    const processHead = page
-      .locator("header")
-      .filter({ has: page.getByRole("heading", { level: 1, name: PROCESS }) });
-    await expect(processHead.getByText(t("processes", "status.active"), { exact: true })).toBeVisible();
-    await expect(processHead.getByText(t("processes", "row.version", { n: 1 }))).toBeVisible();
+    await expect(page.getByText(t("processes", "state.active"), { exact: true })).toBeVisible();
+    await expect(page.getByText(t("processes", "life.versions", { n: 1 }), { exact: true })).toBeVisible();
     const versionAnswer = await api.get(`${base}/processes/${processId}/versions/1`);
     expect(versionAnswer.ok()).toBe(true);
     const { version } = (await versionAnswer.json()) as { version: { spec: Spec } };
     expect(version.spec.steps.map((step) => step.title)).toEqual([RENAMED, RECODED, DRAFTED[2]]);
     await page.reload();
-    for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepCard(page, title)).toBeVisible();
-    await expect(stepCard(page, DRAFTED[0])).toHaveCount(0);
-    await expect(stepCard(page, DRAFTED[1])).toHaveCount(0);
+    for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepRow(page, t, title)).toBeVisible();
+    await expect(stepRow(page, t, DRAFTED[0])).toHaveCount(0);
+    await expect(stepRow(page, t, DRAFTED[1])).toHaveCount(0);
 
     await page.goto(`${home}/routines`);
     await page
       .getByRole("button", { name: t("work", "recur.new") })
       .first()
       .click();
-    const routineForm = page.getByRole("dialog", { name: t("work", "recur.new") });
+    const routineForm = page.getByRole("form", { name: t("work", "recur.new") });
     await routineForm.getByRole("textbox", { name: t("work", "recur.form.name"), exact: true }).fill(ROUTINE);
     await routineForm
       .getByRole("textbox", { name: t("work", "recur.form.instruction") })
@@ -253,14 +264,24 @@ test.describe("processes, routines and the sector kill switch", () => {
       page.getByText(t("work", "recur.form.created", { name: ROUTINE }), { exact: true }),
     ).toBeVisible();
 
-    // It stays bound to the process after a reload, on the server as on the page.
+    // The new routine opens, and stays bound to the process after a reload, on the server as on the page.
     await page.reload();
-    const routine = page.getByRole("article", { name: ROUTINE });
+    const routine = page.getByRole("region", { name: ROUTINE });
+    // A workspace event doesn't fit the sentence under the name: it says what the routine starts.
     await expect(
-      routine.getByText(t("work", "recur.where.processNamed", { process: PROCESS }), { exact: true }),
+      routine.getByText(
+        t("work", "recur.sentenceWhere", {
+          where: t("work", "recur.where.processNamed", { process: PROCESS }),
+        }),
+        { exact: true },
+      ),
     ).toBeVisible();
     await expect(
-      routine.getByText(t("work", "recur.when.event", { event: t("work", "recur.domain.base.row_created") })),
+      routine
+        .getByRole("group", { name: t("work", "recur.schedule") })
+        .getByText(t("work", "recur.when.event", { event: t("work", "recur.domain.base.row_created") }), {
+          exact: true,
+        }),
     ).toBeVisible();
     const { routines } = (await (await api.get(`${base}/routines`)).json()) as {
       routines: {
@@ -298,9 +319,13 @@ test.describe("processes, routines and the sector kill switch", () => {
     await expect(sectorHead.getByText(t("sectors", "state.paused"), { exact: true }).first()).toBeVisible();
     await expect(sectorHead.getByText(t("sectors", "state.running"), { exact: true })).toHaveCount(0);
 
+    // The hub says it is held in a word on its row; the reason stays on the sector's own page, seen above.
     await page.goto(`${home}/sectors`);
     await expect(
-      page.getByRole("article", { name: SECTOR }).getByText(REASON, { exact: true }),
+      page
+        .getByRole("list", { name: t("shell", "route.sectors") })
+        .getByRole("link", { name: new RegExp(SECTOR) })
+        .getByText(t("sectors", "list.paused"), { exact: true }),
     ).toBeVisible();
     await page.goto(home);
     await expect(
@@ -312,8 +337,9 @@ test.describe("processes, routines and the sector kill switch", () => {
       page.getByText(t("processes", "process.sectorPaused", { sector: SECTOR }), { exact: true }),
     ).toBeVisible();
     await expect(
-      toolbar(page, t).getByRole("button", { name: t("processes", "process.start") }),
-    ).toBeDisabled();
+      (await moreActions(page, t)).getByRole("menuitem", { name: t("processes", "process.start") }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await page.keyboard.press("Escape");
     const refused = await api.post(`${base}/processes/${processId}/runs`, { data: {} });
     expect(refused.status()).toBe(409);
     expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("process.sector_paused");
@@ -332,15 +358,17 @@ test.describe("processes, routines and the sector kill switch", () => {
       page.getByRole("link", { name: t("shell", "home.sectors.runningOne", { name: SECTOR }) }),
     ).toBeVisible();
     await page.goto(`${home}/processes/${processId}`);
-    // Wait until the sector query settles (the breadcrumb shows the sector name instead of its id).
+    // Wait until the sector query settles (the sector row shows the sector name instead of its id).
     await expect(
       page
-        .getByRole("navigation", { name: t("processes", "process.crumbs") })
-        .getByText(SECTOR, { exact: true }),
+        .getByRole("link")
+        .filter({ hasText: t("processes", "identity.sector") })
+        .filter({ hasText: SECTOR }),
     ).toBeVisible();
     await expect(
-      toolbar(page, t).getByRole("button", { name: t("processes", "process.start") }),
-    ).toBeEnabled();
+      (await moreActions(page, t)).getByRole("menuitem", { name: t("processes", "process.start") }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+    await page.keyboard.press("Escape");
     await expect(
       page.getByText(t("processes", "process.sectorPaused", { sector: SECTOR }), { exact: true }),
     ).toHaveCount(0);
