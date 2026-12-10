@@ -1,4 +1,4 @@
-// An event's form, new or to change: its title, when (a time span, or whole days), whether it repeats (every day,
+// An event's form, new or to change, as a group: what it is and who sees it, then its title, when (a time span, or whole days), whether it repeats (every day,
 // every weekday, every week on its first day, or in the person's own words, in the browser's time zone), where,
 // and notes. A new one starts at the slot it was opened from, or at 10:00 on that day, for an hour; a time in the
 // person's words moves it there. In a series the person picks which part the change reaches, as for a deletion.
@@ -8,17 +8,20 @@ import type { CalendarEvent, RecurrenceRule } from "@vanr/contract";
 import {
   Button,
   Callout,
-  Checkbox,
-  Dialog,
-  DialogContent,
   Field,
+  Group,
+  GroupActions,
+  IdentityRow,
   Input,
   Radio,
   RadioGroup,
   Select,
   SelectItem,
+  SwitchRow,
   Textarea,
+  Tile,
 } from "@vanr/ui";
+import { CalendarDays } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
@@ -36,6 +39,7 @@ import {
   weekdayOf,
 } from "../time.ts";
 import { useRuleWords } from "./EventDialog.tsx";
+import { CloseButton, FreeRow, GroupDialog } from "./GroupDialog.tsx";
 import { nextStarts } from "./layout.ts";
 
 export const EVENT_TITLE_MAX = 200;
@@ -294,154 +298,178 @@ export function EventFormDialog({
         })
       : undefined;
 
+  const heading = event === undefined ? t("cal.new.title") : t("cal.edit.title");
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent
-        onCloseAutoFocus={(close) => {
-          if (returnFocus === undefined) return;
-          close.preventDefault();
-          returnFocus();
+    <GroupDialog
+      title={heading}
+      onClose={onClose}
+      size="lg"
+      onCloseAutoFocus={(close) => {
+        if (returnFocus === undefined) return;
+        close.preventDefault();
+        returnFocus();
+      }}
+    >
+      <form
+        className="work-cal-form"
+        onSubmit={(submitted) => {
+          submitted.preventDefault();
+          submit();
         }}
-        size="lg"
-        title={event === undefined ? t("cal.new.title") : t("cal.edit.title")}
-        closeLabel={common("action.close")}
-        footer={
-          <>
-            <Button variant="ghost" onClick={onClose}>
-              {common("action.cancel")}
-            </Button>
-            <Button variant="primary" type="submit" form="work-event-form" disabled={!ready} loading={saving}>
-              {event === undefined ? t("cal.create") : t("cal.save")}
-            </Button>
-          </>
-        }
       >
-        <form
-          id="work-event-form"
-          className="work-form"
-          onSubmit={(submitted) => {
-            submitted.preventDefault();
-            submit();
-          }}
-        >
-          {series && (
-            <RadioGroup
-              className="work-scope"
-              aria-label={t("cal.editWhich")}
-              value={scope}
-              onValueChange={(value) => setScope(SCOPES.find((each) => each === value) ?? "this")}
-            >
-              {SCOPES.map((each) => (
-                <Radio key={each} value={each} label={t(`cal.scope.${each}`)} />
-              ))}
-            </RadioGroup>
-          )}
-          <Field label={t("cal.field.title")} hint={t("week.field.everyone")} required>
-            <Input
-              value={title}
-              maxLength={EVENT_TITLE_MAX}
-              autoFocus
-              onChange={(changed) => setTitle(changed.target.value)}
-            />
-          </Field>
-          <Checkbox
-            label={t("cal.field.allDay")}
-            checked={allDay}
-            onCheckedChange={(checked) => setAllDay(checked === true)}
+        <Group>
+          <IdentityRow
+            tile={<Tile tone="ink" icon={CalendarDays} />}
+            name={heading}
+            description={t("week.field.everyone")}
+            trailing={<CloseButton />}
           />
-          {allDay ? (
-            <div className="work-form__row">
-              <Field label={t("cal.field.startDay")}>
-                <Input
-                  type="date"
-                  value={firstDay}
-                  onChange={(changed) => setFirstDay(changed.target.value)}
-                />
-              </Field>
-              <Field label={t("cal.field.endDay")} {...(backwards && { error: t("cal.endBeforeStart") })}>
-                <Input type="date" value={lastDay} onChange={(changed) => setLastDay(changed.target.value)} />
-              </Field>
-            </div>
-          ) : (
-            <div className="work-form__row">
-              <Field label={t("cal.field.start")}>
-                <Input
-                  type="datetime-local"
-                  value={start}
-                  onChange={(changed) => setStart(changed.target.value)}
-                />
-              </Field>
-              <Field label={t("cal.field.end")} {...(backwards && { error: t("cal.endBeforeStart") })}>
-                <Input
-                  type="datetime-local"
-                  value={end}
-                  onChange={(changed) => setEnd(changed.target.value)}
-                />
-              </Field>
-            </div>
-          )}
-          {repeatable && (
-            <Field
-              label={t("cal.field.repeat")}
-              {...(repeats !== "phrase" && next !== undefined && { hint: next })}
-            >
-              <Select
-                value={repeats}
-                onValueChange={(value) => setRepeats(REPEATS.find((each) => each === value) ?? "none")}
+          {series && (
+            <FreeRow>
+              <RadioGroup
+                className="work-cal-scope"
+                aria-label={t("cal.editWhich")}
+                value={scope}
+                onValueChange={(value) => setScope(SCOPES.find((each) => each === value) ?? "this")}
               >
-                {choices.map((choice) => (
-                  <SelectItem key={choice} value={choice}>
-                    {repeatLabel(choice)}
-                  </SelectItem>
+                {SCOPES.map((each) => (
+                  <Radio key={each} value={each} label={t(`cal.scope.${each}`)} />
                 ))}
-              </Select>
-            </Field>
+              </RadioGroup>
+            </FreeRow>
           )}
-          {repeatable && repeats === "phrase" && (
-            <Field
-              label={t("cal.field.phrase")}
-              hint={next ?? t("cal.phrase.hint")}
-              {...(phraseWrong && { error: t("cal.phrase.wrong") })}
-              {...(manyTimes && { error: t("cal.phrase.oneTime") })}
-              {...(skipped && { error: t("cal.phrase.noSuchTime", { time: phraseTime ?? "" }) })}
-            >
+          <FreeRow>
+            <Field label={t("cal.field.title")} required>
               <Input
-                value={phrase}
-                maxLength={PHRASE_MAX}
-                onChange={(changed) => setPhrase(changed.target.value)}
+                value={title}
+                maxLength={EVENT_TITLE_MAX}
+                autoFocus
+                onChange={(changed) => setTitle(changed.target.value)}
               />
             </Field>
+          </FreeRow>
+          <SwitchRow title={t("cal.field.allDay")} checked={allDay} onCheckedChange={setAllDay} />
+          {allDay ? (
+            <FreeRow>
+              <div className="work-cal-form__pair">
+                <Field label={t("cal.field.startDay")}>
+                  <Input
+                    type="date"
+                    value={firstDay}
+                    onChange={(changed) => setFirstDay(changed.target.value)}
+                  />
+                </Field>
+                <Field label={t("cal.field.endDay")} {...(backwards && { error: t("cal.endBeforeStart") })}>
+                  <Input
+                    type="date"
+                    value={lastDay}
+                    onChange={(changed) => setLastDay(changed.target.value)}
+                  />
+                </Field>
+              </div>
+            </FreeRow>
+          ) : (
+            <FreeRow>
+              <div className="work-cal-form__pair">
+                <Field label={t("cal.field.start")}>
+                  <Input
+                    type="datetime-local"
+                    value={start}
+                    onChange={(changed) => setStart(changed.target.value)}
+                  />
+                </Field>
+                <Field label={t("cal.field.end")} {...(backwards && { error: t("cal.endBeforeStart") })}>
+                  <Input
+                    type="datetime-local"
+                    value={end}
+                    onChange={(changed) => setEnd(changed.target.value)}
+                  />
+                </Field>
+              </div>
+            </FreeRow>
+          )}
+          {repeatable && (
+            <FreeRow>
+              <Field
+                label={t("cal.field.repeat")}
+                {...(repeats !== "phrase" && next !== undefined && { hint: next })}
+              >
+                <Select
+                  value={repeats}
+                  onValueChange={(value) => setRepeats(REPEATS.find((each) => each === value) ?? "none")}
+                >
+                  {choices.map((choice) => (
+                    <SelectItem key={choice} value={choice}>
+                      {repeatLabel(choice)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              </Field>
+            </FreeRow>
+          )}
+          {repeatable && repeats === "phrase" && (
+            <FreeRow>
+              <Field
+                label={t("cal.field.phrase")}
+                hint={next ?? t("cal.phrase.hint")}
+                {...(phraseWrong && { error: t("cal.phrase.wrong") })}
+                {...(manyTimes && { error: t("cal.phrase.oneTime") })}
+                {...(skipped && { error: t("cal.phrase.noSuchTime", { time: phraseTime ?? "" }) })}
+              >
+                <Input
+                  value={phrase}
+                  maxLength={PHRASE_MAX}
+                  onChange={(changed) => setPhrase(changed.target.value)}
+                />
+              </Field>
+            </FreeRow>
           )}
           {phraseFailed && (
-            <Callout tone="danger" role="alert">
-              {t("cal.phrase.failed")}{" "}
-              <Button size="sm" variant="ghost" onClick={() => void parsed.refetch()}>
-                {common("action.retry")}
-              </Button>
-            </Callout>
+            <FreeRow>
+              <Callout tone="danger" role="alert">
+                {t("cal.phrase.failed")}{" "}
+                <Button size="sm" variant="ghost" onClick={() => void parsed.refetch()}>
+                  {common("action.retry")}
+                </Button>
+              </Callout>
+            </FreeRow>
           )}
-          <Field label={t("cal.field.location")}>
-            <Input
-              value={location}
-              maxLength={LOCATION_MAX}
-              onChange={(changed) => setLocation(changed.target.value)}
-            />
-          </Field>
-          <Field label={t("cal.field.description")}>
-            <Textarea
-              rows={4}
-              value={notes}
-              maxLength={NOTES_MAX}
-              onChange={(changed) => setNotes(changed.target.value)}
-            />
-          </Field>
+          <FreeRow>
+            <Field label={t("cal.field.location")}>
+              <Input
+                value={location}
+                maxLength={LOCATION_MAX}
+                onChange={(changed) => setLocation(changed.target.value)}
+              />
+            </Field>
+          </FreeRow>
+          <FreeRow>
+            <Field label={t("cal.field.description")}>
+              <Textarea
+                rows={4}
+                value={notes}
+                maxLength={NOTES_MAX}
+                onChange={(changed) => setNotes(changed.target.value)}
+              />
+            </Field>
+          </FreeRow>
           {failure !== undefined && (
-            <Callout tone="danger" role="alert">
-              {describe(failure)}
-            </Callout>
+            <FreeRow>
+              <Callout tone="danger" role="alert">
+                {describe(failure)}
+              </Callout>
+            </FreeRow>
           )}
-        </form>
-      </DialogContent>
-    </Dialog>
+          <GroupActions>
+            <Button variant="quiet" onClick={onClose}>
+              {common("action.cancel")}
+            </Button>
+            <Button variant="primary" type="submit" disabled={!ready} loading={saving}>
+              {event === undefined ? t("cal.create") : t("cal.save")}
+            </Button>
+          </GroupActions>
+        </Group>
+      </form>
+    </GroupDialog>
   );
 }
