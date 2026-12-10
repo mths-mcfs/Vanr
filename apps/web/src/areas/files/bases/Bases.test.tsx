@@ -6,6 +6,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { writeFormula } from "../../../../test/formula.ts";
+import { fromMore, newView, openDrawer, switchView } from "./testing.ts";
 
 const W = "/workspace/workspace_birchwood";
 const ids = (server: ReturnType<typeof newServer>) => {
@@ -20,12 +21,14 @@ describe("the list of bases", () => {
     const app = await renderApp({ path: `${W}/bases`, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Bases" });
     const list = await screen.findByRole("list", { name: "Bases" });
-    expect(
-      within(list)
-        .getAllByRole("listitem")
-        .map((item) => item.textContent?.slice(0, 13)),
-    ).toEqual(["Tasks2 rowsAn", "Projects1 row"]);
-    await app.user.click(within(list).getByRole("link", { name: "Tasks" }));
+    const [tasksRow, projectsRow] = within(list)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent ?? "");
+    expect(tasksRow).toStartWith("TasksLast changed");
+    expect(tasksRow).toEndWith("2 rows");
+    expect(projectsRow).toStartWith("Projects");
+    expect(projectsRow).toEndWith("1 row");
+    await app.user.click(within(list).getByRole("link", { name: /^Tasks/ }));
     await screen.findByRole("button", { name: "Rename Tasks" });
     const { tasks } = ids(server);
     await waitFor(() => expect(app.address()).toBe(`${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`));
@@ -68,7 +71,8 @@ describe("a base", () => {
       within(grid)
         .getAllByRole("columnheader")
         .map((cell) => cell.textContent),
-    ).toEqual(["Name", "Status", "Hours"]);
+    ).toEqual(["Name", "Status", "Hours", ""]);
+    expect(within(grid).getByRole("button", { name: "New property" })).toBeDefined();
     const hours = within(grid).getByRole("textbox", { name: "Hours of Wash" }) as HTMLInputElement;
     await app.user.clear(hours);
     await app.user.type(hours, "4,5{Enter}");
@@ -114,7 +118,7 @@ describe("a base", () => {
         within(grid)
           .getAllByRole("columnheader")
           .map((cell) => cell.textContent),
-      ).toEqual(["Name", "Status", "Hours", "Due"]),
+      ).toEqual(["Name", "Status", "Hours", "Due", ""]),
     );
   });
 
@@ -139,8 +143,7 @@ describe("a base", () => {
     const { tasks } = ids(server);
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
-    await app.user.click(screen.getByRole("button", { name: "New view" }));
-    await app.user.click(screen.getByRole("button", { name: "Board" }));
+    await newView(app, "Board");
     const board = await screen.findByRole("region", { name: "Board" });
     expect(within(within(board).getByRole("region", { name: "To do" })).getByText("Wash")).toBeDefined();
     expect(within(within(board).getByRole("region", { name: "Done" })).getByText("Dry")).toBeDefined();
@@ -213,7 +216,7 @@ describe("saving rows", () => {
     held.release();
     await waitFor(() => expect(tasks.rows[0]?.props).toMatchObject({ hours: 6 }));
     expect(tasks.rows[0]?.props[tasks.table.titlePropId]).toBe("Rinse");
-    expect(screen.queryByText("The change was not saved")).toBeNull();
+    expect(screen.queryByText("The change was not saved") === null).toBe(true);
   });
 });
 
@@ -247,12 +250,13 @@ describe("a base, past the happy path", () => {
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
     const list = screen.getByRole("button", { name: "Hide navigation" });
-    await app.user.click(screen.getByRole("button", { name: "Expand table" }));
+    await fromMore(app, "Expand table");
     expect(list.getAttribute("aria-expanded")).toBe("false");
     expect(app.address()).toBe(`${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`);
-    await app.user.click(screen.getByRole("button", { name: "Show list" }));
+    await fromMore(app, "Show list");
     expect(list.getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByRole("button", { name: "Expand table" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "More actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Expand table" })).toBeDefined();
   });
 
   test("an agent in a cell shows its face beside its name, in the grid and on a card", async () => {
@@ -272,7 +276,7 @@ describe("a base, past the happy path", () => {
     const cell = within(grid).getByRole("button", { name: "Owner of Wash" });
     await within(cell).findByText("Scout");
     expect(cell.querySelectorAll("[data-body]")).toHaveLength(1);
-    await app.user.click(screen.getByRole("tab", { name: "Cards" }));
+    await switchView(app, "Cards");
     const cards = await screen.findByRole("list", { name: "Cards" });
     expect(within(cards).getByText("Scout")).toBeDefined();
     expect(cards.querySelectorAll("[data-body]")).toHaveLength(1);
@@ -291,19 +295,24 @@ describe("a base, past the happy path", () => {
     expect(tasks.rows[1]?.props[tasks.table.titlePropId]).toBe("Dry");
   });
 
-  test("a quick filter is made from a choice, narrows the rows, and goes with its chip", async () => {
+  test("a quick filter is switched on from a choice, narrows the rows, and is cleared from the sheet", async () => {
     const server = newServer();
     const { tasks } = ids(server);
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
     const grid = () => screen.getByRole("table", { name: "Grid" });
-    await app.user.selectOptions(screen.getByRole("combobox", { name: "Quick filter" }), "Status: Done");
+    const drawer = await openDrawer(app, "Filter", "Filter");
+    await app.user.click(within(drawer).getByRole("switch", { name: "Status: Done" }));
+    await app.user.click(within(drawer).getByRole("button", { name: "Close" }));
     await waitFor(() =>
       expect(within(grid()).queryByRole("textbox", { name: "Name of Wash" }) === null).toBe(true),
     );
     expect(within(grid()).getByRole("textbox", { name: "Name of Dry" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Filter (1)" })).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: "Remove the quick filter Status: Done" }));
+    expect(screen.getByText("Filtered by Status: Done")).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "More actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Filter (1)" })).toBeDefined();
+    await app.user.keyboard("{Escape}");
+    await app.user.click(screen.getByRole("button", { name: "Clear filters" }));
     await waitFor(() => expect(within(grid()).getByRole("textbox", { name: "Name of Wash" })).toBeDefined());
   });
 
@@ -330,9 +339,11 @@ describe("a base, past the happy path", () => {
     server.force("updateBaseView", { kind: "error", status: 409, code: "base.bad_view" });
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
-    await app.user.selectOptions(screen.getByRole("combobox", { name: "Quick filter" }), "Status: Done");
+    const drawer = await openDrawer(app, "Filter", "Filter");
+    const done = within(drawer).getByRole("switch", { name: "Status: Done" });
+    await app.user.click(done);
     expect(await screen.findByText("The view's change was not saved")).toBeDefined();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Filter" })).toBeDefined());
+    await waitFor(() => expect(done.getAttribute("aria-checked")).toBe("false"));
   });
 
   test("a relation picker whose rows could not be loaded says so, with a retry", async () => {
@@ -398,8 +409,7 @@ describe("a base, past the happy path", () => {
     if (view) view.config = { filter: nested };
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
-    await app.user.click(screen.getByRole("button", { name: /^Filters? / }));
-    const panel = await screen.findByRole("dialog", { name: "Filter" });
+    const panel = await openDrawer(app, /^Filters? /, "Filter");
     expect(within(panel).getByText(/groups inside groups/)).toBeDefined();
     expect(within(panel).queryByRole("button", { name: "Add a condition" }) === null).toBe(true);
     expect(server.calls.some((call) => call.method === "updateBaseView")).toBe(false);
@@ -570,8 +580,7 @@ describe("a base, at the edges", () => {
     if (view) view.config = { filter: { and: [{ prop: "status", op: "eq", value: "todo" }] } };
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
-    await app.user.click(screen.getByRole("button", { name: /^Filters? / }));
-    const panel = await screen.findByRole("dialog", { name: "Filter" });
+    const panel = await openDrawer(app, /^Filters? /, "Filter");
     await app.user.selectOptions(
       within(panel).getByRole("combobox", { name: "Operator of condition 1" }),
       "is one of",
@@ -601,10 +610,10 @@ describe("a base, at the edges", () => {
     const { tasks } = ids(server);
     const app = await renderApp({ path: `${W}/bases/${tasks.id}`, signedInAs: "usr_ana", server });
     await screen.findByRole("table", { name: "Grid" });
+    const drawer = await openDrawer(app, "Filter", "Filter");
     const held = server.hold("updateBaseView");
-    const quick = screen.getByRole("combobox", { name: "Quick filter" });
-    await app.user.selectOptions(quick, "Status: Done");
-    await app.user.selectOptions(screen.getByRole("combobox", { name: "Quick filter" }), "Status: Doing");
+    await app.user.click(within(drawer).getByRole("switch", { name: "Status: Done" }));
+    await app.user.click(within(drawer).getByRole("switch", { name: "Status: Doing" }));
     held.release();
     await waitFor(() => expect(tasks.views[0]?.config.quickFilters).toHaveLength(2));
   });
