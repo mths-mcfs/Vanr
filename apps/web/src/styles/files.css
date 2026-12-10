@@ -10,10 +10,6 @@
     max-width: 72rem;
   }
 
-  .files--search {
-    max-width: 48rem;
-  }
-
   .files__head {
     display: flex;
     flex-wrap: wrap;
@@ -29,16 +25,14 @@
     justify-content: flex-end;
   }
 
-  .files__toolbar,
-  .files__query {
+  .files__toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-3);
   }
 
-  .files__toolbar > :first-child,
-  .files__query > :first-child {
+  .files__toolbar > :first-child {
     flex: 1 1 16rem;
   }
 
@@ -350,17 +344,6 @@
     border-radius: var(--vr-radius-1);
   }
 
-  .files__results,
-  .files__sources,
-  .files__operators ul {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
   .files__snippet {
     margin: var(--vr-space-1) 0 0;
     color: var(--vr-fg-muted);
@@ -484,12 +467,6 @@
   }
 
   /* Search. */
-  .files__operators ul {
-    flex-direction: row;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-  }
-
   .files__operator {
     padding: var(--vr-space-1) var(--vr-space-2);
     background: var(--vr-bg-sunken);
@@ -508,80 +485,97 @@
     outline: var(--vr-ring) solid var(--vr-focus);
   }
 
-  .files__results {
-    gap: var(--vr-space-2);
-  }
-
-  .files__result {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    background: var(--vr-bg-raised);
-    border-radius: var(--vr-radius-3);
+  /* The field is the composer's shape: a raised fill that floats, no outline. */
+  .files-search__field {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-3);
+    min-height: 3.5rem;
+    padding: var(--vr-space-2) var(--vr-space-2) var(--vr-space-2) 1.125rem;
+    background-color: var(--vr-bg-raised);
+    border-radius: 20px;
+    box-shadow: var(--vr-shadow-float);
     color: var(--vr-fg);
   }
 
-  .files__result-head {
-    display: flex;
-    align-items: baseline;
-    gap: var(--vr-space-2);
+  .files-search__glass {
+    flex: none;
+    color: var(--vr-fg-subtle);
+  }
+
+  .files-search__input {
+    flex: 1 1 auto;
     min-width: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--vr-fg);
+    font: inherit;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    outline: none;
   }
 
-  .files__result-title {
-    font-weight: var(--vr-weight-medium);
-    overflow-wrap: anywhere;
+  .files-search__input::placeholder {
+    color: var(--vr-fg-subtle);
   }
 
-  .files__result-meta {
+  /* The browser's own clear button paints a color of its own; Escape clears the field. */
+  .files-search__input::-webkit-search-cancel-button {
+    appearance: none;
+  }
+
+  .files-search__operator {
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-md);
+  }
+
+  /* A hit: its kind as a small glyph, the title in the muted ink with the matched words in the strong one. */
+  .files-search__kind {
+    color: var(--vr-fg-subtle);
+  }
+
+  .files-search__hit .vr-row__title {
+    color: var(--vr-fg-muted);
+    font-weight: var(--vr-weight-regular);
+  }
+
+  .files-search__hit .files-mark {
+    background: none;
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  /* The text that matched, when the title did not: the matched words in the strong ink. */
+  .files-search__why .files-mark {
+    background: none;
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .files-search__more .vr-row__title {
+    color: var(--vr-fg-muted);
+    font-weight: var(--vr-weight-regular);
+  }
+
+  .files-search__prompt {
     display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    margin: var(--vr-space-1) 0 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--vr-space-4);
+    margin-top: 2.125rem;
+    padding-inline: 4px;
+  }
+
+  .files-search__prompt p,
+  .files-search__note {
+    margin: 0;
     color: var(--vr-fg-muted);
   }
 
-  .files__answer {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-4);
-    background: var(--vr-bg-raised);
-    border-radius: var(--vr-radius-3);
-    box-shadow: var(--vr-shadow-card);
-    color: var(--vr-fg);
-  }
-
-  .files__answer-text {
-    margin: 0;
-    max-width: 68ch;
-  }
-
-  .files__ref {
-    display: inline-grid;
-    place-items: center;
-    min-width: 1.25rem;
-    margin-inline: var(--vr-space-1) 0;
-    padding-inline: var(--vr-space-1);
-    background: var(--vr-accent-wash);
-    border-radius: var(--vr-radius-2);
-    color: var(--vr-fg);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-weight: var(--vr-weight-strong);
-    text-decoration: none;
-    vertical-align: super;
-  }
-
-  .files__ref--static {
-    vertical-align: baseline;
-    margin-inline: 0 var(--vr-space-2);
-  }
-
-  .files__sources li {
-    display: flex;
-    align-items: baseline;
-    gap: var(--vr-space-2);
+  .files-search__note {
+    margin-top: var(--vr-space-4);
+    padding-inline: 4px;
   }
 
   /* Bases. A base takes the whole sheet: its columns are what there is to see. */
